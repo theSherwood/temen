@@ -948,9 +948,78 @@ pub trait KernelBridge: Send + Sync {
     }
 }
 
+/// Maximum IR safepoints between `Domain.poll` checks inside a hot JIT loop (#3285).
+/// Hot loops decrement register-cached `fuel_rem` with zero memory loads (`add r, -1; js slow`).
+/// Every `<= SAFEPOINT_POLL_STRIDE` safepoints (<= 4096 under `temen-runtime`'s default metered
+/// `fuel_chunk`, <= 16384 unmetered), `fuel_rem` underflows into the cold `PreserveAll`
+/// `krt_safepoint_slow` trampoline, which polls `Domain.poll` and refills fuel.
+const SAFEPOINT_POLL_STRIDE: u64 = 16_384;
+
 /// Thin stack/heap holder whose address lives in `KernelVmCtx.runtime_ctx`.
 pub struct KernelBridgeHolder {
     pub bridge: Arc<dyn KernelBridge>,
+    /// Metered fuel held back above `SAFEPOINT_POLL_STRIDE` (or when `domain_poll != 0` at entry)
+    /// so hot-loop safepoints check `domain_poll` at least every `SAFEPOINT_POLL_STRIDE` iterations
+    /// without loading `domain_poll` on every back-edge (#3285). Always `0` for unmetered cells
+    /// and for `temen-runtime` default chunks (`fuel_chunk = 4096 <= SAFEPOINT_POLL_STRIDE`).
+    banked_fuel: core::cell::Cell<u64>,
+}
+
+impl KernelBridgeHolder {
+    #[inline]
+    fn new(bridge: Arc<dyn KernelBridge>) -> Self {
+        Self {
+            bridge,
+            banked_fuel: core::cell::Cell::new(0),
+        }
+    }
+
+    /// Cap `fuel.remaining` to `SAFEPOINT_POLL_STRIDE` (or `0` when `poll_pending` is true so the
+    /// very next guest safepoint enters `krt_safepoint_slow` immediately), banking any excess
+    /// metered fuel in `self.banked_fuel`.
+    #[inline]
+    fn clamp_fuel(&self, fuel: &mut FuelCell, poll_pending: bool) {
+        let cap = if poll_pending {
+            0
+        } else {
+            SAFEPOINT_POLL_STRIDE
+        };
+        if !fuel.metered {
+            fuel.remaining = cap;
+            return;
+        }
+        if fuel.remaining > cap {
+            let excess = fuel.remaining - cap;
+            self.banked_fuel
+                .set(self.banked_fuel.get().saturating_add(excess));
+            fuel.remaining = cap;
+        }
+    }
+
+    /// Merge any banked metered fuel back into `fuel.remaining` and restore `u64::MAX` for
+    /// unmetered cells when returning from guest execution.
+    #[inline]
+    fn unbank_fuel(&self, fuel: &mut FuelCell) {
+        let banked = self.banked_fuel.replace(0);
+        if fuel.metered {
+            fuel.remaining = fuel.remaining.saturating_add(banked);
+        } else {
+            fuel.remaining = u64::MAX;
+        }
+    }
+
+    /// Merge any banked metered fuel back into `fuel.remaining` before invoking a host callback
+    /// that may inspect or refund `fuel`. Fast no-op when `banked_fuel == 0`.
+    #[inline]
+    fn unbank_for_bridge(&self, fuel: &mut FuelCell) {
+        let banked = self.banked_fuel.get();
+        if banked != 0 {
+            self.banked_fuel.set(0);
+            if fuel.metered {
+                fuel.remaining = fuel.remaining.saturating_add(banked);
+            }
+        }
+    }
 }
 
 struct KernelBackedPage {
@@ -2055,6 +2124,9 @@ pub struct CompiledKernelModule {
     pub trampolines: Vec<*const u8>,
     pub func_arities: Vec<(u16, u8)>,
     pub memory_size_log2: Option<u8>,
+    /// Guaranteed minimum runtime window reservation (`1 << size_log2` for non-PIC base modules,
+    /// `0` for PIC libraries and guest-JIT units). Enforced fail-closed on every entry (#3285).
+    pub min_reserved: u64,
     /// Declared durable shadow arena (`Memory.shadow`), if any.
     pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
     /// True if the module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
@@ -2350,6 +2422,9 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
+        if self.min_reserved > 0 && memory.reserved() < self.min_reserved {
+            return KernelRunOutcome::Trapped(Trap::MemoryFault);
+        }
         let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, got_ptr) = match fn_table {
             Some(ft) => (
                 ft.base_ptr(),
@@ -2370,7 +2445,7 @@ impl CompiledKernelModule {
                 initial_got.0,
             ),
         };
-        let holder = KernelBridgeHolder { bridge };
+        let holder = KernelBridgeHolder::new(bridge);
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
         let mut vmctx = KernelVmCtx {
@@ -2393,6 +2468,8 @@ impl CompiledKernelModule {
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
         };
+        let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
+        holder.clamp_fuel(fuel, poll_pending);
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
@@ -2413,6 +2490,12 @@ impl CompiledKernelModule {
         truncate_running_kfibers(saved_running_depth);
         let captured_frame = mem::take_trap_frame();
         if faulted {
+            // Fail-closed Invariant 3: hardware trap bypassed `emit_fuel_flush`; forfeit the
+            // un-flushed slice rather than refunding stale fuel back to the budget tree.
+            if fuel.metered {
+                fuel.remaining = 0;
+            }
+            holder.unbank_fuel(fuel);
             if let Some((pc, rets, _)) = captured_frame {
                 let bt = self.trap_backtrace(pc, &rets);
                 if !bt.is_empty() {
@@ -2421,6 +2504,7 @@ impl CompiledKernelModule {
             }
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
+        holder.unbank_fuel(fuel);
         if vmctx.is_host_unwind() {
             return KernelRunOutcome::HostUnwind;
         }
@@ -2505,6 +2589,9 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        if self.min_reserved > 0 && memory.reserved() < self.min_reserved {
+            return Err(Trap::MemoryFault);
+        }
         let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table {
             Some(ft) => (
                 ft.base_ptr(),
@@ -2521,7 +2608,7 @@ impl CompiledKernelModule {
                 core::ptr::null(),
             ),
         };
-        let holder = KernelBridgeHolder { bridge };
+        let holder = KernelBridgeHolder::new(bridge);
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
         let mut vmctx = KernelVmCtx {
@@ -2544,6 +2631,8 @@ impl CompiledKernelModule {
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
         };
+        let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
+        holder.clamp_fuel(fuel, poll_pending);
         let _fault_guard = mem::FaultRangeGuard::enter(&memory.window);
         // SAFETY: `tramp` has the `Entry` ABI; all pointers remain pinned for the duration of the
         // call, and `_fault_guard` swaps the Carrier's TLS fault range to `memory.window` without
@@ -2559,6 +2648,7 @@ impl CompiledKernelModule {
                 (&mut vmctx as *mut KernelVmCtx) as *mut i64,
             );
         }
+        holder.unbank_fuel(fuel);
         if let Some(trap) = vmctx.take_trap() {
             return Err(trap);
         }
@@ -3037,6 +3127,9 @@ impl KernelFiber {
         {
             return Err(Trap::IndirectCallType);
         }
+        if module.min_reserved > 0 && memory.reserved() < module.min_reserved {
+            return Err(Trap::MemoryFault);
+        }
         let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, got_ptr) = match fn_table.as_deref() {
             Some(ft) => (
                 ft.base_ptr(),
@@ -3059,7 +3152,7 @@ impl KernelFiber {
         };
         let raw = alloc_fiber_inner();
         let (vmctx_addr, slot_addr) = unsafe {
-            (*raw).bridge_holder.write(KernelBridgeHolder { bridge });
+            (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
             (*raw).bridge_init = true;
             (*raw).setjmp_table.reset();
             let bridge_ptr = (*raw).bridge_holder.as_mut_ptr() as *mut c_void;
@@ -3158,6 +3251,9 @@ impl KernelFiber {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        if module.min_reserved > 0 && memory.reserved() < module.min_reserved {
+            return Err(Trap::MemoryFault);
+        }
         let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table.as_deref() {
             Some(ft) => (
                 ft.base_ptr(),
@@ -3177,7 +3273,7 @@ impl KernelFiber {
         let raw = alloc_fiber_inner();
         let mem_base_addr = memory.base() as usize;
         let (vmctx_addr, slot_addr, res_addr) = unsafe {
-            (*raw).bridge_holder.write(KernelBridgeHolder { bridge });
+            (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
             (*raw).bridge_init = true;
             (*raw).setjmp_table.reset();
             (*raw).serve_results.clear();
@@ -3291,6 +3387,9 @@ impl KernelFiber {
                 fuel.remaining = fuel.remaining.saturating_add(1);
             }
         }
+        let holder = (*raw).bridge_holder.assume_init_ref();
+        let poll_pending = (*(*raw).vmctx.domain_poll).load(Ordering::Acquire) != 0;
+        holder.clamp_fuel(fuel, poll_pending);
         (*raw).vmctx.fuel = fuel as *mut FuelCell;
         (*raw).vmctx.carrier_tls = carrier_tls as *mut i64;
         (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
@@ -3320,6 +3419,8 @@ impl KernelFiber {
 
         let st = fiber.resume(val as u64);
         drop(_active_guard);
+
+        holder.unbank_fuel(fuel);
 
         // Detach Carrier pointers before returning so no dangling pointer can ever be observed.
         (*raw).vmctx.fuel = core::ptr::null_mut();
@@ -3511,9 +3612,43 @@ impl KernelFiber {
 // ---- `extern "C"` runtime thunks called by compiled Cranelift code ----------------------------
 
 #[inline]
+unsafe fn holder_of(vmctx: &KernelVmCtx) -> &KernelBridgeHolder {
+    &*(vmctx.runtime_ctx as *const KernelBridgeHolder)
+}
+
+#[inline]
 unsafe fn bridge_of(vmctx: &KernelVmCtx) -> &dyn KernelBridge {
-    let holder = &*(vmctx.runtime_ctx as *const KernelBridgeHolder);
-    holder.bridge.as_ref()
+    holder_of(vmctx).bridge.as_ref()
+}
+
+/// Run `bridge.on_poll` for pending `flags`, invoking an upcall or raising a trap if signaled.
+#[cold]
+#[inline(never)]
+unsafe fn run_poll_flags(vmctx: *mut KernelVmCtx, flags: u64) {
+    let ctx = &*vmctx;
+    let holder = holder_of(ctx);
+    let fuel = &mut *ctx.fuel;
+    holder.unbank_for_bridge(fuel);
+    let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+    match holder.bridge.on_poll(flags, depth, fuel) {
+        Ok(None) => {}
+        Ok(Some((func_idx, arg, alt_data_sp))) => {
+            invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
+        }
+        Err(t) => {
+            ctx.raise_trap(t);
+        }
+    }
+}
+
+/// Re-clamp `fuel` before returning from a host thunk back into JIT code when `fuel.remaining`
+/// exceeds `SAFEPOINT_POLL_STRIDE` or a `Domain.poll` flag is pending.
+#[inline]
+unsafe fn finish_thunk_fuel(ctx: &KernelVmCtx, holder: &KernelBridgeHolder, fuel: &mut FuelCell) {
+    let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+    if flags != 0 || (fuel.metered && fuel.remaining > SAFEPOINT_POLL_STRIDE) {
+        holder.clamp_fuel(fuel, flags != 0);
+    }
 }
 
 /// Invoke an async upcall handler (`void handler(int)` = `(i64 alt_data_sp, i32 arg) -> ()`)
@@ -3539,6 +3674,14 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         bridge_of(ctx).on_upcall_finished();
         return;
     }
+    let holder = holder_of(ctx);
+    // Clamp into `holder.banked_fuel` (which lives above any `setjmp` frame on the stack, so a
+    // `longjmp` out of the signal handler never loses banked fuel). Preserve pending `domain_poll`
+    // flags so queued nested upcalls still fire at the handler's first safepoint.
+    if !ctx.fuel.is_null() {
+        let poll_pending = (*ctx.domain_poll).load(Ordering::Acquire) != 0;
+        holder.clamp_fuel(&mut *ctx.fuel, poll_pending);
+    }
     let saved_got = (*vmctx).got;
     (*vmctx).got = entry.got;
     ctx.upcall_depth.fetch_add(1, Ordering::Relaxed);
@@ -3560,30 +3703,59 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
     // Normal return (did not longjmp): restore GOT, pop upcall depth, notify personality.
     (*vmctx).got = saved_got;
     (*vmctx).upcall_depth.fetch_sub(1, Ordering::Relaxed);
+    if !ctx.fuel.is_null() {
+        holder_of(&*vmctx).unbank_for_bridge(&mut *(*vmctx).fuel);
+    }
     bridge_of(&*vmctx).on_upcall_finished();
 }
 
-unsafe extern "C" fn krt_on_poll(vmctx: *mut KernelVmCtx, flags: u64) {
+/// Cold unified safepoint slow path (`CallConv::PreserveAll` trampoline target `"krt_fuel_refill"`,
+/// #3285): invoked whenever register-cached `fuel_rem` underflows (at most every
+/// `SAFEPOINT_POLL_STRIDE` safepoints, or immediately on entry/host-call when `Domain.poll != 0`).
+/// Polls `Domain.poll` first (kill/freeze/pause/upcall take precedence over `OutOfFuel`), then
+/// charges the tripping safepoint (refilling from `banked_fuel` or `bridge.on_fuel_refill`).
+unsafe extern "C" fn krt_safepoint_slow(vmctx: *mut KernelVmCtx) {
     let ctx = &*vmctx;
+    let holder = holder_of(ctx);
     let fuel = &mut *ctx.fuel;
-    let depth = ctx.upcall_depth.load(Ordering::Relaxed);
-    match bridge_of(ctx).on_poll(flags, depth, fuel) {
-        Ok(None) => {}
-        Ok(Some((func_idx, arg, alt_data_sp))) => {
-            invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
-        }
-        Err(t) => {
-            ctx.raise_trap(t);
-        }
-    }
-}
+    holder.unbank_for_bridge(fuel);
 
-unsafe extern "C" fn krt_fuel_refill(vmctx: *mut KernelVmCtx) {
-    let ctx = &*vmctx;
-    let fuel = &mut *ctx.fuel;
-    if let Err(t) = bridge_of(ctx).on_fuel_refill(fuel) {
-        ctx.raise_trap(t);
+    let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+    if flags != 0 {
+        let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+        match holder.bridge.on_poll(flags, depth, fuel) {
+            Ok(None) => {}
+            Ok(Some((func_idx, arg, alt_data_sp))) => {
+                invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
+                if ctx.trap_code.load(Ordering::Relaxed) != 0 {
+                    return;
+                }
+            }
+            Err(t) => {
+                ctx.raise_trap(t);
+                return;
+            }
+        }
     }
+
+    if !fuel.metered {
+        let poll_pending = (*ctx.domain_poll).load(Ordering::Acquire) != 0;
+        fuel.remaining = if poll_pending {
+            0
+        } else {
+            SAFEPOINT_POLL_STRIDE - 1
+        };
+        return;
+    }
+
+    if fuel.remaining > 0 {
+        fuel.remaining -= 1;
+    } else if let Err(t) = holder.bridge.on_fuel_refill(fuel) {
+        ctx.raise_trap(t);
+        return;
+    }
+    let poll_pending = (*ctx.domain_poll).load(Ordering::Acquire) != 0;
+    holder.clamp_fuel(fuel, poll_pending);
 }
 
 unsafe extern "C" fn krt_futex_wait(
@@ -3594,9 +3766,17 @@ unsafe extern "C" fn krt_futex_wait(
     timeout_ns: i64,
 ) -> i32 {
     let ctx = &*vmctx;
+    let holder = holder_of(ctx);
     let fuel = &mut *ctx.fuel;
-    match bridge_of(ctx).futex_wait(addr, expected, width64 != 0, timeout_ns, fuel) {
-        Ok(rc) => rc,
+    holder.unbank_for_bridge(fuel);
+    match holder
+        .bridge
+        .futex_wait(addr, expected, width64 != 0, timeout_ns, fuel)
+    {
+        Ok(rc) => {
+            finish_thunk_fuel(ctx, holder, fuel);
+            rc
+        }
         Err(t) => {
             ctx.raise_trap(t);
             0
@@ -3622,11 +3802,19 @@ unsafe extern "C" fn krt_thread_spawn(
     arg1: i64,
 ) -> i32 {
     let ctx = &*vmctx;
+    let holder = holder_of(ctx);
     let unit_id = (target >> 32) as u32;
     let func_idx = target as u32;
     let fuel = &mut *ctx.fuel;
-    match bridge_of(ctx).thread_spawn(unit_id, func_idx, arg0, arg1, fuel) {
-        Ok(h) => h,
+    holder.unbank_for_bridge(fuel);
+    match holder
+        .bridge
+        .thread_spawn(unit_id, func_idx, arg0, arg1, fuel)
+    {
+        Ok(h) => {
+            finish_thunk_fuel(ctx, holder, fuel);
+            h
+        }
         Err(t) => {
             ctx.raise_trap(t);
             0
@@ -3640,9 +3828,12 @@ unsafe extern "C" fn krt_thread_join(
     out_val: *mut i64,
 ) -> i64 {
     let ctx = &*vmctx;
+    let holder = holder_of(ctx);
     let fuel = &mut *ctx.fuel;
-    match bridge_of(ctx).thread_join(handle, fuel) {
+    holder.unbank_for_bridge(fuel);
+    match holder.bridge.thread_join(handle, fuel) {
         Ok((st, val)) => {
+            finish_thunk_fuel(ctx, holder, fuel);
             *out_val = val;
             st
         }
@@ -3673,10 +3864,16 @@ unsafe extern "C" fn krt_fiber_resume(
     out_val: *mut i64,
 ) -> i32 {
     let ctx = &*vmctx;
+    let holder = holder_of(ctx);
     let fuel = &mut *ctx.fuel;
+    holder.unbank_for_bridge(fuel);
     let tls = &mut *ctx.carrier_tls;
-    match bridge_of(ctx).fiber_resume(handle, val, block != 0, fuel, tls) {
+    match holder
+        .bridge
+        .fiber_resume(handle, val, block != 0, fuel, tls)
+    {
         Ok((st, rv)) => {
+            finish_thunk_fuel(ctx, holder, fuel);
             *out_val = rv;
             st
         }
@@ -3690,8 +3887,17 @@ unsafe extern "C" fn krt_fiber_resume(
 
 unsafe extern "C" fn krt_fiber_suspend(vmctx: *mut KernelVmCtx, val: i64) -> i64 {
     let ctx = &*vmctx;
-    match bridge_of(ctx).fiber_suspend(val) {
-        Ok(rv) => rv,
+    let holder = holder_of(ctx);
+    if !ctx.fuel.is_null() {
+        holder.unbank_for_bridge(&mut *ctx.fuel);
+    }
+    match holder.bridge.fiber_suspend(val) {
+        Ok(rv) => {
+            if !ctx.fuel.is_null() {
+                finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
+            }
+            rv
+        }
         Err(t) => {
             ctx.raise_trap(t);
             0
@@ -3745,33 +3951,36 @@ unsafe extern "C" fn krt_cap_call(
         core::slice::from_raw_parts_mut(buf, nresults)
     };
     let mut fallback_tls = 0i64;
+    let holder = holder_of(ctx);
     loop {
         let outcome = {
             let fuel = &mut *ctx.fuel;
+            holder.unbank_for_bridge(fuel);
             let tls_ref = if ctx.carrier_tls.is_null() {
                 &mut fallback_tls
             } else {
                 &mut *ctx.carrier_tls
             };
             let depth = ctx.upcall_depth.load(Ordering::Relaxed);
-            bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel, tls_ref)
+            holder
+                .bridge
+                .cap_call(handle, type_id, op, args, res, depth, fuel, tls_ref)
         };
         match outcome {
             Ok(BridgeCapOutcome::Ready) => {
-                // #3121: deliver any synchronous self-raised signal armed by this host call before
-                // executing the next guest op (matching Engine::Bytecode and the oracle).
+                // #3121 / #3285: deliver any synchronous self-raised signal, kill, freeze, or pause
+                // armed by this host call before executing the next guest op.
                 let flags = (*ctx.domain_poll).load(Ordering::Acquire);
-                if (flags & temen_kernel::PollFlags::UPCALL) != 0 {
-                    let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+                if flags != 0 {
+                    run_poll_flags(vmctx, flags);
+                    if ctx.trap_code.load(Ordering::Relaxed) != 0 {
+                        break;
+                    }
+                    finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
+                } else {
                     let fuel = &mut *ctx.fuel;
-                    match bridge_of(ctx).on_poll(temen_kernel::PollFlags::UPCALL, depth, fuel) {
-                        Ok(Some((fi, arg, sp))) => {
-                            invoke_upcall(vmctx, fi, arg, sp);
-                        }
-                        Ok(None) => {}
-                        Err(trap) => {
-                            ctx.raise_trap(trap);
-                        }
+                    if fuel.remaining > SAFEPOINT_POLL_STRIDE {
+                        holder.clamp_fuel(fuel, false);
                     }
                 }
                 break;
@@ -3812,6 +4021,7 @@ unsafe extern "C" fn krt_cap_call(
                     saved_setjmp,
                     saved_got,
                 };
+                finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
                 let unit_args = &args[args_offset..];
                 let f: unsafe extern "C" fn(
                     *const i64,
@@ -3842,6 +4052,7 @@ unsafe extern "C" fn krt_cap_call(
                 if !res.is_empty() {
                     res[0] = temen_ir::errno::EINTR;
                 }
+                finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
                 break;
             }
             Err(t) => {
@@ -3854,9 +4065,14 @@ unsafe extern "C" fn krt_cap_call(
 
 unsafe extern "C" fn krt_page_miss(vmctx: *mut KernelVmCtx, off: u64, len: u64, flags: u64) {
     let ctx = &*vmctx;
-    if let Err(t) = bridge_of(ctx).demand_page_miss(off, len, flags) {
+    let holder = holder_of(ctx);
+    let fuel = &mut *ctx.fuel;
+    holder.unbank_for_bridge(fuel);
+    if let Err(t) = holder.bridge.demand_page_miss(off, len, flags) {
         ctx.raise_trap(t);
+        return;
     }
+    finish_thunk_fuel(ctx, holder, fuel);
 }
 
 unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, len: u64) {
@@ -4215,7 +4431,6 @@ fn func_sig(m: &IrModule, ty: u32) -> Result<&FuncType, KernelCompileError> {
 }
 
 struct HostThunks {
-    on_poll: FuncId,
     fuel_refill: FuncId,
     futex_wait: FuncId,
     futex_notify: FuncId,
@@ -4240,7 +4455,6 @@ struct HostThunks {
 }
 
 struct LocalThunks {
-    on_poll: FuncRef,
     fuel_refill: FuncRef,
     futex_wait: FuncRef,
     futex_notify: FuncRef,
@@ -4358,33 +4572,36 @@ pub fn compile_kernel_unit(
 
 /// Single signature table for every `krt_*` host thunk, shared by `compile_kernel_unit_inner` and
 /// `CodeDir` `EmittedCode::{fits_with, replay_with}` (INVARIANTS #15).
+///
+/// The cold unified safepoint thunk (`krt_fuel_refill` -> [`krt_safepoint_slow`]) uses
+/// `CallConv::PreserveAll` via a single process-global trampoline ([`safepoint_trampoline`]) so
+/// loop-live XMM/GP registers are never clobbered or forced into callee-saved prologues (#3285).
 fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
-    let (params, rets): (&[Type], &[Type]) = match name {
-        "krt_on_poll" => (&[I64, I64], &[]),
-        "krt_fuel_refill" => (&[I64], &[]),
-        "krt_futex_wait" => (&[I64, I64, I64, I32, I64], &[I32]),
-        "krt_futex_notify" => (&[I64, I64, I32], &[I32]),
-        "krt_thread_spawn" => (&[I64, I64, I64, I64], &[I32]),
-        "krt_thread_join" => (&[I64, I32, I64], &[I64]),
-        "krt_fiber_new" => (&[I64, I32, I64], &[I64]),
-        "krt_fiber_resume" => (&[I64, I64, I64, I32, I64], &[I32]),
-        "krt_fiber_suspend" => (&[I64, I64], &[I64]),
-        "krt_cap_call" => (&[I64, I64, I32, I32, I32, I64], &[]),
-        "krt_mem_copy" => (&[I64, I64, I64, I64], &[]),
-        "krt_mem_fill" => (&[I64, I64, I32, I64], &[]),
-        "krt_page_miss" => (&[I64, I64, I64, I64], &[]),
+    let (cc, params, rets): (CallConv, &[Type], &[Type]) = match name {
+        "krt_fuel_refill" => (CallConv::PreserveAll, &[I64], &[]),
+        "krt_futex_wait" => (c_cc, &[I64, I64, I64, I32, I64], &[I32]),
+        "krt_futex_notify" => (c_cc, &[I64, I64, I32], &[I32]),
+        "krt_thread_spawn" => (c_cc, &[I64, I64, I64, I64], &[I32]),
+        "krt_thread_join" => (c_cc, &[I64, I32, I64], &[I64]),
+        "krt_fiber_new" => (c_cc, &[I64, I32, I64], &[I64]),
+        "krt_fiber_resume" => (c_cc, &[I64, I64, I64, I32, I64], &[I32]),
+        "krt_fiber_suspend" => (c_cc, &[I64, I64], &[I64]),
+        "krt_cap_call" => (c_cc, &[I64, I64, I32, I32, I32, I64], &[]),
+        "krt_mem_copy" => (c_cc, &[I64, I64, I64, I64], &[]),
+        "krt_mem_fill" => (c_cc, &[I64, I64, I32, I64], &[]),
+        "krt_page_miss" => (c_cc, &[I64, I64, I64, I64], &[]),
         #[cfg(setjmp_rt)]
-        "krt_setjmp_slot" => (&[I64, I64, I64], &[I64]),
+        "krt_setjmp_slot" => (c_cc, &[I64, I64, I64], &[I64]),
         #[cfg(setjmp_rt)]
-        "krt_setjmp_leave" => (&[I64, I64], &[]),
+        "krt_setjmp_leave" => (c_cc, &[I64, I64], &[]),
         #[cfg(setjmp_rt)]
-        "krt_longjmp" => (&[I64, I64, I64, I32], &[]),
+        "krt_longjmp" => (c_cc, &[I64, I64, I64, I32], &[]),
         #[cfg(setjmp_rt)]
-        "krt_libc_setjmp" => (&[I64], &[I32]),
-        "krt_trap_capture" => (&[I64], &[]),
+        "krt_libc_setjmp" => (c_cc, &[I64], &[I32]),
+        "krt_trap_capture" => (c_cc, &[I64], &[]),
         _ => return None,
     };
-    let mut sig = Signature::new(c_cc);
+    let mut sig = Signature::new(cc);
     for &p in params {
         sig.params.push(AbiParam::new(p));
     }
@@ -4392,6 +4609,84 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
         sig.returns.push(AbiParam::new(r));
     }
     Some(sig)
+}
+
+/// Process-global `CallConv::PreserveAll` trampoline wrapping [`krt_safepoint_slow`].
+/// Keeps JIT code free of caller-saved XMM/GP clobbers at every IR safepoint while forwarding to
+/// the normal `extern "C"` Rust thunk. Validated via `validate::define_checked`.
+struct OwnedSafepointTrampoline {
+    _jit: crate::code_ranges::NewModule,
+    ptr: *const u8,
+}
+
+// SAFETY: `_jit` holds finalized immutable machine code for `'static`; `ptr` points into `_jit`
+// and remains valid for the life of the process.
+unsafe impl Send for OwnedSafepointTrampoline {}
+unsafe impl Sync for OwnedSafepointTrampoline {}
+
+fn safepoint_trampoline() -> Result<*const u8, KernelCompileError> {
+    static TRAMPOLINE: std::sync::OnceLock<OwnedSafepointTrampoline> = std::sync::OnceLock::new();
+    if let Some(t) = TRAMPOLINE.get() {
+        return Ok(t.ptr);
+    }
+    let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    builder.symbol("krt_safepoint_slow_c", krt_safepoint_slow as *const u8);
+    let mut jit = crate::code_ranges::arena_module(builder)
+        .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let c_cc = jit.isa().default_call_conv();
+    let backend = |e: cranelift_module::ModuleError| KernelCompileError::Backend(e.to_string());
+    let map_jit_err = |e: crate::JitError| match e {
+        crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
+        crate::JitError::Backend(msg) => KernelCompileError::Backend(msg),
+        other => KernelCompileError::Backend(format!("{other:?}")),
+    };
+
+    let mut c_sig = Signature::new(c_cc);
+    c_sig.params.push(AbiParam::new(I64));
+    let c_id = jit
+        .declare_function("krt_safepoint_slow_c", Linkage::Import, &c_sig)
+        .map_err(backend)?;
+
+    let mut pa_sig = Signature::new(CallConv::PreserveAll);
+    pa_sig.params.push(AbiParam::new(I64));
+    let pa_id = jit
+        .declare_function("krt_safepoint_preserve_all", Linkage::Local, &pa_sig)
+        .map_err(backend)?;
+
+    let contracts = kernel_callee_contracts(&jit);
+    let callee = |id: u32| contracts.get(id as usize).copied().flatten();
+    let mut ctx = jit.make_context();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    ctx.func.signature = pa_sig;
+    let target = jit.declare_func_in_func(c_id, &mut ctx.func);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let args: Vec<Value> = b.block_params(entry).to_vec();
+        b.ins().call(target, &args);
+        b.ins().return_(&[]);
+        b.finalize();
+    }
+    let checked = crate::validate::compile_verified(
+        jit.isa(),
+        &mut ctx,
+        pa_id,
+        crate::validate::Entry::Host,
+        &callee,
+        None,
+    )
+    .map_err(map_jit_err)?;
+    crate::validate::define_checked(&mut jit, pa_id, &checked).map_err(map_jit_err)?;
+
+    jit.finalize_definitions().map_err(backend)?;
+    let ptr = jit.get_finalized_function(pa_id);
+    let built = OwnedSafepointTrampoline { _jit: jit, ptr };
+    let t = TRAMPOLINE.get_or_init(|| built);
+    Ok(t.ptr)
 }
 
 struct PicLowerInfo {
@@ -4442,13 +4737,13 @@ fn compile_kernel_unit_inner(
     pic_unit: Option<&temen_ir::LinkUnit>,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let fuel_refill_tramp = safepoint_trampoline()?;
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     for (name, ptr) in crate::libcalls() {
         builder.symbol(name, ptr);
     }
-    builder.symbol("krt_on_poll", krt_on_poll as *const u8);
-    builder.symbol("krt_fuel_refill", krt_fuel_refill as *const u8);
+    builder.symbol("krt_fuel_refill", fuel_refill_tramp);
     builder.symbol("krt_futex_wait", krt_futex_wait as *const u8);
     builder.symbol("krt_futex_notify", krt_futex_notify as *const u8);
     builder.symbol("krt_thread_spawn", krt_thread_spawn as *const u8);
@@ -4491,7 +4786,6 @@ fn compile_kernel_unit_inner(
     };
 
     let host = HostThunks {
-        on_poll: decl_host(&mut jit, "krt_on_poll")?,
         fuel_refill: decl_host(&mut jit, "krt_fuel_refill")?,
         futex_wait: decl_host(&mut jit, "krt_futex_wait")?,
         futex_notify: decl_host(&mut jit, "krt_futex_notify")?,
@@ -4591,9 +4885,15 @@ fn compile_kernel_unit_inner(
     } else {
         Vec::new()
     };
+    let min_reserved = if unit_id == 0 && pic_unit.is_none() {
+        baked_reserved
+    } else {
+        0
+    };
     let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
         mask: baked_reserved.saturating_sub(1),
         guard_offset: baked_reserved.max(mem::page_size() as u64),
+        min_reserved,
         pages: demand_pages,
     });
     let guest = crate::validate::Guest {
@@ -4660,7 +4960,11 @@ fn compile_kernel_unit_inner(
     let mut fb_ctx = FunctionBuilderContext::new();
 
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
-        if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() || var_labels.is_some()
+        if unit_id != 0
+            || pic_unit.is_some()
+            || ref_func_slots.is_some()
+            || srcloc_map.is_some()
+            || var_labels.is_some()
         {
             return None;
         }
@@ -4725,7 +5029,6 @@ fn compile_kernel_unit_inner(
                 }
 
                 let local_thunks = LocalThunks {
-                    on_poll: declare_func_in_func_ro(decls, host.on_poll, &mut ctx.func),
                     fuel_refill: declare_func_in_func_ro(decls, host.fuel_refill, &mut ctx.func),
                     futex_wait: declare_func_in_func_ro(decls, host.futex_wait, &mut ctx.func),
                     futex_notify: declare_func_in_func_ro(decls, host.futex_notify, &mut ctx.func),
@@ -4764,6 +5067,7 @@ fn compile_kernel_unit_inner(
                     &local_thunks,
                     bound_mode,
                     baked_reserved,
+                    min_reserved,
                     demand_pages,
                     unit_id,
                     ref_func_slots,
@@ -5176,6 +5480,7 @@ fn compile_kernel_unit_inner(
             trampolines,
             func_arities,
             memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
+            min_reserved,
             shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
             durable_instrumented,
             initial_data,
@@ -5225,7 +5530,7 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
             if let (Some(c), Some(name)) = (c.as_mut(), decl.name.as_deref()) {
                 c.args = match name {
                     n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
-                    "krt_on_poll" | "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
+                    "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
                     | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
                     | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => &[ArgTag::Vmctx],
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
@@ -5420,17 +5725,27 @@ struct LowerCtx<'a> {
     thunks: &'a LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    /// Guaranteed minimum runtime reservation (`1 << size_log2` for non-PIC base modules, `0` for
+    /// PIC libraries and guest-JIT units). Enforced fail-closed at entry; bounds `in_window`
+    /// elision and D74 `CheckedBases` guard reach under `DynamicVmCtx` (#3285).
+    min_reserved: u64,
     unit_id: u32,
     ref_func_slots: Option<&'a [u32]>,
     vmctx: Variable,
     sret: Option<Variable>,
     results: &'a [ValType],
-    mem_base: Variable,
+    mem_base: Option<Variable>,
+    mem_reserved: Option<Variable>,
     mem_guard: Variable,
     /// Precomputed loop-invariant `usub_sat(mem_reserved, need - 1)` values in `entry_setup` for
     /// `BoundMode::DynamicVmCtx`, keyed by `need = width + offset`.
     dyn_limits: std::collections::HashMap<u64, Variable>,
-    poll_ptr: Variable,
+    /// Entry-loaded `vmctx.fuel` pointer (`*mut FuelCell`), reloaded after calls/slow-paths that
+    /// may migrate this fiber across carriers.
+    fuel_ptr: Variable,
+    /// Register-cached `FuelCell.remaining`, decremented inline at IR safepoints and flushed back
+    /// to `*fuel_ptr` before exits, calls, traps, and safepoint slow paths (#3285).
+    fuel_rem: Variable,
     /// Shared per-function `[i64; MAX_CAP_ARGS]` marshalling buffer for `krt_cap_call`.
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
     /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_var))`.
@@ -5504,6 +5819,7 @@ fn lower_func(
     thunks: &LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    min_reserved: u64,
     demand_pages: u64,
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
@@ -5535,8 +5851,9 @@ fn lower_func(
             .collect::<Result<_, _>>()?
     };
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.types, m.memory.is_some());
-    let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx {
-        collect_mem_needs(f)
+    let (has_mem, raw_mem_needs) = collect_mem_needs(f);
+    let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
+        (true, raw_mem_needs)
     } else {
         (false, Vec::new())
     };
@@ -5544,10 +5861,12 @@ fn lower_func(
     let mut b = FunctionBuilder::new(clif_func, fb_ctx);
     let vmctx_var = b.declare_var(I64);
     let sret_var = sret.then(|| b.declare_var(I64));
-    let mem_base_var = b.declare_var(I64);
+    let mem_base_var = has_mem.then(|| b.declare_var(I64));
+    let mem_reserved_var = has_dyn_mem.then(|| b.declare_var(I64));
     let mem_guard_var = b.declare_var(I64);
-    let poll_ptr_var = b.declare_var(I64);
-    let demand_page_var = (demand_pages > 0).then(|| b.declare_var(I64));
+    let fuel_ptr_var = b.declare_var(I64);
+    let fuel_rem_var = b.declare_var(I64);
+    let demand_page_var = (demand_pages > 0 && has_mem).then(|| b.declare_var(I64));
     let fp_var = uses_setjmp.then(|| b.declare_var(I64));
     let got_var = pic.is_some().then(|| b.declare_var(I64));
 
@@ -5567,8 +5886,8 @@ fn lower_func(
     b.append_block_param(trap_blk, I64);
     let unwind_blk = b.create_block();
 
-    // Entry setup block: load vmctx, check stack limit before any host call, then load mem_base,
-    // mem_reserved, mem_guard, poll_ptr, and hoist each distinct `DynamicVmCtx` exclusive limit.
+    // Entry setup block: load vmctx, check stack limit before any host call, then load poll_ptr,
+    // fuel_ptr/fuel_rem, mem_base (when used), and hoist each distinct `DynamicVmCtx` limit.
     b.switch_to_block(entry_setup);
     b.seal_block(entry_setup);
     let entry_params: Vec<Value> = b.block_params(entry_setup).to_vec();
@@ -5601,14 +5920,19 @@ fn lower_func(
         b.switch_to_block(stack_ok);
     }
 
-    let poll_ptr = b
-        .ins()
-        .load(I64, MemFlags::trusted(), vmctx_val, OFF_DOMAIN_POLL);
-    b.def_var(poll_ptr_var, poll_ptr);
-    let mem_base = b
-        .ins()
-        .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_BASE);
-    b.def_var(mem_base_var, mem_base);
+    let fuel_ptr = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_FUEL);
+    let fuel_rem = b.ins().load(I64, MemFlags::trusted(), fuel_ptr, 0);
+    b.def_var(fuel_ptr_var, fuel_ptr);
+    b.def_var(fuel_rem_var, fuel_rem);
+    if let Some(mv) = mem_base_var {
+        let mem_base = b.ins().load(
+            I64,
+            MemFlags::trusted().with_readonly(),
+            vmctx_val,
+            OFF_MEM_BASE,
+        );
+        b.def_var(mv, mem_base);
+    }
     if let Some(gv) = got_var {
         let got_ptr = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_GOT);
         b.def_var(gv, got_ptr);
@@ -5625,10 +5949,17 @@ fn lower_func(
     });
 
     let mut dyn_limits = std::collections::HashMap::with_capacity(mem_needs.len());
-    if has_dyn_mem {
-        let mem_reserved = b
-            .ins()
-            .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_RESERVED);
+    if let Some(mr_var) = mem_reserved_var {
+        // Marked `readonly` so Cranelift DCE eliminates `OFF_MEM_RESERVED`, `umax`, and any
+        // `usub_sat` limit that goes unused when all accesses are elided via `in_window` or
+        // handled via `CheckedBases`.
+        let mem_reserved = b.ins().load(
+            I64,
+            MemFlags::trusted().with_readonly(),
+            vmctx_val,
+            OFF_MEM_RESERVED,
+        );
+        b.def_var(mr_var, mem_reserved);
         // Both `mem_reserved` and `page_size` are powers of two, so the trailing `PROT_NONE` guard
         // offset `round_up(mem_reserved, page_size)` equals `umax(mem_reserved, page_size)`.
         let page_v = b.ins().iconst(I64, mem::page_size() as i64);
@@ -5663,15 +5994,18 @@ fn lower_func(
         thunks,
         bound_mode,
         baked_reserved,
+        min_reserved,
         unit_id,
         ref_func_slots,
         vmctx: vmctx_var,
         sret: sret_var,
         results: &f.results,
         mem_base: mem_base_var,
+        mem_reserved: mem_reserved_var,
         mem_guard: mem_guard_var,
         dyn_limits,
-        poll_ptr: poll_ptr_var,
+        fuel_ptr: fuel_ptr_var,
+        fuel_rem: fuel_rem_var,
         cap_buf: core::cell::Cell::new(None),
         demand_page,
         setjmp_leave: has_setjmp,
@@ -5704,19 +6038,24 @@ fn lower_func(
         block_vars.push(vars);
     }
 
+    let mut checked = CheckedBases::new(&lctx, uses_setjmp, f.blocks.len());
     for (bi, blk) in f.blocks.iter().enumerate() {
         b.switch_to_block(clif_blocks[bi]);
+        checked.enter(bi, blk.parent as usize);
         let params: Vec<Value> = b.block_params(clif_blocks[bi]).to_vec();
         let mut vals: Vec<Value> = Vec::with_capacity(val_types[bi].len());
+        let mut ubs: Vec<u64> = Vec::with_capacity(val_types[bi].len());
         for (i, &pv) in params.iter().enumerate() {
             b.def_var(block_vars[bi][i], pv);
             vals.push(pv);
+            ubs.push(temen_ir::bounds::UB_TOP);
         }
         for (j, &(anc_blk, anc_val)) in blk.captures.iter().enumerate() {
             let cv = b.use_var(block_vars[anc_blk as usize][anc_val as usize]);
             let slot = params.len() + j;
             b.def_var(block_vars[bi][slot], cv);
             vals.push(cv);
+            ubs.push(temen_ir::bounds::UB_TOP);
         }
 
         let mut next_slot = vals.len();
@@ -5727,17 +6066,50 @@ fn lower_func(
                 }
             }
             if let Inst::SetJmp { buf } = inst {
+                checked.forget();
                 let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vars)?;
                 b.def_var(block_vars[bi][next_slot], r);
                 vals.push(r);
+                ubs.push(temen_ir::bounds::UB_TOP);
                 next_slot += 1;
                 continue;
             }
-            let produced = lower_inst(&mut b, &lctx, inst, &vals)?;
-            for v in produced {
+            let produced = lower_inst(&mut b, &lctx, inst, &vals, &ubs, &mut checked)?;
+            if produced.len() == 1 {
+                let v = produced[0];
+                // Keep elision strictly within the bounds `validate::x86` can re-prove from
+                // emitted machine code: 32-bit x86 ALU writes zero-extend to `Bounded(2^32)`
+                // (`Eff::Wr32`), and bitwise `or`/`xor` are unmodeled for upper bounds.
+                let ub = match inst {
+                    Inst::ConstI32(_)
+                    | Inst::IntBin { ty: IntTy::I32, .. }
+                    | Inst::IntBinImm { ty: IntTy::I32, .. }
+                    | Inst::Convert {
+                        op: ConvOp::ExtendI32U | ConvOp::WrapI64,
+                        ..
+                    } => u64::from(u32::MAX),
+                    Inst::IntBin {
+                        op: BinOp::Or | BinOp::Xor,
+                        ..
+                    }
+                    | Inst::IntBinImm {
+                        op: BinOp::Or | BinOp::Xor,
+                        ..
+                    } => temen_ir::bounds::UB_TOP,
+                    _ => temen_ir::bounds::ub_of(inst, &ubs),
+                };
+                checked.note(v, inst, &vals);
                 b.def_var(block_vars[bi][next_slot], v);
                 vals.push(v);
+                ubs.push(ub);
                 next_slot += 1;
+            } else {
+                for v in produced {
+                    b.def_var(block_vars[bi][next_slot], v);
+                    vals.push(v);
+                    ubs.push(temen_ir::bounds::UB_TOP);
+                    next_slot += 1;
+                }
             }
         }
 
@@ -5752,11 +6124,15 @@ fn lower_func(
         }
 
         lower_term(&mut b, &lctx, bi as u32, &blk.term, &vals, &clif_blocks)?;
+        checked.leave(bi);
     }
 
-    // Trap block: record software trap code in vmctx.trap_code and return zeroed results.
+    // Trap block: flush register-cached fuel, record software trap code in vmctx.trap_code, and
+    // unwind. `unwind_blk` does not flush because callers jumping directly there via
+    // `emit_check_trap` already flushed before calling the trapping callee.
     b.switch_to_block(trap_blk);
     b.set_cold_block(trap_blk);
+    emit_fuel_flush(&mut b, &lctx);
     let code = b.block_params(trap_blk)[0];
     let vm = b.use_var(vmctx_var);
     b.ins().store(MemFlags::trusted(), code, vm, OFF_TRAP_CODE);
@@ -5886,8 +6262,15 @@ fn emit_setjmp(
         }
 
         // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
-        //    and `demand_page` table pointer).
-        let mut ctx_vars = vec![lctx.vmctx, lctx.mem_base, lctx.mem_guard, lctx.poll_ptr];
+        //    and `demand_page` table pointer). `fuel_ptr`/`fuel_rem` are flushed before `_setjmp`
+        //    and reloaded fresh after it returns (covering both initial return and `longjmp`).
+        let mut ctx_vars = vec![lctx.vmctx, lctx.mem_guard];
+        if let Some(mv) = lctx.mem_base {
+            ctx_vars.push(mv);
+        }
+        if let Some(mr) = lctx.mem_reserved {
+            ctx_vars.push(mr);
+        }
         if let Some(sv) = lctx.sret {
             ctx_vars.push(sv);
         }
@@ -5941,7 +6324,8 @@ fn emit_setjmp(
             k += 1;
         }
 
-        // 4. Allocate checkpoint slot and call libc `_setjmp` inline in this guest frame.
+        // 4. Flush register-cached fuel, allocate checkpoint slot, and call libc `_setjmp` inline.
+        emit_fuel_flush(b, lctx);
         let vm = b.use_var(lctx.vmctx);
         let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
         let c1 = b.ins().call(lctx.thunks.setjmp_slot, &[vm, fp, bufv]);
@@ -5969,6 +6353,7 @@ fn emit_setjmp(
         }
 
         emit_check_trap(b, lctx);
+        emit_fuel_reload(b, lctx);
         Ok(r)
     }
 }
@@ -5995,56 +6380,305 @@ fn emit_check_trap(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     b.switch_to_block(cont);
 }
 
+/// Like [`emit_check_trap`], marking the continuation block cold so Cranelift keeps the entire
+/// slow path (trap check + reload + jump back) out-of-line instead of splitting the hot loop
+/// with extra taken jumps (#3285).
+fn emit_check_trap_cold(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+    let vm = b.use_var(lctx.vmctx);
+    let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
+    let cont = b.create_block();
+    b.set_cold_block(cont);
+    b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
+    b.switch_to_block(cont);
+}
+
+/// Flush the register-cached `FuelCell.remaining` back to `*fuel_ptr`.
+#[inline]
+fn emit_fuel_flush(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+    let fp = b.use_var(lctx.fuel_ptr);
+    let rem = b.use_var(lctx.fuel_rem);
+    b.ins().store(MemFlags::trusted(), rem, fp, 0);
+}
+
+/// Reload `fuel_ptr` from `vmctx.fuel` and `fuel_rem` from `*fuel_ptr` after any call that may
+/// consume fuel, refill fuel, or migrate this fiber onto another carrier.
+#[inline]
+fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+    let vm = b.use_var(lctx.vmctx);
+    let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
+    let rem = b.ins().load(I64, MemFlags::trusted(), fp, 0);
+    b.def_var(lctx.fuel_ptr, fp);
+    b.def_var(lctx.fuel_rem, rem);
+}
+
 fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx) {
-    // 1. Poll shared `Domain.poll` word (read-only L1-shared on hot path).
-    let poll_ptr = b.use_var(lctx.poll_ptr);
-    let poll = b.ins().load(I64, MemFlags::trusted(), poll_ptr, 0);
-    let poll_slow = b.create_block();
-    let after_poll = b.create_block();
-    b.ins().brif(poll, poll_slow, &[], after_poll, &[]);
-
-    b.switch_to_block(poll_slow);
-    b.set_cold_block(poll_slow);
-    let vm = b.use_var(lctx.vmctx);
-    b.ins().call(lctx.thunks.on_poll, &[vm, poll]);
-    emit_check_trap(b, lctx);
-    b.ins().jump(after_poll, &[]);
-
-    // 2. Carrier-owned `FuelCell` check (Decision 30).
-    b.switch_to_block(after_poll);
-    let vm = b.use_var(lctx.vmctx);
-    let fuel_ptr = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
-    let rem = b.ins().load(I64, MemFlags::trusted(), fuel_ptr, 0);
-    let fuel_ok = b.create_block();
-    let fuel_slow = b.create_block();
-    let done = b.create_block();
-    b.ins().brif(rem, fuel_ok, &[], fuel_slow, &[]);
-
-    b.switch_to_block(fuel_ok);
+    // Fuel-strided safepoint (#3285): `add r, -1; js slow` (2 instructions, 1 branch, zero memory
+    // loads/stores on the hot path). Because `fuel_rem <= SAFEPOINT_POLL_STRIDE` (`<< i64::MAX`),
+    // `rem - 1 < 0` (signed) iff `rem == 0`. On underflow, the cold `PreserveAll`
+    // `krt_safepoint_slow` trampoline checks `Domain.poll` and refills fuel.
+    let rem = b.use_var(lctx.fuel_rem);
     let rem1 = b.ins().iadd_imm(rem, -1);
-    b.ins().store(MemFlags::trusted(), rem1, fuel_ptr, 0);
-    b.ins().jump(done, &[]);
+    b.def_var(lctx.fuel_rem, rem1);
+    let exhausted = b.ins().icmp_imm(IntCC::SignedLessThan, rem1, 0);
+    let slow = b.create_block();
+    let done = b.create_block();
+    b.set_cold_block(slow);
+    b.ins().brif(exhausted, slow, &[], done, &[]);
 
-    b.switch_to_block(fuel_slow);
-    b.set_cold_block(fuel_slow);
-    let vm2 = b.use_var(lctx.vmctx);
-    b.ins().call(lctx.thunks.fuel_refill, &[vm2]);
-    emit_check_trap(b, lctx);
+    b.switch_to_block(slow);
+    // `rem == 0`; store `0` so `krt_safepoint_slow` sees the exhausted cell.
+    let fp = b.use_var(lctx.fuel_ptr);
+    let zero = b.ins().iconst(I64, 0);
+    b.ins().store(MemFlags::trusted(), zero, fp, 0);
+    let vm = b.use_var(lctx.vmctx);
+    b.ins().call(lctx.thunks.fuel_refill, &[vm]);
+    emit_check_trap_cold(b, lctx);
+    emit_fuel_reload(b, lctx);
     b.ins().jump(done, &[]);
 
     b.switch_to_block(done);
 }
 
-/// Branchless spectre-guarded confinement lowering (supports both `BakedImmediate` and
-/// `DynamicVmCtx` for the Stage 1d VA reservation benchmark).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfineMode {
+    /// Bound-proof elision allowed, and non-elided accesses may share a D74 check point
+    /// (`Load`, `Store`).
+    ElideOrShare,
+    /// Bound-proof elision allowed; non-elided accesses emit an exact standalone check
+    /// (`V128Load`, `V128Store`, `Atomic*`).
+    ElideExact,
+}
+
+#[derive(Clone)]
+struct CheckPoint {
+    root: Value,
+    c: i128,
+    base: Value,
+}
+
+/// D74 check-point sharing (`#2147`, `#3285`): shares one branchless D63 confinement check across
+/// accesses derived from the same root pointer within `trailing_guard()` reach, for both
+/// `BoundMode::BakedImmediate` and `BoundMode::DynamicVmCtx` (when guaranteed `min_reserved` is a
+/// page-aligned multiple `>= page_size` so `mem_guard == mem_reserved` is followed directly by
+/// `trailing_guard()` bytes of `PROT_NONE`).
+struct CheckedBases {
+    reach: i128,
+    consts: std::collections::HashMap<Value, i64>,
+    roots: std::collections::HashMap<Value, (Value, i128)>,
+    points: Vec<CheckPoint>,
+    exits: Option<Vec<Vec<CheckPoint>>>,
+}
+
+impl CheckedBases {
+    fn new(lctx: &LowerCtx, uses_setjmp: bool, nblocks: usize) -> Self {
+        let page = mem::page_size() as u64;
+        let guaranteed = match lctx.bound_mode {
+            BoundMode::BakedImmediate => lctx.baked_reserved,
+            BoundMode::DynamicVmCtx => lctx.min_reserved,
+        };
+        let reach = if guaranteed >= page && guaranteed.is_multiple_of(page) {
+            i128::from(mem::trailing_guard() as u64)
+        } else {
+            0
+        };
+        CheckedBases {
+            reach,
+            consts: std::collections::HashMap::new(),
+            roots: std::collections::HashMap::new(),
+            points: Vec::new(),
+            exits: (!uses_setjmp).then(|| vec![Vec::new(); nblocks]),
+        }
+    }
+
+    fn enter(&mut self, block: usize, parent: usize) {
+        self.points = match &self.exits {
+            Some(exits) if parent < block => exits[parent].clone(),
+            _ => Vec::new(),
+        };
+    }
+
+    fn leave(&mut self, block: usize) {
+        let points = std::mem::take(&mut self.points);
+        if let Some(exits) = &mut self.exits {
+            exits[block] = points;
+        }
+    }
+
+    fn forget(&mut self) {
+        self.points.clear();
+    }
+
+    fn note(&mut self, v: Value, inst: &Inst, vals: &[Value]) {
+        if self.reach == 0 {
+            return;
+        }
+        let val = |i: u32| vals.get(i as usize).copied();
+        match *inst {
+            Inst::ConstI64(k) => {
+                self.consts.insert(v, k);
+            }
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a,
+                b,
+            } => {
+                let (Some(a), Some(b)) = (val(a), val(b)) else {
+                    return;
+                };
+                if let Some(&k) = self.consts.get(&b) {
+                    self.roots.insert(v, self.root_of(a, k));
+                } else if let Some(&k) = self.consts.get(&a) {
+                    self.roots.insert(v, self.root_of(b, k));
+                }
+            }
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a,
+                b,
+            } => {
+                let (Some(a), Some(b)) = (val(a), val(b)) else {
+                    return;
+                };
+                if let Some(&k) = self.consts.get(&b) {
+                    self.roots.insert(v, self.root_of(a, -i128::from(k)));
+                }
+            }
+            Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a,
+                imm,
+            } => {
+                if let Some(a) = val(a) {
+                    self.roots.insert(v, self.root_of(a, imm));
+                }
+            }
+            Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a,
+                imm,
+            } => {
+                if let Some(a) = val(a) {
+                    self.roots.insert(v, self.root_of(a, -i128::from(imm)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn root_of(&self, v: Value, k: impl Into<i128>) -> (Value, i128) {
+        let (root, c) = self.roots.get(&v).copied().unwrap_or((v, 0));
+        (root, c + k.into())
+    }
+
+    fn confine_shared(
+        &mut self,
+        b: &mut FunctionBuilder,
+        lctx: &LowerCtx,
+        addr: Value,
+        offset: u64,
+        width: u32,
+    ) -> Option<Value> {
+        let span = i128::from(offset) + i128::from(width);
+        if span > self.reach {
+            return None;
+        }
+        let (root, c) = self.root_of(addr, 0);
+        if let Some(p) = self.points.iter().find(|p| p.root == root) {
+            let d = c - p.c;
+            if d >= 0 && d + span <= self.reach {
+                let total = (d + i128::from(offset)) as i64;
+                return Some(if total == 0 {
+                    p.base
+                } else {
+                    b.ins().iadd_imm(p.base, total)
+                });
+            }
+        }
+        let (reserved, guard) = match lctx.bound_mode {
+            BoundMode::BakedImmediate => {
+                let r = b.ins().iconst(I64, lctx.baked_reserved as i64);
+                (r, r)
+            }
+            BoundMode::DynamicVmCtx => (
+                b.use_var(lctx.mem_reserved.expect("mem_reserved when has_dyn_mem")),
+                b.use_var(lctx.mem_guard),
+            ),
+        };
+        let oob = b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, addr, reserved);
+        let confined = b.ins().select_spectre_guard(oob, guard, addr);
+        let mem_base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
+        let base = b.ins().iadd(mem_base, confined);
+        let point = CheckPoint { root, c, base };
+        match self.points.iter_mut().find(|p| p.root == root) {
+            Some(p) => *p = point,
+            None => self.points.push(point),
+        }
+        Some(if offset == 0 {
+            base
+        } else {
+            b.ins().iadd_imm(base, offset as i64)
+        })
+    }
+}
+
+/// Single confinement gate (Invariant 2): `temen_ir::bounds::in_window` elision against the
+/// module's guaranteed reservation (`baked_reserved` or `min_reserved`), D74 `CheckedBases`
+/// check-point sharing, and branchless spectre-guarded `select_spectre_guard` fallback
+/// (supporting both `BakedImmediate` and `DynamicVmCtx`).
+#[allow(clippy::too_many_arguments)]
 fn emit_confine(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
-    addr: Value,
+    checked: &mut CheckedBases,
+    ubs: &[u64],
+    vals: &[Value],
+    addr_idx: ValIdx,
     offset: u64,
     width: u32,
+    mode: ConfineMode,
 ) -> Value {
-    let base = b.use_var(lctx.mem_base);
+    debug_assert_eq!(ubs.len(), vals.len(), "ubs/vals lockstep");
+    let addr = vals[addr_idx as usize];
+    let base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
+
+    // 1. D36-D38 `in_window` elision: drop bounds check when data-dependency upper bound proves
+    //    `[addr + offset, addr + offset + width) ⊆ [0, guaranteed)`. `min_reserved == 0` for PIC
+    //    libraries and guest-JIT units, so they never elide.
+    let elide_limit = match lctx.bound_mode {
+        BoundMode::BakedImmediate => lctx.baked_reserved,
+        BoundMode::DynamicVmCtx => lctx.min_reserved,
+    };
+    if elide_limit > 0
+        && temen_ir::bounds::in_window(
+            temen_ir::bounds::ub_at(ubs, addr_idx),
+            offset,
+            width,
+            elide_limit,
+        )
+    {
+        let eff = if offset == 0 {
+            addr
+        } else {
+            let off = b.ins().iconst(I64, offset as i64);
+            b.ins().iadd(addr, off)
+        };
+        return b.ins().iadd(base, eff);
+    }
+
+    // 2. D74 `CheckedBases` check-point reuse when guaranteed reservation is page-aligned.
+    if mode == ConfineMode::ElideOrShare {
+        if let Some(ptr) = checked.confine_shared(b, lctx, addr, offset, width) {
+            return ptr;
+        }
+    }
+
+    // 3. Exact standalone branchless spectre-guarded confinement.
     let Some(need) = (width as u64).checked_add(offset) else {
         let guard = match lctx.bound_mode {
             BoundMode::BakedImmediate => {
@@ -6126,7 +6760,7 @@ fn emit_kernel_page_check(
     let Some((pages, shift, table_var)) = lctx.demand_page else {
         return;
     };
-    let base = b.use_var(lctx.mem_base);
+    let base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
     let off = b.ins().isub(phys, base);
     let check = b.create_block();
     let miss = b.create_block();
@@ -6158,6 +6792,7 @@ fn emit_kernel_page_check(
 
     b.set_cold_block(miss);
     b.switch_to_block(miss);
+    emit_fuel_flush(b, lctx);
     let vm = b.use_var(lctx.vmctx);
     let len_v = b.ins().iconst(I64, i64::from(len));
     let flags_v = b.ins().iconst(
@@ -6170,7 +6805,8 @@ fn emit_kernel_page_check(
     );
     b.ins()
         .call(lctx.thunks.page_miss, &[vm, off, len_v, flags_v]);
-    emit_check_trap(b, lctx);
+    emit_check_trap_cold(b, lctx);
+    emit_fuel_reload(b, lctx);
     b.ins().jump(done, &[]);
 
     b.switch_to_block(done);
@@ -6320,6 +6956,8 @@ fn lower_inst(
     lctx: &LowerCtx,
     inst: &Inst,
     vals: &[Value],
+    ubs: &[u64],
+    checked: &mut CheckedBases,
 ) -> Result<Vec<Value>, KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
     let out: Vec<Value> = match inst {
@@ -6599,7 +7237,17 @@ fn lower_inst(
         // ---- Linear memory ----
         Inst::Load { op, addr, offset } => {
             let (_, rty, width, signed) = op.info();
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideOrShare,
+            );
             emit_kernel_page_check(b, lctx, phys, width, false);
             let res = if matches!(rty, ValType::F32 | ValType::F64) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
@@ -6624,7 +7272,17 @@ fn lower_inst(
             offset,
         } => {
             let (_, vty, width) = op.info();
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideOrShare,
+            );
             emit_kernel_page_check(b, lctx, phys, width, true);
             if matches!(vty, ValType::F32 | ValType::F64) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
@@ -6640,17 +7298,21 @@ fn lower_inst(
             vec![]
         }
         Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_copy, &[vm, v(*dst), v(*src), v(*len)]);
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![]
         }
         Inst::MemFill { dst, val, len } => {
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_fill, &[vm, v(*dst), v(*val), v(*len)]);
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![]
         }
 
@@ -6658,7 +7320,17 @@ fn lower_inst(
         Inst::AtomicLoad { ty, addr, offset } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, width, false);
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b.ins().atomic_load(clif, mem_flags(), phys)]
@@ -6671,7 +7343,17 @@ fn lower_inst(
         } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, width, true);
             b.ins().atomic_store(mem_flags(), v(*value), phys);
             vec![]
@@ -6685,7 +7367,17 @@ fn lower_inst(
         } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, width, true);
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b
@@ -6701,7 +7393,17 @@ fn lower_inst(
         } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
-            let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                width,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, width, true);
             vec![b
                 .ins()
@@ -6721,6 +7423,7 @@ fn lower_inst(
         } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), 0, width);
+            emit_fuel_flush(b, lctx);
             let exp64 = if *ty == IntTy::I32 {
                 b.ins().uextend(I64, v(*expected))
             } else {
@@ -6734,17 +7437,20 @@ fn lower_inst(
             );
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![res]
         }
         Inst::MemoryNotify { addr, count } => {
             // Oracle `Mem::confine_for_notify` applies only reservation bounds (no alignment or
             // protection check), enforced in `krt_futex_notify`.
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let call = b
                 .ins()
                 .call(lctx.thunks.futex_notify, &[vm, v(*addr), v(*count)]);
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![res]
         }
         Inst::VcpuTlsGet => {
@@ -6761,6 +7467,7 @@ fn lower_inst(
 
         // ---- Threads & fibers ----
         Inst::ThreadSpawn { func, arg0, arg1 } => {
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let target_v = if let Some(gv) = lctx.got_var {
                 let got = b.use_var(gv);
@@ -6791,9 +7498,11 @@ fn lower_inst(
             );
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![res]
         }
         Inst::ThreadJoin { handle } => {
+            emit_fuel_flush(b, lctx);
             let slot =
                 b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
             let out_ptr = b.ins().stack_addr(I64, slot, 0);
@@ -6803,20 +7512,24 @@ fn lower_inst(
                 .call(lctx.thunks.thread_join, &[vm, v(*handle), out_ptr]);
             let status = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             let val = b.ins().stack_load(I64, slot, 0);
             vec![status, val]
         }
         Inst::ContNew { func, arg0 } => {
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let call = b
                 .ins()
                 .call(lctx.thunks.fiber_new, &[vm, v(*func), v(*arg0)]);
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![res]
         }
         Inst::ContResume { k, arg, block } => {
             emit_safepoint(b, lctx);
+            emit_fuel_flush(b, lctx);
             let slot =
                 b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
             let out_ptr = b.ins().stack_addr(I64, slot, 0);
@@ -6828,19 +7541,23 @@ fn lower_inst(
             );
             let status = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             let val = b.ins().stack_load(I64, slot, 0);
             vec![status, val]
         }
         Inst::Suspend { value } => {
+            emit_fuel_flush(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let call = b.ins().call(lctx.thunks.fiber_suspend, &[vm, v(*value)]);
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             vec![res]
         }
 
         // ---- Calls & capabilities ----
         Inst::Call { func, args } => {
+            emit_fuel_flush(b, lctx);
             let callee_results = &lctx.m.funcs[*func as usize].results;
             let sret = uses_sret(callee_results);
             let vm = b.use_var(lctx.vmctx);
@@ -6874,11 +7591,13 @@ fn lower_inst(
                 b.inst_results(call).to_vec()
             };
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             results
         }
         Inst::CallIndirect(c) => {
             let ft = func_sig(lctx.m, c.ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
+            emit_fuel_flush(b, lctx);
             let sret = uses_sret(&ft.results);
             let vm = b.use_var(lctx.vmctx);
             let saved_got = match lctx.got_var {
@@ -6917,6 +7636,7 @@ fn lower_inst(
                 b.inst_results(call).to_vec()
             };
             emit_check_trap(b, lctx);
+            emit_fuel_reload(b, lctx);
             results
         }
         Inst::CapCall(c) => {
@@ -6987,6 +7707,7 @@ fn lower_inst(
                 .import_op_sig(c.import, 0)
                 .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
+                emit_fuel_flush(b, lctx);
                 let &ci = pi
                     .call_sym_idx
                     .get(&c.import)
@@ -7035,6 +7756,7 @@ fn lower_inst(
                     b.inst_results(call).to_vec()
                 };
                 emit_check_trap(b, lctx);
+                emit_fuel_reload(b, lctx);
                 results
             } else {
                 let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
@@ -7224,11 +7946,13 @@ fn lower_inst(
             }
             #[cfg(setjmp_rt)]
             {
+                emit_fuel_flush(b, lctx);
                 let vm = b.use_var(lctx.vmctx);
                 let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
                 b.ins()
                     .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
                 emit_check_trap(b, lctx);
+                emit_fuel_reload(b, lctx);
                 vec![]
             }
         }
@@ -7239,7 +7963,17 @@ fn lower_inst(
             vec![b.ins().vconst(I8X16, c)]
         }
         Inst::V128Load { addr, offset, .. } => {
-            let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                16,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, 16, false);
             vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
         }
@@ -7249,7 +7983,17 @@ fn lower_inst(
             offset,
             ..
         } => {
-            let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            let phys = emit_confine(
+                b,
+                lctx,
+                checked,
+                ubs,
+                vals,
+                *addr,
+                *offset,
+                16,
+                ConfineMode::ElideExact,
+            );
             emit_kernel_page_check(b, lctx, phys, 16, true);
             b.ins().store(mem_flags(), v(*value), phys, 0);
             vec![]
@@ -7741,6 +8485,7 @@ fn emit_cap_call_val(
         let wide = widen_to_i64(b, pt, arg);
         b.ins().stack_store(wide, slot, (i * 8) as i32);
     }
+    emit_fuel_flush(b, lctx);
     let buf_ptr = b.ins().stack_addr(I64, slot, 0);
     let vm = b.use_var(lctx.vmctx);
     let tid = b.ins().iconst(I32, i64::from(type_id));
@@ -7751,6 +8496,7 @@ fn emit_cap_call_val(
         &[vm, buf_ptr, handle, tid, op, counts],
     );
     emit_check_trap(b, lctx);
+    emit_fuel_reload(b, lctx);
     let mut res = Vec::with_capacity(nresults);
     for (i, &rt) in result_tys.iter().enumerate() {
         let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
@@ -8022,6 +8768,7 @@ fn lower_term(
                 .jump(clif_blocks[default.0 as usize], &edge_args(&default.1));
         }
         Terminator::Return(rvals) => {
+            emit_fuel_flush(b, lctx);
             emit_setjmp_leave(b, lctx);
             if let Some(sv) = lctx.sret {
                 let ptr = b.use_var(sv);
@@ -8037,6 +8784,7 @@ fn lower_term(
             }
         }
         Terminator::ReturnCall { func, args } => {
+            emit_fuel_flush(b, lctx);
             emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let mut call_args =
@@ -8051,9 +8799,10 @@ fn lower_term(
             b.ins().return_call(lctx.local_funcs[func], &call_args);
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
-            emit_setjmp_leave(b, lctx);
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
+            emit_fuel_flush(b, lctx);
+            emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let saved_got = match lctx.got_var {
                 Some(gv) => b.use_var(gv),
@@ -8651,5 +9400,378 @@ block 0 (va: i64) {
         assert_eq!(out2, vec![10 + N as i64]);
 
         let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn min_reserved_fail_closed_memory_fault() {
+        let src = r#"
+memory 17
+func (i64) -> (i64) {
+block 0 (vi: i64) {
+  vm = i64.const 1023
+  vk = i64.and vi vm
+  vs = i64.const 8
+  vo = i64.mul vk vs
+  vb = i64.const 16384
+  vp = i64.add vo vb
+  v = i64.load vp
+  return v
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        assert_eq!(compiled.min_reserved, 1 << 17);
+
+        // Smaller runtime window (`1 << 16 < min_reserved`) must trap `MemoryFault` fail-closed
+        // before entering JIT code (protecting `in_window`-elided accesses).
+        let small = KernelMemory::try_new(16, &[]).expect("small mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[3],
+                &small,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge)
+            ),
+            Err(Trap::MemoryFault)
+        );
+
+        // Matching window succeeds.
+        let ok = KernelMemory::try_new(17, &[]).expect("ok mem");
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[3],
+                &ok,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge)
+            ),
+            Ok(vec![0])
+        );
+    }
+
+    #[test]
+    fn safepoint_preserve_all_and_fuel_strided_poll() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PollCountBridge {
+            polls: AtomicUsize,
+            refills: AtomicUsize,
+            kill_on_poll: bool,
+        }
+        impl KernelBridge for PollCountBridge {
+            fn on_poll(
+                &self,
+                _flags: u64,
+                _upcall_depth: u32,
+                _fuel: &mut FuelCell,
+            ) -> Result<Option<(u32, i64, u64)>, Trap> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                if self.kill_on_poll {
+                    Err(Trap::Killed)
+                } else {
+                    Ok(None)
+                }
+            }
+            fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
+                self.refills.fetch_add(1, Ordering::Relaxed);
+                fuel.remaining = 4096 - 1;
+                Ok(())
+            }
+            fn futex_wait(
+                &self,
+                _: u64,
+                _: i64,
+                _: bool,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_spawn(
+                &self,
+                _: u32,
+                _: u32,
+                _: i64,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_resume(
+                &self,
+                _: i64,
+                _: i64,
+                _: bool,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<(i32, i64), Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn cap_call(
+                &self,
+                _: i32,
+                _: u32,
+                _: u32,
+                _: &[i64],
+                _: &mut [i64],
+                _: u32,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<BridgeCapOutcome, Trap> {
+                Err(Trap::CapFault)
+            }
+        }
+
+        // Loop with live `v128` + `f64` + `i64` values crossing multiple `SAFEPOINT_POLL_STRIDE`
+        // boundaries to verify `CallConv::PreserveAll` preserves every XMM/GP register and
+        // `banked_fuel` accounting is exact.
+        let src = r#"
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  vf = f64.const 0.0
+  vv = v128.const 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  br 1 (vn, vz, vf, vv)
+}
+block 1 (vn: i64, vi: i64, vf: f64, vv: v128) {
+  vdone = i64.ge_s vi vn
+  br_if vdone 2 (vf, vv) 3 (vn, vi, vf, vv)
+}
+block 2 (vf: f64, vv: v128) {
+  vl0 = i32x4.extract_lane 0 vv
+  vl1 = i32x4.extract_lane 1 vv
+  vs = i32.add vl0 vl1
+  ve = i64.extend_i32_u vs
+  vfi = f64.convert_i64_s ve
+  vsum = f64.add vfi vf
+  vr = i64.trunc_f64_s vsum
+  return vr
+}
+block 3 (vn: i64, vi: i64, vf: f64, vv: v128) {
+  vinc = v128.const 1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0
+  vv1 = i32x4.add vv vinc
+  v1f = f64.const 1.0
+  vf1 = f64.add vf v1f
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  br 1 (vn, vi1, vf1, vv1)
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::empty();
+        let n: i64 = 40_000;
+        // Expected: lane0 = n, lane1 = 2*n, vf = n => total = 4*n.
+        let expected = 4 * n;
+
+        // 1. Metered with oversized single cell (> SAFEPOINT_POLL_STRIDE): exercises `banked_fuel`
+        //    across multiple `krt_safepoint_slow` calls with zero `on_fuel_refill` calls and
+        //    bit-exact remaining fuel (`budget - (n + 1)`).
+        let budget = 100_000u64;
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(budget);
+        let mut tls = 0i64;
+        let bridge = Arc::new(PollCountBridge {
+            polls: AtomicUsize::new(0),
+            refills: AtomicUsize::new(0),
+            kill_on_poll: false,
+        });
+        let out = compiled
+            .run_entry(
+                0,
+                &[n],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+            )
+            .expect("metered run");
+        assert_eq!(out, vec![expected]);
+        assert_eq!(fuel.remaining, budget - (n as u64 + 1));
+        assert_eq!(bridge.refills.load(Ordering::Relaxed), 0);
+
+        // 2. Unmetered across > 2 * SAFEPOINT_POLL_STRIDE iterations preserves XMM/GP + returns
+        //    `FuelCell::unlimited()` untouched.
+        let mut ufuel = FuelCell::unlimited();
+        let out_u = compiled
+            .run_entry(
+                0,
+                &[n],
+                &mem,
+                &poll,
+                &mut ufuel,
+                &mut tls,
+                Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+            )
+            .expect("unmetered run");
+        assert_eq!(out_u, vec![expected]);
+        assert_eq!(ufuel.remaining, u64::MAX);
+
+        // 3. Pre-set `domain_poll != 0` traps immediately at entry even with ample fuel.
+        poll.store(1, Ordering::Release);
+        let mut kfuel = FuelCell::metered(100_000);
+        let kill_bridge = Arc::new(PollCountBridge {
+            polls: AtomicUsize::new(0),
+            refills: AtomicUsize::new(0),
+            kill_on_poll: true,
+        });
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[10],
+                &mem,
+                &poll,
+                &mut kfuel,
+                &mut tls,
+                Arc::clone(&kill_bridge) as Arc<dyn KernelBridge>,
+            ),
+            Err(Trap::Killed)
+        );
+        assert_eq!(kill_bridge.polls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn hardware_fault_forfeits_unflushed_fuel_slice() {
+        // Burns 500 loop iterations in register-cached `fuel_rem`, then triggers a hardware
+        // `SIGSEGV` (`Trap::MemoryFault`). Fail-closed Invariant 3: the un-flushed slice must be
+        // forfeited (`fuel.remaining == 0`), never refunded as unburned fuel.
+        let src = r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  br 1 (vn, vz)
+}
+block 1 (vn: i64, vi: i64) {
+  vd = i64.ge_s vi vn
+  br_if vd 2 () 3 (vn, vi)
+}
+block 2 () {
+  vbad = i64.const 1048576
+  vx = i64.load vbad
+  return vx
+}
+block 3 (vn: i64, vi: i64) {
+  v1 = i64.const 1
+  vi1 = i64.add vi v1
+  br 1 (vn, vi1)
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[500],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge)
+            ),
+            Err(Trap::MemoryFault)
+        );
+        assert_eq!(
+            fuel.remaining, 0,
+            "hardware fault must forfeit un-flushed fuel slice (Invariant 3)"
+        );
+    }
+
+    #[test]
+    fn dynamic_vmctx_in_window_and_checked_bases_roundtrip() {
+        // Exercises both `in_window` elision (`(i & 255) * 8 + 16384`) and D74 `CheckedBases`
+        // sharing (`vp + 0`, `vp + 8`, `vp + 16`) under `BoundMode::DynamicVmCtx`, verifying both
+        // in-bounds results and out-of-bounds `Trap::MemoryFault`.
+        let src = r#"
+memory 16
+func (i64, i64) -> (i64) {
+block 0 (vp: i64, vi: i64) {
+  vm = i64.const 255
+  vk = i64.and vi vm
+  vs = i64.const 8
+  vo = i64.mul vk vs
+  vb = i64.const 16384
+  velide = i64.add vo vb
+  v10 = i64.const 10
+  i64.store velide v10
+  ve = i64.load velide
+  v20 = i64.const 20
+  v30 = i64.const 30
+  i64.store vp v20
+  vp8 = i64.add vp vs
+  i64.store vp8 v30
+  va = i64.load vp
+  vb2 = i64.load vp8
+  vs1 = i64.add ve va
+  vs2 = i64.add vs1 vb2
+  return vs2
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        // In-bounds: 10 + 20 + 30 = 60.
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[20_000, 7],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge)
+            ),
+            Ok(vec![60])
+        );
+        // Out-of-bounds on second shared access (`vp = 65536 - 8 = 65528` fits, `vp + 8 = 65536`
+        // lands on trailing `PROT_NONE` guard page and must fault `MemoryFault`).
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[65528, 7],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge)
+            ),
+            Err(Trap::MemoryFault)
+        );
     }
 }
