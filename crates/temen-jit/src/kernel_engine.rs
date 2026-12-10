@@ -8186,7 +8186,7 @@ fn lower_inst(
                 *addr,
                 *offset,
                 16,
-                ConfineMode::ElideExact,
+                ConfineMode::ElideOrShare,
             );
             emit_kernel_page_check(b, lctx, phys, 16, false);
             vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
@@ -8206,7 +8206,7 @@ fn lower_inst(
                 *addr,
                 *offset,
                 16,
-                ConfineMode::ElideExact,
+                ConfineMode::ElideOrShare,
             );
             emit_kernel_page_check(b, lctx, phys, 16, true);
             b.ins().store(mem_flags(), v(*value), phys, 0);
@@ -10210,6 +10210,67 @@ block 0 (vx: i64) {
                 Arc::new(StubBridge),
             ),
             Err(Trap::StackOverflow)
+        );
+    }
+
+    #[test]
+    fn v128_checked_bases_roundtrip_and_guard_fault() {
+        let src = r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (vp: i64) {
+  v0 = v128.const 1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0
+  v1 = v128.const 10 0 0 0 20 0 0 0 30 0 0 0 40 0 0 0
+  v128.store vp v0 offset=0
+  v128.store vp v1 offset=16
+  a0 = v128.load vp offset=0
+  a1 = v128.load vp offset=16
+  s = i32x4.add a0 a1
+  l0 = i32x4.extract_lane 0 s
+  l1 = i32x4.extract_lane 1 s
+  l2 = i32x4.extract_lane 2 s
+  l3 = i32x4.extract_lane 3 s
+  t0 = i32.add l0 l1
+  t1 = i32.add l2 l3
+  t2 = i32.add t0 t1
+  r = i64.extend_i32_u t2
+  return r
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        // In-bounds: (1+10) + (2+20) + (3+30) + (4+40) = 110.
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[20_000],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Ok(vec![110])
+        );
+        // `vp = 65536 - 16 = 65520`: offset=0 fits, offset=16 lands on the trailing `PROT_NONE`
+        // guard page and must fault `MemoryFault`.
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[65520],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Err(Trap::MemoryFault)
         );
     }
 }

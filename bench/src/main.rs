@@ -284,6 +284,144 @@ block 3 (v0: i64, v1: i64, v2: v128) {
     n_span: None,
 };
 
+/// `(i64 n) -> i64`: realistic 4×-unrolled §17 `v128` memory-streaming loop — each iteration loads
+/// 4 contiguous 16-byte `i32x4` vectors (`[p+0]`, `[p+16]`, `[p+32]`, `[p+48]`), transforms each
+/// with `v * [3,5,7,11] + [1,2,3,4]`, stores all 4 back, accumulates their sum, and advances a
+/// pointer induction variable `p` across a 4 KiB L1-resident slice `[16384, 20480)`.
+///
+/// Exercises both real SIMD compute density (16 vector ops/iter, hiding the 2-insn safepoint) and
+/// D74 `CheckedBases` sharing across all 8 `v128` memory accesses per iteration (#3292).
+const SIMD_MEM: Kernel = Kernel {
+    name: "simd_mem",
+    ir: "\
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 0
+  v2 = i64.const 16384
+  v3 = v128.const 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  br 1(v0, v1, v2, v3)
+}
+block 1 (vn: i64, vi: i64, vp: i64, vacc: v128) {
+  vdone = i64.ge_s vi vn
+  br_if vdone 2(vacc) 3(vn, vi, vp, vacc)
+}
+block 2 (vacc: v128) {
+  v0 = i32x4.extract_lane 0 vacc
+  v1 = i32x4.extract_lane 1 vacc
+  v2 = i32x4.extract_lane 2 vacc
+  v3 = i32x4.extract_lane 3 vacc
+  s0 = i32.add v0 v1
+  s1 = i32.add v2 v3
+  s2 = i32.add s0 s1
+  r = i64.extend_i32_u s2
+  return r
+}
+block 3 (vn: i64, vi: i64, vp: i64, vacc: v128) {
+  vmul = v128.const 3 0 0 0 5 0 0 0 7 0 0 0 11 0 0 0
+  vadd = v128.const 1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0
+  a0 = v128.load vp offset=0
+  a1 = v128.load vp offset=16
+  a2 = v128.load vp offset=32
+  a3 = v128.load vp offset=48
+  m0 = i32x4.mul a0 vmul
+  m1 = i32x4.mul a1 vmul
+  m2 = i32x4.mul a2 vmul
+  m3 = i32x4.mul a3 vmul
+  b0 = i32x4.add m0 vadd
+  b1 = i32x4.add m1 vadd
+  b2 = i32x4.add m2 vadd
+  b3 = i32x4.add m3 vadd
+  v128.store vp b0 offset=0
+  v128.store vp b1 offset=16
+  v128.store vp b2 offset=32
+  v128.store vp b3 offset=48
+  t0 = i32x4.add b0 b1
+  t1 = i32x4.add b2 b3
+  t2 = i32x4.add t0 t1
+  vacc2 = i32x4.add vacc t2
+  v64 = i64.const 64
+  vp1 = i64.add vp v64
+  vend = i64.const 20480
+  vwrap = i64.ge_s vp1 vend
+  vbase = i64.const 16384
+  vp2 = select vwrap vbase vp1
+  vone = i64.const 1
+  vi2 = i64.add vi vone
+  br 1(vn, vi2, vp2, vacc2)
+}
+}
+",
+    wat32: r#"
+(module
+  (memory 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $i i64) (local $p i32) (local $acc v128)
+    (local $b0 v128) (local $b1 v128) (local $b2 v128) (local $b3 v128)
+    (local.set $p (i32.const 16384))
+    (local.set $acc (v128.const i32x4 0 0 0 0))
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $b0 (i32x4.add (i32x4.mul (v128.load offset=0 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b1 (i32x4.add (i32x4.mul (v128.load offset=16 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b2 (i32x4.add (i32x4.mul (v128.load offset=32 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b3 (i32x4.add (i32x4.mul (v128.load offset=48 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (v128.store offset=0 (local.get $p) (local.get $b0))
+        (v128.store offset=16 (local.get $p) (local.get $b1))
+        (v128.store offset=32 (local.get $p) (local.get $b2))
+        (v128.store offset=48 (local.get $p) (local.get $b3))
+        (local.set $acc (i32x4.add (local.get $acc)
+          (i32x4.add (i32x4.add (local.get $b0) (local.get $b1))
+                     (i32x4.add (local.get $b2) (local.get $b3)))))
+        (local.set $p (i32.add (local.get $p) (i32.const 64)))
+        (local.set $p (select (i32.const 16384) (local.get $p) (i32.ge_s (local.get $p) (i32.const 20480))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (i64.extend_i32_u
+      (i32.add
+        (i32.add (i32x4.extract_lane 0 (local.get $acc)) (i32x4.extract_lane 1 (local.get $acc)))
+        (i32.add (i32x4.extract_lane 2 (local.get $acc)) (i32x4.extract_lane 3 (local.get $acc)))))))
+"#,
+    wat64: Some(
+        r#"
+(module
+  (memory i64 1)
+  (func (export "run") (param $n i64) (result i64)
+    (local $i i64) (local $p i64) (local $acc v128)
+    (local $b0 v128) (local $b1 v128) (local $b2 v128) (local $b3 v128)
+    (local.set $p (i64.const 16384))
+    (local.set $acc (v128.const i32x4 0 0 0 0))
+    (block $done
+      (loop $loop
+        (br_if $done (i64.ge_s (local.get $i) (local.get $n)))
+        (local.set $b0 (i32x4.add (i32x4.mul (v128.load offset=0 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b1 (i32x4.add (i32x4.mul (v128.load offset=16 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b2 (i32x4.add (i32x4.mul (v128.load offset=32 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (local.set $b3 (i32x4.add (i32x4.mul (v128.load offset=48 (local.get $p)) (v128.const i32x4 3 5 7 11)) (v128.const i32x4 1 2 3 4)))
+        (v128.store offset=0 (local.get $p) (local.get $b0))
+        (v128.store offset=16 (local.get $p) (local.get $b1))
+        (v128.store offset=32 (local.get $p) (local.get $b2))
+        (v128.store offset=48 (local.get $p) (local.get $b3))
+        (local.set $acc (i32x4.add (local.get $acc)
+          (i32x4.add (i32x4.add (local.get $b0) (local.get $b1))
+                     (i32x4.add (local.get $b2) (local.get $b3)))))
+        (local.set $p (i64.add (local.get $p) (i64.const 64)))
+        (local.set $p (select (i64.const 16384) (local.get $p) (i64.ge_s (local.get $p) (i64.const 20480))))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $loop)))
+    (i64.extend_i32_u
+      (i32.add
+        (i32.add (i32x4.extract_lane 0 (local.get $acc)) (i32x4.extract_lane 1 (local.get $acc)))
+        (i32.add (i32x4.extract_lane 2 (local.get $acc)) (i32x4.extract_lane 3 (local.get $acc)))))))
+"#,
+    ),
+    // No `native` lane (same rationale as `SIMD`): without `-C target-cpu=native` rustc targets
+    // baseline SSE2 (no `pmulld`), which would make the JIT look misleadingly faster than native.
+    native: None,
+    n_span: None,
+};
+
 /// `(i64 n) -> i64`: store then load `i` through a windowed address each iteration, so the
 /// memory path is exercised. Result = Σ i (independent of where it lands). Timed against
 /// both wasm32 (i32 address + guard page) and wasm64 (i64 address + bounds check). The address is
@@ -361,7 +499,7 @@ block 3 (v20: i64) {
 };
 
 const KERNELS: &[Kernel] = &[
-    ALU, MEMSUM, SCATTER, SIMD, FLOAT, CALLI, CALLI_POLY, CALL, FIB, CACHE,
+    ALU, MEMSUM, SCATTER, SIMD, SIMD_MEM, FLOAT, CALLI, CALLI_POLY, CALL, FIB, CACHE,
 ];
 
 /// `(i64 n) -> i64`: like `memsum` but the store and the load go to **different, per-iter
