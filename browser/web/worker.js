@@ -161,9 +161,11 @@ const x2ChildEnter = (mem, module, mapped, over) => {
   if (x2Child === null) {
     x2ChildScratch = Number(ex.temen_alloc(ex.temen_wasmjit_call_scratch_bytes()));
     x2Child = windowTier(ex, memory, taskX2Mem, {
+      context: ex.temen_x2_context_slot(),
       scratch: () => x2ChildScratch,
       tableGen: () => ex.temen_x2_table_gen(),
       callInterp: (target, argsPtr, spillLen) => ex.temen_x2_call_interp(target, argsPtr, spillLen),
+      bounceSlots: (target) => ex.temen_x2_bounce_slots(target),
       paged: () => ex.temen_x2_paged(),
       mapped: () => ex.temen_x2_mapped_now(),
       mappedNow: () => ex.temen_x2_mapped_now(),

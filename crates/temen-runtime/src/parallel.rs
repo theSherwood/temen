@@ -266,6 +266,9 @@ pub struct EmittedCall<'a> {
     pub mapped: u64,
     pub end: &'a AtomicU64,
     pub memory: Option<u32>,
+    /// Execution context slot within a foreign window's header (`0` for root/single-context,
+    /// `1..child_window_contexts` for spawned detached child threads, `#2443`).
+    pub context_slot: u32,
     pub results: Vec<i64>,
     pub work: u64,
     pub fault: Option<u64>,
@@ -295,6 +298,7 @@ impl<'a> EmittedCall<'a> {
         kind: temen_kernel::ContextKind,
         thread_slot: Option<u32>,
         durable_slot: Option<u32>,
+        context_slot: u32,
         tls: i64,
         fuel: &'a mut FuelCell,
         paged: bool,
@@ -327,6 +331,7 @@ impl<'a> EmittedCall<'a> {
             mapped,
             end: world.domain.poll_word(),
             memory,
+            context_slot,
             results: Vec::new(),
             work: 0,
             fault: None,
@@ -344,6 +349,12 @@ impl<'a> EmittedCall<'a> {
         }
     }
 
+    /// Parameter and result slot counts for cross-tier bounce `target` (`#2688`), so foreign-memory
+    /// hosts copy only the live argument/result slots instead of the whole `XCALL_MAX_SLOTS` buffer.
+    pub fn bounce_slots(&self, target: u32) -> Option<(u32, u32)> {
+        crate::driver::resolve_bounce_slots(self.world, target)
+    }
+
     /// Synchronous cross-tier bounce called by emitted wasm (`env.call_interp`) to run function or
     /// dispatch-table slot `target` on the interpreter, blocking this carrier thread if needed.
     pub fn bounce(
@@ -359,6 +370,7 @@ impl<'a> EmittedCall<'a> {
             self.kind,
             self.thread_slot,
             self.durable_slot,
+            self.context_slot,
             &mut self.tls,
             self.fuel,
             self.spill,

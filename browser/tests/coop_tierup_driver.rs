@@ -13,14 +13,15 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use temen_browser::{
-    onramp_exec_root, temen_coop_argv_len, temen_coop_argv_ptr, temen_coop_call_interp,
-    temen_coop_close, temen_coop_deliver, temen_coop_deliver_jit, temen_coop_deliver_jit_trap,
-    temen_coop_deliver_trap, temen_coop_func, temen_coop_jit_code, temen_coop_jit_param_types_ptr,
-    temen_coop_jit_result_types_len, temen_coop_jit_result_types_ptr,
-    temen_coop_jit_wasm_by_handle_ptr, temen_coop_jit_wasm_by_slot_len, temen_coop_jit_wasm_len,
-    temen_coop_jit_wasm_ptr, temen_coop_mapped, temen_coop_mapped_now, temen_coop_nfuncs,
-    temen_coop_open, temen_coop_open_fs, temen_coop_paged, temen_coop_pagestate_len,
-    temen_coop_pagestate_ptr, temen_coop_region_emits, temen_coop_reset_hotness, temen_coop_run,
+    onramp_exec_root, temen_coop_argv_len, temen_coop_argv_ptr, temen_coop_bounce_slots,
+    temen_coop_call_interp, temen_coop_close, temen_coop_deliver, temen_coop_deliver_jit,
+    temen_coop_deliver_jit_trap, temen_coop_deliver_trap, temen_coop_func, temen_coop_jit_code,
+    temen_coop_jit_param_types_ptr, temen_coop_jit_result_types_len,
+    temen_coop_jit_result_types_ptr, temen_coop_jit_wasm_by_handle_ptr,
+    temen_coop_jit_wasm_by_slot_len, temen_coop_jit_wasm_len, temen_coop_jit_wasm_ptr,
+    temen_coop_mapped, temen_coop_mapped_now, temen_coop_nfuncs, temen_coop_open,
+    temen_coop_open_fs, temen_coop_paged, temen_coop_pagestate_len, temen_coop_pagestate_ptr,
+    temen_coop_program_leaf, temen_coop_region_emits, temen_coop_reset_hotness, temen_coop_run,
     temen_coop_set_emit_cap, temen_coop_set_emitted_work, temen_coop_set_hotness,
     temen_coop_set_tls, temen_coop_shim_ptr, temen_coop_shim_wasm, temen_coop_slot_func,
     temen_coop_slot_unit, temen_coop_spill_bytes, temen_coop_spill_ptr, temen_coop_table_gen,
@@ -7500,4 +7501,311 @@ block 0 () {
         d.bounces()
     );
     temen_coop_close();
+}
+
+/// #2688: `temen_coop_bounce_slots(target)` packs `(in_slots << 16) | out_slots` for an active
+/// TIERUP session so `windowTier` copies only the live argument/result slots instead of the full
+/// `XCALL_MAX_SLOTS * 8` scratch buffer.
+#[test]
+fn coop_bounce_slots_packs_exact_counts() {
+    let _g = ffi_guard();
+    let m = temen_text::parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  v1 = call 1 (v0)
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  va, vb = call 2 (vx, vx, vx)
+  vr = i64.add va vb
+  return vr
+}
+}
+func (i64, i64, i64) -> (i64, i64) {
+block 0 (a: i64, b: i64, c: i64) {
+  vf1 = f64.const 1.0
+  vf2 = f64.const 2.0
+  vf3 = f64.const 3.0
+  _vf = f64.fma vf1 vf2 vf3
+  s = i64.add a b
+  return s, c
+}
+}
+"#,
+    )
+    .expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let bytes = temen_encode::encode_module(&m);
+    temen_coop_set_hotness(0, 0);
+    assert_eq!(
+        temen_coop_open(
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_LEAF_OFF,
+        ),
+        0
+    );
+    let ev = temen_coop_run();
+    assert_eq!(ev, COOP_RUN_TIERUP);
+    assert_eq!(temen_coop_func(), 1);
+    assert_eq!(temen_coop_bounce_slots(0), 1);
+    assert_eq!(temen_coop_bounce_slots(1), (1 << 16) | 1);
+    assert_eq!(temen_coop_bounce_slots(2), (3 << 16) | 2);
+    temen_coop_reset_hotness();
+    temen_coop_close();
+}
+
+/// #2290: both a root-leaf coop session (`COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS`) and a warm-coop
+/// session (`temen_warm_coop_prepare`, region mode and leaf mode) must emit granted child modules
+/// (`modules: Some(module_emitter(...))`) so children tier up into their own emitted wasm instead
+/// of falling back to the interpreter.
+#[test]
+fn coop_root_leaf_and_warm_coop_emit_granted_child_modules() {
+    let _g = instantiator_guard();
+    let worker = temen_text::parse_module(
+        r#"memory 17
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v5 = i64.const 5
+  vr = call 1 (v5)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v5 = i64.const 5
+  vm = i64.mul vx v5
+  v1 = i64.const 1
+  va = i64.add vm v1
+  return va
+}
+}
+"#,
+    )
+    .expect("parse worker");
+    let root = temen_text::parse_module(
+        r#"memory 17
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "worker"
+func () -> (i64) {
+block 0 () {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vwp = i64.const 40984
+  vwl = i64.const 6
+  vw = self.resolve vwp vwl
+  vrec = i64.const 34816
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vw offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  vh2 = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st2, vj2 = call.cap 6 1 (i32) -> (i64, i64) vinst (vh2)
+  vsum = i64.add vj vj2
+  return vsum
+}
+}
+"#,
+    )
+    .expect("parse root");
+    temen_verify::verify_module(&worker).expect("verify worker");
+    temen_verify::verify_module(&root).expect("verify root");
+    let root_bytes = temen_encode::encode_module(&root);
+
+    // 1. Root-leaf coop session (`COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS`):
+    //    Root is accepted as a suspending leaf (program 0, leaf=1); spawning `"worker"` twice
+    //    emits program 1 and runs both child spawns emitted (also exercising the shared-Programs
+    //    second-spawn lookup in `leaf_emitter`).
+    stage_child_program("worker", worker.clone());
+    assert_eq!(
+        temen_coop_open(
+            root_bytes.as_ptr(),
+            root_bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS,
+        ),
+        0,
+        "root-leaf open (status {})",
+        temen_status()
+    );
+    assert!(
+        temen_coop_program_wasm_len(0) > 0 && temen_coop_wasm_len() == 0,
+        "root must open as a leaf"
+    );
+    let mut root_leaf_driver = CoopB2Driver::new();
+    let mut suspended: Option<Suspended> = None;
+    let mut child_tierups = 0usize;
+    loop {
+        match temen_coop_run() {
+            COOP_RUN_TIERUP => {
+                let m = temen_coop_module();
+                if m == 0 {
+                    assert_eq!(temen_coop_program_leaf(0), 1);
+                    suspended = root_leaf_driver.enter_leaf();
+                } else {
+                    child_tierups += 1;
+                    assert!(
+                        temen_coop_program_wasm_len(m) > 0,
+                        "granted child module {m} must have emitted wasm"
+                    );
+                    match service_coop_on_wasmi(1) {
+                        Ok(res) => temen_coop_deliver(res.as_ptr(), res.len()),
+                        Err(code) => temen_coop_deliver_trap(code),
+                    }
+                }
+            }
+            COOP_RUN_RESUME => {
+                let s = suspended.take().expect("suspended root leaf");
+                suspended = root_leaf_driver.resume_leaf(s);
+            }
+            COOP_RUN_DONE => break,
+            ev => panic!(
+                "unexpected root-leaf event {ev} (status {})",
+                temen_status()
+            ),
+        }
+    }
+    assert_eq!((temen_status(), temen_coop_value()), (STATUS_OK, 52));
+    assert_eq!(
+        child_tierups, 2,
+        "both spawns of granted child must tier up under root-leaf coop"
+    );
+    temen_coop_close();
+
+    // 2. Warm-coop session (region mode `COOP_LEAF_OFF` AND leaf mode `COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS`):
+    let warm = temen_text::parse_module(
+        r#"memory 17
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "worker"
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  vz = i64.const 0
+  return vz
+}
+}
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vwp = i64.const 40984
+  vwl = i64.const 6
+  vw = self.resolve vwp vwl
+  vrec = i64.const 34816
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vw offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  v1 = call 2 (vj)
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v10 = i64.const 10
+  vr = i64.add vx v10
+  return vr
+}
+}
+export 0 func "warmup" 0
+export 1 func "eval_run" 1
+"#,
+    )
+    .expect("parse warm");
+    temen_verify::verify_module(&warm).expect("verify warm");
+    let warm_bytes = temen_encode::encode_module(&warm);
+
+    for mode in [COOP_LEAF_OFF, COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS] {
+        assert!(
+            temen_warm_open(warm_bytes.as_ptr(), warm_bytes.len()) > 0,
+            "warm open"
+        );
+        assert_eq!(
+            temen_warm_coop_open(0, mode),
+            0,
+            "warm coop open mode={mode}"
+        );
+        stage_child_program("worker", worker.clone());
+        assert_eq!(
+            temen_warm_coop_prepare(core::ptr::null(), 0),
+            0,
+            "warm coop prepare mode={mode} (status {})",
+            temen_status()
+        );
+        let mut drv = CoopB2Driver::new();
+        let mut susp: Option<Suspended> = None;
+        let mut warm_child_tierups = 0usize;
+        loop {
+            match temen_coop_run() {
+                COOP_RUN_TIERUP => {
+                    let m = temen_coop_module();
+                    if m == 0 && temen_coop_program_leaf(0) != 0 {
+                        susp = drv.enter_leaf();
+                    } else if m == 0 {
+                        drv.service_tierup(1);
+                    } else {
+                        warm_child_tierups += 1;
+                        assert!(
+                            temen_coop_program_wasm_len(m) > 0,
+                            "warm-coop mode={mode}: granted child module {m} must have emitted wasm"
+                        );
+                        match service_coop_on_wasmi(1) {
+                            Ok(res) => temen_coop_deliver(res.as_ptr(), res.len()),
+                            Err(code) => temen_coop_deliver_trap(code),
+                        }
+                    }
+                }
+                COOP_RUN_RESUME => {
+                    let s = susp.take().expect("suspended warm leaf");
+                    susp = drv.resume_leaf(s);
+                }
+                COOP_RUN_DONE => break,
+                ev => panic!(
+                    "unexpected warm-coop event {ev} mode={mode} (status {})",
+                    temen_status()
+                ),
+            }
+        }
+        assert_eq!(
+            (temen_status(), temen_coop_value()),
+            (STATUS_OK, 36),
+            "warm-coop mode={mode}: worker(26) + 10 = 36"
+        );
+        assert_eq!(
+            warm_child_tierups, 1,
+            "warm-coop mode={mode} must emit and tier up granted child module"
+        );
+        temen_warm_close();
+    }
 }

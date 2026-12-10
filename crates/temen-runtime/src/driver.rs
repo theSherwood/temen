@@ -976,6 +976,13 @@ pub struct DomainWorld {
     /// Held targets this domain currently has an in-flight call into, so killing this domain wakes
     /// its parked calls inside those held parents cleanly.
     pub(crate) active_held_targets: Mutex<Vec<(temen_kernel::DomainId, ContextId, Arc<HeldGate>)>>,
+    /// Bitmask of occupied emitted-tier context slots in this domain's foreign window header
+    /// (`#2443`; bit 0 is reserved for the root task, bits `1..child_window_contexts` are claimed
+    /// by spawned child threads).
+    foreign_ctx_slots: AtomicU64,
+    /// Active `(module_id, ProgramEmit)` attached to this domain in `ParallelRun`, consulted by
+    /// `thread.spawn` even when called from an outlined bounce (`#2443`).
+    parallel_tier_info: Mutex<Option<(u32, crate::tierup::ProgramEmit)>>,
     /// §12a parked `ServeHandler` fibers owned by each serving Carrier (`CarrierId`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) parked_serve_handlers:
@@ -1173,6 +1180,7 @@ impl DomainWorld {
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
+        runtime.set_child_window_contexts(cfg.child_window_contexts);
         if let Some(f) = cfg.region_factory.clone() {
             runtime.set_region_factory(f);
         }
@@ -1939,6 +1947,8 @@ impl DomainWorld {
             os_threads: OsThreadPool::new(),
             held: held.then(|| Arc::new(HeldGate::new())),
             active_held_targets: Mutex::new(Vec::new()),
+            foreign_ctx_slots: AtomicU64::new(0),
+            parallel_tier_info: Mutex::new(None),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -2061,6 +2071,8 @@ impl DomainWorld {
             os_threads: OsThreadPool::new(),
             held: None,
             active_held_targets: Mutex::new(Vec::new()),
+            foreign_ctx_slots: AtomicU64::new(0),
+            parallel_tier_info: Mutex::new(None),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -5067,6 +5079,77 @@ impl DomainWorld {
             .as_ref()
             .and_then(|m| m.foreign_id())
     }
+
+    /// Record the active parallel tier-up `(module_id, ProgramEmit)` for this domain (`#2443`).
+    pub(crate) fn set_parallel_tier_info(&self, module: u32, emit: crate::tierup::ProgramEmit) {
+        *self
+            .parallel_tier_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((module, emit));
+    }
+
+    /// Retrieve the active parallel tier-up `(module_id, ProgramEmit)` for this domain (`#2443`).
+    pub(crate) fn parallel_tier_info(&self) -> Option<(u32, crate::tierup::ProgramEmit)> {
+        self.parallel_tier_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Claim an emitted-tier context slot `1..child_window_contexts` in this domain's foreign
+    /// window header for a spawned thread (`#2443`). Slot `0` is permanently reserved for the
+    /// domain's root task. Returns `None` when all slots are busy (the thread runs interpreted).
+    pub(crate) fn try_acquire_foreign_ctx_slot(self: &Arc<Self>) -> Option<ForeignContextGuard> {
+        let cap = self.runtime.child_window_contexts().min(64);
+        if cap <= 1 {
+            return None;
+        }
+        let mut cur = self.foreign_ctx_slots.load(Ordering::Acquire);
+        loop {
+            let mut found = None;
+            for slot in 1..cap {
+                if cur & (1u64 << slot) == 0 {
+                    found = Some(slot);
+                    break;
+                }
+            }
+            let slot = found?;
+            match self.foreign_ctx_slots.compare_exchange_weak(
+                cur,
+                cur | (1u64 << slot),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ForeignContextGuard {
+                        world: Arc::clone(self),
+                        slot,
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn release_foreign_ctx_slot(&self, slot: u32) {
+        if slot > 0 && slot < 64 {
+            self.foreign_ctx_slots
+                .fetch_and(!(1u64 << slot), Ordering::Release);
+        }
+    }
+}
+
+/// RAII guard owning a non-zero emitted-tier context slot in a foreign detached child window
+/// header (`#2443`). Dropping releases the slot for subsequent threads.
+pub(crate) struct ForeignContextGuard {
+    world: Arc<DomainWorld>,
+    slot: u32,
+}
+
+impl Drop for ForeignContextGuard {
+    fn drop(&mut self) {
+        self.world.release_foreign_ctx_slot(self.slot);
+    }
 }
 
 /// RAII guard tracking a spawned parallel carrier thread for linearizable last-sleeper
@@ -5677,6 +5760,9 @@ struct CarrierTask {
     tls: i64,
     thread_slot: Option<u16>,
     durable_slot: Option<u32>,
+    /// Context slot inside a foreign window header (`0` for root/single-context, `1..n` for
+    /// spawned child threads, `#2443`).
+    foreign_ctx_slot: u32,
 }
 
 impl CarrierTask {
@@ -5695,6 +5781,7 @@ impl CarrierTask {
             tls: 0,
             thread_slot: None,
             durable_slot,
+            foreign_ctx_slot: 0,
         }
     }
 
@@ -5723,6 +5810,7 @@ impl CarrierTask {
             tls,
             thread_slot: Some(slot),
             durable_slot,
+            foreign_ctx_slot: 0,
         }
     }
 
@@ -7126,10 +7214,23 @@ fn step_carrier_once_inner(
                     let mut child_exec = exec;
                     let mut initial_leaf = None;
                     let win_id = world.foreign_window_id();
-                    if world.domain.id == temen_kernel::DomainId(0) && win_id.is_none() {
-                        let tier_info = task.exec.tierup_info().or_else(|| {
-                            world.runtime.parallel_root_emit().map(|emit| (0u32, emit))
-                        });
+                    let foreign_ctx_guard = if win_id.is_some() {
+                        world.try_acquire_foreign_ctx_slot()
+                    } else {
+                        None
+                    };
+                    let foreign_ctx_slot = foreign_ctx_guard.as_ref().map_or(0, |g| g.slot);
+                    let can_inherit_tier = win_id.is_none() || foreign_ctx_guard.is_some();
+                    if can_inherit_tier {
+                        let tier_info = task
+                            .exec
+                            .tierup_info()
+                            .or_else(|| world.parallel_tier_info())
+                            .or_else(|| {
+                                (world.domain.id == temen_kernel::DomainId(0))
+                                    .then(|| world.runtime.parallel_root_emit().map(|e| (0u32, e)))
+                                    .flatten()
+                            });
                         if let Some((module, emit)) = tier_info {
                             if unit_id == 0
                                 && emit
@@ -7159,8 +7260,10 @@ fn step_carrier_once_inner(
                     };
                     match world.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
-                        let child_task =
+                        let _ctx_slot = foreign_ctx_guard;
+                        let mut child_task =
                             CarrierTask::new_thread(ctx, slot, durable_slot, child_exec, dense_tls);
+                        child_task.foreign_ctx_slot = foreign_ctx_slot;
                         drive_parallel_task_with_leaf(
                             &w,
                             cid,
@@ -8139,6 +8242,24 @@ fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<E
     }
 }
 
+/// Shared bounce signature slot-count resolver for [`CoopPump::bounce_slots`] and
+/// [`crate::EmittedCall::bounce_slots`] (`#2688`, Invariant 15).
+pub(crate) fn resolve_bounce_slots(world: &DomainWorld, target: u32) -> Option<(u32, u32)> {
+    let img = world.image();
+    let code = img.code();
+    if let Some(fn_table) = world.bytecode_fn_table() {
+        let slot = target & ((fn_table.len().saturating_sub(1)) as u32);
+        let (unit_code, _unit_id, func_idx) = fn_table.resolve_slot(slot)?;
+        let f = unit_code.funcs.get(func_idx as usize)?;
+        Some((u32::from(f.num_params), u32::from(f.num_results)))
+    } else {
+        let mask = (code.funcs.len().next_power_of_two().saturating_sub(1)) as u32;
+        let idx = target & mask;
+        let f = code.funcs.get(idx as usize)?;
+        Some((u32::from(f.num_params), u32::from(f.num_results)))
+    }
+}
+
 /// Attach parallel tier-up state (`offer_leaf` / root / child `ModuleOffer`) to a freshly created
 /// parallel entry `ExecState`.
 fn attach_parallel_tierup(
@@ -8188,6 +8309,7 @@ fn attach_parallel_tierup(
             None
         };
         if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+            world.set_parallel_tier_info(0, emit.clone());
             exec.set_tierup(0, emit);
         }
         return None;
@@ -8209,6 +8331,7 @@ fn attach_parallel_tierup(
                         paged: emit.page_checked,
                         parks: false,
                     });
+                    world.set_parallel_tier_info(mod_id, emit.clone());
                     exec.set_tierup(mod_id, emit);
                     return pending;
                 }
@@ -8362,6 +8485,7 @@ pub(crate) fn run_parallel_bounce(
     kind: ContextKind,
     thread_slot: Option<u32>,
     durable_slot: Option<u32>,
+    context_slot: u32,
     tls: &mut i64,
     fuel: &mut FuelCell,
     spill: &mut Vec<u64>,
@@ -8381,6 +8505,7 @@ pub(crate) fn run_parallel_bounce(
         tls: *tls,
         thread_slot: thread_slot.map(|s| s as u16),
         durable_slot,
+        foreign_ctx_slot: context_slot,
     };
     let exit = drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None);
     *tls = bounce_task.tls;
@@ -8501,6 +8626,7 @@ fn drive_parallel_loop(
                     task.kind,
                     task.thread_slot.map(u32::from),
                     task.durable_slot,
+                    task.foreign_ctx_slot,
                     task.tls,
                     fuel,
                     leaf.paged,
@@ -8848,6 +8974,7 @@ fn drive_parallel_loop(
                     task.kind,
                     task.thread_slot.map(u32::from),
                     task.durable_slot,
+                    task.foreign_ctx_slot,
                     task.tls,
                     fuel,
                     paged,
@@ -8905,6 +9032,7 @@ fn drive_parallel_loop(
                     task.kind,
                     task.thread_slot.map(u32::from),
                     task.durable_slot,
+                    task.foreign_ctx_slot,
                     task.tls,
                     fuel,
                     paged,
@@ -11007,6 +11135,7 @@ pub(crate) fn run_thawed_entry(
     if let Some(f) = cfg.child_window.clone() {
         runtime.set_child_window(f);
     }
+    runtime.set_child_window_contexts(cfg.child_window_contexts);
     if let Some(f) = cfg.region_factory.clone() {
         runtime.set_region_factory(f);
     }
@@ -13047,6 +13176,17 @@ impl CoopPump {
         }
     }
 
+    /// Parameter and result slot counts for cross-tier bounce `target` (`#2688`), so foreign-memory
+    /// hosts copy only the live argument/result slots instead of the whole `XCALL_MAX_SLOTS` buffer.
+    pub fn bounce_slots(&self, target: u32) -> Option<(u32, u32)> {
+        let world = self
+            .pending_jit
+            .as_ref()
+            .map(|p| &p.entry.world)
+            .or_else(|| self.pending_tierup.as_ref().map(|p| &p.entry.world))?;
+        resolve_bounce_slots(world, target)
+    }
+
     /// Cross-tier bounce called synchronously from emitted wasm (`TierUp` or `JitInvoke`) to run
     /// interpreted function / dispatch-table slot `target` with arguments in `io` and results
     /// written back into `io[..n]`.
@@ -13107,6 +13247,7 @@ impl CoopPump {
             tls,
             thread_slot,
             durable_slot,
+            foreign_ctx_slot: 0,
         };
         let carrier_id = CarrierId(0);
         let outcome = loop {

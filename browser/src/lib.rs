@@ -1673,6 +1673,15 @@ pub extern "C" fn temen_x2_call_interp(target: u32, args_ptr: *mut u8, spill_len
     }
 }
 
+/// #2688 — parameter and result slot counts for Executor 2 bounce `target`, packed as
+/// `(in_slots << 16) | out_slots` so `windowTier` copies only the live scratch prefix instead of
+/// all `XCALL_MAX_SLOTS * 8` bytes both ways. Falls back to `XCALL_MAX_SLOTS` when unknown.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_bounce_slots(target: u32) -> u32 {
+    pack_bounce_slots(x2_call(|c| c.bounce_slots(target)).flatten())
+}
+
 /// #2275 — where a memory fault in the running call's emitted code faulted: the address its guard
 /// left in the env cell at [`temen_wasmjit_fault_off`], window-relative (`-1` there means none). The
 /// Worker hands it over before the call returns its trap, and the task's window records it
@@ -1695,6 +1704,14 @@ pub extern "C" fn temen_x2_tls() -> i64 {
 #[no_mangle]
 pub extern "C" fn temen_x2_set_tls(val: i64) {
     x2_call(|c| c.tls = val);
+}
+
+/// #2443 — execution context slot within a detached child's foreign window header (`0` for root,
+/// `1..DETACHED_CONTEXTS` for concurrent emitted child threads).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_context_slot() -> u32 {
+    x2_call(|c| c.context_slot).unwrap_or(0)
 }
 
 /// The `log2` size of the run's dispatch table ([`X2_TABLE_LOG2`]).
@@ -1892,20 +1909,23 @@ pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
         mode: temen_runtime::RunMode::Cooperative,
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         child_window: Some(std::sync::Arc::new(child_window)),
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        child_window_contexts: DETACHED_CONTEXTS,
         ..temen_runtime::RunConfig::default()
     }
 }
 
-/// A detached child's window in a browser, on either executor (#1414 B6-3c, 5d): a
-/// `WebAssembly.Memory` of its own ([`WindowHeader`], then the window, growable to the run's grant),
-/// minted in the spawner's agent. On the parallel driver it is handed to each Worker that runs one
-/// of the child's threads ([`x2_spawn`]'s `mem`). `None` when the agent cannot make one: a page
-/// holds so many memories, and an agent that adopted no engine instance makes none.
+/// A detached child's window in a browser, on either executor (#1414 B6-3c, 5d, #2443): a
+/// `WebAssembly.Memory` of its own ([`WindowHeader`] with [`DETACHED_CONTEXTS`] contexts so a
+/// child's spawned threads can run emitted alongside its root, then the window, growable to the
+/// run's grant), minted in the spawner's agent. On the parallel driver it is handed to each Worker
+/// that runs one of the child's threads ([`x2_spawn`]'s `mem`). `None` when the agent cannot make
+/// one: a page holds so many memories, and an agent that adopted no engine instance makes none.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_mem::Region>> {
     let size = 1u64 << size_log2;
     let maximum = mem_grant().max(size);
-    let header = WindowHeader::new(maximum, false);
+    let header = WindowHeader::with_contexts(maximum, DETACHED_CONTEXTS, false);
     foreign_mem::mint(&header, size, maximum).map(std::sync::Arc::new)
 }
 
@@ -1976,6 +1996,7 @@ pub extern "C" fn temen_x2_open(
     par_install_panic_capture();
     // SAFETY: only this Worker reaches the run, and the run before it is over.
     unsafe { *core::ptr::addr_of_mut!(X2_RUN) = None };
+    set_last_notes(Vec::new());
     // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
     let bytes = unsafe { host_slice(guest_ptr, guest_len) };
     let prog = match cached_program(bytes) {
@@ -2266,7 +2287,7 @@ pub extern "C" fn temen_x2_run() -> i32 {
             ev => break ev,
         }
     };
-    let ran = match ev {
+    let mut ran = match ev {
         temen_runtime::ParallelStep::CapPark { id } => {
             let words =
                 s.io.as_deref()
@@ -2290,6 +2311,9 @@ pub extern "C" fn temen_x2_run() -> i32 {
         unreachable!("the run pumped above")
     };
     drop(run);
+    // #2527: publish the run's notes into the process-wide browser slot so the page reads them via
+    // `temen_notes_len`/`temen_notes_ptr` after the run's end message, as it does for pump runs.
+    set_last_notes(std::mem::take(&mut ran.notes));
     // The files the run ended with, read as the pump's are ([`temen_coop_fs_image`]).
     let fs = io
         .as_deref()
@@ -3921,7 +3945,7 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
         root_fallback: None,
         root: temen_runtime::ProgramEmit::default(),
         leaf: Some(leaf_emitter(leaves.clone(), false, shared)),
-        modules: None,
+        modules: Some(module_emitter(leaves.clone(), shared, false)),
     };
     let run = temen_runtime::CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup);
     let leaf = leaves
@@ -5288,7 +5312,7 @@ impl OnrampReactor {
                 root_fallback: None,
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf_emitter(programs.clone(), false, shared)),
-                modules: None,
+                modules: Some(module_emitter(programs.clone(), shared, false)),
             },
             None => temen_runtime::TierUpConfig::default(),
         };
@@ -5988,6 +6012,10 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             rt.cfg.external_region_seed = false;
             rt.cfg.external_region_page_map = Some(s.warm.prots.clone());
             rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+            {
+                rt.cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
+            }
             Some(rt)
         }
         Err(status) => {
@@ -6007,7 +6035,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                 leaf & COOP_LEAF_SUSPENDS != 0,
                 wc.shared,
             )),
-            modules: None,
+            modules: Some(module_emitter(leaves.clone(), wc.shared, false)),
         };
         let Some(rt) = rt_for(&wc.m, &wc.engine) else {
             return -STATUS_UNSUPPORTED;
@@ -6067,11 +6095,12 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             r.table_log2,
         ));
     }
+    let programs = Programs::default();
     let tierup = temen_runtime::TierUpConfig {
         root_fallback: None,
         root: r.program_emit(),
         leaf: None,
-        modules: None,
+        modules: Some(module_emitter(programs.clone(), wc.shared, false)),
     };
     let run = match temen_runtime::CoopPump::new_with_tierup(
         wc.engine.clone(),
@@ -6090,6 +6119,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         owner: Owner::Warm(s.back.clone()),
         pb: Some(rt.pb),
         vm_fs: rt.vm_fs,
+        programs,
         shared: wc.shared,
         emitted_wasm: std::sync::Arc::clone(&r.wasm),
         sigs: wc
@@ -7149,20 +7179,40 @@ pub extern "C" fn temen_onramp_stage_js_cap(name_ptr: *const u8, name_len: usize
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+/// #2219 / #2527 — the host notes the last run finished with: process-wide on wasm32 so notes
+/// published on Executor 2's root Worker are visible when the page calls [`temen_notes_len`].
+static LAST_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     /// #2219 — the host notes the last on-ramp run on this thread finished with
     /// ([`Host::take_notes`]): a spawn refused for the import nothing satisfied, or a `_child` its host
-    /// could not image. The page shows them with the card's output ([`temen_notes_len`]).
+    /// could not image. Per-thread natively so parallel tests stay isolated.
     static LAST_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The notes the last on-ramp run on this thread finished with, one per refusal.
+/// The notes the last on-ramp run finished with, one per refusal.
 pub fn last_notes() -> Vec<String> {
-    LAST_NOTES.with(|n| n.borrow().clone())
+    #[cfg(target_arch = "wasm32")]
+    {
+        LAST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        LAST_NOTES.with(|n| n.borrow().clone())
+    }
 }
 
 fn set_last_notes(notes: Vec<String>) {
-    LAST_NOTES.with(|n| *n.borrow_mut() = notes);
+    #[cfg(target_arch = "wasm32")]
+    {
+        *LAST_NOTES.lock().unwrap_or_else(|e| e.into_inner()) = notes;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        LAST_NOTES.with(|n| *n.borrow_mut() = notes);
+    }
 }
 
 /// Length of the last run's notes, one per line. Call it first: it stashes them for
@@ -10584,7 +10634,7 @@ pub(crate) fn leaf_emitter(
                 .get(key, || emit_leaf(o, shared))?;
             Some(Emitted { wasm, key })
         });
-        leaf.is_some()
+        leaf.as_ref().is_some_and(|e| e.key.leaf)
     })
 }
 
@@ -11239,7 +11289,7 @@ pub extern "C" fn temen_coop_open(
                 leaf & COOP_LEAF_SUSPENDS != 0,
                 shared != 0,
             )),
-            modules: None,
+            modules: Some(module_emitter(leaves.clone(), shared != 0, false)),
         };
         let Some((eng, rt)) = rt_for(&m, prog.outlined_engine()) else {
             return -STATUS_UNSUPPORTED;
@@ -12360,6 +12410,24 @@ pub extern "C" fn temen_coop_call_interp(target: u32, args_ptr: *mut u8, spill_l
     }
 }
 
+/// Pack `(in_slots, out_slots)` into `(in_slots << 16) | out_slots`, clamping/defaulting to
+/// `XCALL_MAX_SLOTS` when unknown (`#2688`).
+fn pack_bounce_slots(slots: Option<(u32, u32)>) -> u32 {
+    let max = temen_wasm_jit::XCALL_MAX_SLOTS as u32;
+    let (ins, outs) = slots.unwrap_or((max, max));
+    (ins.min(max) << 16) | outs.min(max)
+}
+
+/// #2688 — parameter and result slot counts for cooperative bounce `target`, packed as
+/// `(in_slots << 16) | out_slots` so `windowTier` copies only the live scratch prefix instead of
+/// all `XCALL_MAX_SLOTS * 8` bytes both ways. Falls back to `XCALL_MAX_SLOTS` when unknown.
+#[no_mangle]
+pub extern "C" fn temen_coop_bounce_slots(target: u32) -> u32 {
+    let slots = unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .and_then(|s| s.run.bounce_slots(target));
+    pack_bounce_slots(slots)
+}
+
 /// #1627: a spilling run's spill stack, in bytes. 1 MiB is 128 Ki live words across every emitted
 /// frame at once; a deeper stack traps `TRAP_SPILL_OVERFLOW` and the run declines to the interpreter
 /// like any other emitted trap.
@@ -12633,6 +12701,11 @@ pub struct WindowHeader {
     pub spill_bytes: u32,
 }
 
+/// Emitted-tier execution contexts reserved in a detached child's foreign window header (`#2443`):
+/// slot `0` is the child's root task, and slots `1..DETACHED_CONTEXTS` serve concurrent spawned
+/// child threads (any further concurrent threads run interpreted).
+pub const DETACHED_CONTEXTS: u32 = 8;
+
 /// The bytes at a window memory's start that hold its [`WindowHeader`]'s descriptor.
 pub const HEADER_DESC_BYTES: u64 = 64;
 /// The bytes of a context's env cell and its call scratch, the table after them.
@@ -12641,13 +12714,21 @@ const _: () = assert!(temen_wasm_jit::ENV_CELL_BYTES as u64 <= CONTEXT_ENV_BYTES
 use temen_mem::wasm_foreign::{WASM32_MAX, WASM_PAGE};
 
 impl WindowHeader {
-    /// The header of a window that grows to at most `maximum` bytes, with one context (the window's
-    /// root task's: its other tasks interpret, #1414 ED-2), and a spill stack in it when `spill`.
+    /// The header of a window that grows to at most `maximum` bytes, with one context and a spill
+    /// stack in it when `spill`.
     pub fn new(maximum: u64, spill: bool) -> WindowHeader {
+        Self::with_contexts(maximum, 1, spill)
+    }
+
+    /// The header of a window that grows to at most `maximum` bytes, with `contexts` (`>= 1`)
+    /// independent emitted-tier contexts (each with its own env cell, call scratch, page-state
+    /// table, and optional spill stack, `#2443`).
+    pub fn with_contexts(maximum: u64, contexts: u32, spill: bool) -> WindowHeader {
         let page = temen_mem::host_page_size();
         let table = maximum.min(WASM32_MAX).div_ceil(page).next_multiple_of(8);
         let spill = if spill { COOP_SPILL_BYTES as u64 } else { 0 };
-        let (contexts, context0) = (1, HEADER_DESC_BYTES);
+        let contexts = u64::from(contexts.max(1));
+        let context0 = HEADER_DESC_BYTES;
         let stride = CONTEXT_ENV_BYTES + table + spill;
         let base = (context0 + contexts * stride).next_multiple_of(WASM_PAGE);
         // A table covers at most 4 GiB, so no field passes a few MiB.
