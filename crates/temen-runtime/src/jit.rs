@@ -198,6 +198,8 @@ pub struct RuntimeJitUnit {
     pub entry_params: Box<[temen_ir::ValType]>,
     /// Entry function (`funcs[0]`) result types for browser wasm-JIT marshalling.
     pub entry_results: Box<[temen_ir::ValType]>,
+    /// Per-function signatures (`funcs[fi]`) for browser wasm-JIT dispatch-table shims (`#2326`).
+    pub func_sigs: Box<[crate::UnitSig]>,
     /// Optional browser wasm-JIT emitted module bytes (`RunConfig::jit_wasm_emitter`).
     pub wasm: Option<Arc<[u8]>>,
     /// Dynamic Stage 4 PIC GOT binding (`#3192`), if compiled via `CodeCache` PIC path.
@@ -225,13 +227,24 @@ impl RuntimeJitUnit {
             .first()
             .map(|f| f.results.clone().into_boxed_slice())
             .unwrap_or_default();
-        let wasm = wasm_emitter.and_then(|emit| emit(module));
+        let func_sigs: Box<[crate::UnitSig]> = module
+            .funcs
+            .iter()
+            .map(|f| {
+                (
+                    f.params.clone().into_boxed_slice(),
+                    f.results.clone().into_boxed_slice(),
+                )
+            })
+            .collect();
+        let wasm = wasm_emitter.and_then(|emit| emit(module, ref_slots.as_deref()));
         Self {
             unit_id,
             unit_ir,
             ref_slots,
             entry_params,
             entry_results,
+            func_sigs,
             wasm,
             pic_bind: None,
             code,
@@ -257,14 +270,27 @@ impl RuntimeJitUnit {
             .first()
             .map(|f| f.results.clone().into_boxed_slice())
             .unwrap_or_default();
-        Self::new_pic_from_sig(
+        let func_sigs: Box<[crate::UnitSig]> = module
+            .funcs
+            .iter()
+            .map(|f| {
+                (
+                    f.params.clone().into_boxed_slice(),
+                    f.results.clone().into_boxed_slice(),
+                )
+            })
+            .collect();
+        Self {
             unit_id,
+            unit_ir: Vec::new(),
             ref_slots,
             entry_params,
             entry_results,
+            func_sigs,
+            wasm: None,
+            pic_bind: Some(pic_bind),
             code,
-            pic_bind,
-        )
+        }
     }
 
     /// Construct a Stage 4 PIC [`RuntimeJitUnit`] directly from pre-scanned entry signature types
@@ -277,16 +303,23 @@ impl RuntimeJitUnit {
         code: CompiledJitCode,
         pic_bind: DynamicPicBind,
     ) -> Self {
+        let func_sigs = vec![(entry_params.clone(), entry_results.clone())].into_boxed_slice();
         Self {
             unit_id,
             unit_ir: Vec::new(),
             ref_slots,
             entry_params,
             entry_results,
+            func_sigs,
             wasm: None,
             pic_bind: Some(pic_bind),
             code,
         }
+    }
+
+    /// Signature `(params, results)` for function `func_idx` within this unit.
+    pub fn func_sig(&self, func_idx: u32) -> Option<crate::UnitSig> {
+        self.func_sigs.get(func_idx as usize).cloned()
     }
 
     /// Canonical post-link runnable `Module` IR bytes for `TAG_JIT` snapshots and child spawns.

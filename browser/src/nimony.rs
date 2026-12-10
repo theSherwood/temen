@@ -515,14 +515,11 @@ pub unsafe extern "C" fn temen_nim_open(
             Some(emit),
         )
         .ok_or(STATUS_UNSUPPORTED)?;
-        // SAFETY: single-threaded wasm; the session is read back only via the coop exports.
-        unsafe {
-            *core::ptr::addr_of_mut!(crate::COOP_RUN) = Some(crate::CoopTierupRun::nim(
-                run,
-                NimSession { posix, token },
-                leaves,
-            ));
-        }
+        crate::install_coop_session(crate::CoopTierupRun::nim(
+            run,
+            NimSession { posix, token },
+            leaves,
+        ));
         Ok(STATUS_OK)
     })()
     .unwrap_or_else(|s| s);

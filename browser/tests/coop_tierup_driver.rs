@@ -22,13 +22,14 @@ use temen_browser::{
     temen_coop_open, temen_coop_open_fs, temen_coop_paged, temen_coop_pagestate_len,
     temen_coop_pagestate_ptr, temen_coop_region_emits, temen_coop_reset_hotness, temen_coop_run,
     temen_coop_set_emit_cap, temen_coop_set_emitted_work, temen_coop_set_hotness,
-    temen_coop_shim_ptr, temen_coop_shim_wasm, temen_coop_slot_unit, temen_coop_spill_bytes,
-    temen_coop_spill_ptr, temen_coop_table_gen, temen_coop_table_log2, temen_coop_tierup_win_len,
-    temen_coop_tierup_win_ptr, temen_coop_value, temen_coop_wasm_len, temen_coop_wasm_ptr,
-    temen_coop_win_len, temen_coop_win_ptr, temen_framebuffer_height, temen_framebuffer_len,
-    temen_framebuffer_ptr, temen_framebuffer_width, temen_onramp_artifact_ptr, temen_onramp_close,
-    temen_onramp_frame_begin, temen_onramp_freeze, temen_onramp_key, temen_onramp_moment_free,
-    temen_onramp_moment_restore, temen_onramp_moment_take, temen_onramp_open, temen_onramp_open_fs,
+    temen_coop_shim_ptr, temen_coop_shim_wasm, temen_coop_slot_func, temen_coop_slot_unit,
+    temen_coop_spill_bytes, temen_coop_spill_ptr, temen_coop_table_gen, temen_coop_table_log2,
+    temen_coop_tierup_win_len, temen_coop_tierup_win_ptr, temen_coop_value, temen_coop_wasm_len,
+    temen_coop_wasm_ptr, temen_coop_win_len, temen_coop_win_ptr, temen_framebuffer_height,
+    temen_framebuffer_len, temen_framebuffer_ptr, temen_framebuffer_width,
+    temen_onramp_artifact_ptr, temen_onramp_close, temen_onramp_frame_begin, temen_onramp_freeze,
+    temen_onramp_key, temen_onramp_moment_free, temen_onramp_moment_restore,
+    temen_onramp_moment_take, temen_onramp_open, temen_onramp_open_fs,
     temen_onramp_set_grant_instantiator, temen_onramp_thaw, temen_onramp_timeline_begin_tick,
     temen_onramp_timeline_close, temen_onramp_timeline_end_tick, temen_onramp_timeline_key,
     temen_onramp_timeline_open, temen_onramp_timeline_seek_begin, temen_onramp_timeline_tick,
@@ -239,8 +240,30 @@ fn service_coop_on_wasmi(n_results: usize) -> Result<Vec<i64>, i32> {
                 _ => panic!("non-integer result"),
             })
             .collect()),
-        // #1822: the code the emitted frames passed to `env.trap` (0 for a native wasm trap).
-        Err(_) => Err(store.data().trap),
+        // #1822 / #2409: `env.trap` code, else native wasm trap classification.
+        Err(ref e) => Err(wasmi_trap_code(e, store.data().trap)),
+    }
+}
+
+/// Mirror `coop-driver.js`'s `trapOf` (`#2126`, `#2409`): prefer the code emitted frames passed
+/// to `env.trap`, else classify wasmi's native `TrapCode` into `temen_ir::trap_code`.
+fn wasmi_trap_code(err: &wasmi::Error, last_trap: i32) -> i32 {
+    if last_trap != 0 {
+        return last_trap;
+    }
+    match err.as_trap_code() {
+        Some(wasmi::core::TrapCode::IntegerDivisionByZero) => {
+            temen_ir::trap_code::DIV_BY_ZERO as i32
+        }
+        Some(wasmi::core::TrapCode::IntegerOverflow) => temen_ir::trap_code::INT_OVERFLOW as i32,
+        Some(wasmi::core::TrapCode::BadConversionToInteger) => {
+            temen_ir::trap_code::BAD_CONVERSION as i32
+        }
+        Some(wasmi::core::TrapCode::IndirectCallToNull | wasmi::core::TrapCode::BadSignature) => {
+            temen_ir::trap_code::INDIRECT_CALL_TYPE as i32
+        }
+        Some(wasmi::core::TrapCode::StackOverflow) => temen_ir::trap_code::STACK_OVERFLOW as i32,
+        _ => 0,
     }
 }
 
@@ -496,8 +519,8 @@ fn run_emitted_coop(
                 _ => panic!("non-integer result"),
             })
             .collect()),
-        // #1822: the code the emitted frames passed to `env.trap` (0 for a native wasm trap).
-        Err(_) => Err(*store.data()),
+        // #1822 / #2409: the code the emitted frames passed to `env.trap` (or native wasm trap).
+        Err(ref e) => Err(wasmi_trap_code(e, *store.data())),
     }
 }
 
@@ -1206,8 +1229,12 @@ fn sync_table_in(mut ctx: impl AsContextMut<Data = DriverData>) -> bool {
                         })
                     }
                 };
+                let fn_idx = temen_coop_slot_func(slot as u32);
+                let exp = format!("f{fn_idx}");
                 match inst {
-                    Some(i) => i.get_func(&ctx, "f0"),
+                    Some(i) => i
+                        .get_func(&ctx, &exp)
+                        .or_else(|| shim_in(&mut ctx, slot as u32, uid)),
                     // Interpreter-only unit ⇒ a bounce shim, keyed (like the unit cache) on the
                     // identity rather than the guest-revocable handle (#1339).
                     None => shim_in(&mut ctx, slot as u32, uid),
@@ -1360,7 +1387,7 @@ impl CoopB2Driver {
                     .collect();
                 temen_coop_deliver(slots.as_ptr(), slots.len());
             }
-            Err(_) => temen_coop_deliver_trap(self.store.data().last_trap),
+            Err(ref e) => temen_coop_deliver_trap(wasmi_trap_code(e, self.store.data().last_trap)),
         }
     }
 
@@ -1425,7 +1452,9 @@ impl CoopB2Driver {
                     .collect();
                 temen_coop_deliver_jit(slots.as_ptr(), slots.len());
             }
-            Err(_) => temen_coop_deliver_jit_trap(self.store.data().last_trap),
+            Err(ref e) => {
+                temen_coop_deliver_jit_trap(wasmi_trap_code(e, self.store.data().last_trap))
+            }
         }
     }
 
@@ -6114,6 +6143,11 @@ impl CoopB2Driver {
                 temen_coop_deliver(slots.as_ptr(), slots.len());
                 None
             }
+            Err(ref e) => {
+                self.writeback();
+                temen_coop_deliver_trap(wasmi_trap_code(e, self.store.data().last_trap));
+                None
+            }
             _ => {
                 self.writeback();
                 temen_coop_deliver_trap(self.store.data().last_trap);
@@ -7038,4 +7072,282 @@ export 1 func "tick" 1
         );
         temen_onramp_close();
     }
+}
+
+/// #2302: a **non-shimmable** module (containing a function with a non-marshallable `cap` param)
+/// with `data ro` must still emit **paged** (`compile_module_tierup_paged`) instead of falling into
+/// unpaged `compile_module_tierup` and silently overwriting read-only data.
+#[test]
+fn non_shimmable_rodata_guest_opens_paged_and_traps_ro_store() {
+    let _g = ffi_guard();
+    let src = r#"memory 16
+data ro 34816 "abcdefgh"
+func () -> (i64) {
+block 0 () {
+  vx = call 1 ()
+  return vx
+  }
+}
+func () -> (i64) {
+block 0 () {
+  va = i64.const 34816
+  vb = i64.const 99
+  i64.store va vb
+  vr = i64.load va
+  return vr
+  }
+}
+func (cap) -> () {
+block 0 (vc: cap) {
+  return
+  }
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let bytes = temen_encode::encode_module(&m);
+    let want = onramp_exec_root(&m, b"");
+    assert_eq!(want.status, STATUS_TRAP);
+    assert_eq!(
+        want.trap,
+        Some(temen_runtime::temen_kernel::Trap::MemoryFault)
+    );
+
+    let opened = temen_coop_open(
+        bytes.as_ptr(),
+        bytes.len(),
+        core::ptr::null(),
+        0,
+        0,
+        core::ptr::null(),
+        0,
+        COOP_LEAF_OFF,
+    );
+    assert_eq!(opened, 0, "open (status {})", temen_status());
+    assert_ne!(
+        temen_coop_paged(),
+        0,
+        "non-shimmable rodata guest must still open paged (#2302)"
+    );
+    let (_, tierups, _) = drive_coop_b2_session_allow_trap_counting(&m);
+    assert!(tierups >= 1, "store leaf must run emitted");
+    assert_eq!(temen_status(), STATUS_TRAP);
+    let trap = unsafe { std::slice::from_raw_parts(temen_trap_ptr(), temen_trap_len()) };
+    assert_eq!(std::str::from_utf8(trap).unwrap(), "MemoryFault");
+    temen_coop_close();
+}
+
+/// #2409: emitted `call.dyn` to an empty (null) slot or a mistyped slot must deliver
+/// `Trap::IndirectCallType` (code 5) — matching the interpreter — never `Unreachable`.
+#[test]
+fn emitted_call_dyn_null_and_mistyped_slots_trap_indirect_call_type() {
+    let _g = ffi_guard();
+    // Slot 99 is empty/null in the 1024-slot B2 table; slot 2 has type () -> (i64), mismatching
+    // the call site's (i64) -> (i64).
+    let make_src = |slot: i32| {
+        format!(
+            r#"memory 16
+func () -> (i64) {{
+block 0 () {{
+  vs = i64.const {slot}
+  vr = call 1 (vs)
+  return vr
+  }}
+}}
+func (i64) -> (i64) {{
+block 0 (vs64: i64) {{
+  vs = i32.wrap_i64 vs64
+  va = i64.const 7
+  vr = call.dyn (i64) -> (i64) vs (va)
+  return vr
+  }}
+}}
+func () -> (i64) {{
+block 0 () {{
+  vz = i64.const 123
+  return vz
+  }}
+}}
+"#
+        )
+    };
+    for (label, slot) in [("null slot", 99), ("mistyped slot", 2)] {
+        let m = temen_text::parse_module(&make_src(slot)).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let want = onramp_exec_root(&m, b"");
+        assert_eq!(want.status, STATUS_TRAP, "oracle {label}");
+        assert_eq!(
+            want.trap,
+            Some(temen_runtime::temen_kernel::Trap::IndirectCallType),
+            "oracle {label}"
+        );
+
+        let bytes = temen_encode::encode_module(&m);
+        let opened = temen_coop_open(
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_LEAF_OFF,
+        );
+        assert_eq!(opened, 0, "open {label}");
+        let (_, tierups, _) = drive_coop_b2_session_allow_trap_counting(&m);
+        assert!(tierups >= 1, "{label}: call.dyn leaf must run emitted");
+        assert_eq!(temen_status(), STATUS_TRAP, "{label} status");
+        let trap = unsafe { std::slice::from_raw_parts(temen_trap_ptr(), temen_trap_len()) };
+        assert_eq!(
+            std::str::from_utf8(trap).unwrap(),
+            "IndirectCallType",
+            "{label}: emitted call.dyn must report IndirectCallType, not Unreachable (#2409)"
+        );
+        temen_coop_close();
+    }
+}
+
+/// #2326: a §22 unit that takes a funcref to its own non-entry function (`ref.func 1`) must:
+/// 1. lower `ref.func 1` to the unit's reserved dispatch-table slot (not base module decoy `func 1`),
+/// 2. mirror that slot to the unit's exported `f1` (not `f0`) in the shared wasm table, so emitted
+///    `call.dyn` from both inside the unit and from the host module dispatches `unit.f1` (`x + 42`),
+///    not the host's decoy `f1` (`x + 1000`).
+#[test]
+fn unit_own_ref_func_and_non_entry_slot_dispatch_match_oracle() {
+    let _g = ffi_guard();
+    let unit_src = r#"memory 16
+func () -> (i32) {
+block 0 () {
+  vf = ref.func 1
+  return vf
+  }
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 42
+  vr = i64.add vx vk
+  return vr
+  }
+}
+"#;
+    let unit_m = temen_text::parse_module(unit_src).expect("parse unit");
+    temen_verify::verify_module(&unit_m).expect("verify unit");
+    let blob = temen_encode::encode_module(&unit_m);
+    let blob_len = blob.len();
+
+    let (_, jit_h) = onramp_out_jit_handles();
+    // Host module: func 1 is a decoy (i64) -> (i64) returning x + 1000!
+    // Entry compiles & installs the unit, calls its installed entry (which returns `ref.func 1`
+    // from the unit) via emitted `call.dyn`, then calls THAT returned funcref (pointing at the
+    // unit's `f1` slot!) via emitted `call.dyn` with argument 5 -> must return 47, never 1005.
+    let guest_src = format!(
+        r#"memory 16
+import 0 "vm_jit_compile" (i64, i64) -> (i64)
+func () -> (i64) {{
+block 0 () {{
+  vp = i64.const 20480
+  vl = i64.const {blob_len}
+  vh = call.import 0 (vp, vl)
+  vjit = i32.const {jit_h}
+  vs64 = call.cap 9 3 (i64) -> (i64) vjit (vh)
+  vr = call 2 (vs64)
+  return vr
+  }}
+}}
+func (i64) -> (i64) {{
+block 0 (vx: i64) {{
+  vk = i64.const 1000
+  vr = i64.add vx vk
+  return vr
+  }}
+}}
+func (i64) -> (i64) {{
+block 0 (vs64: i64) {{
+  vs = i32.wrap_i64 vs64
+  vfn = call.dyn () -> (i32) vs ()
+  vx = i64.const 5
+  vr = call.dyn (i64) -> (i64) vfn (vx)
+  return vr
+  }}
+}}
+export 0 func "_start" 0
+"#
+    );
+    let mut m = temen_text::parse_module(&guest_src).expect("parse guest");
+    m.data.push(temen_ir::Data {
+        offset: 20480,
+        readonly: false,
+        bytes: blob,
+    });
+    temen_verify::verify_module(&m).expect("verify guest");
+    let want = onramp_exec_root(&m, b"");
+    assert_eq!(want.status, STATUS_OK, "oracle status");
+    assert_eq!(
+        want.value, 47,
+        "oracle must call unit.f1 (5 + 42), not decoy (1005)"
+    );
+
+    let bytes = temen_encode::encode_module(&m);
+    let opened = temen_coop_open(
+        bytes.as_ptr(),
+        bytes.len(),
+        core::ptr::null(),
+        0,
+        0,
+        core::ptr::null(),
+        0,
+        COOP_LEAF_OFF,
+    );
+    assert_eq!(opened, 0, "open");
+    let (d, tierups, invokes) = drive_coop_b2_session_allow_trap_counting(&m);
+    assert_eq!(temen_status(), STATUS_OK, "emitted status");
+    assert_eq!(
+        temen_coop_value(),
+        47,
+        "emitted call.dyn through unit's ref.func 1 must return 47, not decoy 1005 (#2326)"
+    );
+    assert!(tierups >= 1, "func 2 must run emitted");
+    assert_eq!(invokes, 0, "both calls ran via shared-table call.dyn");
+    assert!(
+        d.bounces().is_empty(),
+        "unit f0 and unit f1 must dispatch natively in the shared table without bouncing, got {:?}",
+        d.bounces()
+    );
+    temen_coop_close();
+}
+
+/// #2910: abandoning a reactor frame mid-run (driver throws or calls `temen_coop_close` before
+/// DONE/TRAP) must finalize the abandoned frame cleanly and leave the reactor intact for subsequent
+/// frames (never trapping `ThreadFault` or stranding the window).
+#[test]
+fn abandoned_reactor_frame_recovers_on_next_frame() {
+    let _g = ffi_guard();
+    reactor_open(BOUNCE);
+    // Run frame 0 cleanly as baseline.
+    let (st0, hash0) = reactor_frame(true);
+    assert_eq!(st0, STATUS_OK);
+
+    // Begin frame 1, pump once to surface its emitted TIERUP, then abandon it via temen_coop_close.
+    assert_eq!(temen_onramp_frame_begin(1, 0), 0);
+    let ev = temen_coop_run();
+    assert_eq!(ev, COOP_RUN_TIERUP, "frame 1 should pause on emitted tick");
+    temen_coop_close();
+
+    // Frame 2 must start and finish cleanly with the reactor's window intact!
+    let (st2, hash2) = reactor_frame(true);
+    assert_eq!(st2, STATUS_OK, "frame after abandoned frame must succeed");
+    assert_ne!(
+        hash2, 0,
+        "frame 2 presented valid pixels (baseline {hash0})"
+    );
+
+    // Also test abandoning by directly opening the next frame without explicit temen_coop_close.
+    assert_eq!(temen_onramp_frame_begin(1, 0), 0);
+    assert_eq!(temen_coop_run(), COOP_RUN_TIERUP);
+    let (st3, _) = reactor_frame(true);
+    assert_eq!(
+        st3, STATUS_OK,
+        "frame_begin replacing an abandoned frame must succeed"
+    );
+    temen_onramp_close();
 }

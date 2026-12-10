@@ -401,11 +401,19 @@ impl<'a> EmittedCall<'a> {
             .table_gen
     }
 
-    /// Installed §22 unit `(domain_id, unit_id)` at dispatch-table `slot`, if any.
-    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+    /// Installed or `ref.func`-reserved §22 unit `(domain_id, unit_id, func_idx)` at
+    /// dispatch-table `slot`, if any.
+    pub fn slot_unit_func(&self, slot: u32) -> Option<(u32, u32, u32)> {
         let jit = self.world.jit.read().unwrap_or_else(|e| e.into_inner());
         let (unit_id, func_idx) = jit.slot_unit(slot)?;
-        (func_idx == 0).then_some((self.world.domain.id.0, unit_id))
+        Some((self.world.domain.id.0, unit_id, func_idx))
+    }
+
+    /// Installed or `ref.func`-reserved §22 unit `(domain_id, unit_id)` at dispatch-table `slot`,
+    /// if any.
+    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+        let (dom, unit_id, _func_idx) = self.slot_unit_func(slot)?;
+        Some((dom, unit_id))
     }
 
     /// Emitted wasm bytes for §22 unit `(domain_id, unit_id)`.
@@ -421,13 +429,21 @@ impl<'a> EmittedCall<'a> {
     }
 
     /// Entry signature `(params, results)` for §22 unit `(domain_id, unit_id)`.
-    pub fn unit_sig(&self, (domain_id, unit_id): (u32, u32)) -> Option<crate::UnitSig> {
+    pub fn unit_sig(&self, key: (u32, u32)) -> Option<crate::UnitSig> {
+        self.unit_func_sig(key, 0)
+    }
+
+    /// Signature `(params, results)` for function `func_idx` of §22 unit `(domain_id, unit_id)`.
+    pub fn unit_func_sig(
+        &self,
+        (domain_id, unit_id): (u32, u32),
+        func_idx: u32,
+    ) -> Option<crate::UnitSig> {
         if domain_id != self.world.domain.id.0 {
             return None;
         }
         let jit = self.world.jit.read().unwrap_or_else(|e| e.into_inner());
-        let u = jit.get_unit_by_id(unit_id)?;
-        Some((u.entry_params.clone(), u.entry_results.clone()))
+        jit.get_unit_by_id(unit_id)?.func_sig(func_idx)
     }
 }
 

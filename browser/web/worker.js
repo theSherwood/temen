@@ -73,6 +73,7 @@ self.onmessage = async (e) => {
     nfuncs: () => ex.temen_x2_nfuncs(),
     tableGen: () => ex.temen_x2_table_gen(),
     slotUnit: (slot) => ex.temen_x2_slot_unit(slot),
+    slotFunc: (slot) => ex.temen_x2_slot_func(slot),
     slotUnitBytes: (slot) => x2Bytes(ex.temen_x2_slot_wasm_len(slot)),
     shimBytes: (slot) => x2Bytes(ex.temen_x2_shim_len(slot)),
     callInterp: (target, argsPtr, spillLen) => ex.temen_x2_call_interp(target, argsPtr, spillLen),
@@ -102,6 +103,7 @@ self.onmessage = async (e) => {
           tableLog2: () => 0,
           nfuncs: () => 0,
           slotUnit: () => -1n,
+          slotFunc: () => 0,
           slotUnitBytes: () => null,
           shimBytes: () => null,
         });

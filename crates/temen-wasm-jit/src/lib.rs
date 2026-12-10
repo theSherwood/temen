@@ -1956,6 +1956,18 @@ pub fn compile_module_b2(
     shared_memory: bool,
     table_log2: u32,
 ) -> Result<Vec<u8>, Error> {
+    compile_module_b2_with_ref_slots(m, shared_memory, table_log2, None)
+}
+
+/// Like [`compile_module_b2`], with an optional per-function dispatch-table slot map (`ref_slots`)
+/// for §22 units that take `ref.func` of their own functions (`#2326`): `Inst::RefFunc { func }`
+/// lowers to `i32.const ref_slots[func]` instead of `i32.const func` (module 0's function index).
+pub fn compile_module_b2_with_ref_slots(
+    m: &Module,
+    shared_memory: bool,
+    table_log2: u32,
+    ref_slots: Option<&[u32]>,
+) -> Result<Vec<u8>, Error> {
     let a = analyze(m);
     if !a.in_subset.iter().all(|&s| s) {
         return Err(Error::Unsupported(
@@ -1973,7 +1985,7 @@ pub fn compile_module_b2(
     let n = m.funcs.len();
     let emitted: Vec<usize> = (0..n).collect();
     let wasm_of: Vec<Option<u32>> = (0..n).map(|i| Some(IMPORTED_FUNCS + i as u32)).collect();
-    emit_module(
+    emit_module_inner(
         m,
         shared_memory,
         &emitted,
@@ -1985,6 +1997,7 @@ pub fn compile_module_b2(
         &[],
         &[],
         &[],
+        ref_slots.unwrap_or(&[]),
     )
 }
 
@@ -3182,13 +3195,15 @@ pub fn compile_jit(m: &Module, shape: Shape, shared_memory: bool) -> Result<Arti
             drive: DriveMode::InterpDriven,
         })
     };
-    // A module that manages its own pages (`map`/`unmap`/`protect`) can't be accelerated on the
-    // mask-only tier — an emitted access ignores page state the interpreter would trap on — so emit
-    // nothing and run it wholly on the interpreter (DESIGN.md §14 "wasm-JIT tier coverage"). Checked
-    // before the shape split so it holds for `Threaded`/tier-up too, not just the rooted paths.
+    // A module that manages its own pages (`map`/`unmap`/`protect`) or carries `readonly` data
+    // segments (#2302) can't be accelerated on the mask-only tier — an emitted store ignores page
+    // state the interpreter would trap `MemoryFault` on — so emit nothing and run it wholly on the
+    // interpreter (DESIGN.md §14 "wasm-JIT tier coverage"; page-checked callers use
+    // `compile_jit_page_checked`). Checked before the shape split so it holds for `Threaded`/tier-up
+    // too, not just the rooted paths.
     // #1546: a module that can reach `gc.roots` declines the same way and for the same reason — an
     // emitted frame is invisible to the op's scan (see [`module_uses_gc_roots`]).
-    if module_uses_page_ops(m) {
+    if module_uses_page_ops(m) || m.data.iter().any(|d| d.readonly && !d.bytes.is_empty()) {
         return compile_interp_only(m, shared_memory);
     }
     match shape {
@@ -3281,6 +3296,37 @@ fn emit_module(
     cross_module: &[bool],
     split_plan: &[Option<Vec<usize>>],
     gc_reach: &[bool],
+) -> Result<Vec<u8>, Error> {
+    emit_module_inner(
+        m,
+        shared_memory,
+        emitted,
+        wasm_of,
+        interp_leaf,
+        reserved_table_log2,
+        paged,
+        null_guard,
+        cross_module,
+        split_plan,
+        gc_reach,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_module_inner(
+    m: &Module,
+    shared_memory: bool,
+    emitted: &[usize],
+    wasm_of: &[Option<u32>],
+    interp_leaf: &[bool],
+    reserved_table_log2: Option<u32>,
+    paged: Option<u8>,
+    null_guard: Option<u64>,
+    cross_module: &[bool],
+    split_plan: &[Option<Vec<usize>>],
+    gc_reach: &[bool],
+    ref_slots: &[u32],
 ) -> Result<Vec<u8>, Error> {
     // #1120 Slice 2b intra-function split: `split_plan[fi] = Some(block_group)` ⇒ emit function `fi` as
     // its wrapper (at its normal index) plus K appended block-group functions. Empty ⇒ no splitting (the
@@ -3539,6 +3585,7 @@ fn emit_module(
                 shared_memory,
                 cross_module,
                 gc_reach,
+                ref_slots,
             )?);
         }
     }
@@ -4379,6 +4426,9 @@ struct FnCtx {
     /// definition ([`lay_out_locals`]): a call in spill mode pushes the ones it leaves live.
     captured: Captured,
     pinned: Vec<(u32, ValType)>,
+    /// #2326: per-function domain dispatch-table slots for §22 units that take `ref.func` of their
+    /// own functions (empty for base modules, where function `i` lives at slot `i`).
+    ref_slots: Vec<u32>,
 }
 
 impl FnCtx {
@@ -4416,6 +4466,7 @@ fn emit_func(
     shared: bool,
     cross_module: &[bool],
     gc_reach: &[bool],
+    ref_slots: &[u32],
 ) -> Result<Vec<u8>, Error> {
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
 
@@ -4486,6 +4537,7 @@ fn emit_func(
         shared,
         captured,
         pinned,
+        ref_slots: ref_slots.to_vec(),
     };
 
     let mut code = Vec::new();
@@ -4678,6 +4730,7 @@ fn emit_split_group(
         shared,
         captured,
         pinned,
+        ref_slots: Vec::new(),
     };
 
     let mut code = Vec::new();
@@ -4833,6 +4886,7 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
         shared: false, // the wrapper only marshals params
         captured: Captured::default(),
         pinned: Vec::new(),
+        ref_slots: Vec::new(),
     };
     let mut code = Vec::new();
     emit_fuel_check(&mut cx, &mut code); // the single function-entry safepoint
@@ -5106,6 +5160,7 @@ pub fn compile_split_fn(
                 None,
                 null_guard,
                 shared_memory,
+                &[],
                 &[],
                 &[],
             )?);
@@ -6860,11 +6915,13 @@ fn emit_block_body(
                 }
                 next_val += n_results;
             }
-            // A funcref is the function index as plain `i32` data (§3c) — `RefFunc { func }` ⇒
-            // `i32.const func`. The value it feeds a `CallIndirect` is masked into the table there.
+            // A funcref is the function's dispatch-table slot as plain `i32` data (§3c / #2326):
+            // base modules use `func` directly, while §22 units map `func` through `cx.ref_slots`
+            // so a unit's `ref.func N` names its own function N rather than module 0's.
             Inst::RefFunc { func } => {
+                let slot = cx.ref_slots.get(*func as usize).copied().unwrap_or(*func);
                 code.push(OP_I32_CONST);
-                sleb32(code, *func as i32);
+                sleb32(code, slot as i32);
                 set_result(cx, code, k, &mut next_val);
             }
             // Indirect call through the funcref table (§3c). Push win/env/args, then the masked table

@@ -161,6 +161,10 @@ const NATIVE_TRAPS = [
   [/^(divide by zero|remainder by zero|integer divide by zero|division by zero)$/i, 1], // DIV_BY_ZERO
   [/^divide result unrepresentable$/i, 2], // INT_OVERFLOW
   [/^(float unrepresentable in integer range|invalid conversion to integer|out of bounds trunc operation)$/i, 3], // BAD_CONVERSION
+  // #2409: V8 ("null function or function signature mismatch"), SpiderMonkey ("indirect call to
+  // null" / "indirect call signature mismatch"), JSC ("call_indirect to a signature that does not
+  // match" / "null function" / "call_indirect to null").
+  [/^(null function or function signature mismatch|indirect call to null|indirect call signature mismatch|call_indirect to a signature that does not match|call_indirect to null|null function)$/i, 5], // INDIRECT_CALL_TYPE
 ];
 export const nativeTrap = (e) => {
   if (!(e instanceof WebAssembly.RuntimeError)) return 0;
@@ -375,6 +379,7 @@ export function emittedTier(ex, memory, x) {
   // (or a bounce shim if that function stayed interpreted); a slot past it holds an installed unit's
   // `f0` (fetched by slot, cached by unit identity) or a shim for an interpreter-resident target.
   const nfuncs = x.nfuncs();
+  const slotExport = (slot) => 'f' + (x.slotFunc ? x.slotFunc(slot) : 0);
   const syncTable = async () => {
     const gen = x.tableGen();
     if (gen === syncedGen) return;
@@ -385,12 +390,15 @@ export function emittedTier(ex, memory, x) {
       } else {
         const uid = x.slotUnit(slot);
         if (uid >= 0n) {
+          const exp = slotExport(slot);
+          const shimKey = `${uid}#${exp}`;
           const cached = jitUnits.get(uid);
-          if (cached !== undefined) entry = cached['f0'];
+          if (cached !== undefined) entry = cached[exp] ?? await shimForFast(slot, shimKey);
           else {
             const bytes = x.slotUnitBytes(slot);
-            entry =
-              bytes !== null ? (await unitFor(uid, bytes))['f0'] : await shimForFast(slot, uid);
+            entry = bytes !== null
+              ? ((await unitFor(uid, bytes))[exp] ?? await shimForFast(slot, shimKey))
+              : await shimForFast(slot, shimKey);
           }
         }
       }
@@ -408,15 +416,20 @@ export function emittedTier(ex, memory, x) {
       } else {
         const uid = x.slotUnit(slot);
         if (uid >= 0n) {
+          const exp = slotExport(slot);
+          const shimKey = `${uid}#${exp}`;
           const cached = jitUnits.get(uid);
-          if (cached !== undefined) entry = cached['f0'];
+          if (cached !== undefined) entry = cached[exp] ?? shimForSync(slot, shimKey);
           else {
             const bytes = x.slotUnitBytes(slot);
             if (bytes !== null) {
               // Over the sync compile budget ⇒ a shim now; `syncTable` upgrades it at the next event.
-              try { const u = instantiateUnitSync(bytes); jitUnits.set(uid, u); entry = u['f0']; }
-              catch { entry = shimForSync(slot, uid); }
-            } else entry = shimForSync(slot, uid);
+              try {
+                const u = instantiateUnitSync(bytes);
+                jitUnits.set(uid, u);
+                entry = u[exp] ?? shimForSync(slot, shimKey);
+              } catch { entry = shimForSync(slot, shimKey); }
+            } else entry = shimForSync(slot, shimKey);
           }
         }
       }
@@ -496,6 +509,7 @@ export function windowTier(ex, memory, windowMemory, x) {
     tableLog2: () => 0,
     nfuncs: () => 0,
     slotUnit: () => -1n,
+    slotFunc: () => 0,
     slotUnitBytes: () => null,
     shimBytes: () => null,
     ...x,
@@ -601,6 +615,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     nfuncs: () => ex.temen_coop_nfuncs(),
     tableGen: () => ex.temen_coop_table_gen(),
     slotUnit: (slot) => ex.temen_coop_slot_unit(slot),
+    slotFunc: (slot) => ex.temen_coop_slot_func(slot),
     // The bytes of the unit installed at `slot` (`null` = interpreter-only), fetched **by slot** —
     // the guest typically `release`s the code handle right after `install` (the unit stays installed,
     // only its handle dies), so a by-handle fetch would come back empty and null the slot (#1233).

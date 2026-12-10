@@ -120,7 +120,7 @@ fn shared_window(size: usize) -> (Arc<Region>, *mut u8, std::alloc::Layout) {
 /// bumped to the reservation first, so the emitted mask covers the guest's upper address range (the
 /// driver convention everywhere) — which also makes the emitted `"mapped"` default the full
 /// reservation, exactly why the sync is mandatory here.
-fn emit_unit(unit: &temen_ir::Module) -> Option<Arc<[u8]>> {
+fn emit_unit(unit: &temen_ir::Module, _ref_slots: Option<&[u32]>) -> Option<Arc<[u8]>> {
     let mut e = unit.clone();
     if let Some(mc) = e.memory.as_mut() {
         assert!(mc.size_log2 < RESERVED_LOG2, "test wants a real tail");
