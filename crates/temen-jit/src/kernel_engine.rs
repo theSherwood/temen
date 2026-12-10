@@ -5236,11 +5236,14 @@ fn compile_kernel_unit_inner(
                     let vmctx = b.block_params(entry)[4];
 
                     let sret = uses_sret(&f.results);
-                    let mut call_args = Vec::with_capacity(1 + usize::from(sret) + f.params.len());
+                    let fuel_ptr_in = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+                    let fuel_in = b.ins().load(I64, MemFlags::trusted(), fuel_ptr_in, 0);
+                    let mut call_args = Vec::with_capacity(2 + usize::from(sret) + f.params.len());
                     call_args.push(vmctx);
                     if sret {
                         call_args.push(res_ptr);
                     }
+                    call_args.push(fuel_in);
                     for (i, &pt) in f.params.iter().enumerate() {
                         let raw = b
                             .ins()
@@ -5249,14 +5252,32 @@ fn compile_kernel_unit_inner(
                         call_args.push(v);
                     }
                     let call = b.ins().call(callee_ref, &call_args);
+                    let raw_results: Vec<Value> = b.inst_results(call).to_vec();
+                    let new_fuel = raw_results[0];
+                    // Only commit returned `fuel_rem` on normal exit (`trap_code == 0`); trapping
+                    // paths (`trap_blk`, `stack_ov`, host thunks) already flushed exact fuel to
+                    // `*vmctx.fuel` before unwinding. Reload `OFF_FUEL` in case a fiber migrated.
+                    let trap = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_TRAP_CODE);
+                    let flush_blk = b.create_block();
+                    let done_blk = b.create_block();
+                    b.ins().brif(trap, done_blk, &[], flush_blk, &[]);
+                    b.switch_to_block(flush_blk);
+                    let fuel_ptr_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+                    b.ins()
+                        .store(MemFlags::trusted(), new_fuel, fuel_ptr_out, 0);
                     if !sret {
-                        let results: Vec<Value> = b.inst_results(call).to_vec();
-                        for (i, (&rt, &val)) in f.results.iter().zip(results.iter()).enumerate() {
+                        for (i, (&rt, &val)) in
+                            f.results.iter().zip(raw_results[1..].iter()).enumerate()
+                        {
                             let wide = encode_slot_val(&mut b, rt, val);
                             b.ins()
                                 .store(MemFlags::trusted(), wide, res_ptr, (i * 8) as i32);
                         }
                     }
+                    b.ins().jump(done_blk, &[]);
+                    b.switch_to_block(done_blk);
+                    b.seal_block(flush_blk);
+                    b.seal_block(done_blk);
                     b.ins().return_(&[]);
                     b.finalize();
                 }
@@ -5587,9 +5608,11 @@ fn kernel_sig(params: &[ValType], results: &[ValType]) -> Result<Signature, Kern
     if uses_sret(results) {
         sig.params.push(AbiParam::new(I64)); // sret return-area ptr (rsi)
     }
+    sig.params.push(AbiParam::new(I64)); // register-threaded fuel_rem (#3288)
     for &p in params {
         sig.params.push(AbiParam::new(clif_ty(p)?));
     }
+    sig.returns.push(AbiParam::new(I64)); // updated fuel_rem (#3288)
     if !uses_sret(results) {
         for &r in results {
             sig.returns.push(AbiParam::new(clif_ty(r)?));
@@ -5740,11 +5763,9 @@ struct LowerCtx<'a> {
     /// Precomputed loop-invariant `usub_sat(mem_reserved, need - 1)` values in `entry_setup` for
     /// `BoundMode::DynamicVmCtx`, keyed by `need = width + offset`.
     dyn_limits: std::collections::HashMap<u64, Variable>,
-    /// Entry-loaded `vmctx.fuel` pointer (`*mut FuelCell`), reloaded after calls/slow-paths that
-    /// may migrate this fiber across carriers.
-    fuel_ptr: Variable,
-    /// Register-cached `FuelCell.remaining`, decremented inline at IR safepoints and flushed back
-    /// to `*fuel_ptr` before exits, calls, traps, and safepoint slow paths (#3285).
+    /// Register-threaded `FuelCell.remaining`, passed in/out across guest calls (#3288),
+    /// decremented inline at IR safepoints, and flushed back to `*vmctx.fuel` only at host
+    /// boundaries, `setjmp`, traps, and safepoint slow paths (#3285).
     fuel_rem: Variable,
     /// Shared per-function `[i64; MAX_CAP_ARGS]` marshalling buffer for `krt_cap_call`.
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
@@ -5842,14 +5863,13 @@ fn lower_func(
     }
 
     let sret = uses_sret(&f.results);
-    let ret_tys: Vec<Type> = if sret {
-        Vec::new()
-    } else {
-        f.results
-            .iter()
-            .map(|&t| clif_ty(t))
-            .collect::<Result<_, _>>()?
-    };
+    let mut ret_tys: Vec<Type> = Vec::with_capacity(1 + if sret { 0 } else { f.results.len() });
+    ret_tys.push(I64); // threaded fuel_rem
+    if !sret {
+        for &t in &f.results {
+            ret_tys.push(clif_ty(t)?);
+        }
+    }
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.types, m.memory.is_some());
     let (has_mem, raw_mem_needs) = collect_mem_needs(f);
     let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
@@ -5864,7 +5884,6 @@ fn lower_func(
     let mem_base_var = has_mem.then(|| b.declare_var(I64));
     let mem_reserved_var = has_dyn_mem.then(|| b.declare_var(I64));
     let mem_guard_var = b.declare_var(I64);
-    let fuel_ptr_var = b.declare_var(I64);
     let fuel_rem_var = b.declare_var(I64);
     let demand_page_var = (demand_pages > 0 && has_mem).then(|| b.declare_var(I64));
     let fp_var = uses_setjmp.then(|| b.declare_var(I64));
@@ -5886,8 +5905,8 @@ fn lower_func(
     b.append_block_param(trap_blk, I64);
     let unwind_blk = b.create_block();
 
-    // Entry setup block: load vmctx, check stack limit before any host call, then load poll_ptr,
-    // fuel_ptr/fuel_rem, mem_base (when used), and hoist each distinct `DynamicVmCtx` limit.
+    // Entry setup block: bind vmctx, optional sret, and register-threaded fuel_rem, check stack
+    // limit before any host call, then load mem_base (when used) and hoist `DynamicVmCtx` limits.
     b.switch_to_block(entry_setup);
     b.seal_block(entry_setup);
     let entry_params: Vec<Value> = b.block_params(entry_setup).to_vec();
@@ -5896,6 +5915,7 @@ fn lower_func(
     if let Some(sv) = sret_var {
         b.def_var(sv, entry_params[1]);
     }
+    let fuel_in = entry_params[if sret { 2 } else { 1 }];
 
     // Always-on software stack-overflow check (STACK_GUARD.md): runs before any host call or
     // safepoint so unbounded recursion traps `Trap::StackOverflow` cleanly on both thread and
@@ -5912,6 +5932,8 @@ fn lower_func(
         b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
         b.switch_to_block(stack_ov);
         b.set_cold_block(stack_ov);
+        let fp = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_FUEL);
+        b.ins().store(MemFlags::trusted(), fuel_in, fp, 0);
         let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
         b.ins()
             .store(MemFlags::trusted(), tc, vmctx_val, OFF_TRAP_CODE);
@@ -5920,10 +5942,7 @@ fn lower_func(
         b.switch_to_block(stack_ok);
     }
 
-    let fuel_ptr = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_FUEL);
-    let fuel_rem = b.ins().load(I64, MemFlags::trusted(), fuel_ptr, 0);
-    b.def_var(fuel_ptr_var, fuel_ptr);
-    b.def_var(fuel_rem_var, fuel_rem);
+    b.def_var(fuel_rem_var, fuel_in);
     if let Some(mv) = mem_base_var {
         let mem_base = b.ins().load(
             I64,
@@ -6004,7 +6023,6 @@ fn lower_func(
         mem_reserved: mem_reserved_var,
         mem_guard: mem_guard_var,
         dyn_limits,
-        fuel_ptr: fuel_ptr_var,
         fuel_rem: fuel_rem_var,
         cap_buf: core::cell::Cell::new(None),
         demand_page,
@@ -6019,7 +6037,7 @@ fn lower_func(
     // Charge function-entry IR safepoint (Invariant 9).
     emit_safepoint(&mut b, &lctx);
 
-    let param_start = if sret_var.is_some() { 2 } else { 1 };
+    let param_start = if sret_var.is_some() { 3 } else { 2 };
     let init_args: Vec<BlockArg> = entry_params[param_start..]
         .iter()
         .copied()
@@ -6392,22 +6410,22 @@ fn emit_check_trap_cold(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     b.switch_to_block(cont);
 }
 
-/// Flush the register-cached `FuelCell.remaining` back to `*fuel_ptr`.
+/// Flush the register-cached `FuelCell.remaining` back to `*vmctx.fuel`.
 #[inline]
 fn emit_fuel_flush(b: &mut FunctionBuilder, lctx: &LowerCtx) {
-    let fp = b.use_var(lctx.fuel_ptr);
+    let vm = b.use_var(lctx.vmctx);
+    let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let rem = b.use_var(lctx.fuel_rem);
     b.ins().store(MemFlags::trusted(), rem, fp, 0);
 }
 
-/// Reload `fuel_ptr` from `vmctx.fuel` and `fuel_rem` from `*fuel_ptr` after any call that may
-/// consume fuel, refill fuel, or migrate this fiber onto another carrier.
+/// Reload `fuel_rem` from `*vmctx.fuel` after any host call or `setjmp` that may consume fuel,
+/// refill fuel, or migrate this fiber onto another carrier.
 #[inline]
 fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     let vm = b.use_var(lctx.vmctx);
     let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let rem = b.ins().load(I64, MemFlags::trusted(), fp, 0);
-    b.def_var(lctx.fuel_ptr, fp);
     b.def_var(lctx.fuel_rem, rem);
 }
 
@@ -6427,10 +6445,10 @@ fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx) {
 
     b.switch_to_block(slow);
     // `rem == 0`; store `0` so `krt_safepoint_slow` sees the exhausted cell.
-    let fp = b.use_var(lctx.fuel_ptr);
+    let vm = b.use_var(lctx.vmctx);
+    let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let zero = b.ins().iconst(I64, 0);
     b.ins().store(MemFlags::trusted(), zero, fp, 0);
-    let vm = b.use_var(lctx.vmctx);
     b.ins().call(lctx.thunks.fuel_refill, &[vm]);
     emit_check_trap_cold(b, lctx);
     emit_fuel_reload(b, lctx);
@@ -7557,11 +7575,11 @@ fn lower_inst(
 
         // ---- Calls & capabilities ----
         Inst::Call { func, args } => {
-            emit_fuel_flush(b, lctx);
             let callee_results = &lctx.m.funcs[*func as usize].results;
             let sret = uses_sret(callee_results);
             let vm = b.use_var(lctx.vmctx);
-            let mut call_args = Vec::with_capacity(1 + usize::from(sret) + args.len());
+            let fuel = b.use_var(lctx.fuel_rem);
+            let mut call_args = Vec::with_capacity(2 + usize::from(sret) + args.len());
             call_args.push(vm);
             let sret_slot = if sret {
                 let slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -7574,10 +7592,14 @@ fn lower_inst(
             } else {
                 None
             };
+            call_args.push(fuel);
             for &a in args.iter() {
                 call_args.push(v(a));
             }
             let call = b.ins().call(lctx.local_funcs[func], &call_args);
+            let raw: Vec<Value> = b.inst_results(call).to_vec();
+            emit_check_trap(b, lctx);
+            b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 callee_results
                     .iter()
@@ -7588,23 +7610,17 @@ fn lower_inst(
                     })
                     .collect()
             } else {
-                b.inst_results(call).to_vec()
+                raw[1..].to_vec()
             };
-            emit_check_trap(b, lctx);
-            emit_fuel_reload(b, lctx);
             results
         }
         Inst::CallIndirect(c) => {
             let ft = func_sig(lctx.m, c.ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
-            emit_fuel_flush(b, lctx);
             let sret = uses_sret(&ft.results);
             let vm = b.use_var(lctx.vmctx);
-            let saved_got = match lctx.got_var {
-                Some(gv) => b.use_var(gv),
-                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
-            };
-            let mut call_args = Vec::with_capacity(1 + usize::from(sret) + c.args.len());
+            let fuel = b.use_var(lctx.fuel_rem);
+            let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
             call_args.push(vm);
             let sret_slot = if sret {
                 let slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -7617,12 +7633,61 @@ fn lower_inst(
             } else {
                 None
             };
+            call_args.push(fuel);
             for &a in c.args.iter() {
                 call_args.push(v(a));
             }
+            // GOT fast path (#3288): non-PIC callers execute with `vmctx.got == 0` and PIC callers
+            // carry their own `got_var`, so same-GOT / non-PIC calls skip all `OFF_GOT` memory ops.
+            let need_swap = match lctx.got_var {
+                Some(gv) => {
+                    let sg = b.use_var(gv);
+                    b.ins().icmp(IntCC::NotEqual, rec_got, sg)
+                }
+                None => b.ins().icmp_imm(IntCC::NotEqual, rec_got, 0),
+            };
+            let fast_blk = b.create_block();
+            let swap_blk = b.create_block();
+            let join_blk = b.create_block();
+            b.set_cold_block(swap_blk);
+            b.append_block_param(join_blk, I64); // returned fuel_rem
+            if !sret {
+                for &rt in &ft.results {
+                    b.append_block_param(join_blk, clif_ty(rt)?);
+                }
+            }
+            b.ins().brif(need_swap, swap_blk, &[], fast_blk, &[]);
+
+            b.switch_to_block(fast_blk);
+            let call_fast = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+            let fast_args: Vec<BlockArg> = b
+                .inst_results(call_fast)
+                .iter()
+                .copied()
+                .map(BlockArg::Value)
+                .collect();
+            b.ins().jump(join_blk, &fast_args);
+
+            b.switch_to_block(swap_blk);
+            let saved_got = match lctx.got_var {
+                Some(gv) => b.use_var(gv),
+                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+            };
             b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
-            let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+            let call_swap = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
             b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
+            let swap_args: Vec<BlockArg> = b
+                .inst_results(call_swap)
+                .iter()
+                .copied()
+                .map(BlockArg::Value)
+                .collect();
+            b.ins().jump(join_blk, &swap_args);
+
+            b.switch_to_block(join_blk);
+            let raw: Vec<Value> = b.block_params(join_blk).to_vec();
+            emit_check_trap(b, lctx);
+            b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 ft.results
                     .iter()
@@ -7633,10 +7698,8 @@ fn lower_inst(
                     })
                     .collect()
             } else {
-                b.inst_results(call).to_vec()
+                raw[1..].to_vec()
             };
-            emit_check_trap(b, lctx);
-            emit_fuel_reload(b, lctx);
             results
         }
         Inst::CapCall(c) => {
@@ -7707,7 +7770,6 @@ fn lower_inst(
                 .import_op_sig(c.import, 0)
                 .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
-                emit_fuel_flush(b, lctx);
                 let &ci = pi
                     .call_sym_idx
                     .get(&c.import)
@@ -7724,7 +7786,8 @@ fn lower_inst(
                 let sig_ref = b.import_signature(sig);
                 let sret = uses_sret(&ft.results);
                 let vm = b.use_var(lctx.vmctx);
-                let mut call_args = Vec::with_capacity(1 + usize::from(sret) + c.args.len());
+                let fuel = b.use_var(lctx.fuel_rem);
+                let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
                 call_args.push(vm);
                 let sret_slot = if sret {
                     let slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -7737,12 +7800,16 @@ fn lower_inst(
                 } else {
                     None
                 };
+                call_args.push(fuel);
                 for &a in c.args.iter() {
                     call_args.push(v(a));
                 }
                 b.ins().store(MemFlags::trusted(), callee_got, vm, OFF_GOT);
                 let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
                 b.ins().store(MemFlags::trusted(), my_got, vm, OFF_GOT);
+                let raw: Vec<Value> = b.inst_results(call).to_vec();
+                emit_check_trap(b, lctx);
+                b.def_var(lctx.fuel_rem, raw[0]);
                 let results: Vec<Value> = if let Some(slot) = sret_slot {
                     ft.results
                         .iter()
@@ -7753,10 +7820,8 @@ fn lower_inst(
                         })
                         .collect()
                 } else {
-                    b.inst_results(call).to_vec()
+                    raw[1..].to_vec()
                 };
-                emit_check_trap(b, lctx);
-                emit_fuel_reload(b, lctx);
                 results
             } else {
                 let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
@@ -8518,14 +8583,13 @@ fn lower_pic_cap_thunk(
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
     let sret = uses_sret(result_tys);
-    let ret_tys: Vec<Type> = if sret {
-        Vec::new()
-    } else {
-        result_tys
-            .iter()
-            .map(|&t| clif_ty(t))
-            .collect::<Result<_, _>>()?
-    };
+    let mut ret_tys: Vec<Type> = Vec::with_capacity(1 + if sret { 0 } else { result_tys.len() });
+    ret_tys.push(I64); // threaded fuel_rem
+    if !sret {
+        for &t in result_tys {
+            ret_tys.push(clif_ty(t)?);
+        }
+    }
 
     let mut b = FunctionBuilder::new(clif_func, fb_ctx);
     let entry = b.create_block();
@@ -8535,7 +8599,8 @@ fn lower_pic_cap_thunk(
     let entry_params: Vec<Value> = b.block_params(entry).to_vec();
     let vmctx = entry_params[0];
     let sret_ptr = sret.then(|| entry_params[1]);
-    let arg_start = if sret { 2 } else { 1 };
+    let fuel_in = entry_params[if sret { 2 } else { 1 }];
+    let arg_start = if sret { 3 } else { 2 };
     let args = &entry_params[arg_start..];
 
     // Software stack-overflow check (required before any `call`).
@@ -8551,6 +8616,8 @@ fn lower_pic_cap_thunk(
         b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
         b.switch_to_block(stack_ov);
         b.set_cold_block(stack_ov);
+        let fp = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+        b.ins().store(MemFlags::trusted(), fuel_in, fp, 0);
         let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
         b.ins().store(MemFlags::trusted(), tc, vmctx, OFF_TRAP_CODE);
         let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
@@ -8578,6 +8645,8 @@ fn lower_pic_cap_thunk(
         let wide = widen_to_i64(&mut b, pt, arg);
         b.ins().stack_store(wide, slot, (i * 8) as i32);
     }
+    let fp_in = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+    b.ins().store(MemFlags::trusted(), fuel_in, fp_in, 0);
     let buf_ptr = b.ins().stack_addr(I64, slot, 0);
     let zero = b.ins().iconst(I32, 0);
     let tid = b.ins().iconst(I32, i64::from(CAP_IMPORT_TYPE_ID));
@@ -8585,6 +8654,8 @@ fn lower_pic_cap_thunk(
     let counts = b.ins().iconst(I64, counts_imm as i64);
     b.ins()
         .call(cap_call_ref, &[vmctx, buf_ptr, zero, tid, op, counts]);
+    let fp_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+    let fuel_out = b.ins().load(I64, MemFlags::trusted(), fp_out, 0);
 
     if let Some(ptr) = sret_ptr {
         for (i, &rt) in result_tys.iter().enumerate() {
@@ -8593,9 +8664,10 @@ fn lower_pic_cap_thunk(
             let enc = encode_slot_val(&mut b, rt, val);
             b.ins().store(MemFlags::trusted(), enc, ptr, (i * 8) as i32);
         }
-        b.ins().return_(&[]);
+        b.ins().return_(&[fuel_out]);
     } else {
-        let mut res = Vec::with_capacity(result_tys.len());
+        let mut res = Vec::with_capacity(1 + result_tys.len());
+        res.push(fuel_out);
         for (i, &rt) in result_tys.iter().enumerate() {
             let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
             res.push(narrow_from_i64(&mut b, rt, wide)?);
@@ -8768,8 +8840,8 @@ fn lower_term(
                 .jump(clif_blocks[default.0 as usize], &edge_args(&default.1));
         }
         Terminator::Return(rvals) => {
-            emit_fuel_flush(b, lctx);
             emit_setjmp_leave(b, lctx);
+            let fuel = b.use_var(lctx.fuel_rem);
             if let Some(sv) = lctx.sret {
                 let ptr = b.use_var(sv);
                 for (i, (&rt, &a)) in lctx.results.iter().zip(rvals.iter()).enumerate() {
@@ -8777,22 +8849,27 @@ fn lower_term(
                     b.ins()
                         .store(MemFlags::trusted(), wide, ptr, (i * 8) as i32);
                 }
-                b.ins().return_(&[]);
+                b.ins().return_(&[fuel]);
             } else {
-                let rv: Vec<Value> = rvals.iter().map(|&a| v(a)).collect();
+                let mut rv = Vec::with_capacity(1 + rvals.len());
+                rv.push(fuel);
+                for &a in rvals {
+                    rv.push(v(a));
+                }
                 b.ins().return_(&rv);
             }
         }
         Terminator::ReturnCall { func, args } => {
-            emit_fuel_flush(b, lctx);
             emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
+            let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args =
-                Vec::with_capacity(1 + usize::from(lctx.sret.is_some()) + args.len());
+                Vec::with_capacity(2 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
             if let Some(sv) = lctx.sret {
                 call_args.push(b.use_var(sv));
             }
+            call_args.push(fuel);
             for &a in args {
                 call_args.push(v(a));
             }
@@ -8801,32 +8878,40 @@ fn lower_term(
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
-            emit_fuel_flush(b, lctx);
             emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
-            let saved_got = match lctx.got_var {
-                Some(gv) => b.use_var(gv),
-                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
-            };
+            let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args =
-                Vec::with_capacity(1 + usize::from(lctx.sret.is_some()) + args.len());
+                Vec::with_capacity(2 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
             if let Some(sv) = lctx.sret {
                 call_args.push(b.use_var(sv));
             }
+            call_args.push(fuel);
             for &a in args {
                 call_args.push(v(a));
             }
             // Same-library tail calls keep O(1) stack via hardware `return_call_indirect`;
             // cross-library tail calls swap & restore `vmctx.got` so intra-library callers never
             // observe a clobbered `vmctx.got`.
-            let same_got = b.ins().icmp(IntCC::Equal, rec_got, saved_got);
+            let same_got = match lctx.got_var {
+                Some(gv) => {
+                    let sg = b.use_var(gv);
+                    b.ins().icmp(IntCC::Equal, rec_got, sg)
+                }
+                None => b.ins().icmp_imm(IntCC::Equal, rec_got, 0),
+            };
             let tail_blk = b.create_block();
             let cross_blk = b.create_block();
+            b.set_cold_block(cross_blk);
             b.ins().brif(same_got, tail_blk, &[], cross_blk, &[]);
             b.switch_to_block(tail_blk);
             b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
             b.switch_to_block(cross_blk);
+            let saved_got = match lctx.got_var {
+                Some(gv) => b.use_var(gv),
+                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+            };
             b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
             let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
             b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
@@ -9772,6 +9857,146 @@ block 0 (vp: i64, vi: i64) {
                 Arc::new(StubBridge)
             ),
             Err(Trap::MemoryFault)
+        );
+    }
+
+    #[test]
+    fn register_threaded_fuel_across_calls_sret_and_traps() {
+        let src = r#"
+func 0 (i64, i64) -> (i64) {
+block 0 (vn: i64, vdiv: i64) {
+  vr = call 1 (vn)
+  vf = ref.func 2
+  vi = call.dyn (i64) -> (i64) vf (vr)
+  vs0, vs1, vs2, vs3, vs4 = call 3 (vi)
+  va = i64.add vs0 vs1
+  vb = i64.add vs2 vs3
+  vc = i64.add va vb
+  vd = i64.add vc vs4
+  vq = call 4 (vd, vdiv)
+  return vq
+}
+}
+
+func 1 (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  vdone = i64.le_s vn vz
+  br_if vdone 1(vn) 2(vn)
+}
+block 1 (v0: i64) {
+  return v0
+}
+block 2 (vk: i64) {
+  v1 = i64.const 1
+  vn1 = i64.sub vk v1
+  return_call 1 (vn1)
+}
+}
+
+func 2 (i64) -> (i64) {
+block 0 (vx: i64) {
+  v7 = i64.const 7
+  vr = i64.add vx v7
+  return vr
+}
+}
+
+func 3 (i64) -> (i64, i64, i64, i64, i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 1
+  v2 = i64.const 2
+  v3 = i64.const 3
+  v4 = i64.const 4
+  a1 = i64.add vx v1
+  a2 = i64.add vx v2
+  a3 = i64.add vx v3
+  a4 = i64.add vx v4
+  return vx, a1, a2, a3, a4
+}
+}
+
+func 4 (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vq = i64.div_s va vb
+  return vq
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::empty();
+        let poll = AtomicU64::new(0);
+        let mut tls = 0i64;
+
+        // 1. Normal completion: entry(1) + 6 tail-recursive calls(6) + call.dyn(1) + sret(1) + div(1) = 10 safepoints.
+        let mut fuel = FuelCell::metered(100);
+        let res = compiled.run_entry(
+            0,
+            &[5, 2],
+            &mem,
+            &poll,
+            &mut fuel,
+            &mut tls,
+            Arc::new(StubBridge),
+        );
+        // 7 + 8 + 9 + 10 + 11 = 45; 45 / 2 = 22.
+        assert_eq!(res, Ok(vec![22]));
+        assert_eq!(
+            fuel.remaining, 90,
+            "exact fuel must be preserved across direct, tail, indirect, and sret calls"
+        );
+
+        // 2. Exact boundary: 10 fuel completes with 0 remaining; 9 fuel traps OutOfFuel.
+        let mut fuel_exact = FuelCell::metered(10);
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[5, 2],
+                &mem,
+                &poll,
+                &mut fuel_exact,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Ok(vec![22])
+        );
+        assert_eq!(fuel_exact.remaining, 0);
+
+        let mut fuel_short = FuelCell::metered(9);
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[5, 2],
+                &mem,
+                &poll,
+                &mut fuel_short,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Err(Trap::OutOfFuel)
+        );
+        assert_eq!(fuel_short.remaining, 0);
+
+        // 3. Inline trap inside deep callee (`DivByZero`): trampoline must not overwrite the exact
+        //    remaining fuel flushed by `trap_blk` before unwinding.
+        let mut fuel_trap = FuelCell::metered(100);
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[5, 0],
+                &mem,
+                &poll,
+                &mut fuel_trap,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Err(Trap::DivByZero)
+        );
+        assert_eq!(
+            fuel_trap.remaining, 90,
+            "trapping callee must flush exact remaining fuel without trampoline clobbering it"
         );
     }
 }
