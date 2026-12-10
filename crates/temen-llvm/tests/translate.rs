@@ -15499,3 +15499,892 @@ declare i8 @llvm.vector.reduce.smin.v16i8(<16 x i8>)
         assert_eq!(run_ll_i64(what, &src), want, "{what}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// #2714 — Wide (>128-bit) and vectorizer LLVM vector legalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_vector_saturating_and_minmax() {
+    // Saturating add/sub and signed/unsigned min/max across wide chunk-aligned and tail shapes
+    // (#2714): rustc's vectorizers emit `<32 x i8>`, `<16 x i16>`, `<8 x i32>`, `<16 x i32>`,
+    // `<4 x i64>`, and epilogue/unrolled tail shapes like `<20 x i8>`, `<6 x i32>`, `<3 x i64>`.
+    let shapes = [
+        Lanes { n: 32, w: 8 },
+        Lanes { n: 20, w: 8 },
+        Lanes { n: 16, w: 16 },
+        Lanes { n: 8, w: 32 },
+        Lanes { n: 6, w: 32 },
+        Lanes { n: 16, w: 32 },
+        Lanes { n: 4, w: 64 },
+        Lanes { n: 3, w: 64 },
+    ];
+    for l in shapes {
+        for (op, seed) in [
+            ("uadd.sat", 1u64),
+            ("usub.sat", 2),
+            ("sadd.sat", 3),
+            ("ssub.sat", 4),
+            ("smax", 5),
+            ("smin", 6),
+            ("umax", 7),
+            ("umin", 8),
+        ] {
+            let (a, b) = (l.values(seed), l.values(seed * 7 + 5));
+            let t = l.ty();
+            let f = format!("llvm.{op}.{}", l.suffix());
+            let ir = vector_lanes_ir(
+                l,
+                &format!("declare {t} @{f}({t}, {t})"),
+                &format!("%r = call {t} @{f}({t} %a, {t} %b)"),
+                &a,
+                &b,
+            );
+            let (smin, smax) = (-(1i128 << (l.w - 1)), (1i128 << (l.w - 1)) - 1);
+            let want: Vec<u64> = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| {
+                    let (ux, uy) = (x as i128, y as i128);
+                    let (sx, sy) = (l.signed(x), l.signed(y));
+                    let r = match op {
+                        "uadd.sat" => (ux + uy).min(l.mask() as i128),
+                        "usub.sat" => (ux - uy).max(0),
+                        "sadd.sat" => (sx + sy).clamp(smin, smax),
+                        "ssub.sat" => (sx - sy).clamp(smin, smax),
+                        "smax" => sx.max(sy),
+                        "smin" => sx.min(sy),
+                        "umax" => ux.max(uy),
+                        _ => ux.min(uy),
+                    };
+                    r as u64 & l.mask()
+                })
+                .collect();
+            let what = format!("wide {op} {t}");
+            assert_eq!(run_ll_i64(&what, &ir), fold_lanes(&want), "{what}");
+        }
+    }
+}
+
+#[test]
+fn wide_vector_bitops_and_funnel_shift() {
+    // Wide-vector bit manipulation (`bswap`, `bitreverse`, `ctpop`, `ctlz`, `cttz`, `abs`) and
+    // funnel shifts (`fshl`/`fshr`, both splat — lowered to native `VShift` — and per-lane) (#2714).
+    let shapes = [
+        Lanes { n: 32, w: 8 },
+        Lanes { n: 16, w: 16 },
+        Lanes { n: 8, w: 32 },
+        Lanes { n: 6, w: 32 },
+        Lanes { n: 4, w: 64 },
+    ];
+    for l in shapes {
+        let t = l.ty();
+        let a = l.values(17);
+        let b = l.values(41);
+        let w = u64::from(l.w);
+
+        // Unary ops (`ctpop`, `bitreverse`, `bswap` for w >= 16) + two-arg (`ctlz`, `cttz`, `abs`).
+        for op in ["ctpop", "bitreverse", "bswap", "ctlz", "cttz", "abs"] {
+            if op == "bswap" && l.w < 16 {
+                continue;
+            }
+            let f = format!("llvm.{op}.{}", l.suffix());
+            let (decl, call) = match op {
+                "ctlz" | "cttz" | "abs" => (
+                    format!("declare {t} @{f}({t}, i1)"),
+                    format!("%r = call {t} @{f}({t} %a, i1 false)"),
+                ),
+                _ => (
+                    format!("declare {t} @{f}({t})"),
+                    format!("%r = call {t} @{f}({t} %a)"),
+                ),
+            };
+            let ir = vector_lanes_ir(l, &decl, &call, &a, &b);
+            let want: Vec<u64> = a
+                .iter()
+                .map(|&x| {
+                    let v = x & l.mask();
+                    match op {
+                        "ctpop" => u64::from(v.count_ones()),
+                        "bitreverse" => v.reverse_bits() >> (64 - l.w),
+                        "bswap" => match l.w {
+                            16 => u64::from((v as u16).swap_bytes()),
+                            32 => u64::from((v as u32).swap_bytes()),
+                            64 => v.swap_bytes(),
+                            _ => unreachable!(),
+                        },
+                        "ctlz" => {
+                            if v == 0 {
+                                w
+                            } else {
+                                u64::from(v.leading_zeros() - (64 - l.w))
+                            }
+                        }
+                        "cttz" => {
+                            if v == 0 {
+                                w
+                            } else {
+                                u64::from(v.trailing_zeros())
+                            }
+                        }
+                        _ => (l.signed(v).wrapping_abs() as u64) & l.mask(),
+                    }
+                })
+                .collect();
+            let what = format!("wide {op} {t}");
+            assert_eq!(run_ll_i64(&what, &ir), fold_lanes(&want), "{what}");
+        }
+
+        // Funnel shifts: splat rotate (must emit `VShift`, no scalar rotate) + per-lane general.
+        for f in ["fshl", "fshr"] {
+            let amt = 5u64 % w;
+            let name = format!("llvm.{f}.{}", l.suffix());
+            let splat = l.constant(&vec![amt; l.n]);
+            let ir = vector_lanes_ir(
+                l,
+                &format!("declare {t} @{name}({t}, {t}, {t})"),
+                &format!("%r = call {t} @{name}({t} %a, {t} %a, {t} {splat})"),
+                &a,
+                &b,
+            );
+            let want: Vec<u64> = a
+                .iter()
+                .map(|&x| {
+                    let xu = x as u128;
+                    let cat = (xu << w) | xu;
+                    let r = if f == "fshl" {
+                        (cat << amt) >> w
+                    } else {
+                        cat >> amt
+                    };
+                    (r as u64) & l.mask()
+                })
+                .collect();
+            let what = format!("wide splat {f} {t}");
+            assert_eq!(run_ll_i64(&what, &ir), fold_lanes(&want), "{what}");
+            let m = temen_llvm::translate_ll_str(&ir).expect("translate").module;
+            assert!(
+                !module_has_inst(&m, |i| matches!(
+                    i,
+                    temen_ir::Inst::IntBin {
+                        op: temen_ir::BinOp::Rotl | temen_ir::BinOp::Rotr,
+                        ..
+                    }
+                )),
+                "{what}: splat rotate must not scalarize to Rotl/Rotr"
+            );
+            assert!(
+                module_has_inst(&m, |i| matches!(i, temen_ir::Inst::VShift { .. })),
+                "{what}: splat rotate must lower to VShift"
+            );
+
+            // Non-splat per-lane general funnel shift.
+            let amts: Vec<u64> = (0..l.n).map(|i| ((i as u64) * 3) & l.mask()).collect();
+            let amt_c = l.constant(&amts);
+            let ir_gen = vector_lanes_ir(
+                l,
+                &format!("declare {t} @{name}({t}, {t}, {t})"),
+                &format!("%r = call {t} @{name}({t} %a, {t} %b, {t} {amt_c})"),
+                &a,
+                &b,
+            );
+            let want_gen: Vec<u64> = a
+                .iter()
+                .zip(&b)
+                .zip(&amts)
+                .map(|((&x, &y), &k)| {
+                    let s = k % w;
+                    let cat = ((x as u128) << w) | (y as u128);
+                    let r = if f == "fshl" {
+                        (cat << s) >> w
+                    } else {
+                        cat >> s
+                    };
+                    (r as u64) & l.mask()
+                })
+                .collect();
+            let what_gen = format!("wide per-lane {f} {t}");
+            assert_eq!(
+                run_ll_i64(&what_gen, &ir_gen),
+                fold_lanes(&want_gen),
+                "{what_gen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_vector_div_rem_and_narrow_shifts() {
+    // Vector integer division/remainder (`udiv`/`sdiv`/`urem`/`srem`) across 128-bit, `<2 x i32>`,
+    // wide chunk-aligned, and wide tail shapes, plus variable per-lane narrow shifts (`<16 x i8>`,
+    // `<32 x i8>`).
+    let shapes = [
+        Lanes { n: 2, w: 32 },
+        Lanes { n: 16, w: 8 },
+        Lanes { n: 4, w: 32 },
+        Lanes { n: 32, w: 8 },
+        Lanes { n: 20, w: 8 },
+        Lanes { n: 8, w: 32 },
+        Lanes { n: 6, w: 32 },
+        Lanes { n: 4, w: 64 },
+    ];
+    for l in shapes {
+        let t = l.ty();
+        let a = l.values(23);
+        // Safe non-zero divisors avoiding `MIN / -1` overflow UB.
+        let b: Vec<u64> = l
+            .values(31)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let d = v & l.mask();
+                if d == 0 || d == l.mask() {
+                    ((i as u64) % 7) + 2
+                } else {
+                    d
+                }
+            })
+            .collect();
+        for op in ["udiv", "sdiv", "urem", "srem"] {
+            let ir = vector_lanes_ir(l, "", &format!("%r = {op} {t} %a, %b"), &a, &b);
+            let want: Vec<u64> = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| {
+                    let r: i128 = match op {
+                        "udiv" => (x as i128) / (y as i128),
+                        "urem" => (x as i128) % (y as i128),
+                        "sdiv" => l.signed(x) / l.signed(y),
+                        _ => l.signed(x) % l.signed(y),
+                    };
+                    (r as u64) & l.mask()
+                })
+                .collect();
+            let what = format!("vec {op} {t}");
+            assert_eq!(run_ll_i64(&what, &ir), fold_lanes(&want), "{what}");
+        }
+    }
+
+    // Variable per-lane narrow shifts (`shl`/`lshr`/`ashr`) on `<16 x i8>` and `<32 x i8>`.
+    for n in [16usize, 32] {
+        let l = Lanes { n, w: 8 };
+        let t = l.ty();
+        let a = l.values(51);
+        let b: Vec<u64> = (0..n).map(|i| (i as u64) & 7).collect();
+        for op in ["shl", "lshr", "ashr"] {
+            let ir = vector_lanes_ir(l, "", &format!("%r = {op} {t} %a, %b"), &a, &b);
+            let want: Vec<u64> = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &s)| match op {
+                    "shl" => u64::from((x as u8).wrapping_shl(s as u32)),
+                    "lshr" => u64::from((x as u8).wrapping_shr(s as u32)),
+                    _ => u64::from((x as i8).wrapping_shr(s as u32) as u8),
+                })
+                .collect();
+            let what = format!("narrow var {op} {t}");
+            assert_eq!(run_ll_i64(&what, &ir), fold_lanes(&want), "{what}");
+        }
+    }
+}
+
+#[test]
+fn wide_vector_float_ops_and_reduce() {
+    // Wide float vectors (`<8 x float>`, `<6 x float>` tail, `<4 x double>`, `<2 x float>`):
+    // `fneg`, unary/binary/ternary float intrinsics (`fabs`, `sqrt`, `floor`, `ceil`, `trunc`,
+    // `round`, `minnum`, `maxnum`, `minimum`, `maximum`, `copysign`, `fma`, `fmuladd`),
+    // `fptosi.sat`/`fptoui.sat`, and float horizontal reductions (`fadd`, `fmul`, `fmin`, `fmax`).
+    let ir = "\
+declare <8 x float> @llvm.fabs.v8f32(<8 x float>)
+declare <8 x float> @llvm.sqrt.v8f32(<8 x float>)
+declare <8 x float> @llvm.floor.v8f32(<8 x float>)
+declare <8 x float> @llvm.ceil.v8f32(<8 x float>)
+declare <8 x float> @llvm.trunc.v8f32(<8 x float>)
+declare <8 x float> @llvm.round.v8f32(<8 x float>)
+declare <8 x float> @llvm.minnum.v8f32(<8 x float>, <8 x float>)
+declare <8 x float> @llvm.maxnum.v8f32(<8 x float>, <8 x float>)
+declare <8 x float> @llvm.copysign.v8f32(<8 x float>, <8 x float>)
+declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>)
+declare <8 x i32> @llvm.fptosi.sat.v8i32.v8f32(<8 x float>)
+declare <6 x float> @llvm.fabs.v6f32(<6 x float>)
+declare <6 x float> @llvm.fmuladd.v6f32(<6 x float>, <6 x float>, <6 x float>)
+declare <4 x double> @llvm.sqrt.v4f64(<4 x double>)
+declare <4 x double> @llvm.minimum.v4f64(<4 x double>, <4 x double>)
+declare <4 x double> @llvm.maximum.v4f64(<4 x double>, <4 x double>)
+declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)
+declare float @llvm.vector.reduce.fmul.v6f32(float, <6 x float>)
+declare double @llvm.vector.reduce.fmin.v4f64(<4 x double>)
+declare double @llvm.vector.reduce.fmax.v4f64(<4 x double>)
+declare <2 x float> @llvm.fabs.v2f32(<2 x float>)
+declare <2 x i32> @llvm.fptoui.sat.v2i32.v2f32(<2 x float>)
+
+@FA = global <8 x float> <float -4.0, float 9.0, float -16.0, float 25.0, float -1.5, float 2.5, float -3.25, float 0.75>
+@FB = global <8 x float> <float 1.0, float -2.0, float 3.0, float -4.0, float 0.5, float -0.5, float 1.25, float -1.25>
+@FT = global <6 x float> <float -1.0, float 2.0, float -3.0, float 4.0, float -0.5, float 1.5>
+@DA = global <4 x double> <double 4.0, double 16.0, double 9.0, double 25.0>
+@DB = global <4 x double> <double 10.0, double 2.0, double 12.0, double 3.0>
+@V2 = global <2 x float> <float -7.5, float 3.25>
+
+define i64 @run() {
+entry:
+  %fa = load <8 x float>, ptr @FA
+  %fb = load <8 x float>, ptr @FB
+  %neg = fneg <8 x float> %fa
+  %ab = call <8 x float> @llvm.fabs.v8f32(<8 x float> %neg)
+  %sq = call <8 x float> @llvm.sqrt.v8f32(<8 x float> %ab)
+  %fl = call <8 x float> @llvm.floor.v8f32(<8 x float> %fa)
+  %cl = call <8 x float> @llvm.ceil.v8f32(<8 x float> %fa)
+  %tr = call <8 x float> @llvm.trunc.v8f32(<8 x float> %fa)
+  %rd = call <8 x float> @llvm.round.v8f32(<8 x float> %fa)
+  %mn = call <8 x float> @llvm.minnum.v8f32(<8 x float> %fl, <8 x float> %fb)
+  %mx = call <8 x float> @llvm.maxnum.v8f32(<8 x float> %cl, <8 x float> %fb)
+  %cs = call <8 x float> @llvm.copysign.v8f32(<8 x float> %sq, <8 x float> %fb)
+  %fm = call <8 x float> @llvm.fma.v8f32(<8 x float> %mn, <8 x float> %mx, <8 x float> %cs)
+  %s1 = fadd <8 x float> %tr, %rd
+  %s2 = fadd <8 x float> %fm, %s1
+  %radd = call float @llvm.vector.reduce.fadd.v8f32(float 1.0, <8 x float> %s2)
+  %si = call <8 x i32> @llvm.fptosi.sat.v8i32.v8f32(<8 x float> %s2)
+  %si0 = extractelement <8 x i32> %si, i32 0
+  %si7 = extractelement <8 x i32> %si, i32 7
+
+  %ft = load <6 x float>, ptr @FT
+  %fta = call <6 x float> @llvm.fabs.v6f32(<6 x float> %ft)
+  %ftm = call <6 x float> @llvm.fmuladd.v6f32(<6 x float> %fta, <6 x float> %fta, <6 x float> %fta)
+  %rmul = call float @llvm.vector.reduce.fmul.v6f32(float 1.0, <6 x float> %ftm)
+
+  %da = load <4 x double>, ptr @DA
+  %db = load <4 x double>, ptr @DB
+  %dsq = call <4 x double> @llvm.sqrt.v4f64(<4 x double> %da)
+  %dmn = call <4 x double> @llvm.minimum.v4f64(<4 x double> %dsq, <4 x double> %db)
+  %dmx = call <4 x double> @llvm.maximum.v4f64(<4 x double> %dsq, <4 x double> %db)
+  %rmin = call double @llvm.vector.reduce.fmin.v4f64(<4 x double> %dmn)
+  %rmax = call double @llvm.vector.reduce.fmax.v4f64(<4 x double> %dmx)
+
+  %v2 = load <2 x float>, ptr @V2
+  %v2a = call <2 x float> @llvm.fabs.v2f32(<2 x float> %v2)
+  %v2u = call <2 x i32> @llvm.fptoui.sat.v2i32.v2f32(<2 x float> %v2a)
+  %u0 = extractelement <2 x i32> %v2u, i32 0
+  %u1 = extractelement <2 x i32> %v2u, i32 1
+
+  %i_radd = fptosi float %radd to i64
+  %i_rmul = fptosi float %rmul to i64
+  %i_rmin = fptosi double %rmin to i64
+  %i_rmax = fptosi double %rmax to i64
+  %x0 = sext i32 %si0 to i64
+  %x1 = sext i32 %si7 to i64
+  %x2 = zext i32 %u0 to i64
+  %x3 = zext i32 %u1 to i64
+  %h0 = add i64 %i_radd, %i_rmul
+  %h1 = add i64 %h0, %i_rmin
+  %h2 = add i64 %h1, %i_rmax
+  %h3 = add i64 %h2, %x0
+  %h4 = add i64 %h3, %x1
+  %h5 = add i64 %h4, %x2
+  %h6 = add i64 %h5, %x3
+  ret i64 %h6
+}
+";
+    // Compute exact expected value in Rust.
+    let fa: [f32; 8] = [-4.0, 9.0, -16.0, 25.0, -1.5, 2.5, -3.25, 0.75];
+    let fb: [f32; 8] = [1.0, -2.0, 3.0, -4.0, 0.5, -0.5, 1.25, -1.25];
+    let mut s2 = [0.0f32; 8];
+    for i in 0..8 {
+        let ab = (-fa[i]).abs();
+        let sq = ab.sqrt();
+        let mn = fa[i].floor().min(fb[i]);
+        let mx = fa[i].ceil().max(fb[i]);
+        let cs = sq.copysign(fb[i]);
+        let fm = mn.mul_add(mx, cs);
+        s2[i] = fm + (fa[i].trunc() + fa[i].round());
+    }
+    let radd = s2.iter().fold(1.0f32, |acc, &x| acc + x) as i64;
+    let ft: [f32; 6] = [-1.0, 2.0, -3.0, 4.0, -0.5, 1.5];
+    let rmul = ft
+        .iter()
+        .map(|&x| {
+            let a = x.abs();
+            a * a + a
+        })
+        .fold(1.0f32, |acc, x| acc * x) as i64;
+    let da: [f64; 4] = [4.0, 16.0, 9.0, 25.0];
+    let db: [f64; 4] = [10.0, 2.0, 12.0, 3.0];
+    let rmin = da
+        .iter()
+        .zip(&db)
+        .map(|(&a, &b)| a.sqrt().min(b))
+        .fold(f64::INFINITY, f64::min) as i64;
+    let rmax = da
+        .iter()
+        .zip(&db)
+        .map(|(&a, &b)| a.sqrt().max(b))
+        .fold(f64::NEG_INFINITY, f64::max) as i64;
+    let want = radd + rmul + rmin + rmax + (s2[0] as i32 as i64) + (s2[7] as i32 as i64) + 7 + 3;
+    assert_eq!(run_ll_i64("wide float ops and reduce", ir), want);
+}
+
+#[test]
+fn wide_vector_select_bitcast_ptr_and_calls() {
+    // Wide scalar-condition `select`, wide/i128/sub-64/mask `bitcast`, wide `ptrtoint`/`inttoptr`
+    // + constant `<4 x ptr>`, and wide vectors passed across direct & indirect function calls (#2714).
+    let ir = "\
+@G0 = global i32 10
+@G1 = global i32 20
+@G2 = global i32 30
+@G3 = global i32 40
+@WA = global <8 x i32> <i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8>
+@WB = global <8 x i32> <i32 10, i32 20, i32 30, i32 40, i32 50, i32 60, i32 70, i32 80>
+@FP = global ptr @wide_callee
+
+define <8 x i32> @wide_callee(<8 x i32> %a, <6 x i32> %tail, i1 %pick) {
+entry:
+  %b = load <8 x i32>, ptr @WB
+  %sel = select i1 %pick, <8 x i32> %a, <8 x i32> %b
+  %t5 = extractelement <6 x i32> %tail, i32 5
+  %v0 = insertelement <8 x i32> %sel, i32 %t5, i32 0
+  ret <8 x i32> %v0
+}
+
+define i64 @run() {
+entry:
+  %a = load <8 x i32>, ptr @WA
+  %tail = shufflevector <8 x i32> %a, <8 x i32> poison, <6 x i32> <i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  ; Direct call + indirect call with wide params & wide return.
+  %r1 = call <8 x i32> @wide_callee(<8 x i32> %a, <6 x i32> %tail, i1 true)
+  %fp = load ptr, ptr @FP
+  %r2 = call <8 x i32> %fp(<8 x i32> %a, <6 x i32> %tail, i1 false)
+  %sum = add <8 x i32> %r1, %r2
+
+  ; Wide↔wide chunk-aligned bitcast (`<8 x i32> → <4 x i64> → <32 x i8>`).
+  %as64 = bitcast <8 x i32> %sum to <4 x i64>
+  %as8 = bitcast <4 x i64> %as64 to <32 x i8>
+  %b0 = extractelement <32 x i8> %as8, i32 0
+  %b4 = extractelement <32 x i8> %as8, i32 4
+  %b28 = extractelement <32 x i8> %as8, i32 28
+
+  ; `i128 ↔ <16 x i8>` and `i16 → <16 x i1>` bitcasts.
+  %big = zext i64 287454020 to i128
+  %big_v = bitcast i128 %big to <16 x i8>
+  %big_back = bitcast <16 x i8> %big_v to i128
+  %big_lo = trunc i128 %big_back to i64
+  %m16 = bitcast i16 42 to <16 x i1>
+  %m16_b = bitcast <16 x i1> %m16 to i16
+  %m16_64 = zext i16 %m16_b to i64
+
+  ; Sub-64-bit all-tail bitcast (`i64 ↔ <8 x i8>` and `i32 → <4 x i8>`).
+  %v8 = bitcast i64 72623859790382856 to <8 x i8>
+  %v8_back = bitcast <8 x i8> %v8 to i64
+  %v4 = bitcast i32 16909060 to <4 x i8>
+  %v4_e2 = extractelement <4 x i8> %v4, i32 2
+  %v4_64 = zext i8 %v4_e2 to i64
+
+  ; Constant `<4 x ptr>` + wide `ptrtoint`/`inttoptr`.
+  %pi = ptrtoint <4 x ptr> <ptr @G0, ptr @G1, ptr @G2, ptr @G3> to <4 x i64>
+  %ip = inttoptr <4 x i64> %pi to <4 x ptr>
+  %p2 = extractelement <4 x ptr> %ip, i32 2
+  %g2 = load i32, ptr %p2
+  %g2_64 = zext i32 %g2 to i64
+
+  %e0 = zext i8 %b0 to i64
+  %e1 = zext i8 %b4 to i64
+  %e2 = zext i8 %b28 to i64
+  %h0 = add i64 %e0, %e1
+  %h1 = add i64 %h0, %e2
+  %h2 = add i64 %h1, %big_lo
+  %h3 = add i64 %h2, %m16_64
+  %h4 = add i64 %h3, %v8_back
+  %h5 = add i64 %h4, %v4_64
+  %h6 = add i64 %h5, %g2_64
+  ret i64 %h6
+}
+";
+    // r1 = [8, 2, 3, 4, 5, 6, 7, 8], r2 = [8, 20, 30, 40, 50, 60, 70, 80]
+    // sum = [16, 22, 33, 44, 55, 66, 77, 88] → b0=16, b4=22, b28=88
+    // big_lo=287454020, m16=42, v8_back=72623859790382856, v4_e2=2 (0x01020304 little-endian byte 2 = 2), g2=30
+    let want: i64 = 16 + 22 + 88 + 287_454_020 + 42 + 72_623_859_790_382_856 + 2 + 30;
+    assert_eq!(run_ll_i64("wide select/bitcast/ptr/calls", ir), want);
+}
+
+#[test]
+fn wide_vector_shuffles_and_native_narrow_widen() {
+    // 1. #2714 interleaved `load <8 x i64>` → `<2 x i64>` strided shuffles (`<0, 4>`, `<1, 5>`,
+    //    `<2, 6>`, `<3, 7>`): chunk-aligned shuffle lowers to native `Inst::Shuffle` with ZERO
+    //    `ExtractLane` inside the shuffle helper.
+    let ir_inter = "\
+@V8 = global <8 x i64> <i64 10, i64 20, i64 30, i64 40, i64 50, i64 60, i64 70, i64 80>
+define <2 x i64> @deinterleave(<8 x i64> %v) {
+entry:
+  %a = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 0, i32 4>
+  %b = shufflevector <8 x i64> %v, <8 x i64> poison, <2 x i32> <i32 2, i32 6>
+  %c = add <2 x i64> %a, %b
+  ret <2 x i64> %c
+}
+define i64 @run() {
+entry:
+  %v = load <8 x i64>, ptr @V8
+  %r = call <2 x i64> @deinterleave(<8 x i64> %v)
+  %x = extractelement <2 x i64> %r, i32 0
+  %y = extractelement <2 x i64> %r, i32 1
+  %s = add i64 %x, %y
+  ret i64 %s
+}
+";
+    assert_eq!(
+        run_ll_i64("interleaved <8 x i64> shuffle", ir_inter),
+        (10 + 30) + (50 + 70)
+    );
+    let m_inter = temen_llvm::translate_ll_str(ir_inter)
+        .expect("translate")
+        .module;
+    let deint = &m_inter.funcs[0];
+    assert!(
+        deint.blocks.iter().any(|b| b
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
+        "interleaved <8 x i64> → <2 x i64> must lower to native Shuffle"
+    );
+    assert!(
+        !deint.blocks.iter().any(|b| b
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. }))),
+        "interleaved <8 x i64> → <2 x i64> must not scalarize with ExtractLane"
+    );
+
+    // 2. #2714 `trunc <16 x i32> to <16 x i8>` and `zext/sext <16 x i8> to <16 x i32>`:
+    //    must lower natively via `Shuffle` / `VWiden` with ZERO `ExtractLane` in the kernel!
+    let ir_conv = "\
+@U8 = global <16 x i8> <i8 1, i8 -2, i8 3, i8 -4, i8 5, i8 -6, i8 7, i8 -8, i8 9, i8 -10, i8 11, i8 -12, i8 13, i8 -14, i8 15, i8 -16>
+define <16 x i8> @roundtrip(<16 x i8> %v) {
+entry:
+  %z = zext <16 x i8> %v to <16 x i32>
+  %s = sext <16 x i8> %v to <16 x i32>
+  %a = add <16 x i32> %z, %s
+  %t = trunc <16 x i32> %a to <16 x i8>
+  ret <16 x i8> %t
+}
+define i64 @run() {
+entry:
+  %v = load <16 x i8>, ptr @U8
+  %r = call <16 x i8> @roundtrip(<16 x i8> %v)
+  %sum = call i8 @llvm.vector.reduce.add.v16i8(<16 x i8> %r)
+  %res = zext i8 %sum to i64
+  ret i64 %res
+}
+declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
+";
+    let bytes: [i8; 16] = [
+        1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -16,
+    ];
+    let want_conv = bytes.iter().fold(0u8, |acc, &b| {
+        let z = (b as u8) as u32;
+        let s = (b as i32) as u32;
+        acc.wrapping_add(z.wrapping_add(s) as u8)
+    }) as i64;
+    assert_eq!(run_ll_i64("native 4x widen+narrow", ir_conv), want_conv);
+    let m_conv = temen_llvm::translate_ll_str(ir_conv)
+        .expect("translate")
+        .module;
+    let rt = &m_conv.funcs[0];
+    assert!(
+        rt.blocks.iter().any(|b| b
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::VWiden { .. })))
+            && rt.blocks.iter().any(|b| b
+                .insts
+                .iter()
+                .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
+        "4x widen+narrow must emit native VWiden + Shuffle"
+    );
+    assert!(
+        !rt.blocks.iter().any(|b| b
+            .insts
+            .iter()
+            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. }))),
+        "4x widen+narrow must not explode to ExtractLane"
+    );
+
+    // 3. LLVM 20+ `splat (i32 k)` mask, length-changing `zeroinitializer` mask, and wide→`<2 x i32>`.
+    let ir_misc = "\
+@A8 = global <8 x i32> <i32 10, i32 20, i32 30, i32 40, i32 50, i32 60, i32 70, i32 80>
+@A8Q = global <8 x i64> <i64 100, i64 200, i64 300, i64 400, i64 500, i64 600, i64 700, i64 800>
+define i64 @run() {
+entry:
+  %a = load <8 x i32>, ptr @A8
+  %sp = shufflevector <8 x i32> %a, <8 x i32> poison, <8 x i32> splat (i32 5)
+  %sp7 = extractelement <8 x i32> %sp, i32 7
+  ; Wide → `<2 x i32>` (packed i64 representation).
+  %v2 = shufflevector <8 x i32> %a, <8 x i32> poison, <2 x i32> <i32 3, i32 6>
+  %v2_0 = extractelement <2 x i32> %v2, i32 0
+  %v2_1 = extractelement <2 x i32> %v2, i32 1
+  ; Length-changing `zeroinitializer` mask on data and on `<N x i1>` masks.
+  %q = load <8 x i64>, ptr @A8Q
+  %qz = shufflevector <8 x i64> %q, <8 x i64> poison, <2 x i32> zeroinitializer
+  %qz1 = extractelement <2 x i64> %qz, i32 1
+  %m4 = icmp eq <4 x i32> <i32 1, i32 2, i32 3, i32 4>, <i32 1, i32 0, i32 3, i32 0>
+  %m8 = shufflevector <4 x i1> %m4, <4 x i1> poison, <8 x i32> zeroinitializer
+  %m8_7 = extractelement <8 x i1> %m8, i32 7
+  %x0 = zext i32 %sp7 to i64
+  %x1 = zext i32 %v2_0 to i64
+  %x2 = zext i32 %v2_1 to i64
+  %x3 = zext i1 %m8_7 to i64
+  %s0 = add i64 %x0, %x1
+  %s1 = add i64 %s0, %x2
+  %s2 = add i64 %s1, %qz1
+  %s3 = add i64 %s2, %x3
+  ret i64 %s3
+}
+";
+    assert_eq!(
+        run_ll_i64("splat mask, wide->vec2, zeroinit len change", ir_misc),
+        60 + 40 + 70 + 100 + 1
+    );
+}
+
+#[test]
+fn wide_vector_rustc_autovec_vs_native() {
+    // End-to-end differential test (#2714): compile real Rust loops with `rustc --emit=llvm-ir -C
+    // opt-level=3` across baseline SSE2, AVX2 (256-bit), and AVX-512 (512-bit) targets, then
+    // translate, verify, and run `@run()` on BOTH `temen_interp` and `temen_jit` — asserting
+    // `interp == JIT == native Rust` for every tier.
+    let rs = r#"#![no_std]
+#![crate_type = "lib"]
+
+#[inline(never)]
+fn rows_u32_to_u8(dst: &mut [u8], seed: u32) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let v = (i as u32).wrapping_mul(3).wrapping_add(seed) ^ ((i as u32) >> 1);
+        *slot = (v & 0xff) as u8;
+    }
+}
+
+#[inline(never)]
+fn interleaved_u64x4(src: &[[u64; 4]]) -> u64 {
+    let mut a = 0u64;
+    let mut b = 0u64;
+    for row in src {
+        a = a.wrapping_add(row[0].wrapping_mul(3));
+        b = b.wrapping_add(row[2] ^ row[3]);
+    }
+    a.wrapping_add(b)
+}
+
+#[inline(never)]
+fn count_chars_utf8(s: &[u8]) -> usize {
+    let mut c = 0usize;
+    for &b in s {
+        if (b as i8) >= -64 {
+            c += 1;
+        }
+    }
+    c
+}
+
+#[inline(never)]
+fn wide_sat_rot_bswap(dst: &mut [u32], src: &[u32], k: u32) {
+    for i in 0..dst.len().min(src.len()) {
+        let x = src[i].saturating_sub(k).rotate_left(7).swap_bytes();
+        dst[i] = x.count_ones() + x.leading_zeros() + x.trailing_zeros() + (x.reverse_bits() & 15);
+    }
+}
+
+#[inline(never)]
+fn wide_div_rem_u8(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    for i in 0..n {
+        let x = src[i] as u32;
+        dst[i] = ((x / 5) + (x % 7)) as u8;
+    }
+}
+
+#[inline(never)]
+fn wide_sat_i16(dst: &mut [i16], a: &[i16], b: &[i16]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    for i in 0..n {
+        dst[i] = a[i].saturating_add(b[i]).saturating_sub(7);
+    }
+}
+
+#[inline(never)]
+fn wide_f32_transform(dst: &mut [f32], src: &[f32], scale: f32) {
+    let n = dst.len().min(src.len());
+    for i in 0..n {
+        let x = (-src[i]).abs();
+        dst[i] = x * scale + 1.0;
+    }
+}
+
+static mut BYTES_A: [u8; 131] = [0; 131];
+static mut BYTES_B: [u8; 131] = [0; 131];
+static mut ROWS: [[u64; 4]; 35] = [[0; 4]; 35];
+static mut U32_SRC: [u32; 73] = [0; 73];
+static mut U32_DST: [u32; 73] = [0; 73];
+static mut I16_A: [i16; 71] = [0; 71];
+static mut I16_B: [i16; 71] = [0; 71];
+static mut I16_DST: [i16; 71] = [0; 71];
+static mut F32_SRC: [f32; 67] = [0.0; 67];
+static mut F32_DST: [f32; 67] = [0.0; 67];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn run() -> i64 {
+    unsafe {
+        let ba = &mut *core::ptr::addr_of_mut!(BYTES_A);
+        let bb = &mut *core::ptr::addr_of_mut!(BYTES_B);
+        rows_u32_to_u8(ba, 19);
+        wide_div_rem_u8(bb, ba);
+        let utf8 = count_chars_utf8(ba) as u64;
+
+        let rows = &mut *core::ptr::addr_of_mut!(ROWS);
+        for (i, r) in rows.iter_mut().enumerate() {
+            let x = (i as u64).wrapping_add(1);
+            *r = [x * 11, x * 23, x * 37, x * 53];
+        }
+        let inter = interleaved_u64x4(rows);
+
+        let us = &mut *core::ptr::addr_of_mut!(U32_SRC);
+        let ud = &mut *core::ptr::addr_of_mut!(U32_DST);
+        for (i, x) in us.iter_mut().enumerate() {
+            *x = (i as u32).wrapping_mul(0x9e37_79b1);
+        }
+        wide_sat_rot_bswap(ud, us, 123456);
+
+        let ia = &mut *core::ptr::addr_of_mut!(I16_A);
+        let ib = &mut *core::ptr::addr_of_mut!(I16_B);
+        let id = &mut *core::ptr::addr_of_mut!(I16_DST);
+        for i in 0..ia.len() {
+            ia[i] = ((i as i32) * 1000 - 30000) as i16;
+            ib[i] = ((i as i32) * 777 - 15000) as i16;
+        }
+        wide_sat_i16(id, ia, ib);
+
+        let fs = &mut *core::ptr::addr_of_mut!(F32_SRC);
+        let fd = &mut *core::ptr::addr_of_mut!(F32_DST);
+        for (i, x) in fs.iter_mut().enumerate() {
+            *x = ((i as i32) - 30) as f32 * 0.25;
+        }
+        wide_f32_transform(fd, fs, 1.5);
+
+        let mut h: u64 = utf8 ^ inter;
+        for &b in bb.iter() {
+            h = h.wrapping_mul(1000003).wrapping_add(b as u64);
+        }
+        for &u in ud.iter() {
+            h = h.wrapping_mul(1000003).wrapping_add(u as u64);
+        }
+        for &v in id.iter() {
+            h = h.wrapping_mul(1000003).wrapping_add(v as u16 as u64);
+        }
+        for &v in fd.iter() {
+            h = h.wrapping_mul(1000003).wrapping_add(v.to_bits() as u64);
+        }
+        h as i64
+    }
+}
+"#;
+    // Native ground truth computed directly in Rust.
+    let expected: i64 = {
+        let mut ba = [0u8; 131];
+        for (i, slot) in ba.iter_mut().enumerate() {
+            let v = (i as u32).wrapping_mul(3).wrapping_add(19) ^ ((i as u32) >> 1);
+            *slot = (v & 0xff) as u8;
+        }
+        let mut bb = [0u8; 131];
+        for i in 0..131 {
+            let x = ba[i] as u32;
+            bb[i] = ((x / 5) + (x % 7)) as u8;
+        }
+        let utf8 = ba.iter().filter(|&&b| (b as i8) >= -64).count() as u64;
+        let mut a_sum = 0u64;
+        let mut b_sum = 0u64;
+        for i in 0..35usize {
+            let x = (i as u64) + 1;
+            let row = [x * 11, x * 23, x * 37, x * 53];
+            a_sum = a_sum.wrapping_add(row[0].wrapping_mul(3));
+            b_sum = b_sum.wrapping_add(row[2] ^ row[3]);
+        }
+        let inter = a_sum.wrapping_add(b_sum);
+        let mut ud = [0u32; 73];
+        for (i, slot) in ud.iter_mut().enumerate() {
+            let src = (i as u32).wrapping_mul(0x9e37_79b1);
+            let x = src.saturating_sub(123456).rotate_left(7).swap_bytes();
+            *slot =
+                x.count_ones() + x.leading_zeros() + x.trailing_zeros() + (x.reverse_bits() & 15);
+        }
+        let mut id = [0i16; 71];
+        for (i, slot) in id.iter_mut().enumerate() {
+            let a = ((i as i32) * 1000 - 30000) as i16;
+            let b = ((i as i32) * 777 - 15000) as i16;
+            *slot = a.saturating_add(b).saturating_sub(7);
+        }
+        let mut fd = [0.0f32; 67];
+        for (i, slot) in fd.iter_mut().enumerate() {
+            let s = ((i as i32) - 30) as f32 * 0.25;
+            *slot = (-s).abs() * 1.5 + 1.0;
+        }
+        let mut h = utf8 ^ inter;
+        for &b in &bb {
+            h = h.wrapping_mul(1000003).wrapping_add(b as u64);
+        }
+        for &u in &ud {
+            h = h.wrapping_mul(1000003).wrapping_add(u as u64);
+        }
+        for &v in &id {
+            h = h.wrapping_mul(1000003).wrapping_add(v as u16 as u64);
+        }
+        for &v in &fd {
+            h = h.wrapping_mul(1000003).wrapping_add(v.to_bits() as u64);
+        }
+        h as i64
+    };
+
+    let rs_path =
+        std::env::temp_dir().join(format!("temen_llvm_wide_rustc_{}.rs", std::process::id()));
+    std::fs::write(&rs_path, rs).expect("write rs");
+
+    // Only emit x86_64 AVX2/AVX-512 tiers on x86_64 hosts; baseline SSE2/default always runs.
+    let mut tiers: Vec<(&str, Vec<&str>, Option<&str>)> = vec![("default", vec![], None)];
+    if cfg!(target_arch = "x86_64") {
+        tiers.push((
+            "avx2",
+            vec!["-C", "target-feature=+avx2"],
+            Some("<32 x i8>"),
+        ));
+        tiers.push((
+            "avx512",
+            vec!["-C", "target-feature=+avx512f,+avx512bw,+avx512dq"],
+            Some("<64 x i8>"),
+        ));
+    }
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for (tier, extra_flags, expect_substr) in tiers {
+        let ll_path = std::env::temp_dir().join(format!(
+            "temen_llvm_wide_rustc_{}_{tier}.ll",
+            std::process::id()
+        ));
+        let status = Command::new(&rustc)
+            .args(["--emit=llvm-ir", "-C", "opt-level=3", "-C", "panic=abort"])
+            .args(&extra_flags)
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&ll_path)
+            .status()
+            .expect("invoke rustc");
+        assert!(status.success(), "rustc failed for tier {tier}: {status}");
+        let ll = std::fs::read_to_string(&ll_path).expect("read ll");
+        let _ = std::fs::remove_file(&ll_path);
+        if let Some(sub) = expect_substr {
+            assert!(
+                ll.contains(sub),
+                "rustc {tier} IR should contain wide vector {sub}"
+            );
+        }
+        let got = run_ll_i64(&format!("rustc wide autovec ({tier})"), &ll);
+        assert_eq!(
+            got, expected,
+            "rustc wide autovec ({tier}): temen vs native"
+        );
+    }
+    let _ = std::fs::remove_file(&rs_path);
+}

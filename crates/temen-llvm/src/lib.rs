@@ -2747,10 +2747,13 @@ fn i128_pair(ty: &Type) -> Option<Vec<ValType>> {
 /// `i128`, so the on-ramp now does the split (the ABI a caller sees is unchanged). Anything else is
 /// its one scalar type.
 fn param_vtypes(ty: &Type) -> Result<Vec<ValType>, Error> {
-    match i128_pair(ty) {
-        Some(pair) => Ok(pair),
-        None => Ok(vec![val_type(ty)?]),
+    if let Some(pair) = i128_pair(ty) {
+        return Ok(pair);
     }
+    if let Some(layout) = wide_vec_layout(ty) {
+        return Ok(layout.part_vtypes());
+    }
+    Ok(vec![val_type(ty)?])
 }
 
 /// The field types of a value held **field-wise** in the `agg` side-table: a flat struct's fields
@@ -2859,6 +2862,14 @@ impl WideLayout {
     fn byte_size(self) -> u64 {
         self.total_lanes() as u64 * self.shape.lane_bytes() as u64
     }
+    /// The Temen IR value types of this layout's parts: `full_chunks` `v128`s followed by
+    /// `tail_lanes` lane scalars.
+    fn part_vtypes(self) -> Vec<ValType> {
+        let mut out = Vec::with_capacity(self.nparts());
+        out.resize(self.full_chunks, ValType::V128);
+        out.resize(self.nparts(), self.shape.lane_val());
+        out
+    }
 }
 
 fn wide_vec_layout(ty: &Type) -> Option<WideLayout> {
@@ -2904,15 +2915,21 @@ fn struct_field_vtypes(ty: &Type, types: &Types) -> Option<Result<Vec<ValType>, 
 }
 
 /// The Temen result list for an LLVM return type: `[]` for `void`, the flattened scalar fields for a
-/// small by-value struct (a multi-result function, §3a), or a single scalar otherwise.
+/// small by-value struct (a multi-result function, §3a), legalized chunk/tail slots for a wide
+/// vector, or a single scalar otherwise.
 fn result_types(ty: &Type, types: &Types) -> Result<Vec<ValType>, Error> {
     match ty {
         Type::VoidType => Ok(Vec::new()),
         // (An `i128` return is the `(lo, hi)` pair — two results, like a `{i64, i64}` struct.)
-        _ => match agg_vtypes(ty, types) {
-            Some(fields) => fields,
-            None => Ok(vec![val_type(ty)?]),
-        },
+        _ => {
+            if let Some(fields) = agg_vtypes(ty, types) {
+                return fields;
+            }
+            if let Some(layout) = wide_vec_layout(ty) {
+                return Ok(layout.part_vtypes());
+            }
+            Ok(vec![val_type(ty)?])
+        }
     }
 }
 
@@ -3674,12 +3691,15 @@ fn scan_func(f: &Function, types: &Types) -> Result<Scan, Error> {
         s.name2id.insert(p.name.clone(), id);
         // An i128 parameter arrives as two i64 slots (`param_vtypes`) and is held as its `(lo, hi)`
         // pair — the `agg_layout` fan-out the entry block's params get exactly like any other edge.
-        match i128_pair(&p.ty) {
-            Some(pair) => {
-                s.agg_layout.insert(id, pair);
-                s.ty.push(ValType::I64);
-            }
-            None => s.ty.push(val_type(&p.ty)?),
+        // A wide vector fans out into its chunk/tail parts in `s.wide`, matching `param_vtypes`.
+        if let Some(pair) = i128_pair(&p.ty) {
+            s.agg_layout.insert(id, pair);
+            s.ty.push(ValType::I64);
+        } else if let Some(layout) = wide_vec_layout(&p.ty) {
+            s.wide.insert(id, layout);
+            s.ty.push(ValType::V128);
+        } else {
+            s.ty.push(val_type(&p.ty)?);
         }
         s.def_block.push(0);
     }
@@ -15335,17 +15355,29 @@ fn const_splat_int(op: &Operand) -> Option<u64> {
 fn lower_fp_sat_intrinsic(
     ctx: &mut BlockCtx,
     c: &crate::ll::ast::Call,
-) -> Result<Option<ValIdx>, Error> {
+    types: &Types,
+) -> Result<bool, Error> {
     let Some(name) = callee_name(c) else {
-        return Ok(None);
+        return Ok(false);
     };
     let signed = if name.starts_with("llvm.fptosi.sat.") {
         true
     } else if name.starts_with("llvm.fptoui.sat.") {
         false
     } else {
-        return Ok(None);
+        return Ok(false);
     };
+    let arg0 = &c.arguments[0].0;
+    if vec_lane_shape(arg0.get_type(types).as_ref()).is_some() {
+        let Type::FuncType { result_type, .. } = c.function_ty.as_ref() else {
+            return unsup("vector fpto{si,ui}.sat without function result type");
+        };
+        if let Some(dest) = &c.dest {
+            let kind = if signed { FpConv::FToSI } else { FpConv::FToUI };
+            lower_vec_fp_convert(ctx, dest, arg0, result_type.as_ref(), kind, types)?;
+        }
+        return Ok(true);
+    }
     // `llvm.fpto{si,ui}.sat.<int>.<float>` — the last two dot-components are the dst int / src float.
     let mut parts = name.rsplit('.');
     let fstr = parts.next().unwrap_or("");
@@ -15360,11 +15392,13 @@ fn lower_fp_sat_intrinsic(
         "f64" => FloatTy::F64,
         _ => return unsup(format!("`{name}` (only f32/f64 source)")),
     };
-    let a = ctx.operand(&c.arguments[0].0)?;
-    Ok(Some(ctx.push(Inst::FToISat {
+    let a = ctx.operand(arg0)?;
+    let idx = ctx.push(Inst::FToISat {
         op: ftoi_op(src, dst, signed),
         a,
-    })))
+    });
+    ctx.bind_dest(&c.dest, idx);
+    Ok(true)
 }
 
 /// Recognize-and-lower for **inline assembly** (the Postgres asm surface, LLVM.md slice BM follow-on).
@@ -15532,17 +15566,15 @@ fn lower_inline_asm(
     unsup(format!("inline asm (unrecognized template): {t:?}"))
 }
 
-/// Lower an integer min/max or bit intrinsic to inline ops: `llvm.smax`/`smin`/`umax`/`umin` →
-/// `icmp`+`select`; `llvm.ctlz`/`cttz`/`ctpop` → the `clz`/`ctz`/`popcnt` unary op (the trailing
-/// `is_*_poison` `i1` arg is ignored — Temen defines the zero case); `llvm.abs` → `select(x<0,-x,x)`.
-/// Returns `Ok(None)` for any other call.
+/// Lower an integer min/max, saturating, funnel-shift, or bit intrinsic to inline ops (scalars,
+/// `<2 x i32>`, 128-bit `v128`, and wide vectors). Returns `Ok(true)` if handled (binding `c.dest`).
 fn lower_int_intrinsic(
     ctx: &mut BlockCtx,
     c: &crate::ll::ast::Call,
     types: &Types,
-) -> Result<Option<ValIdx>, Error> {
+) -> Result<bool, Error> {
     let Some(name) = callee_name(c) else {
-        return Ok(None);
+        return Ok(false);
     };
     // Three-way compare (`llvm.scmp`/`llvm.ucmp`, LLVM ≥ 19 — newer `rustc` lowers `Ord::cmp` into
     // it). `<res>cmp(a,b) = (a > b) - (a < b)` ∈ {-1, 0, 1}. The mangled name carries *two* type
@@ -15635,9 +15667,10 @@ fn lower_int_intrinsic(
         } else {
             sub
         };
-        return Ok(Some(res));
+        ctx.bind_dest(&c.dest, res);
+        return Ok(true);
     }
-    let base = name.rsplit_once('.').map_or(name.as_str(), |(b, _)| b); // drop the `.iN` suffix
+    let base = name.rsplit_once('.').map_or(name.as_str(), |(b, _)| b); // drop the `.iN` / `.vNiM` suffix
     if !matches!(
         base,
         "llvm.smax"
@@ -15657,247 +15690,12 @@ fn lower_int_intrinsic(
             | "llvm.sadd.sat"
             | "llvm.ssub.sat"
     ) {
-        return Ok(None);
+        return Ok(false);
     }
     let args: Vec<&Operand> = c.arguments.iter().map(|(a, _)| a).collect();
-    // A 128-bit integer-vector min/max (auto-vectorized) lowers to the lane-wise `VIntBin` (§17) in
-    // the operand's shape; the other bit intrinsics have no vector form here. (Float vector min/max
-    // go through the float path.)
-    if let Some(shape) = vec128_shape(args[0].get_type(types).as_ref()) {
-        // A vector funnel shift (`llvm.fshl`/`fshr`) in the **rotate idiom** (`a == b`). temen-ir's
-        // `VShift` takes only a *scalar* amount, but the auto-vectorizer emits per-lane-varying
-        // constant amounts (e.g. xxHash's `<1,7,12,18>`), so scalarize: rotate each lane by its own
-        // amount, then repack into the `v128` (the lane `Rotl`/`Rotr` masks the count mod width, so
-        // there is no shift-by-width edge case, mirroring the scalar rotate path).
-        if matches!(base, "llvm.fshl" | "llvm.fshr") {
-            if shape.is_float() {
-                return unsup("vector funnel shift on a float shape");
-            }
-            let lane_ty = int_ty(shape.lane_val())?;
-            let is_fshl = base == "llvm.fshl";
-            // A **uniform** amount (a constant splat: how a rotate by a constant compiles, e.g. a
-            // hash over `u32x4` lanes, #2682) is two native `VShift`s and an `Or`:
-            // `fshl(a, b, s) = (a << s) | (b >>u (w − s))`, `fshr(a, b, s) = (a << (w − s)) |
-            // (b >>u s)`. A whole-width amount shifts nothing, leaving `a` (`fshl`) or `b`
-            // (`fshr`). Per-lane amounts are scalarized below.
-            if let Some(amt) = const_splat_int(args[2]) {
-                let w = shape.lane_bytes() as u64 * 8;
-                let s = amt % w;
-                if s == 0 {
-                    return Ok(Some(ctx.operand(if is_fshl {
-                        args[0]
-                    } else {
-                        args[1]
-                    })?));
-                }
-                let (left, right) = if is_fshl { (s, w - s) } else { (w - s, s) };
-                let a = ctx.operand(args[0])?;
-                let b = ctx.operand(args[1])?;
-                let l = ctx.push(Inst::ConstI32(left as i32));
-                let r = ctx.push(Inst::ConstI32(right as i32));
-                let hi = ctx.push(Inst::VShift {
-                    shape,
-                    op: temen_ir::VShiftOp::Shl,
-                    a,
-                    amt: l,
-                });
-                let lo = ctx.push(Inst::VShift {
-                    shape,
-                    op: temen_ir::VShiftOp::ShrU,
-                    a: b,
-                    amt: r,
-                });
-                return Ok(Some(ctx.push(Inst::VBitBin {
-                    op: temen_ir::VBitBinOp::Or,
-                    a: hi,
-                    b: lo,
-                })));
-            }
-            // The **rotate idiom** (`a == b`): temen-ir's lane `Rotl`/`Rotr` masks the count mod width
-            // and accepts a runtime amount, so scalarize to one rotate per lane (the auto-vectorizer
-            // emits per-lane-varying constant amounts, e.g. xxHash's `<1,7,12,18>`).
-            if args[0] == args[1] {
-                let data = vec_explode(ctx, args[0], types, false)?;
-                let amts = vec_explode(ctx, args[2], types, false)?;
-                let op = if is_fshl { BinOp::Rotl } else { BinOp::Rotr };
-                let mut out = Vec::with_capacity(data.len());
-                for (&d, &s) in data.iter().zip(amts.iter()) {
-                    out.push(ctx.push(Inst::IntBin {
-                        ty: lane_ty,
-                        op,
-                        a: d,
-                        b: s,
-                    }));
-                }
-                return Ok(Some(build_v128_from_lanes(ctx, shape, &out)));
-            }
-            // A **general (non-rotate)** vector funnel shift (distinct value operands): scalarize to a
-            // per-lane `(a << s) | (b >>u (w - s))` (`fshr` mirrors), with a `select` on `s == 0` for
-            // the width-edge case (`w - s == w` would shift by the full width). Only full-width lanes
-            // (`i32x4`/`i64x2`), where the lane container width **is** the shift width `w`, so the
-            // runtime amount is edge-safe with no narrow-container masking. `<4 x i32>` in this form is
-            // what dragon4's u128 bignum (temen-leng's float formatter) emits — W5 §3e path (a).
-            let w = shape.lane_bytes() * 8;
-            if w != 32 && w != 64 {
-                return unsup(format!(
-                    "general vector funnel shift `{name}` (narrow lane i{w})"
-                ));
-            }
-            let a_lanes = vec_explode(ctx, args[0], types, false)?;
-            let b_lanes = vec_explode(ctx, args[1], types, false)?;
-            let s_lanes = vec_explode(ctx, args[2], types, false)?;
-            let kc = |ctx: &mut BlockCtx, n: i64| {
-                if lane_ty == IntTy::I64 {
-                    ctx.push(Inst::ConstI64(n))
-                } else {
-                    ctx.push(Inst::ConstI32(n as i32))
-                }
-            };
-            let bin = |ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx| {
-                ctx.push(Inst::IntBin {
-                    ty: lane_ty,
-                    op,
-                    a,
-                    b,
-                })
-            };
-            let mut out = Vec::with_capacity(a_lanes.len());
-            for i in 0..a_lanes.len() {
-                let (a, b, s_raw) = (a_lanes[i], b_lanes[i], s_lanes[i]);
-                // `s = amt mod w` (w is a power of two: mask with `w - 1`).
-                let wmask = kc(ctx, (w - 1) as i64);
-                let s = bin(ctx, BinOp::And, s_raw, wmask);
-                let wc = kc(ctx, w as i64);
-                let comp = bin(ctx, BinOp::Sub, wc, s); // `w - s`
-                let (lsh, rsh) = if is_fshl { (s, comp) } else { (comp, s) };
-                let hi = bin(ctx, BinOp::Shl, a, lsh);
-                let lo = bin(ctx, BinOp::ShrU, b, rsh);
-                let comb = bin(ctx, BinOp::Or, hi, lo);
-                // `s == 0` ⇒ the concatenation is unshifted: `fshl` yields `a`, `fshr` yields `b`.
-                let zero = kc(ctx, 0);
-                let is_zero = ctx.push(Inst::IntCmp {
-                    ty: lane_ty,
-                    op: CmpOp::Eq,
-                    a: s,
-                    b: zero,
-                });
-                let edge = if is_fshl { a } else { b };
-                out.push(ctx.push(Inst::Select {
-                    cond: is_zero,
-                    a: edge,
-                    b: comb,
-                }));
-            }
-            return Ok(Some(build_v128_from_lanes(ctx, shape, &out)));
-        }
-        // Per-lane popcount. `i8x16` has a native `VPopcnt` (the sole wasm vector `ctpop` width); any
-        // other lane width (`<2 x i64>` in Postgres' `pg_popcount_slow`, `<4 x i32>`, …) is scalarized:
-        // extract each lane, `Popcnt`, repack. Zero-extending a narrow lane doesn't change its popcount,
-        // so the unsigned explode is correct for every width.
-        if base == "llvm.ctpop" {
-            if shape == temen_ir::VShape::I8x16 {
-                let a = ctx.operand(args[0])?;
-                return Ok(Some(ctx.push(Inst::VPopcnt { a })));
-            }
-            let lane_ty = int_ty(shape.lane_val())?;
-            let lanes = vec_explode(ctx, args[0], types, false)?;
-            let mut out = Vec::with_capacity(lanes.len());
-            for &l in &lanes {
-                out.push(ctx.push(Inst::IntUn {
-                    ty: lane_ty,
-                    op: IntUnOp::Popcnt,
-                    a: l,
-                }));
-            }
-            return Ok(Some(build_v128_from_lanes(ctx, shape, &out)));
-        }
-        // Per-lane byte-swap. A vector `bswap` reverses the bytes **within each lane** (element-wise,
-        // not across the whole register), and there is no native vector op, so scalarize: explode the
-        // lanes, reverse each with the scalar `emit_bswap`, repack. Found in Postgres' `pg_sha256_final`
-        // (the big-endian digest write). An `i8x16` shape is the identity (1-byte lanes) — clang never
-        // emits it — but `emit_bswap(nbytes=1)` handles it harmlessly.
-        if base == "llvm.bswap" {
-            let lane_ty = int_ty(shape.lane_val())?;
-            let lane_bytes = shape.lane_bytes() as u64;
-            let lanes = vec_explode(ctx, args[0], types, false)?;
-            let mut out = Vec::with_capacity(lanes.len());
-            for &l in &lanes {
-                out.push(emit_bswap(ctx, l, lane_ty, lane_bytes));
-            }
-            return Ok(Some(build_v128_from_lanes(ctx, shape, &out)));
-        }
-        if base.ends_with(".sat") {
-            if shape.is_float() {
-                return unsup("vector saturating op on a float shape");
-            }
-            return lower_vector_sat(ctx, base, shape, &args, types).map(Some);
-        }
-        let op = match base {
-            "llvm.smax" => temen_ir::VIntBinOp::MaxS,
-            "llvm.smin" => temen_ir::VIntBinOp::MinS,
-            "llvm.umax" => temen_ir::VIntBinOp::MaxU,
-            "llvm.umin" => temen_ir::VIntBinOp::MinU,
-            other => return unsup(format!("vector `{other}` (only min/max, ctpop, or bswap)")),
-        };
-        let a = ctx.operand(args[0])?;
-        let b = ctx.operand(args[1])?;
-        return Ok(Some(ctx.push(Inst::VIntBin { shape, op, a, b })));
-    }
-    // A **2-lane 32-bit** integer vector (`<2 x i32>`, packed into an `i64` — §V) has no 128-bit
-    // `VShape`, so it skipped the lane-wise `VIntBin` path above. Its min/max is still **per-lane**:
-    // letting the packed `i64` fall through to the scalar path below would compare the whole 64-bit
-    // word — a silent miscompile, e.g. `smax(<i32 -1, i32 3>, 0)` keeps the `-1` lane because the
-    // packed word `0x0000_0003_FFFF_FFFF` is positive. Explode to the two lanes, min/max each, repack.
-    // Found via the auto-vectorized `if d > 0 { h += d }` clamp reduction (LLVM emits `smax(d, 0)`).
-    if vec2_lane_ty(args[0].get_type(types).as_ref()) == Some(ValType::I32) {
-        // `llvm.abs` is **unary** (`args[1]` is the ignored is-int-min-poison `i1`): explode, take
-        // `select(lane < 0, 0 - lane, lane)` per lane, repack. Same class as the min/max scalarization
-        // below — a packed-word fall-through would `abs` the whole `i64` and corrupt both lanes.
-        if base == "llvm.abs" {
-            let a = vec_explode(ctx, args[0], types, true)?;
-            let mut lanes = Vec::with_capacity(a.len());
-            for &la in &a {
-                let zero = ctx.push(Inst::ConstI32(0));
-                let cond = ctx.push(Inst::IntCmp {
-                    ty: IntTy::I32,
-                    op: CmpOp::LtS,
-                    a: la,
-                    b: zero,
-                });
-                let neg = ctx.push(Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Sub,
-                    a: zero,
-                    b: la,
-                });
-                lanes.push(ctx.push(Inst::Select {
-                    cond,
-                    a: neg,
-                    b: la,
-                }));
-            }
-            return Ok(Some(ctx.vec_pack(lanes[0], lanes[1], ValType::I32)));
-        }
-        let (cmp, signed) = match base {
-            "llvm.smax" => (CmpOp::GtS, true),
-            "llvm.smin" => (CmpOp::LtS, true),
-            "llvm.umax" => (CmpOp::GtU, false),
-            "llvm.umin" => (CmpOp::LtU, false),
-            other => return unsup(format!("2-lane vector `{other}` (only min/max, abs)")),
-        };
-        let a = vec_explode(ctx, args[0], types, signed)?;
-        let b = vec_explode(ctx, args[1], types, signed)?;
-        let mut lanes = Vec::with_capacity(a.len());
-        for (&la, &lb) in a.iter().zip(&b) {
-            let cond = ctx.push(Inst::IntCmp {
-                ty: IntTy::I32,
-                op: cmp,
-                a: la,
-                b: lb,
-            });
-            lanes.push(ctx.push(Inst::Select { cond, a: la, b: lb }));
-        }
-        return Ok(Some(ctx.vec_pack(lanes[0], lanes[1], ValType::I32)));
+    if vec_lane_shape(args[0].get_type(types).as_ref()).is_some() {
+        lower_vec_int_intrinsic(ctx, c.dest.as_ref(), base, &name, &args, types)?;
+        return Ok(true);
     }
     let ty = int_ty(val_type(args[0].get_type(types).as_ref())?)?;
     // A **narrow** operand (`i1`–`i31` in an `i32`, `i33`–`i63` in an `i64`) sits zero-extended in
@@ -16030,7 +15828,56 @@ fn lower_int_intrinsic(
                         "funnel shift `{name}` on i{w} (only i8..=i32 or i64)"
                     ));
                 }
-                let Some(c) = const_int(args[2]) else {
+                if let Some(c) = const_int(args[2]) {
+                    let s = (c % w as u64) as i64;
+                    let a = ctx.operand(args[0])?;
+                    let b = ctx.operand(args[1])?;
+                    let r = if s == 0 {
+                        // `fshl(a,b,0) = a`, `fshr(a,b,0) = b` (the concatenation shifted by nothing).
+                        if is_fshl {
+                            a
+                        } else {
+                            b
+                        }
+                    } else {
+                        // fshl: a's bits go up by `s`, b supplies the low `w-s`; fshr is the mirror.
+                        let (lsh, rsh) = if is_fshl {
+                            (s, w as i64 - s)
+                        } else {
+                            (w as i64 - s, s)
+                        };
+                        let kk = |ctx: &mut BlockCtx, n: i64| {
+                            if ty == IntTy::I64 {
+                                ctx.push(Inst::ConstI64(n))
+                            } else {
+                                ctx.push(Inst::ConstI32(n as i32))
+                            }
+                        };
+                        let lc = kk(ctx, lsh);
+                        let rc = kk(ctx, rsh);
+                        let hi = ctx.push(Inst::IntBin {
+                            ty,
+                            op: BinOp::Shl,
+                            a,
+                            b: lc,
+                        });
+                        let lo = ctx.push(Inst::IntBin {
+                            ty,
+                            op: BinOp::ShrU,
+                            a: b,
+                            b: rc,
+                        });
+                        ctx.push(Inst::IntBin {
+                            ty,
+                            op: BinOp::Or,
+                            a: hi,
+                            b: lo,
+                        })
+                    };
+                    // A narrow funnel/rotate result lives in a wider container; mask off bits ≥ `w` so the
+                    // value stays canonical.
+                    canonical(ctx, r, w)
+                } else {
                     // #2146: a runtime amount at a full width (the container's), as the vector
                     // path does per lane: `s = amt mod w`, both shifts, and a `select` on `s == 0`
                     // for the width edge (the other shift is then by `w`, which temen-ir masks to
@@ -16070,60 +15917,12 @@ fn lower_int_intrinsic(
                         b: zero,
                     });
                     let edge = if is_fshl { a } else { b };
-                    return Ok(Some(ctx.push(Inst::Select {
+                    ctx.push(Inst::Select {
                         cond: is_zero,
                         a: edge,
                         b: comb,
-                    })));
-                };
-                let s = (c % w as u64) as i64;
-                let a = ctx.operand(args[0])?;
-                let b = ctx.operand(args[1])?;
-                let r = if s == 0 {
-                    // `fshl(a,b,0) = a`, `fshr(a,b,0) = b` (the concatenation shifted by nothing).
-                    if is_fshl {
-                        a
-                    } else {
-                        b
-                    }
-                } else {
-                    // fshl: a's bits go up by `s`, b supplies the low `w-s`; fshr is the mirror.
-                    let (lsh, rsh) = if is_fshl {
-                        (s, w as i64 - s)
-                    } else {
-                        (w as i64 - s, s)
-                    };
-                    let kk = |ctx: &mut BlockCtx, n: i64| {
-                        if ty == IntTy::I64 {
-                            ctx.push(Inst::ConstI64(n))
-                        } else {
-                            ctx.push(Inst::ConstI32(n as i32))
-                        }
-                    };
-                    let lc = kk(ctx, lsh);
-                    let rc = kk(ctx, rsh);
-                    let hi = ctx.push(Inst::IntBin {
-                        ty,
-                        op: BinOp::Shl,
-                        a,
-                        b: lc,
-                    });
-                    let lo = ctx.push(Inst::IntBin {
-                        ty,
-                        op: BinOp::ShrU,
-                        a: b,
-                        b: rc,
-                    });
-                    ctx.push(Inst::IntBin {
-                        ty,
-                        op: BinOp::Or,
-                        a: hi,
-                        b: lo,
                     })
-                };
-                // A narrow funnel/rotate result lives in a wider container; mask off bits ≥ `w` so the
-                // value stays canonical.
-                canonical(ctx, r, w)
+                }
             }
         }
         // `llvm.bswap` — reverse the value's bytes inline (no Temen op): each source byte `i` is
@@ -16140,149 +15939,134 @@ fn lower_int_intrinsic(
             emit_bitreverse(ctx, v, ty, bits)?
         }
         // Saturating add/sub (`llvm.{u,s}{add,sub}.sat`): the wrapping op, then clamp on over/underflow
-        // via `select`. Rust's `saturating_add`/`sub` (and slice/capacity math) emit these. Only the
-        // native widths (i32/i64) — a narrow saturating width would need width-specific clamp bounds.
+        // via `select`. Rust's `saturating_add`/`sub` (and slice/capacity math) emit these.
         "llvm.uadd.sat" | "llvm.usub.sat" | "llvm.sadd.sat" | "llvm.ssub.sat" => {
             let bits = src_bits(args[0], types)?;
-            // Narrow widths (i8/i16) saturate to their **own** bounds, not i32's. A narrow value sits
-            // in an i32 container with unspecified high bits (§3b), so canonicalize first — mask
-            // (unsigned) or sign-extend (signed) — then compute at i32 and clamp to the width's bounds.
-            // Rust's `dec2flt` (float parsing, reached by temen-leng) emits `usub.sat.i8`, W5 §3e.
-            if bits == 8 || bits == 16 {
-                let ty = IntTy::I32;
-                let a0 = ctx.operand(args[0])?;
-                let b0 = ctx.operand(args[1])?;
-                let ci = |ctx: &mut BlockCtx, v: i64| ctx.push(Inst::ConstI32(v as i32));
-                let binop = |ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx| {
-                    ctx.push(Inst::IntBin { ty, op, a, b })
-                };
-                let signed = base == "llvm.sadd.sat" || base == "llvm.ssub.sat";
-                let (a, b) = if signed {
-                    // sign-extend from `bits`: (x << (32-bits)) >>s (32-bits).
-                    let sh = ci(ctx, (32 - bits) as i64);
-                    let sx = |ctx: &mut BlockCtx, x: ValIdx| {
-                        let l = ctx.push(Inst::IntBin {
-                            ty,
-                            op: BinOp::Shl,
-                            a: x,
-                            b: sh,
-                        });
-                        ctx.push(Inst::IntBin {
-                            ty,
-                            op: BinOp::ShrS,
-                            a: l,
-                            b: sh,
-                        })
-                    };
-                    (sx(ctx, a0), sx(ctx, b0))
-                } else {
-                    let m = ci(ctx, (1i64 << bits) - 1);
-                    (binop(ctx, BinOp::And, a0, m), binop(ctx, BinOp::And, b0, m))
-                };
-                let idx = match base {
-                    // unsigned sub: borrow (a <u b) ⇒ 0. (Lower bound is width-independent.)
-                    "llvm.usub.sat" => {
-                        let under = ctx.push(Inst::IntCmp {
-                            ty,
-                            op: CmpOp::LtU,
-                            a,
-                            b,
-                        });
-                        let diff = binop(ctx, BinOp::Sub, a, b);
-                        let zero = ci(ctx, 0);
-                        ctx.push(Inst::Select {
-                            cond: under,
-                            a: zero,
-                            b: diff,
-                        })
-                    }
-                    // unsigned add: sum > UMAX_w ⇒ UMAX_w.
-                    "llvm.uadd.sat" => {
-                        let s = binop(ctx, BinOp::Add, a, b);
-                        let umax = ci(ctx, (1i64 << bits) - 1);
-                        let over = ctx.push(Inst::IntCmp {
-                            ty,
-                            op: CmpOp::GtU,
-                            a: s,
-                            b: umax,
-                        });
-                        ctx.push(Inst::Select {
-                            cond: over,
-                            a: umax,
-                            b: s,
-                        })
-                    }
-                    // signed add/sub: the i32 result of sign-extended narrow operands can't overflow
-                    // i32 (|operands| ≤ 2^15), so a plain clamp to [SMIN_w, SMAX_w] is exact.
-                    "llvm.sadd.sat" | "llvm.ssub.sat" => {
-                        let op = if base == "llvm.sadd.sat" {
-                            BinOp::Add
-                        } else {
-                            BinOp::Sub
-                        };
-                        let r = binop(ctx, op, a, b);
-                        let smax = ci(ctx, (1i64 << (bits - 1)) - 1);
-                        let smin = ci(ctx, -(1i64 << (bits - 1)));
-                        let hi = ctx.push(Inst::IntCmp {
-                            ty,
-                            op: CmpOp::GtS,
-                            a: r,
-                            b: smax,
-                        });
-                        let c1 = ctx.push(Inst::Select {
-                            cond: hi,
-                            a: smax,
-                            b: r,
-                        });
-                        let lo = ctx.push(Inst::IntCmp {
-                            ty,
-                            op: CmpOp::LtS,
-                            a: c1,
-                            b: smin,
-                        });
-                        ctx.push(Inst::Select {
-                            cond: lo,
-                            a: smin,
-                            b: c1,
-                        })
-                    }
-                    _ => unreachable!(),
-                };
-                // A signed clamp is sign-filled: canonical again (#3016).
-                return Ok(Some(if signed {
-                    canonical(ctx, idx, bits)
-                } else {
-                    idx
-                }));
-            }
-            if bits != 32 && bits != 64 {
-                return unsup(format!("`{name}` (only i8/i16/i32/i64 saturating)"));
-            }
             let a = ctx.operand(args[0])?;
             let b = ctx.operand(args[1])?;
-            emit_wide_sat(ctx, base, ty, a, b)
+            emit_int_sat(ctx, base, bits, ty, a, b, &name)?
         }
         _ => unreachable!(),
     };
-    Ok(Some(idx))
+    ctx.bind_dest(&c.dest, idx);
+    Ok(true)
 }
 
-/// A vector saturating add or subtract (`llvm.{u,s}{add,sub}.sat` on a 128-bit integer vector;
-/// rustc's SLP vectorizer forms `saturating_sub` on `usize` pairs this way, #2682). Byte and
-/// half-word lanes have the native `VSatBin`. Wider unsigned lanes clamp through min/max:
-/// `usub.sat(a, b) = max_u(a, b) − b`, `uadd.sat(a, b) = min_u(a, !b) + b`. Wider signed lanes are
-/// scalarized through [`emit_wide_sat`].
-fn lower_vector_sat(
+/// Scalar saturating add/sub (`llvm.{u,s}{add,sub}.sat`) at width `bits` ∈ {8, 16, 32, 64} in
+/// container `ty`. Shared by scalar `lower_int_intrinsic` and vector tail/lane lowering.
+fn emit_int_sat(
+    ctx: &mut BlockCtx,
+    base: &str,
+    bits: u32,
+    ty: IntTy,
+    a0: ValIdx,
+    b0: ValIdx,
+    name: &str,
+) -> Result<ValIdx, Error> {
+    if bits == 8 || bits == 16 {
+        let ty = IntTy::I32;
+        let ci = |ctx: &mut BlockCtx, v: i64| ctx.push(Inst::ConstI32(v as i32));
+        let binop = |ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx| {
+            ctx.push(Inst::IntBin { ty, op, a, b })
+        };
+        let signed = base == "llvm.sadd.sat" || base == "llvm.ssub.sat";
+        let (a, b) = if signed {
+            (
+                emit_ext(ctx, a0, bits, 32, true),
+                emit_ext(ctx, b0, bits, 32, true),
+            )
+        } else {
+            let m = ci(ctx, (1i64 << bits) - 1);
+            (binop(ctx, BinOp::And, a0, m), binop(ctx, BinOp::And, b0, m))
+        };
+        let idx = match base {
+            "llvm.usub.sat" => {
+                let under = ctx.push(Inst::IntCmp {
+                    ty,
+                    op: CmpOp::LtU,
+                    a,
+                    b,
+                });
+                let diff = binop(ctx, BinOp::Sub, a, b);
+                let zero = ci(ctx, 0);
+                ctx.push(Inst::Select {
+                    cond: under,
+                    a: zero,
+                    b: diff,
+                })
+            }
+            "llvm.uadd.sat" => {
+                let s = binop(ctx, BinOp::Add, a, b);
+                let umax = ci(ctx, (1i64 << bits) - 1);
+                let over = ctx.push(Inst::IntCmp {
+                    ty,
+                    op: CmpOp::GtU,
+                    a: s,
+                    b: umax,
+                });
+                ctx.push(Inst::Select {
+                    cond: over,
+                    a: umax,
+                    b: s,
+                })
+            }
+            "llvm.sadd.sat" | "llvm.ssub.sat" => {
+                let op = if base == "llvm.sadd.sat" {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let r = binop(ctx, op, a, b);
+                let smax = ci(ctx, (1i64 << (bits - 1)) - 1);
+                let smin = ci(ctx, -(1i64 << (bits - 1)));
+                let hi = ctx.push(Inst::IntCmp {
+                    ty,
+                    op: CmpOp::GtS,
+                    a: r,
+                    b: smax,
+                });
+                let c1 = ctx.push(Inst::Select {
+                    cond: hi,
+                    a: smax,
+                    b: r,
+                });
+                let lo = ctx.push(Inst::IntCmp {
+                    ty,
+                    op: CmpOp::LtS,
+                    a: c1,
+                    b: smin,
+                });
+                ctx.push(Inst::Select {
+                    cond: lo,
+                    a: smin,
+                    b: c1,
+                })
+            }
+            _ => unreachable!(),
+        };
+        return Ok(if signed {
+            canonical(ctx, idx, bits)
+        } else {
+            idx
+        });
+    }
+    if bits != 32 && bits != 64 {
+        return unsup(format!("`{name}` (only i8/i16/i32/i64 saturating)"));
+    }
+    Ok(emit_wide_sat(ctx, base, ty, a0, b0))
+}
+
+/// Saturating add/sub (`llvm.{u,s}{add,sub}.sat`) on one 128-bit `v128` chunk (`a`, `b`): native
+/// `VSatBin` for `i8x16`/`i16x8`, `VIntBin` min/max clamp for `i32x4`/`i64x2` unsigned, and
+/// per-lane [`emit_wide_sat`] for `i32x4`/`i64x2` signed.
+fn emit_v128_sat(
     ctx: &mut BlockCtx,
     base: &str,
     shape: temen_ir::VShape,
-    args: &[&Operand],
-    types: &Types,
+    a: ValIdx,
+    b: ValIdx,
 ) -> Result<ValIdx, Error> {
     use temen_ir::{VIntBinOp, VSatBinOp, VShape};
-    let vint = |ctx: &mut BlockCtx, op: VIntBinOp, a: ValIdx, b: ValIdx| {
-        ctx.push(Inst::VIntBin { shape, op, a, b })
-    };
     if matches!(shape, VShape::I8x16 | VShape::I16x8) {
         let op = match base {
             "llvm.sadd.sat" => VSatBinOp::AddS,
@@ -16290,34 +16074,453 @@ fn lower_vector_sat(
             "llvm.ssub.sat" => VSatBinOp::SubS,
             _ => VSatBinOp::SubU,
         };
-        let a = ctx.operand(args[0])?;
-        let b = ctx.operand(args[1])?;
         return Ok(ctx.push(Inst::VSatBin { shape, op, a, b }));
     }
     match base {
         "llvm.usub.sat" => {
-            let a = ctx.operand(args[0])?;
-            let b = ctx.operand(args[1])?;
-            let m = vint(ctx, VIntBinOp::MaxU, a, b);
-            Ok(vint(ctx, VIntBinOp::Sub, m, b))
+            let m = ctx.push(Inst::VIntBin {
+                shape,
+                op: VIntBinOp::MaxU,
+                a,
+                b,
+            });
+            Ok(ctx.push(Inst::VIntBin {
+                shape,
+                op: VIntBinOp::Sub,
+                a: m,
+                b,
+            }))
         }
         "llvm.uadd.sat" => {
-            let a = ctx.operand(args[0])?;
-            let b = ctx.operand(args[1])?;
             let nb = ctx.push(Inst::VNot { a: b });
-            let m = vint(ctx, VIntBinOp::MinU, a, nb);
-            Ok(vint(ctx, VIntBinOp::Add, m, b))
+            let m = ctx.push(Inst::VIntBin {
+                shape,
+                op: VIntBinOp::MinU,
+                a,
+                b: nb,
+            });
+            Ok(ctx.push(Inst::VIntBin {
+                shape,
+                op: VIntBinOp::Add,
+                a: m,
+                b,
+            }))
         }
         _ => {
             let ty = int_ty(shape.lane_val())?;
-            let a = vec_explode(ctx, args[0], types, true)?;
-            let b = vec_explode(ctx, args[1], types, true)?;
-            let lanes: Vec<ValIdx> = (a.iter().zip(&b))
-                .map(|(&x, &y)| emit_wide_sat(ctx, base, ty, x, y))
+            let lanes: Vec<ValIdx> = (0..shape.lanes())
+                .map(|l| {
+                    let la = ctx.push(Inst::ExtractLane {
+                        shape,
+                        lane: l,
+                        signed: true,
+                        a,
+                    });
+                    let lb = ctx.push(Inst::ExtractLane {
+                        shape,
+                        lane: l,
+                        signed: true,
+                        a: b,
+                    });
+                    emit_wide_sat(ctx, base, ty, la, lb)
+                })
                 .collect();
             Ok(build_v128_from_lanes(ctx, shape, &lanes))
         }
     }
+}
+
+/// Extract a vector operand's `(full_chunks_v128, tail_scalars)` parts for any `vec_lane_shape`
+/// representation: a 128-bit `v128` has 1 chunk and 0 tails; a legalized wide vector has its
+/// `WideLayout` chunks + tails; a packed `<2 x i32>` has 0 chunks and 2 scalar tails.
+fn vec_chunk_parts(
+    ctx: &mut BlockCtx,
+    op: &Operand,
+    types: &Types,
+) -> Result<(temen_ir::VShape, Vec<ValIdx>, Vec<ValIdx>), Error> {
+    let ty = op.get_type(types);
+    if let Some(shape) = vec128_shape(ty.as_ref()) {
+        return Ok((shape, vec![ctx.operand(op)?], Vec::new()));
+    }
+    if let Some(layout) = wide_vec_layout(ty.as_ref()) {
+        let mut parts = ctx.wide_operand(op, layout)?;
+        let tails = parts.split_off(layout.full_chunks);
+        return Ok((layout.shape, parts, tails));
+    }
+    if let Some(shape) = vec_lane_shape(ty.as_ref()) {
+        let lanes = vec_explode(ctx, op, types, false)?;
+        return Ok((shape, Vec::new(), lanes));
+    }
+    unsup("vector intrinsic on unsupported vector type")
+}
+
+/// Bind `(chunks, tails)` back into `dest` according to `res_ty` (`v128`, packed `<2 x T>`, or
+/// legalized wide vector). Inverse of [`vec_chunk_parts`].
+fn bind_vec_chunk_parts(
+    ctx: &mut BlockCtx,
+    dest: Option<&Name>,
+    res_ty: &Type,
+    mut chunks: Vec<ValIdx>,
+    tails: Vec<ValIdx>,
+) -> Result<(), Error> {
+    let Some(dest) = dest else {
+        return Ok(());
+    };
+    if vec128_shape(res_ty).is_some() {
+        return finish(ctx, dest, chunks[0]);
+    }
+    if let Some(lane_ty) = vec2_lane_ty(res_ty) {
+        let packed = ctx.vec_pack(tails[0], tails[1], lane_ty);
+        return finish(ctx, dest, packed);
+    }
+    if wide_vec_layout(res_ty).is_some() {
+        chunks.extend(tails);
+        ctx.bind_wide(dest, chunks);
+        return Ok(());
+    }
+    unsup("vector intrinsic: unsupported result vector type")
+}
+
+/// Unified lowering for **all** vector integer intrinsics across 128-bit `v128`, packed `<2 x i32>`,
+/// and arbitrary wide (`>128`-bit / sub-128) vectors (#2682, #2714): native `v128` ops per full
+/// chunk + canonical scalar ops per tail lane (or per-lane scalarize for ops with no native `v128`).
+fn lower_vec_int_intrinsic(
+    ctx: &mut BlockCtx,
+    dest: Option<&Name>,
+    base: &str,
+    name: &str,
+    args: &[&Operand],
+    types: &Types,
+) -> Result<(), Error> {
+    let vty = args[0].get_type(types);
+    let shape = vec_lane_shape(vty.as_ref())
+        .ok_or_else(|| Error::Unsupported(format!("vector intrinsic `{name}` on non-vector")))?;
+    if shape.is_float() {
+        return unsup(format!("integer vector intrinsic `{name}` on float shape"));
+    }
+    let lane_ty = int_ty(shape.lane_val())?;
+    let w = shape.lane_bytes() * 8;
+    let cw = if lane_ty == IntTy::I64 { 64 } else { 32 };
+    let kc = |ctx: &mut BlockCtx, n: i64| {
+        if lane_ty == IntTy::I64 {
+            ctx.push(Inst::ConstI64(n))
+        } else {
+            ctx.push(Inst::ConstI32(n as i32))
+        }
+    };
+
+    // Funnel shift / rotate (`llvm.fshl`/`llvm.fshr`): uniform constant splat lowers to native
+    // `VShift` + `VBitBin::Or` per chunk (#2682); per-lane amounts scalarize across all shapes.
+    if matches!(base, "llvm.fshl" | "llvm.fshr") {
+        let is_fshl = base == "llvm.fshl";
+        if let Some(amt) = const_splat_int(args[2]) {
+            let s = amt % u64::from(w);
+            let (shape, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+            let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+            if s == 0 {
+                let (c, t) = if is_fshl { (ca, ta) } else { (cb, tb) };
+                return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), c, t);
+            }
+            let (left, right) = if is_fshl {
+                (s, u64::from(w) - s)
+            } else {
+                (u64::from(w) - s, s)
+            };
+            let lv = ctx.push(Inst::ConstI32(left as i32));
+            let rv = ctx.push(Inst::ConstI32(right as i32));
+            let mut out_c = Vec::with_capacity(ca.len());
+            for (&a, &b) in ca.iter().zip(&cb) {
+                let hi = ctx.push(Inst::VShift {
+                    shape,
+                    op: temen_ir::VShiftOp::Shl,
+                    a,
+                    amt: lv,
+                });
+                let lo = ctx.push(Inst::VShift {
+                    shape,
+                    op: temen_ir::VShiftOp::ShrU,
+                    a: b,
+                    amt: rv,
+                });
+                out_c.push(ctx.push(Inst::VBitBin {
+                    op: temen_ir::VBitBinOp::Or,
+                    a: hi,
+                    b: lo,
+                }));
+            }
+            let mut out_t = Vec::with_capacity(ta.len());
+            let l_tail = kc(ctx, left as i64);
+            let r_tail = kc(ctx, right as i64);
+            for (&a, &b) in ta.iter().zip(&tb) {
+                let a = canonical(ctx, a, w);
+                let b = canonical(ctx, b, w);
+                let hi = ctx.push(Inst::IntBin {
+                    ty: lane_ty,
+                    op: BinOp::Shl,
+                    a,
+                    b: l_tail,
+                });
+                let lo = ctx.push(Inst::IntBin {
+                    ty: lane_ty,
+                    op: BinOp::ShrU,
+                    a: b,
+                    b: r_tail,
+                });
+                let comb = ctx.push(Inst::IntBin {
+                    ty: lane_ty,
+                    op: BinOp::Or,
+                    a: hi,
+                    b: lo,
+                });
+                out_t.push(canonical(ctx, comb, w));
+            }
+            return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t);
+        }
+        // Per-lane rotate idiom (`a == b`) on native 32/64-bit lanes → scalar `Rotl`/`Rotr`.
+        if args[0] == args[1] && (w == 32 || w == 64) {
+            let data = vec_explode(ctx, args[0], types, false)?;
+            let amts = vec_explode(ctx, args[2], types, false)?;
+            let op = if is_fshl { BinOp::Rotl } else { BinOp::Rotr };
+            let out: Vec<ValIdx> = data
+                .iter()
+                .zip(&amts)
+                .map(|(&d, &s)| {
+                    ctx.push(Inst::IntBin {
+                        ty: lane_ty,
+                        op,
+                        a: d,
+                        b: s,
+                    })
+                })
+                .collect();
+            if let Some(d) = dest {
+                vec_implode(ctx, d, &out, vty.as_ref(), types)?;
+            }
+            return Ok(());
+        }
+        // General per-lane funnel shift (all lane widths 8/16/32/64): `(a << s) | (b >>u (w - s))`
+        // with `s == 0` returning `a` (`fshl`) or `b` (`fshr`).
+        let a_lanes = vec_explode(ctx, args[0], types, false)?;
+        let b_lanes = vec_explode(ctx, args[1], types, false)?;
+        let s_lanes = vec_explode(ctx, args[2], types, false)?;
+        let bin = |ctx: &mut BlockCtx, op: BinOp, a: ValIdx, b: ValIdx| {
+            ctx.push(Inst::IntBin {
+                ty: lane_ty,
+                op,
+                a,
+                b,
+            })
+        };
+        let mut out = Vec::with_capacity(a_lanes.len());
+        for i in 0..a_lanes.len() {
+            let (a, b, s_raw) = (a_lanes[i], b_lanes[i], s_lanes[i]);
+            let wmask = kc(ctx, (w - 1) as i64);
+            let s = bin(ctx, BinOp::And, s_raw, wmask);
+            let wc = kc(ctx, w as i64);
+            let comp = bin(ctx, BinOp::Sub, wc, s);
+            let (lsh, rsh) = if is_fshl { (s, comp) } else { (comp, s) };
+            let hi = bin(ctx, BinOp::Shl, a, lsh);
+            let lo = bin(ctx, BinOp::ShrU, b, rsh);
+            let raw = bin(ctx, BinOp::Or, hi, lo);
+            let comb = canonical(ctx, raw, w);
+            let zero = kc(ctx, 0);
+            let is_zero = ctx.push(Inst::IntCmp {
+                ty: lane_ty,
+                op: CmpOp::Eq,
+                a: s,
+                b: zero,
+            });
+            let edge = if is_fshl { a } else { b };
+            out.push(ctx.push(Inst::Select {
+                cond: is_zero,
+                a: edge,
+                b: comb,
+            }));
+        }
+        if let Some(d) = dest {
+            vec_implode(ctx, d, &out, vty.as_ref(), types)?;
+        }
+        return Ok(());
+    }
+
+    // Native chunk-level ops (chunks use `v128` directly, tails use canonical scalar ops):
+    match base {
+        "llvm.smax" | "llvm.smin" | "llvm.umax" | "llvm.umin" => {
+            let (vop, cmp, signed) = match base {
+                "llvm.smax" => (temen_ir::VIntBinOp::MaxS, CmpOp::GtS, true),
+                "llvm.smin" => (temen_ir::VIntBinOp::MinS, CmpOp::LtS, true),
+                "llvm.umax" => (temen_ir::VIntBinOp::MaxU, CmpOp::GtU, false),
+                _ => (temen_ir::VIntBinOp::MinU, CmpOp::LtU, false),
+            };
+            let (shape, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+            let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+            let out_c: Vec<ValIdx> = ca
+                .iter()
+                .zip(&cb)
+                .map(|(&a, &b)| {
+                    ctx.push(Inst::VIntBin {
+                        shape,
+                        op: vop,
+                        a,
+                        b,
+                    })
+                })
+                .collect();
+            let out_t: Vec<ValIdx> = ta
+                .iter()
+                .zip(&tb)
+                .map(|(&a0, &b0)| {
+                    let (a, b) = if w < cw {
+                        (
+                            emit_ext(ctx, a0, w, cw, signed),
+                            emit_ext(ctx, b0, w, cw, signed),
+                        )
+                    } else {
+                        (a0, b0)
+                    };
+                    let cond = ctx.push(Inst::IntCmp {
+                        ty: lane_ty,
+                        op: cmp,
+                        a,
+                        b,
+                    });
+                    let r = ctx.push(Inst::Select { cond, a, b });
+                    if signed {
+                        canonical(ctx, r, w)
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t);
+        }
+        "llvm.uadd.sat" | "llvm.usub.sat" | "llvm.sadd.sat" | "llvm.ssub.sat" => {
+            let (shape, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+            let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+            let mut out_c = Vec::with_capacity(ca.len());
+            for (&a, &b) in ca.iter().zip(&cb) {
+                out_c.push(emit_v128_sat(ctx, base, shape, a, b)?);
+            }
+            let mut out_t = Vec::with_capacity(ta.len());
+            for (&a, &b) in ta.iter().zip(&tb) {
+                out_t.push(emit_int_sat(ctx, base, w, lane_ty, a, b, name)?);
+            }
+            return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t);
+        }
+        "llvm.abs" => {
+            let (shape, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+            let out_c: Vec<ValIdx> = ca
+                .iter()
+                .map(|&a| {
+                    ctx.push(Inst::VIntUn {
+                        shape,
+                        op: temen_ir::VIntUnOp::Abs,
+                        a,
+                    })
+                })
+                .collect();
+            let out_t: Vec<ValIdx> = ta
+                .iter()
+                .map(|&x0| {
+                    let x = if w < cw {
+                        emit_ext(ctx, x0, w, cw, true)
+                    } else {
+                        x0
+                    };
+                    let zero = kc(ctx, 0);
+                    let cond = ctx.push(Inst::IntCmp {
+                        ty: lane_ty,
+                        op: CmpOp::LtS,
+                        a: x,
+                        b: zero,
+                    });
+                    let neg = ctx.push(Inst::IntBin {
+                        ty: lane_ty,
+                        op: BinOp::Sub,
+                        a: zero,
+                        b: x,
+                    });
+                    let r = ctx.push(Inst::Select { cond, a: neg, b: x });
+                    canonical(ctx, r, w)
+                })
+                .collect();
+            return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t);
+        }
+        "llvm.ctpop" if shape == temen_ir::VShape::I8x16 => {
+            let (_, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+            let out_c: Vec<ValIdx> = ca.iter().map(|&a| ctx.push(Inst::VPopcnt { a })).collect();
+            let out_t: Vec<ValIdx> = ta
+                .iter()
+                .map(|&l| {
+                    let l = canonical(ctx, l, w);
+                    ctx.push(Inst::IntUn {
+                        ty: IntTy::I32,
+                        op: IntUnOp::Popcnt,
+                        a: l,
+                    })
+                })
+                .collect();
+            return bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t);
+        }
+        _ => {}
+    }
+
+    // Per-lane scalarized bit intrinsics (`ctpop` non-i8, `ctlz`, `cttz`, `bswap`, `bitreverse`).
+    let lanes = vec_explode(ctx, args[0], types, false)?;
+    let mut out = Vec::with_capacity(lanes.len());
+    for &l in &lanes {
+        let r = match base {
+            "llvm.ctpop" => ctx.push(Inst::IntUn {
+                ty: lane_ty,
+                op: IntUnOp::Popcnt,
+                a: l,
+            }),
+            "llvm.ctlz" => {
+                let r = ctx.push(Inst::IntUn {
+                    ty: lane_ty,
+                    op: IntUnOp::Clz,
+                    a: l,
+                });
+                if w < cw {
+                    let high = kc(ctx, (cw - w) as i64);
+                    ctx.push(Inst::IntBin {
+                        ty: lane_ty,
+                        op: BinOp::Sub,
+                        a: r,
+                        b: high,
+                    })
+                } else {
+                    r
+                }
+            }
+            "llvm.cttz" => {
+                let a = if w < cw {
+                    let stop = kc(ctx, 1i64 << w);
+                    ctx.push(Inst::IntBin {
+                        ty: lane_ty,
+                        op: BinOp::Or,
+                        a: l,
+                        b: stop,
+                    })
+                } else {
+                    l
+                };
+                ctx.push(Inst::IntUn {
+                    ty: lane_ty,
+                    op: IntUnOp::Ctz,
+                    a,
+                })
+            }
+            "llvm.bswap" => emit_bswap(ctx, l, lane_ty, shape.lane_bytes() as u64),
+            "llvm.bitreverse" => emit_bitreverse(ctx, l, lane_ty, w)?,
+            other => return unsup(format!("vector integer intrinsic `{other}`")),
+        };
+        out.push(r);
+    }
+    if let Some(d) = dest {
+        vec_implode(ctx, d, &out, vty.as_ref(), types)?;
+    }
+    Ok(())
 }
 
 /// A 32- or 64-bit saturating add or subtract, `base` naming which (`llvm.uadd.sat` …): a scalar
@@ -16606,11 +16809,8 @@ fn lower_cttz_elts(
     Ok(Some(r))
 }
 
-/// Lower `llvm.vector.reduce.{add,mul,and,or,xor,smax,smin,umax,umin}.v4i32` — the horizontal reduction
-/// `-O2` auto-vectorization emits to close a reduction loop (the `i32x4` accumulator → a scalar). No
-/// Temen reduce op, so it is unrolled: extract the 4 lanes and fold them with the scalar op (`add`/`mul`/
-/// `and`/`or`/`xor` via `IntBin`; `min`/`max` via `cmp`+`select`). Returns the scalar `i32`, or `None`
-/// if not a (supported) reduce. (Only `i32x4` for now; wider/float reductions are a later slice.)
+/// Lower `llvm.vector.reduce.{add,mul,and,or,xor,smax,smin,umax,umin,fadd,fmul,fmin,fmax,…}` across
+/// all vector representations (128-bit `v128`, `<2 x T>`, and wide chunks + tail).
 fn lower_vector_reduce(
     ctx: &mut BlockCtx,
     c: &crate::ll::ast::Call,
@@ -16622,49 +16822,62 @@ fn lower_vector_reduce(
     let Some(rest) = name.strip_prefix("llvm.vector.reduce.") else {
         return Ok(None);
     };
-    let kind = rest.split('.').next().unwrap_or(""); // "add"/"mul"/… (before the `.vNiM` suffix)
+    let kind = rest.split('.').next().unwrap_or("");
+    // Float `fadd`/`fmul` take `(start_scalar, vector)`; every other reduce takes `(vector)`.
+    if matches!(kind, "fadd" | "fmul") {
+        let start = ctx.operand(&c.arguments[0].0)?;
+        let vec_op = &c.arguments[1].0;
+        let vty = vec_op.get_type(types);
+        let sh = vec_lane_shape(vty.as_ref())
+            .filter(|s| s.is_float())
+            .ok_or_else(|| {
+                Error::Unsupported(format!("float vector.reduce.{kind} on non-float"))
+            })?;
+        let fty = float_ty(sh.lane_val())?;
+        let op = if kind == "fadd" {
+            FBinOp::Add
+        } else {
+            FBinOp::Mul
+        };
+        let lanes = vec_explode(ctx, vec_op, types, false)?;
+        let mut acc = start;
+        for &l in &lanes {
+            acc = ctx.push(Inst::FBin {
+                ty: fty,
+                op,
+                a: acc,
+                b: l,
+            });
+        }
+        return Ok(Some(acc));
+    }
     let vec_op = &c.arguments[0].0;
     let vty = vec_op.get_type(types);
-    let signed = matches!(kind, "smax" | "smin");
-    // The fold runs in the lane scalar type: `i32` for i8/i16/i32 lanes (narrow lanes widen, §3b —
-    // modular add/mul stays exact in the low bits, and the result is made canonical at the lane
-    // width: a carry or a signed pick's sign fill would otherwise reach its unsigned readers,
-    // #3016), `i64` for i64 lanes. A signed min/max needs sign-extended narrow lanes so the `i32`
-    // compare orders them correctly; every other reduce is bit-identical under zero-extension. The
-    // lanes come from a 128-bit `v128` directly, or — for a **wide** (>128-bit) vector (`<8 x i64>`
-    // in Postgres' `pg_popcount_avx512`) — every lane of every `v128` chunk plus the scalar tail.
-    let (lane_ty, lanes): (IntTy, Vec<ValIdx>) = if let Some(layout) = wide_vec_layout(vty.as_ref())
-    {
-        if layout.shape.is_float() {
-            return unsup(format!("float wide vector.reduce.{kind} (later slice)"));
-        }
-        let parts = ctx.wide_operand(vec_op, layout)?;
-        let mut lanes = Vec::with_capacity(layout.shape.lanes() as usize * layout.full_chunks);
-        for &chunk in parts.iter().take(layout.full_chunks) {
-            for l in 0..layout.shape.lanes() {
-                lanes.push(ctx.push(Inst::ExtractLane {
-                    shape: layout.shape,
-                    lane: l,
-                    signed,
-                    a: chunk,
-                }));
-            }
-        }
-        // The scalar tail lanes (odd lane count) are already lane-typed.
-        lanes.extend(parts.iter().skip(layout.full_chunks).copied());
-        (int_ty(layout.shape.lane_val())?, lanes)
-    } else if let Some(sh) = vec_lane_shape(vty.as_ref()) {
-        // A 128-bit `v128` *or* a 2-lane packed-`i64` (`<2 x i32>`) vector — `vec_explode` covers both.
-        if sh.is_float() {
-            return unsup(format!("float vector.reduce.{kind} (later slice)"));
-        }
-        (
-            int_ty(sh.lane_val())?,
-            vec_explode(ctx, vec_op, types, signed)?,
-        )
-    } else {
+    let Some(sh) = vec_lane_shape(vty.as_ref()) else {
         return unsup(format!("vector.reduce on a non-vector ({kind})"));
     };
+    if sh.is_float() {
+        let fty = float_ty(sh.lane_val())?;
+        let op = match kind {
+            "fmin" | "fminimum" => FBinOp::Min,
+            "fmax" | "fmaximum" => FBinOp::Max,
+            other => return unsup(format!("float vector.reduce.{other}")),
+        };
+        let lanes = vec_explode(ctx, vec_op, types, false)?;
+        let mut acc = lanes[0];
+        for &l in &lanes[1..] {
+            acc = ctx.push(Inst::FBin {
+                ty: fty,
+                op,
+                a: acc,
+                b: l,
+            });
+        }
+        return Ok(Some(acc));
+    }
+    let signed = matches!(kind, "smax" | "smin");
+    let lane_ty = int_ty(sh.lane_val())?;
+    let lanes = vec_explode(ctx, vec_op, types, signed)?;
     let fold_bin = |ctx: &mut BlockCtx, op: BinOp| {
         let mut acc = lanes[0];
         for &l in &lanes[1..] {
@@ -17022,23 +17235,20 @@ fn lower_mem_intrinsic(ctx: &mut BlockCtx, c: &crate::ll::ast::Call) -> Result<b
     Ok(true)
 }
 
-/// Lower a float math intrinsic call to inline float ops, returning its result index. `llvm.fma`
-/// (IEEE-required fused) lowers to the shared fused-FMA op (`Inst::Fma`/`VFma`, the same op the wasm
-/// `relaxed_madd` emits — interp `libm` `fma` == JIT `fma`, and bit-equal to native libm `fma()`);
-/// `llvm.fmuladd` (contractible) stays unfused `fmul`+`fadd`, bit-equal to baseline native (no HW FMA).
-/// Returns `Ok(None)` if the call is not a recognized float intrinsic.
+/// Lower a float math intrinsic call to inline float ops (scalars, `<2 x float>`, 128-bit `v128`,
+/// and wide float vectors). `llvm.fma` (IEEE-required fused) lowers to `Inst::Fma`/`VFma`;
+/// `llvm.fmuladd` (contractible) stays unfused `fmul`+`fadd`, bit-equal to baseline native.
+/// Returns `Ok(true)` if handled (binding `c.dest`).
 fn lower_float_intrinsic(
     ctx: &mut BlockCtx,
     c: &crate::ll::ast::Call,
     types: &Types,
-) -> Result<Option<ValIdx>, Error> {
+) -> Result<bool, Error> {
     let Some(name) = callee_name(c) else {
-        return Ok(None);
+        return Ok(false);
     };
-    // Strip the `.f32`/`.f64` overload suffix to match the base intrinsic.
+    // Strip the `.f32`/`.f64`/`.vNfM` overload suffix to match the base intrinsic.
     let base = name.rsplit_once('.').map_or(name.as_str(), |(b, _)| b);
-    // Recognize the intrinsic *before* inspecting operand types — a non-float call (e.g. a normal
-    // function) must fall through to the call path, not error on `float_ty`.
     let recognized = matches!(
         base,
         "llvm.sqrt"
@@ -17060,142 +17270,209 @@ fn lower_float_intrinsic(
             | "llvm.is.fpclass"
     );
     if !recognized {
-        return Ok(None);
+        return Ok(false);
     }
     let args: Vec<&Operand> = c.arguments.iter().map(|(a, _)| a).collect();
-    // A 128-bit float vector (`<4 x float>`/`<2 x double>`) → native `v128` lane-wise ops (§17) in
-    // the operand's shape. `llvm.fma` → the shared fused `Inst::VFma`; `llvm.fmuladd` → unfused mul+add.
     if let Some(shape) = args
         .first()
-        .and_then(|a| vec128_shape(a.get_type(types).as_ref()))
+        .and_then(|a| vec_lane_shape(a.get_type(types).as_ref()))
         .filter(|s| s.is_float())
     {
         use temen_ir::{VFloatBinOp as VB, VFloatUnOp as VU};
-        let un = |ctx: &mut BlockCtx, op: VU| -> Result<ValIdx, Error> {
-            let a = ctx.operand(args[0])?;
-            Ok(ctx.push(Inst::VFloatUn { shape, op, a }))
-        };
-        let bin = |ctx: &mut BlockCtx, op: VB| -> Result<ValIdx, Error> {
-            let a = ctx.operand(args[0])?;
-            let b = ctx.operand(args[1])?;
-            Ok(ctx.push(Inst::VFloatBin { shape, op, a, b }))
-        };
-        let idx = match base {
-            "llvm.sqrt" => un(ctx, VU::Sqrt)?,
-            "llvm.fabs" => un(ctx, VU::Abs)?,
-            "llvm.minnum" | "llvm.minimum" => bin(ctx, VB::Min)?,
-            "llvm.maxnum" | "llvm.maximum" => bin(ctx, VB::Max)?,
-            // `llvm.fma` is IEEE-required fused → the shared fused-FMA primitive (`Inst::VFma`; the
-            // same op the wasm frontend's `relaxed_madd` emits, interp `libm` `fma` == JIT `fma`). This
-            // also matches native's libm `fma()`. `llvm.fmuladd` is *contractible*: on a baseline
-            // target (no hardware FMA) native lowers it to mul+add, so we keep it unfused to stay
-            // bit-equal to the native oracle.
-            "llvm.fma" => {
-                let a = ctx.operand(args[0])?;
-                let bb = ctx.operand(args[1])?;
-                let cc = ctx.operand(args[2])?;
-                ctx.push(Inst::VFma {
-                    shape,
-                    neg: false,
-                    a,
-                    b: bb,
-                    c: cc,
+        let vty = args[0].get_type(types);
+        let lane_ty = float_ty(shape.lane_val())?;
+        let dest = c.dest.as_ref();
+        // `llvm.is.fpclass.vNfM` returns an `<N x i1>` mask.
+        if base == "llvm.is.fpclass" {
+            let mask = args
+                .get(1)
+                .and_then(|a| a.as_constant())
+                .and_then(|k| match k {
+                    Constant::Int { value, .. } => Some(*value as u32),
+                    _ => None,
                 })
+                .ok_or_else(|| {
+                    Error::Unsupported("llvm.is.fpclass: `mask` must be a constant int".into())
+                })?;
+            let lanes = vec_explode(ctx, args[0], types, false)?;
+            let mut out = Vec::with_capacity(lanes.len());
+            for &x in &lanes {
+                out.push(lower_is_fpclass(ctx, x, lane_ty, mask)?);
+            }
+            if let Some(d) = dest {
+                bind_mask(ctx, d, out);
+            }
+            return Ok(true);
+        }
+        // Ops with no native `v128` form (`copysign`, `round`) scalarize per lane across all shapes.
+        if matches!(base, "llvm.copysign" | "llvm.round") {
+            let la = vec_explode(ctx, args[0], types, false)?;
+            let out: Vec<ValIdx> = if base == "llvm.copysign" {
+                let lb = vec_explode(ctx, args[1], types, false)?;
+                la.iter()
+                    .zip(&lb)
+                    .map(|(&a, &b)| {
+                        ctx.push(Inst::FBin {
+                            ty: lane_ty,
+                            op: FBinOp::Copysign,
+                            a,
+                            b,
+                        })
+                    })
+                    .collect()
+            } else {
+                la.iter()
+                    .map(|&x| emit_scalar_round(ctx, lane_ty, x))
+                    .collect()
+            };
+            if let Some(d) = dest {
+                vec_implode(ctx, d, &out, vty.as_ref(), types)?;
+            }
+            return Ok(true);
+        }
+        let (_, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
+        let (out_c, out_t) = match base {
+            "llvm.sqrt" | "llvm.fabs" | "llvm.floor" | "llvm.ceil" | "llvm.trunc" | "llvm.rint"
+            | "llvm.nearbyint" | "llvm.roundeven" => {
+                let (vop, sop) = match base {
+                    "llvm.sqrt" => (VU::Sqrt, FUnOp::Sqrt),
+                    "llvm.fabs" => (VU::Abs, FUnOp::Abs),
+                    "llvm.floor" => (VU::Floor, FUnOp::Floor),
+                    "llvm.ceil" => (VU::Ceil, FUnOp::Ceil),
+                    "llvm.trunc" => (VU::Trunc, FUnOp::Trunc),
+                    _ => (VU::Nearest, FUnOp::Nearest),
+                };
+                let oc = ca
+                    .iter()
+                    .map(|&a| ctx.push(Inst::VFloatUn { shape, op: vop, a }))
+                    .collect();
+                let ot = ta
+                    .iter()
+                    .map(|&a| {
+                        ctx.push(Inst::FUn {
+                            ty: lane_ty,
+                            op: sop,
+                            a,
+                        })
+                    })
+                    .collect();
+                (oc, ot)
+            }
+            "llvm.minnum" | "llvm.minimum" | "llvm.maxnum" | "llvm.maximum" => {
+                let (vop, sop) = match base {
+                    "llvm.minnum" | "llvm.minimum" => (VB::Min, FBinOp::Min),
+                    _ => (VB::Max, FBinOp::Max),
+                };
+                let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+                let oc = ca
+                    .iter()
+                    .zip(&cb)
+                    .map(|(&a, &b)| {
+                        ctx.push(Inst::VFloatBin {
+                            shape,
+                            op: vop,
+                            a,
+                            b,
+                        })
+                    })
+                    .collect();
+                let ot = ta
+                    .iter()
+                    .zip(&tb)
+                    .map(|(&a, &b)| {
+                        ctx.push(Inst::FBin {
+                            ty: lane_ty,
+                            op: sop,
+                            a,
+                            b,
+                        })
+                    })
+                    .collect();
+                (oc, ot)
+            }
+            "llvm.fma" => {
+                let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+                let (_, cc, tc) = vec_chunk_parts(ctx, args[2], types)?;
+                let oc = ca
+                    .iter()
+                    .zip(&cb)
+                    .zip(&cc)
+                    .map(|((&a, &b), &c)| {
+                        ctx.push(Inst::VFma {
+                            shape,
+                            neg: false,
+                            a,
+                            b,
+                            c,
+                        })
+                    })
+                    .collect();
+                let ot = ta
+                    .iter()
+                    .zip(&tb)
+                    .zip(&tc)
+                    .map(|((&a, &b), &c)| {
+                        ctx.push(Inst::Fma {
+                            ty: lane_ty,
+                            a,
+                            b,
+                            c,
+                        })
+                    })
+                    .collect();
+                (oc, ot)
             }
             "llvm.fmuladd" => {
-                let prod = bin(ctx, VB::Mul)?;
-                let cc = ctx.operand(args[2])?;
-                ctx.push(Inst::VFloatBin {
-                    shape,
-                    op: VB::Add,
-                    a: prod,
-                    b: cc,
-                })
+                let (_, cb, tb) = vec_chunk_parts(ctx, args[1], types)?;
+                let (_, cc, tc) = vec_chunk_parts(ctx, args[2], types)?;
+                let oc = ca
+                    .iter()
+                    .zip(&cb)
+                    .zip(&cc)
+                    .map(|((&a, &b), &c)| {
+                        let prod = ctx.push(Inst::VFloatBin {
+                            shape,
+                            op: VB::Mul,
+                            a,
+                            b,
+                        });
+                        ctx.push(Inst::VFloatBin {
+                            shape,
+                            op: VB::Add,
+                            a: prod,
+                            b: c,
+                        })
+                    })
+                    .collect();
+                let ot = ta
+                    .iter()
+                    .zip(&tb)
+                    .zip(&tc)
+                    .map(|((&a, &b), &c)| {
+                        let prod = ctx.push(Inst::FBin {
+                            ty: lane_ty,
+                            op: FBinOp::Mul,
+                            a,
+                            b,
+                        });
+                        ctx.push(Inst::FBin {
+                            ty: lane_ty,
+                            op: FBinOp::Add,
+                            a: prod,
+                            b: c,
+                        })
+                    })
+                    .collect();
+                (oc, ot)
             }
             _ => return unsup(format!("vector float intrinsic `{base}`")),
         };
-        return Ok(Some(idx));
-    }
-    // A `<2 x float>` float intrinsic (the auto-vectorizer's `fmuladd.v2f32` etc.) has no native
-    // temen-ir op — scalarize: explode the two `f32` lanes, apply the scalar float op per lane, repack
-    // the packed-`i64` vec2 (`vec_pack`). The single packed result is returned for `c.dest` to bind.
-    if is_vec2f(args[0].get_type(types).as_ref()) {
-        let lane_ty = FloatTy::F32;
-        let la = vec_explode(ctx, args[0], types, false)?;
-        let lane = |ctx: &mut BlockCtx, op: FUnOp, k: usize| {
-            ctx.push(Inst::FUn {
-                ty: lane_ty,
-                op,
-                a: la[k],
-            })
-        };
-        let (r0, r1) = match base {
-            "llvm.sqrt" => (lane(ctx, FUnOp::Sqrt, 0), lane(ctx, FUnOp::Sqrt, 1)),
-            "llvm.fabs" => (lane(ctx, FUnOp::Abs, 0), lane(ctx, FUnOp::Abs, 1)),
-            "llvm.floor" => (lane(ctx, FUnOp::Floor, 0), lane(ctx, FUnOp::Floor, 1)),
-            "llvm.ceil" => (lane(ctx, FUnOp::Ceil, 0), lane(ctx, FUnOp::Ceil, 1)),
-            "llvm.trunc" => (lane(ctx, FUnOp::Trunc, 0), lane(ctx, FUnOp::Trunc, 1)),
-            "llvm.rint" | "llvm.nearbyint" | "llvm.roundeven" => {
-                (lane(ctx, FUnOp::Nearest, 0), lane(ctx, FUnOp::Nearest, 1))
-            }
-            "llvm.minnum" | "llvm.minimum" | "llvm.maxnum" | "llvm.maximum" | "llvm.copysign" => {
-                let lb = vec_explode(ctx, args[1], types, false)?;
-                let op = match base {
-                    "llvm.minnum" | "llvm.minimum" => FBinOp::Min,
-                    "llvm.maxnum" | "llvm.maximum" => FBinOp::Max,
-                    _ => FBinOp::Copysign,
-                };
-                let bin = |ctx: &mut BlockCtx, k: usize| {
-                    ctx.push(Inst::FBin {
-                        ty: lane_ty,
-                        op,
-                        a: la[k],
-                        b: lb[k],
-                    })
-                };
-                (bin(ctx, 0), bin(ctx, 1))
-            }
-            // `llvm.fma` → fused per lane (`Inst::Fma`, matches native libm); `llvm.fmuladd` → unfused
-            // mul+add per lane (matches baseline native, no hardware FMA). See the vec128 path.
-            "llvm.fma" => {
-                let lb = vec_explode(ctx, args[1], types, false)?;
-                let lc = vec_explode(ctx, args[2], types, false)?;
-                let fma = |ctx: &mut BlockCtx, k: usize| {
-                    ctx.push(Inst::Fma {
-                        ty: lane_ty,
-                        a: la[k],
-                        b: lb[k],
-                        c: lc[k],
-                    })
-                };
-                (fma(ctx, 0), fma(ctx, 1))
-            }
-            "llvm.fmuladd" => {
-                let lb = vec_explode(ctx, args[1], types, false)?;
-                let lc = vec_explode(ctx, args[2], types, false)?;
-                let madd = |ctx: &mut BlockCtx, k: usize| {
-                    let prod = ctx.push(Inst::FBin {
-                        ty: lane_ty,
-                        op: FBinOp::Mul,
-                        a: la[k],
-                        b: lb[k],
-                    });
-                    ctx.push(Inst::FBin {
-                        ty: lane_ty,
-                        op: FBinOp::Add,
-                        a: prod,
-                        b: lc[k],
-                    })
-                };
-                (madd(ctx, 0), madd(ctx, 1))
-            }
-            _ => return unsup(format!("vec2 float intrinsic `{base}`")),
-        };
-        return Ok(Some(ctx.vec_pack(r0, r1, ValType::F32)));
+        bind_vec_chunk_parts(ctx, dest, vty.as_ref(), out_c, out_t)?;
+        return Ok(true);
     }
     let ty = match args.first() {
         Some(a) => float_ty(val_type(a.get_type(types).as_ref())?)?,
-        None => return Ok(None),
+        None => return Ok(false),
     };
     let un = |ctx: &mut BlockCtx, op: FUnOp| -> Result<ValIdx, Error> {
         let a = ctx.operand(args[0])?;
@@ -17213,75 +17490,19 @@ fn lower_float_intrinsic(
         "llvm.ceil" => un(ctx, FUnOp::Ceil)?,
         "llvm.trunc" => un(ctx, FUnOp::Trunc)?,
         "llvm.rint" | "llvm.nearbyint" | "llvm.roundeven" => un(ctx, FUnOp::Nearest)?,
-        // C `round()` — nearest, ties **away from zero** (distinct from `roundeven`'s ties-to-even,
-        // and from JS `Math.round`'s ties-up). No native op; synthesize boundary-safely:
-        //   t = trunc(x);  return |x - t| >= 0.5 ? t + copysign(1, x) : t
-        // `x - t` is exact (|x - t| < 1), so there is no add-before-round double-rounding at `0.5⁻`
-        // (the bug in `trunc(x + copysign(0.5, x))`). inf/NaN fall through: `x - t` is NaN, the `>= 0.5`
-        // is false, so `t` (= inf/NaN) is returned — matching libm.
         "llvm.round" => {
             let x = ctx.operand(args[0])?;
-            let t = ctx.push(Inst::FUn {
-                ty,
-                op: FUnOp::Trunc,
-                a: x,
-            });
-            let d = ctx.push(Inst::FBin {
-                ty,
-                op: FBinOp::Sub,
-                a: x,
-                b: t,
-            });
-            let ad = ctx.push(Inst::FUn {
-                ty,
-                op: FUnOp::Abs,
-                a: d,
-            });
-            let (half, one) = match ty {
-                FloatTy::F32 => (
-                    ctx.push(Inst::ConstF32(0.5f32.to_bits())),
-                    ctx.push(Inst::ConstF32(1.0f32.to_bits())),
-                ),
-                FloatTy::F64 => (
-                    ctx.push(Inst::ConstF64(0.5f64.to_bits())),
-                    ctx.push(Inst::ConstF64(1.0f64.to_bits())),
-                ),
-            };
-            let ge = ctx.push(Inst::FCmp {
-                ty,
-                op: FCmpOp::Ge,
-                a: ad,
-                b: half,
-            });
-            let signed_one = ctx.push(Inst::FBin {
-                ty,
-                op: FBinOp::Copysign,
-                a: one,
-                b: x,
-            });
-            let adj = ctx.push(Inst::FBin {
-                ty,
-                op: FBinOp::Add,
-                a: t,
-                b: signed_one,
-            });
-            ctx.push(Inst::Select {
-                cond: ge,
-                a: adj,
-                b: t,
-            })
+            emit_scalar_round(ctx, ty, x)
         }
         "llvm.minnum" | "llvm.minimum" => bin2(ctx, FBinOp::Min)?,
         "llvm.maxnum" | "llvm.maximum" => bin2(ctx, FBinOp::Max)?,
         "llvm.copysign" => bin2(ctx, FBinOp::Copysign)?,
-        // `llvm.fma` → the shared fused-FMA primitive (`Inst::Fma`, matches native libm `fma()`).
         "llvm.fma" => {
             let a = ctx.operand(args[0])?;
             let b = ctx.operand(args[1])?;
             let c = ctx.operand(args[2])?;
             ctx.push(Inst::Fma { ty, a, b, c })
         }
-        // `llvm.fmuladd` is contractible → unfused mul+add, bit-equal to baseline native (no HW FMA).
         "llvm.fmuladd" => {
             let a = ctx.operand(args[0])?;
             let b = ctx.operand(args[1])?;
@@ -17299,7 +17520,6 @@ fn lower_float_intrinsic(
                 b: c,
             })
         }
-        // `llvm.is.fpclass(x, mask)` — the IEEE class test, `mask` an immediate.
         "llvm.is.fpclass" => {
             let mask = args
                 .get(1)
@@ -17314,9 +17534,63 @@ fn lower_float_intrinsic(
             let x = ctx.operand(args[0])?;
             lower_is_fpclass(ctx, x, ty, mask)?
         }
-        _ => return Ok(None),
+        _ => return Ok(false),
     };
-    Ok(Some(idx))
+    ctx.bind_dest(&c.dest, idx);
+    Ok(true)
+}
+
+/// C `round()` — nearest, ties **away from zero**: `t = trunc(x); |x - t| >= 0.5 ? t + copysign(1, x) : t`.
+fn emit_scalar_round(ctx: &mut BlockCtx, ty: FloatTy, x: ValIdx) -> ValIdx {
+    let t = ctx.push(Inst::FUn {
+        ty,
+        op: FUnOp::Trunc,
+        a: x,
+    });
+    let d = ctx.push(Inst::FBin {
+        ty,
+        op: FBinOp::Sub,
+        a: x,
+        b: t,
+    });
+    let ad = ctx.push(Inst::FUn {
+        ty,
+        op: FUnOp::Abs,
+        a: d,
+    });
+    let (half, one) = match ty {
+        FloatTy::F32 => (
+            ctx.push(Inst::ConstF32(0.5f32.to_bits())),
+            ctx.push(Inst::ConstF32(1.0f32.to_bits())),
+        ),
+        FloatTy::F64 => (
+            ctx.push(Inst::ConstF64(0.5f64.to_bits())),
+            ctx.push(Inst::ConstF64(1.0f64.to_bits())),
+        ),
+    };
+    let ge = ctx.push(Inst::FCmp {
+        ty,
+        op: FCmpOp::Ge,
+        a: ad,
+        b: half,
+    });
+    let signed_one = ctx.push(Inst::FBin {
+        ty,
+        op: FBinOp::Copysign,
+        a: one,
+        b: x,
+    });
+    let adj = ctx.push(Inst::FBin {
+        ty,
+        op: FBinOp::Add,
+        a: t,
+        b: signed_one,
+    });
+    ctx.push(Inst::Select {
+        cond: ge,
+        a: adj,
+        b: t,
+    })
 }
 
 /// Lower `llvm.is.fpclass.f32/f64(x, mask)` — the IEEE **class test** clang ≥ 22 emits for
@@ -17743,8 +18017,11 @@ fn call_arg_slots(c: &crate::ll::ast::Call, types: &Types) -> usize {
     c.arguments
         .iter()
         .map(|(a, _)| {
-            if i128_pair(a.get_type(types).as_ref()).is_some() {
+            let ty = a.get_type(types);
+            if i128_pair(ty.as_ref()).is_some() {
                 2
+            } else if let Some(layout) = wide_vec_layout(ty.as_ref()) {
+                layout.nparts()
             } else {
                 1
             }
@@ -18639,7 +18916,9 @@ impl<'a> BlockCtx<'a> {
     }
 
     /// Materialize a constant wide vector into its legalized parts: the lanes' little-endian byte
-    /// image split into `full_chunks` `ConstV128`s, then `tail_lanes` scalar lane consts.
+    /// image split into `full_chunks` `ConstV128`s, then `tail_lanes` scalar lane consts. If any
+    /// lane is a relocation/constexpr (e.g. `<4 x ptr> <ptr @a, ptr @b, …>`), materialize lanes
+    /// through [`Self::operand`] and pack each full chunk via `Splat`/`ReplaceLane`.
     fn wide_const(&mut self, c: &Constant, layout: WideLayout) -> Result<Vec<ValIdx>, Error> {
         let lb = layout.shape.lane_bytes() as usize;
         let n = layout.total_lanes();
@@ -18648,14 +18927,50 @@ impl<'a> BlockCtx<'a> {
             | Constant::Undef(_)
             | Constant::Poison(_)
             | Constant::Null(_) => vec![0u64; n],
-            Constant::Vector(elems) => (0..n)
-                .map(|k| match elems.get(k).map(|e| e.as_ref()) {
-                    Some(Constant::Float(Float::Single(f))) => f.to_bits() as u64,
-                    Some(Constant::Float(Float::Double(f))) => f.to_bits(),
-                    Some(Constant::Int { value, .. }) => *value as u64,
-                    _ => 0, // undef/poison lane → 0
-                })
-                .collect(),
+            Constant::Vector(elems) => {
+                let mut words = Vec::with_capacity(n);
+                let mut all_literal = true;
+                for k in 0..n {
+                    match elems.get(k).map(|e| e.as_ref()) {
+                        Some(Constant::Float(Float::Single(f))) => words.push(f.to_bits() as u64),
+                        Some(Constant::Float(Float::Double(f))) => words.push(f.to_bits()),
+                        Some(Constant::Int { value, .. }) => words.push(*value as u64),
+                        Some(
+                            Constant::Undef(_)
+                            | Constant::Poison(_)
+                            | Constant::Null(_)
+                            | Constant::AggregateZero(_),
+                        )
+                        | None => words.push(0),
+                        Some(_) => {
+                            all_literal = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_literal {
+                    let mut lanes = Vec::with_capacity(n);
+                    for k in 0..n {
+                        let lane = match elems.get(k) {
+                            Some(e) => self.operand(&Operand::ConstantOperand(e.clone()))?,
+                            None => self.push(tail_const_inst(layout.shape, 0)),
+                        };
+                        lanes.push(lane);
+                    }
+                    let lpc = layout.shape.lanes() as usize;
+                    let mut parts = Vec::with_capacity(layout.nparts());
+                    for ci in 0..layout.full_chunks {
+                        parts.push(build_v128_from_lanes(
+                            self,
+                            layout.shape,
+                            &lanes[ci * lpc..ci * lpc + lpc],
+                        ));
+                    }
+                    parts.extend_from_slice(&lanes[layout.full_chunks * lpc..]);
+                    return Ok(parts);
+                }
+                words
+            }
             other => return unsup(format!("wide vector constant {other:?}")),
         };
         let mut img = vec![0u8; n * lb];
@@ -19071,9 +19386,14 @@ impl<'a> BlockCtx<'a> {
         slot: usize,
         types: &Types,
     ) -> Result<usize, Error> {
-        if let Some(pair) = i128_pair(a.get_type(types).as_ref()) {
+        let ty = a.get_type(types);
+        if let Some(pair) = i128_pair(ty.as_ref()) {
             args.extend(self.agg_operand(a, &pair)?);
             return Ok(slot + 2);
+        }
+        if let Some(layout) = wide_vec_layout(ty.as_ref()) {
+            args.extend(self.wide_operand(a, layout)?);
+            return Ok(slot + layout.nparts());
         }
         let v = self.operand(a)?;
         let want = coerce_to.and_then(|p| p.get(slot)).copied();
@@ -19166,25 +19486,47 @@ impl<'a> BlockCtx<'a> {
                     Ok(self.push(Inst::ConstI64(packed as i64)))
                 }
                 // Any 128-bit vector literal — its 16-byte little-endian memory image (lane 0 first),
-                // written `shape.lane_bytes()` bytes per element.
+                // written `shape.lane_bytes()` bytes per element. Pointer/constexpr lanes materialize
+                // via `self.operand` + `build_v128_from_lanes`.
                 Constant::Vector(elems)
                     if vec128_shape(c.get_type(self.types).as_ref()).is_some() =>
                 {
                     let shape = vec128_shape(c.get_type(self.types).as_ref()).unwrap();
+                    let n = shape.lanes() as usize;
                     let lb = shape.lane_bytes() as usize;
                     let mut bytes = [0u8; 16];
-                    for (k, e) in elems.iter().take(shape.lanes() as usize).enumerate() {
+                    let mut all_literal = true;
+                    for (k, e) in elems.iter().take(n).enumerate() {
                         // Each lane's little-endian bits: float lanes use their IEEE image, int
-                        // lanes their low `lane_bytes` bytes. An undef/poison lane is 0.
+                        // lanes their low `lane_bytes` bytes. An undef/poison/null lane is 0.
                         let w: u64 = match e.as_ref() {
                             Constant::Float(Float::Single(f)) => f.to_bits() as u64,
                             Constant::Float(Float::Double(f)) => f.to_bits(),
                             Constant::Int { value, .. } => *value as u64,
-                            _ => 0,
+                            Constant::Undef(_)
+                            | Constant::Poison(_)
+                            | Constant::Null(_)
+                            | Constant::AggregateZero(_) => 0,
+                            _ => {
+                                all_literal = false;
+                                break;
+                            }
                         };
                         bytes[k * lb..k * lb + lb].copy_from_slice(&w.to_le_bytes()[..lb]);
                     }
-                    Ok(self.push(Inst::ConstV128(bytes)))
+                    if all_literal {
+                        Ok(self.push(Inst::ConstV128(bytes)))
+                    } else {
+                        let mut lanes = Vec::with_capacity(n);
+                        for k in 0..n {
+                            let lane = match elems.get(k) {
+                                Some(e) => self.operand(&Operand::ConstantOperand(e.clone()))?,
+                                None => self.push(tail_const_inst(shape, 0)),
+                            };
+                            lanes.push(lane);
+                        }
+                        Ok(build_v128_from_lanes(self, shape, &lanes))
+                    }
                 }
                 // A reference to a global variable is its window address (a constant `i64`). A
                 // reference to a *function* is its §3c funcref index (the function-table index),
@@ -19371,13 +19713,7 @@ fn translate_block(
     for &vid in param_ids {
         let start = params.len() as ValIdx;
         if let Some(&layout) = s.wide.get(&vid) {
-            for _ in 0..layout.full_chunks {
-                params.push(ValType::V128);
-            }
-            let lane = layout.shape.lane_val();
-            for _ in 0..layout.tail_lanes {
-                params.push(lane);
-            }
+            params.extend(layout.part_vtypes());
             wide_seed.push((vid, (start..params.len() as ValIdx).collect()));
         } else if let Some(ftys) = s.agg_layout.get(&vid) {
             params.extend_from_slice(ftys);
@@ -20794,12 +21130,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             }
         }
         // Float math intrinsics lower to inline float ops (not a call).
-        if let Some(idx) = lower_float_intrinsic(ctx, c, types)? {
-            if let Some(dest) = &c.dest {
-                if let Some(&vid) = ctx.s.name2id.get(dest) {
-                    ctx.idx_of.insert(vid, idx);
-                }
-            }
+        if lower_float_intrinsic(ctx, c, types)? {
             return Ok(());
         }
         // `llvm.memcpy`/`memmove`/`memset` lower to inline chunked load/stores (constant length).
@@ -20817,21 +21148,11 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             return Ok(());
         }
         // Saturating float→int intrinsics (`llvm.fptosi.sat`/`fptoui.sat`, Rust's float `as` casts).
-        if let Some(idx) = lower_fp_sat_intrinsic(ctx, c)? {
-            if let Some(dest) = &c.dest {
-                if let Some(&vid) = ctx.s.name2id.get(dest) {
-                    ctx.idx_of.insert(vid, idx);
-                }
-            }
+        if lower_fp_sat_intrinsic(ctx, c, types)? {
             return Ok(());
         }
-        // Integer min/max + bit intrinsics (`llvm.smax`/`umin`/`ctlz`/`ctpop`/`abs`/…) lower inline.
-        if let Some(idx) = lower_int_intrinsic(ctx, c, types)? {
-            if let Some(dest) = &c.dest {
-                if let Some(&vid) = ctx.s.name2id.get(dest) {
-                    ctx.idx_of.insert(vid, idx);
-                }
-            }
+        // Integer min/max + saturating + funnel-shift + bit intrinsics lower inline.
+        if lower_int_intrinsic(ctx, c, types)? {
             return Ok(());
         }
         // `llvm.{u,s}{add,sub,mul}.with.overflow.iN` → the op + an overflow flag, as a 2-field
@@ -21002,7 +21323,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         };
         if let Some(fixed) = fixed {
             if arg_slots != c.arguments.len() {
-                return unsup("i128 argument to a variadic call");
+                return unsup("multi-slot argument to a variadic call");
             }
             let scratch_off = *ctx.frame.get(&VARARG_SCRATCH).ok_or_else(|| {
                 Error::Unsupported("varargs call without reserved scratch".into())
@@ -21149,8 +21470,8 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             ctx.pending_tail = Some(term);
             return Ok(());
         }
-        // The result: a small by-value struct return is a **multi-result** (§3a) recorded field-wise
-        // in the aggregate table; a scalar is one value; `void` is none.
+        // The result: a small by-value struct or wide-vector return is a **multi-result** (§3a)
+        // recorded in `agg` / `wide_vals`; a scalar is one value; `void` is none.
         let result_ty = match c.function_ty.as_ref() {
             Type::FuncType { result_type, .. } => result_type.clone(),
             other => return unsup(format!("call through non-function type {other}")),
@@ -21159,20 +21480,25 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             Some(r) => Some(r?),
             None => None,
         };
-        match (&c.dest, agg_fields) {
-            (Some(dest), Some(fields)) => {
+        let wide_res = wide_vec_layout(result_ty.as_ref());
+        match (&c.dest, agg_fields, wide_res) {
+            (Some(dest), Some(fields), _) => {
                 let rs = ctx.push_multi(inst, fields.len());
                 if let Some(&vid) = ctx.s.name2id.get(dest) {
                     ctx.agg.insert(vid, rs);
                 }
             }
-            (Some(dest), None) => {
+            (Some(dest), None, Some(layout)) => {
+                let rs = ctx.push_multi(inst, layout.nparts());
+                ctx.bind_wide(dest, rs);
+            }
+            (Some(dest), None, None) => {
                 let r = ctx.push(inst);
                 if let Some(&vid) = ctx.s.name2id.get(dest) {
                     ctx.idx_of.insert(vid, r);
                 }
             }
-            (None, _) => ctx.push_effect(inst), // void call: no SSA result
+            (None, _, _) => ctx.push_effect(inst), // void call: no SSA result
         }
         return Ok(());
     }
@@ -21460,6 +21786,18 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             &x.operand1,
             types,
         )?,
+        I::UDiv(x) if vec_lane_shape(x.operand0.get_type(types).as_ref()).is_some() => {
+            return lower_vec_int_divrem(ctx, &x.dest, BinOp::DivU, &x.operand0, &x.operand1, types)
+        }
+        I::SDiv(x) if vec_lane_shape(x.operand0.get_type(types).as_ref()).is_some() => {
+            return lower_vec_int_divrem(ctx, &x.dest, BinOp::DivS, &x.operand0, &x.operand1, types)
+        }
+        I::URem(x) if vec_lane_shape(x.operand0.get_type(types).as_ref()).is_some() => {
+            return lower_vec_int_divrem(ctx, &x.dest, BinOp::RemU, &x.operand0, &x.operand1, types)
+        }
+        I::SRem(x) if vec_lane_shape(x.operand0.get_type(types).as_ref()).is_some() => {
+            return lower_vec_int_divrem(ctx, &x.dest, BinOp::RemS, &x.operand0, &x.operand1, types)
+        }
         I::UDiv(x) => bin(
             ctx,
             &x.dest,
@@ -21687,6 +22025,32 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             (&x.dest, r)
         }
         I::FNeg(x) => {
+            let vty = x.operand.get_type(types);
+            if let Some(shape) = vec_lane_shape(vty.as_ref()).filter(|s| s.is_float()) {
+                let lane_ty = float_ty(shape.lane_val())?;
+                let (_, ca, ta) = vec_chunk_parts(ctx, &x.operand, types)?;
+                let oc = ca
+                    .iter()
+                    .map(|&a| {
+                        ctx.push(Inst::VFloatUn {
+                            shape,
+                            op: temen_ir::VFloatUnOp::Neg,
+                            a,
+                        })
+                    })
+                    .collect();
+                let ot = ta
+                    .iter()
+                    .map(|&a| {
+                        ctx.push(Inst::FUn {
+                            ty: lane_ty,
+                            op: FUnOp::Neg,
+                            a,
+                        })
+                    })
+                    .collect();
+                return bind_vec_chunk_parts(ctx, Some(&x.dest), vty.as_ref(), oc, ot);
+            }
             let ty = fty(&x.operand)?;
             let a = ctx.operand(&x.operand)?;
             (
@@ -21793,6 +22157,9 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             )
         }
         I::BitCast(x) => {
+            if lower_special_bitcast(ctx, x, types)? {
+                return Ok(());
+            }
             let from = val_type(x.operand.get_type(types).as_ref())?;
             let to = val_type(x.to_type.as_ref())?;
             let a = ctx.operand(&x.operand)?;
@@ -21810,17 +22177,19 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         // adjust, never a reinterpret: `ptrtoint` truncates the `i64` pointer to the target width
         // (identity at `i64`); `inttoptr` zero-extends a narrow integer up to the `i64` pointer.
         I::PtrToInt(x) => {
-            // A **vector** ptrtoint (`<K x ptr> → <K x i64>`) — clang packs a pointer pair, ptrtoints
-            // it, then truncates (`FinalizeOONextFilter`). Pointers are i64 lanes, so this is a
-            // representational identity on the packed v128; the width-preserving i64 target is the
-            // only shape ptrtoint emits (the real narrowing is a following vector `trunc`). A narrower
-            // vector target is fail-closed.
             if vec_lane_shape(x.operand.get_type(types).as_ref()).is_some() {
-                if vec_int_lane_bits(x.to_type.as_ref()) == Some(64) {
-                    let v = ctx.operand(&x.operand)?;
-                    return finish(ctx, &x.dest, v);
+                let to_bits = vec_int_lane_bits(x.to_type.as_ref())
+                    .ok_or_else(|| Error::Unsupported("vector ptrtoint to non-int lanes".into()))?;
+                if to_bits == 64 {
+                    let (_, c, t) = vec_chunk_parts(ctx, &x.operand, types)?;
+                    return bind_vec_chunk_parts(ctx, Some(&x.dest), x.to_type.as_ref(), c, t);
                 }
-                return unsup("vector ptrtoint to non-i64 lanes");
+                let lanes = vec_explode(ctx, &x.operand, types, false)?;
+                let out: Vec<ValIdx> = lanes
+                    .into_iter()
+                    .map(|v| emit_trunc(ctx, v, 64, to_bits))
+                    .collect();
+                return vec_implode(ctx, &x.dest, &out, x.to_type.as_ref(), types);
             }
             let to = int_bits(x.to_type.as_ref())
                 .ok_or_else(|| Error::Unsupported("ptrtoint to non-int".into()))?;
@@ -21828,15 +22197,21 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             (&x.dest, emit_trunc(ctx, v, 64, to))
         }
         I::IntToPtr(x) => {
-            // The inverse vector identity (`<K x i64> → <K x ptr>`, both the same i64x2 v128). A
-            // narrower integer source would need a per-lane zero-extend; clang zexts first, so that
-            // shape is not emitted and stays fail-closed.
             if vec_lane_shape(x.operand.get_type(types).as_ref()).is_some() {
-                if vec_int_lane_bits(x.operand.get_type(types).as_ref()) == Some(64) {
-                    let v = ctx.operand(&x.operand)?;
-                    return finish(ctx, &x.dest, v);
+                let from_bits =
+                    vec_int_lane_bits(x.operand.get_type(types).as_ref()).ok_or_else(|| {
+                        Error::Unsupported("vector inttoptr from non-int lanes".into())
+                    })?;
+                if from_bits == 64 {
+                    let (_, c, t) = vec_chunk_parts(ctx, &x.operand, types)?;
+                    return bind_vec_chunk_parts(ctx, Some(&x.dest), x.to_type.as_ref(), c, t);
                 }
-                return unsup("vector inttoptr from non-i64 lanes");
+                let lanes = vec_explode(ctx, &x.operand, types, false)?;
+                let out: Vec<ValIdx> = lanes
+                    .into_iter()
+                    .map(|v| emit_ext(ctx, v, from_bits, 64, false))
+                    .collect();
+                return vec_implode(ctx, &x.dest, &out, x.to_type.as_ref(), types);
             }
             let from = src_bits(&x.operand, types)?;
             let v = ctx.operand(&x.operand)?;
@@ -21911,16 +22286,11 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         // common all-equal mask is a broadcast/splat); `<2 x …>` → pick + repack the scalarized lanes.
         I::ShuffleVector(sv) => {
             let vty = sv.operand0.get_type(types);
-            let mask: Vec<u64> = match sv.mask.as_ref() {
-                Constant::Vector(m) => m
-                    .iter()
-                    .map(|e| match e.as_ref() {
-                        Constant::Int { value, .. } => *value as u64,
-                        _ => 0, // undef mask lane
-                    })
-                    .collect(),
-                _ => return unsup("shufflevector: non-constant mask"),
-            };
+            let mask_i64 = extract_shuffle_mask(sv.mask.as_ref())?;
+            let mask: Vec<u64> = mask_i64
+                .iter()
+                .map(|&m| if m < 0 { 0 } else { m as u64 })
+                .collect();
             let v0 = ctx.operand(&sv.operand0)?;
             let v1 = ctx.operand(&sv.operand1)?;
             // The v128 fast-path is a same-width permute (result lane count == input lane count) →
@@ -21932,8 +22302,6 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             {
                 let n = shape.lanes() as u64; // lanes per input vector
                 let lb = shape.lane_bytes() as u64; // bytes per lane
-                                                    // `lb`-byte lanes; source lane `src` (0..2n over the `a ++ b` concat) → concat byte
-                                                    // base (src<n ? lb*src : 16 + lb*(src-n)). An undef/oob mask lane reads lane 0 of `a`.
                 let mut lanes = [0u8; 16];
                 for (k, &src) in mask.iter().enumerate() {
                     let base = if src < n {
@@ -21969,8 +22337,8 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                 (&sv.dest, ctx.vec_pack(l0, l1, lane_ty))
             } else {
                 // A shuffle whose operands and result use **different representations** (e.g. two
-                // `<2 x float>`s concatenated into a `<4 x float>` `v128`). Scalarize generically:
-                // explode both operands' lanes, gather per the mask, repack into the result's shape.
+                // `<2 x float>`s concatenated into a `<4 x float>` `v128`, or `<4 x i32>` widened
+                // to `<8 x i32>` / `<16 x i32>`).
                 let Some(elem) = vec_lane_shape(vty.as_ref()) else {
                     return unsup("shufflevector: unsupported vector");
                 };
@@ -22091,13 +22459,18 @@ fn wide_int_binop(
             },
         }));
     }
+    let lane_bits = layout.shape.lane_bytes() * 8;
     for i in layout.full_chunks..layout.nparts() {
-        out.push(ctx.push(Inst::IntBin {
+        let mut r = ctx.push(Inst::IntBin {
             ty: tail_ty,
             op: tail_op,
             a: pa[i],
             b: pb[i],
-        }));
+        });
+        if lane_bits < 32 && matches!(tail_op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            r = canonical(ctx, r, lane_bits);
+        }
+        out.push(r);
     }
     ctx.bind_wide(dest, out);
     Ok(true)
@@ -22243,112 +22616,448 @@ fn wide_float_binop(
     Ok(true)
 }
 
-/// Lower a wide integer lane **min/max** (`llvm.{s,u}{min,max}.vNiM`) per chunk (`VIntBin`). Tail
-/// lanes would need per-lane signed/unsigned compares (a rare odd-width corner) — `Unsupported`.
-fn wide_minmax(
+/// Lower lane-wise integer division/remainder (`udiv`/`sdiv`/`urem`/`srem`) across all vector
+/// representations (`v128`, `<2 x i32>`, and wide chunks + tail): explode with op signedness,
+/// compute per-lane `IntBin` (canonicalizing narrow signed results), and repack via `vec_implode`.
+fn lower_vec_int_divrem(
     ctx: &mut BlockCtx,
-    layout: WideLayout,
-    op: temen_ir::VIntBinOp,
-    pa: &[ValIdx],
-    pb: &[ValIdx],
-) -> Result<Vec<ValIdx>, Error> {
-    if layout.tail_lanes != 0 {
-        return unsup("wide vector min/max with a scalar tail (odd lane count)");
+    dest: &Name,
+    op: BinOp,
+    a: &Operand,
+    b: &Operand,
+    types: &Types,
+) -> Result<(), Error> {
+    let vty = a.get_type(types);
+    let shape = vec_lane_shape(vty.as_ref())
+        .ok_or_else(|| Error::Unsupported("vector div/rem on non-vector".into()))?;
+    if shape.is_float() {
+        return unsup("integer vector div/rem on float lanes");
     }
-    Ok((0..layout.full_chunks)
-        .map(|i| {
-            ctx.push(Inst::VIntBin {
-                shape: layout.shape,
-                op,
-                a: pa[i],
-                b: pb[i],
-            })
-        })
-        .collect())
+    let signed = matches!(op, BinOp::DivS | BinOp::RemS);
+    let lane_ty = int_ty(shape.lane_val())?;
+    let lane_bits = shape.lane_bytes() * 8;
+    let la = vec_explode(ctx, a, types, signed)?;
+    let lb = vec_explode(ctx, b, types, signed)?;
+    let mut out = Vec::with_capacity(la.len());
+    for (&av, &bv) in la.iter().zip(&lb) {
+        let mut r = ctx.push(Inst::IntBin {
+            ty: lane_ty,
+            op,
+            a: av,
+            b: bv,
+        });
+        if signed {
+            r = canonical(ctx, r, lane_bits);
+        }
+        out.push(r);
+    }
+    vec_implode(ctx, dest, &out, vty.as_ref(), types)
 }
 
-/// Lower a wide horizontal `llvm.vector.reduce.{add,mul,and,or,xor,smax,smin,umax,umin}` to a single
-/// scalar: extract every lane (from the `v128` chunks + tail lanes) and fold it, like the 128-bit
-/// reduce. Min/max with a non-empty tail is `Unsupported` (the tail lanes would need explicit
-/// sign/zero extension).
-fn wide_reduce(
-    ctx: &mut BlockCtx,
-    layout: WideLayout,
-    kind: &str,
-    parts: &[ValIdx],
-) -> Result<ValIdx, Error> {
-    let signed = matches!(kind, "smax" | "smin");
-    let is_minmax = matches!(kind, "smax" | "smin" | "umax" | "umin");
-    if is_minmax && layout.tail_lanes != 0 {
-        return unsup(format!("wide vector.reduce.{kind} with a scalar tail"));
+/// Extract a constant `shufflevector` mask into lane indices (`0` for `undef`/`poison`/`zeroinitializer`),
+/// preserving the mask's own vector length even when the mask is `AggregateZero`/`Undef`/`Poison`
+/// (which may differ from the source operand's length, e.g. `<8 x i64>` shuffled by `<2 x i32> zeroinitializer`).
+fn extract_shuffle_mask(mask: &Constant) -> Result<Vec<i64>, Error> {
+    match mask {
+        Constant::Vector(m) => Ok(m
+            .iter()
+            .map(|e| match e.as_ref() {
+                Constant::Int { value, .. } => *value as i64,
+                _ => 0,
+            })
+            .collect()),
+        Constant::AggregateZero(t) | Constant::Undef(t) | Constant::Poison(t) => match t.as_ref() {
+            Type::VectorType { num_elements, .. } => Ok(vec![0; *num_elements]),
+            _ => unsup("shufflevector: non-vector constant mask"),
+        },
+        _ => unsup("shufflevector: non-constant mask"),
     }
-    let lpc = layout.shape.lanes();
-    let mut lanes: Vec<ValIdx> = Vec::with_capacity(layout.total_lanes());
-    for &chunk in &parts[..layout.full_chunks] {
-        for l in 0..lpc {
-            lanes.push(ctx.push(Inst::ExtractLane {
-                shape: layout.shape,
-                lane: l,
-                signed,
-                a: chunk,
-            }));
+}
+
+/// Fast path for a chunk-aligned wide `shufflevector` (`src.tail_lanes == 0` and result length is a
+/// positive multiple of `src.shape.lanes()`): each 16-byte result chunk drawing from ≤ 2 source
+/// chunks lowers to a single `Inst::Shuffle` (or zero-cost chunk reuse on identity), turning
+/// interleaved loads (`<8 x i64>` → `<2 x i64> <0, 4>`) and splats into direct hardware shuffles
+/// instead of per-lane explosions (#2714). Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+fn try_chunk_shuffle(
+    ctx: &mut BlockCtx,
+    dest: &Name,
+    src: WideLayout,
+    a_parts: &[ValIdx],
+    b_parts: &[ValIdx],
+    mask: &[i64],
+) -> Result<bool, Error> {
+    let lpc = src.shape.lanes() as usize;
+    if src.tail_lanes != 0 || mask.is_empty() || !mask.len().is_multiple_of(lpc) {
+        return Ok(false);
+    }
+    let total = src.total_lanes();
+    let lb = src.shape.lane_bytes() as usize;
+    let out_chunks = mask.len() / lpc;
+    let src_chunk_val = |ci: usize| -> ValIdx {
+        if ci < src.full_chunks {
+            a_parts[ci]
+        } else {
+            b_parts[ci - src.full_chunks]
+        }
+    };
+    // Pre-check that every output chunk touches at most 2 distinct source chunks before emitting.
+    let mut plan: Vec<(usize, usize, Option<[u8; 16]>)> = Vec::with_capacity(out_chunks);
+    for oc in 0..out_chunks {
+        let mut c0: Option<usize> = None;
+        let mut c1: Option<usize> = None;
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(lpc);
+        for &mr in &mask[oc * lpc..(oc + 1) * lpc] {
+            let idx = if mr < 0 { 0 } else { mr as usize };
+            let (sc, sl) = if idx < 2 * total {
+                (idx / lpc, idx % lpc)
+            } else {
+                (0, 0)
+            };
+            if c0.is_none() || c0 == Some(sc) {
+                c0 = Some(sc);
+            } else if c1.is_none() || c1 == Some(sc) {
+                c1 = Some(sc);
+            } else {
+                return Ok(false);
+            }
+            pairs.push((sc, sl));
+        }
+        let c0 = c0.unwrap_or(0);
+        let is_identity = c1.is_none() && pairs.iter().enumerate().all(|(k, &(_, sl))| sl == k);
+        if is_identity {
+            plan.push((c0, c0, None));
+        } else {
+            let c1 = c1.unwrap_or(c0);
+            let mut lanes = [0u8; 16];
+            for (k, &(sc, sl)) in pairs.iter().enumerate() {
+                let base = (if sc == c0 { 0 } else { 16 }) + (sl * lb);
+                for b in 0..lb {
+                    lanes[k * lb + b] = (base + b) as u8;
+                }
+            }
+            plan.push((c0, c1, Some(lanes)));
         }
     }
-    // Tail lanes are already lane scalars (add/mul/and/or/xor only — guarded above for min/max).
-    lanes.extend_from_slice(&parts[layout.full_chunks..]);
-    let lane_ty = int_ty(layout.shape.lane_val())?;
-    let mut acc = lanes[0];
-    for &l in &lanes[1..] {
-        acc = match kind {
-            "add" => ctx.push(Inst::IntBin {
-                ty: lane_ty,
-                op: BinOp::Add,
-                a: acc,
-                b: l,
+    let mut out = Vec::with_capacity(out_chunks);
+    for (c0, c1, lanes) in plan {
+        let v = match lanes {
+            None => src_chunk_val(c0),
+            Some(m) => ctx.push(Inst::Shuffle {
+                lanes: Box::new(m),
+                a: src_chunk_val(c0),
+                b: src_chunk_val(c1),
             }),
-            "mul" => ctx.push(Inst::IntBin {
-                ty: lane_ty,
-                op: BinOp::Mul,
-                a: acc,
-                b: l,
-            }),
-            "and" => ctx.push(Inst::IntBin {
-                ty: lane_ty,
-                op: BinOp::And,
-                a: acc,
-                b: l,
-            }),
-            "or" => ctx.push(Inst::IntBin {
-                ty: lane_ty,
-                op: BinOp::Or,
-                a: acc,
-                b: l,
-            }),
-            "xor" => ctx.push(Inst::IntBin {
-                ty: lane_ty,
-                op: BinOp::Xor,
-                a: acc,
-                b: l,
-            }),
-            "smax" | "umax" | "smin" | "umin" => {
-                let cmp = match kind {
-                    "smax" => CmpOp::GtS,
-                    "umax" => CmpOp::GtU,
-                    "smin" => CmpOp::LtS,
-                    _ => CmpOp::LtU,
-                };
-                let cond = ctx.push(Inst::IntCmp {
-                    ty: lane_ty,
-                    op: cmp,
-                    a: acc,
-                    b: l,
-                });
-                ctx.push(Inst::Select { cond, a: acc, b: l })
-            }
-            other => return unsup(format!("wide vector.reduce.{other}")),
         };
+        out.push(v);
+    }
+    if out_chunks == 1 {
+        finish(ctx, dest, out[0])?;
+    } else {
+        ctx.bind_wide(dest, out);
+    }
+    Ok(true)
+}
+
+/// Pack a ≤ 64-bit value (scalar int/float, packed `<2 x {i32,float}>`, or all-tail vector) into
+/// its little-endian integer bit image (`i32` for ≤ 4 bytes, `i64` for 5..=8 bytes).
+fn pack_sub64_bits(
+    ctx: &mut BlockCtx,
+    op: &Operand,
+    ty: &Type,
+    bytes: usize,
+) -> Result<Option<ValIdx>, Error> {
+    let wide = bytes > 4;
+    let ity = if wide { IntTy::I64 } else { IntTy::I32 };
+    match ty {
+        Type::IntegerType { bits } if *bits as usize == bytes * 8 && *bits <= 64 => {
+            return Ok(Some(ctx.operand(op)?));
+        }
+        Type::FPType(FPType::Single) if bytes == 4 => {
+            let v = ctx.operand(op)?;
+            return Ok(Some(ctx.push(Inst::Cast {
+                op: CastOp::ReinterpF32I32,
+                a: v,
+            })));
+        }
+        Type::FPType(FPType::Double) if bytes == 8 => {
+            let v = ctx.operand(op)?;
+            return Ok(Some(ctx.push(Inst::Cast {
+                op: CastOp::ReinterpF64I64,
+                a: v,
+            })));
+        }
+        _ if is_vec2(ty) && bytes == 8 => {
+            return Ok(Some(ctx.operand(op)?));
+        }
+        _ => {}
+    }
+    let Some(layout) = wide_vec_layout(ty) else {
+        return Ok(None);
+    };
+    if layout.full_chunks != 0 || layout.byte_size() as usize != bytes {
+        return Ok(None);
+    }
+    let lane_bits = layout.shape.lane_bytes() * 8;
+    let parts = ctx.wide_operand(op, layout)?;
+    let lane_mask = if lane_bits >= 64 {
+        -1i64
+    } else {
+        (1i64 << lane_bits) - 1
+    };
+    let mut acc: Option<ValIdx> = None;
+    for (i, &part) in parts.iter().enumerate() {
+        let mut v = match layout.shape.lane_val() {
+            ValType::F32 => ctx.push(Inst::Cast {
+                op: CastOp::ReinterpF32I32,
+                a: part,
+            }),
+            ValType::F64 => ctx.push(Inst::Cast {
+                op: CastOp::ReinterpF64I64,
+                a: part,
+            }),
+            _ => part,
+        };
+        if wide && lane_bits <= 32 {
+            v = ctx.push(Inst::Convert {
+                op: ConvOp::ExtendI32U,
+                a: v,
+            });
+        }
+        if lane_bits < if wide { 64 } else { 32 } {
+            let k = ctx.push(if wide {
+                Inst::ConstI64(lane_mask)
+            } else {
+                Inst::ConstI32(lane_mask as i32)
+            });
+            v = ctx.push(Inst::IntBin {
+                ty: ity,
+                op: BinOp::And,
+                a: v,
+                b: k,
+            });
+        }
+        if i > 0 {
+            let sh = ctx.push(if wide {
+                Inst::ConstI64((i as u32 * lane_bits) as i64)
+            } else {
+                Inst::ConstI32((i as u32 * lane_bits) as i32)
+            });
+            v = ctx.push(Inst::IntBin {
+                ty: ity,
+                op: BinOp::Shl,
+                a: v,
+                b: sh,
+            });
+        }
+        acc = Some(match acc {
+            None => v,
+            Some(a) => ctx.push(Inst::IntBin {
+                ty: ity,
+                op: BinOp::Or,
+                a,
+                b: v,
+            }),
+        });
     }
     Ok(acc)
+}
+
+/// Unpack a little-endian `i32`/`i64` bit image into a ≤ 64-bit destination type (`to_ty`) and
+/// bind `dest`. Inverse of [`pack_sub64_bits`].
+fn unpack_sub64_bits(
+    ctx: &mut BlockCtx,
+    dest: &Name,
+    raw: ValIdx,
+    to_ty: &Type,
+    bytes: usize,
+) -> Result<bool, Error> {
+    let wide = bytes > 4;
+    let ity = if wide { IntTy::I64 } else { IntTy::I32 };
+    match to_ty {
+        Type::IntegerType { bits } if *bits as usize == bytes * 8 && *bits <= 64 => {
+            finish(ctx, dest, raw)?;
+            return Ok(true);
+        }
+        Type::FPType(FPType::Single) if bytes == 4 => {
+            let r = ctx.push(Inst::Cast {
+                op: CastOp::ReinterpI32F32,
+                a: raw,
+            });
+            finish(ctx, dest, r)?;
+            return Ok(true);
+        }
+        Type::FPType(FPType::Double) if bytes == 8 => {
+            let r = ctx.push(Inst::Cast {
+                op: CastOp::ReinterpI64F64,
+                a: raw,
+            });
+            finish(ctx, dest, r)?;
+            return Ok(true);
+        }
+        _ if is_vec2(to_ty) && bytes == 8 => {
+            finish(ctx, dest, raw)?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    let Some(layout) = wide_vec_layout(to_ty) else {
+        return Ok(false);
+    };
+    if layout.full_chunks != 0 || layout.byte_size() as usize != bytes {
+        return Ok(false);
+    }
+    let lane_bits = layout.shape.lane_bytes() * 8;
+    let mut parts = Vec::with_capacity(layout.tail_lanes);
+    for i in 0..layout.tail_lanes {
+        let mut v = if i == 0 {
+            raw
+        } else {
+            let sh = ctx.push(if wide {
+                Inst::ConstI64((i as u32 * lane_bits) as i64)
+            } else {
+                Inst::ConstI32((i as u32 * lane_bits) as i32)
+            });
+            ctx.push(Inst::IntBin {
+                ty: ity,
+                op: BinOp::ShrU,
+                a: raw,
+                b: sh,
+            })
+        };
+        if wide && lane_bits <= 32 {
+            v = ctx.push(Inst::Convert {
+                op: ConvOp::WrapI64,
+                a: v,
+            });
+        }
+        let v = match layout.shape.lane_val() {
+            ValType::F32 => ctx.push(Inst::Cast {
+                op: CastOp::ReinterpI32F32,
+                a: v,
+            }),
+            ValType::F64 => ctx.push(Inst::Cast {
+                op: CastOp::ReinterpI64F64,
+                a: v,
+            }),
+            _ => canonical(ctx, v, lane_bits),
+        };
+        parts.push(v);
+    }
+    ctx.bind_wide(dest, parts);
+    Ok(true)
+}
+
+/// Handle non-trivial `bitcast` forms: chunk-aligned wide↔wide identity (e.g. `<16 x i32>` ↔
+/// `<64 x i8>`), `i128` ↔ `v128`, `iN → <N x i1>` mask unpack, and ≤ 64-bit all-tail vector
+/// bitcasts. Returns `Ok(true)` if handled, `Ok(false)` to fall through to scalar/v128 `BitCast`.
+fn lower_special_bitcast(
+    ctx: &mut BlockCtx,
+    bc: &crate::ll::ast::UnaryOp,
+    types: &Types,
+) -> Result<bool, Error> {
+    let from_ty = bc.operand.get_type(types);
+    let from = from_ty.as_ref();
+    let to = bc.to_type.as_ref();
+
+    // 1. Chunk-aligned wide ↔ wide of equal byte size (same `full_chunks`, `tail_lanes == 0`):
+    //    each 16-byte chunk's memory image is identical, so this is a zero-instruction identity.
+    if let (Some(fl), Some(tl)) = (wide_vec_layout(from), wide_vec_layout(to)) {
+        if fl.tail_lanes == 0 && tl.tail_lanes == 0 && fl.full_chunks == tl.full_chunks {
+            let parts = ctx.wide_operand(&bc.operand, fl)?;
+            ctx.bind_wide(&bc.dest, parts);
+            return Ok(true);
+        }
+    }
+
+    // 2. `i128` ↔ 128-bit `v128`: pack/unpack the `(lo, hi)` `i64x2` lanes.
+    if matches!(from, Type::IntegerType { bits: 128 }) && vec128_shape(to).is_some() {
+        let (lo, hi) = i128_parts(ctx, &bc.operand)?;
+        let v = build_v128_from_lanes(ctx, temen_ir::VShape::I64x2, &[lo, hi]);
+        finish(ctx, &bc.dest, v)?;
+        return Ok(true);
+    }
+    if vec128_shape(from).is_some() && matches!(to, Type::IntegerType { bits: 128 }) {
+        let v = ctx.operand(&bc.operand)?;
+        let lo = ctx.push(Inst::ExtractLane {
+            shape: temen_ir::VShape::I64x2,
+            lane: 0,
+            signed: false,
+            a: v,
+        });
+        let hi = ctx.push(Inst::ExtractLane {
+            shape: temen_ir::VShape::I64x2,
+            lane: 1,
+            signed: false,
+            a: v,
+        });
+        if let Some(&vid) = ctx.s.name2id.get(&bc.dest) {
+            ctx.agg.insert(vid, vec![lo, hi]);
+        }
+        return Ok(true);
+    }
+
+    // 3. `iN → <N x i1>` mask unpack (inverse of movemask): lane `k` is bit `k` of the integer.
+    if let (Some(n), Some(from_bits)) = (i1_vector_lanes(to), int_bits(from)) {
+        if n <= 64 && from_bits as usize == n {
+            let v = ctx.operand(&bc.operand)?;
+            let wide = from_bits > 32;
+            let ity = if wide { IntTy::I64 } else { IntTy::I32 };
+            let one = ctx.push(Inst::ConstI32(1));
+            let mut lanes = Vec::with_capacity(n);
+            for k in 0..n {
+                let shifted = if k == 0 {
+                    v
+                } else {
+                    let sh = ctx.push(if wide {
+                        Inst::ConstI64(k as i64)
+                    } else {
+                        Inst::ConstI32(k as i32)
+                    });
+                    ctx.push(Inst::IntBin {
+                        ty: ity,
+                        op: BinOp::ShrU,
+                        a: v,
+                        b: sh,
+                    })
+                };
+                let s32 = if wide {
+                    ctx.push(Inst::Convert {
+                        op: ConvOp::WrapI64,
+                        a: shifted,
+                    })
+                } else {
+                    shifted
+                };
+                lanes.push(ctx.push(Inst::IntBin {
+                    ty: IntTy::I32,
+                    op: BinOp::And,
+                    a: s32,
+                    b: one,
+                }));
+            }
+            bind_mask(ctx, &bc.dest, lanes);
+            return Ok(true);
+        }
+    }
+
+    // 4. ≤ 64-bit all-tail vector ↔ scalar / vec2 / all-tail vector (same byte size).
+    let involves_wide = wide_vec_layout(from).is_some() || wide_vec_layout(to).is_some();
+    if involves_wide {
+        if let (Ok(fb), Ok(tb)) = (type_size(from, types), type_size(to, types)) {
+            if fb == tb && fb > 0 && fb <= 8 {
+                let bytes = fb as usize;
+                if let Some(raw) = pack_sub64_bits(ctx, &bc.operand, from, bytes)? {
+                    if unpack_sub64_bits(ctx, &bc.dest, raw, to, bytes)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        return unsup(format!("bitcast {from} → {to}"));
+    }
+
+    Ok(false)
 }
 
 /// Legalize a wide (>128-bit) or sub-128 vector instruction into fixed-128 `v128` chunks plus a
@@ -22379,8 +23088,7 @@ fn lower_wide(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             Ok(true)
         }
         // `freeze` on a chunked vector: identity on the parts (our IR is total — §3c; mirrors the
-        // scalar/i128/mask freeze arms). Found via an SLP-vectorized 4-byte compare (`load <4 x i8>`
-        // + `freeze` + `bitcast i32`) in the fs-capability probe.
+        // scalar/i128/mask freeze arms).
         I::Freeze(x) => {
             let Some(layout) = wide_vec_layout(x.operand.get_type(types).as_ref()) else {
                 return Ok(false);
@@ -22389,85 +23097,24 @@ fn lower_wide(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             ctx.bind_wide(&x.dest, parts);
             Ok(true)
         }
-        // `bitcast <N x iK> → iM` — SLP's whole-small-vector-to-scalar view (e.g. a 4-byte compare
-        // becoming `load <4 x i8>` + `bitcast` to `i32`). Only the **all-tail** (≤ 64-bit) integer
-        // shape: reassemble the lane scalars little-endian (mask each lane to its width, shift into
-        // place, OR-accumulate). Chunk-bearing (>128-bit) or float-lane casts stay fail-closed.
-        I::BitCast(bc) => {
-            let Some(layout) = wide_vec_layout(bc.operand.get_type(types).as_ref()) else {
+        // `select i1 %c, <wide> %a, <wide> %b` (scalar condition selecting between two wide vectors):
+        // one `Inst::Select` per part. (A `<N x i1>` mask condition falls through to `lower_mask`.)
+        I::Select(x) if i1_vector_lanes(x.condition.get_type(types).as_ref()).is_none() => {
+            let Some(layout) = wide_vec_layout(x.true_value.get_type(types).as_ref()) else {
                 return Ok(false);
             };
-            let Type::IntegerType { bits } = bc.to_type.as_ref() else {
-                return Ok(false); // vector→vector reshapes take the generic path below
-            };
-            let lane_bits = layout.shape.lane_bytes() * 8;
-            if layout.full_chunks != 0
-                || layout.shape.is_float()
-                || *bits > 64
-                || *bits as usize != layout.total_lanes() * lane_bits as usize
-            {
-                return unsup(format!(
-                    "bitcast of a chunked vector to i{bits} (only an all-tail integer vector ≤ 64 bits)"
-                ));
-            }
-            let wide = *bits > 32;
-            let ty = if wide { IntTy::I64 } else { IntTy::I32 };
-            let parts = ctx.wide_operand(&bc.operand, layout)?;
-            let lane_mask = if lane_bits >= 64 {
-                -1i64
-            } else {
-                (1i64 << lane_bits) - 1
-            };
-            let mut acc: Option<ValIdx> = None;
-            for (i, &part) in parts.iter().enumerate() {
-                // Lane containers may carry dirty high bits (§3b narrow-int) — mask to lane width.
-                let mut v = part;
-                if wide {
-                    v = ctx.push(Inst::Convert {
-                        op: ConvOp::ExtendI32U,
-                        a: v,
-                    });
-                }
-                let k = ctx.push(if wide {
-                    Inst::ConstI64(lane_mask)
-                } else {
-                    Inst::ConstI32(lane_mask as i32)
-                });
-                v = ctx.push(Inst::IntBin {
-                    ty,
-                    op: BinOp::And,
-                    a: v,
-                    b: k,
-                });
-                if i > 0 {
-                    let sh = ctx.push(if wide {
-                        Inst::ConstI64((i as u32 * lane_bits) as i64)
-                    } else {
-                        Inst::ConstI32((i as u32 * lane_bits) as i32)
-                    });
-                    v = ctx.push(Inst::IntBin {
-                        ty,
-                        op: BinOp::Shl,
-                        a: v,
-                        b: sh,
-                    });
-                }
-                acc = Some(match acc {
-                    None => v,
-                    Some(a) => ctx.push(Inst::IntBin {
-                        ty,
-                        op: BinOp::Or,
-                        a,
-                        b: v,
-                    }),
-                });
-            }
-            let r = acc.expect("nonzero lanes");
-            if let Some(&vid) = ctx.s.name2id.get(&bc.dest) {
-                ctx.idx_of.insert(vid, r);
-            }
+            let cond = ctx.operand(&x.condition)?;
+            let pa = ctx.wide_operand(&x.true_value, layout)?;
+            let pb = ctx.wide_operand(&x.false_value, layout)?;
+            let out: Vec<ValIdx> = pa
+                .iter()
+                .zip(&pb)
+                .map(|(&a, &b)| ctx.push(Inst::Select { cond, a, b }))
+                .collect();
+            ctx.bind_wide(&x.dest, out);
             Ok(true)
         }
+        I::BitCast(bc) => lower_special_bitcast(ctx, bc, types),
         I::Add(x) => wide_int_binop(
             ctx,
             types,
@@ -22522,10 +23169,6 @@ fn lower_wide(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             WIntChunk::Bit(Bit::Xor),
             BinOp::Xor,
         ),
-        // Wide lane-wise shift by a uniform amount → per-chunk `VShift` + scalar-tail shift (the wide
-        // counterpart of the 128-bit shift path; a non-constant-splat amount stays fail-closed). I11:
-        // an auto-vectorized widening multiply (`short` DSP fixed-point, e.g. Embench `edn`) emits a
-        // `<8 x i32>` shift the 128-bit path couldn't reach.
         I::Shl(x) => wide_int_shift(
             ctx,
             types,
@@ -22614,32 +23257,18 @@ fn lower_wide(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             let Some(src) = wide_vec_layout(sv.operand0.get_type(types).as_ref()) else {
                 return Ok(false);
             };
-            // A **general constant-mask** wide shuffle: each result lane picks a source lane from the
-            // `operand0 ++ operand1` concatenation (a `<8 x i8>` byte-reverse `<7,6,…,0>`, a broadcast
-            // `zeroinitializer`, …). Scalarize: explode both operands' lanes, gather per the mask,
-            // repack into the result's representation. temen-ir's in-block `Inst::Shuffle` covers the
-            // single-`v128` case; this is its legalized analog for wider/sub-128 (chunk+tail) vectors.
-            let total = src.total_lanes();
-            let mask: Vec<i64> = match sv.mask.as_ref() {
-                Constant::AggregateZero(_) => vec![0; total],
-                Constant::Vector(m) => m
-                    .iter()
-                    .map(|e| match e.as_ref() {
-                        Constant::Int { value, .. } => *value as i64,
-                        _ => 0, // undef/poison mask lane → source lane 0
-                    })
-                    .collect(),
-                _ => return unsup("wide shufflevector: non-constant mask"),
-            };
+            let mask = extract_shuffle_mask(sv.mask.as_ref())?;
             let a_parts = ctx.wide_operand(&sv.operand0, src)?;
-            let a_lanes = wide_explode_lanes(ctx, &a_parts, src);
             let b_parts = ctx.wide_operand(&sv.operand1, src)?;
+            if try_chunk_shuffle(ctx, &sv.dest, src, &a_parts, &b_parts, &mask)? {
+                return Ok(true);
+            }
+            let total = src.total_lanes();
+            let a_lanes = wide_explode_lanes(ctx, &a_parts, src);
             let b_lanes = wide_explode_lanes(ctx, &b_parts, src);
             let mut res = Vec::with_capacity(mask.len());
             for &mr in &mask {
                 let idx = if mr < 0 { 0 } else { mr as usize };
-                // `idx` in `0..total` selects `operand0`, `total..2*total` selects `operand1`; an
-                // out-of-range (undef) lane reads `operand0` lane 0 (a defined value, §3c).
                 let pick = if idx < total {
                     a_lanes[idx]
                 } else if idx < 2 * total {
@@ -22649,49 +23278,7 @@ fn lower_wide(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
                 };
                 res.push(pick);
             }
-            bind_lanes_as_vector(ctx, &sv.dest, &res, src.shape);
-            Ok(true)
-        }
-        I::Call(c) => {
-            let Some(name) = callee_name(c) else {
-                return Ok(false);
-            };
-            // A wide horizontal reduce (`llvm.vector.reduce.*`) folds to one scalar.
-            if let Some(rest) = name.strip_prefix("llvm.vector.reduce.") {
-                let vec_op = &c.arguments[0].0;
-                let Some(layout) = wide_vec_layout(vec_op.get_type(types).as_ref()) else {
-                    return Ok(false);
-                };
-                if layout.shape.is_float() {
-                    return unsup("wide float vector.reduce (later slice)");
-                }
-                let kind = rest.split('.').next().unwrap_or("");
-                let parts = ctx.wide_operand(vec_op, layout)?;
-                let r = wide_reduce(ctx, layout, kind, &parts)?;
-                if let Some(dest) = &c.dest {
-                    finish(ctx, dest, r)?;
-                }
-                return Ok(true);
-            }
-            // A wide lane-wise min/max (`llvm.{s,u}{min,max}.vNiM`).
-            let base = name.rsplit_once('.').map_or(name.as_str(), |(b, _)| b);
-            let vop = match base {
-                "llvm.smax" => VI::MaxS,
-                "llvm.smin" => VI::MinS,
-                "llvm.umax" => VI::MaxU,
-                "llvm.umin" => VI::MinU,
-                _ => return Ok(false),
-            };
-            let a0 = &c.arguments[0].0;
-            let Some(layout) = wide_vec_layout(a0.get_type(types).as_ref()) else {
-                return Ok(false);
-            };
-            let pa = ctx.wide_operand(a0, layout)?;
-            let pb = ctx.wide_operand(&c.arguments[1].0, layout)?;
-            let out = wide_minmax(ctx, layout, vop, &pa, &pb)?;
-            if let Some(dest) = &c.dest {
-                ctx.bind_wide(dest, out);
-            }
+            bind_shuffle_result(ctx, &sv.dest, &res, src.shape)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -22923,17 +23510,7 @@ fn lower_mask(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Result<
             let n = i1_vector_lanes(sv.operand0.get_type(types).as_ref()).unwrap();
             let a = mask_operand(ctx, &sv.operand0, n)?;
             let b = mask_operand(ctx, &sv.operand1, n)?;
-            let mask: Vec<i64> = match sv.mask.as_ref() {
-                Constant::AggregateZero(_) => vec![0; n],
-                Constant::Vector(m) => m
-                    .iter()
-                    .map(|e| match e.as_ref() {
-                        Constant::Int { value, .. } => *value as i64,
-                        _ => 0,
-                    })
-                    .collect(),
-                _ => return unsup("mask shufflevector: non-constant mask"),
-            };
+            let mask = extract_shuffle_mask(sv.mask.as_ref())?;
             let mut out = Vec::with_capacity(mask.len());
             for &mr in &mask {
                 let idx = if mr < 0 { 0 } else { mr as usize };
@@ -23947,9 +24524,10 @@ fn build_v128_from_lanes(ctx: &mut BlockCtx, shape: temen_ir::VShape, lanes: &[V
 /// for *every* lane, so a per-lane amount vector is scalarized — extract each lane of `data` and its own
 /// count from `amt`, shift in the lane's integer type, repack. `op` is `Shl`/`ShrU`/`ShrS` (the Temen
 /// shift matches C/LLVM: the count is masked mod the lane width, and `ShrS` is arithmetic). Restricted
-/// to **full-width** integer lanes (`I32x4`/`I64x2`) where the lane *is* its container, so `ExtractLane`
-/// needs no §3b sign-extend/mask; a narrow (`i8`/`i16`) lane stays fail-closed (no such variable shift
-/// arises — clang keeps narrow vector shifts as constant splats, handled by the native `VShift`).
+/// Per-lane variable shift of a `v128` integer chunk when the shift-amount vector is not a splat
+/// (temen-IR `VShift` takes a scalar count). Reuses [`narrow_tail_shift`] so narrow `I8x16`/`I16x8`
+/// lanes get proper §3b sign-extension on `ShrS` and canonical masking on `Shl`/`ShrS`, while
+/// `I32x4`/`I64x2` emit a single `Inst::IntBin` per lane.
 fn v128_lane_shift(
     ctx: &mut BlockCtx,
     shape: temen_ir::VShape,
@@ -23957,15 +24535,10 @@ fn v128_lane_shift(
     data: ValIdx,
     amt: ValIdx,
 ) -> Result<ValIdx, Error> {
-    if !matches!(shape, temen_ir::VShape::I32x4 | temen_ir::VShape::I64x2) {
-        return unsup(format!(
-            "per-lane vector shift on {shape:?} (only i32x4/i64x2 full-width lanes)"
-        ));
-    }
     let lane_ty = int_ty(shape.lane_val())?;
+    let lane_bits = shape.lane_bytes() * 8;
     let mut out = Vec::with_capacity(shape.lanes() as usize);
     for i in 0..shape.lanes() {
-        // Full-width lanes (`i32`/`i64`) fill the container exactly, so `signed` is immaterial here.
         let d = ctx.push(Inst::ExtractLane {
             shape,
             lane: i,
@@ -23978,12 +24551,7 @@ fn v128_lane_shift(
             a: amt,
             signed: false,
         });
-        out.push(ctx.push(Inst::IntBin {
-            ty: lane_ty,
-            op,
-            a: d,
-            b: s,
-        }));
+        out.push(narrow_tail_shift(ctx, lane_ty, lane_bits, op, d, s));
     }
     Ok(build_v128_from_lanes(ctx, shape, &out))
 }
@@ -24060,14 +24628,12 @@ fn vec_implode(
     unsup("vector convert: unsupported destination vector shape")
 }
 
-/// Try to lower an integer vector **widen** (`sext`/`zext`, `<N x iA> → <N x iB>` with `B == 2A`)
-/// to native `VWiden` (`swiden_low`/`swiden_high`/`uwiden_low`/`uwiden_high`) instead of scalarizing
-/// (D64: the on-ramp's per-lane explode/repack was edn's dominant cost — 534 `vpinsr`/`vpextr`). The
-/// source is a 128-bit (or wider) integer vector; each source `v128` chunk widens to **two** dest
-/// chunks (low half-lanes + high half-lanes), preserving lane order. Returns `Ok(false)` (fall back
-/// to scalarize) for a single-width-step that isn't ×2, a sub-128 / 2-lane source (no full `v128` to
-/// `swiden`), or a source with a partial tail chunk. **Widen and narrow are lowered together** so a
-/// widened value is never re-exploded by a scalarizing narrow (the D64 regression).
+/// Try to lower an integer vector **widen** (`sext`/`zext`, `<N x iA> → <N x iB>` with `A, B ∈
+/// {8, 16, 32, 64}` and `B > A`) to native `VWiden` (`swiden`/`uwiden`) instead of scalarizing
+/// (D64: the on-ramp's per-lane explode/repack was edn's dominant cost — 534 `vpinsr`/`vpextr`).
+/// Each ×2 step doubles every `v128` chunk into low + high chunks, so ×4 (`i8 → i32`, `i16 → i64`)
+/// and ×8 (`i8 → i64`) chain directly without exploding to scalars. Returns `Ok(false)` (fall back
+/// to scalarize) for non-byte lane widths, sub-128 sources, or sources with a partial tail chunk.
 fn try_native_vwiden(
     ctx: &mut BlockCtx,
     dest: &Name,
@@ -24077,19 +24643,17 @@ fn try_native_vwiden(
     signed: bool,
     types: &Types,
 ) -> Result<bool, Error> {
-    if to_bits != from_bits * 2 {
-        return Ok(false); // only a single ×2 step maps to one `swiden`/`uwiden`
+    if !matches!(from_bits, 8 | 16 | 32) || !matches!(to_bits, 16 | 32 | 64) || to_bits <= from_bits
+    {
+        return Ok(false);
     }
     let from_ty = operand.get_type(types);
-    let Some(src_lane) = vec_lane_shape(from_ty.as_ref()) else {
+    let Some(mut cur_lane) = vec_lane_shape(from_ty.as_ref()) else {
         return Ok(false);
-    };
-    let Some(dst_lane) = src_lane.wider() else {
-        return Ok(false); // i64 lanes can't widen further
     };
     // Source chunks: one `v128` for a 128-bit source, several for a wider one. A `<2 x _>` (packed
     // i64) or sub-128 source has no full `v128` to `swiden` — scalarize instead.
-    let src_parts: Vec<ValIdx> = if vec128_shape(from_ty.as_ref()).is_some() {
+    let mut parts: Vec<ValIdx> = if vec128_shape(from_ty.as_ref()).is_some() {
         vec![ctx.operand(operand)?]
     } else if let Some(layout) = wide_vec_layout(from_ty.as_ref()) {
         if layout.tail_lanes != 0 {
@@ -24104,30 +24668,38 @@ fn try_native_vwiden(
     } else {
         (temen_ir::VWidenOp::LowU, temen_ir::VWidenOp::HighU)
     };
-    let mut dst_parts = Vec::with_capacity(src_parts.len() * 2);
-    for c in src_parts {
-        dst_parts.push(ctx.push(Inst::VWiden {
-            shape: dst_lane,
-            op: lo,
-            a: c,
-        }));
-        dst_parts.push(ctx.push(Inst::VWiden {
-            shape: dst_lane,
-            op: hi,
-            a: c,
-        }));
+    while cur_lane.lane_bytes() * 8 < to_bits {
+        let Some(next_lane) = cur_lane.wider() else {
+            return Ok(false);
+        };
+        let mut next = Vec::with_capacity(parts.len() * 2);
+        for c in parts {
+            next.push(ctx.push(Inst::VWiden {
+                shape: next_lane,
+                op: lo,
+                a: c,
+            }));
+            next.push(ctx.push(Inst::VWiden {
+                shape: next_lane,
+                op: hi,
+                a: c,
+            }));
+        }
+        parts = next;
+        cur_lane = next_lane;
     }
-    // The dest is 2× the source's byte size ⇒ ≥ 256-bit ⇒ always a wide (multi-chunk) vector.
-    ctx.bind_wide(dest, dst_parts);
+    // The dest is ≥ 2× the source's byte size ⇒ ≥ 256-bit ⇒ always a wide (multi-chunk) vector.
+    ctx.bind_wide(dest, parts);
     Ok(true)
 }
 
-/// Try to lower an integer vector **wrapping narrow** (`trunc`, `<N x iA> → <N x iB>` with `A == 2B`)
-/// from a 256-bit source (two `v128` chunks) to a 128-bit dest via one byte `Shuffle` that keeps each
-/// lane's low `B/8` bytes. `VNarrow` can't be used — it *saturates*, but LLVM `trunc` *wraps*. This is
-/// the companion to [`try_native_vwiden`]: lowering the narrow natively keeps the widened chunks from
-/// being re-exploded (the D64 regression). `Ok(false)` (fall back) for a non-×2 step, a source that is
-/// not exactly two full chunks, or a non-128-bit dest.
+/// Try to lower an integer vector **wrapping narrow** (`trunc`, `<N x iA> → <N x iB>` with
+/// `A, B ∈ {8, 16, 32, 64}` and `A > B`) from a chunk-aligned wide source to a chunk-aligned
+/// 128-bit or wide dest via byte `Shuffle`s that keep each lane's low bytes. `VNarrow` can't be
+/// used — it *saturates*, whereas LLVM `trunc` *wraps*. Each halving step pairs `(chunks[2i],
+/// chunks[2i+1])` into one `v128` with half the lane width, so `trunc <16 x i32> to <16 x i8>`
+/// lowers to 3 `Shuffle`s instead of 48 scalarized ops (#2714). `Ok(false)` (fall back) when
+/// either lane width is non-byte, the source has a tail, or the dest is sub-128-bit.
 fn try_native_vnarrow(
     ctx: &mut BlockCtx,
     dest: &Name,
@@ -24136,74 +24708,60 @@ fn try_native_vnarrow(
     to_bits: u32,
     types: &Types,
 ) -> Result<bool, Error> {
-    if from_bits != to_bits * 2 {
+    if !matches!(from_bits, 16 | 32 | 64) || !matches!(to_bits, 8 | 16 | 32) || from_bits <= to_bits
+    {
         return Ok(false);
     }
+    let factor = (from_bits / to_bits) as usize;
     let from_ty = operand.get_type(types);
-    let to_bytes = (to_bits / 8) as u8;
-    let (Some(layout), Some(dst_shape)) = (
-        wide_vec_layout(from_ty.as_ref()),
-        vec128_shape(&narrow_dest_ty(from_ty.as_ref())),
-    ) else {
+    let Some(layout) = wide_vec_layout(from_ty.as_ref()) else {
         return Ok(false);
     };
-    // Only a 256-bit source (two full chunks) narrowing to a single 128-bit dest — the edn case.
-    if layout.full_chunks != 2 || layout.tail_lanes != 0 {
+    if layout.tail_lanes != 0
+        || layout.full_chunks < factor
+        || !layout.full_chunks.is_multiple_of(factor)
+    {
         return Ok(false);
     }
-    let _ = dst_shape;
-    let parts = ctx.wide_operand(operand, layout)?;
-    let lpc_src = layout.shape.lanes() as usize; // lanes per source chunk
-    let src_lane_bytes = layout.shape.lane_bytes() as u8;
-    let total = lpc_src * 2; // dest lane count
-                             // Byte `j` of dest lane `k` = byte `j` of source lane `k` (its low `to_bytes` bytes); source lanes
-                             // `0..lpc_src` live in chunk `a` (mask 0..15), the rest in chunk `b` (mask 16..31).
-    let mut mask = [0u8; 16];
-    let mut di = 0usize;
-    for k in 0..total {
-        let (chunk_base, pos) = if k < lpc_src {
-            (0u8, k)
-        } else {
-            (16u8, k - lpc_src)
-        };
-        let lane_byte0 = chunk_base + (pos as u8) * src_lane_bytes;
-        for b in 0..to_bytes {
-            mask[di] = lane_byte0 + b;
-            di += 1;
-        }
-    }
-    let a = parts[0];
-    let b = parts[1];
-    let r = ctx.push(Inst::Shuffle {
-        lanes: Box::new(mask),
-        a,
-        b,
-    });
-    finish(ctx, dest, r)?;
-    Ok(true)
-}
-
-/// The 128-bit result type of narrowing `wide_ty` one width step (each lane halved). Used only to
-/// confirm the dest is a native `v128` shape in [`try_native_vnarrow`].
-fn narrow_dest_ty(wide_ty: &Type) -> Type {
-    match wide_ty {
-        Type::VectorType {
-            element_type,
-            num_elements,
-            scalable,
-        } => {
-            let half = match element_type.as_ref() {
-                Type::IntegerType { bits } => Type::IntegerType { bits: bits / 2 },
-                other => other.clone(),
+    let mut parts = ctx.wide_operand(operand, layout)?;
+    let mut cur_bytes = (from_bits / 8) as u8;
+    let to_bytes = (to_bits / 8) as u8;
+    while cur_bytes > to_bytes {
+        let next_bytes = cur_bytes / 2;
+        let lpc_src = (16 / cur_bytes) as usize;
+        // Byte `j` of dest lane `k` = byte `j` of source lane `k` (its low `next_bytes` bytes);
+        // source lanes `0..lpc_src` live in `a` (0..15), the rest in `b` (16..31).
+        let mut mask = [0u8; 16];
+        let mut di = 0usize;
+        for k in 0..(lpc_src * 2) {
+            let (chunk_base, pos) = if k < lpc_src {
+                (0u8, k)
+            } else {
+                (16u8, k - lpc_src)
             };
-            Type::VectorType {
-                element_type: crate::ll::ast::TypeRef::new(half),
-                num_elements: *num_elements,
-                scalable: *scalable,
+            let lane_byte0 = chunk_base + (pos as u8) * cur_bytes;
+            for b in 0..next_bytes {
+                mask[di] = lane_byte0 + b;
+                di += 1;
             }
         }
-        other => other.clone(),
+        let mut next = Vec::with_capacity(parts.len() / 2);
+        for pair in parts.chunks_exact(2) {
+            next.push(ctx.push(Inst::Shuffle {
+                lanes: Box::new(mask),
+                a: pair[0],
+                b: pair[1],
+            }));
+        }
+        parts = next;
+        cur_bytes = next_bytes;
     }
+    if parts.len() == 1 {
+        finish(ctx, dest, parts[0])?;
+    } else {
+        ctx.bind_wide(dest, parts);
+    }
+    Ok(true)
 }
 
 /// Lower a lane-wise **integer** vector conversion (`zext`/`sext`/`trunc`, `<N x iA> → <N x iB>`) —
@@ -24374,10 +24932,15 @@ fn translate_term(
             // value. `agg_fields` covers a struct **constant** return too (`ret {i64,i64} {0,6}`
             // — QuickJS's `JS_EXCEPTION`), which `agg_of` alone (locals only) would drop to the
             // scalar path and reject.
-            Some(op) => match ctx.agg_fields(op) {
-                Some(fields) => Ok(Terminator::Return(fields?)),
-                None => Ok(Terminator::Return(vec![ctx.operand(op)?])),
-            },
+            Some(op) => {
+                if let Some(layout) = wide_vec_layout(op.get_type(ctx.types).as_ref()) {
+                    Ok(Terminator::Return(ctx.wide_operand(op, layout)?))
+                } else if let Some(fields) = ctx.agg_fields(op) {
+                    Ok(Terminator::Return(fields?))
+                } else {
+                    Ok(Terminator::Return(vec![ctx.operand(op)?]))
+                }
+            }
         },
         LTerm::Br(x) => {
             let target = s.block_idx[&x.dest];
@@ -24902,13 +25465,7 @@ fn block_param_types(param_ids: &[ValueId], s: &Scan) -> Vec<ValType> {
     let mut types = Vec::new();
     for &vid in param_ids {
         if let Some(&layout) = s.wide.get(&vid) {
-            for _ in 0..layout.full_chunks {
-                types.push(ValType::V128);
-            }
-            let lane = layout.shape.lane_val();
-            for _ in 0..layout.tail_lanes {
-                types.push(lane);
-            }
+            types.extend(layout.part_vtypes());
         } else if let Some(ftys) = s.agg_layout.get(&vid) {
             // An aggregate (a flat struct / i128 `(lo,hi)` / `<N x i1>` mask) fans out into one param
             // per field — exactly as `block_params` and `branch_args` expand it. Omitting this made a
