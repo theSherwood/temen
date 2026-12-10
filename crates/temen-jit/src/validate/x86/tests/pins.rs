@@ -69,6 +69,7 @@ const G4: Guest<'static> = Guest {
     window: Some(WindowLayout {
         mask: 0xFFFF_FFFF,
         guard_offset: 1 << 32,
+        min_reserved: 0,
         pages: 0,
     }),
     table: 0,

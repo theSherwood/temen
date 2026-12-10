@@ -769,12 +769,25 @@ fn scale(f: &Func) -> Vec<Mutant> {
 /// confined reaches the guard offset, a page below the top.
 fn displacement(f: &Func) -> Vec<Mutant> {
     let page = crate::mem::trailing_guard() as u64;
-    let Some(top) = f.guest.window.map(|l| l.guard_offset.saturating_add(page)) else {
+    let dyn_win = matches!(
+        f.guest.abi,
+        Abi::Kernel {
+            dynamic_window: true
+        }
+    );
+    let Some(top) = f.guest.window.map(|l| {
+        if dyn_win {
+            l.min_reserved
+        } else {
+            l.guard_offset.saturating_add(page)
+        }
+    }) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for (pos, d, st, m, e) in window_accesses(f) {
-        let (Some((at, 4)), Ok(Some(off))) = (e.disp, window_offset(&m, &st, f.guest.window))
+        let (Some((at, 4)), Ok(Some(off))) =
+            (e.disp, window_offset(&m, &st, f.guest.window, !dyn_win))
         else {
             continue;
         };

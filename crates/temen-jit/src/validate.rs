@@ -44,6 +44,12 @@ pub(crate) const fn gathers_facts() -> bool {
 pub(crate) struct WindowLayout {
     pub mask: u64,
     pub guard_offset: u64,
+    /// Guaranteed minimum runtime reservation (`1 << size_log2` for non-PIC base modules, `0` for
+    /// PIC libraries and guest-JIT units whose runtime window size is unknown at compile time).
+    /// Enforced fail-closed at every `KernelVmCtx` entry; lets `DynamicVmCtx` re-prove `in_window`
+    /// elided accesses strictly inside `[0, min_reserved)` and D74 `CheckedBases` guard-page reach
+    /// when `min_reserved >= page_size` (#3285).
+    pub min_reserved: u64,
     /// #2164 — a demand-paged child's access table has one byte per declared window page; its code
     /// reads `table[off >> page_shift]` before each access (`emit_page_check`). This is that page
     /// count, so the validator bounds the table read to the table's `pages + 1` bytes. `0` when the
@@ -1858,6 +1864,7 @@ pub(crate) mod x86 {
         m: &Mem,
         state: &State,
         window: Option<WindowLayout>,
+        allow_confined: bool,
     ) -> Result<Option<u64>, String> {
         let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
         let into = |f: Option<Fact>| match f {
@@ -1874,6 +1881,11 @@ pub(crate) mod x86 {
         let Some(l) = window else {
             return Err("window access in a module with no window".into());
         };
+        if !allow_confined && l.min_reserved == 0 {
+            return Err(
+                "dynamic-bound window access is not confined by DynamicVmCtx D63 sequence".into(),
+            );
+        }
         // A negative displacement could reach below `mem_base` — the lowering never emits one (guest
         // offsets are non-negative), so it is a violation.
         if m.disp < 0 {
@@ -1882,39 +1894,49 @@ pub(crate) mod x86 {
                 m.disp.unsigned_abs()
             ));
         }
-        let added =
-            match other {
-                None => 0,
-                // A confined index is a byte offset (scale 1), and the guard it redirects to must be the
-                // module's real guard offset (#2603).
-                Some(Fact::Confined { .. }) if scale != 1 => {
-                    return Err(format!(
-                        "confined window index with scale {scale} (expected a byte index, scale 1)"
-                    ));
-                }
-                Some(Fact::Confined { guard, .. }) if guard != l.guard_offset => {
-                    return Err(format!(
-                        "confined index redirects to +0x{guard:x}, not the module guard offset \
-                     +0x{:x}",
-                        l.guard_offset
-                    ));
-                }
-                Some(f @ (Fact::Confined { .. } | Fact::Bounded(_) | Fact::Const(_))) => {
-                    let Some(max) = max_value(f) else {
-                        return Err("window access through a negative constant index".into());
-                    };
-                    if matches!(f, Fact::Confined { .. }) {
-                        max
-                    } else {
-                        max.saturating_mul(scale)
-                    }
-                }
-                Some(_) => return Err(
-                    "window access [mem_base + <unconfined index>]: the index is not confined by \
-                     the D63 sequence nor proven bounded"
+        let added = match other {
+            None => 0,
+            Some(Fact::Confined { .. }) if !allow_confined => {
+                return Err(
+                    "dynamic-bound window access is not confined by DynamicVmCtx D63 sequence"
                         .into(),
-                ),
-            };
+                );
+            }
+            // A confined index is a byte offset (scale 1), and the guard it redirects to must be the
+            // module's real guard offset (#2603).
+            Some(Fact::Confined { .. }) if scale != 1 => {
+                return Err(format!(
+                    "confined window index with scale {scale} (expected a byte index, scale 1)"
+                ));
+            }
+            Some(Fact::Confined { guard, .. }) if guard != l.guard_offset => {
+                return Err(format!(
+                    "confined index redirects to +0x{guard:x}, not the module guard offset \
+                     +0x{:x}",
+                    l.guard_offset
+                ));
+            }
+            Some(f @ (Fact::Confined { .. } | Fact::Bounded(_) | Fact::Const(_))) => {
+                let Some(max) = max_value(f) else {
+                    return Err("window access through a negative constant index".into());
+                };
+                if matches!(f, Fact::Confined { .. }) {
+                    max
+                } else {
+                    max.saturating_mul(scale)
+                }
+            }
+            Some(_) => {
+                return Err(if allow_confined {
+                    "window access [mem_base + <unconfined index>]: the index is not confined by \
+                         the D63 sequence nor proven bounded"
+                        .into()
+                } else {
+                    "dynamic-bound window access is not confined by DynamicVmCtx D63 sequence"
+                        .into()
+                });
+            }
+        };
         Ok(Some(
             start.saturating_add(added).saturating_add(m.disp as u64),
         ))
@@ -2121,12 +2143,35 @@ pub(crate) mod x86 {
                 preds[ti].push(fi);
             }
         }
-        // A loop header is the target of a back edge. Blocks are sorted by offset and Cranelift lays
-        // a loop out so its back edge comes from a higher offset, so `pred index >= own index`
-        // identifies headers (a rare forward edge from a later block only over-widens — still sound).
-        let is_header: Vec<bool> = (0..nb)
-            .map(|ti| preds[ti].iter().any(|&fi| fi >= ti))
-            .collect();
+        // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
+        // Using true DFS back-edges instead of `pred >= self` avoids spuriously widening acyclic
+        // cold-block rejoins (e.g. `emit_kernel_page_check`'s `miss -> done` or `emit_safepoint`'s
+        // `slow -> done`, which Cranelift places after `done` in byte order). Every cycle contains
+        // at least one DFS back-edge, and `verify` independently checks the resulting fixpoint.
+        let mut is_header = vec![false; nb];
+        if nb > 0 {
+            let mut color = vec![0u8; nb]; // 0 = unvisited, 1 = on stack, 2 = done
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            color[0] = 1;
+            while let Some((u, next_si)) = stack.last_mut() {
+                let u = *u;
+                if *next_si < cfg.succs[u].len() {
+                    let v = cfg.succs[u][*next_si];
+                    *next_si += 1;
+                    match color[v] {
+                        0 => {
+                            color[v] = 1;
+                            stack.push((v, 0));
+                        }
+                        1 => is_header[v] = true,
+                        _ => {}
+                    }
+                } else {
+                    color[u] = 2;
+                    stack.pop();
+                }
+            }
+        }
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
         for _ in 0..nb * 4 + 8 {
@@ -2615,6 +2660,7 @@ pub(crate) mod x86 {
         cc: u8,
         (dst, old): (Sym, Fact),
         (src, src_fact): (Option<Sym>, Fact),
+        window: Option<WindowLayout>,
     ) -> Fact {
         let Some(f) = flags.filter(|f| f.w == w) else {
             return Fact::Unknown;
@@ -2733,7 +2779,18 @@ pub(crate) mod x86 {
                     }
                     None
                 };
+                // When runtime `mem_reserved` is guaranteed a page-aligned multiple `>= page_size`,
+                // `mem_guard == mem_reserved` is immediately followed by `trailing_guard` bytes of
+                // `PROT_NONE`, so `v < mem_reserved ? v : mem_guard` has full `trailing_guard`
+                // reach (enabling D74 `CheckedBases` sharing under `DynamicVmCtx`, #3285).
+                let guard_at_reserved = bound.fact == Fact::MemReserved
+                    && window.is_some_and(|w| {
+                        w.min_reserved >= page && w.min_reserved.is_multiple_of(page)
+                    });
                 let dyn_margin = |c: u64, incl: bool| -> Option<u64> {
+                    if guard_at_reserved && c == 0 && !incl {
+                        return Some(crate::mem::trailing_guard() as u64);
+                    }
                     let m = if incl {
                         sub.checked_sub(c)?
                     } else {
@@ -3415,6 +3472,7 @@ pub(crate) mod x86 {
                             src.map(sym_of),
                             src.map_or(Fact::Unknown, |s| fact(&state, s)),
                         ),
+                        ctx.guest.window,
                     );
                     set(&mut state, dst, f);
                 }
@@ -4621,9 +4679,13 @@ pub(crate) mod x86 {
                 dynamic_window: true
             }
         ) {
-            Ok(None)
+            if ctx.guest.window.is_some_and(|w| w.min_reserved > 0) {
+                window_offset(m, state, ctx.guest.window, false)
+            } else {
+                Ok(None)
+            }
         } else {
-            window_offset(m, state, ctx.guest.window)
+            window_offset(m, state, ctx.guest.window, true)
         };
         match (base, index, konst(base), konst(index)) {
             (.., Some(b), Some(i)) => Fact::Const(
@@ -4775,25 +4837,34 @@ pub(crate) mod x86 {
             Ok(None) => {}
         }
         // Static-bound window access: re-prove the largest offset from `mem_base` stays within the
-        // reservation `[0, guard_offset + page)`. Disabled under `dynamic_window: true`, where
-        // runtime `mem_reserved` may be smaller than the module's declared size.
+        // proven bound. Under `dynamic_window: true`, only `Bounded`/`Const` offsets strictly
+        // inside `[0, min_reserved)` are admitted (no baked `guard_offset`; `min_reserved == 0`
+        // for PIC libraries/guest-JIT units admits none, #3285).
         if matches!(
             ctx.guest.abi,
             Abi::Kernel {
                 dynamic_window: true
             }
         ) {
-            if matches!(base_f, Some(Fact::MemBase | Fact::WinPtr(_)))
-                || (mem.scale == 1 && matches!(index_f, Some(Fact::MemBase | Fact::WinPtr(_))))
-            {
-                flag(
-                    "dynamic-bound window access is not confined by DynamicVmCtx D63 sequence"
-                        .into(),
-                );
-                return;
+            match window_offset(&mem, state, ctx.guest.window, false) {
+                Ok(Some(off)) => {
+                    let reach = ctx.guest.window.map_or(0, |l| l.min_reserved);
+                    let top = off.saturating_add(width);
+                    if top > reach {
+                        flag(format!(
+                            "dynamic-bound window access reaches +0x{top:x}, past guaranteed min_reserved +0x{reach:x}"
+                        ));
+                    }
+                    return;
+                }
+                Err(why) => {
+                    flag(why);
+                    return;
+                }
+                Ok(None) => {}
             }
         } else {
-            match window_offset(&mem, state, ctx.guest.window) {
+            match window_offset(&mem, state, ctx.guest.window, true) {
                 Ok(Some(off)) => {
                     let page = crate::mem::trailing_guard() as u64;
                     let reach = ctx
@@ -5571,6 +5642,14 @@ pub(crate) mod x86 {
                         alu,
                         src: Opnd::Imm(immv as u64),
                     },
+                    // 32-bit `and r32, imm` zero-extends into the 64-bit register, so it is
+                    // bit-identical to 64-bit `and r64, (imm as u32 as u64)`. Cranelift emits this
+                    // shorter encoding for `i64.and` masks fitting in `u32` (e.g. `and eax, 0x7fff`).
+                    (false, 4, Some(Alu::And), Some(dst)) => Eff::Alu {
+                        dst,
+                        alu: Alu::And,
+                        src: Opnd::Imm(immv as u32 as u64),
+                    },
                     (false, 4, _, Some(dst)) => Eff::Wr32(bit(dst)),
                     (false, ..) => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit: clobber r/m
                 }
@@ -5993,6 +6072,25 @@ pub(crate) mod x86 {
                 Some(Decoded {
                     imm_len: 4,
                     ..one(c, start, Normal, Eff::Alu { dst: 0, alu, src })
+                })
+            }
+            // 32-bit accumulator `and eax, imm32` zero-extends into `rax`, bit-identical to
+            // 64-bit `and rax, (imm as u32 as u64)`.
+            0x25 if !p.rex_w && p.osz() == 4 => {
+                let imm = read_imm(c, 4)?;
+                let src = Opnd::Imm(imm as u32 as u64);
+                Some(Decoded {
+                    imm_len: 4,
+                    ..one(
+                        c,
+                        start,
+                        Normal,
+                        Eff::Alu {
+                            dst: 0,
+                            alu: Alu::And,
+                            src,
+                        },
+                    )
                 })
             }
             // The 32-bit forms zero-extend, as every 32-bit ALU write does (#2815).
@@ -7460,6 +7558,7 @@ pub(crate) mod x86 {
         const WIN: Option<WindowLayout> = Some(WindowLayout {
             mask: 0x1F_FFFF_FFFF,
             guard_offset: 0x20_0000_0000,
+            min_reserved: 0,
             pages: 0,
         });
 
@@ -7890,6 +7989,7 @@ pub(crate) mod x86 {
                 let window = Some(WindowLayout {
                     mask: (1u64 << 37) - 1,
                     guard_offset: 1u64 << 37,
+                    min_reserved: 0,
                     pages,
                 });
                 check(
@@ -9717,6 +9817,7 @@ pub(crate) mod x86 {
             let big = Some(WindowLayout {
                 mask: (1u64 << 37) - 1,
                 guard_offset: 1u64 << 37,
+                min_reserved: 0,
                 pages: 0,
             });
             assert!(check(
@@ -9730,6 +9831,7 @@ pub(crate) mod x86 {
             let small = Some(WindowLayout {
                 mask: (1u64 << 15) - 1,
                 guard_offset: 1u64 << 15,
+                min_reserved: 0,
                 pages: 0,
             });
             let f = check(
@@ -9786,6 +9888,7 @@ pub(crate) mod x86 {
             let big = Some(WindowLayout {
                 mask: (1u64 << 32) - 1,
                 guard_offset: 1u64 << 32,
+                min_reserved: 0,
                 pages: 0,
             });
             let g = Guest { window: big, ..G };
@@ -10304,6 +10407,138 @@ pub(crate) mod x86 {
             assert!(
                 has(&f, "not confined by DynamicVmCtx"),
                 "static window offset under DynamicVmCtx was accepted: {f:?}"
+            );
+        }
+
+        /// `Abi::Kernel { dynamic_window: true }` with guaranteed `min_reserved` (#3285):
+        /// - Admits `Bounded`/`Const` offsets strictly inside `[0, min_reserved)` and rejects any
+        ///   offset reaching at or past `min_reserved` (never trusts static `guard_offset`).
+        /// - Admits D74 `CheckedBases` (`cmp r8, mem_reserved; cmovae r8, mem_guard; lea base,
+        ///   [mem_base + r8]; mov rax, [base + disp]`) with `disp + width <= trailing_guard` iff
+        ///   `min_reserved >= page_size` is page-aligned, and rejects it when `min_reserved` is
+        ///   sub-page or `0` (PIC).
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_dynamic_vmctx_min_reserved_and_checked_bases() {
+            use crate::kernel_engine as ke;
+            let page = crate::mem::page_size() as u64;
+            let win_64k = Some(WindowLayout {
+                mask: 0xffff,
+                guard_offset: 0x1_0000,
+                min_reserved: 0x1_0000,
+                pages: 0,
+            });
+            let kg_64k = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: true,
+                },
+                window: win_64k,
+                ..G
+            };
+            let kg_subpage = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: true,
+                },
+                window: Some(WindowLayout {
+                    mask: 0xff,
+                    guard_offset: page,
+                    min_reserved: 256,
+                    pages: 0,
+                }),
+                ..G
+            };
+
+            // Positive 1: elided static offset +0x10 inside 64 KiB `min_reserved`.
+            let static_in = [
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x46,
+                0x10, // mov rax, [rsi + 0x10]
+                0xc3, // ret
+            ];
+            let f = check(&static_in, &[], Entry::Guest(&kg_64k), Frame::UNKNOWN);
+            assert!(f.is_empty(), "in-min_reserved access rejected: {f:?}");
+
+            // Negative 1: static offset at +0x10000 (past 64 KiB `min_reserved`) must fail.
+            let static_past = [
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x86,
+                0x00,
+                0x00,
+                0x01,
+                0x00, // mov rax, [rsi + 0x10000]
+                0xc3, // ret
+            ];
+            let f = check(&static_past, &[], Entry::Guest(&kg_64k), Frame::UNKNOWN);
+            assert!(
+                has(&f, "past guaranteed min_reserved"),
+                "past-min_reserved access was accepted: {f:?}"
+            );
+
+            // Positive 2 / Negative 2: D74 CheckedBases against `MemReserved` with +0x40 disp.
+            let page32 = (page as u32).to_le_bytes();
+            let mut checked_base = Vec::new();
+            checked_base.extend_from_slice(&[
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_MEM_RESERVED as u8, // mov rdx, [rdi + OFF_MEM_RESERVED]
+                0xb8,
+                page32[0],
+                page32[1],
+                page32[2],
+                page32[3], // mov eax, page_size
+                0x48,
+                0x39,
+                0xc2, // cmp rdx, rax
+                0x48,
+                0x0f,
+                0x43,
+                0xc2, // cmovae rax, rdx       (rax = MemGuard)
+                0x49,
+                0x39,
+                0xd0, // cmp r8, rdx           (r8 vs MemReserved)
+                0x4c,
+                0x0f,
+                0x43,
+                0xc0, // cmovae r8, rax        (r8 = DynConfined)
+                0x4a,
+                0x8d,
+                0x0c,
+                0x06, // lea rcx, [rsi + r8]   (rcx = DynWinPtr)
+                0x48,
+                0x8b,
+                0x41,
+                0x40, // mov rax, [rcx + 0x40] (8-byte load at +0x40)
+                0xc3, // ret
+            ]);
+            let f = check(&checked_base, &[], Entry::Guest(&kg_64k), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "DynamicVmCtx CheckedBases with page-aligned min_reserved rejected: {f:?}"
+            );
+            let f_sub = check(
+                &checked_base,
+                &[],
+                Entry::Guest(&kg_subpage),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                has(&f_sub, "exceeds proven margin"),
+                "DynamicVmCtx CheckedBases with sub-page min_reserved was accepted: {f_sub:?}"
             );
         }
 
