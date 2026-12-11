@@ -323,3 +323,227 @@ fn threaded_session_compacts_transparently() {
         );
     }
 }
+
+/// Guest-driven `Jit.compact` (op 8, `#3325`): keeps one permanent installed unit live (`v3`)
+/// while looping 20 times through compile -> install -> call.dyn -> uninstall -> release -> compact
+/// under a tight `max_units = 4` / `max_blob_bytes = 4 * BLOBLEN` quota.
+///
+/// Returns `sum_of_live_and_temp_results + total_reclaimed * 1_000_000`.
+const GUEST_COMPACT_SHELL: &str = "memory 16
+func (i32) -> (i64) {
+block 0 (v0: i32) {
+  v1 = i64.const 20480
+  v2 = i64.const BLOBLEN
+  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)
+  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)
+  v5 = i32.wrap_i64 v4
+  v6 = call.cap 9 2 (i64) -> (i64) v0 (v3)
+  v7 = i32.const 0
+  v8 = i64.const 0
+  v9 = i64.const 0
+  br 1 (v0, v5, v7, v8, v9)
+}
+block 1 (v10: i32, v11: i32, v12: i32, v13: i64, v14: i64) {
+  v15 = i32.const 20
+  v16 = i32.ge_u v12 v15
+  br_if v16 3 (v13, v14) 2 (v10, v11, v12, v13, v14)
+}
+block 2 (v20: i32, v21: i32, v22: i32, v23: i64, v24: i64) {
+  v25 = i64.const 20480
+  v26 = i64.const BLOBLEN
+  v27 = call.cap 9 0 (i64, i64) -> (i64) v20 (v25, v26)
+  v28 = call.cap 9 3 (i64) -> (i64) v20 (v27)
+  v29 = i32.wrap_i64 v28
+  v30 = call.dyn (i32, i32) -> (i32) v29 (v22, v22)
+  v31 = call.cap 9 4 (i64) -> (i64) v20 (v28)
+  v32 = call.cap 9 2 (i64) -> (i64) v20 (v27)
+  v33 = call.cap 9 8 () -> (i64) v20 ()
+  v34 = call.dyn (i32, i32) -> (i32) v21 (v22, v22)
+  v35 = i32.add v30 v34
+  v36 = i64.extend_i32_s v35
+  v37 = i64.add v23 v36
+  v38 = i64.add v24 v33
+  v39 = i32.const 1
+  v40 = i32.add v22 v39
+  br 1 (v20, v21, v40, v37, v38)
+}
+block 3 (v50: i64, v51: i64) {
+  v52 = i64.const 1000000
+  v53 = i64.mul v51 v52
+  v54 = i64.add v53 v50
+  return v54
+}
+}
+";
+
+#[test]
+fn guest_driven_jit_compact_reclaims_dead_units_and_refunds_quota() {
+    let blob = unit_blob(10); // x*x + 10
+    let base_src = GUEST_COMPACT_SHELL.replace("BLOBLEN", &blob.len().to_string());
+    let base = parse_module(&base_src).expect("parse guest compact shell");
+    verify_module(&base).expect("verify guest compact shell");
+
+    let mut backends = vec![("Bytecode", false)];
+    if temen_jit::fiber_supported() {
+        backends.push(("Cranelift", true));
+    }
+
+    // Expected: 20 iterations, each adds 2 * (i*i + 10) and reclaims 1 unit.
+    let expected_sum: i64 = (0..20i64).map(|i| 2 * (i * i + 10)).sum();
+    let expected = 20 * 1_000_000 + expected_sum;
+
+    for (name, use_cranelift) in backends {
+        let eng = if use_cranelift {
+            compile_cranelift(&base).expect("compile cranelift")
+        } else {
+            compile_bytecode(&base).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            initial_grants: vec![InitialGrant {
+                name: "jit".into(),
+                // Tight quota: 4 units / 4 blobs — 20 iterations MUST fail without quota refund.
+                kind: GrantKind::Jit(JitGrantConfig::new(4).with_quota(4, (blob.len() as u64) * 4)),
+            }],
+            ..RunConfig::default()
+        };
+        let jit_h = i64::from(handles::pack(0, 1));
+        let mut session = DomainSession::new(eng, cfg).expect("session");
+        session.seed_window(20480, &blob);
+
+        let out = session.call_func(0, &[jit_h]);
+        match out.exit {
+            ContextExit::Returned(s) if s.len() == 1 => {
+                assert_eq!(
+                    s[0], expected,
+                    "{name}: guest-driven Jit.compact must reclaim all 20 temp units and keep live slot intact"
+                );
+            }
+            other => panic!("{name}: unexpected exit {other:?}"),
+        }
+
+        // Only the 1 permanent installed unit should remain live in code memory.
+        let one_unit_bytes = {
+            let (_, _, b, _) = run_session(REPL_INVOKE_SHELL, use_cranelift, 0, 1);
+            b
+        };
+        let final_bytes = session.jit_code_bytes();
+        assert_eq!(
+            final_bytes, one_unit_bytes,
+            "{name}: only the 1 permanent unit should remain resident after guest compaction"
+        );
+    }
+}
+
+/// Hostile dynamic unit `(jit_h: i32, own_slot: i64) -> (i64)`: uninstalls its own dispatch slot
+/// and invokes `Jit.compact` (op 8) while its own frame is still live on the call stack, then
+/// returns `reclaimed * 1000 + 42`.
+const SELF_COMPACT_UNIT: &str = "memory 16
+func (i32, i64) -> (i64) {
+block 0 (v0: i32, v1: i64) {
+  v2 = call.cap 9 4 (i64) -> (i64) v0 (v1)
+  v3 = call.cap 9 8 () -> (i64) v0 ()
+  v4 = i64.const 1000
+  v5 = i64.mul v3 v4
+  v6 = i64.const 42
+  v7 = i64.add v5 v6
+  return v7
+}
+}
+";
+
+/// Hostile driver: installs `SELF_COMPACT_UNIT`, releases its handle, enters it via `call.dyn`
+/// (which tries to self-uninstall and self-compact), then compacts again after it returns.
+/// Returns `inside_ret * 100 + after_reclaimed`.
+const SELF_COMPACT_HOST: &str = "memory 16
+func (i32) -> (i64) {
+block 0 (v0: i32) {
+  v1 = i64.const 20480
+  v2 = i64.const BLOBLEN
+  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)
+  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)
+  v5 = i32.wrap_i64 v4
+  v6 = call.cap 9 2 (i64) -> (i64) v0 (v3)
+  v7 = call.dyn (i32, i64) -> (i64) v5 (v0, v4)
+  v8 = call.cap 9 8 () -> (i64) v0 ()
+  v9 = i64.const 100
+  v10 = i64.mul v7 v9
+  v11 = i64.add v10 v8
+  return v11
+}
+}
+";
+
+/// Security invariant (`#3325`): an untrusted guest calling `Jit.uninstall(self); Jit.compact()`
+/// from *inside* a running dynamic JIT unit must never unmap its own executable code out from
+/// under its live return address. On Cranelift, conservative stack pinning keeps the unit resident
+/// until it returns (`inside_reclaimed == 0`, `after_reclaimed == 1`); on Bytecode, the active
+/// frame holds its own `Arc<Code>` so execution returns cleanly either way. Both engines return
+/// cleanly with zero code bytes left after the post-return compact.
+#[test]
+fn guest_jit_compact_pins_unit_currently_on_call_stack() {
+    let unit_m = parse_module(SELF_COMPACT_UNIT).expect("parse self compact unit");
+    verify_module(&unit_m).expect("verify self compact unit");
+    let blob = encode_module(&unit_m);
+
+    let base_src = SELF_COMPACT_HOST.replace("BLOBLEN", &blob.len().to_string());
+    let base = parse_module(&base_src).expect("parse self compact host");
+    verify_module(&base).expect("verify self compact host");
+
+    let mut backends = vec![("Bytecode", false)];
+    if temen_jit::fiber_supported() {
+        backends.push(("Cranelift", true));
+    }
+
+    for (name, use_cranelift) in backends {
+        let eng = if use_cranelift {
+            compile_cranelift(&base).expect("compile cranelift")
+        } else {
+            compile_bytecode(&base).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            initial_grants: vec![InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(4)),
+            }],
+            ..RunConfig::default()
+        };
+        let jit_h = i64::from(handles::pack(0, 1));
+        let mut session = DomainSession::new(eng, cfg).expect("session");
+        session.seed_window(20480, &blob);
+
+        let out = session.call_func(0, &[jit_h]);
+        match out.exit {
+            ContextExit::Returned(s) if s.len() == 1 => {
+                let inside_ret = s[0] / 100;
+                let after_reclaimed = s[0] % 100;
+                let inside_reclaimed = inside_ret / 1000;
+                let payload = inside_ret % 1000;
+                assert_eq!(payload, 42, "{name}: dynamic unit must return 42 cleanly");
+                if use_cranelift {
+                    assert_eq!(
+                        inside_reclaimed, 0,
+                        "{name}: Cranelift must pin the executing unit while on stack"
+                    );
+                    assert_eq!(
+                        after_reclaimed, 1,
+                        "{name}: Cranelift must reclaim the unit once its frame returns"
+                    );
+                } else {
+                    assert_eq!(
+                        inside_reclaimed + after_reclaimed,
+                        1,
+                        "{name}: total reclaimed units across both compacts must be 1"
+                    );
+                }
+            }
+            other => panic!("{name}: unexpected exit {other:?}"),
+        }
+        assert_eq!(
+            session.jit_code_bytes(),
+            0,
+            "{name}: zero code bytes must remain after post-return compact"
+        );
+    }
+}

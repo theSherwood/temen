@@ -12782,30 +12782,7 @@ impl DomainSession {
     /// handle in this domain's powerbox nor occupying a live `Jit.install` dispatch slot. Returns
     /// the number of reclaimed units.
     pub fn compact_jit(&mut self) -> usize {
-        let mut live_handles: std::collections::BTreeSet<(usize, u32)> =
-            std::collections::BTreeSet::new();
-        {
-            let pb = self.world.powerbox.lock_read();
-            for (_slot, entry) in pb.caps.live() {
-                if let CapKind::Code(crate::powerbox::CodeCap::JitUnit {
-                    table_idx,
-                    unit_idx,
-                }) = entry.kind
-                {
-                    live_handles.insert((table_idx as usize, unit_idx));
-                }
-            }
-        }
-        let reclaimed = self
-            .world
-            .jit
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .compact(&live_handles);
-        if reclaimed > 0 {
-            let _ = self.world.powerbox.lock_mut();
-        }
-        reclaimed
+        crate::powerbox::compact_jit_world(&self.world, false)
     }
 
     /// Re-arm this session's root fuel ceiling for a fresh quiescent prompt activation (`#2113`),

@@ -341,11 +341,24 @@ impl RuntimeJitUnit {
         }
         Vec::new()
     }
+
+    /// Encoded IR bytes charged to the table's byte quota when this unit was compiled.
+    pub fn ir_bytes(&self) -> u64 {
+        if !self.unit_ir.is_empty() {
+            self.unit_ir.len() as u64
+        } else if let Some(ref bind) = self.pic_bind {
+            bind.raw_ir.len() as u64
+        } else {
+            0
+        }
+    }
 }
 
 /// One `Jit` capability table (quota + memory-match binding + units + installed slot tracking).
 pub struct RuntimeJitTable {
     pub mem_log2: Option<u8>,
+    pub max_units: u32,
+    pub max_blob_bytes: u64,
     pub units_left: u32,
     pub bytes_left: u64,
     pub durable_mode: JitDurableMode,
@@ -363,6 +376,8 @@ impl RuntimeJitTable {
     pub fn new(mem_log2: Option<u8>, cfg: JitGrantConfig) -> Self {
         Self {
             mem_log2,
+            max_units: cfg.max_units,
+            max_blob_bytes: cfg.max_blob_bytes,
             units_left: cfg.max_units,
             bytes_left: cfg.max_blob_bytes,
             durable_mode: cfg.durable_mode,
@@ -515,6 +530,11 @@ impl DomainJitState {
                             *reg_slot = None;
                         }
                     }
+                    tbl.units_left = tbl.units_left.saturating_add(1).min(tbl.max_units);
+                    tbl.bytes_left = tbl
+                        .bytes_left
+                        .saturating_add(unit.ir_bytes())
+                        .min(tbl.max_blob_bytes);
                     freed += 1;
                 }
             }
@@ -825,6 +845,8 @@ impl DomainJitState {
         for t in &self.tables {
             next.tables.push(RuntimeJitTable {
                 mem_log2: t.mem_log2,
+                max_units: t.max_units,
+                max_blob_bytes: t.max_blob_bytes,
                 units_left: t.units_left,
                 bytes_left: t.bytes_left,
                 durable_mode: t.durable_mode,
@@ -1005,9 +1027,18 @@ impl DomainJitState {
                     "durable snapshot carries non-durable jit units",
                 ));
             }
+            let max_units = host_grant
+                .map(|g| g.max_units)
+                .unwrap_or_else(|| units_left.saturating_add(tsnap.units.len() as u32));
+            let snap_bytes: u64 = tsnap.units.iter().map(|u| u.unit_ir.len() as u64).sum();
+            let max_blob_bytes = host_grant
+                .map(|g| g.max_blob_bytes)
+                .unwrap_or_else(|| bytes_left.saturating_add(snap_bytes));
             let table_idx = state.tables.len();
             state.tables.push(RuntimeJitTable {
                 mem_log2: domain_mem_log2,
+                max_units,
+                max_blob_bytes,
                 units_left,
                 bytes_left,
                 durable_mode,
@@ -1701,6 +1732,8 @@ block 0 (x: i64) {
             mem_log2: Some(16),
             units_left: 8,
             bytes_left: 1 << 20,
+            max_units: 8,
+            max_blob_bytes: 1 << 20,
             durable_mode: JitDurableMode::AssumeConfined,
             hosts_threads: true,
             units: Vec::new(),

@@ -211,12 +211,14 @@ mod live {
         let mut new = NewModule {
             module: Some(JITModule::new(builder)),
             slot: None,
+            range: (0, 0),
         };
         let base = arena_base(&mut new)?;
         let slot = TABLE
             .claim(base, base + ARENA)
             .ok_or(crate::JitError::Unsupported("too many live JIT modules"))?;
         new.slot = Some(CodeSlot(slot));
+        new.range = (base, base + ARENA);
         Ok(new)
     }
 
@@ -228,9 +230,15 @@ mod live {
     pub(crate) struct NewModule {
         module: Option<JITModule>,
         slot: Option<CodeSlot>,
+        range: (usize, usize),
     }
 
     impl NewModule {
+        /// The `[lo, hi)` virtual address range reserved for this module's code arena.
+        pub(crate) fn range(&self) -> (usize, usize) {
+            self.range
+        }
+
         /// The module and its slot, for tests that inspect them directly.
         #[cfg(test)]
         pub(crate) fn into_parts(mut self) -> (JITModule, CodeSlot) {

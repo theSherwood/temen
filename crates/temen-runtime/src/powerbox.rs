@@ -5512,8 +5512,118 @@ fn dispatch_jit_cap(
             SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![res])))
         }
 
+        // op 8: `compact() -> reclaimed_units` (`#3325`)
+        // Guest-driven §22 compaction: drops dead compiled units (neither held by a live code
+        // handle, occupying any live dispatch slot, nor referenced on any active or parked stack),
+        // freeing their executable memory and refunding their unit/byte quota up to the table's
+        // granted ceiling. Returns 0 without dropping native code while sibling OS threads are
+        // actively running in the domain.
+        8 => {
+            let reclaimed = compact_jit_world(world, true);
+            SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                reclaimed as i64,
+            ])))
+        }
+
         _ => SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
     }
+}
+
+/// Shared §22 compaction for both host-driven `DomainSession::compact_jit` (`guest_initiated =
+/// false`) and guest-driven `Jit.compact` (op 8, `guest_initiated = true`, `#3325`; Invariant 15).
+pub(crate) fn compact_jit_world(world: &DomainWorld, guest_initiated: bool) -> usize {
+    if guest_initiated && world.domain.has_live_threads() {
+        return 0;
+    }
+    let mut live_handles: std::collections::BTreeSet<(usize, u32)> =
+        std::collections::BTreeSet::new();
+    {
+        let pb = world.powerbox.lock_read();
+        for (_slot, entry) in pb.caps.live() {
+            if let CapKind::Code(CodeCap::JitUnit {
+                table_idx,
+                unit_idx,
+            }) = entry.kind
+            {
+                live_handles.insert((table_idx as usize, unit_idx));
+            }
+        }
+    }
+
+    // On Cranelift, an untrusted guest could call `Jit.uninstall(self); Jit.compact()` from
+    // inside a dynamic unit or while a parked fiber has frames inside an uninstalled unit.
+    // Conservatively scan all active and parked guest stacks for return addresses inside any
+    // candidate dead Cranelift unit's code arena and pin those units so executable pages are
+    // never unmapped out from under a live frame.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let mut candidates: Vec<(usize, u32, (usize, usize))> = Vec::new();
+        {
+            let jit = world.jit.read().unwrap_or_else(|e| e.into_inner());
+            for (ti, tbl) in jit.tables.iter().enumerate() {
+                let installed: std::collections::BTreeSet<u32> =
+                    tbl.installed.values().copied().collect();
+                let live_ref_units: std::collections::BTreeSet<u32> =
+                    tbl.ref_slots.values().copied().collect();
+                for (ui, slot) in tbl.units.iter().enumerate() {
+                    let ui32 = ui as u32;
+                    if live_handles.contains(&(ti, ui32))
+                        || installed.contains(&ui32)
+                        || live_ref_units.contains(&ui32)
+                    {
+                        continue;
+                    }
+                    if let Some(unit) = slot.as_ref() {
+                        if let crate::jit::CompiledJitCode::Cranelift(ref cm) = unit.code {
+                            candidates.push((ti, ui32, cm.code_range()));
+                        }
+                    }
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            let ranges: Vec<(usize, usize)> = candidates.iter().map(|c| c.2).collect();
+            let fibers_guard = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+            let serve_guard = world
+                .parked_serve_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut parked_slices: Vec<&[u8]> = Vec::new();
+            for rec in fibers_guard.values() {
+                if let Some(ref kf) = rec.kfiber {
+                    if let Some(sl) = kf.parked_stack_slice() {
+                        parked_slices.push(sl);
+                    }
+                }
+            }
+            for vec in serve_guard.values() {
+                for psh in vec {
+                    if let Some(sl) = psh.kfiber.parked_stack_slice() {
+                        parked_slices.push(sl);
+                    }
+                }
+            }
+            let hits =
+                temen_jit::kernel_engine::scan_live_stacks_for_ranges(&ranges, &parked_slices);
+            drop(serve_guard);
+            drop(fibers_guard);
+            for ((ti, ui32, _), hit) in candidates.into_iter().zip(hits) {
+                if hit {
+                    live_handles.insert((ti, ui32));
+                }
+            }
+        }
+    }
+
+    let reclaimed = world
+        .jit
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .compact(&live_handles);
+    if reclaimed > 0 {
+        let _ = world.powerbox.lock_mut();
+    }
+    reclaimed
 }
 
 fn jit_compile_bytes(

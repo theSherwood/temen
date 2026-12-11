@@ -4672,6 +4672,7 @@ fn import_sig(import: &str) -> temen_ir::FuncType {
         "vm_jit_invoke2" => ft(vec![I64, I64, I64], vec![I64]),
         "vm_jit_release" | "vm_jit_install" | "vm_jit_uninstall" => ft(vec![I64], vec![I64]),
         "vm_jit_compile_linked" | "vm_jit_unit_info" => ft(vec![I64, I64, I64, I64], vec![I64]),
+        "vm_jit_compact" => ft(vec![], vec![I64]),
         // §13/§14 SharedRegion: mint a region from `AddressSpace` (`create`, op 5 on the AddressSpace
         // handle) → a region handle; `map`/`unmap`/`page_size` (ops 0/1/3 on that *region* handle) then
         // alias its bytes into the window (the magic ring buffer / zero-copy child data plane).
@@ -4837,6 +4838,7 @@ fn vm_jit_builtin_import(name: &str) -> Option<&'static str> {
         "__vm_jit_uninstall" => "vm_jit_uninstall",
         "__vm_jit_compile_linked" => "vm_jit_compile_linked",
         "__vm_jit_unit_info" => "vm_jit_unit_info",
+        "__vm_jit_compact" => "vm_jit_compact",
         _ => return None,
     })
 }
@@ -13356,7 +13358,8 @@ fn lower_vm_builtin(
         | "__vm_jit_install"
         | "__vm_jit_uninstall"
         | "__vm_jit_compile_linked"
-        | "__vm_jit_unit_info" => {
+        | "__vm_jit_unit_info"
+        | "__vm_jit_compact" => {
             let import = vm_jit_builtin_import(name).expect("jit builtin");
             let imp = ctx.import_of(import)?;
             let argc = import_sig(import).params.len();

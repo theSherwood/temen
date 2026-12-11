@@ -223,3 +223,43 @@ int64_t temen_current_fiber(void) {
 int64_t temen_take_trap_fiber(void) {
     return g_trap_fiber;
 }
+
+#include <stddef.h>
+
+#if defined(__clang__) || defined(__GNUC__)
+#define TEMEN_NO_ASAN __attribute__((no_sanitize("address")))
+#else
+#define TEMEN_NO_ASAN
+#endif
+
+/* Conservatively scan mapped stack slice `[lo, hi)` in aligned `uintptr_t` words, marking
+ * `hits[i] = 1` whenever a stack word falls inside `[range_los[i], range_his[i])`. Used by
+ * guest-driven `Jit.compact` (op 8, `#3325`) to pin any compiled JIT unit currently referenced on
+ * the active thread stack or any parked fiber stack so executable pages are never unmapped out
+ * from under a live return address. Annotated `no_sanitize("address")` so scanning past host
+ * stack-variable redzones under ASan never false-positives. */
+TEMEN_NO_ASAN
+void temen_scan_stack_words(
+    uintptr_t lo,
+    uintptr_t hi,
+    const uintptr_t *range_los,
+    const uintptr_t *range_his,
+    size_t n_ranges,
+    uint8_t *hits
+) {
+    if (lo >= hi || n_ranges == 0)
+        return;
+    uintptr_t align_mask = sizeof(uintptr_t) - 1;
+    uintptr_t p = (lo + align_mask) & ~align_mask;
+    while (p <= hi && hi - p >= sizeof(uintptr_t)) {
+        uintptr_t w = *(const uintptr_t *)p;
+        for (size_t i = 0; i < n_ranges; i++) {
+            /* Offset 0 of a NewModule code range is the 1-byte arena_base data probe, never code. */
+            if (!hits[i] && w > range_los[i] && w < range_his[i]) {
+                hits[i] = 1;
+            }
+        }
+        p += sizeof(uintptr_t);
+    }
+}
+
