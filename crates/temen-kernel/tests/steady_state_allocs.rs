@@ -1,10 +1,12 @@
 //! Steady-state heap-allocation pins and micro-benchmarks for `temen-kernel` hot paths (#3315).
 //!
-//! Uses a counting `#[global_allocator]` wrapping [`std::alloc::System`] serialized by a test
-//! mutex so parallel test threads cannot perturb allocation counts.
+//! Uses a counting `#[global_allocator]` wrapping [`std::alloc::System`] with a `const`-initialized
+//! thread-local counter gated by [`COUNTING_ACTIVE`] so allocations on other threads (such as
+//! `libtest` harness teardown) can never perturb measurements.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use temen_kernel::wait::RegisteredPark;
@@ -15,13 +17,30 @@ use temen_kernel::{
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static COUNTING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-// SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter.
+thread_local! {
+    static IN_MEASURE: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn record_alloc() {
+    if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+        let _ = IN_MEASURE.try_with(|in_measure| {
+            if in_measure.get() {
+                let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get().saturating_add(1)));
+            }
+        });
+    }
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing a `const` TLS counter
+// only when the current thread is inside `count_allocs`.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         // SAFETY: Forwarded verbatim to `System::alloc`.
         unsafe { System.alloc(layout) }
     }
@@ -32,13 +51,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         // SAFETY: Forwarded verbatim to `System::alloc_zeroed`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_alloc();
         // SAFETY: Forwarded verbatim to `System::realloc`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -48,10 +67,21 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
-    let before = ALLOC_COUNT.load(Ordering::SeqCst);
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            IN_MEASURE.with(|b| b.set(false));
+            COUNTING_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    THREAD_ALLOCS.with(|c| c.set(0));
+    COUNTING_ACTIVE.store(true, Ordering::Release);
+    IN_MEASURE.with(|b| b.set(true));
+    let _reset = ResetGuard;
     let out = f();
-    let after = ALLOC_COUNT.load(Ordering::SeqCst);
-    (after.saturating_sub(before), out)
+    IN_MEASURE.with(|b| b.set(false));
+    let count = THREAD_ALLOCS.with(Cell::get);
+    (count, out)
 }
 
 fn spec(domain: u32, ctx: u32) -> WaiterSpec {
