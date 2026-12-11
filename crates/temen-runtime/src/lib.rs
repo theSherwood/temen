@@ -300,6 +300,35 @@ pub struct SpawnProcessPlan {
 
 pub use temen_mem::{host_page_size, host_region_granularity, SharedMem};
 
+/// Target futex word read by [`FusedFutexWaitPlan`] during the Dekker-ordered equality check
+/// (`#3312`).
+#[derive(Clone)]
+pub enum FusedWaitSource {
+    /// 32-bit atomic word at `addr` in the caller's mapped guest memory window.
+    GuestAddr(u64),
+    /// 32-bit atomic word at `offset` directly inside a §13 `SharedRegion`.
+    SharedRegion {
+        region: Arc<crate::region::RuntimeSharedRegion>,
+        offset: u64,
+    },
+}
+
+/// Plan for a fused data-plane doorbell `notify+wait` / `signal+wait` crossing (`#3312`).
+///
+/// The engine executes [`temen_kernel::WaitIndex::notify_and_register_futex_checked`] once under
+/// a single wait-table lock and delivers the futex wait status (`0` = `WAIT_OK`, `1` =
+/// `WAIT_NOT_EQUAL`, `2` = `WAIT_TIMED_OUT`, `-EINTR` = interrupted) directly as the capability's
+/// `i64` return value — never re-notifying on wakeup.
+#[derive(Clone)]
+pub struct FusedFutexWaitPlan {
+    pub notify_key: temen_kernel::WaitKey,
+    pub notify_count: u32,
+    pub wait_key: temen_kernel::WaitKey,
+    pub wait_source: FusedWaitSource,
+    pub expected: i32,
+    pub timeout_ns: i64,
+}
+
 /// Extended capability call outcome supporting `temen-runtime` domain process ops alongside
 /// standard [`CapOutcome`].
 pub enum CapResult {
@@ -328,6 +357,8 @@ pub enum CapResult {
     /// `PipeEndHandle` refcounts decrement and wake EOF/EPIPE peers immediately) and deliver
     /// `result` as the capability return value (`#2885`).
     CloseHandleAndReturn { handle: i32, result: i64 },
+    /// Fused doorbell `notify+wait` / `signal+wait` crossing (`#3312`).
+    FusedFutexWait(Box<FusedFutexWaitPlan>),
 }
 
 const _: () = assert!(std::mem::size_of::<CapResult>() <= 48);

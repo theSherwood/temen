@@ -430,7 +430,8 @@ impl CapHandler for PosixCapHandler {
             CapResult::ReplaceImage(_)
             | CapResult::CloneDomain(_)
             | CapResult::SpawnProcess(_)
-            | CapResult::MintSharedRegion { .. } => CapOutcome::Ready(vec![crate::ENOSYS]),
+            | CapResult::MintSharedRegion { .. }
+            | CapResult::FusedFutexWait(_) => CapOutcome::Ready(vec![crate::ENOSYS]),
         }
     }
 

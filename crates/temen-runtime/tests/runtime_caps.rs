@@ -2505,3 +2505,615 @@ block 0 () {
         assert_eq!(thawed_back.exit, ContextExit::Returned(vec![803]));
     }
 }
+
+// -----------------------------------------------------------------------------
+// 13. Fused data-plane ring doorbells: SharedRegion op 8 (`notify_and_wait`)
+//     and RegionPost op 2 (`signal_and_wait`) (#3312).
+// -----------------------------------------------------------------------------
+
+#[test]
+fn shared_region_fused_notify_and_wait_ping_pong_and_errors() {
+    // SharedRegion layout (mapped at win = 65536):
+    //   off 0  : bell_a (i32) — written by worker, waited on by main
+    //   off 64 : bell_b (i32) — written by main, waited on by worker
+    //   off 128: payload (i64) — incremented by both sides on each turn
+    //
+    // Main runs 250 ping-pong rounds with worker via `SharedRegion op 8`:
+    //   call.cap 4 8 (notify_off: i64, wake_count: i64, wait_off: i64, expected: i64, timeout_ns: i64) -> (i64)
+    // Also checks fail-closed `-EINVAL` on unaligned / OOB offsets and `timeout_ns == 0`
+    // (`WAIT_TIMED_OUT` vs `WAIT_NOT_EQUAL`).
+    let mut m = parse(
+        r#"
+memory 19
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 28672
+  vl = i64.const 6
+  vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
+  vz = i64.const 0
+  vrw = i32.const 3
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
+
+  ; Error checks: unaligned notify_off (2), unaligned wait_off (6), OOB offset (65536) -> -EINVAL (-22)
+  v1 = i64.const 1
+  v2 = i64.const 2
+  v6 = i64.const 6
+  v64 = i64.const 64
+  ve_unalign_n = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (v2, v1, vz, vz, vz)
+  ve_unalign_w = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, v1, v6, vz, vz)
+  ve_oob = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, v1, v64k, vz, vz)
+
+  ; timeout_ns == 0: bell_a == 0 -> WAIT_TIMED_OUT (2); expected 7 != 0 -> WAIT_NOT_EQUAL (1)
+  v7 = i64.const 7
+  vt_eq = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (v64, vz, vz, vz, vz)
+  vt_ne = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (v64, vz, vz, v7, vz)
+
+  vo = i64.const 16384
+  i64.store vo ve_unalign_n offset=0
+  i64.store vo ve_unalign_w offset=8
+  i64.store vo ve_oob offset=16
+  i64.store vo vt_eq offset=24
+  i64.store vo vt_ne offset=32
+
+  ; Spawn worker thread passing (vreg as i64, v64k)
+  vreg64 = i64.extend_i32_u vreg
+  vth = thread.spawn 1 vreg64 v64k
+  br 1 (vz)
+}
+block 1 (vi: i64, vreg = 0.vreg, vth = 0.vth) {
+  vrounds = i64.const 250
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 5 () 2 (vi)
+}
+block 2 (vi: i64, vreg = 0.vreg) {
+  v1 = i64.const 1
+  vpay_addr = i64.const 65664
+  vb_addr = i64.const 65600
+  vnext = i64.add vi v1
+  vcur = i64.atomic.load vpay_addr
+  vpnext = i64.add vcur v1
+  i64.atomic.store vpay_addr vpnext
+  vnext32 = i32.wrap_i64 vnext
+  i32.atomic.store vb_addr vnext32
+  br 3 (vi)
+}
+block 3 (vexp: i64, vreg = 0.vreg) {
+  va_addr = i64.const 65536
+  vgot = i32.atomic.load va_addr
+  vgot64 = i64.extend_i32_u vgot
+  vready = i64.ne vgot64 vexp
+  br_if vready 4 (vexp) 6 (vexp)
+}
+block 4 (vexp: i64) {
+  v1 = i64.const 1
+  vnext_i = i64.add vexp v1
+  br 1 (vnext_i)
+}
+block 5 (vth = 0.vth) {
+  vjs, vjv = thread.join vth
+  vpay_addr = i64.const 65664
+  vfinal = i64.atomic.load vpay_addr
+  vo = i64.const 16384
+  i64.store vo vfinal offset=40
+  return vfinal
+}
+block 6 (vexp: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  v64 = i64.const 64
+  vinf = i64.const -1
+  vw = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (v64, v1, vz, vexp, vinf)
+  br 3 (vexp)
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vreg64: i64, vbase: i64) {
+  vreg = i32.wrap_i64 vreg64
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {
+  vrounds = i64.const 250
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 6 () 2 (vi)
+}
+block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {
+  v64 = i64.const 64
+  vb_addr = i64.add vbase v64
+  vgot = i32.atomic.load vb_addr
+  vgot64 = i64.extend_i32_u vgot
+  vready = i64.ne vgot64 vexp
+  br_if vready 4 (vexp) 3 (vexp)
+}
+block 3 (vexp: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v64 = i64.const 64
+  vinf = i64.const -1
+  vw = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, vz, v64, vexp, vinf)
+  br 2 (vexp)
+}
+block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {
+  v1 = i64.const 1
+  v128 = i64.const 128
+  vrounds = i64.const 250
+  vpay_addr = i64.add vbase v128
+  vnext = i64.add vi v1
+  vcur = i64.atomic.load vpay_addr
+  vpnext = i64.add vcur v1
+  i64.atomic.store vpay_addr vpnext
+  vnext32 = i32.wrap_i64 vnext
+  i32.atomic.store vbase vnext32
+  vlast = i64.ge_u vnext vrounds
+  br_if vlast 5 (vnext) 7 (vnext)
+}
+block 5 (vnext: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  v64 = i64.const 64
+  vw_last = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, v1, v64, vnext, vz)
+  br 1 (vnext)
+}
+block 6 () {
+  vrounds = i64.const 250
+  return vrounds
+}
+block 7 (vnext: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  v64 = i64.const 64
+  vinf = i64.const -1
+  vw2 = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, v1, v64, vnext, vinf)
+  br 1 (vnext)
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _clif| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![500]),
+                "{label}: 250 ping-pong rounds (2 increments/round) must sum to 500"
+            );
+            let read = |off: u64| read_i64(out, 16384 + off);
+            assert_eq!(
+                read(0),
+                temen_ir::errno::EINVAL,
+                "{label}: unaligned notify_off"
+            );
+            assert_eq!(
+                read(8),
+                temen_ir::errno::EINVAL,
+                "{label}: unaligned wait_off"
+            );
+            assert_eq!(read(16), temen_ir::errno::EINVAL, "{label}: OOB offset");
+            assert_eq!(
+                read(24),
+                i64::from(temen_kernel::WAIT_TIMED_OUT),
+                "{label}: timeout=0 eq"
+            );
+            assert_eq!(
+                read(32),
+                i64::from(temen_kernel::WAIT_NOT_EQUAL),
+                "{label}: timeout=0 ne"
+            );
+            assert_eq!(read(40), 500, "{label}: final payload");
+        },
+    );
+}
+
+#[test]
+fn region_post_fused_signal_and_wait_ping_pong_and_fail_closed() {
+    // SharedRegion mapped at win = 65536:
+    //   off 0  : main's RegionPost block (badge u64 at +0, seq u32 at +8 -> addr 65544)
+    //   off 64 : worker's RegionPost block (badge u64 at +64, seq u32 at +72 -> addr 65608)
+    //
+    // 1. Fail-closed checks BEFORE signalling:
+    //    - misaligned wait_addr (65545) -> -EINVAL (-22), worker badge & seq stay 0
+    //    - unmapped wait_addr (524288)  -> -EFAULT (-14), worker badge & seq stay 0
+    // 2. 100-round ping-pong using `RegionPost op 2` (`signal_and_wait(wait_addr, expected, -1)`):
+    //    - Main signals `post_to_worker` (badge 0x05) and waits on `main_seq` (addr 65544) == i
+    //    - Worker waits on `worker_seq` (addr 65608) == i, then signals `post_to_main` (badge 0x0A)
+    //      and waits on `worker_seq == i + 1` in a single crossing.
+    let mut m = parse(
+        r#"
+memory 19
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 28672
+  vl = i64.const 6
+  vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
+  vz = i64.const 0
+  vrw = i32.const 3
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
+
+  ; Mint two RegionPost handles: post_to_main (off 0, badge 0x0A) and post_to_worker (off 64, badge 0x05)
+  v64 = i64.const 64
+  vb_main = i64.const 10
+  vb_work = i64.const 5
+  vpost_m = call.cap 4 5 (i64, i64) -> (i32) vreg (vz, vb_main)
+  vpost_w = call.cap 4 5 (i64, i64) -> (i32) vreg (v64, vb_work)
+
+  ; Fail-closed checks on post_w BEFORE any signal: badge & seq at off 64/72 must stay 0!
+  vbad_align = i64.const 65545
+  vbad_unmap = i64.const 524288
+  ve_align = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_w (vbad_align, vz, vz)
+  ve_fault = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_w (vbad_unmap, vz, vz)
+  vbadge_before = i64.load v64k offset=64
+  vseq_before = i32.load v64k offset=72
+  vseq_before64 = i64.extend_i32_u vseq_before
+
+  vo = i64.const 16384
+  i64.store vo ve_align offset=0
+  i64.store vo ve_fault offset=8
+  i64.store vo vbadge_before offset=16
+  i64.store vo vseq_before64 offset=24
+
+  ; Spawn worker with (vpost_m as i64, worker_seq_addr = 65608)
+  vpost_m64 = i64.extend_i32_u vpost_m
+  vwseq_addr = i64.const 65608
+  vth = thread.spawn 1 vpost_m64 vwseq_addr
+  br 1 (vz)
+}
+block 1 (vi: i64, vpost_w = 0.vpost_w, vth = 0.vth) {
+  vrounds = i64.const 100
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 5 () 2 (vi)
+}
+block 2 (vi: i64, vpost_w = 0.vpost_w) {
+  vmseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_w (vmseq_addr, vi, vinf)
+  br 3 (vi)
+}
+block 3 (vexp: i64) {
+  vmseq_addr = i64.const 65544
+  vgot = i32.atomic.load vmseq_addr
+  vgot64 = i64.extend_i32_u vgot
+  vok = i64.ne vgot64 vexp
+  br_if vok 4 (vexp) 6 (vexp)
+}
+block 4 (vexp: i64) {
+  v1 = i64.const 1
+  vnext = i64.add vexp v1
+  br 1 (vnext)
+}
+block 5 (vth = 0.vth) {
+  vjs, vjv = thread.join vth
+  v64k = i64.const 65536
+  vm_badge = i64.load v64k offset=0
+  vm_seq = i32.load v64k offset=8
+  vm_seq64 = i64.extend_i32_u vm_seq
+  vw_badge = i64.load v64k offset=64
+  vw_seq = i32.load v64k offset=72
+  vw_seq64 = i64.extend_i32_u vw_seq
+
+  vo = i64.const 16384
+  i64.store vo vm_badge offset=32
+  i64.store vo vm_seq64 offset=40
+  i64.store vo vw_badge offset=48
+  i64.store vo vw_seq64 offset=56
+  return vm_seq64
+}
+block 6 (vexp: i64) {
+  vmseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vexp32 = i32.wrap_i64 vexp
+  vrw2 = i32.atomic.wait vmseq_addr vexp32 vinf
+  br 3 (vexp)
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vpost_m64: i64, vwseq_addr: i64) {
+  vpost_m = i32.wrap_i64 vpost_m64
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vi: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+  vrounds = i64.const 100
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 6 () 2 (vi)
+}
+block 2 (vexp: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+  vgot = i32.atomic.load vwseq_addr
+  vgot64 = i64.extend_i32_u vgot
+  vok = i64.ne vgot64 vexp
+  br_if vok 4 (vexp) 3 (vexp)
+}
+block 3 (vexp: i64, vwseq_addr = 0.vwseq_addr) {
+  vinf = i64.const -1
+  vexp32 = i32.wrap_i64 vexp
+  vw = i32.atomic.wait vwseq_addr vexp32 vinf
+  br 2 (vexp)
+}
+block 4 (vi: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+  v1 = i64.const 1
+  vrounds = i64.const 100
+  vnext = i64.add vi v1
+  vlast = i64.ge_u vnext vrounds
+  br_if vlast 5 (vnext) 7 (vnext)
+}
+block 5 (vnext: i64, vpost_m = 0.vpost_m) {
+  vsig = call.cap 5 0 () -> (i64) vpost_m ()
+  br 1 (vnext)
+}
+block 6 () {
+  vrounds = i64.const 100
+  return vrounds
+}
+block 7 (vnext: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+  vinf = i64.const -1
+  vw2 = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_m (vwseq_addr, vnext, vinf)
+  br 1 (vnext)
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _clif| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![100]),
+                "{label}: 100 ping-pong RegionPost rounds"
+            );
+            let read = |off: u64| read_i64(out, 16384 + off);
+            assert_eq!(
+                read(0),
+                temen_ir::errno::EINVAL,
+                "{label}: misaligned wait_addr"
+            );
+            assert_eq!(
+                read(8),
+                temen_ir::errno::EFAULT,
+                "{label}: unmapped wait_addr"
+            );
+            assert_eq!(
+                read(16),
+                0,
+                "{label}: failed signal_and_wait must not OR badge"
+            );
+            assert_eq!(
+                read(24),
+                0,
+                "{label}: failed signal_and_wait must not bump seq"
+            );
+            assert_eq!(read(32), 10, "{label}: main badge");
+            assert_eq!(read(40), 100, "{label}: main seq");
+            assert_eq!(read(48), 5, "{label}: worker badge");
+            assert_eq!(read(56), 100, "{label}: worker seq");
+        },
+    );
+}
+
+/// Reproducible ring-doorbell ping-pong micro-benchmark (`#3312`) comparing:
+/// - **separate**: `atomic.notify` followed by `i32.atomic.wait` (2 crossings/turn)
+/// - **fused**: `SharedRegion op 8` (`notify_and_wait`) (1 crossing/turn + single queue lock)
+///
+/// Run with:
+/// `cargo test -p temen-runtime --release --test runtime_caps bench_fused_vs_separate_ring_ping_pong -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_fused_vs_separate_ring_ping_pong() {
+    use std::time::Instant;
+    const ROUNDS: i64 = 2_000;
+
+    let build_mod = |fused: bool| {
+        let main_wait_blk = if fused {
+            r#"block 6 (vexp: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  v64 = i64.const 64
+  vinf = i64.const -1
+  vw = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (v64, v1, vz, vexp, vinf)
+  br 3 (vexp)
+}"#
+        } else {
+            r#"block 6 (vexp: i64, vreg = 0.vreg) {
+  v1_32 = i32.const 1
+  vb_addr = i64.const 65600
+  va_addr = i64.const 65536
+  vinf = i64.const -1
+  vn = atomic.notify vb_addr v1_32
+  vexp32 = i32.wrap_i64 vexp
+  vw = i32.atomic.wait va_addr vexp32 vinf
+  br 3 (vexp)
+}"#
+        };
+        let worker_wait_blk = if fused {
+            r#"block 7 (vnext: i64, vreg = 0.vreg) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  v64 = i64.const 64
+  vinf = i64.const -1
+  vw2 = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, v1, v64, vnext, vinf)
+  br 1 (vnext)
+}"#
+        } else {
+            r#"block 7 (vnext: i64, vbase = 0.vbase) {
+  v1_32 = i32.const 1
+  v64 = i64.const 64
+  vb_addr = i64.add vbase v64
+  vinf = i64.const -1
+  vn = atomic.notify vbase v1_32
+  vnext32 = i32.wrap_i64 vnext
+  vw2 = i32.atomic.wait vb_addr vnext32 vinf
+  br 1 (vnext)
+}"#
+        };
+        let mut m = parse(&format!(
+            r#"
+memory 19
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vp = i64.const 28672
+  vl = i64.const 6
+  vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
+  vz = i64.const 0
+  vrw = i32.const 3
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
+  vreg64 = i64.extend_i32_u vreg
+  vth = thread.spawn 1 vreg64 v64k
+  br 1 (vz)
+}}
+block 1 (vi: i64, vreg = 0.vreg, vth = 0.vth) {{
+  vrounds = i64.const {ROUNDS}
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 5 () 2 (vi)
+}}
+block 2 (vi: i64, vreg = 0.vreg) {{
+  v1 = i64.const 1
+  vb_addr = i64.const 65600
+  vnext = i64.add vi v1
+  vnext32 = i32.wrap_i64 vnext
+  i32.atomic.store vb_addr vnext32
+  br 3 (vi)
+}}
+block 3 (vexp: i64, vreg = 0.vreg) {{
+  va_addr = i64.const 65536
+  vgot = i32.atomic.load va_addr
+  vgot64 = i64.extend_i32_u vgot
+  vready = i64.ne vgot64 vexp
+  br_if vready 4 (vexp) 6 (vexp)
+}}
+block 4 (vexp: i64) {{
+  v1 = i64.const 1
+  vnext_i = i64.add vexp v1
+  br 1 (vnext_i)
+}}
+block 5 (vth = 0.vth) {{
+  vjs, vjv = thread.join vth
+  return vjv
+}}
+{main_wait_blk}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (vreg64: i64, vbase: i64) {{
+  vreg = i32.wrap_i64 vreg64
+  vz = i64.const 0
+  br 1 (vz)
+}}
+block 1 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+  vrounds = i64.const {ROUNDS}
+  vdone = i64.ge_u vi vrounds
+  br_if vdone 6 () 2 (vi)
+}}
+block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+  v64 = i64.const 64
+  vb_addr = i64.add vbase v64
+  vgot = i32.atomic.load vb_addr
+  vgot64 = i64.extend_i32_u vgot
+  vready = i64.ne vgot64 vexp
+  br_if vready 4 (vexp) 3 (vexp)
+}}
+block 3 (vexp: i64, vbase = 0.vbase) {{
+  v64 = i64.const 64
+  vb_addr = i64.add vbase v64
+  vinf = i64.const -1
+  vexp32 = i32.wrap_i64 vexp
+  vw = i32.atomic.wait vb_addr vexp32 vinf
+  br 2 (vexp)
+}}
+block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+  v1 = i64.const 1
+  vrounds = i64.const {ROUNDS}
+  vnext = i64.add vi v1
+  vnext32 = i32.wrap_i64 vnext
+  i32.atomic.store vbase vnext32
+  vlast = i64.ge_u vnext vrounds
+  br_if vlast 5 (vnext) 7 (vnext)
+}}
+block 5 (vnext: i64, vbase = 0.vbase) {{
+  v1_32 = i32.const 1
+  vn = atomic.notify vbase v1_32
+  br 1 (vnext)
+}}
+block 6 () {{
+  vrounds = i64.const {ROUNDS}
+  return vrounds
+}}
+{worker_wait_blk}
+}}
+"#
+        ));
+        push_str(&mut m, 28672, b"memory");
+        m
+    };
+
+    let sep_mod = build_mod(false);
+    let fused_mod = build_mod(true);
+    for (tag, mode) in [
+        ("bc-coop", RunMode::Cooperative),
+        ("bc-par", RunMode::Parallel),
+    ] {
+        let sep_eng = compile_bytecode(&sep_mod).unwrap();
+        let fused_eng = compile_bytecode(&fused_mod).unwrap();
+        let mk_cfg = || RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        let t0 = Instant::now();
+        let o_sep = run(sep_eng, 0, &[], mk_cfg());
+        let dt_sep = t0.elapsed();
+        assert_eq!(o_sep.exit, ContextExit::Returned(vec![ROUNDS]));
+
+        let t1 = Instant::now();
+        let o_fused = run(fused_eng, 0, &[], mk_cfg());
+        let dt_fused = t1.elapsed();
+        assert_eq!(o_fused.exit, ContextExit::Returned(vec![ROUNDS]));
+
+        println!(
+            "{tag}: separate={:.2} us/rt  fused={:.2} us/rt  ratio={:.2}x",
+            dt_sep.as_secs_f64() * 1e6 / ROUNDS as f64,
+            dt_fused.as_secs_f64() * 1e6 / ROUNDS as f64,
+            dt_sep.as_secs_f64() / dt_fused.as_secs_f64()
+        );
+    }
+}

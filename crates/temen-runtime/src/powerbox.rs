@@ -5032,16 +5032,14 @@ fn dispatch_powerbox_entry(
         CapKind::AddressSpace { base, size } => SlowDispatchOutcome::Result(CapResult::Kernel(
             dispatch_address_space(world, *base, *size, op, args),
         )),
-        CapKind::SharedRegion { region, writable } => {
-            SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_shared_region(
-                world, handle, region, *writable, op, args,
-            )))
-        }
+        CapKind::SharedRegion { region, writable } => SlowDispatchOutcome::Result(
+            dispatch_shared_region(world, handle, region, *writable, op, args),
+        ),
         CapKind::RegionPost {
             region, off, badge, ..
-        } => SlowDispatchOutcome::Result(CapResult::Kernel(dispatch_region_post(
-            world, handle, region, *off, *badge, op,
-        ))),
+        } => SlowDispatchOutcome::Result(dispatch_region_post(
+            world, handle, region, *off, *badge, op, args,
+        )),
         CapKind::FreezeAuthority => {
             SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL])))
         }
@@ -5987,12 +5985,12 @@ fn dispatch_shared_region(
     cap_writable: bool,
     op: u32,
     args: &[i64],
-) -> CapOutcome {
+) -> CapResult {
     match op {
         // op 0: `map(win_off, region_off, len, prot) -> 0 | -errno`
         0 => {
             let Some(mem) = world.guest_mem_arc() else {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
+                return CapResult::ready1(errno::EINVAL);
             };
             let win_off = *args.first().unwrap_or(&0) as u64;
             let region_off = *args.get(1).unwrap_or(&0) as u64;
@@ -6001,38 +5999,38 @@ fn dispatch_shared_region(
             const PROT_READ: i32 = 1;
             const PROT_WRITE: i32 = 2;
             if (prot & PROT_READ) == 0 || (prot & !(PROT_READ | PROT_WRITE)) != 0 {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
+                return CapResult::ready1(errno::EINVAL);
             }
             let writable = (prot & PROT_WRITE) != 0;
             if writable && !cap_writable {
-                return CapOutcome::Ready(vec![errno::EACCES]);
+                return CapResult::ready1(errno::EACCES);
             }
             let backing: Arc<dyn SharedBacking> = Arc::clone(region) as Arc<dyn SharedBacking>;
             match mem.map_region(win_off, region_off, len, writable, backing) {
-                Ok(()) => CapOutcome::Ready(vec![0]),
-                Err(e) => CapOutcome::Ready(vec![e]),
+                Ok(()) => CapResult::ready1(0),
+                Err(e) => CapResult::ready1(e),
             }
         }
         // op 1: `unmap(win_off, len) -> 0 | -errno`
         1 => {
             let Some(mem) = world.guest_mem_arc() else {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
+                return CapResult::ready1(errno::EINVAL);
             };
             let win_off = *args.first().unwrap_or(&0) as u64;
             let len = *args.get(1).unwrap_or(&0) as u64;
             match mem.unmap_range(win_off, len) {
-                Ok(()) => CapOutcome::Ready(vec![0]),
-                Err(e) => CapOutcome::Ready(vec![e]),
+                Ok(()) => CapResult::ready1(0),
+                Err(e) => CapResult::ready1(e),
             }
         }
         // op 2: `len() -> i64`
-        2 => CapOutcome::Ready(vec![region.len() as i64]),
+        2 => CapResult::ready1(region.len() as i64),
         // op 3: `page_size() -> i64` (shared-region mapping granularity)
         3 => {
             let gran = world
                 .guest_mem_arc()
                 .map_or_else(temen_mem::host_region_granularity, |m| m.region_page_size());
-            CapOutcome::Ready(vec![gran as i64])
+            CapResult::ready1(gran as i64)
         }
         // op 4: `close() -> 0 | -EBUSY`
         4 => {
@@ -6040,27 +6038,27 @@ fn dispatch_shared_region(
                 .guest_mem_arc()
                 .is_some_and(|m| m.maps_region(region.region_id()))
             {
-                return CapOutcome::Ready(vec![errno::EBUSY]);
+                return CapResult::ready1(errno::EBUSY);
             }
             let mut pb = world.powerbox.lock_mut();
             if let Named::Live(slot) = pb.caps.name(handle) {
                 pb.caps.retire(slot);
             }
-            CapOutcome::Ready(vec![0])
+            CapResult::ready1(0)
         }
         // op 5: `post(off, badge) -> post_handle | -EACCES | -EINVAL | -EMFILE` (mints `cap_id::POST`)
         5 => {
             if !cap_writable {
-                return CapOutcome::Ready(vec![errno::EACCES]);
+                return CapResult::ready1(errno::EACCES);
             }
             let off = *args.first().unwrap_or(&0) as u64;
             let badge = *args.get(1).unwrap_or(&0) as u64;
             if badge == 0 || !region.post_fits(off) {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
+                return CapResult::ready1(errno::EINVAL);
             }
             let lease = match region.acquire_post_lease() {
                 Ok(l) => l,
-                Err(e) => return CapOutcome::Ready(vec![e]),
+                Err(e) => return CapResult::ready1(e),
             };
             let mut pb = world.powerbox.lock_mut();
             let entry = CapEntry {
@@ -6075,8 +6073,8 @@ fn dispatch_shared_region(
                 trust: TrustLabel::Untrusted,
             };
             match pb.insert(entry, None) {
-                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
-                Err(e) => CapOutcome::Ready(vec![e]),
+                Ok(h) => CapResult::ready1(i64::from(h)),
+                Err(e) => CapResult::ready1(e),
             }
         }
         // op 6: `readonly() -> ro_region_handle | -EMFILE` (monotonic read-only attenuation, `#3272`)
@@ -6092,21 +6090,58 @@ fn dispatch_shared_region(
                 trust: TrustLabel::Untrusted,
             };
             match pb.insert(entry, None) {
-                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
-                Err(e) => CapOutcome::Ready(vec![e]),
+                Ok(h) => CapResult::ready1(i64::from(h)),
+                Err(e) => CapResult::ready1(e),
             }
         }
         // op 7: `seal_write() -> 0 | -EACCES | -EBUSY` (`F_SEAL_WRITE` semantics, `#3272`)
         7 => {
             if !cap_writable {
-                return CapOutcome::Ready(vec![errno::EACCES]);
+                return CapResult::ready1(errno::EACCES);
             }
             match region.try_seal_write() {
-                Ok(()) => CapOutcome::Ready(vec![0]),
-                Err(e) => CapOutcome::Ready(vec![e]),
+                Ok(()) => CapResult::ready1(0),
+                Err(e) => CapResult::ready1(e),
             }
         }
-        _ => CapOutcome::Ready(vec![errno::EINVAL]),
+        // op 8: `notify_and_wait(notify_off, wake_count, wait_off, expected, timeout_ns) -> wait_status | -EINVAL`
+        // Fused data-plane ring doorbell crossing (`#3312`): wakes up to `wake_count` waiters on
+        // `(region, notify_off)` and atomically compares/parks on `(region, wait_off) == expected`
+        // under a single `WaitIndex` lock acquisition.
+        8 => {
+            let notify_off = *args.first().unwrap_or(&0) as u64;
+            let wake_count = *args.get(1).unwrap_or(&0) as u32;
+            let wait_off = *args.get(2).unwrap_or(&0) as u64;
+            let expected = *args.get(3).unwrap_or(&0) as i32;
+            let timeout_ns = *args.get(4).unwrap_or(&-1);
+            let len = region.len();
+            if !notify_off.is_multiple_of(4)
+                || notify_off.checked_add(4).is_none_or(|e| e > len)
+                || !wait_off.is_multiple_of(4)
+                || wait_off.checked_add(4).is_none_or(|e| e > len)
+            {
+                return CapResult::ready1(errno::EINVAL);
+            }
+            let space = region.mem_space();
+            CapResult::FusedFutexWait(Box::new(crate::FusedFutexWaitPlan {
+                notify_key: WaitKey::Futex {
+                    space,
+                    offset: notify_off,
+                },
+                notify_count: wake_count,
+                wait_key: WaitKey::Futex {
+                    space,
+                    offset: wait_off,
+                },
+                wait_source: crate::FusedWaitSource::SharedRegion {
+                    region: Arc::clone(region),
+                    offset: wait_off,
+                },
+                expected,
+                timeout_ns,
+            }))
+        }
+        _ => CapResult::ready1(errno::EINVAL),
     }
 }
 
@@ -6144,12 +6179,13 @@ fn dispatch_region_post(
     off: u32,
     badge: u64,
     op: u32,
-) -> CapOutcome {
+    args: &[i64],
+) -> CapResult {
     match op {
         // op 0: `signal() -> 0` (atomic OR badge at `off`, atomic +1 seq at `off + 8`, wake futex)
         0 => {
             signal_region_post(region, off, badge, &world.waits);
-            CapOutcome::Ready(vec![0])
+            CapResult::ready1(0)
         }
         // op 1: `close() -> 0`
         1 => {
@@ -6157,9 +6193,43 @@ fn dispatch_region_post(
             if let Named::Live(slot) = pb.caps.name(handle) {
                 pb.caps.retire(slot);
             }
-            CapOutcome::Ready(vec![0])
+            CapResult::ready1(0)
         }
-        _ => CapOutcome::Ready(vec![errno::EINVAL]),
+        // op 2: `signal_and_wait(wait_addr, expected, timeout_ns) -> wait_status | -EINVAL | -EFAULT`
+        // Fused doorbell signal + futex wait (`#3312`): validates `wait_addr` BEFORE mutating the
+        // peer's post block, then atomically ORs `badge`, increments `seq`, wakes peer waiters,
+        // and parks on `wait_addr == expected` under a single `WaitIndex` lock acquisition.
+        2 => {
+            let wait_addr = *args.first().unwrap_or(&0) as u64;
+            let expected = *args.get(1).unwrap_or(&0) as i32;
+            let timeout_ns = *args.get(2).unwrap_or(&-1);
+            if !wait_addr.is_multiple_of(4) {
+                return CapResult::ready1(errno::EINVAL);
+            }
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapResult::ready1(errno::EFAULT);
+            };
+            let mut probe = [0u8; 4];
+            if mem.read_bytes(wait_addr, &mut probe).is_err() {
+                return CapResult::ready1(errno::EFAULT);
+            }
+            // Wait address validated — publish badge + seq and hand off to fused wait execution.
+            region.atomic_rmw(u64::from(off), 8, 3 /* Or */, badge);
+            region.atomic_rmw(u64::from(off) + 8, 4, 0 /* Add */, 1);
+            let wait_key = world.futex_key(wait_addr);
+            CapResult::FusedFutexWait(Box::new(crate::FusedFutexWaitPlan {
+                notify_key: WaitKey::Futex {
+                    space: region.mem_space(),
+                    offset: u64::from(off) + 8,
+                },
+                notify_count: u32::MAX,
+                wait_key,
+                wait_source: crate::FusedWaitSource::GuestAddr(wait_addr),
+                expected,
+                timeout_ns,
+            }))
+        }
+        _ => CapResult::ready1(errno::EINVAL),
     }
 }
 
