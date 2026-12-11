@@ -263,3 +263,55 @@ void temen_scan_stack_words(
     }
 }
 
+/* Walk the active thread's frame-pointer chain from this frame up to `hi`, checking each frame's
+ * saved return address against `[range_los[i], range_his[i])`. When the chain reaches `>= hi`
+ * (always true on AAPCS64 macOS/Linux/Android and when frame pointers are preserved), every live
+ * return address on the active stack is checked with zero false positives from uninitialized host
+ * or dead-guest stack padding (#3325). If the chain stops early below `hi` (e.g. a host frame
+ * compiled without frame pointers), fall back to conservatively scanning `[cur, hi)` via
+ * `temen_scan_stack_words` so host memory safety never depends on host frame pointers. */
+TEMEN_NO_ASAN
+void temen_scan_active_stack(
+    uintptr_t lo,
+    uintptr_t hi,
+    const uintptr_t *range_los,
+    const uintptr_t *range_his,
+    size_t n_ranges,
+    uint8_t *hits
+) {
+    if (lo >= hi || n_ranges == 0)
+        return;
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t align_mask = sizeof(uintptr_t) - 1;
+    uintptr_t cur = fp;
+    int steps = 0;
+    if (cur != 0 && (cur & align_mask) == 0 && cur < hi && hi - cur <= 32u * 1024 * 1024) {
+        while (steps < 4096 && cur < hi && (cur & align_mask) == 0 &&
+               hi - cur >= 2 * sizeof(uintptr_t)) {
+            uintptr_t next = *(const uintptr_t *)cur;
+            uintptr_t ret = *(const uintptr_t *)(cur + sizeof(uintptr_t));
+            for (size_t i = 0; i < n_ranges; i++) {
+                if (!hits[i] && ret > range_los[i] && ret < range_his[i]) {
+                    hits[i] = 1;
+                }
+            }
+            if (next <= cur || next - cur > 1024u * 1024) {
+                uintptr_t fallback_lo = lo > cur ? lo : cur;
+                temen_scan_stack_words(fallback_lo, hi, range_los, range_his, n_ranges, hits);
+                return;
+            }
+            cur = next;
+            steps++;
+        }
+        if (cur >= hi) {
+            return;
+        }
+        uintptr_t fallback_lo = lo > cur ? lo : cur;
+        temen_scan_stack_words(fallback_lo, hi, range_los, range_his, n_ranges, hits);
+        return;
+    }
+#endif
+    temen_scan_stack_words(lo, hi, range_los, range_his, n_ranges, hits);
+}
+

@@ -2584,7 +2584,8 @@ impl CompiledKernelModule {
         holder.clamp_fuel(fuel, poll_pending);
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
-        let _entry_sp_guard = EntrySpGuard::push();
+        let entry_sp_anchor: usize = 0;
+        let _entry_sp_guard = EntrySpGuard::enter((&entry_sp_anchor as *const usize) as usize);
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
         // `carrier_tls`, and `vmctx` are all pinned on the current stack frame for the guarded call.
         let faulted = unsafe {
@@ -2861,10 +2862,8 @@ std::thread_local! {
 struct EntrySpGuard;
 
 impl EntrySpGuard {
-    #[inline(never)]
-    fn push() -> Self {
-        let anchor: usize = 0;
-        let sp = (&anchor as *const usize) as usize;
+    #[inline(always)]
+    fn enter(sp: usize) -> Self {
         ACTIVE_ENTRY_SP.with(|s| s.borrow_mut().push(sp));
         EntrySpGuard
     }
@@ -2905,6 +2904,14 @@ extern "C" {
         n_ranges: usize,
         hits: *mut u8,
     );
+    fn temen_scan_active_stack(
+        lo: usize,
+        hi: usize,
+        range_los: *const usize,
+        range_his: *const usize,
+        n_ranges: usize,
+        hits: *mut u8,
+    );
 }
 
 /// Conservatively scan every live guest stack on this thread (active OS stack, any enclosing
@@ -2932,19 +2939,30 @@ pub fn scan_live_stacks_for_ranges(
         let cur_anchor: usize = 0;
         let cur_sp = (&cur_anchor as *const usize) as usize;
         let cap_sp = LAST_CAP_CALL_SP.with(|c| c.get());
-        let scan_span = |lo: usize, hi: usize, hits: &mut [u8]| {
+        let scan_span = |lo: usize, hi: usize, active: bool, hits: &mut [u8]| {
             if lo < hi {
                 // SAFETY: caller guarantees `[lo, hi)` is a mapped live/parked stack range on this
-                // quiescent single-threaded domain; `temen_scan_stack_words` is `no_sanitize("address")`.
+                // quiescent single-threaded domain; both C helpers are `no_sanitize("address")`.
                 unsafe {
-                    temen_scan_stack_words(
-                        lo,
-                        hi,
-                        los.as_ptr(),
-                        his.as_ptr(),
-                        ranges.len(),
-                        hits.as_mut_ptr(),
-                    );
+                    if active {
+                        temen_scan_active_stack(
+                            lo,
+                            hi,
+                            los.as_ptr(),
+                            his.as_ptr(),
+                            ranges.len(),
+                            hits.as_mut_ptr(),
+                        );
+                    } else {
+                        temen_scan_stack_words(
+                            lo,
+                            hi,
+                            los.as_ptr(),
+                            his.as_ptr(),
+                            ranges.len(),
+                            hits.as_mut_ptr(),
+                        );
+                    }
                 }
             }
         };
@@ -2953,7 +2971,7 @@ pub fn scan_live_stacks_for_ranges(
         for slice in parked_slices {
             let lo = slice.as_ptr() as usize;
             let hi = lo.saturating_add(slice.len());
-            scan_span(lo, hi, &mut hits);
+            scan_span(lo, hi, false, &mut hits);
         }
 
         // 2. Scan active OS stack frames between current/paused SP and outermost entry SP.
@@ -2967,25 +2985,23 @@ pub fn scan_live_stacks_for_ranges(
         } else {
             cur_sp
         };
-        let os_lo = {
+        let (os_lo, os_is_active) = {
             #[cfg(fiber_rt)]
             {
-                ACTIVE_FIBERS.with(|s| {
-                    s.borrow()
-                        .first()
-                        .map(|f| f.caller_sp)
-                        .unwrap_or(active_os_lo)
+                ACTIVE_FIBERS.with(|s| match s.borrow().first() {
+                    Some(f) => (f.caller_sp, false),
+                    None => (active_os_lo, true),
                 })
             }
             #[cfg(not(fiber_rt))]
             {
-                active_os_lo
+                (active_os_lo, true)
             }
         };
         if let Some(hi) = os_hi {
             // Bound to a sane 32 MiB OS stack span in case of mismatched stacks.
             if os_lo < hi && hi - os_lo <= 32 * 1024 * 1024 {
-                scan_span(os_lo, hi, &mut hits);
+                scan_span(os_lo, hi, os_is_active, &mut hits);
             }
         }
 
@@ -2997,14 +3013,15 @@ pub fn scan_live_stacks_for_ranges(
                 for f in frames.iter() {
                     let (flo, fhi) = f.fiber_stack_range;
                     if flo < fhi {
+                        let on_this_fiber = cur_sp >= flo && cur_sp < fhi;
                         let scan_lo = if cap_sp >= flo && cap_sp < fhi && cap_sp > cur_sp {
                             cap_sp
-                        } else if cur_sp >= flo && cur_sp < fhi {
+                        } else if on_this_fiber {
                             cur_sp
                         } else {
                             flo
                         };
-                        scan_span(scan_lo, fhi, &mut hits);
+                        scan_span(scan_lo, fhi, on_this_fiber, &mut hits);
                     }
                 }
             });
