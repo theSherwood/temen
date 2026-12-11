@@ -288,7 +288,7 @@ const js_cap_call = (slot, op, argsPtr, nArgs, mem) => {
 const cleanupTask = () => {
   for (const tier of [x2Tier, x2LeafTier]) tier?.free();
   if (x2Child !== null) ex.temen_dealloc(x2ChildScratch, ex.temen_wasmjit_call_scratch_bytes());
-  releaseAllForeign(memory, 2);
+  releaseAllForeign(memory, 1);
   x2Tier = null;
   x2LeafTier = null;
   x2Leaves.clear();

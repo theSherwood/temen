@@ -54,13 +54,121 @@
 //! consumer that needs a `base + off` pointer view declines it, as for `Paged`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub mod shared_mem;
 pub mod wasm_foreign;
 
 pub use shared_mem::{host_page_size, host_region_granularity, SharedMem};
+
+/// Canonical dirty-page tracking granularity (4 KiB, independent of host 4 KiB vs 16 KiB pages).
+pub const DIRTY_PAGE_SIZE: u64 = 4096;
+const DIRTY_PAGE_SHIFT: u32 = 12;
+/// Cap the in-memory dirty-page bitmap at 4 GiB (1M 4 KiB pages = 128 KiB bitmap); writes beyond
+/// this span set `overflow = true` so callers fall back cleanly to compare-by-page.
+const MAX_DIRTY_BITMAP_PAGES: usize = 1 << 20;
+
+struct DirtyBitmap {
+    words: Vec<AtomicU64>,
+    overflow: AtomicBool,
+}
+
+impl DirtyBitmap {
+    fn new(len_bytes: u64) -> Self {
+        let pages =
+            (len_bytes.div_ceil(DIRTY_PAGE_SIZE) as usize).clamp(64, MAX_DIRTY_BITMAP_PAGES);
+        let nwords = pages.div_ceil(64);
+        let mut words = Vec::with_capacity(nwords);
+        for _ in 0..nwords {
+            words.push(AtomicU64::new(0));
+        }
+        Self {
+            words,
+            overflow: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_range(&self, off: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first_pg = (off >> DIRTY_PAGE_SHIFT) as usize;
+        let last_pg = (off.saturating_add(len - 1) >> DIRTY_PAGE_SHIFT) as usize;
+        let cap_pages = self.words.len() * 64;
+        if last_pg >= cap_pages {
+            self.overflow.store(true, Ordering::Release);
+            return;
+        }
+        let first_word = first_pg >> 6;
+        let last_word = last_pg >> 6;
+        if first_word == last_word {
+            let lo = first_pg & 63;
+            let hi = last_pg & 63;
+            let mask = if hi - lo == 63 {
+                !0u64
+            } else {
+                ((1u64 << (hi - lo + 1)) - 1) << lo
+            };
+            let w = &self.words[first_word];
+            if (w.load(Ordering::Relaxed) & mask) != mask {
+                w.fetch_or(mask, Ordering::Release);
+            }
+            return;
+        }
+        let first_mask = !0u64 << (first_pg & 63);
+        let w0 = &self.words[first_word];
+        if (w0.load(Ordering::Relaxed) & first_mask) != first_mask {
+            w0.fetch_or(first_mask, Ordering::Release);
+        }
+        for w in &self.words[first_word + 1..last_word] {
+            if w.load(Ordering::Relaxed) != !0u64 {
+                w.store(!0u64, Ordering::Release);
+            }
+        }
+        let last_shift = 63 - (last_pg & 63);
+        let last_mask = !0u64 >> last_shift;
+        let wl = &self.words[last_word];
+        if (wl.load(Ordering::Relaxed) & last_mask) != last_mask {
+            wl.fetch_or(last_mask, Ordering::Release);
+        }
+    }
+
+    fn clear(&self) {
+        for w in &self.words {
+            if w.load(Ordering::Relaxed) != 0 {
+                w.store(0, Ordering::Release);
+            }
+        }
+        self.overflow.store(false, Ordering::Release);
+    }
+
+    fn take_pages(&self, max_bytes: u64) -> Option<Vec<u64>> {
+        if self.overflow.swap(false, Ordering::AcqRel) {
+            self.clear();
+            return None;
+        }
+        let max_pages = (max_bytes.div_ceil(DIRTY_PAGE_SIZE) as usize).min(self.words.len() * 64);
+        let max_words = max_pages.div_ceil(64).min(self.words.len());
+        let mut out = Vec::new();
+        for (wi, w) in self.words[..max_words].iter().enumerate() {
+            if w.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = w.swap(0, Ordering::AcqRel);
+            let base_pg = (wi as u64) * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as u64;
+                let pg = base_pg + tz;
+                if (pg as usize) < max_pages {
+                    out.push(pg);
+                }
+                bits &= bits - 1;
+            }
+        }
+        Some(out)
+    }
+}
 
 /// The six read-modify-write operations (§12), mirrored from `temen_ir::AtomicRmwOp` without taking a
 /// dependency on the IR crate (this crate sits below it). Each returns the **old** value.
@@ -82,15 +190,26 @@ impl RmwOp {
     }
 }
 
-/// A guest window's anonymous-page backing store. See the crate docs for the two variants and the
-/// sharing contract. All accessors take `&self`: a `Region` is shared by reference across vCPUs.
-pub enum Region {
+/// A guest window's anonymous-page backing store. See the crate docs for the backing variants and
+/// the sharing contract. All accessors take `&self`: a `Region` is shared by reference across
+/// vCPUs.
+///
+/// Includes an opt-in, lock-free 4 KiB dirty-page tracking bitmap (`#1459` / `#3317`) that stays
+/// completely unallocated and inert to guest observation until armed via
+/// [`Region::enable_dirty_tracking`].
+pub struct Region {
+    kind: RegionKind,
+    dirty_armed: AtomicBool,
+    dirty: OnceLock<DirtyBitmap>,
+}
+
+enum RegionKind {
     /// Unix: one demand-zeroed anonymous `mmap` of `[0, len)` (page-rounded). Real atomics.
     #[cfg(unix)]
     Mapped(Mapped),
     /// A borrowed, **externally-owned** region (e.g. a span of wasm shared linear memory): the same
     /// raw-pointer hardware atomics as `Mapped`, but it does not own its backing (no `mmap`, no
-    /// `Drop`). The parallel-wasm path — every instance's `Region::Shared` over the same shared-memory
+    /// `Drop`). The parallel-wasm path — every instance's `Region::shared` over the same shared-memory
     /// address is one shared cell. Built via the `unsafe` [`Region::shared`].
     Shared(Shared),
     /// An **owned, eagerly-allocated** flat heap buffer: the same raw-pointer hardware atomics as
@@ -100,35 +219,20 @@ pub enum Region {
     /// contiguous span for emitted `win + addr` code to serve it. Built via
     /// [`Region::owned_zeroed`]; eager allocation is the cost, so callers bound the size.
     Owned(Owned),
-    /// An owned flat buffer that **grows in place, relocating** (#1312): like [`Region::Owned`], but
+    /// An owned flat buffer that **grows in place, relocating** (#1312): like `Owned`, but
     /// [`Region::grow_to`] enlarges it (`realloc` + zero the new tail), so a window over it can
     /// `vm_map`-commit past its initial size instead of `-EINVAL`ing at a pre-sized reservation. The
     /// base address **may move** on a grow, so — unlike every other variant — a raw pointer taken
     /// from [`Region::raw_base`] is valid only until the next `grow_to`.
-    ///
-    /// **Single-owner contract.** Grow only from the thread that owns the run, while no other thread
-    /// holds a pointer derived from this region: a relocation frees the old buffer, so a stale base
-    /// held across it is a use-after-free that no bound can catch. The cooperative browser drivers
-    /// (`temen_coop_*`, the warm session) satisfy this — one wasm thread owns the run and re-reads
-    /// the base per event and after every cross-tier bounce. The genuinely-parallel per-Worker driver
-    /// (`temen_par_*`) shares one backing address across Workers and therefore **never** builds this
-    /// variant. Built via [`Region::growable`].
     Growable(Growable),
     /// **Lazy and lock-free** (#1710): the reservation is split into 64 KiB segments, reached through
     /// a two-level table and allocated zeroed on first write; an unwritten segment reads zero and
-    /// costs nothing. What [`Region::new`] gives a target without `mmap` (wasm, native Windows): the
-    /// software stand-in for a page table. Each segment is served by the one raw accessor body in
-    /// [`Shared`], so accesses carry the same atomicity as `Mapped`. Not flat-addressable (the
-    /// segments are not contiguous).
+    /// costs nothing.
     Sparse(Sparse),
-    /// The safe reference: zeroed pages in a `Mutex`-guarded map. Correct under sharing but fully
-    /// serialized, so it is the differential oracle for the other backings and the fallback for a
-    /// reservation too large for `Sparse`'s table, not the fast path.
+    /// The safe reference: zeroed pages in a `Mutex`-guarded map.
     Paged(Paged),
     /// **Proxied**: bytes in memory this process cannot address, reached through a [`ForeignOps`]
-    /// table (a detached child's own `WebAssembly.Memory`, #1284). Every accessor is one call into the
-    /// table — bulk where the API is bulk (`read_into`/`write_from`/`fill`/`copy_within`), one call
-    /// per word or byte otherwise. Not flat-addressable. Built via [`Region::foreign`].
+    /// table (a detached child's own `WebAssembly.Memory`, #1284).
     Foreign(Foreign),
 }
 
@@ -225,29 +329,39 @@ impl Backing<'_> {
 }
 
 impl Region {
+    #[inline]
+    fn wrap(kind: RegionKind) -> Region {
+        Region {
+            kind,
+            dirty_armed: AtomicBool::new(false),
+            dirty: OnceLock::new(),
+        }
+    }
+
     /// A region addressing `[0, size)` bytes, all reading as zero until written. `page` is the
     /// host page granularity (the unit [`Region::zero`] re-zeroes and the `Paged` chunk size).
     ///
     /// On unix a feasible `size` is `mmap`-backed (the shared substrate). A `size` too large to map,
-    /// or any non-unix target, gets the lazy [`Sparse`](Region::Sparse) table (#1710), and a `size`
+    /// or any non-unix target, gets the lazy [`Sparse`](Region::sparse) table (#1710), and a `size`
     /// too large even for that gets the paged backing.
     pub fn new(size: u64, page: u64) -> Region {
         #[cfg(unix)]
         {
             if size > 0 {
                 if let Some(m) = Mapped::new(size, page) {
-                    return Region::Mapped(m);
+                    return Region::wrap(RegionKind::Mapped(m));
                 }
             }
         }
-        Region::sparse(size).unwrap_or_else(|| Region::Paged(Paged::new(size, page)))
+        Region::sparse(size)
+            .unwrap_or_else(|| Region::wrap(RegionKind::Paged(Paged::new(size, page))))
     }
 
     /// #1710: the lazy, lock-free two-level table [`Region::new`] falls back to without `mmap`,
     /// constructible directly so a unix host can test it. `None` when `size` exceeds what its
     /// top-level table spans ([`Sparse::MAX_SIZE`]).
     pub fn sparse(size: u64) -> Option<Region> {
-        Sparse::new(size).map(Region::Sparse)
+        Sparse::new(size).map(|s| Region::wrap(RegionKind::Sparse(s)))
     }
 
     /// Build a region over **caller-owned** memory `[base, base+size)` — real hardware atomics like
@@ -261,14 +375,14 @@ impl Region {
     /// this `Region` (and its clones across threads) for its whole lifetime, and be 8-aligned so a
     /// naturally-aligned 4/8-byte atomic at any in-bounds offset is a valid `AtomicU32`/`U64`.
     pub unsafe fn shared(base: *mut u8, size: u64) -> Region {
-        Region::Shared(Shared::new(base, size))
+        Region::wrap(RegionKind::Shared(Shared::new(base, size)))
     }
 
     /// The portable `Paged` backing, **forced**: the safe reference the other backings are fuzzed
     /// against, and a non-flat region a unix host can build to exercise the non-flat arm of a backing
     /// decision (e.g. the #816 fork-twin seam's tests).
     pub fn paged(size: u64, page: u64) -> Region {
-        Region::Paged(Paged::new(size, page))
+        Region::wrap(RegionKind::Paged(Paged::new(size, page)))
     }
 
     /// A region addressing `[0, size)` over an **owned, zero-initialized flat buffer** — flat-
@@ -278,7 +392,7 @@ impl Region {
     /// length (the run window size). `None` when `size` is 0 or the allocation fails, so callers
     /// fall back (`Region::new`) rather than abort.
     pub fn owned_zeroed(size: u64, page: u64) -> Option<Region> {
-        Owned::new(size, page).map(Region::Owned)
+        Owned::new(size, page).map(|o| Region::wrap(RegionKind::Owned(o)))
     }
 
     /// #1312: an owned flat buffer of `size` zero bytes that [`grow_to`](Region::grow_to) can
@@ -288,60 +402,60 @@ impl Region {
     /// was asked for, page-rounded, and no more, so a window's budget can pay for exactly its length.
     ///
     /// `None` when `size` is 0 or the allocation fails, so callers refuse rather than abort. See
-    /// [`Region::Growable`] for the single-owner contract the caller must meet — the base moves.
+    /// [`RegionKind::Growable`] for the single-owner contract the caller must meet — the base moves.
     pub fn growable(size: u64, page: u64) -> Option<Region> {
-        Growable::new(size, page).map(Region::Growable)
+        Growable::new(size, page).map(|g| Region::wrap(RegionKind::Growable(g)))
     }
 
     /// A proxied region over foreign backing `id` with `len` addressable bytes, reached through `ops`
     /// (#1284). `len` may later grow ([`Region::set_foreign_len`]); it never shrinks.
     pub fn foreign(id: u32, len: u64, ops: ForeignOps) -> Region {
-        Region::Foreign(Foreign {
+        Region::wrap(RegionKind::Foreign(Foreign {
             id,
             len: AtomicU64::new(len),
             ops,
-        })
+        }))
     }
 
     /// Record that a `Foreign` backing grew to `len` bytes (the embedder grew the foreign memory).
     /// A no-op on every other variant, and never shrinks.
     pub fn set_foreign_len(&self, len: u64) {
-        if let Region::Foreign(f) = self {
+        if let RegionKind::Foreign(f) = &self.kind {
             f.len.fetch_max(len, Ordering::AcqRel);
         }
     }
 
-    /// Whether this is a proxied [`Region::Foreign`].
+    /// Whether this is a proxied `Foreign` backing.
     pub fn is_foreign(&self) -> bool {
-        matches!(self, Region::Foreign(_))
+        matches!(self.kind, RegionKind::Foreign(_))
     }
 
-    /// The embedder's id of a [`Region::Foreign`] backing, the memory its accesses reach: `None` for
+    /// The embedder's id of a `Foreign` backing, the memory its accesses reach: `None` for
     /// every other variant.
     pub fn foreign_id(&self) -> Option<u32> {
-        match self {
-            Region::Foreign(f) => Some(f.id),
+        match &self.kind {
+            RegionKind::Foreign(f) => Some(f.id),
             _ => None,
         }
     }
 
     /// Whether [`grow_to`](Region::grow_to) can actually **extend** this backing past its current
-    /// length — the two growable variants ([`Region::Foreign`]'s embedder memory, and the
-    /// relocatable [`Region::Growable`]). Every other variant is fixed-size, where `grow_to` only
-    /// reports whether the length already fits. The `map`-commit path keys on this to decide whether
-    /// a commit past the backing is a request to grow or a fail-closed refusal.
+    /// length — the two growable variants (`Foreign`'s embedder memory, and the relocatable
+    /// `Growable`). Every other variant is fixed-size, where `grow_to` only reports whether the
+    /// length already fits. The `map`-commit path keys on this to decide whether a commit past the
+    /// backing is a request to grow or a fail-closed refusal.
     pub fn can_grow(&self) -> bool {
-        matches!(self, Region::Foreign(_) | Region::Growable(_))
+        matches!(self.kind, RegionKind::Foreign(_) | RegionKind::Growable(_))
     }
 
     /// Make at least `len` bytes addressable. A `Foreign` region asks its embedder to grow the foreign
     /// memory ([`ForeignOps::grow`]) and records the new length; a `Growable` region reallocates its
-    /// own buffer (**the base may move** — see [`Region::Growable`]); every other variant is
-    /// fixed-size, so this is simply whether `len` already fits. `false` = the backing cannot cover
-    /// `len` — the caller fails closed rather than run over a backing shorter than its window (#1191).
+    /// own buffer (**the base may move**); every other variant is fixed-size, so this is simply
+    /// whether `len` already fits. `false` = the backing cannot cover `len` — the caller fails closed
+    /// rather than run over a backing shorter than its window (#1191).
     pub fn grow_to(&self, len: u64) -> bool {
-        match self {
-            Region::Foreign(f) => {
+        match &self.kind {
+            RegionKind::Foreign(f) => {
                 if len <= f.len.load(Ordering::Acquire) {
                     return true;
                 }
@@ -351,8 +465,93 @@ impl Region {
                 }
                 ok
             }
-            Region::Growable(g) => g.grow(len),
+            RegionKind::Growable(g) => {
+                let ok = g.grow(len);
+                if ok {
+                    if let Some(bm) = self.dirty.get() {
+                        let cap_bytes =
+                            (bm.words.len() as u64).saturating_mul(64 * DIRTY_PAGE_SIZE);
+                        if len > cap_bytes {
+                            bm.overflow.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                ok
+            }
             _ => len <= self.len(),
+        }
+    }
+
+    /// Arm opt-in lock-free 4 KiB dirty-page tracking (`#1459` / `#3317`) on this region.
+    ///
+    /// Returns `true` when tracking is armed. Returns `false` for `Foreign` backings (which can
+    /// receive out-of-band writes from browser wasm-JIT); callers that write through
+    /// [`Region::raw_base`] directly must either leave tracking unarmed or call
+    /// [`Region::mark_all_dirty`] afterwards.
+    ///
+    /// Completely inert to guest observation (`INVARIANTS.md` #9b): never changes page protections,
+    /// `map_info`, `scalar_extent`, or memory contents.
+    pub fn enable_dirty_tracking(&self) -> bool {
+        if matches!(self.kind, RegionKind::Foreign(_)) {
+            return false;
+        }
+        let len = self.len();
+        self.dirty.get_or_init(|| DirtyBitmap::new(len));
+        self.dirty_armed.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether lock-free 4 KiB dirty-page tracking is currently armed on this region.
+    #[inline]
+    pub fn is_dirty_tracking_enabled(&self) -> bool {
+        self.dirty_armed.load(Ordering::Acquire)
+    }
+
+    /// Atomically drain the sorted list of 4 KiB page indices dirtied since the last
+    /// `take_dirty_pages` or [`Region::clear_dirty_pages`] within `[0, max_bytes)`.
+    ///
+    /// Returns `None` if dirty tracking is not armed, or if writes/growth overflowed the bitmap's
+    /// tracked span (signaling the caller to fall back cleanly to a full compare-by-page pass).
+    pub fn take_dirty_pages(&self, max_bytes: u64) -> Option<Vec<u64>> {
+        if !self.dirty_armed.load(Ordering::Acquire) {
+            return None;
+        }
+        let bm = self.dirty.get()?;
+        let cap_bytes = (bm.words.len() as u64).saturating_mul(64 * DIRTY_PAGE_SIZE);
+        if max_bytes > cap_bytes {
+            bm.clear();
+            return None;
+        }
+        bm.take_pages(max_bytes)
+    }
+
+    /// Clear all recorded dirty-page bits (including any overflow flag).
+    pub fn clear_dirty_pages(&self) {
+        if let Some(bm) = self.dirty.get() {
+            bm.clear();
+        }
+    }
+
+    /// Mark the entire region dirty so the next [`Region::take_dirty_pages`] returns `None` and
+    /// triggers a full compare-by-page resync.
+    pub fn mark_all_dirty(&self) {
+        if let Some(bm) = self.dirty.get() {
+            bm.overflow.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_dirty_range(&self, off: u64, len: u64) {
+        if self.dirty_armed.load(Ordering::Relaxed) {
+            self.mark_dirty_range_slow(off, len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_dirty_range_slow(&self, off: u64, len: u64) {
+        if let Some(bm) = self.dirty.get() {
+            bm.mark_range(off, len);
         }
     }
 
@@ -362,15 +561,15 @@ impl Region {
     /// `Mapped`/`Shared` duplication to keep in step.
     #[inline(always)]
     fn backing(&self) -> Backing<'_> {
-        match self {
+        match &self.kind {
             #[cfg(unix)]
-            Region::Mapped(m) => Backing::Raw(m.raw),
-            Region::Shared(s) => Backing::Raw(*s),
-            Region::Owned(o) => Backing::Raw(o.raw),
-            Region::Growable(g) => Backing::Raw(g.snapshot()),
-            Region::Sparse(p) => Backing::Sparse(p),
-            Region::Paged(p) => Backing::Paged(p),
-            Region::Foreign(f) => Backing::Foreign(f),
+            RegionKind::Mapped(m) => Backing::Raw(m.raw),
+            RegionKind::Shared(s) => Backing::Raw(*s),
+            RegionKind::Owned(o) => Backing::Raw(o.raw),
+            RegionKind::Growable(g) => Backing::Raw(g.snapshot()),
+            RegionKind::Sparse(p) => Backing::Sparse(p),
+            RegionKind::Paged(p) => Backing::Paged(p),
+            RegionKind::Foreign(f) => Backing::Foreign(f),
         }
     }
 
@@ -382,6 +581,16 @@ impl Region {
             Backing::Raw(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// Flat raw body for a write: returns `None` when dirty tracking is armed so writes go through
+    /// [`Region::write_word_other`] and mark their 4 KiB dirty bit. Unarmed regions stay inline.
+    #[inline(always)]
+    fn flat_for_write(&self) -> Option<Shared> {
+        if self.dirty_armed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.flat()
     }
 
     /// The addressable length `[0, size)`.
@@ -397,7 +606,7 @@ impl Region {
     /// Reading or writing through the returned pointer is subject to the same safety contract as
     /// the region's construction; bounds are the caller's to keep.
     ///
-    /// #1312: on a [`Region::Growable`] the address is only valid until the next
+    /// #1312: on a `Growable` region the address is only valid until the next
     /// [`grow_to`](Region::grow_to) — re-read it after any operation that may have committed
     /// memory (the browser drivers re-read per event and after every cross-tier bounce).
     pub fn raw_base(&self) -> Option<*mut u8> {
@@ -447,6 +656,7 @@ impl Region {
             Backing::Sparse(p) => p.set_byte(off, b),
             Backing::Foreign(f) => f.set_word(off, 1, b as u64),
         }
+        self.mark_dirty_range(off, 1);
     }
 
     /// Reset `[off, off+len)` to zero (the `map`/`unmap` "fresh page" semantics). Range is clamped
@@ -458,8 +668,9 @@ impl Region {
         if len == 0 {
             return;
         }
+        self.mark_dirty_range(off, len);
         #[cfg(unix)]
-        if let Region::Mapped(m) = self {
+        if let RegionKind::Mapped(m) = &self.kind {
             return m.zero(off, len);
         }
         match self.backing() {
@@ -485,6 +696,7 @@ impl Region {
             Backing::Sparse(p) => p.fill(off, len, b),
             Backing::Foreign(f) => (f.ops.fill)(f.id, off, len, b),
         }
+        self.mark_dirty_range(off, len);
     }
 
     /// Copy `len` bytes `src`→`dst` within the region — the bulk `memory.copy`/`memory.move` primitive.
@@ -503,6 +715,7 @@ impl Region {
             Backing::Sparse(p) => p.copy_within(dst, src, len),
             Backing::Foreign(f) => (f.ops.copy_within)(f.id, dst, src, len),
         }
+        self.mark_dirty_range(dst, len);
     }
 
     /// Copy `[off, off+out.len())` into `out` (zero past the touched extent / region end). Used for
@@ -541,18 +754,20 @@ impl Region {
     /// dropped (the caller confined `[off, off+len) ⊆ [0, size)`). Bulk/non-atomic: same
     /// single-threaded contract as [`Region::fill`].
     pub fn write_from(&self, off: u64, data: &[u8]) {
+        let n = clamp_len(off, data.len() as u64, self.len());
+        if n == 0 {
+            return;
+        }
         match self.backing() {
             Backing::Raw(s) => s.write_from(off, data),
             Backing::Paged(p) => p.write_from(off, data),
             Backing::Sparse(p) => p.write_from(off, data),
             Backing::Foreign(f) => {
-                let n = clamp_len(off, data.len() as u64, self.len()) as usize;
-                if n != 0 {
-                    // SAFETY: `data` holds at least `n` readable bytes.
-                    unsafe { (f.ops.write)(f.id, off, data.as_ptr(), n) };
-                }
+                // SAFETY: `data` holds at least `n` readable bytes.
+                unsafe { (f.ops.write)(f.id, off, data.as_ptr(), n as usize) };
             }
         }
+        self.mark_dirty_range(off, n);
     }
 
     /// The backing, when `[off, off+width)` lies inside the region: the one bound every byte, word
@@ -607,14 +822,14 @@ impl Region {
     /// Inlined like [`Region::read_word`] (#2486).
     #[inline(always)]
     pub fn write_word(&self, off: u64, width: u32, val: u64) {
-        match self.flat() {
+        match self.flat_for_write() {
             Some(s) if s.holds(off, width) => s.write_word(off, width, val),
             Some(_) => {}
             None => self.write_word_other(off, width, val),
         }
     }
 
-    /// [`Region::write_word`] off a flat backing.
+    /// [`Region::write_word`] off a flat backing or with dirty-page tracking armed.
     #[inline(never)]
     fn write_word_other(&self, off: u64, width: u32, val: u64) {
         let Some(backing) = self.backing_for(off, width) else {
@@ -626,6 +841,7 @@ impl Region {
             Backing::Sparse(p) => p.write_word(off, width, val),
             Backing::Foreign(f) => f.set_word(off, width, val),
         }
+        self.mark_dirty_range(off, width as u64);
     }
 
     /// `width`-byte (4 or 8) sequentially-consistent atomic load (§12). The caller guarantees
@@ -655,6 +871,7 @@ impl Region {
                 (f.ops.atomic)(f.id, FOREIGN_ATOMIC_STORE, off, width, val, 0);
             }
         }
+        self.mark_dirty_range(off, width as u64);
     }
 
     /// `width`-byte seq-cst read-modify-write; returns the **old** value.
@@ -662,12 +879,14 @@ impl Region {
         let Some(backing) = self.backing_for(off, width) else {
             return 0;
         };
-        match backing {
+        let old = match backing {
             Backing::Raw(s) => s.atomic_rmw(off, width, op, val),
             Backing::Paged(p) => p.atomic_rmw(off, width, op, val),
             Backing::Sparse(p) => p.atomic_rmw(off, width, op, val),
             Backing::Foreign(f) => (f.ops.atomic)(f.id, op.code(), off, width, val, 0),
-        }
+        };
+        self.mark_dirty_range(off, width as u64);
+        old
     }
 
     /// `width`-byte seq-cst compare-exchange: store `replacement` iff the current value equals
@@ -676,7 +895,7 @@ impl Region {
         let Some(backing) = self.backing_for(off, width) else {
             return 0;
         };
-        match backing {
+        let old = match backing {
             Backing::Raw(s) => s.atomic_cmpxchg(off, width, expected, replacement),
             Backing::Paged(p) => p.atomic_cmpxchg(off, width, expected, replacement),
             Backing::Sparse(p) => p.atomic_cmpxchg(off, width, expected, replacement),
@@ -688,7 +907,9 @@ impl Region {
                 expected,
                 replacement,
             ),
-        }
+        };
+        self.mark_dirty_range(off, width as u64);
+        old
     }
 }
 
@@ -2014,7 +2235,7 @@ mod tests {
 
     fn each_region(size: u64, page: u64, mut f: impl FnMut(Region)) {
         f(Region::new(size, page)); // platform default (mmap on unix)
-        f(Region::Paged(Paged::new(size, page))); // force the portable path
+        f(Region::paged(size, page)); // force the portable path
         f(Region::owned_zeroed(size, page).expect("test sizes allocate")); // the owned flat buffer
     }
 
@@ -2285,7 +2506,7 @@ mod tests {
         let a = unsafe { Region::shared(base, size) };
         fuzz_against(
             &a,
-            &Region::Paged(Paged::new(size, page)),
+            &Region::paged(size, page),
             size,
             page,
             0x9e37_79b9_7f4a_7c15,
@@ -2305,12 +2526,12 @@ mod tests {
         let (size, page) = (3 * 4096, 4096);
         let a = Region::new(size, page);
         assert!(
-            matches!(a, Region::Mapped(_)),
+            matches!(a.kind, RegionKind::Mapped(_)),
             "unix Region::new is the mmap backing"
         );
         fuzz_against(
             &a,
-            &Region::Paged(Paged::new(size, page)),
+            &Region::paged(size, page),
             size,
             page,
             0x2267_0d0e_5a11_d0e5,
@@ -2328,7 +2549,7 @@ mod tests {
         // SAFETY: `sysconf` has no preconditions.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
         let r = Region::new(64 * page, page);
-        let Region::Mapped(m) = &r else {
+        let RegionKind::Mapped(m) = &r.kind else {
             panic!("unix Region::new is the mmap backing")
         };
         let base = m.raw.base_ptr();
@@ -2379,7 +2600,7 @@ mod tests {
         // SAFETY: `sysconf` has no preconditions.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
         let r = Region::new(16 * page, page);
-        let Region::Mapped(m) = &r else {
+        let RegionKind::Mapped(m) = &r.kind else {
             panic!("unix Region::new is the mmap backing")
         };
         for at in [on_stack, m.raw.base_ptr() as u64] {
@@ -2718,8 +2939,8 @@ mod sparse_tests {
     }
 
     fn segments(r: &Region) -> usize {
-        match r {
-            Region::Sparse(s) => s.segments(),
+        match &r.kind {
+            RegionKind::Sparse(s) => s.segments(),
             _ => unreachable!("a Sparse region"),
         }
     }
@@ -2907,5 +3128,64 @@ mod backing_bound_tests {
             &canary[..],
             "the bytes behind the backing are untouched"
         );
+    }
+
+    #[test]
+    fn dirty_page_tracking_records_every_write_op_and_respects_clear_and_grow_overflow() {
+        let page = 4096u64;
+        for r in [
+            Region::new(32 * page, page),
+            Region::sparse(32 * page).unwrap(),
+            Region::paged(32 * page, page),
+            Region::owned_zeroed(32 * page, page).unwrap(),
+        ] {
+            assert!(!r.is_dirty_tracking_enabled());
+            assert_eq!(r.take_dirty_pages(32 * page), None);
+            assert!(r.enable_dirty_tracking());
+            assert!(r.is_dirty_tracking_enabled());
+            assert_eq!(r.take_dirty_pages(32 * page), Some(vec![]));
+
+            // Reads must never dirty any page.
+            let _ = r.byte(0);
+            let _ = r.read_word(4096, 8);
+            let _ = r.atomic_load(8192, 8);
+            assert_eq!(r.take_dirty_pages(32 * page), Some(vec![]));
+
+            // Every write primitive marks exact 4 KiB pages (including cross-page straddles).
+            r.set_byte(10, 1); // page 0
+            r.write_word(2 * page - 2, 4, 0x1122_3344); // straddles pages 1 and 2
+            r.write_from(4 * page + 4090, &[9u8; 16]); // straddles pages 4 and 5
+            r.fill(7 * page + 100, 2 * page, 0x55); // pages 7, 8, 9
+            r.copy_within(12 * page + 4000, 7 * page, 200); // pages 12 and 13
+            r.zero(15 * page + 10, page); // pages 15 and 16
+            r.atomic_store(20 * page, 8, 42); // page 20
+            let _ = r.atomic_rmw(22 * page + 8, 4, RmwOp::Add, 1); // page 22
+            let _ = r.atomic_cmpxchg(24 * page, 8, 0, 7); // page 24
+
+            assert_eq!(
+                r.take_dirty_pages(32 * page),
+                Some(vec![0, 1, 2, 4, 5, 7, 8, 9, 12, 13, 15, 16, 20, 22, 24])
+            );
+            // Taking clears the bitmap cleanly.
+            assert_eq!(r.take_dirty_pages(32 * page), Some(vec![]));
+
+            // `mark_all_dirty` forces a `None` fallback once, then resumes tracking cleanly.
+            r.mark_all_dirty();
+            assert_eq!(r.take_dirty_pages(32 * page), None);
+            r.set_byte(3 * page, 7);
+            assert_eq!(r.take_dirty_pages(32 * page), Some(vec![3]));
+
+            // `clear_dirty_pages` resets any pending bits.
+            r.set_byte(6 * page, 8);
+            r.clear_dirty_pages();
+            assert_eq!(r.take_dirty_pages(32 * page), Some(vec![]));
+        }
+
+        // Growable region growing past its initial bitmap capacity overflows cleanly to `None`.
+        let g = Region::growable(4 * page, page).unwrap();
+        assert!(g.enable_dirty_tracking());
+        assert!(g.grow_to(128 * page));
+        g.set_byte(100 * page, 0xAB);
+        assert_eq!(g.take_dirty_pages(128 * page), None);
     }
 }

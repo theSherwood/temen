@@ -926,7 +926,7 @@ fn the_ring_honours_a_byte_budget_under_the_count() {
 #[test]
 fn rungs_hold_only_the_pages_the_guest_changed() {
     let mut r = OnrampReactor::open_fixture(LIFE);
-    let one = r.moment().expect("capturable").byte_len();
+    let one = r.moment().expect("capturable").mapped_bytes() as usize;
     let budget = one * 2 + one / 2;
     let mut t = ReactorTimeline::new(4, 16, budget);
     let recorded = record(&mut t, &mut r, 40);

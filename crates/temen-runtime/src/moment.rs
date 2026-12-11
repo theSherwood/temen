@@ -4,99 +4,62 @@
 //! Captures a reactor's window image (4 KiB page-deduped `Arc<[u8]>` + sparse protection map)
 //! alongside optional stream snapshots and named host-capability state blobs.
 
-use std::sync::Arc;
-
 use crate::mem::BytecodeMem;
+use crate::page_image::PageImage;
 use crate::std_caps::StdStreamSnapshot;
-
-/// Unit in which a [`Ladder`] shares unchanged window pages between adjacent rungs (`#1459`).
-const SHARED_PAGE: usize = temen_snapshot::PAGE;
 
 /// Why a run cannot be captured as a [`Moment`] right now (`#1460`, Invariant 9c: refuse, never
 /// fiction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     HostProc,
-    JitUnit,
-    Region,
-    WindowLayout,
     NoWindow,
-    Fiber,
-    Thread,
-    Durable,
-    Invoke,
-    ChildPowerbox,
 }
 
-/// A captured reactor **moment**: the window image (page-deduped 4 KiB slices + sparse protection
-/// map), optional `StdPowerbox` stream snapshot, and named host-capability state blobs.
+/// A captured reactor **moment**: the canonical 4 KiB [`PageImage`] (zero-elided, page-deduped
+/// `Arc<[u8]>` + protections + live §13 `SharedRegion` aliases), optional `StdPowerbox` stream
+/// snapshot, and named host-capability state blobs.
 #[derive(Clone)]
 pub struct Moment {
-    /// Mapped window prefix `[0, mapped_bytes)` split into `SHARED_PAGE`-byte chunks.
-    pages: Vec<Arc<[u8]>>,
-    mapped_bytes: u64,
-    /// Sparse protection overrides from `BytecodeMem::map_info()` (`0 = Ro, 1 = Rw, 2 = Unmapped`).
-    prots: Vec<(u64, u8)>,
+    image: PageImage,
     streams: Option<StdStreamSnapshot>,
     host_caps: Vec<(String, Vec<u8>)>,
 }
 
 impl Moment {
-    /// Capture `mem`'s live mapped window image, optional `streams`, and named `host_caps`.
-    /// Refuses with [`Refusal::Region`] if any page is aliased to a §13 `SharedRegion`.
+    /// Capture `mem`'s live mapped window image (including any §13 `SharedRegion` page aliases),
+    /// optional `streams`, and named `host_caps`.
     pub fn capture_mem(
         mem: &BytecodeMem,
         streams: Option<StdStreamSnapshot>,
         host_caps: Vec<(String, Vec<u8>)>,
     ) -> Result<Moment, Refusal> {
-        let (_page_size, _initial, _reserved, entries) = mem.map_info();
-        if entries.iter().any(|&(_, kind)| kind == 3) {
-            return Err(Refusal::Region);
-        }
-        let mapped_bytes = mem.mapped();
-        let region = mem.region();
-        let mut pages = Vec::with_capacity((mapped_bytes as usize).div_ceil(SHARED_PAGE));
-        let mut off = 0u64;
-        while off < mapped_bytes {
-            let len = (mapped_bytes - off).min(SHARED_PAGE as u64) as usize;
-            let mut buf = vec![0u8; len];
-            region.read_into(off, &mut buf);
-            pages.push(Arc::from(buf));
-            off += len as u64;
-        }
+        let image = PageImage::capture_bytecode_mem(mem, None);
         Ok(Moment {
-            pages,
-            mapped_bytes,
-            prots: entries,
+            image,
             streams,
             host_caps,
         })
     }
 
-    /// Restore this moment's window bytes and page protections into `mem`.
+    /// Restore this moment's window bytes, page protections, and §13 `SharedRegion` aliases into `mem`.
     pub fn restore_mem(&self, mem: &BytecodeMem) -> bool {
-        let old_mapped = mem.mapped();
-        if !mem.restore_page_map(self.mapped_bytes, &self.prots) {
-            return false;
-        }
-        let region = mem.region();
-        let mut off = 0u64;
-        for chunk in &self.pages {
-            region.write_from(off, chunk);
-            off += chunk.len() as u64;
-        }
-        if old_mapped > self.mapped_bytes {
-            let tail = old_mapped.min(region.len()) - self.mapped_bytes;
-            if tail > 0 {
-                region.zero(self.mapped_bytes, tail);
-            }
-        }
-        true
+        self.image.restore_bytecode_mem(mem)
     }
 
-    /// Captured window image length in bytes.
+    /// Canonical [`PageImage`] backing this moment.
+    pub fn page_image(&self) -> &PageImage {
+        &self.image
+    }
+
+    /// Standalone heap payload bytes held by this moment's [`PageImage`].
     pub fn byte_len(&self) -> usize {
-        self.pages.iter().map(|p| p.len()).sum()
+        self.image.held_bytes()
+    }
+
+    /// Mapped window byte extent `[0, mapped_bytes)` captured by this moment.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.image.mapped_bytes()
     }
 
     /// Optional captured stream snapshot.
@@ -112,27 +75,14 @@ impl Moment {
     /// Deduplicate unchanged pages against `below` (`#1459`).
     fn share_with(mut self, below: Option<&Moment>) -> Self {
         if let Some(b) = below {
-            for (i, page) in self.pages.iter_mut().enumerate() {
-                if let Some(prev) = b.pages.get(i) {
-                    if **prev == **page {
-                        *page = Arc::clone(prev);
-                    }
-                }
-            }
+            self.image.share_with(&b.image);
         }
         self
     }
 
     /// Bytes unique to `self` beyond pages pointer-shared with `below`.
     fn bytes_beyond(&self, below: Option<&Moment>) -> usize {
-        self.pages
-            .iter()
-            .enumerate()
-            .map(|(i, p)| match below.and_then(|b| b.pages.get(i)) {
-                Some(prev) if Arc::ptr_eq(prev, p) => 0,
-                _ => p.len(),
-            })
-            .sum()
+        self.image.unique_bytes_beyond(below.map(|b| &b.image))
     }
 }
 

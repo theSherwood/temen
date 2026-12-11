@@ -3936,6 +3936,12 @@ impl DomainWorld {
         Arc::clone(&self.image.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// The domain's live [`BytecodeMem`] window, if running on `Engine::Bytecode` with memory.
+    #[inline]
+    pub fn bytecode_mem(&self) -> Option<Arc<BytecodeMem>> {
+        self.image().bytecode_mem.clone()
+    }
+
     #[inline]
     pub(crate) fn engine(&self) -> Engine {
         self.image().engine.clone()

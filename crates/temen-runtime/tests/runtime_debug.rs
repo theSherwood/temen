@@ -927,3 +927,154 @@ block 0 (vsp: i64, varg: i64) {
     let interleaved = vec![0, 0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2];
     assert_eq!(run_with_plan(interleaved), 1);
 }
+
+#[test]
+fn debug_checkpoint_ladder_page_dedup_and_budget_eviction() {
+    // 1 MiB window (`memory 20`) with a loop touching 1 page at offset 16384 plus an untouchable
+    // baseline page at offset 32768 (written once before the loop so it stays shared across every
+    // checkpoint via Arc<[u8]>).
+    let m = parse(
+        r#"
+memory 20
+func (i64) -> (i64) {
+block 0 (n: i64) {
+  vbase = i64.const 32768
+  vseed = i64.const 123456789
+  i64.store vbase vseed
+  v0 = i64.const 0
+  br 1 (v0, n)
+}
+block 1 (i: i64, n: i64) {
+  vaddr = i64.const 16384
+  i64.store vaddr i
+  v1 = i64.const 1
+  vn = i64.add i v1
+  vlt = i64.lt_s vn n
+  br_if vlt 1 (vn, n) 2 (vn)
+}
+block 2 (res: i64) {
+  return res
+}
+}
+"#,
+    );
+
+    // Forward-only session must NOT arm dirty tracking or take checkpoints.
+    let fwd = RuntimeDebugSession::new_forward_only(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[10],
+        RunConfig::default(),
+    )
+    .expect("fwd sess");
+    assert_eq!(fwd.checkpoint_count(), 0);
+    assert!(
+        !fwd.root_world()
+            .bytecode_mem()
+            .expect("bmem")
+            .is_dirty_tracking_enabled(),
+        "forward-only debug session should leave dirty tracking unarmed"
+    );
+
+    // Full time-travel session arms dirty tracking and deduplicates unchanged pages across checkpoints.
+    let mut dbg = RuntimeDebugSession::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[3000],
+        RunConfig::default(),
+    )
+    .expect("dbg sess");
+    assert!(
+        dbg.root_world()
+            .bytecode_mem()
+            .expect("bmem")
+            .is_dirty_tracking_enabled(),
+        "time-travel debug session must arm dirty tracking on root domain"
+    );
+    assert_eq!(
+        dbg.run_until_stop(),
+        DebugStop::Exited(ContextExit::Returned(vec![3000]))
+    );
+    let cps = dbg.checkpoint_count();
+    let held = dbg.checkpoint_held_bytes();
+    assert!(
+        cps >= 12,
+        "expected >= 12 checkpoints across 3000-iteration loop, got {cps}"
+    );
+    // Each checkpoint only mutates ONE 4 KiB page (16384); page 32768 is Arc-shared and the
+    // remaining ~254 pages of the 1 MiB window are zero-elided! Without PageImage dedup, 12+
+    // checkpoints of a 1 MiB window would hold >= 12 MiB; with PageImage, < 128 KiB total.
+    assert!(
+        held > 0 && held < 128 * 1024,
+        "expected {cps} checkpoints over 1 MiB window to hold < 128 KiB, got {held} bytes"
+    );
+
+    // Sample a mid-run turn before eviction, then apply a tight byte budget that forces eviction
+    // while keeping checkpoint 0 pinned, and verify seek still reproduces the exact same memory!
+    let target_turn = 5500u64;
+    assert_eq!(dbg.seek(target_turn), DebugStop::Step);
+    let expected_val = i64::from_le_bytes(
+        dbg.read_window(16384, 8)
+            .expect("read 16384")
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let expected_seed = i64::from_le_bytes(
+        dbg.read_window(32768, 8)
+            .expect("read 32768")
+            .try_into()
+            .expect("8 bytes"),
+    );
+    assert_eq!(expected_seed, 123456789);
+    assert!(expected_val > 0);
+
+    // Return to end and enforce a tight 16 KiB checkpoint budget (only ~3-4 unique pages fit).
+    assert_eq!(
+        dbg.run_until_stop(),
+        DebugStop::Exited(ContextExit::Returned(vec![3000]))
+    );
+    dbg.set_checkpoint_budget(16 * 1024);
+    assert!(
+        dbg.checkpoint_held_bytes() <= 16 * 1024,
+        "checkpoint budget must bound held bytes: {}",
+        dbg.checkpoint_held_bytes()
+    );
+    assert!(
+        dbg.checkpoint_count() < cps,
+        "tight budget must evict intermediate checkpoints: {} vs {cps}",
+        dbg.checkpoint_count()
+    );
+    assert!(
+        dbg.checkpoint_count() >= 1,
+        "checkpoint 0 must stay pinned under eviction"
+    );
+
+    // Seeking to target_turn and turn 0 must still work accurately after eviction!
+    assert_eq!(dbg.seek(target_turn), DebugStop::Step);
+    let got_val = i64::from_le_bytes(
+        dbg.read_window(16384, 8)
+            .expect("read 16384 after eviction")
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let got_seed = i64::from_le_bytes(
+        dbg.read_window(32768, 8)
+            .expect("read 32768 after eviction")
+            .try_into()
+            .expect("8 bytes"),
+    );
+    assert_eq!(got_val, expected_val);
+    assert_eq!(got_seed, 123456789);
+
+    assert_eq!(dbg.seek(0), DebugStop::Step);
+    let at_zero = i64::from_le_bytes(
+        dbg.read_window(32768, 8)
+            .expect("read 32768 at turn 0")
+            .try_into()
+            .expect("8 bytes"),
+    );
+    assert_eq!(
+        at_zero, 0,
+        "turn 0 pin must restore pristine initial memory"
+    );
+}
