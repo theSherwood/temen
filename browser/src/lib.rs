@@ -1807,6 +1807,15 @@ pub extern "C" fn temen_x2_program_len(module: u32) -> usize {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_leaf_len(module: u32) -> usize {
+    let is_leaf = X2_CALL.with(|c| {
+        c.get().is_none_or(|p| {
+            // SAFETY: `p` is the live `EmittedCall` installed by `x2_run` on this thread.
+            unsafe { (*p).is_leaf }
+        })
+    });
+    if !is_leaf {
+        return 0;
+    }
     x2_emit_len(&X2_LEAVES, module)
 }
 

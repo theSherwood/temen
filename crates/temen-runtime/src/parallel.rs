@@ -277,6 +277,9 @@ pub struct EmittedCall<'a> {
     pub mapped: u64,
     pub end: &'a AtomicU64,
     pub memory: Option<u32>,
+    /// True when this call enters a whole-process leaf emit (`TierUpConfig::leaf`), false for a
+    /// region emit (`TierUpConfig::root`/`modules`) or §22 unit.
+    pub is_leaf: bool,
     /// Execution context slot within a foreign window's header (`0` for root/single-context,
     /// `1..child_window_contexts` for spawned detached child threads, `#2443`).
     pub context_slot: u32,
@@ -313,6 +316,7 @@ impl<'a> EmittedCall<'a> {
         tls: i64,
         fuel: &'a mut FuelCell,
         paged: bool,
+        is_leaf: bool,
         spill: &'a mut Vec<u64>,
     ) -> Self {
         let img = world.image();
@@ -342,6 +346,7 @@ impl<'a> EmittedCall<'a> {
             mapped,
             end: world.domain.poll_word(),
             memory,
+            is_leaf,
             context_slot,
             results: Vec::new(),
             work: 0,

@@ -1245,8 +1245,11 @@ block 2 (vpid: i64) {
     assert_eq!(coop_out.exit, ContextExit::Trapped(Trap::Exit(0)));
     assert_eq!(coop_posix.stdout(), b"hi-x2\ndone\n");
 
-    // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf emitter.
+    // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf & module emitters
+    //    with `module_digest` pre-set on root (pinning that `execve` computes a fresh digest and
+    //    assigns a distinct `mod_id` instead of colliding with root `mod_id = 0`, #2376).
     let (mut par_cfg, par_posix) = build_posix_cfg(&parent_m, &child_eng);
+    par_cfg.module_digest = Some(temen_runtime::module_digest(&parent_m));
     let child_wins = Arc::new(AtomicUsize::new(0));
     let cw_cb = Arc::clone(&child_wins);
     let page = temen_mem::host_page_size();
@@ -1259,18 +1262,36 @@ block 2 (vpid: i64) {
     ));
     let leaf_hits = Arc::new(AtomicUsize::new(0));
     let lh_cb = Arc::clone(&leaf_hits);
+    let leaf_mod_ids = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let lm_cb = Arc::clone(&leaf_mod_ids);
     par_cfg.parallel_tier = Some(ParallelTier {
         config: TierUpConfig {
             root_fallback: None,
             root: ProgramEmit::default(),
             leaf: Some(Arc::new(|_| true)),
-            modules: None,
+            modules: Some(Arc::new(|o| {
+                let (_, emit) =
+                    temen_wasm_jit::compile_module_tierup_live(o.image, true, None, true).ok()?;
+                emit.contains(&true).then(|| ProgramEmit {
+                    eligible: emit.into(),
+                    page_checked: false,
+                    hot: temen_runtime::Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
         },
         spill_words: 0,
         run: Arc::new(move |call| {
-            lh_cb.fetch_add(1, Ordering::Relaxed);
+            if call.is_leaf {
+                lh_cb.fetch_add(1, Ordering::Relaxed);
+            }
             match call.target {
-                temen_runtime::EmittedTarget::Region { func, .. } => {
+                temen_runtime::EmittedTarget::Region { module, func } => {
+                    if call.is_leaf {
+                        lm_cb.lock().unwrap().push(module);
+                    }
                     let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
                     io[..call.argv.len()].copy_from_slice(call.argv);
                     let n = call.bounce(func, &mut io, 0)?;
@@ -1304,6 +1325,11 @@ block 2 (vpid: i64) {
     assert!(
         leaf_hits.load(Ordering::Relaxed) >= 1,
         "exec'd POSIX leaf process must tier up on ParallelTier"
+    );
+    let mods = leaf_mod_ids.lock().unwrap();
+    assert!(
+        mods.iter().all(|&id| id != 0),
+        "exec'd POSIX leaf must receive a distinct non-root module id (got {mods:?})"
     );
 }
 

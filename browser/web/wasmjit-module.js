@@ -154,7 +154,9 @@ export async function nimCompileRunParallel(eng, run, toolchain, source, { signa
   try {
     r = await run(null, { nim: { token: inst.token, files, argv, cwd }, tierup: true, signal });
   } catch (e) {
-    if (String(e?.message || '').includes('temen_par_powerbox_nim')) installed.delete(ex);
+    // A failed or aborted parallel run may not have saved `TOOLCHAIN.dir`; force the next build
+    // to re-seed the toolchain files cleanly.
+    installed.delete(ex);
     throw e;
   }
   const dec = new TextDecoder();

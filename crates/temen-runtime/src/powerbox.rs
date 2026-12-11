@@ -902,9 +902,7 @@ impl Runtime {
             Engine::Cranelift(_) => return None,
         };
         let m = code.source_module.clone()?;
-        let digest = world
-            .module_digest
-            .unwrap_or_else(|| crate::durable::module_digest(&m));
+        let digest = world.current_module_digest(&m);
         let mut tbl = self
             .parallel_programs
             .lock()

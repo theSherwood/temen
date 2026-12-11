@@ -1202,3 +1202,55 @@ fn an_indirect_caller_is_gated_only_when_the_module_has_an_unserviceable_op() {
          stands: {widened_clean:?}"
     );
 }
+
+/// #2376 — `fork`/`execve`/`setjmp`/`longjmp`/`self.exec_module`/`self.clone_caller` rewrite the
+/// call stack or process image beneath a cross-tier bounce, so `bounce_serviceable` must refuse
+/// them and cascade their callers off even when `host.parks = true`, while keeping pure siblings
+/// emitted.
+#[test]
+fn bounce_serviceable_refuses_stack_and_image_rewriters() {
+    let src = r#"
+memory 16
+import 0 "__px_fork" (i64) -> (i64)
+import 1 "__px_execve" (i64, i64, i64) -> (i64)
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vr = call 1 (v0)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vr = call.import 0 (v0)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vz = i64.const 0
+  vr = call.import 1 (v0, vz, vz)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vk = i64.const 7
+  vr = i64.add v0 vk
+  return vr
+}
+}
+"#;
+    let mut m = build(src);
+    temen_wasm_jit::outline_cap_calls(&mut m);
+    let (_, emitted) = temen_wasm_jit::compile_module_tierup_live(&m, false, None, true)
+        .expect("tierup_live emit");
+    assert!(
+        !emitted[0] && !emitted[1] && !emitted[2],
+        "fork/execve callers must cascade off even with parks=true: {emitted:?}"
+    );
+    assert!(
+        emitted[3],
+        "pure sibling function must still emit: {emitted:?}"
+    );
+}

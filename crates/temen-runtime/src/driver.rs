@@ -4380,10 +4380,22 @@ impl DomainWorld {
     }
 
     /// Current image replacement epoch (bumped on `replace_image`).
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     #[inline]
     pub(crate) fn image_epoch(&self) -> u64 {
         self.image_epoch.load(Ordering::Acquire)
+    }
+
+    /// Module digest of the domain's **currently running** image: uses the precomputed
+    /// `self.module_digest` fast path only while `image_epoch() == 0`, and hashes `m` after any
+    /// `execve` / `self.exec_module` image replacement so exec'd binaries never collide with their
+    /// pre-exec program ID (`#2376`).
+    pub(crate) fn current_module_digest(&self, m: &temen_ir::Module) -> [u8; 32] {
+        if self.image_epoch() == 0 {
+            if let Some(d) = self.module_digest {
+                return d;
+            }
+        }
+        crate::durable::module_digest(m)
     }
 
     /// Snapshot `(image_epoch, kernel_mem)` atomically under `image.read()` so `CraneliftBridge`
@@ -7245,6 +7257,7 @@ fn step_carrier_once_inner(
                                     entry_args: vec![arg0, arg1],
                                     paged: emit.page_checked,
                                     parks: false,
+                                    is_leaf: false,
                                 });
                             }
                             child_exec.set_tierup(module, emit);
@@ -8352,6 +8365,7 @@ fn attach_parallel_tierup(
                     entry_args: entry_args.clone(),
                     paged: leaf.paged,
                     parks: leaf.parks,
+                    is_leaf: true,
                 });
             }
         }
@@ -8387,6 +8401,7 @@ fn attach_parallel_tierup(
                         entry_args,
                         paged: emit.page_checked,
                         parks: false,
+                        is_leaf: false,
                     });
                     world.set_parallel_tier_info(mod_id, emit.clone());
                     exec.set_tierup(mod_id, emit);
@@ -8564,10 +8579,16 @@ pub(crate) fn run_parallel_bounce(
         durable_slot,
         foreign_ctx_slot: context_slot,
     };
+    let start_epoch = world.image_epoch();
     let exit = drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None);
     *tls = bounce_task.tls;
     match exit {
         ContextExit::Returned(vals) => {
+            if world.image_epoch() != start_epoch {
+                // Image was replaced (`execve` / `self.exec_module`) inside the bounce and the
+                // replacement program completed; never return into the defunct pre-exec caller.
+                return Err(Trap::Exit(0));
+            }
             if vals.len() > io.len() {
                 return Err(Trap::CapFault);
             }
@@ -8687,6 +8708,7 @@ fn drive_parallel_loop(
                     task.tls,
                     fuel,
                     leaf.paged,
+                    leaf.is_leaf,
                     spill,
                 );
                 let res = (tier.run)(&mut call);
@@ -9022,6 +9044,7 @@ fn drive_parallel_loop(
                     break ContextExit::Trapped(Trap::Malformed);
                 };
                 let paged = task.exec.tierup_page_checked();
+                let start_epoch = world.image_epoch();
                 let mut call = crate::parallel::EmittedCall::new(
                     crate::parallel::EmittedTarget::Region { module, func },
                     &argv,
@@ -9035,6 +9058,7 @@ fn drive_parallel_loop(
                     task.tls,
                     fuel,
                     paged,
+                    false,
                     spill,
                 );
                 let res = (tier.run)(&mut call);
@@ -9044,6 +9068,14 @@ fn drive_parallel_loop(
                 }
                 match res {
                     Ok(()) => {
+                        if world.image_epoch() != start_epoch {
+                            let exit = world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Exited(0));
+                            world.ctl.end(exit.clone());
+                            break exit;
+                        }
                         task.exec.deliver_results(&call.results);
                         task.exec.emitted_returned(module, func, call.work);
                     }
@@ -9093,6 +9125,7 @@ fn drive_parallel_loop(
                     task.tls,
                     fuel,
                     paged,
+                    false,
                     spill,
                 );
                 let res = (tier.run)(&mut call);
@@ -9144,6 +9177,7 @@ struct PendingLeaf {
     entry_args: Vec<i64>,
     paged: bool,
     parks: bool,
+    is_leaf: bool,
 }
 
 enum TierUpDst {
@@ -12730,9 +12764,7 @@ impl CoopPump {
     ) -> Option<(u32, [u8; 32], Arc<temen_ir::Module>)> {
         let img = world.image();
         let m = img.code().source_module.clone()?;
-        let digest = world
-            .module_digest
-            .unwrap_or_else(|| crate::durable::module_digest(&m));
+        let digest = world.current_module_digest(&m);
         if is_root {
             if self.programs.is_empty() {
                 self.programs.push(ProgramSlot {
@@ -12799,6 +12831,7 @@ impl CoopPump {
                     entry_args,
                     paged: leaf.paged,
                     parks: leaf.parks,
+                    is_leaf: true,
                 });
                 return;
             }
@@ -12875,6 +12908,7 @@ impl CoopPump {
                                 entry_args,
                                 paged: emit.page_checked,
                                 parks: false,
+                                is_leaf: false,
                             });
                         }
                         entry.task.exec.set_tierup(mod_id, emit);
@@ -12913,6 +12947,7 @@ impl CoopPump {
                         entry_args,
                         paged: emit.page_checked,
                         parks: false,
+                        is_leaf: false,
                     });
                 }
             }

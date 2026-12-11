@@ -1605,7 +1605,9 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     // #1627: in spill mode every emitted frame beneath a bounce has pushed its live words, so a
     // bounce into `gc.roots` scans them (`CoopRun::bounce`'s `spill`) and that seed drops.
     let _ = host.spill;
-    let refused = |f: &Func| serves_or_calls_a_server(f, !host.sync_only_ifaces);
+    let refused = |f: &Func| {
+        serves_or_calls_a_server(f, !host.sync_only_ifaces) || rewrites_stack_or_image(m, f)
+    };
     let schedules =
         |f: &Func| f.uses_threads() || f.uses_futex() || starts_or_joins(f) || resumes_blocking(f);
     let a_fiber_may_stop = m
@@ -1621,6 +1623,35 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     .into_iter()
     .map(|b| !b)
     .collect()
+}
+
+/// #2376 — whether `f` rewrites the call stack or process image in a way an emitted wasm frame
+/// beneath `call_interp` cannot survive: `setjmp`/`longjmp` (cannot unwind through emitted wasm
+/// frames), `self.clone_caller` / `self.exec_module`, or POSIX `fork`/`vfork`/`execve` imports
+/// (cloning or replacing `world.image` inside a bounce would leave an emitted caller running over
+/// a truncated stack or a defunct image).
+fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
+    if f.uses_setjmp() {
+        return true;
+    }
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
+        Inst::CapCall(c) => {
+            c.type_id == temen_ir::CAP_SELF_TYPE_ID
+                && matches!(
+                    c.op & 0xFF,
+                    temen_ir::self_op::CLONE_CALLER | temen_ir::self_op::EXEC_MODULE
+                )
+        }
+        Inst::CallImport(c) => m.imports.get(c.import as usize).is_some_and(|imp| {
+            let bare = imp
+                .name
+                .strip_prefix("posix.")
+                .or_else(|| imp.name.strip_prefix("__px_"))
+                .unwrap_or(&imp.name);
+            matches!(bare, "fork" | "vfork" | "execve" | "execv" | "execvp")
+        }),
+        _ => false,
+    })
 }
 
 /// Whether `f` resumes a fiber (`cont.resume` or `cont.resume.block`), running code the call graph

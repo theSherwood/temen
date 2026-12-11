@@ -40,7 +40,7 @@ let taskStream = false, taskTierupCell = 0, taskX2Mem = null, taskX2MemId = -1, 
 const X2_SLICE = 1n << 20n;
 let x2Tier = null, x2LeafTier = null, x2Over = 0, x2Win = 0, x2Slices = 0;
 const x2Leaves = new Map();
-let x2Child = null, x2ChildModule = -1, x2ChildMemId = -1, x2ChildScratch = 0;
+let x2Child = null, x2ChildModule = -1, x2ChildIsLeaf = false, x2ChildMemId = -1, x2ChildScratch = 0;
 
 // Try to atomically claim an already-warm Worker or free stack+TLS slot in `par.js`'s pool (#2444).
 const tryClaimAvail = () => {
@@ -178,14 +178,18 @@ const x2ChildEnter = (mem, module, mapped, over) => {
     });
     x2ChildMemId = mem;
     x2ChildModule = -1;
+    x2ChildIsLeaf = false;
   }
-  if (module !== x2ChildModule) {
+  const leafLen = ex.temen_x2_leaf_len(module);
+  const isLeaf = leafLen > 0;
+  if (module !== x2ChildModule || isLeaf !== x2ChildIsLeaf) {
     // #2376: a child running over its own foreign memory may have been accepted whole as a leaf
     // (`X2_LEAVES`, e.g. an exec'd POSIX binary) or emitted as a region module (`X2_PROGRAMS`).
-    const bytes = x2Bytes(ex.temen_x2_leaf_len(module)) ?? x2Bytes(ex.temen_x2_program_len(module));
+    const bytes = isLeaf ? x2Bytes(leafLen) : x2Bytes(ex.temen_x2_program_len(module));
     if (bytes === null) throw new Error(`program ${module} has no emit`);
     x2Child.setProgram(new WebAssembly.Instance(compileCached(bytes), x2Child.imports()).exports);
     x2ChildModule = module;
+    x2ChildIsLeaf = isLeaf;
   }
   for (const g of x2Child.mappedGlobals) g.value = mapped;
   if (ex.temen_x2_paged()) {
@@ -284,6 +288,7 @@ const cleanupTask = () => {
   x2Leaves.clear();
   x2Child = null;
   x2ChildModule = -1;
+  x2ChildIsLeaf = false;
   x2ChildMemId = -1;
   x2ChildScratch = 0;
   x2Over = 0;
