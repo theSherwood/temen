@@ -2209,3 +2209,278 @@ block 0 () {
         "bound-import BUDGET/CLOCK/CODE must be offered as non-parking leaf on ParallelRun"
     );
 }
+
+/// Regression for `#2412`: a cap-free child module whose parent grants it a `Jit` capability has a
+/// dispatch table sized `max(npow2(n), 1 << jit_table_log2)`, larger than the `npow2(n)` local
+/// table a granted module's emit masks `call.dyn` against. Both `CoopPump` and `ParallelRun` must
+/// decline tier-up (`leaf` and `modules`) for that child so out-of-range `call.dyn` traps
+/// `IndirectCallType` (join status 5) identically to the oracle, while the same child spawned
+/// without a `Jit` grant still tiers up and wraps onto its local table (matching the oracle).
+#[test]
+fn child_with_jit_grant_declines_local_table_tierup_for_call_dyn_parity() {
+    // 4-function child: f0 does `call.dyn 7` (wraps to slot 3 on a 4-slot table -> 305;
+    // hits empty slot 7 on a 1024-slot table -> IndirectCallType trap, join status 5).
+    let child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vidx = i32.const 7
+  vr = call.dyn () -> (i64) vidx ()
+  return vr
+}
+}
+func () -> (i64) {
+block 0 () {
+  v = i64.const 301
+  return v
+}
+}
+func () -> (i64) {
+block 0 () {
+  v = i64.const 302
+  return v
+}
+}
+func () -> (i64) {
+block 0 () {
+  v = i64.const 305
+  return v
+}
+}
+"#,
+    );
+    let child_eng = compile_bytecode(&child).expect("compile child");
+
+    // Root: spawns "worker" (with or without forwarding "jit" depending on arg `grant_jit != 0`),
+    // joins it, and returns `status * 1000 + value`.
+    let root = parse(
+        r#"
+memory 16
+data 40960 "instantiator"
+data 40976 "budget"
+data 40984 "worker"
+data 40992 "jit"
+func (i64) -> (i64) {
+block 0 (vgrant: i64) {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vwp = i64.const 40984
+  vwl = i64.const 6
+  vw = self.resolve vwp vwl
+  vrec = i64.const 49152
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vw offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vz = i64.const 0
+  vdo = i64.ne vgrant vz
+  br_if vdo 1(vinst, vrec) 2(vinst, vrec)
+}
+block 1 (vinst1: i32, vrec1: i64) {
+  vjp = i64.const 40992
+  vjl = i64.const 3
+  vj = self.resolve vjp vjl
+  vg = i64.const 50000
+  voff = i32.const 40992
+  vlen = i32.const 3
+  i32.store vg voff offset=0
+  i32.store vg vlen offset=4
+  i32.store vg vj offset=8
+  vone = i64.const 1
+  i64.store vrec1 vg offset=16
+  i64.store vrec1 vone offset=24
+  br 2(vinst1, vrec1)
+}
+block 2 (vinst2: i32, vrec2: i64) {
+  vh = call.cap 6 0 (i64) -> (i32) vinst2 (vrec2)
+  vst, vval = call.cap 6 1 (i32) -> (i64, i64) vinst2 (vh)
+  vk = i64.const 1000
+  vhi = i64.mul vst vk
+  vres = i64.add vhi vval
+  return vres
+}
+}
+"#,
+    );
+    let root_eng = compile_bytecode(&root).expect("compile root");
+
+    let make_cfg = || RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        child_window: Some(Arc::new(|sz| Some(flat_region(1 << sz)))),
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "worker".into(),
+                kind: GrantKind::Module(child_eng.clone()),
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(temen_runtime::JitGrantConfig::new(10)),
+            },
+        ],
+        ..RunConfig::default()
+    };
+
+    // 1. Oracle (no tier-up): without jit -> status 0, value 305 (305);
+    //    with jit -> status 5 (IndirectCallType), value 0 (5000).
+    let oracle_no_jit = match CoopPump::new(root_eng.clone(), 0, &[0], make_cfg())
+        .expect("oracle no jit")
+        .run_clockless()
+    {
+        PumpStep::Done(out) => out.exit,
+        _ => panic!("expected Done"),
+    };
+    assert_eq!(oracle_no_jit, ContextExit::Returned(vec![305]));
+
+    let oracle_with_jit = match CoopPump::new(root_eng.clone(), 0, &[1], make_cfg())
+        .expect("oracle with jit")
+        .run_clockless()
+    {
+        PumpStep::Done(out) => out.exit,
+        _ => panic!("expected Done"),
+    };
+    assert_eq!(oracle_with_jit, ContextExit::Returned(vec![5000]));
+
+    // 2. CoopPump with both `leaf` and `modules` emitters:
+    //    - without jit: child IS offered (leaf accepts it, returns local-table wrap 305).
+    //    - with jit: child is NOT offered to `leaf` or `modules`, runs interpreted -> 5000!
+    for (grant_jit, want_exit, expect_offered) in [
+        (0i64, oracle_no_jit.clone(), true),
+        (1i64, oracle_with_jit.clone(), false),
+    ] {
+        let leaf_offers = Arc::new(AtomicUsize::new(0));
+        let mod_offers = Arc::new(AtomicUsize::new(0));
+        let lo = Arc::clone(&leaf_offers);
+        let mo = Arc::clone(&mod_offers);
+        let tierup = TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: Some(Arc::new(move |o| {
+                if o.module == 0 {
+                    return false; // keep root interpreted
+                }
+                lo.fetch_add(1, Ordering::Relaxed);
+                true
+            })),
+            modules: Some(Arc::new(move |o| {
+                if o.module == 0 {
+                    return None;
+                }
+                mo.fetch_add(1, Ordering::Relaxed);
+                Some(ProgramEmit {
+                    eligible: Arc::from([true, false, false, false]),
+                    page_checked: false,
+                    hot: Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
+        };
+        let mut pump =
+            CoopPump::new_with_tierup(root_eng.clone(), 0, &[grant_jit], make_cfg(), tierup)
+                .expect("coop open");
+        let got = loop {
+            match pump.run_clockless() {
+                PumpStep::TierUp { .. } => {
+                    // Emitted local-table f0 wraps `call.dyn 7` -> slot 3 -> 305.
+                    pump.deliver_tierup(&[305]);
+                }
+                PumpStep::Done(out) => break out.exit,
+                _ => panic!("unexpected coop step"),
+            }
+        };
+        assert_eq!(got, want_exit, "CoopPump grant_jit={grant_jit}");
+        assert_eq!(
+            leaf_offers.load(Ordering::Relaxed) > 0,
+            expect_offered,
+            "CoopPump leaf offer for grant_jit={grant_jit}"
+        );
+        if !expect_offered {
+            assert_eq!(
+                mod_offers.load(Ordering::Relaxed),
+                0,
+                "CoopPump modules offer must be skipped when child holds Jit"
+            );
+        }
+    }
+
+    // 3. ParallelRun with both `leaf` and `modules` emitters: same parity & gating!
+    for (grant_jit, want_exit, expect_offered) in
+        [(0i64, oracle_no_jit, true), (1i64, oracle_with_jit, false)]
+    {
+        let leaf_offers = Arc::new(AtomicUsize::new(0));
+        let mod_offers = Arc::new(AtomicUsize::new(0));
+        let lo = Arc::clone(&leaf_offers);
+        let mo = Arc::clone(&mod_offers);
+        let mut cfg = make_cfg();
+        cfg.parallel_platform = Some(test_parallel_platform());
+        cfg.parallel_tier = Some(temen_runtime::ParallelTier {
+            config: TierUpConfig {
+                root: ProgramEmit::default(),
+                root_fallback: None,
+                leaf: Some(Arc::new(move |o| {
+                    if o.module == 0 {
+                        return false;
+                    }
+                    lo.fetch_add(1, Ordering::Relaxed);
+                    true
+                })),
+                modules: Some(Arc::new(move |o| {
+                    if o.module == 0 {
+                        return None;
+                    }
+                    mo.fetch_add(1, Ordering::Relaxed);
+                    Some(ProgramEmit {
+                        eligible: Arc::from([true, false, false, false]),
+                        page_checked: false,
+                        hot: Hotness {
+                            per_call: 0,
+                            window: 0,
+                        },
+                    })
+                })),
+            },
+            spill_words: 0,
+            run: Arc::new(|call| {
+                // Emitted local-table f0 wraps `call.dyn 7` -> slot 3 -> 305.
+                call.results = vec![305];
+                Ok(())
+            }),
+        });
+        let mut par =
+            temen_runtime::ParallelRun::new(root_eng.clone(), 0, &[grant_jit], cfg, false)
+                .expect("ParallelRun open");
+        let got = match par.step() {
+            temen_runtime::ParallelStep::Done(out) => out.exit,
+            _ => panic!("expected ParallelStep::Done"),
+        };
+        assert_eq!(got, want_exit, "ParallelRun grant_jit={grant_jit}");
+        assert_eq!(
+            mod_offers.load(Ordering::Relaxed) > 0,
+            expect_offered,
+            "ParallelRun modules offer for grant_jit={grant_jit}"
+        );
+        if !expect_offered {
+            assert_eq!(
+                leaf_offers.load(Ordering::Relaxed),
+                0,
+                "ParallelRun leaf offer must be skipped when child holds Jit"
+            );
+        }
+    }
+}

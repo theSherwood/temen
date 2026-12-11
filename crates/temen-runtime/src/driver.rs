@@ -8330,6 +8330,15 @@ pub(crate) fn resolve_bounce_slots(world: &DomainWorld, target: u32) -> Option<(
     }
 }
 
+/// #2412 — a granted child module's local-table emit (`compile_module_tierup_live`) masks
+/// `call.dyn` to `m.funcs.len().next_power_of_two()`, whereas a child holding a `Jit` grant has a
+/// larger dispatch table (`max(natural, 1 << jit_table_log2)`). Decline tier-up for that child so
+/// out-of-range indices trap `IndirectCallType` identically to the oracle (Invariant #9).
+fn child_table_exceeds_natural(world: &DomainWorld, m: &temen_ir::Module) -> bool {
+    let natural = m.funcs.len().max(1).next_power_of_two();
+    world.bytecode_fn_table().is_some_and(|t| t.len() > natural)
+}
+
 /// Attach parallel tier-up state (`offer_leaf` / root / child `ModuleOffer`) to a freshly created
 /// parallel entry `ExecState`.
 fn attach_parallel_tierup(
@@ -8343,30 +8352,32 @@ fn attach_parallel_tierup(
     let prog = world.runtime.register_parallel_program(world, is_root);
     if let (false, Some((entry_func, entry_args))) = (is_child_spawn, entry.as_ref()) {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
-            let img = world.image();
-            let durable = img.engine.is_durable_instrumented();
-            let pb = world.powerbox.lock_read();
-            let offered = crate::tierup::offer_leaf(
-                leaf_emit,
-                &pb,
-                world.caps.as_ref(),
-                img.bytecode_mem.as_deref(),
-                durable,
-                m,
-                *mod_id as usize,
-                *digest,
-                *entry_func,
-            );
-            drop(pb);
-            if let Some(leaf) = offered {
-                return Some(PendingLeaf {
-                    module: *mod_id,
-                    entry_func: *entry_func,
-                    entry_args: entry_args.clone(),
-                    paged: leaf.paged,
-                    parks: leaf.parks,
-                    is_leaf: true,
-                });
+            if is_root || !child_table_exceeds_natural(world, m) {
+                let img = world.image();
+                let durable = img.engine.is_durable_instrumented();
+                let pb = world.powerbox.lock_read();
+                let offered = crate::tierup::offer_leaf(
+                    leaf_emit,
+                    &pb,
+                    world.caps.as_ref(),
+                    img.bytecode_mem.as_deref(),
+                    durable,
+                    m,
+                    *mod_id as usize,
+                    *digest,
+                    *entry_func,
+                );
+                drop(pb);
+                if let Some(leaf) = offered {
+                    return Some(PendingLeaf {
+                        module: *mod_id,
+                        entry_func: *entry_func,
+                        entry_args: entry_args.clone(),
+                        paged: leaf.paged,
+                        parks: leaf.parks,
+                        is_leaf: true,
+                    });
+                }
             }
         }
     }
@@ -8387,6 +8398,9 @@ fn attach_parallel_tierup(
     }
     if is_child_spawn || tier.config.modules.is_some() {
         if let Some((mod_id, digest, ref m)) = prog {
+            if child_table_exceeds_natural(world, m) {
+                return None;
+            }
             if let Some(emit) = world.runtime.parallel_module_emit(mod_id, digest, m) {
                 if !emit.is_empty() {
                     let pending = (is_child_spawn
@@ -12809,31 +12823,33 @@ impl CoopPump {
             return;
         }
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&self.tierup.leaf, &prog) {
-            let img = entry.world.image();
-            let durable = img.engine.is_durable_instrumented();
-            let pb = entry.world.powerbox.lock_read();
-            let offered = crate::tierup::offer_leaf(
-                leaf_emit,
-                &pb,
-                entry.world.caps.as_ref(),
-                img.bytecode_mem.as_deref(),
-                durable,
-                m,
-                *mod_id as usize,
-                *digest,
-                entry_func,
-            );
-            drop(pb);
-            if let Some(leaf) = offered {
-                entry.pending_leaf = Some(PendingLeaf {
-                    module: *mod_id,
+            if is_root || !child_table_exceeds_natural(&entry.world, m) {
+                let img = entry.world.image();
+                let durable = img.engine.is_durable_instrumented();
+                let pb = entry.world.powerbox.lock_read();
+                let offered = crate::tierup::offer_leaf(
+                    leaf_emit,
+                    &pb,
+                    entry.world.caps.as_ref(),
+                    img.bytecode_mem.as_deref(),
+                    durable,
+                    m,
+                    *mod_id as usize,
+                    *digest,
                     entry_func,
-                    entry_args,
-                    paged: leaf.paged,
-                    parks: leaf.parks,
-                    is_leaf: true,
-                });
-                return;
+                );
+                drop(pb);
+                if let Some(leaf) = offered {
+                    entry.pending_leaf = Some(PendingLeaf {
+                        module: *mod_id,
+                        entry_func,
+                        entry_args,
+                        paged: leaf.paged,
+                        parks: leaf.parks,
+                        is_leaf: true,
+                    });
+                    return;
+                }
             }
         }
         if is_root {
@@ -12862,6 +12878,9 @@ impl CoopPump {
         }
         if is_child_spawn || self.tierup.modules.is_some() {
             if let Some((mod_id, digest, ref m)) = prog {
+                if child_table_exceeds_natural(&entry.world, m) {
+                    return;
+                }
                 let emit = if mod_id == 0 {
                     if !self.tierup.root.is_empty() {
                         Some(self.tierup.root.clone())

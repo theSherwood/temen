@@ -11727,13 +11727,17 @@ pub extern "C" fn temen_coop_open(
         true => JIT_RUN_WIN_LOG2.max(declared),
         false => declared,
     };
-    // #1312: a **growable** window. `win_log2` is the *initial* size (and the emit-time mask domain);
-    // a guest allocator's `vm_map` grows the backing past it on demand, exactly as it grows the
-    // oracle's own reservation, instead of `-EINVAL`ing at a pre-sized ceiling (INVARIANTS.md #14).
-    // #1414 5d: in a memory of its own, where the agent can make one ([`root_window`]).
-    let Some(back) = root_window(1u64 << win_log2) else {
-        set(STATUS_UNSUPPORTED);
-        return -STATUS_UNSUPPORTED;
+    // #1312/#2668: only emitted tiers need a flat growable window (`root_window`); an interpreter-
+    // only run (`COOP_NO_REGIONS` with no accepted leaf) leaves `external_region = None` so
+    // `CoopPump` uses `Region::Sparse` (#1724) and commits only pages the guest actually touches.
+    let mut flat_back: Option<std::sync::Arc<temen_mem::Region>> = None;
+    let mut ensure_flat_back = || -> Option<std::sync::Arc<temen_mem::Region>> {
+        if let Some(ref b) = flat_back {
+            return Some(std::sync::Arc::clone(b));
+        }
+        let b = root_window(1u64 << win_log2)?;
+        flat_back = Some(std::sync::Arc::clone(&b));
+        Some(b)
     };
     let stdin = if stdin_ptr.is_null() || stdin_len == 0 {
         Vec::new()
@@ -11762,19 +11766,18 @@ pub extern "C" fn temen_coop_open(
             }
         }
     };
-    // `CoopPump` owns its `DomainWorld`; the window is built over `back` with the **oracle's**
-    // reservation (#1312). Growth into `[declared, 1 << DEFAULT_RESERVED_LOG2)` is admitted
-    // exactly as the oracle admits it, and the growable backing commits the pages; only a map past
-    // the reservation is still `-EINVAL`.
+    // `CoopPump` owns its `DomainWorld`; emitted runs pass their flat `back` with the **oracle's**
+    // reservation (#1312) while interpreter-only runs pass `None` (`Region::Sparse`, #2668).
     let open_run = |eng: temen_runtime::Engine,
                     mut cfg: temen_runtime::RunConfig,
                     digest: [u8; 32],
-                    tierup: temen_runtime::TierUpConfig| {
+                    tierup: temen_runtime::TierUpConfig,
+                    back: Option<std::sync::Arc<temen_mem::Region>>| {
         cfg.module_digest = Some(digest);
         cfg.limits.fuel = u64::MAX;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
         if emits {
-            cfg.external_region = Some(std::sync::Arc::clone(&back));
+            cfg.external_region = back;
         }
         if !init.is_empty() {
             cfg.init_mem = Some(init.clone());
@@ -11797,6 +11800,10 @@ pub extern "C" fn temen_coop_open(
     // appended wrappers, which the emitted root reaches by bouncing to the interpreter — the one
     // module both tiers number functions in.
     if leaf != COOP_LEAF_OFF && emits {
+        let Some(back) = ensure_flat_back() else {
+            set(STATUS_UNSUPPORTED);
+            return -STATUS_UNSUPPORTED;
+        };
         let m = prog.outlined();
         let leaves = Programs::default();
         let tierup = temen_runtime::TierUpConfig {
@@ -11813,14 +11820,20 @@ pub extern "C" fn temen_coop_open(
             return -STATUS_UNSUPPORTED;
         };
         let entry_ret_ty = m.funcs.first().and_then(|f| f.results.first().copied());
-        match open_run(eng, rt.cfg, prog.outlined_digest(), tierup) {
+        match open_run(
+            eng,
+            rt.cfg,
+            prog.outlined_digest(),
+            tierup,
+            Some(back.clone()),
+        ) {
             Ok(run)
                 if leaves
                     .lock()
                     .is_ok_and(|l| matches!(l.get(&0), Some(Some(_)))) =>
             {
                 return install(CoopTierupRun {
-                    owner: Owner::Own(Some(back.clone())),
+                    owner: Owner::Own(Some(back)),
                     pb: Some(rt.pb),
                     vm_fs: rt.vm_fs,
                     programs: leaves,
@@ -11840,8 +11853,10 @@ pub extern "C" fn temen_coop_open(
             Ok(_) => hub.clear_pending(),
         }
     }
-    // #1954: no regions — the interpreted run, the same `CoopPump` the emitted tier drives.
+    // #1954/#2668: no regions — the interpreted run, over `CoopPump`'s lazy `Region::Sparse`
+    // backing (dropping any flat buffer allocated for a declined leaf attempt above).
     if !regions {
+        drop(flat_back);
         let Some((eng, rt)) = rt_for(m0, prog.engine()) else {
             return -STATUS_UNSUPPORTED;
         };
@@ -11851,9 +11866,10 @@ pub extern "C" fn temen_coop_open(
             rt.cfg,
             prog.digest,
             temen_runtime::TierUpConfig::default(),
+            None,
         ) {
             Ok(run) => install(CoopTierupRun {
-                owner: Owner::Own(Some(back.clone())),
+                owner: Owner::Own(None),
                 pb: Some(rt.pb),
                 vm_fs: rt.vm_fs,
                 caps: caps.clone(),
@@ -11869,6 +11885,10 @@ pub extern "C" fn temen_coop_open(
             }
         };
     }
+    let Some(back) = ensure_flat_back() else {
+        set(STATUS_UNSUPPORTED);
+        return -STATUS_UNSUPPORTED;
+    };
     let e = match coop_emit_for_cached(&prog, shared != 0, win_log2, false) {
         Ok(e) => e,
         Err(status) => {
@@ -11903,7 +11923,13 @@ pub extern "C" fn temen_coop_open(
         modules: Some(module_emitter(programs.clone(), shared != 0, false)),
     };
     let entry_ret_ty = e.m.funcs.first().and_then(|f| f.results.first().copied());
-    let run = match open_run(eng, rt.cfg, prog.outlined_digest(), tierup) {
+    let run = match open_run(
+        eng,
+        rt.cfg,
+        prog.outlined_digest(),
+        tierup,
+        Some(back.clone()),
+    ) {
         Ok(r) => r,
         Err(_) => {
             set(STATUS_TRAP);
@@ -11911,7 +11937,7 @@ pub extern "C" fn temen_coop_open(
         }
     };
     install(CoopTierupRun {
-        owner: Owner::Own(Some(back.clone())),
+        owner: Owner::Own(Some(back)),
         pb: Some(rt.pb),
         vm_fs: rt.vm_fs,
         programs,
@@ -13618,6 +13644,72 @@ block 0 () {
         assert_eq!(PROGRAM_DECODES.load(Ordering::Relaxed), d1 + 1);
         assert_eq!(PROGRAM_COMPILES.load(Ordering::Relaxed), c1 + 1);
         assert_eq!(REGION_EMITS.load(Ordering::Relaxed), r1 + 1);
+        temen_coop_close();
+    }
+
+    /// Regression for `#2668`: an interpreter-only cooperative run (`COOP_NO_REGIONS`, no leaf)
+    /// must not allocate a flat `root_window` buffer; it lets `CoopPump` back the window lazily
+    /// (`Region::Sparse` on wasm32, lazy `mmap` natively) so a high `vm_map` (e.g. 384 MiB inside
+    /// the 512 MiB reservation, as unir's store vats do) touches only its mapped pages and remains
+    /// readable through `temen_coop_read`.
+    #[test]
+    fn coop_no_regions_uses_sparse_window_for_high_vm_map() {
+        let src = r#"
+memory 16
+import 0 "vm_map" (i64, i64, i32) -> (i64)
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  voff = i64.const 402653184
+  vlen = i64.const 65536
+  vrw = i32.const 3
+  vrc = call.import 0 (voff, vlen, vrw)
+  vz = i64.const 0
+  vok = i64.eq vrc vz
+  br_if vok 1(voff) 2(vrc)
+}
+block 1 (vp: i64) {
+  vs = i64.const 1234605616436508552
+  i64.store vp vs
+  vr = i64.load vp
+  return vr
+}
+block 2 (verr: i64) {
+  return verr
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse high vm_map module");
+        temen_verify::verify_module(&m).expect("verify high vm_map module");
+        let bytes = temen_encode::encode_module(&m);
+        let opened = temen_coop_open(
+            bytes.as_ptr(),
+            bytes.len(),
+            core::ptr::null(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            COOP_NO_REGIONS,
+        );
+        assert_eq!(opened, 0, "COOP_NO_REGIONS open must succeed");
+        assert!(
+            temen_coop_win_ptr().is_null(),
+            "interpreter-only coop run must not allocate a flat root_window"
+        );
+        assert_eq!(
+            temen_coop_win_len(),
+            0,
+            "interpreter-only coop run has no flat window length"
+        );
+        assert_eq!(temen_coop_run(), COOP_RUN_DONE);
+        let want: i64 = 0x1122_3344_5566_7788;
+        assert_eq!(temen_coop_value(), want);
+        let n = temen_coop_read(0x1800_0000, 8);
+        assert_eq!(n, 8, "temen_coop_read must read high sparse vm_map offset");
+        // SAFETY: `temen_coop_read` just populated 8 bytes at `temen_coop_read_ptr()`.
+        let got = unsafe { core::slice::from_raw_parts(temen_coop_read_ptr(), 8) };
+        assert_eq!(got, &want.to_le_bytes());
         temen_coop_close();
     }
 }

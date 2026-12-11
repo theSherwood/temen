@@ -6823,9 +6823,11 @@ fn emit_block_body(
                 let ll = cx.local_of[k][*len as usize];
                 let short = short_len(&consts, *len);
                 emit_bulk_guard_open(cx, code, ll);
-                emit_span_check(cx, code, dl, ll);
+                // #2677: check `src` completely (bounds + pages) before `dst`, matching the
+                // bytecode/JIT/tree-walker oracle fault-address order when both spans fault.
                 emit_span_check(cx, code, sl, ll);
                 emit_span_page_check(cx, code, sl, ll, short, false); // #1081: paged per-page walk (read src)
+                emit_span_check(cx, code, dl, ll);
                 emit_span_page_check(cx, code, dl, ll, short, true); //  #1081: paged per-page walk (write dst)
                 match short {
                     Some(n) => emit_inline_copy(code, dl, sl, n),
