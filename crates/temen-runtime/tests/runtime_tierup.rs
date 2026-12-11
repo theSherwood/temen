@@ -1014,7 +1014,17 @@ block 0 () {{
                 if !fed {
                     pb.provide_stdin(b"A", Some(run.waits()));
                     pb.end_stdin(Some(run.waits()));
-                    assert!(door.wake());
+                    // `door.wake()` uses non-blocking `try_lock` (wasm32 main-thread safe) and can
+                    // briefly return `false` if the woken guest is already inside `set_finished` (#3311).
+                    let woke = (0..10_000).any(|_| {
+                        if door.wake() {
+                            true
+                        } else {
+                            std::thread::yield_now();
+                            false
+                        }
+                    });
+                    assert!(woke, "door.wake() remained contended after 10_000 yields");
                     fed = true;
                 }
                 run.wait();
