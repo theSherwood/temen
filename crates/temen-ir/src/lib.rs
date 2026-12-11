@@ -6198,7 +6198,7 @@ impl core::fmt::Display for LinkError {
 /// signature mismatch is caught there).
 pub fn link(units: &[LinkUnit]) -> Result<Module, LinkError> {
     let refs: Vec<LinkUnitRef<'_>> = units.iter().map(LinkUnitRef::from).collect();
-    link_impl(&refs, false)
+    link_impl(&refs, false, false)
 }
 
 /// [`link`], for **separate-artifact frontends** (a runtime library carrying live §7 capability
@@ -6215,7 +6215,7 @@ pub fn link(units: &[LinkUnit]) -> Result<Module, LinkError> {
 /// [`synth_manifest_start`] for a runnable powerbox module, and re-verify like any linked output.
 pub fn link_with_manifest(units: &[LinkUnit]) -> Result<Module, LinkError> {
     let refs: Vec<LinkUnitRef<'_>> = units.iter().map(LinkUnitRef::from).collect();
-    link_impl(&refs, true)
+    link_impl(&refs, true, false)
 }
 
 /// A [`LinkUnit`] by reference — the unit's module and symbol tables **borrowed** for one link.
@@ -6252,13 +6252,40 @@ impl<'a> From<&'a LinkUnit> for LinkUnitRef<'a> {
 /// [`link_with_manifest`] over **borrowed** units ([`LinkUnitRef`]) — byte-for-byte the same merged
 /// module; only the ownership of the inputs differs.
 pub fn link_with_manifest_ref(units: &[LinkUnitRef<'_>]) -> Result<Module, LinkError> {
-    link_impl(units, true)
+    link_impl(units, true, false)
 }
 
 /// [`link`] over **borrowed** units ([`LinkUnitRef`]), as [`link_with_manifest_ref`] is to
 /// [`link_with_manifest`].
 pub fn link_ref(units: &[LinkUnitRef<'_>]) -> Result<Module, LinkError> {
-    link_impl(units, false)
+    link_impl(units, false, false)
+}
+
+/// Merge several units into one **Stage 4 PIC [`LinkUnit`]** (`KIND_OBJECT`, #3294): resolves
+/// intra-bundle functions, data pointers, and symbols across `units`, while keeping the merged
+/// artifact position-independent (`data.self`, `data.top`, `data.ptr`, `tls`, and unresolved
+/// cross-library `call.sym`/`ref.sym`/`data.sym`/`data.funcref` imports intact) so
+/// `compile_library_*` + `link_libraries` can bind it against shared compile-once PIC libraries
+/// via per-domain GOTs.
+pub fn link_pic_unit_ref(units: &[LinkUnitRef<'_>]) -> Result<LinkUnit, LinkError> {
+    let module = link_impl(units, true, true)?;
+    let exports = module
+        .exports
+        .iter()
+        .map(|e| (e.name.clone(), e.func))
+        .collect();
+    let data_exports = module.data_exports.clone();
+    Ok(LinkUnit {
+        module,
+        exports,
+        data_exports,
+    })
+}
+
+/// [`link_pic_unit_ref`] over owned [`LinkUnit`]s.
+pub fn link_pic_unit(units: &[LinkUnit]) -> Result<LinkUnit, LinkError> {
+    let refs: Vec<LinkUnitRef<'_>> = units.iter().map(LinkUnitRef::from).collect();
+    link_pic_unit_ref(&refs)
 }
 
 /// **Lay library units out once** (#1373): [`link_with_manifest_ref`] over them alone, as a base
@@ -6297,10 +6324,12 @@ pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
                     _ => false,
                 })
     });
-    placed_alone.then(|| link_impl(units, true).ok()).flatten()
+    placed_alone
+        .then(|| link_impl(units, true, false).ok())
+        .flatten()
 }
 
-fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkError> {
+fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<Module, LinkError> {
     // Function and data layout: each unit's functions occupy `[fbase, fbase + n_funcs)` in the merged
     // list, and its data occupies the window region `[dbase, dbase + data_span)`. `data_span` is the
     // high-water mark of the unit's own (un-relocated) data.
@@ -6399,12 +6428,13 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             if tab.insert(e.name.clone(), addr).is_some() {
                 return Err(LinkError::DuplicateSymbol(e.name.clone()));
             }
-            // A thread-local has no one window address, so only plain data joins the merged table.
-            if !e.tls {
+            // A thread-local has no one window address in a linked module, so only plain data joins
+            // the merged table; a PIC link unit keeps TLS exports at their merged TLS offsets (#3294).
+            if !e.tls || pic_unit {
                 data_exports.push(DataExport {
                     name: e.name.clone(),
                     offset: addr,
-                    tls: false,
+                    tls: e.tls,
                 });
             }
         }
@@ -6450,7 +6480,14 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
         (TLS_ROOT_SYM, tls_root),
         (HEAP_BASE_SYM, heap_base),
     ] {
-        if data_tab.insert(name.into(), addr).is_some() {
+        if pic_unit {
+            if data_tab.contains_key(name)
+                || tls_tab.contains_key(name)
+                || funcs_tab.contains_key(name)
+            {
+                return Err(LinkError::DuplicateSymbol(name.into()));
+            }
+        } else if data_tab.insert(name.into(), addr).is_some() {
             return Err(LinkError::DuplicateSymbol(name.into()));
         }
     }
@@ -6531,6 +6568,9 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
     // Per unit: place its data, apply its relocations, reindex its functions, resolve its imports.
     let mut funcs: Vec<Func> = Vec::with_capacity(ftotal as usize);
     let mut data: Vec<Data> = Vec::new();
+    let mut merged_tls: Vec<Data> = Vec::new();
+    let mut merged_data_ptrs: Vec<DataPtr> = Vec::new();
+    let mut merged_data_funcrefs: Vec<DataFuncref> = Vec::new();
     let mut data_funcref_slots: Vec<u64> = Vec::new();
     for (((u, ((&fbase, &dbase), &tbase)), disp), &tls_base) in units
         .iter()
@@ -6570,9 +6610,8 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             ..Module::default()
         };
         offset_type_indices(&mut m, tbase);
-        // Place this unit's data in its assigned window region: its `data.ptr`/`data.funcref` slots,
-        // its segments, and its `data.self`/`data.sym`/`data.top` addresses. Every funcref slot is
-        // recorded (#1830) at its window offset.
+        // Place this unit's data in its assigned window region (or rebase relative to the merged
+        // PIC unit when `pic_unit` is true, #3294).
         let env = DataEnv {
             data: &data_tab,
             tls: &tls_tab,
@@ -6581,24 +6620,35 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             tls_base,
             entry_sp,
         };
-        let (_data_top, slots) = place_unit_data(&mut m, dbase, &env)?;
-        data_funcref_slots.extend(slots);
-        // …and its thread-local template into both copies of the merged block (#1715).
-        for t in core::mem::take(&mut m.tls) {
-            let at = tls_base + t.offset;
-            m.data.push(Data {
-                offset: tls_root + at,
-                readonly: false,
-                bytes: t.bytes.clone(),
-            });
-            m.data.push(Data {
-                offset: tls_image + at,
-                readonly: true,
-                bytes: t.bytes,
-            });
+        if pic_unit {
+            let rebased = rebase_unit_data_for_pic(&mut m, dbase, &env)?;
+            merged_data_ptrs.extend(rebased.data_ptrs);
+            merged_data_funcrefs.extend(rebased.data_funcrefs);
+            data_funcref_slots.extend(rebased.data_funcref_slots);
+            for mut t in core::mem::take(&mut m.tls) {
+                t.offset += tls_base;
+                merged_tls.push(t);
+            }
+        } else {
+            let (_data_top, slots) = place_unit_data(&mut m, dbase, &env)?;
+            data_funcref_slots.extend(slots);
+            // …and its thread-local template into both copies of the merged block (#1715).
+            for t in core::mem::take(&mut m.tls) {
+                let at = tls_base + t.offset;
+                m.data.push(Data {
+                    offset: tls_root + at,
+                    readonly: false,
+                    bytes: t.bytes.clone(),
+                });
+                m.data.push(Data {
+                    offset: tls_image + at,
+                    readonly: true,
+                    bytes: t.bytes,
+                });
+            }
         }
         offset_func_indices(&mut m, fbase);
-        resolve_unit_func_syms(&mut m, &funcs_tab)?;
+        resolve_unit_func_syms(&mut m, &funcs_tab, pic_unit)?;
         rewrite_unit_imports(&mut m, disp)?;
         funcs.extend(m.funcs);
         data.extend(m.data);
@@ -6657,20 +6707,19 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
         // (#2346). No unit declaring memory ⇒ no data segments, so `None` stays `None`.
         memory: merged_memory,
         data,
-        // Empty for [`link`]; the deduped host-bound slots for [`link_with_manifest`].
+        // Empty for [`link`]; the deduped host-bound / cross-library slots for manifest & PIC links.
         imports: merged_imports,
         exports,
-        // Every unit's data symbols at their merged window offsets (symmetric with `exports`).
+        // Every unit's data symbols at their merged window/TLS offsets (symmetric with `exports`).
         data_exports,
-        // Every unit's `data.ptr` slots were resolved and cleared per-unit above; the linked
-        // module is runnable and carries none.
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        // Empty for runnable modules; rebased relocations for a Stage 4 PIC link unit (#3294).
+        data_ptrs: merged_data_ptrs,
+        data_funcrefs: merged_data_funcrefs,
         // …and each baked funcref is recorded where it sits (#1830). Units are stacked in window
         // order, so the record ascends unit by unit; within a unit it is sorted where it is made.
         data_funcref_slots,
-        // Every unit's template was placed in the window above; the merged image is plain data.
-        tls: Vec::new(),
+        // Empty for runnable modules; merged TLS templates for a Stage 4 PIC link unit (#3294).
+        tls: merged_tls,
         // Interfaces + impl exports (offers, §3.2) merge across units below — see
         // `merge_impl_surfaces`; a link unit's own module may carry both.
         impl_exports: merged_impls,
@@ -6681,7 +6730,7 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             &fbases,
             &dbases,
             &tls_bases,
-            (tls_size > 0).then_some(tls_root),
+            (!pic_unit && tls_size > 0).then_some(tls_root),
         ),
     })
 }
@@ -6853,6 +6902,7 @@ fn resolved_import_shape(m: &Module, shape: ImportShape) -> Option<ResolvedShape
 fn resolve_unit_func_syms(
     m: &mut Module,
     funcs_tab: &alloc::collections::BTreeMap<String, FuncIdx>,
+    retain_unresolved: bool,
 ) -> Result<(), LinkError> {
     let insts = m
         .funcs
@@ -6861,11 +6911,16 @@ fn resolve_unit_func_syms(
         .flat_map(|b| &mut b.insts);
     for inst in insts {
         if let Inst::RefSym { name } = inst {
-            let func = core::str::from_utf8(name)
+            if let Some(&func) = core::str::from_utf8(name)
                 .ok()
                 .and_then(|name| funcs_tab.get(name))
-                .ok_or_else(|| LinkError::Unresolved(String::from_utf8_lossy(name).into_owned()))?;
-            *inst = Inst::RefFunc { func: *func };
+            {
+                *inst = Inst::RefFunc { func };
+            } else if !retain_unresolved {
+                return Err(LinkError::Unresolved(
+                    String::from_utf8_lossy(name).into_owned(),
+                ));
+            }
         }
     }
     Ok(())
@@ -6966,6 +7021,126 @@ fn place_unit_data(
     let data_top =
         resolve_unit_data_addrs(m, dbase, env.tls_base, env.entry_sp, env.data, env.tls)?;
     Ok((data_top, slots.into_iter().map(|at| at + dbase).collect()))
+}
+
+struct RebasedPicData {
+    data_ptrs: Vec<DataPtr>,
+    data_funcrefs: Vec<DataFuncref>,
+    data_funcref_slots: Vec<u64>,
+}
+
+/// Rebase one unit's data, relocations, and code data-address instructions into a merged Stage 4
+/// PIC [`LinkUnit`] (#3294): intra-bundle symbols resolve to `SelfOff`/`DataSelf` offsets relative
+/// to the merged unit's own data/TLS base, while external or synthetic symbols (`__heap_base`,
+/// `__tls_*`, or another PIC library's exports) remain symbolic for `link_libraries`.
+fn rebase_unit_data_for_pic(
+    m: &mut Module,
+    dbase: u64,
+    env: &DataEnv<'_>,
+) -> Result<RebasedPicData, LinkError> {
+    // 1. Rebase `data_ptrs`: keep every slot relative to the merged unit (do not bake window addrs).
+    let mut out_ptrs = Vec::with_capacity(m.data_ptrs.len());
+    for p in core::mem::take(&mut m.data_ptrs) {
+        let base_off = if p.tls { env.tls_base } else { dbase };
+        let at = base_off
+            .checked_add(p.at)
+            .ok_or(LinkError::BadDataPtr { at: p.at })?;
+        let target = match p.target {
+            DataPtrTarget::SelfOff(off) => DataPtrTarget::SelfOff(dbase.wrapping_add(off)),
+            DataPtrTarget::Sym { name, addend } => {
+                if let Some(&base) = env.data.get(&name) {
+                    DataPtrTarget::SelfOff(base.wrapping_add(addend as u64))
+                } else {
+                    DataPtrTarget::Sym { name, addend }
+                }
+            }
+        };
+        out_ptrs.push(DataPtr {
+            at,
+            tls: p.tls,
+            target,
+        });
+    }
+
+    // 2. Shift already-baked unit-local funcref slots by `fbase`; resolve intra-bundle
+    //    `data_funcrefs` into baked slots and keep external PIC library `data_funcrefs` symbolic.
+    let held: Vec<(u64, FuncIdx)> = m
+        .data_funcref_slots
+        .iter()
+        .zip(data_funcref_targets(m))
+        .map(|(&at, f)| Ok((at, f.ok_or(LinkError::BadDataPtr { at })? + env.fbase)))
+        .collect::<Result<_, LinkError>>()?;
+    let mut bakes = held;
+    let mut out_funcrefs = Vec::new();
+    for r in core::mem::take(&mut m.data_funcrefs) {
+        if let Some(&func) = env.funcs.get(r.name.as_str()) {
+            bakes.push((r.at, func));
+        } else {
+            out_funcrefs.push(DataFuncref {
+                at: r.at + dbase,
+                name: r.name,
+            });
+        }
+    }
+    let mut slots = Vec::with_capacity(bakes.len());
+    for (at, func) in bakes {
+        let end = at.checked_add(4).ok_or(LinkError::BadDataPtr { at })?;
+        let seg = m
+            .data
+            .iter_mut()
+            .rev()
+            .find(|d| {
+                d.offset <= at
+                    && d.offset
+                        .checked_add(d.bytes.len() as u64)
+                        .is_some_and(|seg_end| end <= seg_end)
+            })
+            .ok_or(LinkError::BadDataPtr { at })?;
+        let lo = (at - seg.offset) as usize;
+        seg.bytes[lo..lo + 4].copy_from_slice(&func.to_le_bytes());
+        slots.push(at + dbase);
+    }
+    m.data_funcref_slots.clear();
+    slots.sort_unstable();
+    slots.dedup();
+
+    // 3. Shift data segments by `dbase`.
+    for d in &mut m.data {
+        d.offset += dbase;
+    }
+
+    // 4. Rebase code data-address instructions without baking constants.
+    for f in &mut m.funcs {
+        for b in &mut f.blocks {
+            for inst in &mut b.insts {
+                match inst {
+                    Inst::DataSelf { offset, tls } => {
+                        let base = if *tls { env.tls_base } else { dbase };
+                        *offset = base.wrapping_add(*offset);
+                    }
+                    Inst::DataTop => {}
+                    Inst::DataSym(d) => {
+                        if let Ok(key) = core::str::from_utf8(&d.name) {
+                            let tab = if d.tls { env.tls } else { env.data };
+                            if let Some(&base) = tab.get(key) {
+                                *inst = Inst::DataSelf {
+                                    offset: base.wrapping_add(d.addend as u64),
+                                    tls: d.tls,
+                                };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(RebasedPicData {
+        data_ptrs: out_ptrs,
+        data_funcrefs: out_funcrefs,
+        data_funcref_slots: slots,
+    })
 }
 
 /// Place a unit a guest loads into its **running** window (DESIGN.md §22, #2167): the guest chose
