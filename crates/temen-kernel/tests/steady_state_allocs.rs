@@ -81,8 +81,20 @@ fn wait_index_steady_state_notify_cancel_and_sweeps_are_zero_alloc() {
     assert_eq!(woke, 0);
     assert_eq!(allocs, 0, "quiet futex notify must not allocate");
 
+    // On macOS, Rust's `std::sync::Mutex` and `Condvar` lazily box their underlying pthread
+    // primitives on first lock/notify inside a newly created `WaitSlot`, contributing up to 2
+    // stdlib-internal allocations per woken fresh `WaitSlot`. Linux and Windows use inline
+    // futex/SRW primitives and must allocate strictly 0.
+    let slot_wake_os_budget = |woken: usize| -> usize {
+        if cfg!(target_os = "macos") {
+            2 * woken
+        } else {
+            0
+        }
+    };
+
     // 2. Single-waiter park + notify: park allocates only the WaitSlot Arc (1 alloc, no VecDeque);
-    //    notify allocates 0!
+    //    notify allocates 0 in WaitIndex itself!
     let (park_allocs, park_res) = count_allocs(|| idx.register_futex(key, spec(0, 10), || true));
     assert!(matches!(park_res, RegisteredPark::Parked { .. }));
     assert_eq!(
@@ -91,27 +103,36 @@ fn wait_index_steady_state_notify_cancel_and_sweeps_are_zero_alloc() {
     );
     let (notify_allocs, woke) = count_allocs(|| idx.notify(key, 1, WakeReason::Ready));
     assert_eq!(woke, 1);
-    assert_eq!(notify_allocs, 0, "single-waiter notify must not allocate");
+    assert!(
+        notify_allocs <= slot_wake_os_budget(1),
+        "single-waiter notify allocated {notify_allocs} (max {})",
+        slot_wake_os_budget(1)
+    );
 
-    // 3. Multi-waiter notify (up to 8 inline waiters): 0 allocs on notify!
+    // 3. Multi-waiter notify (up to 8 inline waiters): 0 WaitIndex allocs on notify!
     for i in 0..8u32 {
         let _ = idx.register_futex(key, spec(0, 20 + i), || true);
     }
     let (notify8_allocs, woke8) = count_allocs(|| idx.notify_all(key, WakeReason::Ready));
     assert_eq!(woke8, 8);
-    assert_eq!(
-        notify8_allocs, 0,
-        "waking up to 8 waiters must not allocate"
+    assert!(
+        notify8_allocs <= slot_wake_os_budget(8),
+        "waking 8 waiters allocated {notify8_allocs} (max {})",
+        slot_wake_os_budget(8)
     );
 
-    // 4. Cancel of a parked waiter: 0 allocs!
+    // 4. Cancel of a parked waiter: 0 WaitIndex allocs!
     let _ = idx.register_futex(key, spec(0, 30), || true);
     let (cancel_allocs, canceled) =
         count_allocs(|| idx.cancel(key, ContextId(30), WakeReason::Timeout));
     assert!(canceled);
-    assert_eq!(cancel_allocs, 0, "cancel must not allocate");
+    assert!(
+        cancel_allocs <= slot_wake_os_budget(1),
+        "cancel allocated {cancel_allocs} (max {})",
+        slot_wake_os_budget(1)
+    );
 
-    // 5. Domain-scoped wake & context wake (up to 8 waiters): 0 allocs!
+    // 5. Domain-scoped wake & context wake (up to 8 waiters): 0 WaitIndex allocs!
     for i in 0..4u32 {
         let k = WaitKey::Futex {
             space: MemSpaceId(1),
@@ -122,12 +143,20 @@ fn wait_index_steady_state_notify_cancel_and_sweeps_are_zero_alloc() {
     let (wake_ctx_allocs, n) =
         count_allocs(|| idx.wake_context(DomainId(7), ContextId(100), WakeReason::Interrupted));
     assert_eq!(n, 1);
-    assert_eq!(wake_ctx_allocs, 0, "wake_context must not allocate");
+    assert!(
+        wake_ctx_allocs <= slot_wake_os_budget(1),
+        "wake_context allocated {wake_ctx_allocs} (max {})",
+        slot_wake_os_budget(1)
+    );
 
     let (wake_dom_allocs, n) =
         count_allocs(|| idx.wake_domain(DomainId(7), WakeReason::Interrupted, true));
     assert_eq!(n, 3);
-    assert_eq!(wake_dom_allocs, 0, "wake_domain must not allocate");
+    assert!(
+        wake_dom_allocs <= slot_wake_os_budget(3),
+        "wake_domain allocated {wake_dom_allocs} (max {})",
+        slot_wake_os_budget(3)
+    );
 }
 
 #[test]
@@ -151,6 +180,10 @@ fn budget_tree_and_serve_handoff_steady_state_are_zero_alloc() {
         )
         .expect("split");
 
+    // Warm up OS-level lazy Condvar/Mutex initialization (e.g. macOS pthread_cond_t boxing).
+    assert!(tree.acquire_lane(child));
+    tree.release_lane(child);
+
     let (budget_allocs, ()) = count_allocs(|| {
         for _ in 0..100 {
             assert!(tree.charge_mem(child, 4096));
@@ -169,11 +202,15 @@ fn budget_tree_and_serve_handoff_steady_state_are_zero_alloc() {
         "BudgetTree steady-state ops must not allocate"
     );
 
-    // ServeQueue direct-handoff claim/release/flush: 0 allocs.
+    // ServeQueue direct-handoff claim/release/flush: 0 allocs after warm-up.
     let q = ServeQueue::new(WaitableId(42));
     let waits = WaitIndex::default();
     let mut server_tls = 0i64;
     let _wait_guard = q.enter_handoff_wait_guard(&mut server_tls);
+    let tls0 = q.try_claim_handoff().expect("warm claim");
+    let _ = q.release_handoff(&waits, 1, false, tls0);
+    q.flush_handoff_wake(&waits);
+
     let (handoff_allocs, ()) = count_allocs(|| {
         for _ in 0..100 {
             let tls = q.try_claim_handoff().expect("claim handoff");
