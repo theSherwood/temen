@@ -1833,6 +1833,8 @@ impl ExecState {
     ///
     /// Pure and non-destructive: leaves `self` completely untouched so both freeze capture and
     /// non-destructive debugger snapshots (`RuntimeDebugSession::freeze_artifact`) share one path.
+    #[cold]
+    #[inline(never)]
     pub fn capture_frames(
         &self,
         base_code: &Code,
@@ -1852,6 +1854,10 @@ impl ExecState {
                 .funcs
                 .get(fr.func as usize)
                 .ok_or("frame func out of range")?;
+            let reg_types = cur_code
+                .func_reg_types
+                .get(fr.func as usize)
+                .ok_or("frame func reg_types out of range")?;
             let is_top = i + 1 == nframes;
             let op_pc: u32 = if !is_top {
                 // Non-top frame: if frame `i + 1` (1-indexed depth `i + 2`) is an async upcall,
@@ -1878,7 +1884,7 @@ impl ExecState {
                 .regs
                 .get(fr.base_reg..fr.base_reg + fr.num_regs as usize)
                 .ok_or("frame register window out of range")?;
-            let values = encode_typed_regs(regs_slice, &cf.reg_types)?;
+            let values = encode_typed_regs(regs_slice, reg_types)?;
             out_frames.push(FrameSnap {
                 unit_id: fr.unit_id,
                 func: fr.func,
@@ -1901,12 +1907,16 @@ impl ExecState {
                 .funcs
                 .get(fr.func as usize)
                 .ok_or("setjmp frame func out of range")?;
+            let reg_types = cur_code
+                .func_reg_types
+                .get(fr.func as usize)
+                .ok_or("setjmp frame reg_types out of range")?;
             let sj_pc = sj.resume_pc.checked_sub(1).ok_or("setjmp resume_pc == 0")?;
             let &(block, inst) = cf
                 .pc_to_ir
                 .get(sj_pc as usize)
                 .ok_or("setjmp pc out of pc_to_ir range")?;
-            let saved_values = encode_typed_regs(&sj.saved_regs, &cf.reg_types)?;
+            let saved_values = encode_typed_regs(&sj.saved_regs, reg_types)?;
             out_setjmps.push(SetJmpSnap {
                 token: sj.token,
                 frame_depth: sj.frame_depth as u32,
@@ -1934,6 +1944,8 @@ impl ExecState {
     /// unit, function, IR PC, call-site opcode and result signature, `Jit.invoke` barrier, async
     /// upcall signature, `Suspend` resume flag, `setjmp` site, and SSA register [`ValType`]
     /// against compiled verified IR (`#3318`, `#3034`).
+    #[cold]
+    #[inline(never)]
     pub fn restore_frames(
         base_code: &Code,
         fn_table: Option<&BytecodeFnTable>,
@@ -2040,6 +2052,7 @@ impl ExecState {
         for i in 0..nframes {
             let caller_code: &Code = resolved_units[i].as_deref().unwrap_or(base_code);
             let f_caller = &caller_code.funcs[frames[i].func as usize];
+            let caller_reg_types = &caller_code.func_reg_types[frames[i].func as usize];
             let op_pc = resolved_op_pcs[i];
 
             if i + 1 < nframes {
@@ -2106,7 +2119,7 @@ impl ExecState {
                     if nresults > 0 {
                         let start = dst as usize;
                         let end = start + nresults as usize;
-                        if f_caller.reg_types.get(start..end)
+                        if caller_reg_types.get(start..end)
                             != Some(f_callee.result_types.as_slice())
                         {
                             return Err("call-site result types mismatch");
@@ -2147,8 +2160,9 @@ impl ExecState {
         for (i, fs) in snap.frames.iter().enumerate() {
             let code_ref: &Code = resolved_units[i].as_deref().unwrap_or(base_code);
             let cf = &code_ref.funcs[frames[i].func as usize];
+            let reg_types = &code_ref.func_reg_types[frames[i].func as usize];
             let slice = &mut regs[frames[i].base_reg..frames[i].base_reg + cf.num_regs as usize];
-            decode_typed_regs(&fs.values, &cf.reg_types, slice)?;
+            decode_typed_regs(&fs.values, reg_types, slice)?;
         }
 
         // Pass 4: validate and reconstruct every `SetJmpCheckpoint`.
@@ -2160,6 +2174,7 @@ impl ExecState {
             let fidx = sj.frame_depth as usize - 1;
             let code_ref: &Code = resolved_units[fidx].as_deref().unwrap_or(base_code);
             let cf = &code_ref.funcs[frames[fidx].func as usize];
+            let reg_types = &code_ref.func_reg_types[frames[fidx].func as usize];
             let sj_pc =
                 cf.pc_to_ir
                     .iter()
@@ -2174,7 +2189,7 @@ impl ExecState {
                 .filter(|&p| (p as usize) < cf.ops.len())
                 .ok_or("setjmp resume_pc out of range")?;
             let mut saved_regs = vec![Reg::default(); cf.num_regs as usize];
-            decode_typed_regs(&sj.saved_values, &cf.reg_types, &mut saved_regs)?;
+            decode_typed_regs(&sj.saved_values, reg_types, &mut saved_regs)?;
             setjmps.push(SetJmpCheckpoint {
                 token: sj.token,
                 frame_depth: sj.frame_depth as usize,
@@ -2204,6 +2219,8 @@ impl ExecState {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn encode_typed_regs(
     regs: &[Reg],
     reg_types: &[ValType],
@@ -2228,6 +2245,8 @@ fn encode_typed_regs(
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
 fn decode_typed_regs(
     values: &[(u32, FrameVal)],
     reg_types: &[ValType],

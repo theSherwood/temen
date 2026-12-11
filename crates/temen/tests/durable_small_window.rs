@@ -169,14 +169,6 @@ fn a_freeze_request_to_a_run_without_an_arena_lands_nowhere() {
             let _ = ctl_tx.send(ctl);
         }));
         let out = run_runtime(compile_for(e, &m), 0, &[0], cfg);
-        assert!(
-            matches!(
-                out.exit,
-                ContextExit::Returned(ref v) if v == &[2_000_000]
-            ) || out.exit == ContextExit::Trapped(temen_kernel::Trap::OutOfFuel),
-            "{e:?}: expected clean completion or OutOfFuel freeze refusal, got {:?}",
-            out.exit
-        );
         let left = out
             .memory
             .as_ref()
@@ -184,6 +176,33 @@ fn a_freeze_request_to_a_run_without_an_arena_lands_nowhere() {
             .read_vec(0, WINDOW as u64)
             .expect("read window");
         assert!(left.iter().all(|&b| b == 0), "{e:?}: nothing was stored");
+        if let Some(ref snap) = out.snapshot {
+            // Phase 2 (#3318): un-instrumented Bytecode freezes via host-captured `TAG_FRAMES`
+            // without touching a single byte of the guest window, and thaws cleanly to completion.
+            let thawed = temen_runtime::thaw_with_args(
+                compile_for(e, &m),
+                temen_runtime::module_digest(&m),
+                0,
+                &[0],
+                snap,
+                clock_cfg(e, 0, None, None),
+            )
+            .expect("thaw un-instrumented FrameSnap");
+            assert_eq!(
+                thawed.exit,
+                ContextExit::Returned(vec![2_000_000]),
+                "{e:?}: thawed un-instrumented loop must finish cleanly"
+            );
+        } else {
+            assert!(
+                matches!(
+                    out.exit,
+                    ContextExit::Returned(ref v) if v == &[2_000_000]
+                ) || out.exit == ContextExit::Trapped(temen_kernel::Trap::OutOfFuel),
+                "{e:?}: expected clean completion, FrameSnap freeze, or OutOfFuel refusal, got {:?}",
+                out.exit
+            );
+        }
         done_rx
             .recv_timeout(Duration::from_secs(60))
             .expect("freeze request thread completes");

@@ -727,10 +727,6 @@ pub struct CompiledFunc {
     /// for results of instruction `ii`) so debugger reads return `None` before the defining
     /// instruction has executed.
     pub val_def_inst: Vec<Vec<u32>>,
-    /// 1:1 with `0..num_regs`: verified SSA [`temen_ir::ValType`] of every register slot in this
-    /// function's register window, used by host-captured `FrameSnap` capture & untrusted thaw
-    /// validation (`#3318`, `#3034`).
-    pub reg_types: Vec<temen_ir::ValType>,
 }
 
 /// Initial static data segment copied into a fresh domain window.
@@ -787,6 +783,10 @@ pub struct Code {
     pub source_module: Option<std::sync::Arc<Module>>,
     /// Stage 4 PIC shared-library metadata (`Some` iff compiled via [`compile_library`]).
     pub pic_meta: Option<Box<BcPicMeta>>,
+    /// Cold per-function register types (`1:1` with `funcs`, each `0..num_regs`), stored
+    /// out-of-line from [`CompiledFunc`] so hot dispatch stride and layout are unchanged.
+    /// Used only by host-captured `FrameSnap` capture & untrusted thaw validation (`#3318`, `#3034`).
+    pub func_reg_types: Vec<Vec<temen_ir::ValType>>,
 }
 
 impl Code {
@@ -889,8 +889,9 @@ fn compile_module_inner(
         .map(|f| TypeId::of_sig(&f.params, &f.results))
         .collect();
     let mut funcs = Vec::with_capacity(m.funcs.len());
+    let mut func_reg_types = Vec::with_capacity(m.funcs.len());
     for (idx, f) in m.funcs.iter().enumerate() {
-        funcs.push(compile_func(
+        let (cf, rtypes) = compile_func(
             m,
             idx as u32,
             f,
@@ -898,7 +899,9 @@ fn compile_module_inner(
             func_type_ids[idx],
             ref_func_slots,
             pic_index.as_ref(),
-        )?);
+        )?;
+        funcs.push(cf);
+        func_reg_types.push(rtypes);
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
     let initial_data = m
@@ -964,6 +967,7 @@ fn compile_module_inner(
         source_module: (ref_func_slots.is_none() && pic_unit.is_none())
             .then(|| std::sync::Arc::new(m.clone())),
         pic_meta,
+        func_reg_types,
     })
 }
 
@@ -1149,7 +1153,7 @@ fn compile_func(
     type_id: TypeId,
     ref_func_slots: Option<&[u32]>,
     pic_index: Option<&BcPicIndex>,
-) -> Result<CompiledFunc, CompileError> {
+) -> Result<(CompiledFunc, Vec<temen_ir::ValType>), CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
     }
@@ -2278,21 +2282,23 @@ fn compile_func(
         edge.target_pc = block_pcs[*target_blk as usize];
     }
 
-    Ok(CompiledFunc {
-        num_params: f.params.len() as u16,
-        num_results: f.results.len() as u8,
-        result_types: f.results.clone(),
-        num_regs: next_reg,
-        type_id,
-        ops,
-        edges,
-        moves,
-        arg_regs,
-        v128_pool,
-        cmpxchg_ops,
-        pc_to_ir,
-        val_regs,
-        val_def_inst,
+    Ok((
+        CompiledFunc {
+            num_params: f.params.len() as u16,
+            num_results: f.results.len() as u8,
+            result_types: f.results.clone(),
+            num_regs: next_reg,
+            type_id,
+            ops,
+            edges,
+            moves,
+            arg_regs,
+            v128_pool,
+            cmpxchg_ops,
+            pc_to_ir,
+            val_regs,
+            val_def_inst,
+        },
         reg_types,
-    })
+    ))
 }
