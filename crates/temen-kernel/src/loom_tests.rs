@@ -912,3 +912,149 @@ fn loom_serve_queue_handoff_vs_concurrent_enqueue_mutual_exclusion() {
         assert_eq!(waits.total_parked(), 0);
     });
 }
+
+/// Model 16 (`#3312`): two SPSC ring peers concurrently executing fused
+/// `notify_and_register_futex_checked` after bumping each other's bell word. Under every
+/// interleaving at least one peer observes the other's write (`Immediate`) or wakes the parked
+/// peer — zero lost wakeups and zero deadlocks.
+#[test]
+fn loom_fused_notify_and_wait_mutual_ring_no_lost_wake() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let bell_a = Arc::new(loom::sync::atomic::AtomicU32::new(0));
+        let bell_b = Arc::new(loom::sync::atomic::AtomicU32::new(0));
+        let key_a = WaitKey::Futex {
+            space: MemSpaceId(7),
+            offset: 0,
+        };
+        let key_b = WaitKey::Futex {
+            space: MemSpaceId(7),
+            offset: 64,
+        };
+
+        let wa = Arc::clone(&waits);
+        let ba1 = Arc::clone(&bell_a);
+        let bb1 = Arc::clone(&bell_b);
+        let peer_a = thread::spawn(move || {
+            let spec_a = WaiterSpec {
+                domain: DomainId(1),
+                ctx: ContextId(1),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            // Publish frame for B, then atomically wake B and wait on bell_a == 0.
+            bb1.store(1, Ordering::SeqCst);
+            let res = wa.notify_and_register_futex_checked(
+                key_b,
+                1,
+                WakeReason::Ready,
+                key_a,
+                spec_a,
+                || ba1.load(Ordering::SeqCst) == 0,
+                || false,
+            );
+            if let RegisteredPark::Parked { slot, .. } = res.park {
+                assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+            }
+            assert_eq!(ba1.load(Ordering::SeqCst), 1);
+        });
+
+        let wb = Arc::clone(&waits);
+        let ba2 = Arc::clone(&bell_a);
+        let bb2 = Arc::clone(&bell_b);
+        let peer_b = thread::spawn(move || {
+            let spec_b = WaiterSpec {
+                domain: DomainId(2),
+                ctx: ContextId(2),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            // Publish frame for A, then atomically wake A and wait on bell_b == 0.
+            ba2.store(1, Ordering::SeqCst);
+            let res = wb.notify_and_register_futex_checked(
+                key_a,
+                1,
+                WakeReason::Ready,
+                key_b,
+                spec_b,
+                || bb2.load(Ordering::SeqCst) == 0,
+                || false,
+            );
+            if let RegisteredPark::Parked { slot, .. } = res.park {
+                assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+            }
+            assert_eq!(bb2.load(Ordering::SeqCst), 1);
+        });
+
+        peer_a.join().unwrap();
+        peer_b.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+        assert!(!waits.has_pending_wakes());
+    });
+}
+
+/// Model 17 (`#3312`): `notify_and_register_futex_checked` racing with `revoke_domain` on the
+/// caller's domain must either reject with `Revoked` or deliver `WakeReason::Revoked` on the
+/// parked slot — never leaving an orphaned waiter or imbalanced `pending_wakes`.
+#[test]
+fn loom_fused_notify_and_wait_vs_revoke_domain() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let key_a = WaitKey::Futex {
+            space: MemSpaceId(7),
+            offset: 0,
+        };
+        let key_b = WaitKey::Futex {
+            space: MemSpaceId(7),
+            offset: 64,
+        };
+        let spec_b = WaiterSpec {
+            domain: DomainId(2),
+            ctx: ContextId(2),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let slot_b = match waits.register_futex(key_b, spec_b, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!(),
+        };
+
+        let wa = Arc::clone(&waits);
+        let caller = thread::spawn(move || {
+            let spec_a = WaiterSpec {
+                domain: DomainId(1),
+                ctx: ContextId(1),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            let res = wa.notify_and_register_futex_checked(
+                key_b,
+                1,
+                WakeReason::Ready,
+                key_a,
+                spec_a,
+                || true,
+                || false,
+            );
+            assert_eq!(res.woken, 1);
+            match res.park {
+                RegisteredPark::Revoked => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
+                }
+                _ => unreachable!(),
+            }
+        });
+
+        let wr = Arc::clone(&waits);
+        let revoker = thread::spawn(move || {
+            let _ = wr.revoke_domain(DomainId(1));
+        });
+
+        caller.join().unwrap();
+        revoker.join().unwrap();
+        assert_eq!(slot_b.poll(), Some(WakeReason::Ready));
+        assert_eq!(waits.total_parked(), 0);
+        assert!(!waits.has_pending_wakes());
+    });
+}

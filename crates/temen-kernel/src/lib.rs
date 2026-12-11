@@ -62,4 +62,4 @@ pub use types::{
     FIBER_RETURNED, FIBER_SUSPENDED, MAX_CAP_ARGS, MAX_SIG_HANDLER_NEST, WAIT_NOT_EQUAL, WAIT_OK,
     WAIT_TIMED_OUT,
 };
-pub use wait::{WaitIndex, WaitSlot, WaiterSpec, STRIPES};
+pub use wait::{NotifyAndPark, WaitIndex, WaitSlot, WaiterSpec, STRIPES};

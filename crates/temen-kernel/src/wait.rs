@@ -292,6 +292,18 @@ pub enum RegisteredPark {
     },
 }
 
+/// Outcome of [`WaitIndex::notify_and_register_futex_checked`] (`#3312`).
+pub struct NotifyAndPark {
+    /// Number of FIFO waiters woken on `notify_key`.
+    pub woken: u32,
+    /// When `woken == 1`, the `(DomainId, ContextId)` of the single woken peer so a cooperative
+    /// carrier can opportunistically hand execution directly to it when the caller parks
+    /// (Invariant 4: execution-carrier hint only, never priority or fairness policy).
+    pub handoff_hint: Option<(DomainId, ContextId)>,
+    /// Park registration result for the caller on `wait_key`.
+    pub park: RegisteredPark,
+}
+
 /// Optional host-level wake hook called *outside* `WaitIndex`'s lock whenever a waiter is woken
 /// (e.g., to push a woken cooperative Context or `GuestFiber` back onto a runnable queue).
 pub type WakeCallback = std::sync::Arc<dyn Fn(WaiterSpec, WakeReason) + Send + Sync>;
@@ -332,6 +344,15 @@ impl<T, const N: usize> SmallBatch<T, N> {
     #[inline]
     fn is_empty(&self) -> bool {
         self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn first(&self) -> Option<&T> {
+        if self.inline_len > 0 {
+            self.inline[0].as_ref()
+        } else {
+            self.overflow.first()
+        }
     }
 
     fn drain_into<F: FnMut(T)>(mut self, mut f: F) {
@@ -592,6 +613,21 @@ impl WaitIndex {
         I: FnOnce() -> bool,
     {
         let mut st = lock_unpoisoned(&self.state);
+        self.register_futex_locked(&mut st, key, spec, check_eq, interrupt_pending)
+    }
+
+    fn register_futex_locked<F, I>(
+        &self,
+        st: &mut WaitState,
+        key: WaitKey,
+        spec: WaiterSpec,
+        check_eq: F,
+        interrupt_pending: I,
+    ) -> RegisteredPark
+    where
+        F: FnOnce() -> bool,
+        I: FnOnce() -> bool,
+    {
         if st.revoked_domains.contains(&spec.domain) {
             return RegisteredPark::Revoked;
         }
@@ -615,13 +651,141 @@ impl WaitIndex {
             missed_ready: false,
         };
         st.queues.entry(key).or_default().push_back(entry);
-        drop(st);
         let decision = if spec.kind == ContextKind::GuestFiber {
             ParkDecision::YieldFiber
         } else {
             ParkDecision::Blocked(WakeReason::Ready)
         };
         RegisteredPark::Parked { slot, decision }
+    }
+
+    /// Fused doorbell wake + Dekker-ordered futex registration under a **single** queue mutex
+    /// acquisition (`#3312`).
+    ///
+    /// Wakes up to `notify_count` FIFO waiters on `notify_key` (with `#1171` stopped-reader
+    /// withholding) and atomically registers the caller on `wait_key` (sharing the exact same
+    /// `revoked_domains`, Dekker stripe fence, `check_eq`, paused, and interrupt checks as
+    /// [`Self::register_futex_checked`]) before dropping the queue lock and delivering wakes.
+    ///
+    /// Because the notify runs before wait registration under the same lock:
+    /// - Two peers executing mutual `notify_and_register_futex_checked` serialize cleanly with
+    ///   zero lost wakeups.
+    /// - Calling with `notify_key == wait_key` wakes pre-existing waiters without self-waking.
+    /// - When `woken == 1`, `handoff_hint` records the lone woken peer's `(DomainId, ContextId)`
+    ///   for opportunistic carrier hand-off when the caller parks (Invariant 4: carrier hint only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_and_register_futex_checked<F, I>(
+        &self,
+        notify_key: WaitKey,
+        notify_count: u32,
+        notify_reason: WakeReason,
+        wait_key: WaitKey,
+        spec: WaiterSpec,
+        check_eq: F,
+        interrupt_pending: I,
+    ) -> NotifyAndPark
+    where
+        F: FnOnce() -> bool,
+        I: FnOnce() -> bool,
+    {
+        if notify_count <= 1 {
+            let (entry, park) = {
+                let mut st = lock_unpoisoned(&self.state);
+                let taken = if notify_count == 1 {
+                    let withhold_paused =
+                        notify_reason == WakeReason::Ready && !st.paused_domains.is_empty();
+                    let WaitState {
+                        queues,
+                        paused_domains,
+                        ..
+                    } = &mut *st;
+                    let mut one = None;
+                    if let Some(q) = queues.get_mut(&notify_key) {
+                        one = q.pop_one_matching(
+                            |e| !(withhold_paused && paused_domains.contains(&e.spec.domain)),
+                            |e| {
+                                e.missed_ready = true;
+                            },
+                            &self.stripes,
+                            &notify_key,
+                        );
+                        if q.is_empty() {
+                            queues.remove(&notify_key);
+                        }
+                    }
+                    if one.is_some() {
+                        self.pending_wakes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    one
+                } else {
+                    None
+                };
+                let park = self.register_futex_locked(
+                    &mut st,
+                    wait_key,
+                    spec,
+                    check_eq,
+                    interrupt_pending,
+                );
+                (taken, park)
+            };
+            let (woken, handoff_hint) = match entry {
+                Some(e) => {
+                    let hint = (e.spec.domain, e.spec.ctx);
+                    let n = self.deliver_one_wake(e, notify_reason);
+                    (n, Some(hint))
+                }
+                None => (0, None),
+            };
+            return NotifyAndPark {
+                woken,
+                handoff_hint,
+                park,
+            };
+        }
+
+        let mut woken_batch: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
+        let park = {
+            let mut st = lock_unpoisoned(&self.state);
+            let withhold_paused =
+                notify_reason == WakeReason::Ready && !st.paused_domains.is_empty();
+            let WaitState {
+                queues,
+                paused_domains,
+                ..
+            } = &mut *st;
+            if let Some(q) = queues.get_mut(&notify_key) {
+                q.drain_matching(
+                    notify_count as usize,
+                    |e| !(withhold_paused && paused_domains.contains(&e.spec.domain)),
+                    |e| {
+                        e.missed_ready = true;
+                    },
+                    &mut woken_batch,
+                    &self.stripes,
+                    &notify_key,
+                );
+                if q.is_empty() {
+                    queues.remove(&notify_key);
+                }
+            }
+            if !woken_batch.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken_batch.len() as u64, Ordering::SeqCst);
+            }
+            self.register_futex_locked(&mut st, wait_key, spec, check_eq, interrupt_pending)
+        };
+        let handoff_hint = if woken_batch.len() == 1 {
+            woken_batch.first().map(|e| (e.spec.domain, e.spec.ctx))
+        } else {
+            None
+        };
+        let woken = self.deliver_wakes(woken_batch, notify_reason);
+        NotifyAndPark {
+            woken,
+            handoff_hint,
+            park,
+        }
     }
 
     /// Register a waiter on a kernel waitable object (`WaitKey::Object(id)`), guarded by
@@ -1526,5 +1690,134 @@ mod tests {
         assert_eq!(waker.join().unwrap(), 1);
         assert!(!idx.has_pending_wakes());
         assert_eq!(slot.poll(), Some(WakeReason::Freeze));
+    }
+
+    #[test]
+    fn notify_and_register_futex_wakes_peer_parks_caller_and_reports_handoff_hint() {
+        let idx = WaitIndex::default();
+        let bell_a = WaitKey::Futex {
+            space: MemSpaceId(9),
+            offset: 0,
+        };
+        let bell_b = WaitKey::Futex {
+            space: MemSpaceId(9),
+            offset: 64,
+        };
+        let spec_a = WaiterSpec {
+            domain: DomainId(1),
+            ctx: ContextId(10),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let spec_b = WaiterSpec {
+            domain: DomainId(2),
+            ctx: ContextId(20),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+
+        // Peer B parks waiting on bell_b.
+        let slot_b = match idx.register_futex(bell_b, spec_b, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!("peer B must park"),
+        };
+
+        // Peer A fuses notify(bell_b, 1) + wait(bell_a) under one lock.
+        let out = idx.notify_and_register_futex_checked(
+            bell_b,
+            1,
+            WakeReason::Ready,
+            bell_a,
+            spec_a,
+            || true,
+            || false,
+        );
+        assert_eq!(out.woken, 1);
+        assert_eq!(out.handoff_hint, Some((DomainId(2), ContextId(20))));
+        assert_eq!(slot_b.poll(), Some(WakeReason::Ready));
+        assert!(!idx.has_pending_wakes());
+        let slot_a = match out.park {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!("peer A must park"),
+        };
+
+        // Peer B replies with notify(bell_a, 1) + wait(bell_b) when bell_b already moved (check_eq=false).
+        let out2 = idx.notify_and_register_futex_checked(
+            bell_a,
+            1,
+            WakeReason::Ready,
+            bell_b,
+            spec_b,
+            || false,
+            || false,
+        );
+        assert_eq!(out2.woken, 1);
+        assert_eq!(out2.handoff_hint, Some((DomainId(1), ContextId(10))));
+        assert!(matches!(out2.park, RegisteredPark::Immediate(1)));
+        assert_eq!(slot_a.poll(), Some(WakeReason::Ready));
+        assert_eq!(idx.total_parked(), 0);
+        assert!(!idx.has_pending_wakes());
+    }
+
+    #[test]
+    fn notify_and_register_same_key_and_revoked_or_paused_domains() {
+        let idx = WaitIndex::default();
+        let key = WaitKey::Futex {
+            space: MemSpaceId(9),
+            offset: 128,
+        };
+        let spec_a = WaiterSpec {
+            domain: DomainId(1),
+            ctx: ContextId(1),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let spec_b = WaiterSpec {
+            domain: DomainId(2),
+            ctx: ContextId(2),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+
+        // Pre-existing waiter A on `key`; B does notify(key, 1) + wait(key) — wakes A, never self.
+        let slot_a = match idx.register_futex(key, spec_a, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!(),
+        };
+        let out = idx.notify_and_register_futex_checked(
+            key,
+            1,
+            WakeReason::Ready,
+            key,
+            spec_b,
+            || true,
+            || false,
+        );
+        assert_eq!(out.woken, 1);
+        assert_eq!(slot_a.poll(), Some(WakeReason::Ready));
+        let slot_b = match out.park {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!(),
+        };
+        assert_eq!(slot_b.poll(), None, "caller must not wake itself");
+
+        // Revoked caller still wakes peer? No — even if revoked, caller receives Revoked cleanly
+        // and total_parked stays consistent.
+        let _ = idx.revoke_domain(DomainId(1));
+        let out_rev = idx.notify_and_register_futex_checked(
+            key,
+            u32::MAX,
+            WakeReason::Ready,
+            key,
+            spec_a,
+            || true,
+            || false,
+        );
+        assert_eq!(out_rev.woken, 1);
+        assert_eq!(out_rev.handoff_hint, Some((DomainId(2), ContextId(2))));
+        assert!(matches!(out_rev.park, RegisteredPark::Revoked));
+        assert_eq!(slot_b.poll(), Some(WakeReason::Ready));
+        assert_eq!(idx.total_parked(), 0);
+        assert!(!idx.has_pending_wakes());
     }
 }

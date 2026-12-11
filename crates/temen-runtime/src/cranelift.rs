@@ -1630,6 +1630,170 @@ impl KernelBridge for CraneliftBridge {
 }
 
 impl CraneliftBridge {
+    /// Execute a fused doorbell `notify+wait` / `signal+wait` crossing (`#3312`) using
+    /// [`temen_kernel::WaitIndex::notify_and_register_futex_checked`] under a single lock,
+    /// delivering `WAIT_OK` (0), `WAIT_NOT_EQUAL` (1), or `WAIT_TIMED_OUT` (2) as `i64`.
+    fn execute_fused_futex_wait(
+        &self,
+        plan: crate::FusedFutexWaitPlan,
+        fuel: &mut FuelCell,
+    ) -> Result<i64, Trap> {
+        if crate::durable::is_window_unwinding(&self.world) {
+            return Ok(i64::from(temen_ir::durable_abi::WAIT_FROZEN));
+        }
+        if plan.timeout_ns == 0 {
+            if plan.notify_count > 0 {
+                let _ =
+                    self.world
+                        .waits
+                        .notify(plan.notify_key, plan.notify_count, WakeReason::Ready);
+            }
+            let eq = self
+                .world
+                .check_fused_wait_eq(&plan.wait_source, plan.expected);
+            return Ok(i64::from(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL }));
+        }
+        let deadline = (plan.timeout_ns > 0)
+            .then(|| self.world.runtime.deadline_after(plan.timeout_ns as u64));
+        let key = plan.wait_key;
+        let (ctx, kind) = current_ctx_and_kind();
+        let owner_world = if kind == ContextKind::GuestFiber {
+            &self.fuel_world
+        } else {
+            &self.world
+        };
+        let spec = WaiterSpec {
+            domain: owner_world.domain.id,
+            ctx,
+            kind,
+            interruptible: true,
+        };
+        let mut notified = false;
+        loop {
+            self.world.maybe_activate_pending_freeze();
+            if crate::durable::is_window_unwinding(&self.world) {
+                return Ok(i64::from(temen_ir::durable_abi::WAIT_FROZEN));
+            }
+            if self.caller_ended() {
+                return Err(Trap::Killed);
+            }
+            crate::powerbox::flush_carrier_deferred_handoffs(&self.world.waits);
+            let check_eq = || {
+                !self.caller_ended()
+                    && !crate::durable::is_window_unwinding(&self.world)
+                    && !self.world.domain.poll_flags().contains(PollFlags::FREEZE)
+                    && self
+                        .world
+                        .check_fused_wait_eq(&plan.wait_source, plan.expected)
+            };
+            let reg = if !notified {
+                notified = true;
+                self.world
+                    .waits
+                    .notify_and_register_futex_checked(
+                        plan.notify_key,
+                        plan.notify_count,
+                        WakeReason::Ready,
+                        key,
+                        spec,
+                        check_eq,
+                        || owner_world.domain.is_interrupt_pending(),
+                    )
+                    .park
+            } else {
+                self.world
+                    .waits
+                    .register_futex_checked(key, spec, check_eq, || {
+                        owner_world.domain.is_interrupt_pending()
+                    })
+            };
+            match reg {
+                RegisteredPark::Immediate(_) => {
+                    let pf = self.world.domain.poll_flags();
+                    if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                        return Err(self.terminal_fallback());
+                    }
+                    self.world.maybe_activate_pending_freeze();
+                    if crate::durable::is_window_unwinding(&self.world) {
+                        return Ok(i64::from(temen_ir::durable_abi::WAIT_FROZEN));
+                    }
+                    if pf.contains(PollFlags::PAUSED) {
+                        self.wait_pause_gate(fuel)?;
+                        continue;
+                    }
+                    return Ok(i64::from(WAIT_NOT_EQUAL));
+                }
+                RegisteredPark::Paused => {
+                    self.wait_pause_gate(fuel)?;
+                    continue;
+                }
+                RegisteredPark::Revoked => {
+                    return Err(self.terminal_fallback());
+                }
+                RegisteredPark::Interrupted => {
+                    return Ok(i64::from(WAIT_OK));
+                }
+                RegisteredPark::Parked { slot, decision } => {
+                    if matches!(kind, ContextKind::ServeHandler(_)) {
+                        PENDING_SERVE_PARK.with(|c| {
+                            *c.borrow_mut() = Some((key, slot, deadline, false));
+                        });
+                        self.release_single_for_park();
+                        let wake_val = park_current_fiber().ok_or(Trap::FiberFault)?;
+                        self.reacquire_single_after_park();
+                        let pf = self.world.domain.poll_flags();
+                        if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                            return Err(self.terminal_fallback());
+                        }
+                        if wake_val == i64::MIN {
+                            self.wait_pause_gate(fuel)?;
+                            continue;
+                        }
+                        return Ok(wake_val);
+                    } else if decision == ParkDecision::YieldFiber {
+                        {
+                            let mut fibers =
+                                owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rec) = fibers.get_mut(&ctx) {
+                                owner_world.set_fiber_parked(
+                                    rec,
+                                    FiberParkInfo {
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ctx,
+                                        reexec_on_wake: false,
+                                    },
+                                );
+                            }
+                        }
+                        self.release_single_for_park();
+                        let wake_val = park_current_fiber().ok_or(Trap::FiberFault)?;
+                        self.reacquire_single_after_park();
+                        let pf = self.world.domain.poll_flags();
+                        if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                            return Err(self.terminal_fallback());
+                        }
+                        return Ok(wake_val);
+                    } else {
+                        let reason = self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
+                        if matches!(reason, WakeReason::Paused) {
+                            self.wait_pause_gate(fuel)?;
+                            continue;
+                        }
+                        if matches!(reason, WakeReason::Freeze) {
+                            let _ = self.world.trigger_window_freeze();
+                            return Ok(i64::from(temen_ir::durable_abi::WAIT_FROZEN));
+                        }
+                        return wake_to_futex_status(reason)
+                            .map(i64::from)
+                            .map_err(|t| self.terminal_trap(t));
+                    }
+                }
+            }
+        }
+    }
+
     /// Unified out-of-line miss / `call_ex` path for `cap_call_fast` (`#3297`): handles L2 cache
     /// promotion, `!caps_has_fast`, `nargs == 3`, and buffer/complex ops (`call_fast() == None`)
     /// via `CapHandler::call_ex` while keeping `cap_fast_tramp_for::<CraneliftBridge>` tiny.
@@ -1866,6 +2030,18 @@ impl CraneliftBridge {
                 }
                 CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                     unreachable!("powerbox-resolved CapResult escaped dispatch")
+                }
+                CapResult::FusedFutexWait(plan) => {
+                    let status = self.execute_fused_futex_wait(*plan, fuel)?;
+                    if !results.is_empty() {
+                        results[0] = status;
+                        results[1..].fill(0);
+                    }
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        self.cap_call_post_poll(pf, fuel)?;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
                 }
                 CapResult::Ready0 => {
                     results.fill(0);
