@@ -360,3 +360,92 @@ fn emitted_faults_report_the_oracles_address() {
         );
     }
 }
+
+/// #2677 — when BOTH spans of a `mem.copy` / `mem.move` fault, emitted wasm-JIT and the oracle
+/// must report the same faulting address (`src` completely checked — bounds + pages — before `dst`,
+/// matching bytecode and Cranelift JIT), including the mixed case where `src` is past `mapped`
+/// inside the reserved domain while `dst` is past the reserved domain.
+#[test]
+fn mem_copy_dual_fault_reports_src_address_matching_oracle() {
+    let src = r#"memory 17
+func (i64, i64) -> (i64) {
+block 0 (vdst: i64, vsrc: i64) {
+  vlen = i64.const 64
+  mem.copy vdst vsrc vlen
+  return vdst
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vdst: i64, vsrc: i64) {
+  vlen = i64.const 64
+  mem.move vdst vsrc vlen
+  return vdst
+  }
+}
+"#;
+    let m = parse(src);
+    let (wasm, emitted) = compile_module_tierup_nullguard(&m, false, GUARD).expect("emits");
+    assert_eq!(emitted, vec![true, true], "copy and move both emit");
+
+    let cases: [(i64, i64, u64); 4] = [
+        (1 << 40, 1 << 41, 1 << 41), // both past reserved -> src
+        (8, 16, 16),                 // both in NULL guard -> src
+        (GUARD as i64 + 8, 16, 16),  // only src faults -> src
+        (8, GUARD as i64 + 8, 8),    // only dst faults -> dst
+    ];
+    for func in [0u32, 1] {
+        for (dst, src_addr, expect_addr) in cases {
+            let e = run_emitted(&wasm, func, &[dst, src_addr]);
+            let o = run_oracle(&m, func, &[dst, src_addr]);
+            let (Err((code, addr)), Err(want)) = (e, o) else {
+                panic!(
+                    "f{func}(dst={dst:#x}, src={src_addr:#x}) must trap on both tiers: emitted {e:?} vs oracle {o:?}"
+                );
+            };
+            assert_eq!(code, TRAP_MEMORY_FAULT);
+            assert_eq!(
+                (addr >= 0).then_some(addr as u64),
+                Some(expect_addr),
+                "f{func}(dst={dst:#x}, src={src_addr:#x}) emitted fault address"
+            );
+            assert_eq!(
+                want,
+                Some(expect_addr),
+                "f{func}(dst={dst:#x}, src={src_addr:#x}) oracle fault address"
+            );
+        }
+    }
+
+    // Mixed case (#2677): `src` is past `mapped` (`WIN_SIZE` = 128 KiB) but inside `reserved`
+    // (`1 << (WIN_LOG2 + 1)` = 256 KiB), while `dst` is past `reserved` (`1 << 40`). Both tiers
+    // check `src` completely (bounds + pages) before `dst` and report `src` (`WIN_SIZE + 8`).
+    let mixed_dst = 1i64 << 40;
+    let mixed_src = WIN_SIZE as i64 + 8;
+    for func in [0u32, 1] {
+        let e = run_emitted(&wasm, func, &[mixed_dst, mixed_src]);
+        let Err((code, addr)) = e else {
+            panic!("mixed f{func} must trap on emitted tier: {e:?}");
+        };
+        assert_eq!(code, TRAP_MEMORY_FAULT);
+        let emitted_addr = addr as u64;
+
+        let mut fuel = FUEL;
+        let init = vec![0u8; WIN_SIZE as usize];
+        let (ores, _) = run_capture_reserved(
+            &m,
+            func,
+            &[Value::I64(mixed_dst), Value::I64(mixed_src)],
+            &mut fuel,
+            &init,
+            WIN_LOG2 + 1,
+        );
+        assert!(ores.is_err(), "mixed oracle f{func} must trap");
+        let oracle_addr = temen_interp::last_capture_fault_addr();
+        assert_eq!(
+            Some(emitted_addr),
+            oracle_addr,
+            "mixed mapped<reserved f{func}: emitted vs oracle fault address"
+        );
+        assert_eq!(emitted_addr, mixed_src as u64);
+    }
+}

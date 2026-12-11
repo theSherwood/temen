@@ -515,8 +515,8 @@ impl OracleMem {
             return Ok(());
         }
         let sbase = self.confine_span(src, len)?;
-        let dbase = self.confine_span(dst, len)?;
         self.check_prot_span(sbase, len, false)?;
+        let dbase = self.confine_span(dst, len)?;
         self.check_prot_span(dbase, len, true)?;
         let buf: Vec<u8> = (0..len).map(|k| self.byte(sbase + k)).collect();
         for (k, b) in buf.into_iter().enumerate() {

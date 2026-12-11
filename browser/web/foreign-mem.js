@@ -366,6 +366,22 @@ export function drainSpares(engineMemory) {
 }
 
 /**
+ * Release every foreign memory (live registrations, minted windows, and spares) this agent holds
+ * for `engineMemory` back to the collector, freeing their virtual address space reservations and
+ * clearing their table slots (e.g. when a pooled Worker finishes a task and goes idle, `#2651`,
+ * `#3310` — including `execve`-minted windows whose `Region::Foreign` drops on the parent Worker).
+ */
+export function releaseAllForeign(engineMemory) {
+  const reg = registries.get(engineMemory);
+  if (!reg) return;
+  reg.spares.length = 0;
+  for (let id = 0; id < reg.mems.length; id++) {
+    if (reg.mems[id] !== undefined) releaseForeign(engineMemory, id);
+  }
+  reg.mems.length = 0;
+}
+
+/**
  * The engine's region over memory `id` is gone (`foreign_release`). A memory this agent minted is kept
  * as a spare, zeroing only the `[base, base + dirtyLen)` prefix the region could have touched (#2651),
  * while that prefix fits within `SPARE_BYTES` and there is room; any other is let go (`releaseForeign`).

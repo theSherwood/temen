@@ -5,7 +5,7 @@
 // a browser permits a blocking `Atomics.wait` only off the main thread, so the Workers do all the
 // blocking.
 
-import { adoptMemory, drainSpares, foreignMemory, headerOf, registerForeign, releaseForeign } from './foreign-mem.js';
+import { adoptMemory, foreignMemory, headerOf, registerForeign, releaseAllForeign, releaseForeign } from './foreign-mem.js';
 import { instantiateEngine } from './engine-imports.js';
 import { emittedTier, jsCapServicer, tierupJitArg, tierupJitRes, windowTier } from './coop-driver.js';
 const STACK = 1 << 20; // per-Worker stack
@@ -282,8 +282,7 @@ const js_cap_call = (slot, op, argsPtr, nArgs, mem) => {
 const cleanupTask = () => {
   for (const tier of [x2Tier, x2LeafTier]) tier?.free();
   if (x2Child !== null) ex.temen_dealloc(x2ChildScratch, ex.temen_wasmjit_call_scratch_bytes());
-  if (taskX2Mem) releaseForeign(memory, taskX2MemId);
-  drainSpares(memory);
+  releaseAllForeign(memory);
   x2Tier = null;
   x2LeafTier = null;
   x2Leaves.clear();
