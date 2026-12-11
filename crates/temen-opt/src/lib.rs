@@ -348,10 +348,10 @@ pub fn optimize_module_with(m: &Module, cfg: &OptConfig) -> Module {
     let types = &m.types;
     let has_memory = m.memory.is_some();
     let optimized = Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        data_ptrs: m.data_ptrs.clone(),
+        data_funcrefs: m.data_funcrefs.clone(),
         data_funcref_slots: m.data_funcref_slots.clone(),
-        tls: Vec::new(),
+        tls: m.tls.clone(),
         funcs: m
             .funcs
             .iter()
@@ -2821,4 +2821,96 @@ fn jump_thread(
             term: redirect_edges(&b.term, blocks, &consts[q]),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod pic_reloc_tests {
+    use super::*;
+    use temen_ir::{Data, DataFuncref, DataPtr, DataPtrTarget, Export, Memory, ValType};
+
+    #[test]
+    fn optimize_linked_preserves_pic_relocations_and_tls() {
+        let mut m = Module {
+            memory: Some(Memory {
+                size_log2: 18,
+                shadow: None,
+            }),
+            data: vec![
+                Data {
+                    offset: 65536,
+                    readonly: false,
+                    bytes: vec![0u8; 16],
+                },
+                Data {
+                    offset: 65552,
+                    readonly: true,
+                    bytes: b"hello".to_vec(),
+                },
+            ],
+            data_ptrs: vec![DataPtr {
+                at: 65536,
+                tls: false,
+                target: DataPtrTarget::SelfOff(65552),
+            }],
+            data_funcrefs: vec![DataFuncref {
+                at: 65544,
+                name: "ext_cb".into(),
+            }],
+            tls: vec![Data {
+                offset: 0,
+                readonly: false,
+                bytes: vec![1, 0, 0, 0, 0, 0, 0, 0],
+            }],
+            funcs: vec![
+                Func {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                    blocks: vec![Block {
+                        parent: 0,
+                        captures: vec![],
+                        params: vec![],
+                        insts: vec![Inst::Call {
+                            func: 1,
+                            args: Box::new([]),
+                        }],
+                        term: Terminator::Return(vec![0]),
+                    }],
+                },
+                Func {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                    blocks: vec![Block {
+                        parent: 0,
+                        captures: vec![],
+                        params: vec![],
+                        insts: vec![Inst::ConstI64(42)],
+                        term: Terminator::Return(vec![0]),
+                    }],
+                },
+            ],
+            exports: vec![Export {
+                name: "entry".into(),
+                func: 0,
+            }],
+            ..Module::default()
+        };
+        let orig_ptrs = m.data_ptrs.clone();
+        let orig_funcrefs = m.data_funcrefs.clone();
+        let orig_tls = m.tls.clone();
+        for opt in [LinkOpt::Default, LinkOpt::Speed] {
+            let out = optimize_linked(&m, opt);
+            assert_eq!(out.data_ptrs, orig_ptrs, "data_ptrs dropped at {opt:?}");
+            assert_eq!(
+                out.data_funcrefs, orig_funcrefs,
+                "data_funcrefs dropped at {opt:?}"
+            );
+            assert_eq!(out.tls, orig_tls, "tls dropped at {opt:?}");
+        }
+        // Also verify direct `optimize_module` preserves all three.
+        let out = optimize_module(&m);
+        assert_eq!(out.data_ptrs, orig_ptrs);
+        assert_eq!(out.data_funcrefs, orig_funcrefs);
+        assert_eq!(out.tls, orig_tls);
+        m.data_ptrs.clear();
+    }
 }
