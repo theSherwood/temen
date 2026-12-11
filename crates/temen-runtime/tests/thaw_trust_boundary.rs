@@ -277,6 +277,7 @@ fn decoder_rejects_non_canonical_and_unbounded_3145() {
             entry_func: 0,
             completed: None,
             artifact: None,
+            module_ir: None,
         });
         assert!(matches!(
             decode_runtime_artifact(&encode_runtime_artifact(&bad)),

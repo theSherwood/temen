@@ -783,6 +783,10 @@ pub struct Code {
     pub source_module: Option<std::sync::Arc<Module>>,
     /// Stage 4 PIC shared-library metadata (`Some` iff compiled via [`compile_library`]).
     pub pic_meta: Option<Box<BcPicMeta>>,
+    /// Cold per-function register types (`1:1` with `funcs`, each `0..num_regs`), stored
+    /// out-of-line from [`CompiledFunc`] so hot dispatch stride and layout are unchanged.
+    /// Used only by host-captured `FrameSnap` capture & untrusted thaw validation (`#3318`, `#3034`).
+    pub func_reg_types: Vec<Vec<temen_ir::ValType>>,
 }
 
 impl Code {
@@ -885,8 +889,9 @@ fn compile_module_inner(
         .map(|f| TypeId::of_sig(&f.params, &f.results))
         .collect();
     let mut funcs = Vec::with_capacity(m.funcs.len());
+    let mut func_reg_types = Vec::with_capacity(m.funcs.len());
     for (idx, f) in m.funcs.iter().enumerate() {
-        funcs.push(compile_func(
+        let (cf, rtypes) = compile_func(
             m,
             idx as u32,
             f,
@@ -894,7 +899,9 @@ fn compile_module_inner(
             func_type_ids[idx],
             ref_func_slots,
             pic_index.as_ref(),
-        )?);
+        )?;
+        funcs.push(cf);
+        func_reg_types.push(rtypes);
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
     let initial_data = m
@@ -960,7 +967,147 @@ fn compile_module_inner(
         source_module: (ref_func_slots.is_none() && pic_unit.is_none())
             .then(|| std::sync::Arc::new(m.clone())),
         pic_meta,
+        func_reg_types,
     })
+}
+
+fn push_inst_result_types(
+    m: &Module,
+    inst: &Inst,
+    cur_regs: &[u32],
+    reg_types: &mut Vec<temen_ir::ValType>,
+) -> Result<u32, CompileError> {
+    use temen_ir::ValType;
+    let before = reg_types.len();
+    match inst {
+        Inst::Store { .. }
+        | Inst::MemCopy { .. }
+        | Inst::MemMove { .. }
+        | Inst::MemFill { .. }
+        | Inst::AtomicStore { .. }
+        | Inst::AtomicFence { .. }
+        | Inst::VcpuTlsSet { .. }
+        | Inst::LongJmp { .. }
+        | Inst::V128Store { .. } => {}
+        Inst::ConstI32(_)
+        | Inst::IntCmp { .. }
+        | Inst::IntCmpImm { .. }
+        | Inst::Eqz { .. }
+        | Inst::FCmp { .. }
+        | Inst::RefFunc { .. }
+        | Inst::RefSym { .. }
+        | Inst::ExportHandle { .. }
+        | Inst::ImportAttach { .. }
+        | Inst::CapSelfTypeId { .. }
+        | Inst::CapSelfCovers { .. }
+        | Inst::SetJmp { .. }
+        | Inst::ThreadSpawn { .. }
+        | Inst::MemoryWait { .. }
+        | Inst::MemoryNotify { .. }
+        | Inst::VAnyTrue { .. }
+        | Inst::VAllTrue { .. }
+        | Inst::VBitmask { .. } => reg_types.push(ValType::I32),
+        Inst::ConstI64(_)
+        | Inst::DataSym(_)
+        | Inst::DataSelf { .. }
+        | Inst::DataTop
+        | Inst::VcpuTlsGet
+        | Inst::DurableShadowBase
+        | Inst::ContNew { .. }
+        | Inst::Suspend { .. } => reg_types.push(ValType::I64),
+        Inst::ConstF32(_) => reg_types.push(ValType::F32),
+        Inst::ConstF64(_) => reg_types.push(ValType::F64),
+        Inst::IntBin { ty, .. }
+        | Inst::IntBinImm { ty, .. }
+        | Inst::IntUn { ty, .. }
+        | Inst::AtomicLoad { ty, .. }
+        | Inst::AtomicRmw { ty, .. }
+        | Inst::AtomicCmpxchg { ty, .. } => reg_types.push(ty.val()),
+        Inst::FBin { ty, .. } | Inst::FUn { ty, .. } | Inst::Fma { ty, .. } => {
+            reg_types.push(ty.val());
+        }
+        Inst::Convert { op, .. } => reg_types.push(op.sig().2),
+        Inst::Cast { op, .. } => reg_types.push(op.sig().2),
+        Inst::FToISat { op, .. } | Inst::FToITrap { op, .. } => reg_types.push(op.parts().1.val()),
+        Inst::IToFConv { op, .. } => reg_types.push(op.parts().1.val()),
+        Inst::Load { op, .. } => reg_types.push(op.info().1),
+        Inst::Select { a, .. } => {
+            let reg = cur_regs
+                .get(*a as usize)
+                .copied()
+                .ok_or(CompileError::Unsupported("select operand out of range"))?;
+            let ty = reg_types
+                .get(reg as usize)
+                .copied()
+                .ok_or(CompileError::Unsupported("select reg type out of range"))?;
+            reg_types.push(ty);
+        }
+        Inst::ExtractLane { shape, .. } => reg_types.push(shape.lane_val()),
+        Inst::ConstV128(_)
+        | Inst::V128Load { .. }
+        | Inst::Splat { .. }
+        | Inst::ReplaceLane { .. }
+        | Inst::VIntBin { .. }
+        | Inst::VIntCmp { .. }
+        | Inst::VFloatCmp { .. }
+        | Inst::VShift { .. }
+        | Inst::VIntUn { .. }
+        | Inst::VSatBin { .. }
+        | Inst::VWiden { .. }
+        | Inst::VNarrow { .. }
+        | Inst::VConvert { .. }
+        | Inst::VPMinMax { .. }
+        | Inst::VPopcnt { .. }
+        | Inst::VAvgr { .. }
+        | Inst::VDot { .. }
+        | Inst::VDotI8 { .. }
+        | Inst::VExtMul { .. }
+        | Inst::VExtAddPairwise { .. }
+        | Inst::VQ15MulrSat { .. }
+        | Inst::VFma { .. }
+        | Inst::VFloatBin { .. }
+        | Inst::VFloatUn { .. }
+        | Inst::VBitBin { .. }
+        | Inst::VNot { .. }
+        | Inst::Bitselect { .. }
+        | Inst::Shuffle { .. }
+        | Inst::Swizzle { .. } => reg_types.push(ValType::V128),
+        Inst::Call { func, .. } => {
+            if let Some(callee) = m.funcs.get(*func as usize) {
+                reg_types.extend_from_slice(&callee.results);
+            }
+        }
+        Inst::CallIndirect(c) => reg_types.extend_from_slice(&func_sig(m, c.ty)?.results),
+        Inst::CapCall(c) => reg_types.extend_from_slice(&func_sig(m, c.sig)?.results),
+        Inst::CallImport(c) => {
+            let sig = m
+                .import_op_sig(c.import, c.op)
+                .ok_or(CompileError::InvalidTypeRef(c.import))?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::CallSym(c) => {
+            let sig = m
+                .import_op_sig(c.import, 0)
+                .ok_or(CompileError::InvalidTypeRef(c.import))?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::CallImportDyn(c) => {
+            let sig = m
+                .interface_ops(c.ty)
+                .and_then(|v| v.get(c.op as usize).copied())
+                .ok_or(CompileError::InvalidTypeRef(c.ty))?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::ContResume { .. } => {
+            reg_types.push(ValType::I32);
+            reg_types.push(ValType::I64);
+        }
+        Inst::ThreadJoin { .. } => {
+            reg_types.push(ValType::I64);
+            reg_types.push(ValType::I64);
+        }
+    }
+    Ok((reg_types.len() - before) as u32)
 }
 
 fn inst_result_count(m: &Module, inst: &Inst, func_results: &[u8]) -> Result<u32, CompileError> {
@@ -1006,16 +1153,17 @@ fn compile_func(
     type_id: TypeId,
     ref_func_slots: Option<&[u32]>,
     pic_index: Option<&BcPicIndex>,
-) -> Result<CompiledFunc, CompileError> {
+) -> Result<(CompiledFunc, Vec<temen_ir::ValType>), CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
     }
 
-    // Pass 1: assign a flat register index to every block-local ValIdx.
+    // Pass 1: assign a flat register index and verified `ValType` to every block-local ValIdx.
     // Captures alias the ancestor's register directly (zero runtime copies).
     let mut val_regs: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
     let mut val_def_inst: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
     let mut param_bases: Vec<u32> = Vec::with_capacity(f.blocks.len());
+    let mut reg_types: Vec<temen_ir::ValType> = Vec::new();
     let mut next_reg: u32 = 0;
 
     for b in &f.blocks {
@@ -1023,9 +1171,10 @@ fn compile_func(
         let mut regs = Vec::with_capacity(cap);
         let mut defs = Vec::with_capacity(cap);
         param_bases.push(next_reg);
-        for _ in 0..b.params.len() {
+        for &pty in &b.params {
             regs.push(next_reg);
             defs.push(0);
+            reg_types.push(pty);
             next_reg = next_reg
                 .checked_add(1)
                 .ok_or(CompileError::TooManyRegs(func_idx))?;
@@ -1036,7 +1185,7 @@ fn compile_func(
             defs.push(0);
         }
         for (ii, inst) in b.insts.iter().enumerate() {
-            let n = inst_result_count(m, inst, func_results)?;
+            let n = push_inst_result_types(m, inst, &regs, &mut reg_types)?;
             let def_after = (ii as u32).saturating_add(1);
             for _ in 0..n {
                 regs.push(next_reg);
@@ -1049,6 +1198,7 @@ fn compile_func(
         val_regs.push(regs);
         val_def_inst.push(defs);
     }
+    debug_assert_eq!(reg_types.len(), next_reg as usize);
 
     // Pass 2: emit instructions per block, recording each block's starting PC and pending
     // branch edge targets to patch in Pass 3.
@@ -2132,20 +2282,23 @@ fn compile_func(
         edge.target_pc = block_pcs[*target_blk as usize];
     }
 
-    Ok(CompiledFunc {
-        num_params: f.params.len() as u16,
-        num_results: f.results.len() as u8,
-        result_types: f.results.clone(),
-        num_regs: next_reg,
-        type_id,
-        ops,
-        edges,
-        moves,
-        arg_regs,
-        v128_pool,
-        cmpxchg_ops,
-        pc_to_ir,
-        val_regs,
-        val_def_inst,
-    })
+    Ok((
+        CompiledFunc {
+            num_params: f.params.len() as u16,
+            num_results: f.results.len() as u8,
+            result_types: f.results.clone(),
+            num_regs: next_reg,
+            type_id,
+            ops,
+            edges,
+            moves,
+            arg_regs,
+            v128_pool,
+            cmpxchg_ops,
+            pc_to_ir,
+            val_regs,
+            val_def_inst,
+        },
+        reg_types,
+    ))
 }

@@ -20,4 +20,5 @@ temen-ir.workspace = true
 temen-mask.workspace = true
 temen-mem.workspace = true
 temen-kernel.workspace = true
+temen-snapshot.workspace = true
 libm = "0.2"

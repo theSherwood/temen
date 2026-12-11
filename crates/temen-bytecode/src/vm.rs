@@ -15,6 +15,10 @@ use temen_kernel::{
 };
 use temen_mask::Window;
 use temen_mem::Region;
+use temen_snapshot::runtime::{
+    ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal, SetJmpSnap, MAX_FRAME_DEPTH,
+    MAX_SETJMPS,
+};
 
 use crate::compile::{BcOp, BranchEdge, Code, CompiledFunc, RegMove, CAP_NO_HANDLE};
 use crate::ops::{
@@ -1823,6 +1827,451 @@ impl ExecState {
     pub fn has_frames(&self) -> bool {
         !self.0.frames.is_empty()
     }
+
+    /// Capture this context's live call stack, typed SSA registers, `setjmp` checkpoints, and
+    /// async upcall markers into a canonical [`ContextFramesSnap`] (`#3318`).
+    ///
+    /// Pure and non-destructive: leaves `self` completely untouched so both freeze capture and
+    /// non-destructive debugger snapshots (`RuntimeDebugSession::freeze_artifact`) share one path.
+    #[cold]
+    #[inline(never)]
+    pub fn capture_frames(
+        &self,
+        base_code: &Code,
+        kind: ContextFramesKind,
+    ) -> Result<ContextFramesSnap, &'static str> {
+        let s = &*self.0;
+        if s.frames.is_empty() {
+            return Err("cannot capture finished ExecState with no frames");
+        }
+        let nframes = s.frames.len();
+        let mut out_frames = Vec::with_capacity(nframes);
+        let mut pending_resume = false;
+
+        for (i, fr) in s.frames.iter().enumerate() {
+            let cur_code = s.frame_code(i, base_code);
+            let cf = cur_code
+                .funcs
+                .get(fr.func as usize)
+                .ok_or("frame func out of range")?;
+            let reg_types = cur_code
+                .func_reg_types
+                .get(fr.func as usize)
+                .ok_or("frame func reg_types out of range")?;
+            let is_top = i + 1 == nframes;
+            let op_pc: u32 = if !is_top {
+                // Non-top frame: if frame `i + 1` (1-indexed depth `i + 2`) is an async upcall,
+                // `fr.pc` was not incremented and points directly at the interrupted op. Otherwise
+                // `fr.pc` points one past the call / `Jit.invoke` op (`call_pc + 1`).
+                if s.upcall_frames.contains(&(i + 2)) {
+                    fr.pc
+                } else {
+                    fr.pc.checked_sub(1).ok_or("non-top frame pc == 0")?
+                }
+            } else if let Some(p) = s.pending {
+                if matches!(cf.ops.get(p.op_pc as usize), Some(BcOp::Suspend { .. })) {
+                    pending_resume = true;
+                }
+                p.op_pc
+            } else {
+                fr.pc
+            };
+            let &(block, inst) = cf
+                .pc_to_ir
+                .get(op_pc as usize)
+                .ok_or("frame pc out of pc_to_ir range")?;
+            let regs_slice = s
+                .regs
+                .get(fr.base_reg..fr.base_reg + fr.num_regs as usize)
+                .ok_or("frame register window out of range")?;
+            let values = encode_typed_regs(regs_slice, reg_types)?;
+            out_frames.push(FrameSnap {
+                unit_id: fr.unit_id,
+                func: fr.func,
+                block,
+                inst,
+                invoke_flags: fr.invoke_flags,
+                values,
+            });
+        }
+
+        let mut out_setjmps = Vec::with_capacity(s.setjmps.len());
+        for sj in &s.setjmps {
+            if sj.frame_depth == 0 || sj.frame_depth > nframes {
+                return Err("setjmp frame_depth out of range");
+            }
+            let fidx = sj.frame_depth - 1;
+            let fr = &s.frames[fidx];
+            let cur_code = s.frame_code(fidx, base_code);
+            let cf = cur_code
+                .funcs
+                .get(fr.func as usize)
+                .ok_or("setjmp frame func out of range")?;
+            let reg_types = cur_code
+                .func_reg_types
+                .get(fr.func as usize)
+                .ok_or("setjmp frame reg_types out of range")?;
+            let sj_pc = sj.resume_pc.checked_sub(1).ok_or("setjmp resume_pc == 0")?;
+            let &(block, inst) = cf
+                .pc_to_ir
+                .get(sj_pc as usize)
+                .ok_or("setjmp pc out of pc_to_ir range")?;
+            let saved_values = encode_typed_regs(&sj.saved_regs, reg_types)?;
+            out_setjmps.push(SetJmpSnap {
+                token: sj.token,
+                frame_depth: sj.frame_depth as u32,
+                block,
+                inst,
+                saved_values,
+            });
+        }
+
+        let upcall_depths: Vec<u32> = s.upcall_frames.iter().map(|&d| d as u32).collect();
+
+        Ok(ContextFramesSnap {
+            kind,
+            frames: out_frames,
+            setjmps: out_setjmps,
+            next_setjmp_token: s.next_setjmp_token,
+            upcall_depths,
+            pending_resume,
+            entry_pending_safepoint: s.entry_pending_safepoint,
+            is_fiber: s.is_fiber,
+        })
+    }
+
+    /// Reconstruct an [`ExecState`] from an untrusted [`ContextFramesSnap`], validating every
+    /// unit, function, IR PC, call-site opcode and result signature, `Jit.invoke` barrier, async
+    /// upcall signature, `Suspend` resume flag, `setjmp` site, and SSA register [`ValType`]
+    /// against compiled verified IR (`#3318`, `#3034`).
+    #[cold]
+    #[inline(never)]
+    pub fn restore_frames(
+        base_code: &Code,
+        fn_table: Option<&BytecodeFnTable>,
+        snap: &ContextFramesSnap,
+        max_call_depth: usize,
+    ) -> Result<ExecState, &'static str> {
+        const MAX_TOTAL_REGS: usize = 4_194_304;
+
+        let nframes = snap.frames.len();
+        if nframes == 0 || nframes > max_call_depth.min(MAX_FRAME_DEPTH) {
+            return Err("invalid frame stack depth");
+        }
+        if snap.setjmps.len() > MAX_SETJMPS {
+            return Err("too many setjmp checkpoints");
+        }
+        if snap.pending_resume && !snap.is_fiber {
+            return Err("pending_resume set on non-fiber context");
+        }
+
+        // Validate strictly ascending upcall depths in `2..=nframes`.
+        let mut prev_upcall: Option<u32> = None;
+        for &d in &snap.upcall_depths {
+            if d < 2 || (d as usize) > nframes {
+                return Err("upcall depth out of range");
+            }
+            if prev_upcall.is_some_and(|p| d <= p) {
+                return Err("non-ascending upcall_depths");
+            }
+            prev_upcall = Some(d);
+        }
+
+        // Pass 1: resolve every frame's `Code`, `CompiledFunc`, and entry `op_pc`.
+        let mut resolved_units: Vec<Option<Arc<Code>>> = Vec::with_capacity(nframes);
+        let mut resolved_op_pcs: Vec<u32> = Vec::with_capacity(nframes);
+        let mut frames: Vec<Frame> = Vec::with_capacity(nframes);
+        let mut frame_units: Vec<(usize, Arc<Code>)> = Vec::new();
+        let mut total_regs: usize = 0;
+
+        let resolve_unit = |unit_id: u32| -> Result<Option<Arc<Code>>, &'static str> {
+            if unit_id == 0 {
+                if let Some(tbl) = fn_table {
+                    if tbl.is_linked() {
+                        let u = tbl.get_unit(0).ok_or("missing linked unit 0")?;
+                        return Ok(Some(u));
+                    }
+                }
+                Ok(None)
+            } else {
+                let u = fn_table
+                    .and_then(|t| t.get_unit(unit_id))
+                    .ok_or("unknown frame unit_id")?;
+                Ok(Some(u))
+            }
+        };
+
+        for (i, fs) in snap.frames.iter().enumerate() {
+            if fs.invoke_flags > FRAME_JIT_INVOKE {
+                return Err("invalid frame invoke_flags");
+            }
+            if i == 0 && (fs.invoke_flags & FRAME_JIT_INVOKE) != 0 {
+                return Err("bottom frame cannot carry FRAME_JIT_INVOKE");
+            }
+            let unit_arc = resolve_unit(fs.unit_id)?;
+            let code_ref: &Code = unit_arc.as_deref().unwrap_or(base_code);
+            let cf = code_ref
+                .funcs
+                .get(fs.func as usize)
+                .ok_or("frame func out of range")?;
+            if i == 0 && snap.is_fiber && cf.result_types.as_slice() != [ValType::I64] {
+                return Err("fiber bottom frame does not return i64");
+            }
+            let op_pc =
+                cf.pc_to_ir
+                    .iter()
+                    .position(|&loc| loc == (fs.block, fs.inst))
+                    .ok_or("frame ir_pc not found in verified function")? as u32;
+            let num_regs = cf.num_regs;
+            let base_reg = total_regs;
+            total_regs = total_regs
+                .checked_add(num_regs as usize)
+                .ok_or("restored register count overflow")?;
+            if total_regs > MAX_TOTAL_REGS {
+                return Err("restored register file exceeds limit");
+            }
+            if let Some(ref arc) = unit_arc {
+                frame_units.push((i, Arc::clone(arc)));
+            }
+            resolved_units.push(unit_arc);
+            resolved_op_pcs.push(op_pc);
+            frames.push(Frame {
+                unit_id: fs.unit_id,
+                func: fs.func,
+                pc: op_pc,
+                num_regs,
+                base_reg,
+                ret_dst: usize::MAX,
+                invoke_flags: fs.invoke_flags,
+            });
+        }
+
+        // Pass 2: validate caller -> callee edges and derive exact `caller.pc` & `callee.ret_dst`,
+        // plus validate top-frame `pending_resume` (`Suspend`).
+        let mut pending: Option<PendingResult> = None;
+        for i in 0..nframes {
+            let caller_code: &Code = resolved_units[i].as_deref().unwrap_or(base_code);
+            let f_caller = &caller_code.funcs[frames[i].func as usize];
+            let caller_reg_types = &caller_code.func_reg_types[frames[i].func as usize];
+            let op_pc = resolved_op_pcs[i];
+
+            if i + 1 < nframes {
+                let callee_code: &Code = resolved_units[i + 1].as_deref().unwrap_or(base_code);
+                let f_callee = &callee_code.funcs[frames[i + 1].func as usize];
+                let callee_depth = (i + 2) as u32;
+
+                if snap.upcall_depths.contains(&callee_depth) {
+                    if frames[i + 1].unit_id != 0 || frames[i + 1].invoke_flags != 0 {
+                        return Err("upcall frame must be plain base-module frame");
+                    }
+                    let want_sig = TypeId::of_sig(&[ValType::I64, ValType::I32], &[]);
+                    if f_callee.type_id != want_sig {
+                        return Err("upcall frame signature mismatch");
+                    }
+                    frames[i].pc = op_pc;
+                    frames[i + 1].ret_dst = usize::MAX;
+                } else {
+                    let caller_op = f_caller
+                        .ops
+                        .get(op_pc as usize)
+                        .ok_or("caller op_pc out of range")?;
+                    let (dst, nresults) = if (frames[i + 1].invoke_flags & FRAME_JIT_INVOKE) != 0 {
+                        if frames[i + 1].unit_id == 0 || frames[i + 1].func != 0 {
+                            return Err("FRAME_JIT_INVOKE callee must be unit >= 1 func 0");
+                        }
+                        match *caller_op {
+                            BcOp::CapCall { dst, nresults, .. } => (dst, nresults),
+                            _ => return Err("FRAME_JIT_INVOKE caller op is not CapCall"),
+                        }
+                    } else {
+                        match *caller_op {
+                            BcOp::Call {
+                                dst,
+                                func,
+                                nresults,
+                                ..
+                            } => {
+                                if frames[i + 1].unit_id != frames[i].unit_id
+                                    || frames[i + 1].func != func
+                                {
+                                    return Err("direct Call callee mismatch");
+                                }
+                                (dst, nresults)
+                            }
+                            BcOp::CallIndirect {
+                                dst,
+                                expected_type,
+                                nresults,
+                                ..
+                            } => {
+                                if f_callee.type_id != expected_type {
+                                    return Err("CallIndirect callee TypeId mismatch");
+                                }
+                                (dst, nresults)
+                            }
+                            BcOp::PicCallSym { dst, nresults, .. } => (dst, nresults),
+                            _ => return Err("non-top caller op is not a call instruction"),
+                        }
+                    };
+                    if nresults != f_callee.num_results {
+                        return Err("call-site result count mismatch");
+                    }
+                    if nresults > 0 {
+                        let start = dst as usize;
+                        let end = start + nresults as usize;
+                        if caller_reg_types.get(start..end)
+                            != Some(f_callee.result_types.as_slice())
+                        {
+                            return Err("call-site result types mismatch");
+                        }
+                    }
+                    let next_pc = op_pc
+                        .checked_add(1)
+                        .filter(|&p| (p as usize) < f_caller.ops.len())
+                        .ok_or("caller next_pc out of range")?;
+                    frames[i].pc = next_pc;
+                    frames[i + 1].ret_dst = frames[i].base_reg + dst as usize;
+                }
+            } else if snap.pending_resume {
+                match f_caller.ops.get(op_pc as usize) {
+                    Some(&BcOp::Suspend { dst, .. }) => {
+                        let next_pc = op_pc
+                            .checked_add(1)
+                            .filter(|&p| (p as usize) < f_caller.ops.len())
+                            .ok_or("suspend next_pc out of range")?;
+                        frames[i].pc = next_pc;
+                        pending = Some(PendingResult {
+                            base_reg: frames[i].base_reg,
+                            dst_reg: dst,
+                            count: 1,
+                            op_pc,
+                        });
+                    }
+                    _ => return Err("pending_resume top op is not Suspend"),
+                }
+            } else {
+                frames[i].pc = op_pc;
+            }
+        }
+
+        // Pass 3: populate flat register file, validating every `(reg_idx, FrameVal)` against the
+        // verified function's `reg_types`.
+        let mut regs = vec![Reg::default(); total_regs];
+        for (i, fs) in snap.frames.iter().enumerate() {
+            let code_ref: &Code = resolved_units[i].as_deref().unwrap_or(base_code);
+            let cf = &code_ref.funcs[frames[i].func as usize];
+            let reg_types = &code_ref.func_reg_types[frames[i].func as usize];
+            let slice = &mut regs[frames[i].base_reg..frames[i].base_reg + cf.num_regs as usize];
+            decode_typed_regs(&fs.values, reg_types, slice)?;
+        }
+
+        // Pass 4: validate and reconstruct every `SetJmpCheckpoint`.
+        let mut setjmps = Vec::with_capacity(snap.setjmps.len());
+        for sj in &snap.setjmps {
+            if sj.frame_depth == 0 || (sj.frame_depth as usize) > nframes {
+                return Err("setjmp frame_depth out of range");
+            }
+            let fidx = sj.frame_depth as usize - 1;
+            let code_ref: &Code = resolved_units[fidx].as_deref().unwrap_or(base_code);
+            let cf = &code_ref.funcs[frames[fidx].func as usize];
+            let reg_types = &code_ref.func_reg_types[frames[fidx].func as usize];
+            let sj_pc =
+                cf.pc_to_ir
+                    .iter()
+                    .position(|&loc| loc == (sj.block, sj.inst))
+                    .ok_or("setjmp ir_pc not found in verified function")? as u32;
+            let dst = match cf.ops.get(sj_pc as usize) {
+                Some(&BcOp::SetJmp { dst, .. }) => dst,
+                _ => return Err("setjmp ir_pc is not SetJmp"),
+            };
+            let resume_pc = sj_pc
+                .checked_add(1)
+                .filter(|&p| (p as usize) < cf.ops.len())
+                .ok_or("setjmp resume_pc out of range")?;
+            let mut saved_regs = vec![Reg::default(); cf.num_regs as usize];
+            decode_typed_regs(&sj.saved_values, reg_types, &mut saved_regs)?;
+            setjmps.push(SetJmpCheckpoint {
+                token: sj.token,
+                frame_depth: sj.frame_depth as usize,
+                resume_pc,
+                dst_reg: frames[fidx].base_reg + dst as usize,
+                saved_regs,
+            });
+        }
+
+        let upcall_frames: Vec<usize> = snap.upcall_depths.iter().map(|&d| d as usize).collect();
+
+        Ok(ExecState(Box::new(ExecStateInner {
+            regs,
+            frames,
+            frame_units,
+            entry_pending_safepoint: snap.entry_pending_safepoint,
+            pending,
+            setjmps,
+            next_setjmp_token: snap.next_setjmp_token,
+            scratch_moves: Vec::new(),
+            upcall_frames,
+            durable_shadow_base: 0,
+            tierup: None,
+            is_fiber: snap.is_fiber,
+            cap_args: [0i64; MAX_CAP_ARGS],
+        })))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn encode_typed_regs(
+    regs: &[Reg],
+    reg_types: &[ValType],
+) -> Result<Vec<(u32, FrameVal)>, &'static str> {
+    if regs.len() != reg_types.len() {
+        return Err("register slice length does not match reg_types");
+    }
+    let mut out = Vec::new();
+    for (idx, (&reg, &ty)) in regs.iter().zip(reg_types.iter()).enumerate() {
+        if reg.0 == 0 {
+            continue;
+        }
+        let val = match ty {
+            ValType::I32 | ValType::Cap => FrameVal::I32(reg.i32()),
+            ValType::I64 | ValType::Ref => FrameVal::I64(reg.i64()),
+            ValType::F32 => FrameVal::F32(reg.0 as u32),
+            ValType::F64 => FrameVal::F64(reg.0 as u64),
+            ValType::V128 => FrameVal::V128(reg.v128()),
+        };
+        out.push((idx as u32, val));
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_typed_regs(
+    values: &[(u32, FrameVal)],
+    reg_types: &[ValType],
+    dst: &mut [Reg],
+) -> Result<(), &'static str> {
+    let mut prev: Option<u32> = None;
+    for &(reg_idx, val) in values {
+        if prev.is_some_and(|p| reg_idx <= p) {
+            return Err("non-ascending frame register index");
+        }
+        prev = Some(reg_idx);
+        let &expected_ty = reg_types
+            .get(reg_idx as usize)
+            .ok_or("frame register index out of range")?;
+        let reg = match (expected_ty, val) {
+            (ValType::I32 | ValType::Cap, FrameVal::I32(x)) => Reg::from_i32(x),
+            (ValType::I64 | ValType::Ref, FrameVal::I64(x)) => Reg::from_i64(x),
+            (ValType::F32, FrameVal::F32(bits)) => Reg::from_f32_bits(bits),
+            (ValType::F64, FrameVal::F64(bits)) => Reg::from_f64_bits(bits),
+            (ValType::V128, FrameVal::V128(bytes)) => Reg::from_v128(bytes),
+            _ => return Err("frame register ValType mismatch"),
+        };
+        dst[reg_idx as usize] = reg;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -4411,5 +4860,289 @@ mod tests {
             run_simple(&m, &[], None).0,
             Step::Finished(ContextExit::Returned(vec![-7]))
         );
+    }
+
+    #[test]
+    fn capture_and_restore_frames_mid_recursion_and_setjmp() {
+        // Recursive factorial + setjmp/longjmp across a capture/restore boundary.
+        // f0(n): if setjmp(0) == 0 { call f1(n) } else { return r }
+        // f1(n): if n <= 1 { longjmp(0, 77); unreachable } else { call f1(n - 1); return 0 }
+        let m = Module {
+            memory: Some(Memory {
+                size_log2: 16,
+                shadow: None,
+            }),
+            funcs: vec![
+                Func {
+                    params: vec![ValType::I64],
+                    results: vec![ValType::I32],
+                    blocks: vec![
+                        Block {
+                            parent: 0,
+                            captures: vec![],
+                            params: vec![ValType::I64],
+                            insts: vec![
+                                Inst::ConstI64(0),
+                                Inst::SetJmp { buf: 1 },
+                                Inst::Eqz {
+                                    ty: IntTy::I32,
+                                    a: 2,
+                                },
+                            ],
+                            term: Terminator::BrIf {
+                                cond: 3,
+                                then_blk: 1,
+                                then_args: vec![],
+                                else_blk: 2,
+                                else_args: vec![],
+                            },
+                        },
+                        Block {
+                            parent: 0,
+                            captures: vec![(0, 0)],
+                            params: vec![],
+                            insts: vec![
+                                Inst::Call {
+                                    func: 1,
+                                    args: Box::new([0]),
+                                },
+                                Inst::ConstI32(-1),
+                            ],
+                            term: Terminator::Return(vec![2]),
+                        },
+                        Block {
+                            parent: 0,
+                            captures: vec![(0, 2)],
+                            params: vec![],
+                            insts: vec![],
+                            term: Terminator::Return(vec![0]),
+                        },
+                    ],
+                },
+                Func {
+                    params: vec![ValType::I64],
+                    results: vec![ValType::I64],
+                    blocks: vec![
+                        Block {
+                            parent: 0,
+                            captures: vec![],
+                            params: vec![ValType::I64],
+                            insts: vec![Inst::IntCmpImm {
+                                ty: IntTy::I64,
+                                op: temen_ir::CmpOp::LeS,
+                                a: 0,
+                                imm: 1,
+                            }],
+                            term: Terminator::BrIf {
+                                cond: 1,
+                                then_blk: 1,
+                                then_args: vec![],
+                                else_blk: 2,
+                                else_args: vec![],
+                            },
+                        },
+                        Block {
+                            parent: 0,
+                            captures: vec![],
+                            params: vec![],
+                            insts: vec![
+                                Inst::ConstI64(0),
+                                Inst::ConstI32(77),
+                                Inst::LongJmp { buf: 0, val: 1 },
+                            ],
+                            term: Terminator::Unreachable,
+                        },
+                        Block {
+                            parent: 0,
+                            captures: vec![(0, 0)],
+                            params: vec![],
+                            insts: vec![
+                                Inst::IntBinImm {
+                                    ty: IntTy::I64,
+                                    op: temen_ir::BinOp::Sub,
+                                    a: 0,
+                                    imm: 1,
+                                },
+                                Inst::Call {
+                                    func: 1,
+                                    args: Box::new([1]),
+                                },
+                            ],
+                            term: Terminator::Return(vec![2]),
+                        },
+                    ],
+                },
+            ],
+            ..Module::default()
+        };
+
+        let code = crate::compile::compile_module(&m).expect("compile");
+        let region = Region::new(1 << 16, 4096);
+        let win = Window::new(16);
+        let mem = MemView {
+            region: Some(&region),
+            window: Some(win),
+            readonly_ranges: &[],
+            page_prots: None,
+            null_guard: 0,
+            page_size: 4096,
+            backed_pages: None,
+            demand_limit: 0,
+        };
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(1_000);
+        let mut st = ExecState::new_entry(&code, 0, &[5]).expect("entry");
+        // Run just 4 safepoints so we are deep inside recursive `f1` with a live `setjmp`.
+        let step_mid = step(
+            &code,
+            &mut st,
+            &mem,
+            &mut fuel,
+            &poll,
+            &mut 0,
+            StepConfig {
+                quantum: 4,
+                ..StepConfig::default()
+            },
+        );
+        assert_eq!(step_mid, Step::Yield(YieldReason::Quantum));
+        assert!(st.frame_depth() >= 3);
+
+        let snap = st
+            .capture_frames(&code, ContextFramesKind::Root)
+            .expect("capture_frames");
+        assert_eq!(snap.frames.len(), st.frame_depth());
+        assert_eq!(snap.setjmps.len(), 1);
+
+        // Restore into a fresh ExecState and run to completion.
+        let mut restored = ExecState::restore_frames(&code, None, &snap, DEFAULT_MAX_CALL_DEPTH)
+            .expect("restore_frames");
+        let step_end = step(
+            &code,
+            &mut restored,
+            &mem,
+            &mut fuel,
+            &poll,
+            &mut 0,
+            StepConfig::default(),
+        );
+        assert_eq!(step_end, Step::Finished(ContextExit::Returned(vec![77])));
+
+        // ---- Tamper rejections (`#3034`) ----
+        // 1. Wrong register ValType (I64 supplied for an I32 register).
+        let mut bad_ty = snap.clone();
+        bad_ty.frames[0].values = vec![(0, FrameVal::I32(1))]; // reg 0 is I64 param
+        assert!(ExecState::restore_frames(&code, None, &bad_ty, DEFAULT_MAX_CALL_DEPTH).is_err());
+
+        // 2. Out-of-range register index.
+        let mut bad_reg = snap.clone();
+        bad_reg.frames[0].values = vec![(999, FrameVal::I64(1))];
+        assert!(ExecState::restore_frames(&code, None, &bad_reg, DEFAULT_MAX_CALL_DEPTH).is_err());
+
+        // 3. Forged caller PC pointing at a non-call op.
+        let mut bad_caller = snap.clone();
+        bad_caller.frames[0].block = 0;
+        bad_caller.frames[0].inst = 0; // ConstI64, not Call
+        assert!(
+            ExecState::restore_frames(&code, None, &bad_caller, DEFAULT_MAX_CALL_DEPTH).is_err()
+        );
+
+        // 4. Forged SetJmp PC pointing at a non-SetJmp op.
+        let mut bad_sj = snap.clone();
+        bad_sj.setjmps[0].inst = 0; // ConstI64, not SetJmp
+        assert!(ExecState::restore_frames(&code, None, &bad_sj, DEFAULT_MAX_CALL_DEPTH).is_err());
+
+        // 5. Forged pending_resume on a non-fiber context.
+        let mut bad_pending = snap;
+        bad_pending.pending_resume = true;
+        assert!(
+            ExecState::restore_frames(&code, None, &bad_pending, DEFAULT_MAX_CALL_DEPTH).is_err()
+        );
+    }
+
+    #[test]
+    fn capture_and_restore_frames_fiber_suspend_and_simd_floats() {
+        // Fiber f0(a0: i64, a1: i64) -> i64: computes f32/f64/v128 values, suspends, then uses them.
+        let m = Module {
+            funcs: vec![Func {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![ValType::I64],
+                blocks: vec![Block {
+                    parent: 0,
+                    captures: vec![],
+                    params: vec![ValType::I64, ValType::I64],
+                    insts: vec![
+                        Inst::ConstF32(1.5f32.to_bits()),
+                        Inst::ConstF64(2.5f64.to_bits()),
+                        Inst::ConstV128([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+                        Inst::Suspend { value: 0 }, // v5 = resume arg
+                        Inst::ExtractLane {
+                            shape: temen_ir::VShape::I32x4,
+                            lane: 0,
+                            signed: false,
+                            a: 4,
+                        }, // v6 = 0x0403_0201
+                        Inst::Convert {
+                            op: temen_ir::ConvOp::ExtendI32U,
+                            a: 6,
+                        }, // v7
+                        Inst::IntBin {
+                            ty: IntTy::I64,
+                            op: temen_ir::BinOp::Add,
+                            a: 5,
+                            b: 7,
+                        }, // v8
+                    ],
+                    term: Terminator::Return(vec![8]),
+                }],
+            }],
+            ..Module::default()
+        };
+        let code = crate::compile::compile_module(&m).expect("compile");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(1_000);
+        let mut st = ExecState::new_fiber_entry(&code, 0, 123).expect("fiber");
+        st.set_entry_arg1(999);
+        let s1 = step(
+            &code,
+            &mut st,
+            &MemView::NONE,
+            &mut fuel,
+            &poll,
+            &mut 0,
+            StepConfig::default(),
+        );
+        assert_eq!(s1, Step::FiberSuspend { val: 123 });
+
+        let snap = st
+            .capture_frames(&code, ContextFramesKind::Fiber(0))
+            .expect("capture fiber");
+        assert!(snap.pending_resume);
+        assert!(snap.is_fiber);
+
+        // Restore suspended fiber, deliver resume arg = 100, and run to FiberReturn.
+        let mut restored = ExecState::restore_frames(&code, None, &snap, DEFAULT_MAX_CALL_DEPTH)
+            .expect("restore fiber");
+        restored.deliver_results(&[100]);
+        let s2 = step(
+            &code,
+            &mut restored,
+            &MemView::NONE,
+            &mut fuel,
+            &poll,
+            &mut 0,
+            StepConfig::default(),
+        );
+        assert_eq!(
+            s2,
+            Step::FiberReturn {
+                val: 100 + 0x0403_0201
+            }
+        );
+
+        // Tampered pending_resume pointing at non-Suspend op must fail closed.
+        let mut bad = snap;
+        bad.frames[0].inst = 0; // ConstF32, not Suspend
+        assert!(ExecState::restore_frames(&code, None, &bad, DEFAULT_MAX_CALL_DEPTH).is_err());
     }
 }

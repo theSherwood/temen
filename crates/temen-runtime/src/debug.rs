@@ -31,7 +31,8 @@ use temen_kernel::{
 };
 
 use crate::driver::{
-    wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, ThreadTable,
+    restore_cut_from_artifact, wake_to_futex_status, Deadline, DomainWorld, ExtraDomainFrames,
+    FiberParkInfo, FiberRecord, RestoredCut, ThreadTable,
 };
 use crate::mem::BytecodeMem;
 use crate::page_image::PageImage;
@@ -687,6 +688,208 @@ impl RuntimeDebugSession {
         cfg: RunConfig,
     ) -> Result<Self, Trap> {
         Self::new_inner(engine, entry_func, args, cfg, true)
+    }
+
+    /// Restore a live time-travel [`RuntimeDebugSession`] directly from a canonical v60
+    /// [`temen_snapshot::runtime::RuntimeArtifact`] (e.g. captured from a live `run_entry`,
+    /// `CoopPump`, `ParallelRun`, or another `RuntimeDebugSession::freeze_artifact`) (`#2658`,
+    /// `#3318`).
+    ///
+    /// Checkpoint 0 is anchored at the thawed state so `step_back()` / `seek(0)` can rewind to the
+    /// exact thawed moment.
+    pub fn from_artifact(
+        engine: Engine,
+        entry_func: u32,
+        entry_args: &[i64],
+        art: &temen_snapshot::runtime::RuntimeArtifact,
+        mut cfg: RunConfig,
+    ) -> Result<RuntimeDebugSession, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if matches!(engine, Engine::Cranelift(_)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "RuntimeDebugSession::from_artifact requires Engine::Bytecode",
+            ));
+        }
+        cfg.mode = RunMode::Cooperative;
+        let RestoredCut {
+            world: root_world,
+            root_task,
+            coop_extra_tasks,
+            ..
+        } = restore_cut_from_artifact(engine, entry_func, entry_args, art, cfg, false)?;
+        let root_ct = root_task.ok_or(RuntimeSnapshotError::Malformed(
+            "thawed debug session missing root task",
+        ))?;
+
+        let arm_dirty = |w: &DomainWorld| {
+            if let Some(ref bmem) = w.image().bytecode_mem {
+                bmem.enable_dirty_tracking();
+            }
+        };
+        arm_dirty(&root_world);
+
+        let mut domain_modules = vec![(root_world.domain.id, Arc::clone(&root_world))];
+        let mut runnable = VecDeque::new();
+        let root_fuel = root_world.make_fuel_cell();
+        runnable.push_back(DebugTask {
+            world: Arc::clone(&root_world),
+            ctx: root_ct.ctx,
+            kind: root_ct.kind,
+            exec: root_ct.exec,
+            fiber_stack: Vec::new(),
+            tls: root_ct.tls,
+            thread_slot: root_ct.thread_slot,
+            fuel: root_fuel,
+        });
+        for (w, t) in coop_extra_tasks {
+            arm_dirty(&w);
+            if !domain_modules.iter().any(|(id, _)| *id == w.domain.id) {
+                domain_modules.push((w.domain.id, Arc::clone(&w)));
+            }
+            let fuel = w.make_fuel_cell();
+            runnable.push_back(DebugTask {
+                world: w,
+                ctx: t.ctx,
+                kind: t.kind,
+                exec: t.exec,
+                fiber_stack: Vec::new(),
+                tls: t.tls,
+                thread_slot: t.thread_slot,
+                fuel,
+            });
+        }
+        let selected = (root_world.domain.id, ContextId(0));
+        let mut sess = RuntimeDebugSession {
+            root_world,
+            runnable,
+            parked: Vec::new(),
+            paused: Vec::new(),
+            selected,
+            breakpoints: HashSet::new(),
+            mem_watches: Vec::new(),
+            value_watches: Vec::new(),
+            next_watch_id: 1,
+            turn: 0,
+            cap_tape: CapTape::default(),
+            sched_tape: SchedTape::default(),
+            checkpoints: Vec::new(),
+            checkpoint_budget: DEFAULT_CHECKPOINT_BUDGET,
+            extra_hooks: Vec::new(),
+            exited: None,
+            finished_root: None,
+            replaying: false,
+            last_bp_turn: None,
+            last_mem_watch_turn: None,
+            last_fault_addr: None,
+            access_sink: None,
+            sched_trace: None,
+            sched_sink: None,
+            rewind_sink: None,
+            single_thread: false,
+            sched_seed: None,
+            sched_rng: 0,
+            sched_plan: None,
+            lowest_index_sched: false,
+            stepping_round_robin: false,
+            forced_switches: Vec::new(),
+            scheduled_writes: Vec::new(),
+            last_ran: None,
+            journal: UndoJournal::new(true),
+            undo_steps: 0,
+            replay_steps: 0,
+            forward_only: false,
+            stoppable_history: Vec::new(),
+            domain_modules,
+            domain_breakpoints: HashSet::new(),
+            line_bps: Vec::new(),
+        };
+        sess.save_checkpoint();
+        sess.save_undo_segment();
+        Ok(sess)
+    }
+
+    /// Non-destructively export this live [`RuntimeDebugSession`]'s current state (memory,
+    /// handles, budgets, pipes/regions, host caps, fibers, threads, children, and canonical
+    /// `TAG_FRAMES` execution frames) as canonical v60 wire bytes (`#2658`, `#3318`).
+    ///
+    /// The returned bytes can be thawed directly via [`crate::durable::thaw`] /
+    /// [`crate::durable::thaw_with_args`] or [`Self::from_artifact`], and the debug session can
+    /// continue stepping forward or backward afterwards.
+    pub fn freeze_artifact(
+        &self,
+    ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::{ContextFramesKind, RuntimeSnapshotError};
+        if self.exited.is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "cannot freeze an exited RuntimeDebugSession",
+            ));
+        }
+        let mut extra: HashMap<DomainId, ExtraDomainFrames> = HashMap::new();
+        let mut capture_task = |task: &DebugTask, rewind: bool| {
+            let img = task.world.image();
+            #[allow(irrefutable_let_patterns)]
+            let Engine::Bytecode(ref code) = img.engine
+            else {
+                return;
+            };
+            let mut exec = task.exec.clone();
+            if rewind {
+                exec.rewind_for_reexec();
+            }
+            let mut fstack = task.fiber_stack.clone();
+            while let Some(active) = fstack.pop() {
+                let fiber_exec = std::mem::replace(&mut exec, active.resumer_exec);
+                let (fslot, _) = temen_kernel::unpack_fiber_handle(active.handle);
+                if let Ok(cf) = fiber_exec.capture_frames(code, ContextFramesKind::Fiber(fslot)) {
+                    extra
+                        .entry(task.world.domain.id)
+                        .or_default()
+                        .frames
+                        .push(cf);
+                }
+                exec.rewind_for_reexec();
+            }
+            if !exec.has_frames() {
+                return;
+            }
+            let ed = extra.entry(task.world.domain.id).or_default();
+            if let Some(slot) = task.thread_slot {
+                let handle = task
+                    .world
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .handle_of_slot(slot);
+                if let Some(h) = handle {
+                    ed.thread_tls.insert(h, task.tls);
+                    if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Thread(h as u32)) {
+                        ed.frames.push(cf);
+                    }
+                }
+            } else {
+                ed.root_tls = Some(task.tls);
+                if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Root) {
+                    ed.frames.push(cf);
+                }
+            }
+        };
+        for t in &self.runnable {
+            capture_task(t, false);
+        }
+        for t in &self.paused {
+            capture_task(t, false);
+        }
+        for p in &self.parked {
+            let rewind = matches!(
+                p.kind,
+                DebugParkKind::Futex
+                    | DebugParkKind::CapCall { .. }
+                    | DebugParkKind::ReplayCapWake { .. }
+            );
+            capture_task(&p.task, rewind);
+        }
+        self.root_world.quiesce_and_capture_with_frames(0, &extra)
     }
 
     /// Enable or disable forward-only mode (disables checkpointing, undo journal, and replay

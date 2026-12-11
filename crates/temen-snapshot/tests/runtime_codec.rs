@@ -3,10 +3,11 @@
 
 use temen_ir::durable_abi::ShadowArena;
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, DetachedChildSnap,
-    DurableHandleKind, DurableHandleSnap, FiberSnap, JitTableSnap, JitUnitSnap, PageSnap,
-    PageSnapState, PipeSnap, RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap,
-    ThreadSnap, TwinSnap, MAX_DETACHED_DEPTH,
+    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesKind,
+    ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap,
+    FrameSnap, FrameVal, JitTableSnap, JitUnitSnap, PageSnap, PageSnapState, PipeSnap, RegionSnap,
+    RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, SetJmpSnap, ThreadSnap, TwinSnap,
+    MAX_DETACHED_DEPTH,
 };
 use temen_snapshot::{FORMAT_VERSION, PAGE};
 
@@ -44,6 +45,7 @@ fn minimal_artifact() -> RuntimeArtifact {
         jit_table_log2: 0,
         jit_tables: vec![],
         host_caps: vec![],
+        context_frames: vec![],
     }
 }
 
@@ -161,6 +163,7 @@ fn full_runtime_artifact_roundtrips_canonically() {
         entry_func: 0,
         completed: None,
         artifact: Some(Box::new(minimal_child_artifact())),
+        module_ir: Some(b"child-ir".to_vec()),
     });
     art.detached_children.push(DetachedChildSnap {
         child_handle: 13,
@@ -168,11 +171,13 @@ fn full_runtime_artifact_roundtrips_canonically() {
         entry_func: 0,
         completed: Some(temen_snapshot::runtime::CompletedExitSnap::Returned(42)),
         artifact: None,
+        module_ir: None,
     });
     art.twins.push(TwinSnap {
         pid: 7,
         entry_func: 0,
         artifact: Box::new(minimal_child_artifact()),
+        module_ir: None,
     });
     art.handles = vec![
         DurableHandleSnap {
@@ -381,6 +386,7 @@ fn decode_enforces_max_detached_nesting_depth() {
             entry_func: 0,
             completed: None,
             artifact: Some(Box::new(nested)),
+            module_ir: None,
         });
         nested = parent;
     }
@@ -438,6 +444,162 @@ fn decode_rejects_writable_page_or_post_on_sealed_region() {
     });
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&bad_post)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+}
+
+#[test]
+fn context_frames_roundtrip_and_fail_closed() {
+    let mut art = minimal_artifact();
+    art.shadow = None;
+    art.threads.push(ThreadSnap {
+        ctx_id: 1,
+        entry_func: 2,
+        arg: 10,
+        arg1: 20,
+        durable_slot: 0,
+        sp: 0,
+        tls: 99,
+        completed: None,
+    });
+    art.fibers.push(FiberSnap {
+        slot: 0,
+        gen: 1,
+        entry_func: 3,
+        arg0: 42,
+        durable_slot: 0,
+        sp: 0,
+        tls: 0,
+        consumed: true,
+    });
+    art.context_frames = vec![
+        ContextFramesSnap {
+            kind: ContextFramesKind::Root,
+            frames: vec![
+                FrameSnap {
+                    unit_id: 0,
+                    func: 0,
+                    block: 1,
+                    inst: 3,
+                    invoke_flags: 0,
+                    values: vec![
+                        (0, FrameVal::I32(-7)),
+                        (1, FrameVal::I64(0x1234_5678_9ABC_DEF0)),
+                        (2, FrameVal::F32(1.5f32.to_bits())),
+                        (3, FrameVal::F64((-2.25f64).to_bits())),
+                        (4, FrameVal::V128([0x5A; 16])),
+                    ],
+                },
+                FrameSnap {
+                    unit_id: 1,
+                    func: 0,
+                    block: 0,
+                    inst: 2,
+                    invoke_flags: 1,
+                    values: vec![(0, FrameVal::I64(55))],
+                },
+            ],
+            setjmps: vec![SetJmpSnap {
+                token: 0x5E71_0001,
+                frame_depth: 1,
+                block: 0,
+                inst: 1,
+                saved_values: vec![(0, FrameVal::I32(11))],
+            }],
+            next_setjmp_token: 0x5E71_0002,
+            upcall_depths: vec![2],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        },
+        ContextFramesSnap {
+            kind: ContextFramesKind::Thread(1),
+            frames: vec![FrameSnap {
+                unit_id: 0,
+                func: 2,
+                block: 0,
+                inst: 0,
+                invoke_flags: 0,
+                values: vec![],
+            }],
+            setjmps: vec![],
+            next_setjmp_token: 0x5E71_0001,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: true,
+            is_fiber: false,
+        },
+        ContextFramesSnap {
+            kind: ContextFramesKind::Fiber(0),
+            frames: vec![FrameSnap {
+                unit_id: 0,
+                func: 3,
+                block: 0,
+                inst: 4,
+                invoke_flags: 0,
+                values: vec![(1, FrameVal::I64(42))],
+            }],
+            setjmps: vec![],
+            next_setjmp_token: 0x5E71_0001,
+            upcall_depths: vec![],
+            pending_resume: true,
+            entry_pending_safepoint: false,
+            is_fiber: true,
+        },
+    ];
+    let bytes = encode_runtime_artifact(&art);
+    let dec = decode_runtime_artifact(&bytes).expect("decode v60 frames artifact");
+    assert_eq!(dec, art);
+    assert!(dec.has_frames());
+    assert_eq!(encode_runtime_artifact(&dec), bytes);
+
+    // Dangling thread frame must fail closed.
+    let mut bad_thread = art.clone();
+    bad_thread.context_frames.push(ContextFramesSnap {
+        kind: ContextFramesKind::Thread(999),
+        frames: vec![FrameSnap {
+            unit_id: 0,
+            func: 0,
+            block: 0,
+            inst: 0,
+            invoke_flags: 0,
+            values: vec![],
+        }],
+        setjmps: vec![],
+        next_setjmp_token: 1,
+        upcall_depths: vec![],
+        pending_resume: false,
+        entry_pending_safepoint: false,
+        is_fiber: false,
+    });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_thread)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Missing frame for a live durable_slot == 0 thread must fail closed.
+    let mut missing_frame = art.clone();
+    missing_frame
+        .context_frames
+        .retain(|c| c.kind != ContextFramesKind::Thread(1));
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&missing_frame)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Invalid invoke_flags (> 1) must fail closed.
+    let mut bad_flags = art.clone();
+    bad_flags.context_frames[0].frames[0].invoke_flags = 2;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_flags)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Out-of-range setjmp frame_depth must fail closed.
+    let mut bad_sj = art;
+    bad_sj.context_frames[0].setjmps[0].frame_depth = 9;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_sj)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 }

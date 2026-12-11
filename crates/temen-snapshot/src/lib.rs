@@ -20,7 +20,11 @@
 /// v59 (`#2327`): carry `JitTableSnap::live_ref_slots` so partially uninstalled unit-own `ref.func`
 /// slots survive freeze/thaw without colliding with reused slots, and remap unit indices across
 /// compacted holes.
-pub const FORMAT_VERSION: u16 = 59;
+/// v60 (`#3318`): add canonical host-captured IR execution frames (`TAG_FRAMES = 11`) for
+/// un-instrumented freeze/thaw validated against verified SSA register types (`#3034`), and carry
+/// optional `module_ir` on `DetachedChildSnap` / `TwinSnap` so live child domains running distinct
+/// modules thaw faithfully (`#3098`).
+pub const FORMAT_VERSION: u16 = 60;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

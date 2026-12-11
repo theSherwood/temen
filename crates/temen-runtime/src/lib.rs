@@ -83,8 +83,9 @@ pub use temen_kernel::trust::{TrustLabel, TrustPattern, TrustSet};
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_mem::Region;
 pub use temen_snapshot::runtime::{
-    decode_runtime_artifact, DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap,
-    RuntimeArtifact, RuntimeSnapshotError,
+    decode_runtime_artifact, ContextFramesKind, ContextFramesSnap, DurableHandleKind,
+    DurableHandleSnap, FrameSnap, FrameVal, JitTableSnap, JitUnitSnap, RuntimeArtifact,
+    RuntimeSnapshotError, SetJmpSnap,
 };
 pub use tierup::{
     build_pagestate_table, Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer,
@@ -462,6 +463,20 @@ pub trait CapHandler: Send + Sync {
     /// [`Self::call_ex`]. Defaults to `false` (strict fail-closed `Powerbox` binding).
     fn handles_external_powerbox(&self) -> bool {
         false
+    }
+
+    /// Optional durable host-capability state blobs carried in snapshot `TAG_HOST_CAPS`
+    /// (`#1455`, `#1458`, `#3318`). Returned `(name, state_bytes)` pairs are sorted canonically
+    /// by `name` on encode.
+    fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Restore host-capability state blobs from an untrusted snapshot's `TAG_HOST_CAPS`
+    /// (`#3318`). Implementations MUST treat `caps` as untrusted and return `Err(reason)` on
+    /// malformed data (causing thaw to fail closed).
+    fn restore_host_caps(&self, _caps: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Whether a call to `(handle, type_id, op)` must re-execute against rewound host/memory

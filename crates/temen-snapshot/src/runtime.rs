@@ -28,6 +28,18 @@ pub const MAX_DETACHED_DEPTH: usize = 64;
 /// Maximum fiber slot index accepted in an untrusted snapshot (DoS guard against OOM table resize).
 pub const MAX_FIBER_SLOTS: u32 = 65_536;
 
+/// Maximum call-frame stack depth accepted in a [`ContextFramesSnap`] (DoS guard).
+pub const MAX_FRAME_DEPTH: usize = 4096;
+
+/// Maximum non-zero register values accepted in one [`FrameSnap`] or [`SetJmpSnap`] (DoS guard).
+pub const MAX_FRAME_VALUES: usize = 65_536;
+
+/// Maximum `setjmp` checkpoints accepted in one [`ContextFramesSnap`] (DoS guard).
+pub const MAX_SETJMPS: usize = 1024;
+
+/// Maximum host-captured contexts accepted in `TAG_FRAMES` (DoS guard).
+pub const MAX_CONTEXT_FRAMES: usize = 4096;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -39,6 +51,18 @@ const TAG_TWINS: u64 = 7;
 const TAG_HANDLES: u64 = 8;
 const TAG_JIT: u64 = 9;
 const TAG_HOST_CAPS: u64 = 10;
+const TAG_FRAMES: u64 = 11;
+
+const FVAL_I32: u8 = 0;
+const FVAL_I64: u8 = 1;
+const FVAL_F32: u8 = 2;
+const FVAL_F64: u8 = 3;
+const FVAL_V128: u8 = 4;
+
+const CTX_FRAME_ROOT: u8 = 0;
+const CTX_FRAME_THREAD: u8 = 1;
+const CTX_FRAME_FIBER: u8 = 2;
+const CTX_FRAME_SERVE: u8 = 3;
 
 const HANDLE_ADDRESS_SPACE: u8 = 0;
 const HANDLE_SHARED_REGION: u8 = 1;
@@ -268,7 +292,83 @@ pub struct JitTableSnap {
     pub live_ref_slots: Vec<(u32, u32)>,
 }
 
-/// Captured live or completed-unjoined §14 detached child domain (`#2533`).
+/// One typed SSA register value in a host-captured [`FrameSnap`] (`#3318`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameVal {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    V128([u8; 16]),
+}
+
+/// One host-captured IR call frame (`#3318`).
+///
+/// Registers omitted from `values` are zero (`0` / `0.0` / `[0; 16]`). `values` is carried in
+/// strictly ascending `reg_idx` order and validated against the verified function's SSA register
+/// types on thaw (`#3034`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSnap {
+    /// `0` = domain's base module; `>= 1` = §22 guest-JIT unit or Stage 4 linked library.
+    pub unit_id: u32,
+    /// Function index within `unit_id`.
+    pub func: u32,
+    /// IR block index (`pc_to_ir` block).
+    pub block: u32,
+    /// IR instruction index within `block` (`block.insts.len()` for terminators).
+    pub inst: u32,
+    /// Frame invocation barrier flags (`0x01` = `Jit.invoke` frame floor).
+    pub invoke_flags: u8,
+    /// Non-zero `(reg_idx, val)` pairs in strictly ascending `reg_idx` order.
+    pub values: Vec<(u32, FrameVal)>,
+}
+
+/// One intra-context `setjmp` checkpoint captured in a [`ContextFramesSnap`] (`#3318`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetJmpSnap {
+    pub token: u64,
+    /// 1-indexed frame depth (`1..=frames.len()`) of the frame owning this `setjmp`.
+    pub frame_depth: u32,
+    /// IR block of the `Inst::SetJmp` instruction (`resume_pc` is derived on thaw).
+    pub block: u32,
+    /// IR instruction index of the `Inst::SetJmp` instruction.
+    pub inst: u32,
+    /// Saved register `(reg_idx, val)` pairs in strictly ascending `reg_idx` order.
+    pub saved_values: Vec<(u32, FrameVal)>,
+}
+
+/// Which execution context a [`ContextFramesSnap`] belongs to (`#3318`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContextFramesKind {
+    /// Domain root task.
+    Root,
+    /// Live spawned thread identified by `ThreadSnap::ctx_id`.
+    Thread(u32),
+    /// Live `GuestFiber` identified by `FiberSnap::slot`.
+    Fiber(u32),
+    /// Live `ServeHandler` identified by `ServeHandlerSnap::ticket`.
+    ServeHandler(u64),
+}
+
+/// Complete host-captured execution state of one context (`TAG_FRAMES`, `#3318`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextFramesSnap {
+    pub kind: ContextFramesKind,
+    /// Call stack from bottom (entry frame, index `0`) to top (active frame).
+    pub frames: Vec<FrameSnap>,
+    pub setjmps: Vec<SetJmpSnap>,
+    pub next_setjmp_token: u64,
+    /// 1-indexed `frames` depths of live injected async upcall frames (strictly ascending).
+    pub upcall_depths: Vec<u32>,
+    /// True iff the top frame is parked at `Inst::Suspend` with its result pending on resume.
+    pub pending_resume: bool,
+    /// True iff the entry safepoint of the current frame has not yet been charged.
+    pub entry_pending_safepoint: bool,
+    /// True iff this context drives a `GuestFiber`.
+    pub is_fiber: bool,
+}
+
+/// Captured live or completed-unjoined §14 detached child domain (`#2533`, `#3098`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedChildSnap {
     pub child_handle: i32,
@@ -276,14 +376,20 @@ pub struct DetachedChildSnap {
     pub entry_func: u32,
     pub completed: Option<CompletedExitSnap>,
     pub artifact: Option<Box<RuntimeArtifact>>,
+    /// Optional encoded canonical IR module bytes when the child runs a different module than its
+    /// parent (`artifact.module_digest != parent.module_digest`); re-verified on thaw (`#3098`).
+    pub module_ir: Option<Vec<u8>>,
 }
 
-/// Captured live fork twin process domain (`#2533`).
+/// Captured live fork twin process domain (`#2533`, `#3098`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwinSnap {
     pub pid: i32,
     pub entry_func: u32,
     pub artifact: Box<RuntimeArtifact>,
+    /// Optional encoded canonical IR module bytes when the twin `exec`d a different module than
+    /// its parent (`artifact.module_digest != parent.module_digest`); re-verified on thaw (`#3098`).
+    pub module_ir: Option<Vec<u8>>,
 }
 
 /// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
@@ -313,6 +419,16 @@ pub struct RuntimeArtifact {
     pub jit_tables: Vec<JitTableSnap>,
     /// Optional named host-capability state blobs (e.g., reactor `keyboard`/`mouse`/`fs`/`vm_fs`).
     pub host_caps: Vec<(String, Vec<u8>)>,
+    /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
+    pub context_frames: Vec<ContextFramesSnap>,
+}
+
+impl RuntimeArtifact {
+    /// True if this artifact carries host-captured IR execution frames (`TAG_FRAMES`).
+    #[inline]
+    pub fn has_frames(&self) -> bool {
+        !self.context_frames.is_empty()
+    }
 }
 
 // ---- Canonical LEB128 / TLV primitives ---------------------------------------------------------
@@ -350,6 +466,41 @@ fn put_section(out: &mut Vec<u8>, tag: u64, body_fn: impl FnOnce(&mut Vec<u8>)) 
     put_uleb(out, tag);
     put_uleb(out, body.len() as u64);
     out.extend_from_slice(&body);
+}
+
+fn put_frame_val(out: &mut Vec<u8>, v: &FrameVal) {
+    match *v {
+        FrameVal::I32(x) => {
+            out.push(FVAL_I32);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        FrameVal::I64(x) => {
+            out.push(FVAL_I64);
+            put_i64(out, x);
+        }
+        FrameVal::F32(bits) => {
+            out.push(FVAL_F32);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        FrameVal::F64(bits) => {
+            out.push(FVAL_F64);
+            put_u64(out, bits);
+        }
+        FrameVal::V128(bytes) => {
+            out.push(FVAL_V128);
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn put_frame_values(out: &mut Vec<u8>, values: &[(u32, FrameVal)]) {
+    let mut sorted = values.to_vec();
+    sorted.sort_by_key(|&(reg, _)| reg);
+    put_uleb(out, sorted.len() as u64);
+    for (reg, val) in &sorted {
+        put_uleb(out, u64::from(*reg));
+        put_frame_val(out, val);
+    }
 }
 
 fn put_completed_exit(out: &mut Vec<u8>, exit: Option<&CompletedExitSnap>) {
@@ -403,6 +554,18 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Result<u8, RuntimeSnapshotError> {
         Ok(self.take(1)?[0])
+    }
+
+    fn u32_le(&mut self) -> Result<u32, RuntimeSnapshotError> {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn i32_le(&mut self) -> Result<i32, RuntimeSnapshotError> {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(self.take(4)?);
+        Ok(i32::from_le_bytes(b))
     }
 
     fn u64_le(&mut self) -> Result<u64, RuntimeSnapshotError> {
@@ -464,6 +627,44 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Result<&'a [u8], RuntimeSnapshotError> {
         let len = self.usize_uleb()?;
         self.take(len)
+    }
+
+    fn frame_val(&mut self) -> Result<FrameVal, RuntimeSnapshotError> {
+        match self.u8()? {
+            FVAL_I32 => Ok(FrameVal::I32(self.i32_le()?)),
+            FVAL_I64 => Ok(FrameVal::I64(self.i64_le()?)),
+            FVAL_F32 => Ok(FrameVal::F32(self.u32_le()?)),
+            FVAL_F64 => Ok(FrameVal::F64(self.u64_le()?)),
+            FVAL_V128 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(self.take(16)?);
+                Ok(FrameVal::V128(b))
+            }
+            _ => Err(RuntimeSnapshotError::Malformed("unknown frame value tag")),
+        }
+    }
+
+    fn frame_values(&mut self) -> Result<Vec<(u32, FrameVal)>, RuntimeSnapshotError> {
+        let n = self.count(6)?;
+        if n > MAX_FRAME_VALUES {
+            return Err(RuntimeSnapshotError::Malformed(
+                "frame values exceed MAX_FRAME_VALUES",
+            ));
+        }
+        let mut out = Vec::with_capacity(n.min(256));
+        let mut prev: Option<u32> = None;
+        for _ in 0..n {
+            let reg = self.u32_uleb()?;
+            if prev.is_some_and(|p| reg <= p) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "non-ascending frame reg_idx",
+                ));
+            }
+            prev = Some(reg);
+            let val = self.frame_val()?;
+            out.push((reg, val));
+        }
+        Ok(out)
     }
 
     fn completed_exit(&mut self) -> Result<Option<CompletedExitSnap>, RuntimeSnapshotError> {
@@ -671,6 +872,13 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                     }
                     None => b.push(0),
                 }
+                match &c.module_ir {
+                    Some(ir) => {
+                        b.push(1);
+                        put_bytes(b, ir);
+                    }
+                    None => b.push(0),
+                }
             }
         });
     }
@@ -684,6 +892,13 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, u64::from(tw.entry_func));
                 let twin_bytes = encode_at(&tw.artifact, depth + 1);
                 put_bytes(b, &twin_bytes);
+                match &tw.module_ir {
+                    Some(ir) => {
+                        b.push(1);
+                        put_bytes(b, ir);
+                    }
+                    None => b.push(0),
+                }
             }
         });
     }
@@ -813,6 +1028,58 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 11 — Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
+    if !art.context_frames.is_empty() {
+        put_section(&mut out, TAG_FRAMES, |b| {
+            let mut sorted = art.context_frames.clone();
+            sorted.sort_by_key(|c| c.kind);
+            put_uleb(b, sorted.len() as u64);
+            for ctx in &sorted {
+                match ctx.kind {
+                    ContextFramesKind::Root => b.push(CTX_FRAME_ROOT),
+                    ContextFramesKind::Thread(id) => {
+                        b.push(CTX_FRAME_THREAD);
+                        put_uleb(b, u64::from(id));
+                    }
+                    ContextFramesKind::Fiber(slot) => {
+                        b.push(CTX_FRAME_FIBER);
+                        put_uleb(b, u64::from(slot));
+                    }
+                    ContextFramesKind::ServeHandler(ticket) => {
+                        b.push(CTX_FRAME_SERVE);
+                        put_uleb(b, ticket);
+                    }
+                }
+                let flags = u8::from(ctx.pending_resume)
+                    | (u8::from(ctx.entry_pending_safepoint) << 1)
+                    | (u8::from(ctx.is_fiber) << 2);
+                b.push(flags);
+                put_u64(b, ctx.next_setjmp_token);
+                put_uleb(b, ctx.frames.len() as u64);
+                for fr in &ctx.frames {
+                    put_uleb(b, u64::from(fr.unit_id));
+                    put_uleb(b, u64::from(fr.func));
+                    put_uleb(b, u64::from(fr.block));
+                    put_uleb(b, u64::from(fr.inst));
+                    b.push(fr.invoke_flags);
+                    put_frame_values(b, &fr.values);
+                }
+                put_uleb(b, ctx.setjmps.len() as u64);
+                for sj in &ctx.setjmps {
+                    put_u64(b, sj.token);
+                    put_uleb(b, u64::from(sj.frame_depth));
+                    put_uleb(b, u64::from(sj.block));
+                    put_uleb(b, u64::from(sj.inst));
+                    put_frame_values(b, &sj.saved_values);
+                }
+                put_uleb(b, ctx.upcall_depths.len() as u64);
+                for &d in &ctx.upcall_depths {
+                    put_uleb(b, u64::from(d));
+                }
+            }
+        });
+    }
+
     out
 }
 
@@ -867,10 +1134,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut jit_table_log2 = 0u8;
     let mut jit_tables = Vec::new();
     let mut host_caps = Vec::new();
+    let mut context_frames = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_HOST_CAPS || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_FRAMES || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -1014,9 +1282,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         return Err(RuntimeSnapshotError::Malformed("duplicate thread ctx_id"));
                     }
                     if completed.is_none() {
-                        if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                        if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
                             return Err(RuntimeSnapshotError::Malformed(
-                                "invalid or duplicate thread durable_slot",
+                                "duplicate thread durable_slot",
                             ));
                         }
                     } else if durable_slot != 0 {
@@ -1056,9 +1324,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     if !seen_fiber_slots.insert(slot) {
                         return Err(RuntimeSnapshotError::Malformed("duplicate fiber slot"));
                     }
-                    if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                    if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
                         return Err(RuntimeSnapshotError::Malformed(
-                            "invalid or duplicate fiber durable_slot",
+                            "duplicate fiber durable_slot",
                         ));
                     }
                     fibers.push(FiberSnap {
@@ -1084,9 +1352,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             "duplicate serve_handler ticket",
                         ));
                     }
-                    if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                    if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
                         return Err(RuntimeSnapshotError::Malformed(
-                            "invalid or duplicate serve_handler durable_slot",
+                            "duplicate serve_handler durable_slot",
                         ));
                     }
                     serve_handlers.push(ServeHandlerSnap {
@@ -1206,7 +1474,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_DETACHED => {
-                let n = sr.count(12)?;
+                let n = sr.count(13)?;
                 if n == 0 {
                     return Err(RuntimeSnapshotError::Malformed("empty detached section"));
                 }
@@ -1228,9 +1496,23 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             ))
                         }
                     };
+                    let module_ir = match sr.u8()? {
+                        0 => None,
+                        1 => Some(sr.bytes()?.to_vec()),
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "bad detached module_ir flag",
+                            ))
+                        }
+                    };
                     if completed.is_some() == artifact.is_some() {
                         return Err(RuntimeSnapshotError::Malformed(
                             "detached child must be either completed or carry an artifact",
+                        ));
+                    }
+                    if completed.is_some() && module_ir.is_some() {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "completed detached child carries module_ir",
                         ));
                     }
                     detached_children.push(DetachedChildSnap {
@@ -1239,12 +1521,13 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         entry_func,
                         completed,
                         artifact,
+                        module_ir,
                     });
                 }
                 sr.expect_end()?;
             }
             TAG_TWINS => {
-                let n = sr.count(10)?;
+                let n = sr.count(11)?;
                 if n == 0 {
                     return Err(RuntimeSnapshotError::Malformed("empty twins section"));
                 }
@@ -1254,10 +1537,18 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     let entry_func = sr.u32_uleb()?;
                     let sub = sr.bytes()?;
                     let artifact = Box::new(decode_at(sub, depth + 1)?);
+                    let module_ir = match sr.u8()? {
+                        0 => None,
+                        1 => Some(sr.bytes()?.to_vec()),
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed("bad twin module_ir flag"))
+                        }
+                    };
                     twins.push(TwinSnap {
                         pid,
                         entry_func,
                         artifact,
+                        module_ir,
                     });
                 }
                 sr.expect_end()?;
@@ -1469,12 +1760,220 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 sr.expect_end()?;
             }
+            TAG_FRAMES => {
+                let nctx = sr.count(13)?;
+                if nctx == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty frames section"));
+                }
+                if nctx > MAX_CONTEXT_FRAMES {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "context_frames exceeds MAX_CONTEXT_FRAMES",
+                    ));
+                }
+                let mut prev_kind: Option<ContextFramesKind> = None;
+                for _ in 0..nctx {
+                    let kind = match sr.u8()? {
+                        CTX_FRAME_ROOT => ContextFramesKind::Root,
+                        CTX_FRAME_THREAD => ContextFramesKind::Thread(sr.u32_uleb()?),
+                        CTX_FRAME_FIBER => ContextFramesKind::Fiber(sr.u32_uleb()?),
+                        CTX_FRAME_SERVE => ContextFramesKind::ServeHandler(sr.uleb()?),
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "unknown context_frames kind",
+                            ))
+                        }
+                    };
+                    if prev_kind.is_some_and(|p| kind <= p) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "non-ascending context_frames kind",
+                        ));
+                    }
+                    prev_kind = Some(kind);
+                    let flags = sr.u8()?;
+                    if flags > 7 {
+                        return Err(RuntimeSnapshotError::Malformed("bad context_frames flags"));
+                    }
+                    let pending_resume = (flags & 1) != 0;
+                    let entry_pending_safepoint = (flags & 2) != 0;
+                    let is_fiber = (flags & 4) != 0;
+                    let next_setjmp_token = sr.u64_le()?;
+                    let nframes = sr.count(6)?;
+                    if nframes == 0 || nframes > MAX_FRAME_DEPTH {
+                        return Err(RuntimeSnapshotError::Malformed("invalid frame stack depth"));
+                    }
+                    let mut frames = Vec::with_capacity(nframes.min(64));
+                    for _ in 0..nframes {
+                        let unit_id = sr.u32_uleb()?;
+                        let func = sr.u32_uleb()?;
+                        let block = sr.u32_uleb()?;
+                        let inst = sr.u32_uleb()?;
+                        let invoke_flags = sr.u8()?;
+                        if invoke_flags > 1 {
+                            return Err(RuntimeSnapshotError::Malformed("bad frame invoke_flags"));
+                        }
+                        let values = sr.frame_values()?;
+                        frames.push(FrameSnap {
+                            unit_id,
+                            func,
+                            block,
+                            inst,
+                            invoke_flags,
+                            values,
+                        });
+                    }
+                    let nsetjmps = sr.count(12)?;
+                    if nsetjmps > MAX_SETJMPS {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "setjmps exceed MAX_SETJMPS",
+                        ));
+                    }
+                    let mut setjmps = Vec::with_capacity(nsetjmps.min(16));
+                    for _ in 0..nsetjmps {
+                        let token = sr.u64_le()?;
+                        let frame_depth = sr.u32_uleb()?;
+                        if frame_depth == 0 || (frame_depth as usize) > frames.len() {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "setjmp frame_depth out of range",
+                            ));
+                        }
+                        let block = sr.u32_uleb()?;
+                        let inst = sr.u32_uleb()?;
+                        let saved_values = sr.frame_values()?;
+                        setjmps.push(SetJmpSnap {
+                            token,
+                            frame_depth,
+                            block,
+                            inst,
+                            saved_values,
+                        });
+                    }
+                    let nupcalls = sr.count(1)?;
+                    if nupcalls > MAX_FRAME_DEPTH {
+                        return Err(RuntimeSnapshotError::Malformed("too many upcall depths"));
+                    }
+                    let mut upcall_depths = Vec::with_capacity(nupcalls.min(16));
+                    let mut prev_upcall: Option<u32> = None;
+                    for _ in 0..nupcalls {
+                        let d = sr.u32_uleb()?;
+                        if d < 2 || (d as usize) > frames.len() {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "upcall depth out of range",
+                            ));
+                        }
+                        if prev_upcall.is_some_and(|p| d <= p) {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "non-ascending upcall_depths",
+                            ));
+                        }
+                        prev_upcall = Some(d);
+                        upcall_depths.push(d);
+                    }
+                    context_frames.push(ContextFramesSnap {
+                        kind,
+                        frames,
+                        setjmps,
+                        next_setjmp_token,
+                        upcall_depths,
+                        pending_resume,
+                        entry_pending_safepoint,
+                        is_fiber,
+                    });
+                }
+                sr.expect_end()?;
+            }
             _ => unreachable!(),
         }
     }
 
     if !header_seen {
         return Err(RuntimeSnapshotError::Malformed("missing header section"));
+    }
+
+    // Cross-check `TAG_CONTEXTS` against `TAG_FRAMES`:
+    // - ShadowArena-only artifacts (`context_frames.is_empty()`) require non-zero unique
+    //   `durable_slot` on every live thread, fiber, and serve_handler.
+    // - `TAG_FRAMES` artifacts allow `durable_slot == 0` for any context that carries a
+    //   matching `ContextFramesSnap`, and fail closed on any dangling `ContextFramesKind`.
+    if context_frames.is_empty() {
+        for t in &threads {
+            if t.completed.is_none() && t.durable_slot == 0 {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid or duplicate thread durable_slot",
+                ));
+            }
+        }
+        for f in &fibers {
+            if f.durable_slot == 0 {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid or duplicate fiber durable_slot",
+                ));
+            }
+        }
+        for h in &serve_handlers {
+            if h.durable_slot == 0 {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid or duplicate serve_handler durable_slot",
+                ));
+            }
+        }
+    } else {
+        let mut frame_kinds: BTreeSet<ContextFramesKind> = BTreeSet::new();
+        for cf in &context_frames {
+            frame_kinds.insert(cf.kind);
+            match cf.kind {
+                ContextFramesKind::Root => {}
+                ContextFramesKind::Thread(id) => {
+                    if !threads
+                        .iter()
+                        .any(|t| t.ctx_id == id && t.completed.is_none())
+                    {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "context_frames thread does not match a live thread",
+                        ));
+                    }
+                }
+                ContextFramesKind::Fiber(slot) => {
+                    if !fibers.iter().any(|f| f.slot == slot) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "context_frames fiber does not match a live fiber",
+                        ));
+                    }
+                }
+                ContextFramesKind::ServeHandler(ticket) => {
+                    if !serve_handlers.iter().any(|h| h.ticket == ticket) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "context_frames serve_handler does not match a live handler",
+                        ));
+                    }
+                }
+            }
+        }
+        for t in &threads {
+            if t.completed.is_none()
+                && t.durable_slot == 0
+                && !frame_kinds.contains(&ContextFramesKind::Thread(t.ctx_id))
+            {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "live thread missing both durable_slot and context_frames",
+                ));
+            }
+        }
+        for f in &fibers {
+            if f.durable_slot == 0 && !frame_kinds.contains(&ContextFramesKind::Fiber(f.slot)) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "live fiber missing both durable_slot and context_frames",
+                ));
+            }
+        }
+        for h in &serve_handlers {
+            if h.durable_slot == 0
+                && !frame_kinds.contains(&ContextFramesKind::ServeHandler(h.ticket))
+            {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "live serve_handler missing both durable_slot and context_frames",
+                ));
+            }
+        }
     }
 
     // Fail closed if any domain-local handle references a missing pipe or JIT table/unit.
@@ -1534,6 +2033,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         jit_table_log2,
         jit_tables,
         host_caps,
+        context_frames,
     })
 }
 
@@ -1778,6 +2278,7 @@ mod tests {
                 live_ref_slots: vec![(8, 0), (9, 0)],
             }],
             host_caps: vec![("keyboard".into(), vec![1, 2, 3, 4])],
+            context_frames: vec![],
         };
 
         let bytes = encode_runtime_artifact(&art);
