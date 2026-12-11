@@ -64,7 +64,7 @@ export function headerOf(memory) {
 //   of window zeroing costs more than a fresh memory, so a bigger one goes back to the collector, as
 //   one past `SPARE_MEMORIES` does.
 const registries = new WeakMap();
-export const SPARE_MEMORIES = 8, SPARE_BYTES = 4 << 20;
+export const SPARE_MEMORIES = 8, SPARE_BYTES = 2 << 20;
 
 /** This agent's registry for `engineMemory`. */
 function registry(engineMemory) {
@@ -355,6 +355,17 @@ export function releaseForeign(engineMemory, id) {
 }
 
 /**
+ * Release every spare memory this agent holds for `engineMemory` back to the collector, freeing
+ * their virtual address space reservations (e.g. when a pooled Worker finishes a task and goes
+ * idle, `#2651`).
+ */
+export function drainSpares(engineMemory) {
+  const reg = registries.get(engineMemory);
+  if (!reg) return;
+  while (reg.spares.length > 0) releaseForeign(engineMemory, reg.spares.pop());
+}
+
+/**
  * The engine's region over memory `id` is gone (`foreign_release`). A memory this agent minted is kept
  * as a spare, zeroing only the `[base, base + dirtyLen)` prefix the region could have touched (#2651),
  * while that prefix fits within `SPARE_BYTES` and there is room; any other is let go (`releaseForeign`).
@@ -365,6 +376,9 @@ function retireForeign(engineMemory, id, dirtyLen = undefined) {
     releaseForeign(engineMemory, id);
     return;
   }
+  // Refresh `r.m.buffer.byteLength` in case another Worker grew the shared memory (#1996) so
+  // `zeroLen` never stops short of pages the remote Worker committed.
+  adoptMemory(r.m);
   const avail = r.m.buffer.byteLength - r.base;
   const zeroLen = dirtyLen === undefined ? avail : Math.min(Number(dirtyLen), avail);
   if (zeroLen > SPARE_BYTES) {
@@ -414,13 +428,24 @@ export function foreignImports(engineMemory) {
         }
       }
       if (spare >= 0) return reg.spares.splice(spare, 1)[0];
-      try {
+      const alloc = () => {
         const m = new WebAssembly.Memory({ initial, maximum, shared: true });
         new Uint8Array(m.buffer).set(d);
         const id = registerForeign(engineMemory, m, headerOf(m).base);
         Object.assign(reg.mems[id], { maximum, desc: d });
         return id;
-      } catch { return -1; }
+      };
+      try {
+        return alloc();
+      } catch {
+        // Under virtual-address-space pressure, drop non-fitting spares so V8 can reclaim their
+        // reservations and retry once.
+        if (reg.spares.length > 0) {
+          drainSpares(engineMemory);
+          try { return alloc(); } catch { return -1; }
+        }
+        return -1;
+      }
     },
     // The engine's region over memory `id` is gone (#1414 5d, #2651).
     foreign_release: (id, dirtyLen) => retireForeign(engineMemory, id, dirtyLen),
