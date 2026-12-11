@@ -296,8 +296,224 @@ pub enum RegisteredPark {
 /// (e.g., to push a woken cooperative Context or `GuestFiber` back onto a runnable queue).
 pub type WakeCallback = std::sync::Arc<dyn Fn(WaiterSpec, WakeReason) + Send + Sync>;
 
+/// Fixed-capacity inline stack batch with cold heap overflow (`#![forbid(unsafe_code)]`,
+/// Loom-safe, `#3315`). Eliminates steady-state heap allocation on `notify` and wake sweeps when
+/// waking up to `N` waiters.
+struct SmallBatch<T, const N: usize> {
+    inline: [Option<T>; N],
+    inline_len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T, const N: usize> SmallBatch<T, N> {
+    fn new() -> Self {
+        Self {
+            inline: std::array::from_fn(|_| None),
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        if self.inline_len < N {
+            self.inline[self.inline_len] = Some(item);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(item);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    fn drain_into<F: FnMut(T)>(mut self, mut f: F) {
+        for slot in self.inline.iter_mut().take(self.inline_len) {
+            if let Some(item) = slot.take() {
+                f(item);
+            }
+        }
+        for item in self.overflow {
+            f(item);
+        }
+    }
+}
+
+/// Inline capacity for [`SmallBatch`] on `WaitIndex` wake paths.
+const INLINE_WAKES: usize = 8;
+
+/// Per-key FIFO waiter queue with a zero-allocation single-waiter representation (`#3315`).
+///
+/// The overwhelming majority of futex and object wait keys hold at most one parked waiter at a
+/// time (e.g., SPSC ring doorbells). Storing a lone waiter inline avoids allocating and freeing a
+/// `VecDeque` on every park/notify cycle.
+#[derive(Default)]
+enum WaitQueue {
+    #[default]
+    Empty,
+    One(WaiterEntry),
+    Many(VecDeque<WaiterEntry>),
+}
+
+impl WaitQueue {
+    fn push_back(&mut self, entry: WaiterEntry) {
+        match std::mem::replace(self, WaitQueue::Empty) {
+            WaitQueue::Empty => *self = WaitQueue::One(entry),
+            WaitQueue::One(first) => {
+                let mut q = VecDeque::with_capacity(4);
+                q.push_back(first);
+                q.push_back(entry);
+                *self = WaitQueue::Many(q);
+            }
+            WaitQueue::Many(mut q) => {
+                q.push_back(entry);
+                *self = WaitQueue::Many(q);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            WaitQueue::Empty => true,
+            WaitQueue::One(_) => false,
+            WaitQueue::Many(q) => q.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            WaitQueue::Empty => 0,
+            WaitQueue::One(_) => 1,
+            WaitQueue::Many(q) => q.len(),
+        }
+    }
+
+    fn remove_by_ctx(&mut self, ctx: ContextId) -> Option<WaiterEntry> {
+        match self {
+            WaitQueue::Empty => None,
+            WaitQueue::One(e) if e.spec.ctx == ctx => {
+                match std::mem::replace(self, WaitQueue::Empty) {
+                    WaitQueue::One(entry) => Some(entry),
+                    _ => unreachable!(),
+                }
+            }
+            WaitQueue::One(_) => None,
+            WaitQueue::Many(q) => {
+                let pos = q.iter().position(|e| e.spec.ctx == ctx)?;
+                q.remove(pos)
+            }
+        }
+    }
+
+    /// Pop up to `max_take` FIFO waiters matching `pred`, optionally visiting skipped entries
+    /// (for `#1171` `missed_ready` tagging).
+    fn drain_matching<P, S>(
+        &mut self,
+        max_take: usize,
+        mut pred: P,
+        mut on_skip: S,
+        out: &mut SmallBatch<WaiterEntry, INLINE_WAKES>,
+        stripes: &FutexStripes,
+        key: &WaitKey,
+    ) where
+        P: FnMut(&WaiterEntry) -> bool,
+        S: FnMut(&mut WaiterEntry),
+    {
+        if max_take == 0 {
+            return;
+        }
+        match self {
+            WaitQueue::Empty => {}
+            WaitQueue::One(entry) => {
+                if pred(entry) {
+                    if let WaitQueue::One(taken) = std::mem::replace(self, WaitQueue::Empty) {
+                        stripes.leave(key);
+                        out.push(taken);
+                    }
+                } else {
+                    on_skip(entry);
+                }
+            }
+            WaitQueue::Many(q) => {
+                let mut taken = 0usize;
+                let mut idx = 0usize;
+                while taken < max_take && idx < q.len() {
+                    if pred(&q[idx]) {
+                        let entry = q.remove(idx).unwrap();
+                        stripes.leave(key);
+                        out.push(entry);
+                        taken += 1;
+                    } else {
+                        on_skip(&mut q[idx]);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pop the first FIFO waiter matching `pred` (zero-stack-batch fast path for `notify(..., 1)`).
+    fn pop_one_matching<P, S>(
+        &mut self,
+        mut pred: P,
+        mut on_skip: S,
+        stripes: &FutexStripes,
+        key: &WaitKey,
+    ) -> Option<WaiterEntry>
+    where
+        P: FnMut(&WaiterEntry) -> bool,
+        S: FnMut(&mut WaiterEntry),
+    {
+        match self {
+            WaitQueue::Empty => None,
+            WaitQueue::One(entry) => {
+                if pred(entry) {
+                    if let WaitQueue::One(taken) = std::mem::replace(self, WaitQueue::Empty) {
+                        stripes.leave(key);
+                        return Some(taken);
+                    }
+                    None
+                } else {
+                    on_skip(entry);
+                    None
+                }
+            }
+            WaitQueue::Many(q) => {
+                let mut idx = 0usize;
+                while idx < q.len() {
+                    if pred(&q[idx]) {
+                        let entry = q.remove(idx).unwrap();
+                        stripes.leave(key);
+                        return Some(entry);
+                    }
+                    on_skip(&mut q[idx]);
+                    idx += 1;
+                }
+                None
+            }
+        }
+    }
+
+    fn count_domain(&self, domain: DomainId) -> usize {
+        match self {
+            WaitQueue::Empty => 0,
+            WaitQueue::One(e) => usize::from(e.spec.domain == domain),
+            WaitQueue::Many(q) => q.iter().filter(|e| e.spec.domain == domain).count(),
+        }
+    }
+}
+
 struct WaitState {
-    queues: HashMap<WaitKey, VecDeque<WaiterEntry>>,
+    queues: HashMap<WaitKey, WaitQueue>,
     /// Domains currently paused (`DomainControl::set_paused(true)`). Protected by the same lock
     /// as `queues` so `#1171` stopped-reader withholding in `notify` needs zero extra locks and has
     /// zero lock-ordering cycles.
@@ -495,7 +711,40 @@ impl WaitIndex {
         if matches!(key, WaitKey::Futex { .. }) && self.stripes.quiet(&key) {
             return 0;
         }
-        let mut woken: Vec<WaiterEntry> = Vec::new();
+        if count == 1 {
+            let entry = {
+                let mut st = lock_unpoisoned(&self.state);
+                let withhold_paused = reason == WakeReason::Ready && !st.paused_domains.is_empty();
+                let WaitState {
+                    queues,
+                    paused_domains,
+                    ..
+                } = &mut *st;
+                let mut taken = None;
+                if let Some(q) = queues.get_mut(&key) {
+                    taken = q.pop_one_matching(
+                        |e| !(withhold_paused && paused_domains.contains(&e.spec.domain)),
+                        |e| {
+                            e.missed_ready = true;
+                        },
+                        &self.stripes,
+                        &key,
+                    );
+                    if q.is_empty() {
+                        queues.remove(&key);
+                    }
+                }
+                if taken.is_some() {
+                    self.pending_wakes.fetch_add(1, Ordering::SeqCst);
+                }
+                taken
+            };
+            return match entry {
+                Some(e) => self.deliver_one_wake(e, reason),
+                None => 0,
+            };
+        }
+        let mut woken: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
         {
             let mut st = lock_unpoisoned(&self.state);
             let withhold_paused = reason == WakeReason::Ready && !st.paused_domains.is_empty();
@@ -505,17 +754,16 @@ impl WaitIndex {
                 ..
             } = &mut *st;
             if let Some(q) = queues.get_mut(&key) {
-                let mut idx = 0;
-                while woken.len() < count as usize && idx < q.len() {
-                    if withhold_paused && paused_domains.contains(&q[idx].spec.domain) {
-                        q[idx].missed_ready = true;
-                        idx += 1;
-                        continue;
-                    }
-                    let entry = q.remove(idx).unwrap();
-                    self.stripes.leave(&key);
-                    woken.push(entry);
-                }
+                q.drain_matching(
+                    count as usize,
+                    |e| !(withhold_paused && paused_domains.contains(&e.spec.domain)),
+                    |e| {
+                        e.missed_ready = true;
+                    },
+                    &mut woken,
+                    &self.stripes,
+                    &key,
+                );
                 if q.is_empty() {
                     queues.remove(&key);
                 }
@@ -541,7 +789,7 @@ impl WaitIndex {
     /// - When `paused == false`: removes `domain` from `paused_domains` and wakes any queued
     ///   waiter of `domain` that missed a `WakeReason::Ready` notification while stopped.
     pub fn set_domain_paused(&self, domain: DomainId, paused: bool) -> u32 {
-        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let mut woken: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
         let reason = if paused {
             WakeReason::Paused
         } else {
@@ -554,47 +802,30 @@ impl WaitIndex {
                     return 0;
                 }
                 st.paused_domains.insert(domain);
-                let mut empty_keys = Vec::new();
                 for (&key, q) in st.queues.iter_mut() {
-                    let mut i = 0;
-                    while i < q.len() {
-                        if q[i].spec.domain == domain {
-                            let entry = q.remove(i).unwrap();
-                            self.stripes.leave(&key);
-                            woken.push(entry);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if q.is_empty() {
-                        empty_keys.push(key);
-                    }
-                }
-                for k in empty_keys {
-                    st.queues.remove(&k);
+                    q.drain_matching(
+                        usize::MAX,
+                        |e| e.spec.domain == domain,
+                        |_| {},
+                        &mut woken,
+                        &self.stripes,
+                        &key,
+                    );
                 }
             } else {
                 st.paused_domains.remove(&domain);
-                let mut empty_keys = Vec::new();
                 for (&key, q) in st.queues.iter_mut() {
-                    let mut i = 0;
-                    while i < q.len() {
-                        if q[i].spec.domain == domain && q[i].missed_ready {
-                            let entry = q.remove(i).unwrap();
-                            self.stripes.leave(&key);
-                            woken.push(entry);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if q.is_empty() {
-                        empty_keys.push(key);
-                    }
-                }
-                for k in empty_keys {
-                    st.queues.remove(&k);
+                    q.drain_matching(
+                        usize::MAX,
+                        |e| e.spec.domain == domain && e.missed_ready,
+                        |_| {},
+                        &mut woken,
+                        &self.stripes,
+                        &key,
+                    );
                 }
             }
+            st.queues.retain(|_, q| !q.is_empty());
             if !woken.is_empty() {
                 self.pending_wakes
                     .fetch_add(woken.len() as u64, Ordering::SeqCst);
@@ -653,30 +884,22 @@ impl WaitIndex {
     /// subsequent `register_futex*` / `register_object*` can enqueue a waiter after teardown),
     /// clear any paused state, and wake every queued waiter of `domain` with `WakeReason::Revoked`.
     pub fn revoke_domain(&self, domain: DomainId) -> u32 {
-        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let mut woken: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
         let was_paused = {
             let mut st = lock_unpoisoned(&self.state);
             st.revoked_domains.insert(domain);
             let was_paused = st.paused_domains.remove(&domain);
-            let mut empty_keys = Vec::new();
             for (&key, q) in st.queues.iter_mut() {
-                let mut i = 0;
-                while i < q.len() {
-                    if q[i].spec.domain == domain {
-                        let entry = q.remove(i).unwrap();
-                        self.stripes.leave(&key);
-                        woken.push(entry);
-                    } else {
-                        i += 1;
-                    }
-                }
-                if q.is_empty() {
-                    empty_keys.push(key);
-                }
+                q.drain_matching(
+                    usize::MAX,
+                    |e| e.spec.domain == domain,
+                    |_| {},
+                    &mut woken,
+                    &self.stripes,
+                    &key,
+                );
             }
-            for k in empty_keys {
-                st.queues.remove(&k);
-            }
+            st.queues.retain(|_, q| !q.is_empty());
             if !woken.is_empty() {
                 self.pending_wakes
                     .fetch_add(woken.len() as u64, Ordering::SeqCst);
@@ -712,9 +935,9 @@ impl WaitIndex {
             let mut st = lock_unpoisoned(&self.state);
             let mut found = None;
             if let Some(q) = st.queues.get_mut(&key) {
-                if let Some(pos) = q.iter().position(|e| e.spec.ctx == ctx) {
-                    found = q.remove(pos);
+                if let Some(entry) = q.remove_by_ctx(ctx) {
                     self.stripes.leave(&key);
+                    found = Some(entry);
                 }
                 if q.is_empty() {
                     st.queues.remove(&key);
@@ -727,7 +950,8 @@ impl WaitIndex {
         };
         if let Some(entry) = removed {
             let woke = entry.slot.wake(reason);
-            self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
+            let prev = self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev != 0, "pending_wakes underflowed in cancel");
             if woke {
                 if let Some(cb) = &self.on_wake {
                     cb(entry.spec, reason);
@@ -764,33 +988,23 @@ impl WaitIndex {
         only_interruptible: bool,
         should_wake: impl FnOnce() -> bool,
     ) -> u32 {
-        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let mut woken: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
         {
             let mut st = lock_unpoisoned(&self.state);
             if !should_wake() {
                 return 0;
             }
-            let mut empty_keys = Vec::new();
             for (&key, q) in st.queues.iter_mut() {
-                let mut i = 0;
-                while i < q.len() {
-                    let matches_domain = q[i].spec.domain == domain;
-                    let matches_intr = !only_interruptible || q[i].spec.interruptible;
-                    if matches_domain && matches_intr {
-                        let entry = q.remove(i).unwrap();
-                        self.stripes.leave(&key);
-                        woken.push(entry);
-                    } else {
-                        i += 1;
-                    }
-                }
-                if q.is_empty() {
-                    empty_keys.push(key);
-                }
+                q.drain_matching(
+                    usize::MAX,
+                    |e| e.spec.domain == domain && (!only_interruptible || e.spec.interruptible),
+                    |_| {},
+                    &mut woken,
+                    &self.stripes,
+                    &key,
+                );
             }
-            for k in empty_keys {
-                st.queues.remove(&k);
-            }
+            st.queues.retain(|_, q| !q.is_empty());
             if !woken.is_empty() {
                 self.pending_wakes
                     .fetch_add(woken.len() as u64, Ordering::SeqCst);
@@ -815,28 +1029,20 @@ impl WaitIndex {
 
     /// Wake every queued waiter belonging to `(domain, ctx)` with `reason`.
     pub fn wake_context(&self, domain: DomainId, ctx: ContextId, reason: WakeReason) -> u32 {
-        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let mut woken: SmallBatch<WaiterEntry, INLINE_WAKES> = SmallBatch::new();
         {
             let mut st = lock_unpoisoned(&self.state);
-            let mut empty_keys = Vec::new();
             for (&key, q) in st.queues.iter_mut() {
-                let mut i = 0;
-                while i < q.len() {
-                    if q[i].spec.domain == domain && q[i].spec.ctx == ctx {
-                        let entry = q.remove(i).unwrap();
-                        self.stripes.leave(&key);
-                        woken.push(entry);
-                    } else {
-                        i += 1;
-                    }
-                }
-                if q.is_empty() {
-                    empty_keys.push(key);
-                }
+                q.drain_matching(
+                    usize::MAX,
+                    |e| e.spec.domain == domain && e.spec.ctx == ctx,
+                    |_| {},
+                    &mut woken,
+                    &self.stripes,
+                    &key,
+                );
             }
-            for k in empty_keys {
-                st.queues.remove(&k);
-            }
+            st.queues.retain(|_, q| !q.is_empty());
             if !woken.is_empty() {
                 self.pending_wakes
                     .fetch_add(woken.len() as u64, Ordering::SeqCst);
@@ -856,53 +1062,73 @@ impl WaitIndex {
             Err(std::sync::TryLockError::WouldBlock) => return false,
         };
         let mut all_done = true;
-        let mut callbacks: Vec<WaiterSpec> = Vec::new();
-        let mut empty_keys = Vec::new();
+        let mut callbacks: SmallBatch<WaiterSpec, INLINE_WAKES> = SmallBatch::new();
         for (&key, q) in st.queues.iter_mut() {
-            let mut i = 0;
-            while i < q.len() {
-                match q[i].slot.try_wake(reason) {
+            match q {
+                WaitQueue::Empty => {}
+                WaitQueue::One(entry) => match entry.slot.try_wake(reason) {
                     Some(woken) => {
-                        let entry = q.remove(i).unwrap();
-                        self.stripes.leave(&key);
-                        if woken {
-                            callbacks.push(entry.spec);
+                        if let WaitQueue::One(taken) = std::mem::replace(q, WaitQueue::Empty) {
+                            self.stripes.leave(&key);
+                            if woken {
+                                callbacks.push(taken.spec);
+                            }
                         }
                     }
-                    None => {
-                        all_done = false;
-                        i += 1;
+                    None => all_done = false,
+                },
+                WaitQueue::Many(deque) => {
+                    let mut i = 0;
+                    while i < deque.len() {
+                        match deque[i].slot.try_wake(reason) {
+                            Some(woken) => {
+                                let entry = deque.remove(i).unwrap();
+                                self.stripes.leave(&key);
+                                if woken {
+                                    callbacks.push(entry.spec);
+                                }
+                            }
+                            None => {
+                                all_done = false;
+                                i += 1;
+                            }
+                        }
                     }
                 }
             }
-            if q.is_empty() {
-                empty_keys.push(key);
-            }
         }
-        for k in empty_keys {
-            st.queues.remove(&k);
-        }
+        st.queues.retain(|_, q| !q.is_empty());
         drop(st);
         if let Some(cb) = &self.on_wake {
-            for spec in callbacks {
-                cb(spec, reason);
-            }
+            callbacks.drain_into(|spec| cb(spec, reason));
         }
         all_done
     }
 
-    fn deliver_wakes(&self, woken: Vec<WaiterEntry>, reason: WakeReason) -> u32 {
-        let mut n = 0u32;
-        for entry in woken {
-            let woke = entry.slot.wake(reason);
-            self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
-            if woke {
-                n += 1;
-                if let Some(cb) = &self.on_wake {
-                    cb(entry.spec, reason);
-                }
+    #[inline]
+    fn deliver_one_wake(&self, entry: WaiterEntry, reason: WakeReason) -> u32 {
+        let woke = entry.slot.wake(reason);
+        let prev = self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev != 0, "pending_wakes underflowed in deliver_one_wake");
+        if woke {
+            if let Some(cb) = &self.on_wake {
+                cb(entry.spec, reason);
             }
+            1
+        } else {
+            0
         }
+    }
+
+    fn deliver_wakes(
+        &self,
+        woken: SmallBatch<WaiterEntry, INLINE_WAKES>,
+        reason: WakeReason,
+    ) -> u32 {
+        let mut n = 0u32;
+        woken.drain_into(|entry| {
+            n += self.deliver_one_wake(entry, reason);
+        });
         n
     }
 
@@ -910,17 +1136,13 @@ impl WaitIndex {
     /// deadlock settle).
     pub fn parked_count(&self, domain: DomainId) -> usize {
         let st = lock_unpoisoned(&self.state);
-        st.queues
-            .values()
-            .flat_map(|q| q.iter())
-            .filter(|e| e.spec.domain == domain)
-            .count()
+        st.queues.values().map(|q| q.count_domain(domain)).sum()
     }
 
     /// Total parked waiters across all keys (for diagnostics and tests).
     pub fn total_parked(&self) -> usize {
         let st = lock_unpoisoned(&self.state);
-        st.queues.values().map(VecDeque::len).sum()
+        st.queues.values().map(WaitQueue::len).sum()
     }
 
     #[cfg(test)]

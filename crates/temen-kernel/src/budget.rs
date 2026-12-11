@@ -806,8 +806,42 @@ impl BudgetTree {
     }
 }
 
+/// Advance one step up the `BudgetTree` ancestry chain while asserting strict topological parent
+/// ordering (`parent < nid`) and bounding total steps to `node_count` so a malformed tree can
+/// never infinite-loop (`#3315`).
+#[inline]
+fn step_ancestor(
+    nid: BudgetId,
+    parent: Option<BudgetId>,
+    steps: &mut usize,
+    node_count: usize,
+) -> Option<BudgetId> {
+    *steps += 1;
+    debug_assert!(
+        *steps <= node_count,
+        "BudgetTree ancestor walk exceeded node_count ({node_count})"
+    );
+    if *steps > node_count {
+        return None;
+    }
+    if let Some(p) = parent {
+        debug_assert!(
+            p.0 < nid.0,
+            "BudgetTree parent id {} must be strictly less than child id {}",
+            p.0,
+            nid.0
+        );
+        if p.0 >= nid.0 {
+            return None;
+        }
+    }
+    parent
+}
+
 fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> bool {
+    let bound = nodes.len();
     let mut cur = Some(id);
+    let mut steps = 0usize;
     let mut visited = false;
     while let Some(nid) = cur {
         let Some(n) = nodes.get(nid.0 as usize) else {
@@ -820,22 +854,26 @@ fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> boo
         {
             return false;
         }
-        cur = n.parent;
+        cur = step_ancestor(nid, n.parent, &mut steps, bound);
     }
     if !visited {
         return false;
     }
     let mut cur = Some(id);
+    let mut steps = 0usize;
     while let Some(nid) = cur {
         let n = &mut nodes[nid.0 as usize];
         n.used_lanes += count;
-        cur = n.parent;
+        let parent = n.parent;
+        cur = step_ancestor(nid, parent, &mut steps, bound);
     }
     true
 }
 
 fn lanes_cap_locked(nodes: &[Node], id: BudgetId) -> u32 {
+    let bound = nodes.len();
     let mut cur = Some(id);
+    let mut steps = 0usize;
     let mut cap = u32::MAX;
     let mut visited = false;
     while let Some(nid) = cur {
@@ -844,7 +882,7 @@ fn lanes_cap_locked(nodes: &[Node], id: BudgetId) -> u32 {
         };
         visited = true;
         cap = cap.min(n.limits.lanes);
-        cur = n.parent;
+        cur = step_ancestor(nid, n.parent, &mut steps, bound);
     }
     if visited {
         cap
