@@ -57,7 +57,7 @@ mod imp {
     #[link(wasm_import_module = "temen_host")]
     extern "C" {
         fn foreign_mint(desc: *const u8, initial_pages: u32, maximum_pages: u32) -> i32;
-        fn foreign_release(id: u32);
+        fn foreign_release(id: u32, dirty_len: u64);
     }
 
     /// Table base where foreign memory 0's slots start in this engine instance's indirect table.
@@ -109,12 +109,12 @@ mod imp {
         }
     }
 
-    extern "C" fn keep(_: u32) {}
+    extern "C" fn keep(_: u32, _: u64) {}
 
-    extern "C" fn release(id: u32) {
+    extern "C" fn release(id: u32, dirty_len: u64) {
         // SAFETY: host import `temen_host.foreign_release` retires memory `id` in JS without
         // touching Rust linear memory.
-        unsafe { foreign_release(id) }
+        unsafe { foreign_release(id, dirty_len) }
     }
 
     /// Mint an owned `WebAssembly.Memory`-backed [`Region::Foreign`] with 64-byte header

@@ -64,7 +64,7 @@ export function headerOf(memory) {
 //   of window zeroing costs more than a fresh memory, so a bigger one goes back to the collector, as
 //   one past `SPARE_MEMORIES` does.
 const registries = new WeakMap();
-export const SPARE_MEMORIES = 8, SPARE_BYTES = 512 << 10;
+export const SPARE_MEMORIES = 8, SPARE_BYTES = 2 << 20;
 
 /** This agent's registry for `engineMemory`. */
 function registry(engineMemory) {
@@ -355,18 +355,39 @@ export function releaseForeign(engineMemory, id) {
 }
 
 /**
- * The engine's region over memory `id` is gone (`foreign_release`). A memory this agent minted is kept
- * as a spare, zeroed, while it is small and there is room; any other is let go (`releaseForeign`).
+ * Release every spare memory this agent holds for `engineMemory` back to the collector, freeing
+ * their virtual address space reservations (e.g. when a pooled Worker finishes a task and goes
+ * idle, `#2651`).
  */
-function retireForeign(engineMemory, id) {
+export function drainSpares(engineMemory) {
+  const reg = registries.get(engineMemory);
+  if (!reg) return;
+  while (reg.spares.length > 0) releaseForeign(engineMemory, reg.spares.pop());
+}
+
+/**
+ * The engine's region over memory `id` is gone (`foreign_release`). A memory this agent minted is kept
+ * as a spare, zeroing only the `[base, base + dirtyLen)` prefix the region could have touched (#2651),
+ * while that prefix fits within `SPARE_BYTES` and there is room; any other is let go (`releaseForeign`).
+ */
+function retireForeign(engineMemory, id, dirtyLen = undefined) {
   const reg = registry(engineMemory), r = reg.mems[id];
-  if (r?.maximum === undefined || reg.spares.length >= SPARE_MEMORIES
-    || r.m.buffer.byteLength - r.base > SPARE_BYTES) {
+  if (r?.maximum === undefined || reg.spares.length >= SPARE_MEMORIES) {
     releaseForeign(engineMemory, id);
     return;
   }
-  // The header stays: a mint whose descriptor matches reuses it as it is.
-  new Uint8Array(r.m.buffer, r.base).fill(0);
+  // Refresh `r.m.buffer.byteLength` in case another Worker grew the shared memory (#1996) so
+  // `zeroLen` never stops short of pages the remote Worker committed.
+  adoptMemory(r.m);
+  const avail = r.m.buffer.byteLength - r.base;
+  const zeroLen = dirtyLen === undefined ? avail : Math.min(Number(dirtyLen), avail);
+  if (zeroLen > SPARE_BYTES) {
+    releaseForeign(engineMemory, id);
+    return;
+  }
+  // The header stays: a mint whose descriptor matches reuses it as it is. Any tail past `zeroLen`
+  // was either never written or already zeroed when an earlier owner retired it.
+  if (zeroLen > 0) new Uint8Array(r.m.buffer, r.base, zeroLen).fill(0);
   reg.spares.push(id);
 }
 
@@ -383,11 +404,11 @@ export function foreignImports(engineMemory) {
   const reg = registry(engineMemory);
   return {
     // Mint a shared window memory of `initial`..`maximum` pages (header included) whose header the
-    // `DESC_BYTES` at `desc` in the engine's memory describe (#1286, #1414 5d): the last spare with that
-    // header that fits, or a fresh one with the descriptor written at its start, registered with the
-    // header's end as the region origin. Returns the id, or -1 if the constructor refused, or if this
-    // agent adopted no engine: then no table would hold the memory's functions, and every access to it
-    // would trap.
+    // `DESC_BYTES` at `desc` in the engine's memory describe (#1286, #1414 5d): the smallest spare
+    // with that header that fits (best-fit, preferring the most recent on tie), or a fresh one with
+    // the descriptor written at its start, registered with the header's end as the region origin.
+    // Returns the id, or -1 if the constructor refused, or if this agent adopted no engine: then no
+    // table would hold the memory's functions, and every access to it would trap.
     foreign_mint: (desc, initial, maximum) => {
       if (reg.engines.length === 0) {
         console.error('foreign_mint: this agent adopted no engine instance (a host calls adoptEngine)');
@@ -395,19 +416,38 @@ export function foreignImports(engineMemory) {
       }
       const d = new Uint8Array(engineMemory.buffer, desc >>> 0, DESC_BYTES).slice();
       const same = (a) => a.every((b, i) => b === d[i]);
-      const fits = (id) => reg.mems[id].maximum === maximum && same(reg.mems[id].desc)
-        && reg.mems[id].m.buffer.byteLength >= initial * 65536;
-      const spare = reg.spares.findLastIndex(fits);
+      const needBytes = initial * 65536;
+      let spare = -1, bestBytes = Infinity;
+      for (let i = reg.spares.length - 1; i >= 0; i--) {
+        const r = reg.mems[reg.spares[i]];
+        const len = r.m.buffer.byteLength;
+        if (r.maximum === maximum && same(r.desc) && len >= needBytes && len < bestBytes) {
+          spare = i;
+          bestBytes = len;
+          if (len === needBytes) break;
+        }
+      }
       if (spare >= 0) return reg.spares.splice(spare, 1)[0];
-      try {
+      const alloc = () => {
         const m = new WebAssembly.Memory({ initial, maximum, shared: true });
         new Uint8Array(m.buffer).set(d);
         const id = registerForeign(engineMemory, m, headerOf(m).base);
         Object.assign(reg.mems[id], { maximum, desc: d });
         return id;
-      } catch { return -1; }
+      };
+      try {
+        return alloc();
+      } catch {
+        // Under virtual-address-space pressure, drop non-fitting spares so V8 can reclaim their
+        // reservations and retry once.
+        if (reg.spares.length > 0) {
+          drainSpares(engineMemory);
+          try { return alloc(); } catch { return -1; }
+        }
+        return -1;
+      }
     },
-    // The engine's region over memory `id` is gone (#1414 5d).
-    foreign_release: (id) => retireForeign(engineMemory, id),
+    // The engine's region over memory `id` is gone (#1414 5d, #2651).
+    foreign_release: (id, dirtyLen) => retireForeign(engineMemory, id, dirtyLen),
   };
 }

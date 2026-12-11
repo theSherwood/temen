@@ -157,6 +157,7 @@ impl ImageCensus {
             Inst::CapCall(c) => match c.type_id {
                 cap_id::STREAM => c.op > 2,
                 cap_id::INSTANTIATOR => c.op > 6,
+                cap_id::BUDGET => c.op > 3,
                 cap_id::ADDRESS_SPACE
                 | cap_id::EXIT
                 | cap_id::CLOCK
@@ -222,7 +223,17 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
             continue;
         };
         let op_parks = match &entry.kind {
-            CapKind::AddressSpace { .. } | CapKind::PureOffer(_) => OpParks::Never,
+            CapKind::AddressSpace { .. }
+            | CapKind::PureOffer(_)
+            | CapKind::Code(_)
+            | CapKind::Attester(_) => OpParks::Never,
+            CapKind::Budget(_) => {
+                if ops.iter().all(|&op| op <= 3) {
+                    OpParks::Never
+                } else {
+                    OpParks::Otherwise
+                }
+            }
             CapKind::PipeEnd(_) => {
                 if ops.iter().any(|&op| op > 2) {
                     OpParks::Otherwise
@@ -238,7 +249,20 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
                 inner_handle,
                 ..
             } => match *type_id {
-                cap_id::ADDRESS_SPACE | cap_id::EXIT | cap_id::CLOCK => OpParks::Never,
+                cap_id::ADDRESS_SPACE
+                | cap_id::EXIT
+                | cap_id::CLOCK
+                | cap_id::POST
+                | cap_id::CODE
+                | cap_id::ATTESTER
+                | temen_ir::CAP_ATTEST_TYPE_ID => OpParks::Never,
+                cap_id::BUDGET => {
+                    if ops.iter().all(|&op| op <= 3) {
+                        OpParks::Never
+                    } else {
+                        OpParks::Otherwise
+                    }
+                }
                 cap_id::STREAM => {
                     if ops.iter().any(|&op| op > 2) {
                         OpParks::Otherwise
