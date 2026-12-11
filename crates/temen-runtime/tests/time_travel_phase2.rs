@@ -199,9 +199,10 @@ block 2 (n2: i64, tot2: i64) {
         assert_eq!(art1.root_tls, 777);
 
         // Attempt to thaw FrameSnap onto Cranelift must fail closed until Phase 3 (#3319).
+        // (Cranelift does not support `setjmp` on Windows; the non-setjmp loop test below also
+        // asserts this unconditionally on all native targets.)
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        {
-            let clif = temen_runtime::compile_cranelift(&m).unwrap();
+        if let Ok(clif) = temen_runtime::compile_cranelift(&m) {
             assert!(matches!(
                 thaw(clif, digest, 0, &snap1, RunConfig::default()),
                 Err(RuntimeSnapshotError::Malformed(_))
@@ -656,7 +657,12 @@ block 0 () {{
 
     for mode in [RunMode::Cooperative, RunMode::Parallel] {
         let out = run(parent_eng.clone(), 0, &[], make_cfg(mode, Some(0), true));
-        let snap = out.snapshot.expect("parent+child freeze snapshot");
+        let snap = out.snapshot.unwrap_or_else(|| {
+            panic!(
+                "{mode:?}: missing parent+child freeze snapshot (exit={:?}, notes={:?})",
+                out.exit, out.notes
+            )
+        });
         let art = decode_runtime_artifact(&snap).expect("decode parent+child snapshot");
         assert!(art.has_frames());
         assert_eq!(art.detached_children.len(), 1);
@@ -746,6 +752,15 @@ block 0 (delta: i64) {
         let step = pump.pump_for(32);
         assert!(matches!(step, PumpStep::Paused));
         let snap = pump.freeze_now().expect("CoopPump::freeze_now");
+        // Attempt to thaw FrameSnap onto Cranelift must fail closed on all native targets until Phase 3 (#3319).
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        {
+            let clif = temen_runtime::compile_cranelift(&m).unwrap();
+            assert!(matches!(
+                thaw(clif, digest, 0, &snap, RunConfig::default()),
+                Err(RuntimeSnapshotError::Malformed(_))
+            ));
+        }
         let thawed = thaw(eng.clone(), digest, 0, &snap, RunConfig::default()).unwrap();
         assert_eq!(thawed.exit, ContextExit::Returned(vec![20_100]));
     }

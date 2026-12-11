@@ -534,8 +534,8 @@ pub(crate) enum WaitCheck {
     },
     ServeInbox(Arc<ServeQueue>),
     ServeReply(Arc<SvcReplySlot>),
-    PipeReadable(Arc<PipeState>),
-    PipeWritable(Arc<PipeState>),
+    PipeReadable(std::sync::Weak<PipeState>),
+    PipeWritable(std::sync::Weak<PipeState>),
     FutexEq {
         world: Arc<DomainWorld>,
         addr: u64,
@@ -551,8 +551,8 @@ impl WaitCheck {
             WaitCheck::ThreadExit { world, handle } => world.is_thread_running(*handle),
             WaitCheck::ServeInbox(q) => q.should_wait_inbox(),
             WaitCheck::ServeReply(slot) => slot.is_pending(),
-            WaitCheck::PipeReadable(p) => p.still_waiting_readable(),
-            WaitCheck::PipeWritable(p) => p.still_waiting_writable(),
+            WaitCheck::PipeReadable(p) => p.upgrade().is_some_and(|p| p.still_waiting_readable()),
+            WaitCheck::PipeWritable(p) => p.upgrade().is_some_and(|p| p.still_waiting_writable()),
             WaitCheck::FutexEq {
                 world,
                 addr,
@@ -6370,7 +6370,7 @@ fn dispatch_pipe_end(
                     let key = WaitKey::Object(pipe.readable_waitable);
                     world
                         .runtime
-                        .register_wait_check(key, WaitCheck::PipeReadable(Arc::clone(pipe)));
+                        .register_wait_check(key, WaitCheck::PipeReadable(Arc::downgrade(pipe)));
                     CapOutcome::Park {
                         key,
                         deadline: None,
@@ -6412,7 +6412,7 @@ fn dispatch_pipe_end(
                     let key = WaitKey::Object(pipe.writable_waitable);
                     world
                         .runtime
-                        .register_wait_check(key, WaitCheck::PipeWritable(Arc::clone(pipe)));
+                        .register_wait_check(key, WaitCheck::PipeWritable(Arc::downgrade(pipe)));
                     CapOutcome::Park {
                         key,
                         deadline: None,
