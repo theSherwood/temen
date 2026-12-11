@@ -1261,7 +1261,7 @@ impl Runtime {
     /// OS `std::thread::spawn` on native targets.
     pub(crate) fn spawn_carrier(
         &self,
-        window: Option<u32>,
+        window: Option<crate::SpawnWindow>,
         f: impl FnOnce() + Send + 'static,
     ) -> Result<crate::parallel::CarrierJoinHandle, ()> {
         if let Some(p) = self.parallel_platform.get() {

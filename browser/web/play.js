@@ -9,6 +9,7 @@ import { loadEngine, makeRunner, readParStdout } from './par.js';
 import { openReactor } from './reactor.js';
 import {
   runJitModule, runWarmCoop, runJitCompiler, runJitSelfhost, nimToolchain, nimCompileRun,
+  nimCompileRunParallel,
 } from './wasmjit-module.js';
 import { SnapshotClient } from './snapshot-client.js';
 import { NIM_PROGRAMS } from './nim-programs.js';
@@ -1410,6 +1411,7 @@ int main(void) {
   },
   'nim: compile & run a Nim program (nimony, in your browser)': {
     kind: 'nimc',
+    parallel: true, // #2376: run process tree + Nim threads across Web Workers (Executor 2)
     editable: true,
     lang: 'nim',
     mode: 'io',
@@ -1645,6 +1647,7 @@ int main(void) {
   },
   'Shell (temen-posix — write & run a script)': {
     kind: 'shell',
+    parallel: true, // #2376: run pipeline stages & external commands across Web Workers (Executor 2)
     jit: false, // the shell carries Instantiator/SharedRegion call.caps → bytecode cooperative engine
     editable: true,
     lang: 'shell',
@@ -1696,6 +1699,7 @@ if test -f fruits; then echo fruits exists; fi
   },
   'bash (real GNU bash 5.2, AOT-compiled)': {
     kind: 'bash',
+    parallel: true, // #2376: run fork/execve coreutils across Web Workers + emitted leaves (Executor 2)
     jit: false, // setjmp/longjmp + fork/exec run on the bytecode cooperative engine
     editable: true,
     lang: 'shell',
@@ -2345,17 +2349,41 @@ async function runShell(c) {
   if (!script.endsWith('\n')) script += '\n';
   const stdinBytes = new TextEncoder().encode(script);
   runNote(rec, { commands: cmds.map((x) => x.name), scriptBytes: stdinBytes.length });
-  setState(c, 'running', 'running…');
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
+  setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
   const t0 = performance.now();
-  const { rv, status, stdout } = shellInterp(bytes, stdinBytes, cmdsBlob);
-  const ms = runStage(rec, 'run:interpreter', performance.now() - t0).toFixed(0);
+  let rv = 0, status = 0, stdout = '', tier = 'interpreter', tierups = 0;
+  if (useParallel) {
+    try {
+      const r = await run(bytes, {
+        shell: true,
+        stdin: stdinBytes,
+        bins: cmds.map((x) => [x.name, x.bytes]),
+        tierup: true,
+      });
+      stdout = readParStdout(eng);
+      rv = r.exit !== null && r.exit !== undefined ? r.exit : Number(r.value ?? 0);
+      status = r.exit !== null && r.exit !== undefined ? 5 : 0;
+      tierups = r.tierups || 0;
+      tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
+    } catch (e) {
+      logTo(c, `parallel shell unavailable (${e.message}); falling back to the interpreter`);
+      const r = shellInterp(bytes, stdinBytes, cmdsBlob);
+      ({ rv, status, stdout } = r);
+    }
+  } else {
+    const r = shellInterp(bytes, stdinBytes, cmdsBlob);
+    ({ rv, status, stdout } = r);
+  }
+  const ms = runStage(rec, `run:${tier}`, performance.now() - t0).toFixed(0);
+  runTier(rec, tier);
   c.el.stdout.textContent = stdout;
   c.el.result.textContent = `${rv}`;
-  runNote(rec, { stdoutBytes: stdout.length });
+  runNote(rec, { stdoutBytes: stdout.length, tierups });
   // 0 = OK, 5 = clean Exit (the `exit` builtin); anything else is a decode error / trap.
   if (status === 0 || status === 5) {
-    setState(c, 'done', `done · status ${status} · ${ms}ms`);
-    logTo(c, `shell run → ${rv} (status ${status}) in ${ms}ms`);
+    setState(c, 'done', `done (${tier}) · status ${status} · ${ms}ms`);
+    logTo(c, `shell run (${tier}) → ${rv} (status ${status}) in ${ms}ms`);
     runEnd(rec, { ok: true, status, result: rv });
   } else {
     setState(c, 'error', `run failed: status ${status} (1=decode 2=unsupported 3=trap)`);
@@ -2388,8 +2416,9 @@ function bashInterp(bytes, cmdBytes, binsBlob) {
 }
 
 // A card's Run for bash: fetch bash.temen (a deploy-built asset — GPLv3, never committed) + the /bin
-// coreutils, run the editor's script as `bash -c`, show the captured stdout. Bytecode cooperative
-// engine only (setjmp/longjmp + fork/exec are interpreter tiers), so no JIT toggle.
+// coreutils, run the editor's script as `bash -c`, show the captured stdout. Runs on Executor 2
+// (parallel Web Workers + emitted /bin leaves, #2376) when available and checked, falling back to
+// `temen_run_bash` on the cooperative engine otherwise.
 async function runBash(c) {
   const ex = c.ex;
   const rec = runStart(c, { tier: 'interpreter' });
@@ -2424,19 +2453,45 @@ async function runBash(c) {
   const script = c.editor.getValue();
   const cmdBytes = new TextEncoder().encode(script);
   runNote(rec, { bins: bins.length, scriptBytes: cmdBytes.length });
-  setState(c, 'running', 'running…');
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
+  setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
   const t0 = performance.now();
-  const { rv, status, stdout } = bashInterp(bytes, cmdBytes, binsBlob);
-  const ms = runStage(rec, 'run:interpreter', performance.now() - t0).toFixed(0);
-  const exitCode = eng.ex.temen_exit_code();
+  let rv = 0, status = 0, stdout = '', exitCode = 0, tier = 'interpreter', tierups = 0;
+  if (useParallel) {
+    try {
+      const r = await run(bytes, {
+        posix: true,
+        argv: ['bash', '-c', script],
+        bins: bins.map((x) => [x.name, x.bytes]),
+        tierup: true,
+      });
+      stdout = readParStdout(eng);
+      exitCode = r.exit ?? 0;
+      rv = exitCode;
+      status = r.exit !== null && r.exit !== undefined ? 5 : 0;
+      tierups = r.tierups || 0;
+      tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
+    } catch (e) {
+      logTo(c, `parallel bash unavailable (${e.message}); falling back to the interpreter`);
+      const r = bashInterp(bytes, cmdBytes, binsBlob);
+      ({ rv, status, stdout } = r);
+      exitCode = eng.ex.temen_exit_code();
+    }
+  } else {
+    const r = bashInterp(bytes, cmdBytes, binsBlob);
+    ({ rv, status, stdout } = r);
+    exitCode = eng.ex.temen_exit_code();
+  }
+  const ms = runStage(rec, `run:${tier}`, performance.now() - t0).toFixed(0);
+  runTier(rec, tier);
   c.el.stdout.textContent = stdout;
   c.el.result.textContent = `${exitCode}`;
-  runNote(rec, { stdoutBytes: stdout.length, exitCode });
+  runNote(rec, { stdoutBytes: stdout.length, exitCode, tierups });
   // 0 = OK (a final external command exec'd on the root returns directly), 5 = clean Exit
   // (bash's exit_shell); anything else is a decode error / trap.
   if (status === 0 || status === 5) {
-    setState(c, 'done', `done · exit ${exitCode} · ${ms}ms`);
-    logTo(c, `bash run → exit ${exitCode} (status ${status}) in ${ms}ms`);
+    setState(c, 'done', `done (${tier}) · exit ${exitCode} · ${ms}ms`);
+    logTo(c, `bash run (${tier}) → exit ${exitCode} (status ${status}) in ${ms}ms`);
     runEnd(rec, { ok: true, status, result: rv });
   } else {
     setState(c, 'error', `run failed: status ${status} (1=decode 2=unsupported 3=trap)`);
@@ -3234,20 +3289,36 @@ async function runNimc(c) {
     return { bundle };
   };
   const source = c.editor.getValue();
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
   nimPrewarmed = true; // a Run warms the toolchain itself: a pre-warm not yet started would only queue
-  setState(c, 'running', 'compiling Nim with nimony (nifler2 → nimsem → hexer → temen-link), then running it…');
+  setState(c, 'running', useParallel
+    ? 'compiling & running Nim on parallel Workers (nifler2 → nimsem → hexer → temen-link)…'
+    : 'compiling Nim with nimony (nifler2 → nimsem → hexer → temen-link), then running it…');
   const t0 = performance.now();
   let r;
+  let ranParallel = false;
   try {
-    if (snapshotClient) {
-      // A fresh Run first cancels a still-running one (terminating its worker), so a program that
-      // never returns cannot wedge the card.
-      snapshotClient.cancelNim();
-      r = await snapshotClient.nimCompile(getAssets, source);
-      if (!r.ok) throw new Error(r.error || 'nim worker unavailable');
-    } else {
-      nimMainToolchain ??= nimToolchain((await getAssets()).bundle);
-      r = await nimCompileRun(eng.ex, eng.memory, nimMainToolchain, source);
+    if (useParallel) {
+      try {
+        nimMainToolchain ??= nimToolchain((await getAssets()).bundle);
+        r = await nimCompileRunParallel(eng, run, nimMainToolchain, source);
+        ranParallel = true;
+      } catch (e) {
+        logTo(c, `parallel Nim build unavailable (${e.message}); falling back to the cooperative pump`);
+        r = null;
+      }
+    }
+    if (!r) {
+      if (snapshotClient) {
+        // A fresh Run first cancels a still-running one (terminating its worker), so a program that
+        // never returns cannot wedge the card.
+        snapshotClient.cancelNim();
+        r = await snapshotClient.nimCompile(getAssets, source);
+        if (!r.ok) throw new Error(r.error || 'nim worker unavailable');
+      } else {
+        nimMainToolchain ??= nimToolchain((await getAssets()).bundle);
+        r = await nimCompileRun(eng.ex, eng.memory, nimMainToolchain, source);
+      }
     }
   } catch (e) {
     setState(c, 'error', `${e.message} — run \`ONLY=nim_card bash scripts/rebuild-assets.sh\` to build the toolchain`);
@@ -3257,9 +3328,10 @@ async function runNimc(c) {
     return;
   }
   const ms = runStage(rec, 'compile+run', performance.now() - t0).toFixed(0);
-  runTier(rec, r.leaves > 0 ? 'wasm-jit' : 'interpreter');
-  runNote(rec, { leaves: r.leaves, resumes: r.resumes });
-  logTo(c, `compile+run → status ${r.status}, exit ${r.exit}, ${r.stdout.length}B stdout in ${ms}ms; ` +
+  const tier = ranParallel ? (r.leaves > 0 ? 'parallel+JIT' : 'parallel') : (r.leaves > 0 ? 'wasm-jit' : 'interpreter');
+  runTier(rec, tier);
+  runNote(rec, { leaves: r.leaves, resumes: r.resumes, parallel: ranParallel });
+  logTo(c, `compile+run (${tier}) → status ${r.status}, exit ${r.exit}, ${r.stdout.length}B stdout in ${ms}ms; ` +
     `${r.leaves} processes ran on emitted wasm (${r.resumes} parked calls resumed)`);
   if (!r.built) {
     // Nothing was linked: what the build printed is nimony's diagnostics.
@@ -3275,7 +3347,7 @@ async function runNimc(c) {
   c.el.result.textContent = `${r.stdout.length} B stdout`;
   const ok = r.exit === 0;
   setState(c, ok ? 'done' : 'error', ok
-    ? `compiled + ran your Nim · ${r.stdout.length} B stdout · ${ms}ms`
+    ? `compiled + ran your Nim (${tier}) · ${r.stdout.length} B stdout · ${ms}ms`
     : `compiled your Nim; the program exited ${r.exit}`);
   runEnd(rec, { ok, status: r.status, result: `${r.stdout.length} B stdout` });
 }
@@ -5241,6 +5313,20 @@ function buildCard(name, ex) {
     proveBtn.disabled = true;
     controls.appendChild(proveBtn);
   }
+  let parallel = null;
+  if (ex.parallel) {
+    const l = el('label', 'jit-label');
+    const canPar = !!self.crossOriginIsolated;
+    l.title = canPar
+      ? 'Run across real Web Workers (Executor 2) with emitted leaves; untick to run on the single-Worker cooperative pump'
+      : 'Requires cross-origin isolation (SharedArrayBuffer); falling back to the single-Worker cooperative pump';
+    parallel = el('input', 'parallel-toggle');
+    parallel.type = 'checkbox';
+    parallel.checked = canPar;
+    parallel.disabled = !canPar;
+    l.append(parallel, ' parallel (Workers)');
+    controls.appendChild(l);
+  }
   const state = el('span', 'state', 'ready');
   state.dataset.state = 'ready';
   controls.appendChild(state);
@@ -5427,7 +5513,7 @@ function buildCard(name, ex) {
 
   const c = {
     name, ex, editor, jsEditor, id,
-    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, term },
+    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, term },
   };
   // `pickFile` cards: a file input + the canvas as a drop target. The picked file replaces the card's
   // served file (`c.userFile`, under the same guest-visible name) for every later Run; a running loop

@@ -96,7 +96,11 @@ const res = await page.evaluate(async (script) => {
   const stdout = dec(Number(eng.ex.temen_stdout_ptr()), eng.ex.temen_stdout_len());
   eng.ex.temen_dealloc(mp, bytes.length); eng.ex.temen_dealloc(sp, stdinBytes.length);
   eng.ex.temen_dealloc(gp, blob.length);
-  return { status, stdout };
+  // #2376: same script on Executor 2 (parallel Web Workers + tier-up).
+  const run = par.makeRunner(eng);
+  const pr = await run(bytes, { shell: true, stdin: stdinBytes, bins: blob, tierup: true });
+  const parStdout = par.readParStdout(eng);
+  return { status, stdout, parStdout, parTierups: pr.tierups, parStarted: pr.started };
 }, SCRIPT);
 
 await browser.close();
@@ -109,5 +113,9 @@ if (res.stdout !== EXPECT) {
   console.error(`stdout mismatch:\n  got:      ${JSON.stringify(res.stdout)}\n  expected: ${JSON.stringify(EXPECT)}`);
   ok = false;
 }
-if (ok) { console.log(`✓ shell card: temen_run_shell produced the expected output (${res.stdout.length}B)`); process.exit(0); }
+if (res.parStdout !== EXPECT) {
+  console.error(`x2 shell stdout mismatch:\n  got:      ${JSON.stringify(res.parStdout)}\n  expected: ${JSON.stringify(EXPECT)}`);
+  ok = false;
+}
+if (ok) { console.log(`✓ shell card: temen_run_shell & Executor 2 produced identical output (${res.stdout.length}B, x2 workers=${res.parStarted}, tierups=${res.parTierups})`); process.exit(0); }
 process.exit(1);

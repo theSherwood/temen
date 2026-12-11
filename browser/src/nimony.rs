@@ -8,12 +8,13 @@
 //! where the host can suspend its emitted frames, such as nimsem — runs whole on the emitted tier
 //! (#1896).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use temen_ir::Module;
 use temen_kernel::{ContextExit, Trap};
 use temen_runtime::{
-    CoopPump, Engine, Footprint, LeafEmitter, LeafOffer, ProgramEmit, PumpStep, TierUpConfig,
+    CoopPump, Engine, Footprint, LeafEmitter, LeafOffer, ProgramEmit, PumpStep, RunConfig,
+    TierUpConfig,
 };
 
 use crate::{
@@ -31,6 +32,8 @@ pub struct PreparedTool {
 struct PreparedToolInner {
     module: Arc<Module>,
     engine: OnceLock<Option<Engine>>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    digest: OnceLock<[u8; 32]>,
 }
 
 impl PreparedTool {
@@ -39,6 +42,8 @@ impl PreparedTool {
             inner: Arc::new(PreparedToolInner {
                 module: module.into(),
                 engine: OnceLock::new(),
+                #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+                digest: OnceLock::new(),
             }),
         }
     }
@@ -52,6 +57,14 @@ impl PreparedTool {
             .engine
             .get_or_init(|| temen_runtime::compile_bytecode(&self.inner.module).ok())
             .clone()
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    pub fn digest(&self) -> [u8; 32] {
+        *self
+            .inner
+            .digest
+            .get_or_init(|| temen_runtime::module_digest(&self.inner.module))
     }
 }
 
@@ -70,33 +83,16 @@ pub struct NimBuild {
     pub resumes: usize,
 }
 
-/// Open `driver` (nimony) with `argv`, in `cwd`, over a memfs holding `files`. `commands` are what
-/// its processes can exec, each module at its paths: for nimony's toolchain, `<tree>/bin/<tool>`,
-/// where the driver looks for a tool, and `/bin/<tool>`, where the shell's `PATH` walk does. They may
-/// also run the programs they build. The run pauses to tier up each leaf process `leaf` emits
-/// ([`PumpStep::TierUp`]); without `leaf` every process interprets. `None` when the driver is not a
-/// program this tier runs.
-///
-/// With `dir`, the personality of an earlier build, this one continues in its directory (#2099):
-/// its files move here, and of `files` only those that differ from what it holds are written. A
-/// file left as it was keeps its write stamp, so nimony's freshness checks find what that build made
-/// from it up to date, as they would in a directory on a host that it builds in again.
-///
-/// `temen-link` is served natively at both of its paths ([`native_link`]), so `commands` need not
-/// carry it.
-///
-/// The driver runs the compiled [`Engine`] its preparation keeps ([`PreparedTool::engine`]), as
-/// each command runs its grant's, so a caller that keeps them prepared across builds (the card's
-/// toolchain, #2087) compiles each of them once (#2366).
-pub fn nim_open(
+/// Build the shared `(Engine, RunConfig, Posix)` for a nimony session (`#2376`, Invariant #15):
+/// used by both the cooperative pump ([`nim_open`]) and Executor 2 ([`temen_par_powerbox_nim`]).
+pub(crate) fn nim_build_cfg(
     driver: &PreparedTool,
     commands: &[(PreparedTool, Vec<&str>)],
     dir: Option<&temen_posix::Posix>,
     files: &[(&str, &[u8])],
     argv: &[&[u8]],
     cwd: &str,
-    leaf: Option<LeafEmitter>,
-) -> Option<(CoopPump, temen_posix::Posix)> {
+) -> Option<(Engine, RunConfig, temen_posix::Posix)> {
     let env = [("PATH", "/bin")];
     let driver_eng = driver.engine()?;
     let cmd_engs: Vec<(Engine, Vec<&str>)> = commands
@@ -129,6 +125,38 @@ pub fn nim_open(
     for (path, bytes) in files {
         posix.write_file_if_changed(path, bytes);
     }
+    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+    Some((driver_eng, cfg, posix))
+}
+
+/// Open `driver` (nimony) with `argv`, in `cwd`, over a memfs holding `files`. `commands` are what
+/// its processes can exec, each module at its paths: for nimony's toolchain, `<tree>/bin/<tool>`,
+/// where the driver looks for a tool, and `/bin/<tool>`, where the shell's `PATH` walk does. They may
+/// also run the programs they build. The run pauses to tier up each leaf process `leaf` emits
+/// ([`PumpStep::TierUp`]); without `leaf` every process interprets. `None` when the driver is not a
+/// program this tier runs.
+///
+/// With `dir`, the personality of an earlier build, this one continues in its directory (#2099):
+/// its files move here, and of `files` only those that differ from what it holds are written. A
+/// file left as it was keeps its write stamp, so nimony's freshness checks find what that build made
+/// from it up to date, as they would in a directory on a host that it builds in again.
+///
+/// `temen-link` is served natively at both of its paths ([`native_link`]), so `commands` need not
+/// carry it.
+///
+/// The driver runs the compiled [`Engine`] its preparation keeps ([`PreparedTool::engine`]), as
+/// each command runs its grant's, so a caller that keeps them prepared across builds (the card's
+/// toolchain, #2087) compiles each of them once (#2366).
+pub fn nim_open(
+    driver: &PreparedTool,
+    commands: &[(PreparedTool, Vec<&str>)],
+    dir: Option<&temen_posix::Posix>,
+    files: &[(&str, &[u8])],
+    argv: &[&[u8]],
+    cwd: &str,
+    leaf: Option<LeafEmitter>,
+) -> Option<(CoopPump, temen_posix::Posix)> {
+    let (driver_eng, mut cfg, posix) = nim_build_cfg(driver, commands, dir, files, argv, cwd)?;
     // No region of the driver tiers up: it spawns and waits, and a tiered-up region cannot park. With
     // `leaf` it runs whole as a leaf instead, where its host suspends a leaf's frames when it parks.
     // Emitted code addresses its window as one span, so the window is a run root's of the driver's
@@ -139,7 +167,6 @@ pub fn nim_open(
         .as_ref()
         .and(driver.module().memory)
         .and_then(|mc| crate::root_window(1 << mc.size_log2));
-    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
     cfg.external_region = back;
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     if leaf.is_some() {
@@ -345,23 +372,13 @@ fn prepare_tool(mut m: Module) -> PreparedTool {
     PreparedTool::new(m)
 }
 
-/// The toolchain [`temen_nim_toolchain`] made current ([`toolchain`]).
-static mut TOOLCHAIN: Option<Toolchain> = None;
+/// The toolchain [`temen_nim_toolchain`] made current ([`toolchain_in`]). `Mutex` rather than
+/// `static mut` so Executor 2 Workers and the page share the same prepared toolchain and persistent
+/// build directory safely (#2376).
+static TOOLCHAIN: Mutex<Option<Toolchain>> = Mutex::new(None);
 
 /// The next new toolchain's [`Toolchain::token`].
 static NEXT_TOKEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-
-/// The toolchain of `driver` and `cmds` (a [`temen_nim_toolchain`]'s), kept in [`TOOLCHAIN`].
-#[allow(static_mut_refs)]
-fn toolchain(driver: &[u8], cmds: &[u8]) -> Result<&'static mut Toolchain, i32> {
-    // SAFETY: single-threaded wasm; the cache is touched only here, and a session holds what it
-    // granted by `Arc`, never by borrow.
-    toolchain_in(
-        unsafe { &mut *core::ptr::addr_of_mut!(TOOLCHAIN) },
-        driver,
-        cmds,
-    )
-}
 
 /// The toolchain of `driver` and `cmds`: `slot`'s when its bytes are these, else decoded and
 /// prepared now, under a new token, and kept in `slot` for the next build. A host that installs the
@@ -404,26 +421,31 @@ fn toolchain_in<'s>(
 /// The file the most recent [`temen_nim_file`] read ([`temen_nim_file_ptr`]).
 static mut FILE: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 
+impl NimSession {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    pub(crate) fn new(posix: temen_posix::Posix, token: u32) -> Self {
+        Self { posix, token }
+    }
+}
+
 /// A nim session's run ended: keep its memfs as its toolchain's directory, for [`temen_nim_file`]
 /// and the next build, and hand back what it printed.
 pub(crate) fn finish(nim: NimSession) -> (Vec<u8>, Vec<u8>) {
     let out = (nim.posix.stdout(), nim.posix.stderr());
-    // SAFETY: single-threaded wasm; the toolchain is touched only by the nim exports.
-    if let Some(tc) =
-        unsafe { (*core::ptr::addr_of_mut!(TOOLCHAIN)).as_mut() }.filter(|tc| tc.token == nim.token)
-    {
+    let mut guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tc) = guard.as_mut().filter(|tc| tc.token == nim.token) {
         tc.dir = Some(nim.posix);
     }
     out
 }
 
-/// Make nimony's toolchain the one [`temen_nim_open`] builds with: `[driver)`, nimony's module, and
-/// `[cmds)` the commands, a registry blob ([`blob_entries`]) whose entry names list a module's
-/// paths, one per line. Bytes that are the current toolchain's keep it, and the directory its
-/// builds left; other bytes are decoded and prepared, and their builds start in an empty directory
-/// (#2087). Returns the toolchain's token, which is positive, or a negative status. A host installs
-/// its toolchain once and opens each build by the token, so a build ships only what it changes
-/// (#2366).
+/// Make nimony's toolchain the one [`temen_nim_open`] (and [`temen_par_powerbox_nim`]) builds with:
+/// `[driver)`, nimony's module, and `[cmds)` the commands, a registry blob ([`blob_entries`]) whose
+/// entry names list a module's paths, one per line. Bytes that are the current toolchain's keep it,
+/// and the directory its builds left; other bytes are decoded and prepared, and their builds start
+/// in an empty directory (#2087). Returns the toolchain's token, which is positive, or a negative
+/// status. A host installs its toolchain once and opens each build by the token, so a build ships
+/// only what it changes (#2366).
 ///
 /// # Safety
 /// Each `(ptr, len)` must be a live [`crate::temen_alloc`]ation the host filled, or `(null, 0)`.
@@ -441,8 +463,10 @@ pub unsafe extern "C" fn temen_nim_toolchain(
             crate::host_slice(cmds_ptr, cmds_len),
         )
     };
-    let token = toolchain(driver, cmds).map(|tc| tc.token);
-    // SAFETY: single-threaded wasm.
+    let mut guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let token = toolchain_in(&mut guard, driver, cmds).map(|tc| tc.token);
+    drop(guard);
+    // SAFETY: single-threaded main-thread status slot.
     unsafe { LAST_STATUS = token.err().unwrap_or(STATUS_OK) };
     match token {
         Ok(t) => i64::from(t),
@@ -488,15 +512,22 @@ pub unsafe extern "C" fn temen_nim_open(
         )
     };
     let status = (|| {
-        // SAFETY: single-threaded wasm; the toolchain is touched only by the nim exports.
-        let tc = unsafe { (*core::ptr::addr_of_mut!(TOOLCHAIN)).as_mut() }
+        let mut guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let tc = guard
+            .as_mut()
             .filter(|tc| tc.token == token)
             .ok_or(STATUS_UNSUPPORTED)?;
         let dir = tc.dir.take();
-        let commands: Vec<(PreparedTool, Vec<&str>)> = tc
+        let driver = tc.driver.clone();
+        let commands: Vec<(PreparedTool, Vec<String>)> = tc
             .commands
             .iter()
-            .map(|(paths, m)| (m.clone(), paths.iter().map(String::as_str).collect()))
+            .map(|(paths, m)| (m.clone(), paths.clone()))
+            .collect();
+        drop(guard);
+        let cmd_refs: Vec<(PreparedTool, Vec<&str>)> = commands
+            .iter()
+            .map(|(m, paths)| (m.clone(), paths.iter().map(String::as_str).collect()))
             .collect();
         let files = blob_entries(files);
         // Each argument ends at its NUL; what follows the last one is not an argument.
@@ -506,16 +537,23 @@ pub unsafe extern "C" fn temen_nim_open(
         let leaves = crate::Programs::default();
         // A nim build runs on the threads cdylib, over shared memory.
         let emit = crate::leaf_emitter(Arc::clone(&leaves), suspend != 0, true);
-        let (run, posix) = nim_open(
-            &tc.driver,
-            &commands,
+        let Some((run, posix)) = nim_open(
+            &driver,
+            &cmd_refs,
             dir.as_ref(),
             &files,
             &argv,
             cwd,
             Some(emit),
-        )
-        .ok_or(STATUS_UNSUPPORTED)?;
+        ) else {
+            if let Some(d) = dir {
+                let mut g = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tc) = g.as_mut().filter(|tc| tc.token == token) {
+                    tc.dir = Some(d);
+                }
+            }
+            return Err(STATUS_UNSUPPORTED);
+        };
         crate::install_coop_session(crate::CoopTierupRun::nim(
             run,
             NimSession { posix, token },
@@ -524,12 +562,85 @@ pub unsafe extern "C" fn temen_nim_open(
         Ok(STATUS_OK)
     })()
     .unwrap_or_else(|s| s);
-    // SAFETY: as above.
+    // SAFETY: single-threaded main-thread status slot.
     unsafe { LAST_STATUS = status };
     match status {
         STATUS_OK => 0,
         s => -s,
     }
+}
+
+/// #2376 — Publish a **nimony build/run** recipe for Executor 2 over the currently installed
+/// toolchain (`token` from [`temen_nim_toolchain`]): shares [`nim_build_cfg`] with
+/// [`temen_nim_open`] (Invariant #15) so incremental memfs persistence (`#2099`), native
+/// `temen-link`, and pre-compiled tools carry over unchanged while the process tree and any
+/// Nim threads run across real Web Workers. Returns `1`, or `0` on invalid token/args.
+///
+/// # Safety
+/// Each `(ptr, len)` must be a live [`crate::temen_alloc`]/[`crate::temen_par_alloc`]ation the host
+/// filled, or `(null, 0)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn temen_par_powerbox_nim(
+    token: u32,
+    files_ptr: *const u8,
+    files_len: usize,
+    argv_ptr: *const u8,
+    argv_len: usize,
+    cwd_ptr: *const u8,
+    cwd_len: usize,
+) -> i32 {
+    // SAFETY: the caller's contract.
+    let (files, argv, cwd) = unsafe {
+        (
+            crate::host_slice(files_ptr, files_len),
+            crate::host_slice(argv_ptr, argv_len),
+            crate::host_slice(cwd_ptr, cwd_len),
+        )
+    };
+    let (dir, driver, commands) = {
+        let mut guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tc) = guard.as_mut().filter(|tc| tc.token == token) else {
+            return 0;
+        };
+        (
+            tc.dir.take(),
+            tc.driver.clone(),
+            tc.commands
+                .iter()
+                .map(|(paths, m)| (m.clone(), paths.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let cmd_refs: Vec<(PreparedTool, Vec<&str>)> = commands
+        .iter()
+        .map(|(m, paths)| (m.clone(), paths.iter().map(String::as_str).collect()))
+        .collect();
+    let files = blob_entries(files);
+    let mut argv: Vec<&[u8]> = argv.split(|&b| b == 0).collect();
+    argv.pop();
+    let Ok(cwd) = core::str::from_utf8(cwd) else {
+        if let Some(d) = dir {
+            let mut g = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tc) = g.as_mut().filter(|tc| tc.token == token) {
+                tc.dir = Some(d);
+            }
+        }
+        return 0;
+    };
+    let Some((_, cfg, posix)) = nim_build_cfg(&driver, &cmd_refs, dir.as_ref(), &files, &argv, cwd)
+    else {
+        if let Some(d) = dir {
+            let mut g = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tc) = g.as_mut().filter(|tc| tc.token == token) {
+                tc.dir = Some(d);
+            }
+        }
+        return 0;
+    };
+    crate::publish_par_nim_recipe(cfg, posix, driver, token);
+    1
 }
 
 /// Read `[path)` from the memfs of the most recent nimony build: its length, or `-1` when
@@ -541,15 +652,15 @@ pub unsafe extern "C" fn temen_nim_open(
 pub unsafe extern "C" fn temen_nim_file(path_ptr: *const u8, path_len: usize) -> i64 {
     // SAFETY: the caller's contract.
     let path = unsafe { crate::host_slice(path_ptr, path_len) };
-    // SAFETY: single-threaded wasm; the build's memfs and the slot are touched only by the nim
-    // exports.
-    let build = unsafe { (*core::ptr::addr_of!(TOOLCHAIN)).as_ref() }.and_then(|t| t.dir.as_ref());
+    let guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let build = guard.as_ref().and_then(|t| t.dir.as_ref());
     let bytes = core::str::from_utf8(path)
         .ok()
         .zip(build)
         .and_then(|(path, posix)| posix.read_file(path));
+    drop(guard);
     let len = bytes.as_ref().map_or(-1, |b| b.len() as i64);
-    // SAFETY: as above.
+    // SAFETY: main-thread read-back slot.
     unsafe {
         stash(
             &mut *core::ptr::addr_of_mut!(FILE),
@@ -569,8 +680,8 @@ pub unsafe extern "C" fn temen_nim_file(path_ptr: *const u8, path_len: usize) ->
 pub unsafe extern "C" fn temen_nim_remove(path_ptr: *const u8, path_len: usize) -> i32 {
     // SAFETY: the caller's contract.
     let path = unsafe { crate::host_slice(path_ptr, path_len) };
-    // SAFETY: single-threaded wasm; the build's memfs is touched only by the nim exports.
-    let dir = unsafe { (*core::ptr::addr_of!(TOOLCHAIN)).as_ref() }.and_then(|t| t.dir.as_ref());
+    let guard = TOOLCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = guard.as_ref().and_then(|t| t.dir.as_ref());
     core::str::from_utf8(path)
         .ok()
         .zip(dir)

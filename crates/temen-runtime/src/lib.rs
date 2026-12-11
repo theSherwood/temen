@@ -59,7 +59,7 @@ pub use moment::{
 };
 pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
-    ParallelTierRun, RunDoor, ThreadStart,
+    ParallelTierRun, RunDoor, SpawnWindow, ThreadStart,
 };
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub use pic_link::compile_library_cranelift;

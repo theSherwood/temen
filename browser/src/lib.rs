@@ -885,6 +885,28 @@ struct ParWarmCfg {
 struct ParPosixCfg {
     cfg: std::sync::Mutex<Option<temen_runtime::RunConfig>>,
     posix: temen_posix::Posix,
+    /// Pre-prepared nimony driver (`PreparedTool`) + toolchain token when published by
+    /// [`nimony::temen_par_powerbox_nim`].
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    nim: Option<(nimony::PreparedTool, u32)>,
+}
+
+/// Publish a nimony POSIX session recipe for Executor 2 (`#2376`, called by
+/// [`nimony::temen_par_powerbox_nim`]).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub(crate) fn publish_par_nim_recipe(
+    cfg: temen_runtime::RunConfig,
+    posix: temen_posix::Posix,
+    driver: nimony::PreparedTool,
+    token: u32,
+) {
+    set_par_recipe(Some(ParRecipeKind::Posix(std::sync::Arc::new(
+        ParPosixCfg {
+            cfg: std::sync::Mutex::new(Some(cfg)),
+            posix,
+            nim: Some((driver, token)),
+        },
+    ))));
 }
 
 /// One-hot executor-2 run recipe (`#2912`).
@@ -1505,6 +1527,51 @@ pub extern "C" fn temen_par_powerbox_posix(
         ParPosixCfg {
             cfg: std::sync::Mutex::new(Some(cfg)),
             posix,
+            nim: None,
+        },
+    ))));
+    1
+}
+
+/// #2376 — Publish a **`temen-posix` shell** recipe for Executor 2 over `[guest_ptr, guest_len)`:
+/// shares [`posix_shell_build`] with [`temen_run_shell`] (Invariant #15) so the shell's PATH
+/// registry (`__stage` ring-filter runner, `primes`, `upper`, …) runs its §14 detached pipeline
+/// stages and external commands concurrently across real Web Workers. Read stdout/stderr back via
+/// [`temen_par_stdout_len`] / [`temen_par_stderr_len`]. Returns `1`, or `0` on decode error.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_par_powerbox_shell(
+    guest_ptr: *const u8,
+    guest_len: usize,
+    stdin_ptr: *const u8,
+    stdin_len: usize,
+    cmds_ptr: *const u8,
+    cmds_len: usize,
+) -> i32 {
+    let slice = |p: *const u8, n: usize| -> &[u8] {
+        if p.is_null() || n == 0 {
+            &[]
+        } else {
+            // SAFETY: the host guarantees `[p, n)` is a live allocation it just filled.
+            unsafe { core::slice::from_raw_parts(p, n) }
+        }
+    };
+    let bytes = slice(guest_ptr, guest_len);
+    let Ok(prog) = cached_program(bytes) else {
+        return 0;
+    };
+    let stdin = slice(stdin_ptr, stdin_len);
+    let mut owned = parse_shell_cmds(slice(cmds_ptr, cmds_len));
+    for (_, cm) in &mut owned {
+        temen_wasm_jit::outline_cap_calls(cm);
+    }
+    let cmds: Vec<(&str, &temen_ir::Module)> = owned.iter().map(|(n, m)| (n.as_str(), m)).collect();
+    let (cfg, posix) = posix_shell_build(&prog.module, stdin, &cmds);
+    set_par_recipe(Some(ParRecipeKind::Posix(std::sync::Arc::new(
+        ParPosixCfg {
+            cfg: std::sync::Mutex::new(Some(cfg)),
+            posix,
+            nim: None,
         },
     ))));
     1
@@ -1667,7 +1734,7 @@ pub extern "C" fn temen_par_last_panic_len() -> usize {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[link(wasm_import_module = "temen_host")]
 extern "C" {
-    fn x2_spawn(start: *mut core::ffi::c_void, mem: i32) -> i32;
+    fn x2_spawn(start: *mut core::ffi::c_void, mem: i32, hand_off: i32) -> i32;
     fn x2_now_ms() -> f64;
     fn x2_tierup(
         module: u32,
@@ -2105,9 +2172,9 @@ pub extern "C" fn temen_x2_pagestate_len() -> usize {
 const X2_PLATFORM: temen_runtime::ParallelPlatform = temen_runtime::ParallelPlatform {
     spawn: |f, window| {
         let start = Box::into_raw(Box::new(f));
-        let mem = window.map_or(-1, |id| id as i32);
+        let (mem, hand_off) = window.map_or((-1, 0), |w| (w.id as i32, i32::from(w.hand_off)));
         // SAFETY: on success the page hands `start` to exactly one Worker, which takes it back.
-        if unsafe { x2_spawn(start.cast(), mem) } == 0 {
+        if unsafe { x2_spawn(start.cast(), mem, hand_off) } == 0 {
             return Ok(());
         }
         // SAFETY: no Worker will run it, so it is still ours.
@@ -2243,7 +2310,11 @@ pub extern "C" fn temen_x2_open(
     unsafe { *core::ptr::addr_of_mut!(X2_RUN) = None };
     set_last_notes(Vec::new());
     let recipe = take_or_clone_par_recipe();
-    let (prog, entry_fn, warm_min_log2) = match recipe.as_deref().map(|r| &r.kind) {
+    let is_posix = matches!(
+        recipe.as_deref().map(|r| &r.kind),
+        Some(ParRecipeKind::Posix(_))
+    );
+    let (prog_opt, entry_fn, warm_min_log2, nim_driver) = match recipe.as_deref().map(|r| &r.kind) {
         Some(ParRecipeKind::Warm(w)) => {
             let declared = w.prog.module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
             let mapped = w
@@ -2255,7 +2326,16 @@ pub extern "C" fn temen_x2_open(
                 .unwrap_or(0);
             let min_bytes = (w.warm_bytes.len() as u64).max(mapped).max(declared);
             let min_log2 = min_bytes.max(1).next_power_of_two().trailing_zeros() as u8;
-            (std::sync::Arc::clone(&w.prog), w.eval_fn, min_log2)
+            (
+                Some(std::sync::Arc::clone(&w.prog)),
+                w.eval_fn,
+                min_log2,
+                None,
+            )
+        }
+        Some(ParRecipeKind::Posix(p)) if p.nim.is_some() => {
+            let (driver, _) = p.nim.as_ref().unwrap();
+            (None, 0, 0, Some(driver.clone()))
         }
         _ => {
             // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
@@ -2264,38 +2344,56 @@ pub extern "C" fn temen_x2_open(
                 Ok(p) => p,
                 Err(status) => return PbOutcome::refused(status).report(),
             };
-            (prog, 0, 0)
+            (Some(prog), 0, 0, None)
         }
     };
+    let declared_mem = nim_driver
+        .as_ref()
+        .and_then(|d| d.module().memory)
+        .or_else(|| prog_opt.as_ref().and_then(|p| p.module.memory));
     // Emitted code addresses the window as one flat span masked to `1 << win_log2`, so a run with an
-    // emitted tier gets a flat window of exactly that size: the declared size, warm snapshot extent,
+    // emitted tier gets a flat window of at least that size: the declared size, warm snapshot extent,
     // or `win_size`, whichever is largest, rounded up to a power of two.
-    let win_log2 = prog
-        .module
-        .memory
+    let win_log2 = declared_mem
         .map_or(0, |mc| mc.size_log2)
         .max(warm_min_log2)
         .max(win_size.next_power_of_two().trailing_zeros() as u8);
     // #2589: With `tierup`, outline cap calls once (`prog.outlined()`) so leaf and region tiers
     // share the same function numbering, but defer region wasm emission to `TierUpConfig::root_fallback`
     // so a root accepted as a whole leaf never pays for a region emit it will not use.
-    let can_emit_root =
-        tierup != 0 && prog.module.memory.is_some() && onramp_check(&prog.module).is_ok();
-    let (m, eng, digest) = if can_emit_root {
-        let m = prog.outlined();
-        let Some(eng) = prog.outlined_engine() else {
+    // POSIX roots (nimony, bash, shell) skip `root_fallback` (matching `nim_open`): leaf-eligible
+    // roots like nimony run whole as a leaf, while non-leaf roots interpret and tier up their children.
+    let can_emit_root = !is_posix
+        && tierup != 0
+        && prog_opt
+            .as_ref()
+            .is_some_and(|p| p.module.memory.is_some() && onramp_check(&p.module).is_ok());
+    let (m, eng, digest) = if let Some(ref driver) = nim_driver {
+        let Some(eng) = driver.engine() else {
             return PbOutcome::refused(STATUS_UNSUPPORTED).report();
         };
-        (m, eng, prog.outlined_digest())
+        (std::sync::Arc::clone(driver.module()), eng, driver.digest())
     } else {
-        let Some(eng) = prog.engine() else {
-            return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-        };
-        (std::sync::Arc::clone(&prog.module), eng, prog.digest)
+        let prog = prog_opt.as_ref().expect("non-nim recipe has CachedProgram");
+        let outline_for_tierup =
+            can_emit_root || (is_posix && tierup != 0 && prog.module.memory.is_some());
+        if outline_for_tierup {
+            let m = prog.outlined();
+            let Some(eng) = prog.outlined_engine() else {
+                return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+            };
+            (m, eng, prog.outlined_digest())
+        } else {
+            let Some(eng) = prog.engine() else {
+                return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+            };
+            (std::sync::Arc::clone(&prog.module), eng, prog.digest)
+        }
     };
     // A §22 recipe whose units run on emitted wasm: codegen asked for, and a unit to run.
     let mut codegen = false;
     let mut io: Option<std::sync::Arc<ParIoCfg>> = None;
+    let mut nim_done: Option<(temen_posix::Posix, u32)> = None;
     let (mut cfg, args) = match recipe.as_deref().map(|r| &r.kind) {
         Some(ParRecipeKind::Io(io_cfg)) => {
             io = Some(std::sync::Arc::clone(io_cfg));
@@ -2337,6 +2435,9 @@ pub extern "C" fn temen_x2_open(
             (cfg, vec![warm_cfg.entry_sp as i64])
         }
         Some(ParRecipeKind::Posix(posix_cfg)) => {
+            if let Some((_, token)) = posix_cfg.nim {
+                nim_done = Some((posix_cfg.posix.clone(), token));
+            }
             let cfg = posix_cfg
                 .cfg
                 .lock()
@@ -2408,11 +2509,24 @@ pub extern "C" fn temen_x2_open(
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
         if cfg.external_region.is_none() {
-            let page = temen_mem::host_page_size();
-            let Some(flat) = temen_mem::Region::owned_zeroed(1u64 << win_log2, page) else {
-                return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-            };
-            cfg.external_region = Some(std::sync::Arc::new(flat));
+            if is_posix {
+                // #2376: POSIX roots (nimony, bash, shell) grow via `vm_map` past their declared
+                // memory size; mint a growable foreign `WebAssembly.Memory` (with `DETACHED_CONTEXTS`
+                // contexts) instead of a fixed-size buffer in engine memory.
+                let Some(win) = child_window(win_log2) else {
+                    if let Some((posix, token)) = nim_done.take() {
+                        let _ = nimony::finish(nimony::NimSession::new(posix, token));
+                    }
+                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+                };
+                cfg.external_region = Some(win);
+            } else {
+                let page = temen_mem::host_page_size();
+                let Some(flat) = temen_mem::Region::owned_zeroed(1u64 << win_log2, page) else {
+                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+                };
+                cfg.external_region = Some(std::sync::Arc::new(flat));
+            }
         }
         let table_log2 = if can_emit_root && shimmable {
             let t = tierup_table_log2(m.funcs.len());
@@ -2455,15 +2569,20 @@ pub extern "C" fn temen_x2_open(
         *X2_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
         *X2_LEAVES.lock().unwrap_or_else(|e| e.into_inner()) = leaves.clone();
         // #2589: Emit root regions lazily only if the leaf emitter declines the root.
-        let root_fallback: Option<temen_runtime::ModuleEmitter> = can_emit_root.then(|| {
-            let prog = std::sync::Arc::clone(&prog);
-            std::sync::Arc::new(move |_: &temen_runtime::ModuleOffer<'_>| {
-                let e = coop_emit_for_cached(&prog, true, win_log2, true).ok()?;
-                *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(std::sync::Arc::clone(&e.wasm));
-                Some(e.program_emit())
-            }) as temen_runtime::ModuleEmitter
-        });
+        let root_fallback: Option<temen_runtime::ModuleEmitter> =
+            if let (true, Some(prog)) = (can_emit_root, prog_opt.as_ref()) {
+                let prog = std::sync::Arc::clone(prog);
+                Some(
+                    std::sync::Arc::new(move |_: &temen_runtime::ModuleOffer<'_>| {
+                        let e = coop_emit_for_cached(&prog, true, win_log2, true).ok()?;
+                        *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(std::sync::Arc::clone(&e.wasm));
+                        Some(e.program_emit())
+                    }) as temen_runtime::ModuleEmitter,
+                )
+            } else {
+                None
+            };
         cfg.parallel_tier = Some(temen_runtime::ParallelTier {
             config: temen_runtime::TierUpConfig {
                 root: temen_runtime::ProgramEmit::default(),
@@ -2491,14 +2610,26 @@ pub extern "C" fn temen_x2_open(
     match temen_runtime::ParallelRun::new(eng, entry_fn, &args, cfg, pump) {
         Ok(run) => {
             // SAFETY: only this Worker reaches the run.
-            unsafe { *core::ptr::addr_of_mut!(X2_RUN) = Some(X2Run { run, io, ret_ty }) };
+            unsafe {
+                *core::ptr::addr_of_mut!(X2_RUN) = Some(X2Run {
+                    run,
+                    io,
+                    nim_done,
+                    ret_ty,
+                })
+            };
             0
         }
-        Err(t) => PbOutcome {
-            trap: Some(t),
-            ..PbOutcome::refused(STATUS_TRAP)
+        Err(t) => {
+            if let Some((posix, token)) = nim_done.take() {
+                let _ = nimony::finish(nimony::NimSession::new(posix, token));
+            }
+            PbOutcome {
+                trap: Some(t),
+                ..PbOutcome::refused(STATUS_TRAP)
+            }
+            .report()
         }
-        .report(),
     }
 }
 
@@ -2509,8 +2640,20 @@ struct X2Run {
     run: temen_runtime::ParallelRun,
     /// The I/O powerbox recipe (when this run is an I/O or on-ramp run).
     io: Option<std::sync::Arc<ParIoCfg>>,
+    /// When this run is a nimony build (`temen_par_powerbox_nim`), its `Posix` + toolchain token
+    /// saved back into `TOOLCHAIN.dir` when the run ends (`#2099`, `#2376`).
+    nim_done: Option<(temen_posix::Posix, u32)>,
     /// Expected entry function return type (for `PbOutcome` conversion).
     ret_ty: Option<temen_ir::ValType>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+impl Drop for X2Run {
+    fn drop(&mut self) {
+        if let Some((posix, token)) = self.nim_done.take() {
+            let _ = nimony::finish(nimony::NimSession::new(posix, token));
+        }
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -2606,12 +2749,13 @@ pub extern "C" fn temen_x2_run() -> i32 {
         temen_runtime::ParallelStep::Done(out) => *out,
         temen_runtime::ParallelStep::Paused => unreachable!("handled in loop above"),
     };
-    // SAFETY: as above; the run is over, so it goes.
-    let Some(X2Run { run, io, ret_ty }) = (unsafe { (*core::ptr::addr_of_mut!(X2_RUN)).take() })
-    else {
+    // SAFETY: as above; the run is over, so it goes (Drop saves `nim_done` back into `TOOLCHAIN`).
+    let Some(mut x2) = (unsafe { (*core::ptr::addr_of_mut!(X2_RUN)).take() }) else {
         unreachable!("the run pumped above")
     };
-    drop(run);
+    let io = x2.io.take();
+    let ret_ty = x2.ret_ty;
+    drop(x2);
     // #2527: publish the run's notes into the process-wide browser slot so the page reads them via
     // `temen_notes_len`/`temen_notes_ptr` after the run's end message, as it does for pump runs.
     set_last_notes(std::mem::take(&mut ran.notes));
@@ -4491,14 +4635,14 @@ impl temen_runtime::CapHandler for ShellStreamCap {
     }
 }
 
-pub fn posix_shell_exec_with(
+/// Build the shared `(RunConfig, Posix)` for the `temen-posix` shell (`STAGE1.md`, `#2376`),
+/// used by both [`posix_shell_exec_with`] / [`temen_run_shell`] and [`temen_par_powerbox_shell`]
+/// (Invariant #15).
+pub fn posix_shell_build(
     m: &temen_ir::Module,
     stdin: &[u8],
     cmds: &[(&str, &temen_ir::Module)],
-) -> PbOutcome {
-    let Ok(eng) = temen_runtime::compile_bytecode(m) else {
-        return PbOutcome::refused(STATUS_UNSUPPORTED);
-    };
+) -> (temen_runtime::RunConfig, temen_posix::Posix) {
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
     let in_fifo = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     // Grant order mirrors `c_shell.rs`'s `setup`: stdout Stream (0), stdin Stream (1),
@@ -4569,6 +4713,18 @@ pub fn posix_shell_exec_with(
         ..run_config(200_000_000)
     };
     posix.configure_run(&mut cfg);
+    (cfg, posix)
+}
+
+pub fn posix_shell_exec_with(
+    m: &temen_ir::Module,
+    stdin: &[u8],
+    cmds: &[(&str, &temen_ir::Module)],
+) -> PbOutcome {
+    let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+        return PbOutcome::refused(STATUS_UNSUPPORTED);
+    };
+    let (cfg, posix) = posix_shell_build(m, stdin, cmds);
     let out = temen_runtime::run(eng, 0, &[], cfg);
     PbOutcome::from_runtime(Some(m), out, posix.stdout(), posix.stderr(), None)
 }

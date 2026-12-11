@@ -22,13 +22,24 @@ use crate::{Engine, RunConfig};
 /// Boxed closure handed to [`ParallelPlatform::spawn`] to execute a carrier thread.
 pub type ThreadStart = Box<dyn FnOnce() + Send + 'static>;
 
+/// Foreign-window hand-off descriptor passed to [`ParallelPlatform::spawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnWindow {
+    /// `Region::Foreign` id of the spawned carrier's window.
+    pub id: u32,
+    /// `true` when transferring a newly minted child window to another domain (the caller drops
+    /// its local handle after handing it off); `false` when spawning a sibling thread within the
+    /// caller's own domain (the caller keeps using the window).
+    pub hand_off: bool,
+}
+
 /// Platform hooks for [`crate::RunMode::Parallel`] on hosts without OS `std::thread` or
 /// `std::time::Instant::now` (e.g. `wasm32 + atomics` Web Workers).
 #[derive(Clone, Copy)]
 pub struct ParallelPlatform {
-    /// Start a carrier thread running `start`. `window` is the child domain's `Region::Foreign` id
-    /// when the thread's window lives in a browser foreign `WebAssembly.Memory`, or `None`.
-    pub spawn: fn(ThreadStart, Option<u32>) -> Result<(), ()>,
+    /// Start a carrier thread running `start`. `window` describes the carrier's `Region::Foreign`
+    /// window when it lives in a browser foreign `WebAssembly.Memory`, or `None`.
+    pub spawn: fn(ThreadStart, Option<SpawnWindow>) -> Result<(), ()>,
     /// Monotonic wall clock in nanoseconds (replaces `std::time::Instant::now()`).
     pub now_ns: fn() -> u64,
 }
@@ -542,7 +553,9 @@ impl ParallelRun {
 
         if pump {
             let sig = signal.clone().expect("pump signal");
-            let win_id = root_world.foreign_window_id();
+            let win_id = root_world
+                .foreign_window_id()
+                .map(|id| SpawnWindow { id, hand_off: true });
             let jh = runtime
                 .spawn_carrier(win_id, move || {
                     let out = run_parallel_root(prepared);

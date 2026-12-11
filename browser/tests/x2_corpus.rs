@@ -1306,3 +1306,67 @@ block 2 (vpid: i64) {
         "exec'd POSIX leaf process must tier up on ParallelTier"
     );
 }
+
+/// #2376: the committed `temen-posix` shell (`shell.temen` + `__stage` ring pipeline + `primes` +
+/// `upper`) runs on Executor 2 (`ParallelRun` + `posix_shell_build`) and produces byte-identical
+/// stdout to `posix_shell_exec_with` (Invariant #9).
+#[test]
+fn x2_shell_pipeline_and_external_cmds_match_oracle() {
+    let load_fixture = |name: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{name}.temen"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        temen_encode::decode_module(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e:?}"))
+    };
+    let shell_m = load_fixture("shell");
+    let stage_m = load_fixture("stage_runner");
+    let primes_m = load_fixture("primes");
+    let upper_m = load_fixture("upper");
+    let script = b"echo hello\nprimes 10\necho shout it | upper\necho b > f\necho a >> f\necho b >> f\ncat f | sort | uniq\n";
+    let cmds: Vec<(&str, &temen_ir::Module)> = vec![
+        ("__stage", &stage_m),
+        ("primes", &primes_m),
+        ("upper", &upper_m),
+    ];
+
+    let oracle = temen_browser::posix_shell_exec_with(&shell_m, script, &cmds);
+    assert_eq!(oracle.status, 0, "shell oracle status");
+    let want = b"hello\n2\n3\n5\n7\nSHOUT IT\na\nb\n";
+    assert_eq!(oracle.stdout, want, "shell oracle stdout");
+
+    let mut stage_o = stage_m.clone();
+    let mut primes_o = primes_m.clone();
+    let mut upper_o = upper_m.clone();
+    temen_wasm_jit::outline_cap_calls(&mut stage_o);
+    temen_wasm_jit::outline_cap_calls(&mut primes_o);
+    temen_wasm_jit::outline_cap_calls(&mut upper_o);
+    let par_cmds: Vec<(&str, &temen_ir::Module)> = vec![
+        ("__stage", &stage_o),
+        ("primes", &primes_o),
+        ("upper", &upper_o),
+    ];
+    let (mut par_cfg, par_posix) = temen_browser::posix_shell_build(&shell_m, script, &par_cmds);
+    par_cfg.mode = temen_runtime::RunMode::Parallel;
+    par_cfg.parallel_platform = Some(x2_platform());
+    let page = temen_mem::host_page_size();
+    par_cfg.child_window = Some(Arc::new(move |sz_log2| {
+        temen_mem::Region::owned_zeroed(1u64 << sz_log2, page).map(Arc::new)
+    }));
+    let shell_eng = compile_bytecode(&shell_m).expect("compile shell");
+    let mut run = ParallelRun::new(shell_eng, 0, &[], par_cfg, false).expect("x2 shell open");
+    let out = match run.step() {
+        ParallelStep::Done(out) => *out,
+        _ => panic!("expected ParallelStep::Done for x2 shell"),
+    };
+    assert!(
+        matches!(out.exit, ContextExit::Returned(_) | ContextExit::Exited(0)),
+        "x2 shell exit: {:?}",
+        out.exit
+    );
+    assert_eq!(
+        par_posix.stdout(),
+        oracle.stdout,
+        "x2 shell stdout must match cooperative oracle byte-for-byte"
+    );
+}

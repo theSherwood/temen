@@ -55,7 +55,7 @@ const tryClaimAvail = () => {
 // The parallel driver's platform (#1414 B6, `X2_PLATFORM` in lib.rs): each thread of its run is a
 // Worker the page assigns on `x2spawn` (reusing a warm pooled Worker when `tryClaimAvail` succeeds,
 // else allocating a stack and TLS block on this Worker where blocking on dlmalloc is legal).
-const x2_spawn = (threadStart, memId) => {
+const x2_spawn = (threadStart, memId, handOff) => {
   const claimed = tryClaimAvail();
   const msg = { kind: 'x2spawn', start: threadStart, claimed };
   if (!claimed) {
@@ -65,7 +65,7 @@ const x2_spawn = (threadStart, memId) => {
   }
   if (memId >= 0) Object.assign(msg, { x2Mem: foreignMemory(memory, memId), x2MemId: memId });
   self.postMessage(msg);
-  if (memId >= 0 && memId !== taskX2MemId && memId !== x2ChildMemId) releaseForeign(memory, memId);
+  if (memId >= 0 && handOff) releaseForeign(memory, memId);
   return 0;
 };
 

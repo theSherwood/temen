@@ -60,7 +60,20 @@ const res = await page.evaluate(async (programs) => {
     const r = await client.nimCompile(getAssets, p.src);
     each.push({ ...r, name: p.name, secs: (performance.now() - t1) / 1000 });
   }
-  return { ran, failed, secs, each };
+  // #2376: Executor 2 parallel Nim build + real multi-Worker Threads program.
+  const par = await import('./par.js');
+  const { nimToolchain, nimCompileRunParallel } = await import('./wasmjit-module.js');
+  const eng = await par.loadEngine();
+  const run = par.makeRunner(eng);
+  const tc = nimToolchain((await getAssets()).bundle);
+  const parEach = [];
+  for (const name of ['Hello', 'Threads']) {
+    const p = programs.find((x) => x.name === name);
+    const t1 = performance.now();
+    const r = await nimCompileRunParallel(eng, run, tc, p.src);
+    parEach.push({ ...r, name, secs: (performance.now() - t1) / 1000 });
+  }
+  return { ran, failed, secs, each, parEach };
 }, NIM_PROGRAMS.map(({ name, src }) => ({ name, src })));
 
 await browser.close(); server.close();
@@ -82,11 +95,19 @@ for (const [i, r] of res.each.entries()) {
   console.log(`  ${good ? 'ok  ' : 'FAIL'} ${r.name}: ${r.secs.toFixed(1)} s · exit ${r.exit} · ${r.leaves} leaves` +
     (good ? '' : ` · stdout ${JSON.stringify(r.stdout)} · stderr ${JSON.stringify((r.stderr || r.error || '').slice(0, 400))}`));
 }
+let parOk = true;
+for (const r of res.parEach || []) {
+  const expect = NIM_PROGRAMS.find((x) => x.name === r.name).expect;
+  const good = r.built && r.exit === 0 && r.stdout === expect && r.leaves >= 1;
+  parOk &&= good;
+  console.log(`  ${good ? 'ok  ' : 'FAIL'} [x2] ${r.name}: ${r.secs.toFixed(1)} s · exit ${r.exit} · ${r.leaves} leaves · ${r.started} workers` +
+    (good ? '' : ` · stdout ${JSON.stringify(r.stdout)} · stderr ${JSON.stringify((r.stderr || '').slice(0, 400))}`));
+}
 const ok = ran.ok && ran.built && ran.exit === 0 && ran.stdout === want
   // The program and each of the toolchain's parsing and lowering runs are leaf processes.
   && ran.leaves >= 3
   && failed.ok && !failed.built && failed.exit !== 0
   && /prog\.nim\(1, \d+\) Error: type mismatch/.test(failed.stdout)
-  && programsOk;
-console.log(ok ? `PASS — the shipped nim card compiled and ran on nimony's own driver, leaves on emitted wasm, and every one of its ${NIM_PROGRAMS.length} programs` : 'FAIL');
+  && programsOk && parOk;
+console.log(ok ? `PASS — the shipped nim card compiled and ran on nimony's own driver (coop + x2 parallel), leaves on emitted wasm, and every one of its ${NIM_PROGRAMS.length} programs` : 'FAIL');
 process.exit(ok ? 0 : 1);

@@ -7258,20 +7258,31 @@ fn step_carrier_once_inner(
                         world.finish_thread(ctx, slot, exit.clone());
                         return CarrierPause::Finished(exit);
                     };
-                    match world.runtime.spawn_carrier(win_id, move || {
-                        let _carrier = carrier_guard;
-                        let _ctx_slot = foreign_ctx_guard;
-                        let mut child_task =
-                            CarrierTask::new_thread(ctx, slot, durable_slot, child_exec, dense_tls);
-                        child_task.foreign_ctx_slot = foreign_ctx_slot;
-                        drive_parallel_task_with_leaf(
-                            &w,
-                            cid,
-                            child_task,
-                            lane_guard,
-                            initial_leaf,
-                        );
-                    }) {
+                    match world.runtime.spawn_carrier(
+                        win_id.map(|id| crate::SpawnWindow {
+                            id,
+                            hand_off: false,
+                        }),
+                        move || {
+                            let _carrier = carrier_guard;
+                            let _ctx_slot = foreign_ctx_guard;
+                            let mut child_task = CarrierTask::new_thread(
+                                ctx,
+                                slot,
+                                durable_slot,
+                                child_exec,
+                                dense_tls,
+                            );
+                            child_task.foreign_ctx_slot = foreign_ctx_slot;
+                            drive_parallel_task_with_leaf(
+                                &w,
+                                cid,
+                                child_task,
+                                lane_guard,
+                                initial_leaf,
+                            );
+                        },
+                    ) {
                         Ok(jh) => {
                             os_guard.commit(jh);
                         }
@@ -10384,7 +10395,9 @@ pub(crate) fn spawn_child_domain(
                     let carrier_guard = parent.enter_spawned_carrier();
                     let child_id = child.domain.id;
                     let child_for_err = Arc::clone(&child);
-                    let win_id = child.foreign_window_id();
+                    let win_id = child
+                        .foreign_window_id()
+                        .map(|id| crate::SpawnWindow { id, hand_off: true });
                     match parent.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
                         let mut child_exec = child_exec;
@@ -10541,7 +10554,9 @@ fn spawn_bytecode_domain_inner(
         RunMode::Parallel => {
             let carrier_guard = parent.enter_spawned_carrier();
             let child_for_err = Arc::clone(&child);
-            let win_id = child.foreign_window_id();
+            let win_id = child
+                .foreign_window_id()
+                .map(|id| crate::SpawnWindow { id, hand_off: true });
             match parent.runtime.spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
                 let mut child_exec = child_exec;
@@ -11982,10 +11997,16 @@ pub(crate) fn run_thawed_entry(
         let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
         let jh = world
             .runtime
-            .spawn_carrier(world.foreign_window_id(), move || {
-                let _carrier = carrier_guard;
-                let _ = drive_parallel_task(&w, cid, task, None);
-            })
+            .spawn_carrier(
+                world.foreign_window_id().map(|id| crate::SpawnWindow {
+                    id,
+                    hand_off: false,
+                }),
+                move || {
+                    let _carrier = carrier_guard;
+                    let _ = drive_parallel_task(&w, cid, task, None);
+                },
+            )
             .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed carrier"))?;
         os_guard.commit(jh);
     }
