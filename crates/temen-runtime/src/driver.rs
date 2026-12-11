@@ -8317,8 +8317,7 @@ fn attach_parallel_tierup(
 ) -> Option<PendingLeaf> {
     let tier = world.runtime.parallel_tier()?;
     let prog = world.runtime.register_parallel_program(world, is_root);
-    let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
-    if !is_child_spawn && world.foreign_window_id().is_none() {
+    if let (false, Some((entry_func, entry_args))) = (is_child_spawn, entry.as_ref()) {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
             let img = world.image();
             let durable = img.engine.is_durable_instrumented();
@@ -8332,20 +8331,21 @@ fn attach_parallel_tierup(
                 m,
                 *mod_id as usize,
                 *digest,
-                entry_func,
+                *entry_func,
             );
             drop(pb);
             if let Some(leaf) = offered {
                 return Some(PendingLeaf {
                     module: *mod_id,
-                    entry_func,
-                    entry_args,
+                    entry_func: *entry_func,
+                    entry_args: entry_args.clone(),
                     paged: leaf.paged,
                     parks: leaf.parks,
                 });
             }
         }
     }
+    let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
     if is_root {
         let emit = if !tier.config.root.is_empty() {
             Some(tier.config.root.clone())

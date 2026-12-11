@@ -1032,10 +1032,13 @@ block 0 () {
 }
 }
 export 0 func "warmup" 0
-export 1 func "eval_run" 0
+export 1 func "eval_run" 1
 "#;
     let m = temen_text::parse_module(src).expect("parse warm module");
     temen_verify::verify_module(&m).expect("verify warm module");
+    let warmup_fn = m.resolve_export("warmup").expect("warmup export");
+    let eval_fn = m.resolve_export("eval_run").expect("eval_run export");
+    assert_eq!((warmup_fn, eval_fn), (0, 1));
     let eng = compile_bytecode(&m).expect("compile warm");
     let page = temen_mem::host_page_size();
     let win = 1u64 << 17;
@@ -1049,7 +1052,8 @@ export 1 func "eval_run" 0
         ..base_cfg()
     };
     wcfg.mode = temen_runtime::RunMode::Cooperative;
-    let mut wpump = temen_runtime::CoopPump::new(eng.clone(), 0, &[0], wcfg).expect("warmup open");
+    let mut wpump =
+        temen_runtime::CoopPump::new(eng.clone(), warmup_fn, &[0], wcfg).expect("warmup open");
     assert!(matches!(
         wpump.run_clockless(),
         temen_runtime::PumpStep::Done(out) if out.exit == ContextExit::Returned(vec![0])
@@ -1112,7 +1116,8 @@ export 1 func "eval_run" 0
                 }
             }),
         });
-        let mut run = ParallelRun::new(oeng.clone(), 1, &[0], cfg, false).expect("x2 warm open");
+        let mut run =
+            ParallelRun::new(oeng.clone(), eval_fn, &[0], cfg, false).expect("x2 warm open");
         let out = match run.step() {
             ParallelStep::Done(out) => *out,
             _ => panic!("expected ParallelStep::Done"),
@@ -1163,6 +1168,7 @@ import 1 "execve" (i64, i64, i64) -> (i64)
 import 2 "write" (i64, i64, i64) -> (i64)
 import 3 "waitpid" (i64, i64, i64) -> (i64)
 import 4 "_exit" (i64) -> ()
+export 0 func "_start" 0
 func () -> () {
 block 0 () {
   vpid = call.import 0 ()

@@ -180,7 +180,9 @@ const x2ChildEnter = (mem, module, mapped, over) => {
     x2ChildModule = -1;
   }
   if (module !== x2ChildModule) {
-    const bytes = x2Bytes(ex.temen_x2_program_len(module));
+    // #2376: a child running over its own foreign memory may have been accepted whole as a leaf
+    // (`X2_LEAVES`, e.g. an exec'd POSIX binary) or emitted as a region module (`X2_PROGRAMS`).
+    const bytes = x2Bytes(ex.temen_x2_leaf_len(module)) ?? x2Bytes(ex.temen_x2_program_len(module));
     if (bytes === null) throw new Error(`program ${module} has no emit`);
     x2Child.setProgram(new WebAssembly.Instance(compileCached(bytes), x2Child.imports()).exports);
     x2ChildModule = module;

@@ -458,7 +458,7 @@ block 0 () {
 }
 }
 export 0 func "warmup" 0
-export 1 func "eval_run" 0
+export 1 func "eval_run" 1
 `);
     const wp = Number(ex.temen_alloc(warmMod.length));
     u8().set(warmMod, wp);
@@ -507,6 +507,7 @@ import 1 "execve" (i64, i64, i64) -> (i64)
 import 2 "write" (i64, i64, i64) -> (i64)
 import 3 "waitpid" (i64, i64, i64) -> (i64)
 import 4 "_exit" (i64) -> ()
+export 0 func "_start" 0
 func () -> () {
 block 0 () {
   vpid = call.import 0 ()

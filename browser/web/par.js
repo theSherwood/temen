@@ -224,17 +224,18 @@ export function makeRunner({ module, memory, ex }) {
   const tlsSize = ex.__tls_size.value, tlsAlign = ex.__tls_align.value || 1;
   const pool = poolFor(memory);
 
-  // Pack `{ [name]: Uint8Array }` or `[[name, Uint8Array], ...]` into the `[u32 nameLen][name][u32 dataLen][data]`
+  // Pack `{ [name]: Uint8Array }` or `[[name, Uint8Array], ...]` into the `[u32 count][u32 nameLen][name][u32 dataLen][data]...`
   // blob wire format expected by `parse_shell_cmds` / `blob_entries` in `browser/src/lib.rs`.
   const packBlob = (entries) => {
     const list = !entries ? [] : Array.isArray(entries) ? entries : Object.entries(entries);
     if (!list.length) return new Uint8Array(0);
     const enc = new TextEncoder();
     const parts = list.map(([k, v]) => [enc.encode(k), v instanceof Uint8Array ? v : enc.encode(String(v))]);
-    const total = parts.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
+    const total = 4 + parts.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
-    let off = 0;
+    dv.setUint32(0, parts.length, true);
+    let off = 4;
     for (const [k, v] of parts) {
       dv.setUint32(off, k.length, true); off += 4;
       out.set(k, off); off += k.length;
