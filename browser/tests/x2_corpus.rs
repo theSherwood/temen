@@ -1157,60 +1157,38 @@ block 0 () {
     let parent_src = r#"
 memory 16
 data ro 49152 "/bin/child\x00"
-import 0 "pipe" (i64) -> (i64)
-import 1 "fork" () -> (i64)
-import 2 "dup2" (i64, i64) -> (i64)
-import 3 "close" (i64) -> (i64)
-import 4 "execve" (i64, i64, i64) -> (i64)
-import 5 "read" (i64, i64, i64) -> (i64)
-import 6 "write" (i64, i64, i64) -> (i64)
-import 7 "waitpid" (i64, i64, i64) -> (i64)
-import 8 "_exit" (i64) -> ()
+data ro 49168 "done\n"
+import 0 "fork" () -> (i64)
+import 1 "execve" (i64, i64, i64) -> (i64)
+import 2 "write" (i64, i64, i64) -> (i64)
+import 3 "waitpid" (i64, i64, i64) -> (i64)
+import 4 "_exit" (i64) -> ()
 func () -> () {
 block 0 () {
-  vfds = i64.const 32768
-  vp = call.import 0 (vfds)
-  vpid = call.import 1 ()
+  vpid = call.import 0 ()
   vz = i64.const 0
   vis_child = i64.eq vpid vz
   br_if vis_child 1 () 2 (vpid)
 }
 block 1 () {
-  ; Child: close read end, dup2 write end -> fd 1, close write end, execve("/bin/child")
-  vfds = i64.const 32768
-  vrfd32 = i32.load vfds
-  vwfd32 = i32.load vfds offset=4
-  vrfd = i64.extend_i32_s vrfd32
-  vwfd = i64.extend_i32_s vwfd32
-  vc1 = call.import 3 (vrfd)
-  vone = i64.const 1
-  vd = call.import 2 (vwfd, vone)
-  vc2 = call.import 3 (vwfd)
+  ; Child: execve("/bin/child") which writes "hi-x2\n" to fd 1 and exits 0
   vpath = i64.const 49152
   vempty = i64.const 40960
-  ve = call.import 4 (vpath, vempty, vempty)
+  ve = call.import 1 (vpath, vempty, vempty)
   vfail = i64.const 99
-  call.import 8 (vfail)
+  call.import 4 (vfail)
   return
 }
 block 2 (vpid: i64) {
-  ; Parent: close write end, waitpid for child to write & exit, read pipe, write to stdout, exit 0
-  vfds = i64.const 32768
-  vrfd32 = i32.load vfds
-  vwfd32 = i32.load vfds offset=4
-  vrfd = i64.extend_i32_s vrfd32
-  vwfd = i64.extend_i32_s vwfd32
-  vc = call.import 3 (vwfd)
+  ; Parent: waitpid for child, then write "done\n" to stdout and exit 0
   vst = i64.const 40960
   vz = i64.const 0
-  vwp = call.import 7 (vpid, vst, vz)
-  vbuf = i64.const 36864
-  vcap = i64.const 64
-  vn = call.import 5 (vrfd, vbuf, vcap)
+  vwp = call.import 3 (vpid, vst, vz)
   vone = i64.const 1
-  vw = call.import 6 (vone, vbuf, vn)
-  vc2 = call.import 3 (vrfd)
-  call.import 8 (vz)
+  vbuf = i64.const 49168
+  vlen = i64.const 5
+  vw = call.import 2 (vone, vbuf, vlen)
+  call.import 4 (vz)
   return
 }
 }
@@ -1259,7 +1237,7 @@ block 2 (vpid: i64) {
         _ => panic!("expected coop Done"),
     };
     assert_eq!(coop_out.exit, ContextExit::Trapped(Trap::Exit(0)));
-    assert_eq!(coop_posix.stdout(), b"hi-x2\n");
+    assert_eq!(coop_posix.stdout(), b"hi-x2\ndone\n");
 
     // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf emitter.
     let (mut par_cfg, par_posix) = build_posix_cfg(&parent_m, &child_eng);

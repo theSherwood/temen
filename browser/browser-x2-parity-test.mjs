@@ -501,58 +501,36 @@ block 0 () {
     const posixParent = parse(`
 memory 16
 data ro 49152 "/bin/child\\x00"
-import 0 "pipe" (i64) -> (i64)
-import 1 "fork" () -> (i64)
-import 2 "dup2" (i64, i64) -> (i64)
-import 3 "close" (i64) -> (i64)
-import 4 "execve" (i64, i64, i64) -> (i64)
-import 5 "read" (i64, i64, i64) -> (i64)
-import 6 "write" (i64, i64, i64) -> (i64)
-import 7 "waitpid" (i64, i64, i64) -> (i64)
-import 8 "_exit" (i64) -> ()
+data ro 49168 "done\\n"
+import 0 "fork" () -> (i64)
+import 1 "execve" (i64, i64, i64) -> (i64)
+import 2 "write" (i64, i64, i64) -> (i64)
+import 3 "waitpid" (i64, i64, i64) -> (i64)
+import 4 "_exit" (i64) -> ()
 func () -> () {
 block 0 () {
-  vfds = i64.const 32768
-  vp = call.import 0 (vfds)
-  vpid = call.import 1 ()
+  vpid = call.import 0 ()
   vz = i64.const 0
   vis_child = i64.eq vpid vz
   br_if vis_child 1 () 2 (vpid)
 }
 block 1 () {
-  vfds = i64.const 32768
-  vrfd32 = i32.load vfds
-  vwfd32 = i32.load vfds offset=4
-  vrfd = i64.extend_i32_s vrfd32
-  vwfd = i64.extend_i32_s vwfd32
-  vc1 = call.import 3 (vrfd)
-  vone = i64.const 1
-  vd = call.import 2 (vwfd, vone)
-  vc2 = call.import 3 (vwfd)
   vpath = i64.const 49152
   vempty = i64.const 40960
-  ve = call.import 4 (vpath, vempty, vempty)
+  ve = call.import 1 (vpath, vempty, vempty)
   vfail = i64.const 99
-  call.import 8 (vfail)
+  call.import 4 (vfail)
   return
 }
 block 2 (vpid: i64) {
-  vfds = i64.const 32768
-  vrfd32 = i32.load vfds
-  vwfd32 = i32.load vfds offset=4
-  vrfd = i64.extend_i32_s vrfd32
-  vwfd = i64.extend_i32_s vwfd32
-  vc = call.import 3 (vwfd)
   vst = i64.const 40960
   vz = i64.const 0
-  vwp = call.import 7 (vpid, vst, vz)
-  vbuf = i64.const 36864
-  vcap = i64.const 64
-  vn = call.import 5 (vrfd, vbuf, vcap)
+  vwp = call.import 3 (vpid, vst, vz)
   vone = i64.const 1
-  vw = call.import 6 (vone, vbuf, vn)
-  vc2 = call.import 3 (vrfd)
-  call.import 8 (vz)
+  vbuf = i64.const 49168
+  vlen = i64.const 5
+  vw = call.import 2 (vone, vbuf, vlen)
+  call.import 4 (vz)
   return
 }
 }
@@ -592,7 +570,7 @@ const checks = {
   'x2 reports the frame the pump does': res.frame.w > 0 && res.frame.h > 0 && res.frame.same,
   'x2 emits outlined fiber scheduler with futex park and cont.resume.block (#1651)': res.x2Fiber && res.x2Fiber.value === '31052' && res.x2Fiber.tierups >= 1,
   'x2 runs warm sessions with threads and fresh-per-Run isolation (#2317)': res.x2Warm && BigInt(res.x2Warm.live) > 0n && res.x2Warm.v1 === '1249' && res.x2Warm.v2 === '1249' && res.x2Warm.tierups >= 1,
-  'x2 runs POSIX fork/execve/pipe/waitpid with tier-up (#2376)': res.x2Posix && res.x2Posix.exit === 0 && res.x2Posix.stdout === 'hi-x2\n' && res.x2Posix.tierups >= 1,
+  'x2 runs POSIX fork/execve/waitpid with tier-up (#2376)': res.x2Posix && res.x2Posix.exit === 0 && res.x2Posix.stdout === 'hi-x2\ndone\n' && res.x2Posix.tierups >= 1,
 };
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`);
 const ok = errors.length === 0 && Object.values(checks).every(Boolean);

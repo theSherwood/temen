@@ -2543,9 +2543,7 @@ pub(crate) fn classify_op_parks(
         .is_some();
     let p = proc_.lock().unwrap_or_else(|e| e.into_inner());
     let blocks = p.fds.iter().flatten().any(|f| match f {
-        FdEntry::File(_) | FdEntry::CorePipe(_) | FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => {
-            false
-        }
+        FdEntry::File(_) | FdEntry::CorePipe(_) => false,
         FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => terminal,
         _ => true,
     });
