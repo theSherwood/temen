@@ -401,13 +401,35 @@ fn link_selected(units: &[Parsed]) -> Result<Module, LengError> {
 /// **not** seeded here — this unit is built before the merged window size is known, and the heap
 /// ceiling *is* that window top. [`seed_powerbox_heap`] bakes both words into the linked module's
 /// data image (post-link, where the window is known); see it for the #1051/#1054/#1060 rationale.
-fn synth_start_unit(entry: &str) -> Result<temen_ir::LinkUnit, LengError> {
+fn synth_start_unit(entry: &str, seed_heap_runtime: bool) -> Result<temen_ir::LinkUnit, LengError> {
     let args = temen_ir::module_args_base();
     let strs = args + 8; // past `{argc:u32, envc:u32}`: the first packed string
-                         // `argv[]` is built at the data-stack base (`data.top`) and `envp[]` directly above it; `main`'s
-                         // frame starts 16-byte-aligned above *both*, so its upward-growing frame never overwrites them.
-                         // The arrays cost `(argc + envc + 2) * 8` bytes out of the [`temen_ir::POWERBOX_STACK_RESERVE`]
-                         // the linker reserves above the entry SP — the same place chibicc's entry puts them.
+                         // In a Stage 4 PIC link unit (#3294), the merged window size and final `data.top` are only
+                         // known once `link_libraries` lays out all dynamically linked libraries, so `_start` seeds the
+                         // scratch-page heap words from `data.top + POWERBOX_STACK_RESERVE` and `data.sym "__heap_base"`
+                         // before entering `main` instead of baking them statically in `seed_powerbox_heap`.
+    let heap_seed = if seed_heap_runtime {
+        let heap_brk = temen_ir::POWERBOX_NULL_GUARD + temen_ir::POWERBOX_HEAP_BRK;
+        let heap_top = temen_ir::POWERBOX_NULL_GUARD + temen_ir::POWERBOX_HEAP_TOP;
+        let stack_reserve = temen_ir::POWERBOX_STACK_RESERVE;
+        format!(
+            "  v8 = i64.const {heap_brk}\n\
+               v9 = data.top\n\
+               v10 = i64.const {stack_reserve}\n\
+               v11 = i64.add v9 v10\n\
+               i64.store v8 v11\n\
+               v12 = i64.const {heap_top}\n\
+               v13 = data.sym \"{}\" 0\n\
+               i64.store v12 v13\n",
+            temen_ir::HEAP_BASE_SYM
+        )
+    } else {
+        String::new()
+    };
+    // `argv[]` is built at the data-stack base (`data.top`) and `envp[]` directly above it; `main`'s
+    // frame starts 16-byte-aligned above *both*, so its upward-growing frame never overwrites them.
+    // The arrays cost `(argc + envc + 2) * 8` bytes out of the [`temen_ir::POWERBOX_STACK_RESERVE`]
+    // the linker reserves above the entry SP — the same place chibicc's entry puts them.
     let text = format!(
         "import 0 \"{entry}\" (i64, i32, i64, i64) -> (i32)\n\
          func () -> (i32) {{\n\
@@ -420,6 +442,7 @@ fn synth_start_unit(entry: &str) -> Result<temen_ir::LinkUnit, LengError> {
          \x20 v5 = i64.extend_i32_u v4\n\
          \x20 v6 = i64.const 0\n\
          \x20 v7 = i64.const {strs}\n\
+         {heap_seed}\
          \x20 br 1(v2, v5, v6, v7)\n\
          \x20 }}\n\
          block 1 (v0: i64, v1: i64, v2: i64, v3: i64) {{\n\
@@ -537,7 +560,7 @@ fn link_selected_with_extra(
     synth_start: bool,
 ) -> Result<Module, LengError> {
     link_lowered(
-        &lower_selected(units, synth_start, &[])?,
+        &lower_selected(units, synth_start, false, &[])?,
         &extra,
         manifest,
         synth_start,
@@ -557,6 +580,7 @@ fn link_selected_with_extra(
 fn lower_selected(
     units: &[Parsed],
     synth_start: bool,
+    seed_heap_runtime: bool,
     libs: &[Module],
 ) -> Result<Vec<temen_ir::LinkUnit>, LengError> {
     // Cross-module aggregate type layouts. Unlike the other pools, an object type can *inherit* a
@@ -684,7 +708,9 @@ fn lower_selected(
     // its heap, `unir_host_alloc`, this way), and the powerbox `_start`, which calls `main`. A `main`
     // that needed no frame used to take no `$sp`, and only the inliner's splice of it into `_start`
     // hid the extra argument from the verifier (#2719).
-    let start = synth_start.then(|| synth_start_unit("main")).transpose()?;
+    let start = synth_start
+        .then(|| synth_start_unit("main", seed_heap_runtime))
+        .transpose()?;
     let callers: Vec<&Module> = libs.iter().chain(start.iter().map(|s| &s.module)).collect();
     for Parsed { stem, root, .. } in units {
         for (sym, c) in translate::Translator::exportc_procs(root)? {
@@ -968,7 +994,7 @@ pub fn link_whole_powerbox_manifest(
 /// `libs` after a powerbox `_start`: what [`link_whole_powerbox_manifest`] links, and what both of
 /// the nim link's passes share.
 fn lower_program(units: &[Parsed], libs: &[Module]) -> Result<Vec<temen_ir::LinkUnit>, LengError> {
-    lower_selected(units, true, libs)
+    lower_selected(units, true, false, libs)
 }
 
 /// The **pure-compute C bottom edge** as TEMEN-text funcs — nimony's `memcpy`/`memcmp`/`memset`,
@@ -2044,6 +2070,231 @@ pub fn link_nim(
     Ok(temen_opt::optimize_linked(&m, build.opt))
 }
 
+/// Build a synthetic `CallSym` bridge unit for nim `importc` leaves served dynamically by external
+/// Stage 4 PIC libraries (`pic_mods`, #3294).
+///
+/// `translate.rs` lowers `importc` calls to `CallImport` (host-cap form) under the nim-mangled
+/// symbol name. Stage 4 PIC cross-library calls must execute `CallSym` against the shared library's
+/// canonical C export name so `link_libraries` binds them through per-domain GOTs rather than the
+/// capability table. Each 3-instruction stub (`i32.const 0` + `call.sym` + `return`) is bound by
+/// `link_pic_unit_ref`, inlined into its callers by `temen_opt::optimize_linked`, and omitted from
+/// the emitted unit's public exports.
+fn pic_import_stubs_unit(
+    leaves: &[(String, String)],
+    pic_mods: &[Module],
+    static_exports: &std::collections::BTreeSet<String>,
+) -> Option<(temen_ir::LinkUnit, std::collections::BTreeSet<String>)> {
+    let mut pic_sigs: std::collections::BTreeMap<&str, temen_ir::FuncType> =
+        std::collections::BTreeMap::new();
+    for m in pic_mods {
+        for e in &m.exports {
+            if let Some(f) = m.funcs.get(e.func as usize) {
+                pic_sigs
+                    .entry(e.name.as_str())
+                    .or_insert_with(|| temen_ir::FuncType {
+                        params: f.params.clone(),
+                        results: f.results.clone(),
+                    });
+            }
+        }
+    }
+    let mut types = Vec::new();
+    let mut imports = Vec::new();
+    let mut funcs = Vec::new();
+    let mut exports = Vec::new();
+    let mut internal_names = std::collections::BTreeSet::new();
+    let mut imp_by_c: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut seen_nim: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+
+    for (nim_sym, c_name) in leaves {
+        if static_exports.contains(c_name.as_str()) || !seen_nim.insert(nim_sym.as_str()) {
+            continue;
+        }
+        let Some(ft) = pic_sigs.get(c_name.as_str()) else {
+            continue;
+        };
+        let imp_idx = if let Some(&idx) = imp_by_c.get(c_name.as_str()) {
+            idx
+        } else {
+            let idx = imports.len() as u32;
+            types.push(temen_ir::TypeEntry::Func(ft.clone()));
+            imports.push(temen_ir::Import {
+                name: c_name.clone(),
+                shape: temen_ir::ImportShape::Func(idx),
+                mode: temen_ir::ImportMode::Required,
+            });
+            imp_by_c.insert(c_name.as_str(), idx);
+            idx
+        };
+        let n_params = ft.params.len() as u32;
+        let dummy = n_params;
+        let call_val = n_params + 1;
+        let args: Box<[u32]> = (0..n_params).collect();
+        let ret_vals: Vec<u32> = (0..ft.results.len() as u32).map(|r| call_val + r).collect();
+        let func_idx = funcs.len() as u32;
+        funcs.push(temen_ir::Func {
+            params: ft.params.clone(),
+            results: ft.results.clone(),
+            blocks: vec![temen_ir::Block {
+                parent: 0,
+                captures: Vec::new(),
+                params: ft.params.clone(),
+                insts: vec![
+                    temen_ir::Inst::ConstI32(0),
+                    temen_ir::Inst::CallSym(Box::new(temen_ir::CallSym {
+                        import: imp_idx,
+                        sig: imp_idx,
+                        handle: dummy,
+                        args,
+                    })),
+                ],
+                term: temen_ir::Terminator::Return(ret_vals),
+            }],
+        });
+        exports.push((nim_sym.clone(), func_idx));
+        internal_names.insert(nim_sym.clone());
+    }
+    if funcs.is_empty() {
+        return None;
+    }
+    Some((
+        temen_ir::LinkUnit {
+            module: Module {
+                funcs,
+                imports,
+                types,
+                ..Module::default()
+            },
+            exports,
+            ..Default::default()
+        },
+        internal_names,
+    ))
+}
+
+/// Link a nim program's units into a **Stage 4 PIC [`temen_ir::LinkUnit`]** (`KIND_OBJECT`, #3294)
+/// suitable for `compile_library_cranelift` / `compile_library_bytecode` and `link_libraries`.
+///
+/// `libs` are statically merged C library units (identical to [`link_nim`]). `pic_imports` are
+/// external compile-once PIC library `.temeno` units (e.g. `libtemen_alloc`, `unir_cabi`) whose
+/// bodies are **not** copied into the output: `lower_selected` inspects them only to give both
+/// `importc` calls and `exportc` callbacks the C on-ramp `$sp` ABI, and their exported symbols
+/// remain typed PIC imports bound through per-domain GOTs at `link_libraries` time.
+pub fn link_nim_pic_unit(
+    units: &[WholeModule],
+    edge: Edge,
+    libc: Option<&[u8]>,
+    libs: &[&[u8]],
+    pic_imports: &[&[u8]],
+    build: Build,
+) -> Result<temen_ir::LinkUnit, LengError> {
+    let units = &parse_whole(&link_order(units))?;
+    let static_mods = libs
+        .iter()
+        .map(|l| decode_library(l))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pic_mods = pic_imports
+        .iter()
+        .map(|l| decode_library(l))
+        .collect::<Result<Vec<_>, _>>()?;
+    let all_mods: Vec<Module> = static_mods.iter().chain(&pic_mods).cloned().collect();
+
+    // Lower with runtime heap seeding in `_start` so `data.top` and `__heap_base` resolve across
+    // all dynamically linked libraries at `link_libraries` time.
+    let program = lower_selected(units, true, true, &all_mods)?;
+    let mut runtime = runtime_for(units, &program, edge)?;
+    if let Some(libc) = libc {
+        runtime.extend(libc_units(libc, units)?);
+    }
+    let leaves = importc_leaves_of(units)?;
+
+    let pic_export_names: std::collections::BTreeSet<String> = pic_mods
+        .iter()
+        .flat_map(|m| m.exports.iter().map(|e| e.name.clone()))
+        .collect();
+    let static_export_names: std::collections::BTreeSet<String> = static_mods
+        .iter()
+        .flat_map(|m| m.exports.iter().map(|e| e.name.clone()))
+        .collect();
+
+    // Do not let static libc/compute stubs shadow or collide with dynamically imported PIC exports
+    // (such as `libtemen_alloc`'s `malloc`/`realloc`).
+    if !pic_export_names.is_empty() {
+        let shadowed_nim_syms: std::collections::BTreeSet<&str> = leaves
+            .iter()
+            .filter(|(_, c)| {
+                pic_export_names.contains(c.as_str()) && !static_export_names.contains(c.as_str())
+            })
+            .map(|(sym, _)| sym.as_str())
+            .collect();
+        for rt in &mut runtime {
+            rt.exports.retain(|(name, _)| {
+                !pic_export_names.contains(name.as_str())
+                    && !shadowed_nim_syms.contains(name.as_str())
+            });
+        }
+    }
+
+    // Statically linked C libraries (`libs`), identical to `link_nim`.
+    let imported: Vec<Vec<String>> = static_mods
+        .iter()
+        .map(|l| l.imports.iter().map(|i| i.name.clone()).collect())
+        .collect();
+    runtime.extend(static_mods.into_iter().enumerate().map(|(k, l)| {
+        let mut unit = library_unit(l, &leaves, |_| true);
+        let called = unit
+            .module
+            .exports
+            .iter()
+            .filter(|e| {
+                imported
+                    .iter()
+                    .enumerate()
+                    .any(|(j, names)| j != k && names.contains(&e.name))
+            })
+            .map(|e| (e.name.clone(), e.func))
+            .collect::<Vec<_>>();
+        unit.exports.extend(called);
+        unit
+    }));
+
+    // Add CallSym bridge stubs for dynamic PIC library imports; they are stripped from the final
+    // public export list after `link_pic_unit_ref` resolves the nim callers to them.
+    let mut internal_stub_exports = std::collections::BTreeSet::new();
+    if let Some((stubs, names)) = pic_import_stubs_unit(&leaves, &pic_mods, &static_export_names) {
+        runtime.push(stubs);
+        internal_stub_exports = names;
+    }
+
+    let link_units: Vec<temen_ir::LinkUnitRef> = program
+        .iter()
+        .chain(&runtime)
+        .map(temen_ir::LinkUnitRef::from)
+        .collect();
+    let mut unit = temen_ir::link_pic_unit_ref(&link_units)
+        .map_err(|e| LengError::Malformed(format!("pic link failed: {e:?}")))?;
+    if !internal_stub_exports.is_empty() {
+        unit.module
+            .exports
+            .retain(|e| !internal_stub_exports.contains(&e.name));
+    }
+    if !build.debug {
+        unit.module.debug_info = None;
+    }
+    let optimized = temen_opt::optimize_linked(&unit.module, build.opt);
+    let exports = optimized
+        .exports
+        .iter()
+        .map(|e| (e.name.clone(), e.func))
+        .collect();
+    let data_exports = optimized.data_exports.clone();
+    Ok(temen_ir::LinkUnit {
+        module: optimized,
+        exports,
+        data_exports,
+    })
+}
+
 /// How [`link_nim`] builds a program: what `temen-link`'s `-g` and `--opt:` ask for. The default is
 /// a release build at the default level, as `temen-link` links with neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2424,6 +2675,8 @@ pub fn link_command(
     let mut libc_path = "/lib/temen/libc.temeno";
     let mut build = Build::default();
     let mut edge = Edge::Posix(personality);
+    let mut emit_link_unit = false;
+    let mut pic_import_paths = Vec::new();
     let mut inputs = Vec::new();
     for &a in args {
         if let Some(o) = a.strip_prefix("-o:") {
@@ -2432,6 +2685,13 @@ pub fn link_command(
             libc_path = l;
         } else if a == "-g" {
             build.debug = true;
+        } else if a == "--link-unit" {
+            emit_link_unit = true;
+        } else if let Some(p) = a
+            .strip_prefix("--pic-import:")
+            .or_else(|| a.strip_prefix("--dynamic:"))
+        {
+            pic_import_paths.push(p);
         } else if let Some(o) = a.strip_prefix("--opt:") {
             build.opt = match o {
                 "speed" => LinkOpt::Speed,
@@ -2446,6 +2706,9 @@ pub fn link_command(
         } else {
             inputs.push(a);
         }
+    }
+    if !pic_import_paths.is_empty() && !emit_link_unit {
+        return 1;
     }
     let Some(out) = out.filter(|_| !inputs.is_empty()) else {
         return 1;
@@ -2463,12 +2726,28 @@ pub fn link_command(
         let stem = name.split('.').next().unwrap_or(name);
         srcs.push((stem, nif_text(&bytes).into_owned()));
     }
+    let mut pic_imports = Vec::with_capacity(pic_import_paths.len());
+    for &p in &pic_import_paths {
+        let Some(bytes) = read(p) else { return 2 };
+        pic_imports.push(bytes);
+    }
     let units: Vec<WholeModule> = srcs
         .iter()
         .map(|(stem, src)| WholeModule { stem, src })
         .collect();
     let libs: Vec<&[u8]> = libs.iter().map(Vec::as_slice).collect();
+    let pic_refs: Vec<&[u8]> = pic_imports.iter().map(Vec::as_slice).collect();
     let libc = read(libc_path);
+    if emit_link_unit {
+        let Ok(unit) = link_nim_pic_unit(&units, edge, libc.as_deref(), &libs, &pic_refs, build)
+        else {
+            return 3;
+        };
+        if !write(out, &temen_encode::encode_unit(&unit.module)) {
+            return 4;
+        }
+        return 0;
+    }
     let Ok(module) = link_nim(&units, edge, libc.as_deref(), &libs, build) else {
         return 3;
     };
