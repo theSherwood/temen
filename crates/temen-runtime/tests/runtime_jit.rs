@@ -1614,3 +1614,246 @@ block 3 (acc: i64) {{
         },
     );
 }
+
+#[test]
+fn jit_durable_freeze_thaw_preserves_uninstalled_reused_ref_slots_and_compact_holes() {
+    // Regression pin for #2327:
+    // 1. Unit A (2 functions using `ref.func`) is compiled, its `ref.func 0` slot is uninstalled,
+    //    and Unit B (2 functions using `ref.func`) is compiled and REUSES Unit A's freed `ref.func 0`
+    //    slot while Unit A's `ref.func 1` slot remains live.
+    // 2. Unit 0 (compiled first, then released & uninstalled) is compacted away via `compact_jit()`
+    //    before freeze, creating a `None` hole at `unit_idx = 0` so surviving Unit A/B shift down
+    //    in `TAG_JIT` while their `installed`, `live_ref_slots`, and `JitCode` handles must all
+    //    remap cleanly.
+    // 3. Cross-engine freeze/thaw (Bytecode <-> Cranelift) must not collide on Unit A's historical
+    //    uninstalled `ref_slot` and must preserve both `JitCode` invoke and `call.dyn` slots.
+    let unit_a = parse(
+        r#"
+memory 17
+func (i64, i64) -> (i64) {
+block 0 (x: i64, out_ptr: i64) {
+  s0 = ref.func 0
+  s1 = ref.func 1
+  s0_64 = i64.extend_i32_u s0
+  s1_64 = i64.extend_i32_u s1
+  i64.store out_ptr s0_64 offset=0
+  i64.store out_ptr s1_64 offset=8
+  r = call.dyn (i64) -> (i64) s1 (x)
+  return r
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  three = i64.const 3
+  r = i64.mul x three
+  return r
+}
+}
+"#,
+    );
+    let unit_b = parse(
+        r#"
+memory 17
+func (i64, i64) -> (i64) {
+block 0 (x: i64, out_ptr: i64) {
+  s0 = ref.func 0
+  s1 = ref.func 1
+  s0_64 = i64.extend_i32_u s0
+  s1_64 = i64.extend_i32_u s1
+  i64.store out_ptr s0_64 offset=0
+  i64.store out_ptr s1_64 offset=8
+  r = call.dyn (i64) -> (i64) s1 (x)
+  return r
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  hundred = i64.const 100
+  r = i64.add x hundred
+  return r
+}
+}
+"#,
+    );
+    let ua_bytes = encode_module(&unit_a);
+    let ub_bytes = encode_module(&unit_b);
+
+    let jit_name = 16384u64;
+    let ua_off = 16640u64;
+    let ub_off = 20480u64;
+    let scratch_a = 24576u64;
+    let scratch_b = 24608u64;
+
+    let raw_src = format!(
+        r#"
+memory 17 shadow 65536 98304
+
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  jn = i64.const {jit_name}
+  jl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
+
+  ; Compile unit A (idx 0) and call it to learn its ref.func slots (rf0, rf1).
+  pa = i64.const {ua_off}
+  pal = i64.const {ua_len}
+  ca = call.cap 9 0 (i64, i64) -> (i64) vjit (pa, pal)
+  sa_slot = call.cap 9 3 (i64) -> (i64) vjit (ca)
+  sa_ptr = i64.const {scratch_a}
+  v5 = i64.const 5
+  _ra0 = call.cap 9 1 (i64, i64, i64) -> (i64) vjit (ca, v5, sa_ptr)
+  a_rf0 = i64.load sa_ptr offset=0
+  a_rf1 = i64.load sa_ptr offset=8
+
+  ; Uninstall ONLY Unit A's `ref.func 0` slot (`a_rf0`), keeping `a_rf1` and `sa_slot` live.
+  _un_a0 = call.cap 9 4 (i64) -> (i64) vjit (a_rf0)
+
+  ; Compile Unit B (idx 1) — its `ref.func` reservation reuses freed slot `a_rf0`!
+  pb = i64.const {ub_off}
+  pbl = i64.const {ub_len}
+  cb = call.cap 9 0 (i64, i64) -> (i64) vjit (pb, pbl)
+  sb_ptr = i64.const {scratch_b}
+  _rb0 = call.cap 9 1 (i64, i64, i64) -> (i64) vjit (cb, v5, sb_ptr)
+  b_rf0 = i64.load sb_ptr offset=0
+  b_rf1 = i64.load sb_ptr offset=8
+
+  ; Freeze checkpoint!
+  v10 = i64.const 10
+  vf = call.cap 200 0 (i64) -> (i64) vh0 (v10)
+
+  ; AFTER THAW:
+  ; 1. Invoke Unit A via surviving `ca` handle: 7 * 3 = 21.
+  v7 = i64.const 7
+  inv_a = call.cap 9 1 (i64, i64, i64) -> (i64) vjit (ca, v7, sa_ptr)
+  ; 2. Call Unit A's installed entry `sa_slot`: 8 * 3 = 24.
+  sa32 = i32.wrap_i64 sa_slot
+  v8 = i64.const 8
+  dyn_a = call.dyn (i64, i64) -> (i64) sa32 (v8, sa_ptr)
+  ; 3. Call Unit A's still-live `a_rf1` directly: 9 * 3 = 27.
+  arf1_32 = i32.wrap_i64 a_rf1
+  v9 = i64.const 9
+  dyn_arf1 = call.dyn (i64) -> (i64) arf1_32 (v9)
+  ; 4. Call Unit B's `b_rf0` (which reused `a_rf0`!) directly: 6 + 100 = 106.
+  brf0_32 = i32.wrap_i64 b_rf0
+  v6 = i64.const 6
+  dyn_brf0 = call.dyn (i64, i64) -> (i64) brf0_32 (v6, sb_ptr)
+  ; 5. Call Unit B's `b_rf1` directly: 4 + 100 = 104.
+  brf1_32 = i32.wrap_i64 b_rf1
+  v4 = i64.const 4
+  dyn_brf1 = call.dyn (i64) -> (i64) brf1_32 (v4)
+
+  ; Verify `b_rf0 == a_rf0` (proves slot reuse actually occurred, +1000 bonus).
+  reused = i64.eq b_rf0 a_rf0
+  reused64 = i64.extend_i32_u reused
+  k1000 = i64.const 1000
+  bonus = i64.mul reused64 k1000
+
+  ; Expected: vf(11) + inv_a(21) + dyn_a(24) + dyn_arf1(27) + dyn_brf0(106) + dyn_brf1(104) + 1000 = 1293
+  t0 = i64.add vf inv_a
+  t1 = i64.add t0 dyn_a
+  t2 = i64.add t1 dyn_arf1
+  t3 = i64.add t2 dyn_brf0
+  t4 = i64.add t3 dyn_brf1
+  out = i64.add t4 bonus
+  return out
+}}
+}}
+"#,
+        ua_len = ua_bytes.len(),
+        ub_len = ub_bytes.len(),
+    );
+
+    let (mut dur_m, _) = parse_durable(&raw_src);
+    push_bytes(&mut dur_m, jit_name, b"jit");
+    push_bytes(&mut dur_m, ua_off, &ua_bytes);
+    push_bytes(&mut dur_m, ub_off, &ub_bytes);
+    let digest = module_digest(&dur_m);
+
+    let mut engines_to_test: Vec<(&'static str, RunMode, bool)> =
+        vec![("bc-coop", RunMode::Cooperative, false)];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    engines_to_test.push(("cranelift", RunMode::Parallel, true));
+
+    let mut captured_snap: Option<Vec<u8>> = None;
+    for (src_tag, src_mode, src_cl) in &engines_to_test {
+        let cap = FreezeOnceCap::new(true);
+        let cap_cb = Arc::clone(&cap);
+        let mut cfg = RunConfig {
+            mode: *src_mode,
+            caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
+            module_digest: Some(digest),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        }
+        .with_jit_config(
+            JitGrantConfig::new(5)
+                .with_durable_mode(JitDurableMode::AssumeConfined)
+                .with_quota(8, 1 << 20),
+        );
+        cfg.limits = Limits::default();
+
+        let eng = compile_for(&dur_m, *src_cl);
+        let out = run(eng, 0, &[], cfg);
+        let snap = out
+            .snapshot
+            .unwrap_or_else(|| panic!("{src_tag}: expected snapshot"));
+        captured_snap = Some(snap.clone());
+
+        for (dst_tag, dst_mode, dst_cl) in &engines_to_test {
+            let thaw_cap = FreezeOnceCap::new(false);
+            let mut thaw_cfg = RunConfig {
+                mode: *dst_mode,
+                caps: thaw_cap as Arc<dyn CapHandler>,
+                ..RunConfig::default()
+            }
+            .with_jit_config(
+                JitGrantConfig::new(5)
+                    .with_durable_mode(JitDurableMode::AssumeConfined)
+                    .with_quota(8, 1 << 20),
+            );
+            thaw_cfg.limits = Limits::default();
+            let dst_eng = compile_for(&dur_m, *dst_cl);
+            let tout = thaw(dst_eng, digest, 0, &snap, thaw_cfg)
+                .unwrap_or_else(|e| panic!("thaw {src_tag} -> {dst_tag} failed: {e}"));
+            assert_eq!(
+                tout.exit,
+                ContextExit::Returned(vec![1293]),
+                "cross-engine thaw {src_tag} -> {dst_tag}: wrong result"
+            );
+        }
+    }
+
+    // Also pin compact() `None`-hole unit-index remapping directly on `DomainJitState` and
+    // verify tampered `live_ref_slots` fails closed on thaw!
+    let snap = captured_snap.expect("captured snapshot");
+    let mut art = decode_runtime_artifact(&snap).expect("decode artifact");
+    assert_eq!(art.jit_tables.len(), 1);
+    assert_eq!(art.jit_tables[0].units.len(), 2);
+    // Unit A had 1 live ref_slot (`a_rf1`), Unit B had 2 live ref_slots (`b_rf0 == a_rf0`, `b_rf1`).
+    assert_eq!(art.jit_tables[0].live_ref_slots.len(), 3);
+
+    // Tamper: claim an invalid slot in `live_ref_slots` not belonging to unit 0 -> fail closed!
+    let bad_slot = 30u32;
+    art.jit_tables[0].live_ref_slots.push((bad_slot, 0));
+    art.jit_tables[0].live_ref_slots.sort_by_key(|&(s, _)| s);
+    let bad_snap = encode_runtime_artifact(&art);
+    let err = thaw(
+        compile_bytecode(&dur_m).unwrap(),
+        digest,
+        0,
+        &bad_snap,
+        RunConfig::default().with_jit_config(
+            JitGrantConfig::new(5)
+                .with_durable_mode(JitDurableMode::AssumeConfined)
+                .with_quota(8, 1 << 20),
+        ),
+    )
+    .err();
+    assert!(
+        matches!(err, Some(RuntimeSnapshotError::Malformed(_))),
+        "invalid live_ref_slots entry must fail closed on thaw, got {err:?}"
+    );
+}

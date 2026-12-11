@@ -599,9 +599,18 @@ impl DomainJitState {
     /// bind any dynamic PIC GOT, publish any `ref_slots`, and push into `tables[table_idx]`.
     /// Returns `unit_idx` within that table.
     pub fn commit_unit(&mut self, table_idx: usize, unit: Arc<RuntimeJitUnit>) -> u32 {
+        self.commit_unit_inner(table_idx, unit, true)
+    }
+
+    fn commit_unit_inner(
+        &mut self,
+        table_idx: usize,
+        unit: Arc<RuntimeJitUnit>,
+        publish_ref_slots: bool,
+    ) -> u32 {
         let expected_id = self.next_unit_id();
         debug_assert_eq!(unit.unit_id, expected_id);
-        let has_ref_slots = unit.ref_slots.is_some();
+        let has_ref_slots = publish_ref_slots && unit.ref_slots.is_some();
         if let (Some(ref tbl), CompiledJitCode::Bytecode(ref code)) =
             (&self.bytecode_fn_table, &unit.code)
         {
@@ -615,8 +624,10 @@ impl DomainJitState {
                 tbl.register_unit(Arc::clone(code))
             };
             debug_assert_eq!(bc_id, expected_id);
-            if let Some(ref slots) = unit.ref_slots {
-                tbl.publish_reserved_slots(slots, bc_id);
+            if publish_ref_slots {
+                if let Some(ref slots) = unit.ref_slots {
+                    tbl.publish_reserved_slots(slots, bc_id);
+                }
             }
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -634,8 +645,10 @@ impl DomainJitState {
             } else {
                 temen_jit::kernel_engine::KernelGotHandle::NULL
             };
-            if let Some(ref slots) = unit.ref_slots {
-                tbl.publish_reserved_slots_with_got(slots, Arc::clone(compiled), got);
+            if publish_ref_slots {
+                if let Some(ref slots) = unit.ref_slots {
+                    tbl.publish_reserved_slots_with_got(slots, Arc::clone(compiled), got);
+                }
             }
         }
         if has_ref_slots {
@@ -644,9 +657,11 @@ impl DomainJitState {
         self.unit_registry.push(Some(Arc::clone(&unit)));
         let tbl = &mut self.tables[table_idx];
         let unit_idx = tbl.units.len() as u32;
-        if let Some(ref slots) = unit.ref_slots {
-            for &s in slots {
-                tbl.ref_slots.insert(s, unit_idx);
+        if publish_ref_slots {
+            if let Some(ref slots) = unit.ref_slots {
+                for &s in slots {
+                    tbl.ref_slots.insert(s, unit_idx);
+                }
             }
         }
         tbl.units.push(Some(unit));
@@ -708,6 +723,51 @@ impl DomainJitState {
         ok
     }
 
+    /// Install a unit-own `ref.func` function `func_idx` of `(table_idx, unit_idx)` at explicit
+    /// `slot` (thaw / fork restore of still-live `ref_slots`, `#2327`).
+    pub fn install_ref_slot_at(
+        &mut self,
+        table_idx: usize,
+        slot: u32,
+        unit_idx: u32,
+        func_idx: u32,
+    ) -> bool {
+        let Some(unit) = self
+            .tables
+            .get(table_idx)
+            .and_then(|t| t.units.get(unit_idx as usize))
+            .and_then(|u| u.as_ref())
+            .cloned()
+        else {
+            return false;
+        };
+        if unit
+            .ref_slots
+            .as_ref()
+            .is_none_or(|rs| (func_idx as usize) >= rs.len())
+        {
+            return false;
+        }
+        let ok = match &unit.code {
+            CompiledJitCode::Bytecode(_) => self
+                .bytecode_fn_table
+                .as_ref()
+                .is_some_and(|t| t.install_at(slot, unit.unit_id, func_idx)),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(compiled) => {
+                self.kernel_fn_table.as_ref().is_some_and(|t| {
+                    let got = t.unit_got(unit.unit_id);
+                    t.install_at_with_got(slot, Arc::clone(compiled), func_idx, got)
+                })
+            }
+        };
+        if ok {
+            self.tables[table_idx].ref_slots.insert(slot, unit_idx);
+            self.table_gen = self.table_gen.wrapping_add(1);
+        }
+        ok
+    }
+
     /// Uninstall `slot` owned by `table_idx` (either a `Jit.install` entry slot or a unit-own
     /// `ref.func` slot). Returns `true` if `slot` was occupied by this table.
     pub fn uninstall_slot(&mut self, table_idx: usize, slot: u32) -> bool {
@@ -760,7 +820,8 @@ impl DomainJitState {
         if self.table_log2 > 0 || !self.tables.is_empty() {
             next.ensure_fn_table(engine);
         }
-        // Build all tables preserving quotas and units in exact `unit_id` order.
+        // Build all tables preserving quotas and exact `unit_idx` slots (including any `None`
+        // holes left by `compact()` so forked powerbox `JitCode` handles remain valid).
         for t in &self.tables {
             next.tables.push(RuntimeJitTable {
                 mem_log2: t.mem_log2,
@@ -768,16 +829,25 @@ impl DomainJitState {
                 bytes_left: t.bytes_left,
                 durable_mode: t.durable_mode,
                 hosts_threads: t.hosts_threads,
-                units: Vec::new(),
+                units: Vec::with_capacity(t.units.len()),
                 installed: BTreeMap::new(),
                 ref_slots: BTreeMap::new(),
             });
         }
-        // Replay units in `unit_id` order so `unit_registry` and `BytecodeFnTable`/`KernelFnTable`
-        // assign identical `unit_id`s, re-register fresh per-domain PIC GOTs, and reserve identical
-        // still-live `ref_slots`.
-        for u in self.unit_registry.iter().flatten() {
-            // Locate which table and local unit index own `u`.
+        // Replay units in `unit_id` order (preserving `None` holes in `unit_registry` so
+        // `BytecodeFnTable`/`KernelFnTable` assign identical `unit_id`s), re-registering fresh
+        // per-domain PIC GOTs without publishing slots yet so uninstalled-and-reused `ref_slots`
+        // cannot collide.
+        for reg_slot in &self.unit_registry {
+            let Some(u) = reg_slot else {
+                next.unit_registry.push(None);
+                if let (Some(ref btbl), Engine::Bytecode(base_code)) =
+                    (&next.bytecode_fn_table, engine)
+                {
+                    let _ = btbl.register_unit(Arc::clone(base_code));
+                }
+                continue;
+            };
             let (owner, owner_u_idx) = self
                 .tables
                 .iter()
@@ -788,19 +858,31 @@ impl DomainJitState {
                     })
                 })
                 .unwrap_or((0, 0));
-            if let Some(ref slots) = u.ref_slots {
-                let _ = next.reserve_exact_ref_slots(slots);
+            let target_units = &mut next.tables[owner].units;
+            while target_units.len() < owner_u_idx as usize {
+                target_units.push(None);
             }
-            next.commit_unit(owner, Arc::clone(u));
-            if let Some(ref slots) = u.ref_slots {
-                for &s in slots {
-                    if self.tables[owner].ref_slots.get(&s) != Some(&owner_u_idx) {
-                        let _ = next.uninstall_slot(owner, s);
-                    }
-                }
+            next.commit_unit_inner(owner, Arc::clone(u), false);
+        }
+        // Pad any trailing `None` holes in table unit vectors.
+        for (ti, t) in self.tables.iter().enumerate() {
+            while next.tables[ti].units.len() < t.units.len() {
+                next.tables[ti].units.push(None);
             }
         }
+        // Re-install only the still-live `ref_slots` and `installed` slots.
         for (ti, t) in self.tables.iter().enumerate() {
+            for (&slot, &unit_idx) in &t.ref_slots {
+                if let Some(func_idx) = t
+                    .units
+                    .get(unit_idx as usize)
+                    .and_then(|u| u.as_ref())
+                    .and_then(|u| u.ref_slots.as_ref())
+                    .and_then(|rs| rs.iter().position(|&s| s == slot))
+                {
+                    let _ = next.install_ref_slot_at(ti, slot, unit_idx, func_idx as u32);
+                }
+            }
             for (&slot, &unit_idx) in &t.installed {
                 let _ = next.install_unit_at(ti, slot, unit_idx);
             }
@@ -808,36 +890,66 @@ impl DomainJitState {
         next
     }
 
-    /// Capture canonical `TAG_JIT` snapshot representation for `temen-snapshot`.
-    pub fn capture_snapshot(&self) -> (u8, Vec<JitTableSnap>) {
+    /// Capture canonical `TAG_JIT` snapshot representation plus a `(table_idx, old_unit_idx) ->
+    /// new_unit_idx` remap for surviving units after `compact()` `None` holes are collapsed
+    /// (`#2327`).
+    pub fn capture_snapshot_with_remap(
+        &self,
+    ) -> (u8, Vec<JitTableSnap>, BTreeMap<(u32, u32), u32>) {
+        let mut unit_remap = BTreeMap::new();
         let tables = self
             .tables
             .iter()
-            .map(|t| JitTableSnap {
-                mem_log2: t.mem_log2,
-                units_left: t.units_left,
-                bytes_left: t.bytes_left,
-                durable_mode: t.durable_mode.as_u8(),
-                units: t
-                    .units
+            .enumerate()
+            .map(|(ti, t)| {
+                let mut local_remap: BTreeMap<u32, u32> = BTreeMap::new();
+                let mut units = Vec::new();
+                for (old_idx, slot) in t.units.iter().enumerate() {
+                    if let Some(u) = slot {
+                        let new_idx = units.len() as u32;
+                        local_remap.insert(old_idx as u32, new_idx);
+                        unit_remap.insert((ti as u32, old_idx as u32), new_idx);
+                        units.push(JitUnitSnap {
+                            unit_ir: u.snapshot_ir(),
+                            ref_slots: u.ref_slots.clone(),
+                        });
+                    }
+                }
+                let installed = t
+                    .installed
                     .iter()
-                    .flatten()
-                    .map(|u| JitUnitSnap {
-                        unit_ir: u.snapshot_ir(),
-                        ref_slots: u.ref_slots.clone(),
-                    })
-                    .collect(),
-                installed: t.installed.iter().map(|(&s, &u)| (s, u)).collect(),
+                    .filter_map(|(&s, &old_u)| local_remap.get(&old_u).map(|&new_u| (s, new_u)))
+                    .collect();
+                let live_ref_slots = t
+                    .ref_slots
+                    .iter()
+                    .filter_map(|(&s, &old_u)| local_remap.get(&old_u).map(|&new_u| (s, new_u)))
+                    .collect();
+                JitTableSnap {
+                    mem_log2: t.mem_log2,
+                    units_left: t.units_left,
+                    bytes_left: t.bytes_left,
+                    durable_mode: t.durable_mode.as_u8(),
+                    units,
+                    installed,
+                    live_ref_slots,
+                }
             })
             .collect();
-        (self.table_log2, tables)
+        (self.table_log2, tables, unit_remap)
+    }
+
+    /// Capture canonical `TAG_JIT` snapshot representation for `temen-snapshot`.
+    pub fn capture_snapshot(&self) -> (u8, Vec<JitTableSnap>) {
+        let (log2, tables, _) = self.capture_snapshot_with_remap();
+        (log2, tables)
     }
 
     /// Reconstruct `DomainJitState` from an untrusted `TAG_JIT` snapshot section on thaw:
     /// attenuates table reservation, quotas, durable mode, and thread-hosting against `host_grant`
     /// (`#3096` A1), re-decodes and re-verifies every unit IR, enforces memory-match and durable
     /// install fence, recompiles for `engine` (supporting Bytecode <-> Cranelift cross-engine
-    /// thaw), reserves persisted `ref_slots`, and re-applies `installed` slots.
+    /// thaw), and re-applies persisted still-live `live_ref_slots` and `installed` slots (`#2327`).
     pub fn restore_from_snapshot(
         engine: &Engine,
         domain_is_durable: bool,
@@ -864,6 +976,9 @@ impl DomainJitState {
         if jit_table_log2 > 0 || !snaps.is_empty() {
             state.ensure_fn_table(engine);
         }
+        // Pass 1: verify, compile, and commit all units while dynamic dispatch slots are still
+        // untouched so historical uninstalled `ref_slots` that were later reused by another unit
+        // pass bounds/uniqueness validation without colliding.
         for tsnap in snaps {
             let Some(mut durable_mode) = JitDurableMode::from_u8(tsnap.durable_mode) else {
                 return Err(RuntimeSnapshotError::Malformed("bad jit durable_mode"));
@@ -933,9 +1048,10 @@ impl DomainJitState {
                     Some(slots) => {
                         if slots.len() != m.funcs.len() || !state.reserve_exact_ref_slots(slots) {
                             return Err(RuntimeSnapshotError::Malformed(
-                                "jit unit ref_slots invalid or collide on thaw",
+                                "jit unit ref_slots invalid on thaw",
                             ));
                         }
+                        state.cancel_ref_slots(slots);
                         Some(slots.clone())
                     }
                     None => {
@@ -948,18 +1064,10 @@ impl DomainJitState {
                     }
                 };
                 let unit_id = state.next_unit_id();
-                let code = match compile_unit_for_engine(engine, &m, unit_id, ref_slots.as_deref())
-                {
-                    Ok(c) => c,
-                    Err(_) => {
-                        if let Some(ref slots) = ref_slots {
-                            state.cancel_ref_slots(slots);
-                        }
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "jit unit failed compilation on thaw",
-                        ));
-                    }
-                };
+                let code = compile_unit_for_engine(engine, &m, unit_id, ref_slots.as_deref())
+                    .map_err(|_| {
+                        RuntimeSnapshotError::Malformed("jit unit failed compilation on thaw")
+                    })?;
                 let unit = Arc::new(RuntimeJitUnit::new(
                     unit_id,
                     usnap.unit_ir.clone(),
@@ -968,7 +1076,31 @@ impl DomainJitState {
                     code,
                     None,
                 ));
-                state.commit_unit(table_idx, unit);
+                state.commit_unit_inner(table_idx, unit, false);
+            }
+        }
+        // Pass 2: publish the exact still-live `ref_slots` and `installed` dispatch slots across
+        // all tables, rejecting any slot that does not match its unit or collides with another.
+        for (table_idx, tsnap) in snaps.iter().enumerate() {
+            for &(slot, unit_idx) in &tsnap.live_ref_slots {
+                let func_idx = state
+                    .tables
+                    .get(table_idx)
+                    .and_then(|t| t.units.get(unit_idx as usize))
+                    .and_then(|u| u.as_ref())
+                    .and_then(|u| u.ref_slots.as_ref())
+                    .and_then(|rs| rs.iter().position(|&s| s == slot))
+                    .map(|i| i as u32);
+                let Some(func_idx) = func_idx else {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit live_ref_slot does not match unit ref_slots on thaw",
+                    ));
+                };
+                if !state.install_ref_slot_at(table_idx, slot, unit_idx, func_idx) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit live_ref_slot invalid or collides on thaw",
+                    ));
+                }
             }
             for &(slot, unit_idx) in &tsnap.installed {
                 if !state.install_unit_at(table_idx, slot, unit_idx) {
@@ -1524,5 +1656,119 @@ pub fn compile_unit_for_engine(
             .map_err(|_| errno::EINVAL)?;
             Ok(CompiledJitCode::Cranelift(Arc::new(compiled)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_hole_remaps_snapshot_indices_and_preserves_fork_unit_indices() {
+        let base_m = temen_text::parse_module(
+            r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  z = i64.const 0
+  return z
+}
+}
+"#,
+        )
+        .expect("parse base");
+        let unit_m = temen_text::parse_module(
+            r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  s = ref.func 0
+  _s = i64.extend_i32_u s
+  return x
+}
+}
+"#,
+        )
+        .expect("parse unit");
+        let unit_ir = temen_encode::encode_module(&unit_m);
+        let eng = crate::compile_bytecode(&base_m).expect("compile base");
+
+        let mut st = DomainJitState::empty();
+        st.table_log2 = 4;
+        st.ensure_fn_table(&eng);
+        let tbl_idx = 0usize;
+        st.tables.push(RuntimeJitTable {
+            mem_log2: Some(16),
+            units_left: 8,
+            bytes_left: 1 << 20,
+            durable_mode: JitDurableMode::AssumeConfined,
+            hosts_threads: true,
+            units: Vec::new(),
+            installed: BTreeMap::new(),
+            ref_slots: BTreeMap::new(),
+        });
+
+        // Commit unit 0 (will be compacted away) and unit 1 (will survive).
+        let rs0 = st.reserve_ref_slots(1).expect("rs0");
+        let u0_id = st.next_unit_id();
+        let u0_code = compile_unit_for_engine(&eng, &unit_m, u0_id, Some(&rs0)).expect("u0");
+        let u0_idx = st.commit_unit(
+            tbl_idx,
+            Arc::new(RuntimeJitUnit::new(
+                u0_id,
+                unit_ir.clone(),
+                Some(rs0.clone()),
+                &unit_m,
+                u0_code,
+                None,
+            )),
+        );
+        assert_eq!(u0_idx, 0);
+
+        let rs1 = st.reserve_ref_slots(1).expect("rs1");
+        let u1_id = st.next_unit_id();
+        let u1_code = compile_unit_for_engine(&eng, &unit_m, u1_id, Some(&rs1)).expect("u1");
+        let u1_idx = st.commit_unit(
+            tbl_idx,
+            Arc::new(RuntimeJitUnit::new(
+                u1_id,
+                unit_ir,
+                Some(rs1.clone()),
+                &unit_m,
+                u1_code,
+                None,
+            )),
+        );
+        assert_eq!(u1_idx, 1);
+        let inst1 = st.install_unit(tbl_idx, u1_idx).expect("install u1");
+
+        // Uninstall unit 0's ref_slot and compact with only `(tbl_idx, 1)` live -> creates None hole at 0!
+        assert!(st.uninstall_slot(tbl_idx, rs0[0]));
+        let mut live = std::collections::BTreeSet::new();
+        live.insert((tbl_idx, u1_idx));
+        assert_eq!(st.compact(&live), 1);
+        assert!(st.tables[tbl_idx].units[0].is_none());
+        assert!(st.tables[tbl_idx].units[1].is_some());
+
+        // 1. `capture_snapshot_with_remap()` collapses the hole and remaps unit 1 -> 0 everywhere!
+        let (log2, snaps, remap) = st.capture_snapshot_with_remap();
+        assert_eq!(snaps[0].units.len(), 1);
+        assert_eq!(remap.get(&(tbl_idx as u32, 1)), Some(&0));
+        assert_eq!(snaps[0].installed, vec![(inst1, 0)]);
+        assert_eq!(snaps[0].live_ref_slots, vec![(rs1[0], 0)]);
+
+        // Round-trip restore must succeed cleanly.
+        let restored = DomainJitState::restore_from_snapshot(&eng, false, &[], log2, &snaps, None)
+            .expect("restore compacted snapshot");
+        assert_eq!(restored.tables[0].units.len(), 1);
+        assert_eq!(restored.tables[0].installed.get(&inst1), Some(&0));
+        assert_eq!(restored.tables[0].ref_slots.get(&rs1[0]), Some(&0));
+
+        // 2. `clone_for_fork()` preserves exact unit_idx (1) across the None hole at 0!
+        let forked = st.clone_for_fork(&eng);
+        assert!(forked.tables[tbl_idx].units[0].is_none());
+        assert!(forked.tables[tbl_idx].units[1].is_some());
+        assert_eq!(forked.tables[tbl_idx].installed.get(&inst1), Some(&1));
+        assert_eq!(forked.tables[tbl_idx].ref_slots.get(&rs1[0]), Some(&1));
     }
 }

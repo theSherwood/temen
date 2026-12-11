@@ -140,6 +140,20 @@ pub type AccessSinkFn = Box<dyn FnMut(u64, usize, MemEvent) + Send>;
 /// Callback invoked for every [`SchedTraceEvent`].
 pub type SchedSinkFn = Box<dyn FnMut(&SchedTraceEvent) + Send>;
 
+/// Lifecycle event emitted when [`RuntimeDebugSession`] records a rewind anchor (checkpoint or
+/// undo segment) or restores to one (`#2917`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewindEvent {
+    /// The engine just saved a rewind anchor at `turn` (state before instruction `turn`).
+    Anchor(u64),
+    /// The engine just restored to anchor `turn` (via `undo_to` or `seek`), before replaying
+    /// `[turn, target_turn)`.
+    Restored(u64),
+}
+
+/// Callback invoked on [`RuntimeDebugSession`] rewind anchor/restore transitions (`#2917`).
+pub type RewindSinkFn = Box<dyn FnMut(RewindEvent) + Send>;
+
 /// Guest memory layout snapshot for DAP `memoryMap` introspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemMapInfo {
@@ -197,22 +211,68 @@ pub struct CapTapeRecord {
     pub results: Vec<i64>,
 }
 
-/// Deterministic tape of host capability return values recorded during live debugging.
+/// Deterministic tape of host capability return values and park-to-wake turn spans recorded
+/// during live debugging (`#2558`).
 #[derive(Clone, Debug, Default)]
 pub struct CapTape {
     pub records: Vec<CapTapeRecord>,
+    /// O(1) lookup index: `(turn, domain, ctx) -> index in records`.
+    index: std::collections::HashMap<(u64, DomainId, ContextId), usize>,
+    /// Recorded host-answered park spans: `(park_turn, domain, ctx) -> wake_turn`
+    /// (`u64::MAX` while still pending, updated to the wake turn when `drain_queues` admits the
+    /// answer, `#2558`).
+    park_wakes: std::collections::HashMap<(u64, DomainId, ContextId), u64>,
 }
 
 impl CapTape {
     pub fn record(&mut self, rec: CapTapeRecord) {
+        let key = (rec.turn, rec.domain, rec.ctx);
+        let idx = self.records.len();
         self.records.push(rec);
+        self.index.insert(key, idx);
     }
 
     pub fn lookup(&self, turn: u64, domain: DomainId, ctx: ContextId) -> Option<&[i64]> {
-        self.records
-            .iter()
-            .find(|r| r.turn == turn && r.domain == domain && r.ctx == ctx)
-            .map(|r| r.results.as_slice())
+        let &idx = self.index.get(&(turn, domain, ctx))?;
+        self.records.get(idx).map(|r| r.results.as_slice())
+    }
+
+    pub fn record_park(&mut self, park_turn: u64, domain: DomainId, ctx: ContextId) {
+        self.park_wakes
+            .entry((park_turn, domain, ctx))
+            .or_insert(u64::MAX);
+    }
+
+    pub fn record_park_wake(
+        &mut self,
+        park_turn: u64,
+        domain: DomainId,
+        ctx: ContextId,
+        wake_turn: u64,
+    ) {
+        self.park_wakes.insert((park_turn, domain, ctx), wake_turn);
+    }
+
+    pub fn lookup_park_wake(
+        &self,
+        park_turn: u64,
+        domain: DomainId,
+        ctx: ContextId,
+    ) -> Option<u64> {
+        self.park_wakes.get(&(park_turn, domain, ctx)).copied()
+    }
+
+    /// Discard any recorded entries strictly at-or-after `turn` when live execution diverges
+    /// forward from a rewound point.
+    pub fn truncate_from(&mut self, turn: u64) {
+        if self.records.iter().any(|r| r.turn >= turn) {
+            self.records.retain(|r| r.turn < turn);
+            self.index.clear();
+            for (i, r) in self.records.iter().enumerate() {
+                self.index.insert((r.turn, r.domain, r.ctx), i);
+            }
+        }
+        self.park_wakes.retain(|&(pt, _, _), _| pt < turn);
     }
 }
 
@@ -296,13 +356,20 @@ impl DebugTask {
 enum DebugParkKind {
     Futex,
     Reexec,
-    CapCall,
+    CapCall {
+        /// `Some(park_turn)` for non-reexec host-answered calls recorded in `CapTape` (`#2558`).
+        replay_park_turn: Option<u64>,
+    },
+    /// Replayed host-answered cap park that wakes deterministically at `wake_turn` (`#2558`).
+    ReplayCapWake {
+        wake_turn: u64,
+    },
 }
 
 struct ParkedDebugTask {
     task: DebugTask,
     key: WaitKey,
-    slot: Arc<WaitSlot>,
+    slot: Option<Arc<WaitSlot>>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     deadline: Option<Deadline>,
     kind: DebugParkKind,
@@ -477,6 +544,8 @@ pub struct RuntimeDebugSession {
     sched_trace: Option<Vec<SchedTraceEvent>>,
     /// Optional live scheduler event consumer (`RaceModel`).
     sched_sink: Option<SchedSinkFn>,
+    /// Optional rewind anchor/restore lifecycle observer (`MemModel`, `#2917`).
+    rewind_sink: Option<RewindSinkFn>,
     /// When `true`, only the selected task advances (DAP `singleThread`).
     single_thread: bool,
     /// Optional deterministic scheduler seed (PRNG state over `runnable`).
@@ -563,6 +632,7 @@ impl RuntimeDebugSession {
             access_sink: None,
             sched_trace: None,
             sched_sink: None,
+            rewind_sink: None,
             single_thread: false,
             sched_seed: None,
             sched_rng: 0,
@@ -1051,6 +1121,11 @@ impl RuntimeDebugSession {
         self.sched_sink = sink;
     }
 
+    /// Install or clear a rewind anchor/restore lifecycle observer (`MemModel`, `#2917`).
+    pub fn set_rewind_sink(&mut self, sink: Option<RewindSinkFn>) {
+        self.rewind_sink = sink;
+    }
+
     /// Restrict stepping to the currently selected thread only (DAP `singleThread`).
     pub fn set_single_thread(&mut self, on: bool) {
         self.single_thread = on;
@@ -1443,6 +1518,7 @@ impl RuntimeDebugSession {
         self.last_bp_turn = None;
         self.last_mem_watch_turn = None;
         self.last_fault_addr = None;
+        self.emit_rewind(RewindEvent::Restored(seg_turn));
 
         // Re-step the short segment tail `[seg_turn, target_turn)`, re-recording writes into the
         // journal so consecutive `step_back()` calls continue to hit the undo path.
@@ -1465,6 +1541,12 @@ impl RuntimeDebugSession {
         }
         if let Some(ref mut sink) = self.sched_sink {
             sink(&ev);
+        }
+    }
+
+    fn emit_rewind(&mut self, ev: RewindEvent) {
+        if let Some(ref mut sink) = self.rewind_sink {
+            sink(ev);
         }
     }
 
@@ -1493,6 +1575,8 @@ impl RuntimeDebugSession {
             sched_rng: self.sched_rng,
             extra_states,
         });
+        let anchor_turn = self.turn;
+        self.emit_rewind(RewindEvent::Anchor(anchor_turn));
     }
 
     fn maybe_save_undo_segment(&mut self) {
@@ -1639,7 +1723,25 @@ impl RuntimeDebugSession {
             return DebugStop::Step;
         }
         if target_turn > self.turn {
-            return self.run_until_turn(target_turn);
+            let recorded_end = self.sched_tape.turns.len() as u64;
+            if self.turn < recorded_end {
+                let replay_to = target_turn.min(recorded_end);
+                self.replaying = true;
+                while self.turn < replay_to {
+                    match self.step_one_turn(false, false) {
+                        DebugStop::Step => continue,
+                        other => {
+                            self.replaying = false;
+                            return other;
+                        }
+                    }
+                }
+                self.replaying = false;
+            }
+            if self.turn < target_turn {
+                return self.run_until_turn(target_turn);
+            }
+            return DebugStop::Step;
         }
         // Find nearest checkpoint with `cp.turn <= target_turn`.
         let cp_idx = self
@@ -1648,6 +1750,8 @@ impl RuntimeDebugSession {
             .rposition(|cp| cp.turn <= target_turn)
             .unwrap_or(0);
         self.restore_checkpoint(cp_idx);
+        let restored_turn = self.turn;
+        self.emit_rewind(RewindEvent::Restored(restored_turn));
         self.journal.clear(self.turn);
         self.save_undo_segment();
         self.replaying = true;
@@ -1750,6 +1854,8 @@ impl RuntimeDebugSession {
             sched_rng: self.sched_rng,
             extra_states,
         });
+        let anchor_turn = self.turn;
+        self.emit_rewind(RewindEvent::Anchor(anchor_turn));
     }
 
     fn restore_checkpoint(&mut self, idx: usize) {
@@ -1825,6 +1931,38 @@ impl RuntimeDebugSession {
         }
         for sp in &cp.parked {
             sp.task.world.ctl.clear_terminal_for_rewind();
+            if let DebugParkKind::ReplayCapWake { wake_turn } = sp.kind {
+                self.parked.push(ParkedDebugTask {
+                    task: sp.task.clone(),
+                    key: sp.key,
+                    slot: None,
+                    deadline: None,
+                    kind: DebugParkKind::ReplayCapWake { wake_turn },
+                    blocked: sp.blocked,
+                    interruptible: sp.interruptible,
+                });
+                continue;
+            }
+            if let DebugParkKind::CapCall {
+                replay_park_turn: Some(park_turn),
+            } = sp.kind
+            {
+                if let Some(wake_turn) =
+                    self.cap_tape
+                        .lookup_park_wake(park_turn, sp.task.world.domain.id, sp.task.ctx)
+                {
+                    self.parked.push(ParkedDebugTask {
+                        task: sp.task.clone(),
+                        key: sp.key,
+                        slot: None,
+                        deadline: None,
+                        kind: DebugParkKind::ReplayCapWake { wake_turn },
+                        blocked: sp.blocked,
+                        interruptible: sp.interruptible,
+                    });
+                    continue;
+                }
+            }
             let spec = WaiterSpec {
                 domain: sp.task.world.domain.id,
                 ctx: sp.task.ctx,
@@ -1849,7 +1987,7 @@ impl RuntimeDebugSession {
                 self.parked.push(ParkedDebugTask {
                     task: sp.task.clone(),
                     key: sp.key,
-                    slot,
+                    slot: Some(slot),
                     deadline: sp.deadline,
                     kind: sp.kind,
                     blocked: sp.blocked,
@@ -1922,11 +2060,21 @@ impl RuntimeDebugSession {
             }
         }
 
-        // 1. Poll any parked tasks whose `WaitSlot` is ready or deadline elapsed.
+        // 1. Poll any parked tasks whose `WaitSlot` is ready, deadline elapsed, or replay cap wake
+        // turn reached (`#2558`).
         let mut i = 0;
         while i < self.parked.len() {
+            if let DebugParkKind::ReplayCapWake { wake_turn } = self.parked[i].kind {
+                if self.turn >= wake_turn {
+                    let p = self.parked.remove(i);
+                    self.runnable.push_back(p.task);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             #[allow(unused_mut)]
-            let mut ready_reason = self.parked[i].slot.poll();
+            let mut ready_reason = self.parked[i].slot.as_ref().and_then(|s| s.poll());
             if ready_reason.is_none() {
                 if let Some(dl) = self.parked[i].deadline {
                     if self.root_world.runtime.deadline_expired(dl) {
@@ -1938,7 +2086,11 @@ impl RuntimeDebugSession {
                         {
                             ready_reason = Some(WakeReason::Timeout);
                         } else {
-                            ready_reason = p.slot.poll().or(Some(WakeReason::Timeout));
+                            ready_reason = p
+                                .slot
+                                .as_ref()
+                                .and_then(|s| s.poll())
+                                .or(Some(WakeReason::Timeout));
                         }
                     }
                 }
@@ -1979,7 +2131,17 @@ impl RuntimeDebugSession {
                         p.task.exec.rewind_for_reexec();
                         self.runnable.push_back(p.task);
                     }
-                    DebugParkKind::CapCall => {
+                    DebugParkKind::CapCall { replay_park_turn } => {
+                        if let Some(park_turn) = replay_park_turn {
+                            if !self.replaying && !self.forward_only {
+                                self.cap_tape.record_park_wake(
+                                    park_turn,
+                                    p.task.world.domain.id,
+                                    p.task.ctx,
+                                    self.turn,
+                                );
+                            }
+                        }
                         // Already rewound before parking so `current_ir_pc()` points at the call
                         // while parked. If `svc.wait(timeout_ns)` timed out, emit a one-shot wake
                         // token so the re-executed `svc.wait` returns `0` instead of re-parking.
@@ -1990,6 +2152,7 @@ impl RuntimeDebugSession {
                         }
                         self.runnable.push_back(p.task);
                     }
+                    DebugParkKind::ReplayCapWake { .. } => unreachable!("handled above"),
                 }
             } else {
                 i += 1;
@@ -2099,6 +2262,7 @@ impl RuntimeDebugSession {
             if self.sched_tape.turns.len() > self.turn as usize {
                 self.sched_tape.turns.truncate(self.turn as usize);
             }
+            self.cap_tape.truncate_from(self.turn);
             while self
                 .stoppable_history
                 .last()
@@ -2579,7 +2743,7 @@ impl RuntimeDebugSession {
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
-                                    slot,
+                                    slot: Some(slot),
                                     deadline,
                                     kind: DebugParkKind::Reexec,
                                     blocked: Some(BlockedOn::Futex(addr)),
@@ -2598,7 +2762,7 @@ impl RuntimeDebugSession {
                             self.parked.push(ParkedDebugTask {
                                 task,
                                 key,
-                                slot,
+                                slot: Some(slot),
                                 deadline,
                                 kind: DebugParkKind::Futex,
                                 blocked: Some(BlockedOn::Futex(addr)),
@@ -2741,7 +2905,7 @@ impl RuntimeDebugSession {
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
-                                    slot,
+                                    slot: Some(slot),
                                     deadline,
                                     kind: DebugParkKind::Reexec,
                                     blocked: None,
@@ -2973,7 +3137,7 @@ impl RuntimeDebugSession {
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
-                                    slot,
+                                    slot: Some(slot),
                                     deadline: None,
                                     kind: DebugParkKind::Reexec,
                                     blocked: Some(BlockedOn::Join(child_ctx as u64)),
@@ -3009,8 +3173,9 @@ impl RuntimeDebugSession {
                 if inv_journal {
                     self.journal.clear(cur_turn.saturating_add(1));
                 }
-                // In deterministic replay mode, replay recorded `CapTape` scalar results when the
-                // capability does not need to re-execute against rewound host/memory state.
+                // In deterministic replay mode, replay recorded `CapTape` scalar results and
+                // park-to-wake spans (`#2558`) when the capability does not need to re-execute
+                // against rewound host/memory state.
                 if self.replaying && !reexec {
                     if let Some(vals) =
                         self.cap_tape
@@ -3018,6 +3183,24 @@ impl RuntimeDebugSession {
                     {
                         task.exec.deliver_results(vals);
                         self.runnable.push_back(task);
+                        self.maybe_checkpoint();
+                        return DebugStop::Step;
+                    }
+                    if let Some(wake_turn) =
+                        self.cap_tape
+                            .lookup_park_wake(cur_turn, task.world.domain.id, task.ctx)
+                    {
+                        task.exec.rewind_for_reexec();
+                        self.parked.push(ParkedDebugTask {
+                            task,
+                            key: WaitKey::Object(temen_kernel::WaitableId(0)),
+                            slot: None,
+                            deadline: None,
+                            kind: DebugParkKind::ReplayCapWake { wake_turn },
+                            blocked: None,
+                            interruptible: true,
+                        });
+                        self.maybe_checkpoint();
                         return DebugStop::Step;
                     }
                 }
@@ -3253,13 +3436,24 @@ impl RuntimeDebugSession {
                             || task.world.domain.is_interrupt_pending(),
                         ) {
                             RegisteredPark::Parked { slot, .. } => {
+                                let replay_park_turn =
+                                    if !reexec && !self.replaying && !self.forward_only {
+                                        self.cap_tape.record_park(
+                                            cur_turn,
+                                            task.world.domain.id,
+                                            task.ctx,
+                                        );
+                                        Some(cur_turn)
+                                    } else {
+                                        None
+                                    };
                                 task.exec.rewind_for_reexec();
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
-                                    slot,
+                                    slot: Some(slot),
                                     deadline,
-                                    kind: DebugParkKind::CapCall,
+                                    kind: DebugParkKind::CapCall { replay_park_turn },
                                     blocked: None,
                                     interruptible,
                                 });
@@ -3303,7 +3497,7 @@ impl RuntimeDebugSession {
                         self.parked.push(ParkedDebugTask {
                             task,
                             key,
-                            slot,
+                            slot: Some(slot),
                             deadline,
                             kind: DebugParkKind::Reexec,
                             blocked: None,
@@ -3353,7 +3547,7 @@ impl RuntimeDebugSession {
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
-                                    slot,
+                                    slot: Some(slot),
                                     deadline: None,
                                     kind: DebugParkKind::Reexec,
                                     blocked: None,
@@ -3445,7 +3639,8 @@ impl RuntimeDebugSession {
                 .parked
                 .iter()
                 .filter(|p| {
-                    matches!(p.blocked, Some(BlockedOn::Join(_))) && p.slot.poll().is_some()
+                    matches!(p.blocked, Some(BlockedOn::Join(_)))
+                        && p.slot.as_ref().is_some_and(|s| s.poll().is_some())
                 })
                 .map(|p| p.task.ctx.0 as usize)
                 .collect();

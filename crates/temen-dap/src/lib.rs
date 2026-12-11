@@ -515,6 +515,16 @@ impl DapServer {
                 }));
             inspector.set_sched_sink(sink);
         }
+        if let Some(model) = &mem_model {
+            let feed = Arc::clone(model);
+            let sink: backend::SharedRewindSink =
+                Arc::new(Mutex::new(move |ev: temen_runtime::RewindEvent| {
+                    feed.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_rewind_event(ev)
+                }));
+            inspector.set_rewind_sink(sink);
+        }
         // One access sink feeds every model armed (the engine has one).
         if mem_model.is_some() || race_model.is_some() {
             let (mem, race) = (mem_model.clone(), race_model.clone());
