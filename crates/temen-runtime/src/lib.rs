@@ -21,6 +21,7 @@ pub mod durable;
 pub mod jit;
 pub mod mem;
 pub mod moment;
+pub mod page_image;
 pub mod parallel;
 pub mod pic_link;
 pub mod powerbox;
@@ -57,6 +58,7 @@ pub use mem::BytecodeMem;
 pub use moment::{
     Ladder, Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
 };
+pub use page_image::{LiveBackedPage, PageEntry, PageImage};
 pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
     ParallelTierRun, RunDoor, SpawnWindow, ThreadStart,

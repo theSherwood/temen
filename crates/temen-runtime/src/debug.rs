@@ -26,15 +26,15 @@ use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, DomainControl, DomainId,
     DomainTableSnapshot, FiberResumeClaim, FuelCell, GuestMem, PageRun, ParkDecision, PollAction,
-    PollFlags, SharedBacking, Step, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason,
-    YieldReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL,
-    WAIT_TIMED_OUT,
+    PollFlags, Step, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason, YieldReason,
+    ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_TIMED_OUT,
 };
 
 use crate::driver::{
     wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, ThreadTable,
 };
 use crate::mem::BytecodeMem;
+use crate::page_image::PageImage;
 use crate::powerbox::{
     classify_cap_for_replay, dispatch_cap_call, execute_fork_bytecode, execute_replace_image,
     execute_spawn_process, DispatchOutcome, Powerbox, SlowDispatchOutcome,
@@ -43,6 +43,10 @@ use crate::{CapResult, Engine, RunConfig, RunMode};
 
 /// Checkpoint interval (in single-step turns) for deterministic time-travel rollback.
 pub const CHECKPOINT_STRIDE: u64 = 1024;
+
+/// Default total deduplicated page-payload byte budget for a [`RuntimeDebugSession`]'s checkpoint
+/// ladder (`64 MiB`; `0` = unbounded, `#3317`). Checkpoint 0 is always pinned.
+pub const DEFAULT_CHECKPOINT_BUDGET: usize = 64 << 20;
 
 /// Reason a [`RuntimeDebugSession`] yielded control back to the debugger / DAP frontend.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,12 +390,9 @@ struct SavedParkedTask {
     interruptible: bool,
 }
 
-type BackedPageSnap = (Arc<dyn SharedBacking>, u64, Vec<u8>);
-
 struct DomainCheckpoint {
     world: Arc<DomainWorld>,
-    mem: Option<Arc<BytecodeMem>>,
-    backed_bytes: Vec<BackedPageSnap>,
+    mem: Option<PageImage>,
     used_mem: u64,
     grown_mem_bytes: u64,
     next_carrier: u32,
@@ -527,6 +528,8 @@ pub struct RuntimeDebugSession {
     cap_tape: CapTape,
     sched_tape: SchedTape,
     checkpoints: Vec<Checkpoint>,
+    /// Deduplicated page-payload byte budget for `checkpoints` (`0` = unbounded, `#3317`).
+    checkpoint_budget: usize,
     extra_hooks: Vec<ExtraStateHook>,
     exited: Option<ContextExit>,
     /// Retained root task after trap/exit so post-mortem `stackTrace`, `variables`, and `evaluate`
@@ -592,7 +595,17 @@ impl RuntimeDebugSession {
         engine: Engine,
         entry_func: u32,
         args: &[i64],
+        cfg: RunConfig,
+    ) -> Result<RuntimeDebugSession, Trap> {
+        Self::new_inner(engine, entry_func, args, cfg, false)
+    }
+
+    fn new_inner(
+        engine: Engine,
+        entry_func: u32,
+        args: &[i64],
         mut cfg: RunConfig,
+        forward_only: bool,
     ) -> Result<RuntimeDebugSession, Trap> {
         cfg.mode = RunMode::Cooperative;
         let code = match &engine {
@@ -601,6 +614,11 @@ impl RuntimeDebugSession {
             Engine::Cranelift(_) => return Err(Trap::CapFault),
         };
         let root_world = DomainWorld::new(engine, cfg)?;
+        if !forward_only {
+            if let Some(ref bmem) = root_world.image().bytecode_mem {
+                bmem.enable_dirty_tracking();
+            }
+        }
         let root_exec = ExecState::new_entry(&code, entry_func, args)?;
         let root_task = DebugTask::new_root(Arc::clone(&root_world), root_exec);
         let selected = (root_world.domain.id, ContextId(0));
@@ -622,6 +640,7 @@ impl RuntimeDebugSession {
             cap_tape: CapTape::default(),
             sched_tape: SchedTape::default(),
             checkpoints: Vec::new(),
+            checkpoint_budget: DEFAULT_CHECKPOINT_BUDGET,
             extra_hooks: Vec::new(),
             exited: None,
             finished_root: None,
@@ -642,17 +661,19 @@ impl RuntimeDebugSession {
             forced_switches: Vec::new(),
             scheduled_writes: Vec::new(),
             last_ran: None,
-            journal: UndoJournal::new(true),
+            journal: UndoJournal::new(!forward_only),
             undo_steps: 0,
             replay_steps: 0,
-            forward_only: false,
+            forward_only,
             stoppable_history: Vec::new(),
             domain_modules,
             domain_breakpoints: HashSet::new(),
             line_bps: Vec::new(),
         };
-        sess.save_checkpoint();
-        sess.save_undo_segment();
+        if !forward_only {
+            sess.save_checkpoint();
+            sess.save_undo_segment();
+        }
         Ok(sess)
     }
 
@@ -664,9 +685,7 @@ impl RuntimeDebugSession {
         args: &[i64],
         cfg: RunConfig,
     ) -> Result<Self, Trap> {
-        let mut sess = Self::new(engine, entry_func, args, cfg)?;
-        sess.set_forward_only(true);
-        Ok(sess)
+        Self::new_inner(engine, entry_func, args, cfg, true)
     }
 
     /// Enable or disable forward-only mode (disables checkpointing, undo journal, and replay
@@ -715,6 +734,35 @@ impl RuntimeDebugSession {
     /// Number of stored time-travel checkpoints.
     pub fn checkpoint_count(&self) -> usize {
         self.checkpoints.len()
+    }
+
+    /// Configure the maximum deduplicated page-payload bytes retained by time-travel checkpoints
+    /// (`0` = unbounded; default [`DEFAULT_CHECKPOINT_BUDGET`]). Checkpoint 0 is always pinned.
+    pub fn set_checkpoint_budget(&mut self, bytes: usize) {
+        self.checkpoint_budget = bytes;
+        self.evict_checkpoints_over_budget();
+    }
+
+    /// Total deduplicated page-payload bytes currently held across all stored checkpoints.
+    pub fn checkpoint_held_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut prev: Option<&Checkpoint> = None;
+        for cp in &self.checkpoints {
+            for d in &cp.domains {
+                if let Some(ref img) = d.mem {
+                    let below = prev
+                        .and_then(|p| {
+                            p.domains
+                                .iter()
+                                .find(|pd| pd.world.domain.id == d.world.domain.id)
+                        })
+                        .and_then(|pd| pd.mem.as_ref());
+                    total += img.unique_bytes_beyond(below);
+                }
+            }
+            prev = Some(cp);
+        }
+        total
     }
 
     // ---- Breakpoints & Watchpoints -------------------------------------------------------------
@@ -779,6 +827,11 @@ impl RuntimeDebugSession {
             .position(|(d, _)| *d == world.domain.id)
         {
             return pos as u32;
+        }
+        if !self.forward_only {
+            if let Some(ref bmem) = world.image().bytecode_mem {
+                bmem.enable_dirty_tracking();
+            }
         }
         let id = self.domain_modules.len() as u32;
         self.domain_modules
@@ -1809,12 +1862,19 @@ impl RuntimeDebugSession {
             .collect();
         let mut domains = Vec::with_capacity(seen_worlds.len());
         for w in seen_worlds {
-            let (mem, backed_bytes) = {
+            let mem = {
                 let img = w.image();
-                match img.bytecode_mem.as_ref() {
-                    Some(bmem) => (Some(bmem.clone_snapshot()), bmem.snapshot_backed_bytes()),
-                    None => (None, Vec::new()),
-                }
+                img.bytecode_mem.as_ref().map(|bmem| {
+                    if !bmem.is_dirty_tracking_enabled() {
+                        bmem.enable_dirty_tracking();
+                    }
+                    let prev_img = self
+                        .checkpoints
+                        .last()
+                        .and_then(|cp| cp.domains.iter().find(|d| d.world.domain.id == w.domain.id))
+                        .and_then(|d| d.mem.as_ref());
+                    PageImage::capture_bytecode_mem_tracked(bmem, prev_img)
+                })
             };
             let used_mem = w.budgets.used_mem(w.domain.budget);
             let grown_mem_bytes = *w.grown_mem_bytes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1832,7 +1892,6 @@ impl RuntimeDebugSession {
             domains.push(DomainCheckpoint {
                 world: w,
                 mem,
-                backed_bytes,
                 used_mem,
                 grown_mem_bytes,
                 next_carrier,
@@ -1854,8 +1913,22 @@ impl RuntimeDebugSession {
             sched_rng: self.sched_rng,
             extra_states,
         });
+        self.evict_checkpoints_over_budget();
         let anchor_turn = self.turn;
         self.emit_rewind(RewindEvent::Anchor(anchor_turn));
+    }
+
+    fn evict_checkpoints_over_budget(&mut self) {
+        if self.checkpoint_budget == 0 {
+            return;
+        }
+        let here = self.turn;
+        while self.checkpoints.len() > 1 && self.checkpoint_held_bytes() > self.checkpoint_budget {
+            let victim = (1..self.checkpoints.len())
+                .max_by_key(|&i| self.checkpoints[i].turn.abs_diff(here))
+                .expect("len > 1");
+            self.checkpoints.remove(victim);
+        }
     }
 
     fn restore_checkpoint(&mut self, idx: usize) {
@@ -1867,10 +1940,7 @@ impl RuntimeDebugSession {
             if let Some(ref snap) = d.mem {
                 let img = d.world.image();
                 if let Some(ref bmem) = img.bytecode_mem {
-                    bmem.restore_from(snap);
-                    if !d.backed_bytes.is_empty() {
-                        bmem.restore_backed_bytes(&d.backed_bytes);
-                    }
+                    let _ = snap.restore_bytecode_mem(bmem);
                 }
             }
             let mut timed_parked = 0usize;

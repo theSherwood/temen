@@ -55,6 +55,8 @@ pub struct BytecodeMem {
     /// Monotonic version counter bumped on any page-map mutation (`map`/`unmap`/`protect`/
     /// `map_region`/`supply_page`/`restore_from`), so browser wasm-JIT caches its page-state table.
     map_version: AtomicU64,
+    /// Monotonic cursor bumped whenever dirty pages are drained or cleared (`#3317`).
+    dirty_epoch: AtomicU64,
     state: RwLock<MemState>,
     null_guard: u64,
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
@@ -239,6 +241,7 @@ impl BytecodeMem {
             initial_mapped: initial_bytes,
             mapped: AtomicU64::new(mapped_bytes),
             map_version: AtomicU64::new(0),
+            dirty_epoch: AtomicU64::new(0),
             state: RwLock::new(MemState {
                 prots,
                 backed: BTreeMap::new(),
@@ -296,6 +299,7 @@ impl BytecodeMem {
             initial_mapped: self.initial_mapped,
             mapped: AtomicU64::new(mapped),
             map_version: AtomicU64::new(0),
+            dirty_epoch: AtomicU64::new(0),
             state: RwLock::new(MemState {
                 prots: st.prots.clone(),
                 backed: st.backed.clone(),
@@ -305,85 +309,6 @@ impl BytecodeMem {
             null_guard: self.null_guard,
             demand_limit: AtomicU64::new(self.demand_limit.load(Ordering::Acquire)),
         })
-    }
-
-    /// Restore this window's mapped extent, page protections, backed aliases, and non-zero bytes
-    /// in-place from a previously captured [`Self::clone_snapshot`] (debugger rollback).
-    pub fn restore_from(&self, snap: &BytecodeMem) {
-        let page = self.page_size;
-        let old_mapped = self.mapped();
-        let snap_mapped = snap.mapped();
-        let snap_st = snap.state.read().unwrap_or_else(|e| e.into_inner());
-        let snap_prots = snap_st.prots.clone();
-        let snap_backed = snap_st.backed.clone();
-        let snap_shadow = snap_st.shadow;
-        drop(snap_st);
-
-        let max_pages = old_mapped.max(snap_mapped).div_ceil(page);
-        let zeros = vec![0u8; page as usize];
-        let mut buf = vec![0u8; page as usize];
-        for idx in 0..max_pages {
-            let off = idx * page;
-            if off < snap_mapped {
-                let len = (snap_mapped - off).min(page) as usize;
-                let prot = snap_prots
-                    .get(idx as usize)
-                    .copied()
-                    .unwrap_or(PageProt::Rw);
-                if prot != PageProt::None && !snap_backed.contains_key(&idx) {
-                    if snap.region.is_unallocated_at(off) {
-                        if !self.region.is_unallocated_at(off) {
-                            self.region.write_from(off, &zeros[..len]);
-                        }
-                    } else {
-                        snap.region.read_into(off, &mut buf[..len]);
-                        self.region.write_from(off, &buf[..len]);
-                    }
-                } else if !self.region.is_unallocated_at(off) && off >= self.null_guard {
-                    self.region.write_from(off, &zeros[..len]);
-                }
-            } else if off < old_mapped && !self.region.is_unallocated_at(off) {
-                let len = (old_mapped - off).min(page) as usize;
-                self.region.write_from(off, &zeros[..len]);
-            }
-        }
-        self.mapped.store(snap_mapped, Ordering::Release);
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.prots = snap_prots;
-        st.backed = snap_backed;
-        st.shadow = snap_shadow;
-        st.recompute_all_rw(self.null_guard, snap_mapped, page);
-        self.map_version.fetch_add(1, Ordering::Release);
-    }
-
-    /// Snapshot the current bytes of every `SharedBacking`-aliased page so debugger rollback can
-    /// restore §13 shared-region writes alongside anonymous window pages.
-    pub fn snapshot_backed_bytes(&self) -> Vec<(Arc<dyn SharedBacking>, u64, Vec<u8>)> {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let page = self.page_size as usize;
-        let mut out = Vec::with_capacity(st.backed.len());
-        for bp in st.backed.values() {
-            let mut buf = vec![0u8; page];
-            bp.backing.read_into(bp.region_off, &mut buf);
-            if buf.iter().any(|&b| b != 0) {
-                out.push((Arc::clone(&bp.backing), bp.region_off, buf));
-            } else {
-                out.push((Arc::clone(&bp.backing), bp.region_off, Vec::new()));
-            }
-        }
-        out
-    }
-
-    /// Restore previously captured `SharedBacking`-aliased page contents (debugger rollback).
-    pub fn restore_backed_bytes(&self, backed: &[(Arc<dyn SharedBacking>, u64, Vec<u8>)]) {
-        let zeros = vec![0u8; self.page_size as usize];
-        for (backing, off, data) in backed {
-            if data.is_empty() {
-                backing.write_from(*off, &zeros);
-            } else {
-                backing.write_from(*off, data);
-            }
-        }
     }
 
     /// Debugger inspection read over `[0, reserved)` — reads data-segment / variable bytes even
@@ -545,52 +470,102 @@ impl BytecodeMem {
         self.reserved_log2
     }
 
-    /// Restore a previously captured window image's page protections and mapped extent in-place
-    /// (for reactor moments). Grows a growable backing if needed; refuses if the window is too
-    /// small or `entries` contains a `Backed` alias (`kind == 3`).
-    pub fn restore_page_map(&self, mapped_bytes: u64, entries: &[(u64, u8)]) -> bool {
-        let page = self.page_size;
+    /// Guard prefix length `[0, null_guard)` (`POWERBOX_NULL_GUARD` when applicable).
+    #[inline]
+    pub(crate) fn null_guard(&self) -> u64 {
+        self.null_guard
+    }
+
+    /// Arm opt-in lock-free 4 KiB dirty-page tracking on the underlying [`Region`] (`#1459`, `#3317`).
+    /// Completely inert to guest observation (`INVARIANTS.md` #9b).
+    pub fn enable_dirty_tracking(&self) -> bool {
+        self.region.enable_dirty_tracking()
+    }
+
+    /// Whether lock-free 4 KiB dirty-page tracking is armed on the underlying [`Region`].
+    #[inline]
+    pub fn is_dirty_tracking_enabled(&self) -> bool {
+        self.region.is_dirty_tracking_enabled()
+    }
+
+    /// Monotonic cursor incremented every time dirty pages are drained or cleared.
+    #[inline]
+    pub fn dirty_epoch(&self) -> u64 {
+        self.dirty_epoch.load(Ordering::Acquire)
+    }
+
+    /// Atomically drain the sorted list of 4 KiB page indices dirtied in `[0, mapped)` since the
+    /// last drain/clear, advancing [`Self::dirty_epoch`]. Returns `None` if tracking is unarmed or
+    /// overflowed (signaling a full compare-by-page fallback).
+    pub fn take_dirty_pages(&self) -> Option<Vec<u64>> {
+        let out = self.region.take_dirty_pages(self.mapped());
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        out
+    }
+
+    /// Clear all recorded dirty-page bits and advance [`Self::dirty_epoch`].
+    pub fn clear_dirty_pages(&self) {
+        self.region.clear_dirty_pages();
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Force the next [`Self::take_dirty_pages`] to return `None` (full compare-by-page resync)
+    /// and advance [`Self::dirty_epoch`].
+    pub fn mark_all_dirty(&self) {
+        self.region.mark_all_dirty();
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Snapshot `(mapped, map_version, prots, backed, shadow)` under a single read lock for
+    /// [`crate::page_image::PageImage`] capture.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_state_meta(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        Vec<PageProt>,
+        BTreeMap<u64, BackedPage>,
+        Option<ShadowArena>,
+    ) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mapped = self.mapped();
+        let ver = self.map_version();
+        (mapped, ver, st.prots.clone(), st.backed.clone(), st.shadow)
+    }
+
+    /// Ensure the backing `Region` covers `mapped_bytes` (growing a growable region if needed).
+    /// Returns `false` if `mapped_bytes` exceeds `self.reserved` or cannot be backed.
+    pub(crate) fn ensure_mapped_backing(&self, mapped_bytes: u64) -> bool {
         if mapped_bytes > self.reserved {
             return false;
         }
-        let mut top = mapped_bytes.max(self.initial_mapped);
-        for &(off, kind) in entries {
-            if kind == 3 {
-                return false;
-            }
-            if !off.is_multiple_of(page) || off >= self.reserved {
-                return false;
-            }
-            if kind != 2 {
-                top = top.max(off.saturating_add(page));
-            }
-        }
-        if top > self.region.len() && (!self.region.can_grow() || !self.region.grow_to(top)) {
+        if mapped_bytes > self.region.len()
+            && (!self.region.can_grow() || !self.region.grow_to(mapped_bytes))
+        {
             return false;
         }
-        let init_pages = self.initial_mapped.div_ceil(page) as usize;
-        let total_pages = top.div_ceil(page) as usize;
-        let mut prots = vec![PageProt::None; total_pages];
-        for p in prots.iter_mut().take(init_pages.min(total_pages)) {
-            *p = PageProt::Rw;
-        }
-        for &(off, kind) in entries {
-            let pg = (off / page) as usize;
-            if pg < prots.len() {
-                prots[pg] = match kind {
-                    0 => PageProt::Ro,
-                    1 => PageProt::Rw,
-                    _ => PageProt::None,
-                };
-            }
-        }
+        true
+    }
+
+    /// Install restored page protections, mapped extent, live `BackedPage` aliases, and optional
+    /// `ShadowArena` atomically under the write lock, bumping `map_version`.
+    pub(crate) fn apply_restored_layout(
+        &self,
+        mapped: u64,
+        prots: Vec<PageProt>,
+        backed: BTreeMap<u64, BackedPage>,
+        shadow: Option<Option<ShadowArena>>,
+    ) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.prots = prots;
-        st.backed.clear();
-        st.recompute_all_rw(self.null_guard, top, page);
-        self.mapped.store(top, Ordering::Release);
+        st.backed = backed;
+        if let Some(sh) = shadow {
+            st.shadow = sh;
+        }
+        st.recompute_all_rw(self.null_guard, mapped, self.page_size);
+        self.mapped.store(mapped, Ordering::Release);
         self.map_version.fetch_add(1, Ordering::Release);
-        true
     }
 
     /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
@@ -654,6 +629,7 @@ impl BytecodeMem {
             .unwrap_or_else(|e| e.into_inner())
             .backed
             .clear();
+        self.map_version.fetch_add(1, Ordering::Release);
     }
 
     /// Borrow a [`MemView`] holding a shared read guard on page state for one bytecode step.
@@ -863,6 +839,7 @@ impl GuestMem for BytecodeMem {
             }
         }
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -889,6 +866,7 @@ impl GuestMem for BytecodeMem {
         }
         st.recompute_all_rw(self.null_guard, rounded, page);
         self.mapped.store(rounded, Ordering::Release);
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(old)
     }
 
@@ -947,6 +925,7 @@ impl GuestMem for BytecodeMem {
                 st.prots[pg as usize] = PageProt::None;
             }
             st.recompute_all_rw(self.null_guard, self.mapped(), page);
+            self.map_version.fetch_add(1, Ordering::Release);
             return Ok(());
         }
         if self.region.can_grow()
@@ -1213,6 +1192,7 @@ impl GuestMem for BytecodeMem {
     fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.shadow = shadow;
+        self.map_version.fetch_add(1, Ordering::Release);
     }
 
     fn snapshot_prefix(&self, len: usize) -> Option<Vec<u8>> {
