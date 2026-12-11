@@ -323,7 +323,7 @@ export function adoptEngine(ex, engineMemory) {
  * stays the host's (DETACHED_JIT.md §3.1). `id` is a fresh one from the engine, or the id another agent
  * gave the memory, for one the memory was handed to with it (#1414 B6-3c).
  */
-export function registerForeign(engineMemory, memory, base = 0, id = undefined) {
+export function registerForeign(engineMemory, memory, base = 0, id = undefined, meta = undefined) {
   const reg = registry(engineMemory);
   if (id === undefined) {
     const [, ex] = liveEngines(reg).next().value ?? [];
@@ -334,9 +334,25 @@ export function registerForeign(engineMemory, memory, base = 0, id = undefined) 
   accessor ??= new WebAssembly.Module(ACCESSOR_WASM);
   // a window's memory, shared by its threads' Workers
   const fns = new WebAssembly.Instance(accessor, { a: { m: adoptMemory(memory), base } }).exports;
-  reg.mems[id] = { m: memory, base, fns };
+  const entry = { m: memory, base, fns };
+  if (meta?.maximum !== undefined && meta?.desc !== undefined) {
+    entry.maximum = meta.maximum;
+    entry.desc = meta.desc;
+  }
+  reg.mems[id] = entry;
   for (const [e, ex] of liveEngines(reg)) install(reg, e, ex, id);
   return id;
+}
+
+/**
+ * Metadata (`{ maximum, desc }`) for a memory minted by this agent, so a `handOff` transfer
+ * (`x2_spawn`) can pass ownership of recycling eligibility to the receiving Worker (`#3310`).
+ */
+export function foreignMeta(engineMemory, id) {
+  const r = registry(engineMemory).mems[id];
+  return r?.maximum !== undefined && r?.desc !== undefined
+    ? { maximum: r.maximum, desc: r.desc }
+    : undefined;
 }
 
 /**
@@ -366,19 +382,20 @@ export function drainSpares(engineMemory) {
 }
 
 /**
- * Release every foreign memory (live registrations, minted windows, and spares) this agent holds
- * for `engineMemory` back to the collector, freeing their virtual address space reservations and
- * clearing their table slots (e.g. when a pooled Worker finishes a task and goes idle, `#2651`,
- * `#3310` — including `execve`-minted windows whose `Region::Foreign` drops on the parent Worker).
+ * Release every non-spare foreign memory this agent holds for `engineMemory` (stopping `execve`
+ * memory leaks where `Region::Foreign` drops on another Worker, `#3310`) while optionally keeping
+ * up to `keepSpares` already-zeroed spares so pooled Workers reuse their memories across bursts
+ * of short-lived child processes without churning V8's process-wide Wasm guard-region cap.
  */
-export function releaseAllForeign(engineMemory) {
+export function releaseAllForeign(engineMemory, keepSpares = 0) {
   const reg = registries.get(engineMemory);
   if (!reg) return;
-  reg.spares.length = 0;
+  while (reg.spares.length > keepSpares) releaseForeign(engineMemory, reg.spares.shift());
+  const kept = keepSpares > 0 ? new Set(reg.spares) : null;
   for (let id = 0; id < reg.mems.length; id++) {
-    if (reg.mems[id] !== undefined) releaseForeign(engineMemory, id);
+    if (reg.mems[id] !== undefined && !(kept && kept.has(id))) releaseForeign(engineMemory, id);
   }
-  reg.mems.length = 0;
+  if (!kept || kept.size === 0) reg.mems.length = 0;
 }
 
 /**
