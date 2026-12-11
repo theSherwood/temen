@@ -8547,6 +8547,7 @@ long __vm_jit_invoke2(long code, long a, long b);
 long __vm_jit_install(long code);
 long __vm_jit_uninstall(long slot);
 long __vm_jit_release(long code);
+long __vm_jit_compact(void);
 static char blob[64];
 int main(void) {
   long code = __vm_jit_compile(blob, 64);
@@ -8554,7 +8555,8 @@ int main(void) {
   long slot = __vm_jit_install(code);
   __vm_jit_uninstall(slot);
   __vm_jit_release(code);
-  return (int)(r + slot);
+  long freed = __vm_jit_compact();
+  return (int)(r + slot + freed);
 }
 "#;
     let Some(bc) = compile_to_ll("vm_jit_struct", src) else {
@@ -8570,6 +8572,7 @@ int main(void) {
         "vm_jit_install",
         "vm_jit_uninstall",
         "vm_jit_release",
+        "vm_jit_compact",
     ] {
         assert!(
             imports.contains(&want),

@@ -2278,6 +2278,11 @@ impl CompiledKernelModule {
     pub fn code_bytes(&self) -> usize {
         self.code_bytes
     }
+
+    /// Virtual address `[lo, hi)` range reserved for this compiled module's code arena.
+    pub fn code_range(&self) -> (usize, usize) {
+        self._jit.range()
+    }
     /// Source-location ranges collected when compiled with `DebugInfo`.
     pub fn src_ranges(&self) -> &[crate::SrcRange] {
         &self.src_ranges
@@ -2579,6 +2584,8 @@ impl CompiledKernelModule {
         holder.clamp_fuel(fuel, poll_pending);
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
+        let entry_sp_anchor: usize = 0;
+        let _entry_sp_guard = EntrySpGuard::enter((&entry_sp_anchor as *const usize) as usize);
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
         // `carrier_tls`, and `vmctx` are all pinned on the current stack frame for the guarded call.
         let faulted = unsafe {
@@ -2590,6 +2597,7 @@ impl CompiledKernelModule {
                 &mut vmctx as *mut KernelVmCtx,
             )
         };
+        drop(_entry_sp_guard);
         // If a hardware `SIGSEGV`/VEH unwound across a nested `KernelFiber::resume_owned`, trim any
         // orphaned thread-local active-fiber frames and drop the orphaned `KernelFiber`s (freeing
         // their native stacks and releasing their `Arc<dyn KernelBridge>`).
@@ -2834,6 +2842,193 @@ unsafe impl Send for FiberYieldSlot {}
 struct ActiveFiberFrame {
     yield_slot: *const FiberYieldSlot,
     fiber_fault_range: (usize, usize),
+    /// This fiber's native stack `[usable_low, frames_top)` from `fiber.full_extent()`.
+    fiber_stack_range: (usize, usize),
+    /// Caller's stack pointer right before switching into this fiber (used to bound the paused OS
+    /// stack slice during conservative stack scanning in `Jit.compact`, `#3325`).
+    caller_sp: usize,
+}
+
+std::thread_local! {
+    /// Stack-top anchors pushed around `CompiledKernelModule::run_entry_ex` (`#3325`).
+    static ACTIVE_ENTRY_SP: core::cell::RefCell<Vec<usize>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+    /// Stack pointer recorded at the guest->host boundary (`krt_cap_call_inner`) so
+    /// `scan_live_stacks_for_ranges` scans guest frames without scanning `compact_jit_world`'s own
+    /// host Rust frames (`#3325`).
+    static LAST_CAP_CALL_SP: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+struct EntrySpGuard;
+
+impl EntrySpGuard {
+    #[inline(always)]
+    fn enter(sp: usize) -> Self {
+        ACTIVE_ENTRY_SP.with(|s| s.borrow_mut().push(sp));
+        EntrySpGuard
+    }
+}
+
+impl Drop for EntrySpGuard {
+    fn drop(&mut self) {
+        ACTIVE_ENTRY_SP.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+struct CapCallSpGuard(usize);
+
+impl CapCallSpGuard {
+    #[inline(always)]
+    fn enter(sp: usize) -> Self {
+        let prev = LAST_CAP_CALL_SP.with(|c| c.replace(sp));
+        CapCallSpGuard(prev)
+    }
+}
+
+impl Drop for CapCallSpGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        LAST_CAP_CALL_SP.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(any(unix, windows))]
+extern "C" {
+    fn temen_scan_stack_words(
+        lo: usize,
+        hi: usize,
+        range_los: *const usize,
+        range_his: *const usize,
+        n_ranges: usize,
+        hits: *mut u8,
+    );
+    fn temen_scan_active_stack(
+        lo: usize,
+        hi: usize,
+        range_los: *const usize,
+        range_his: *const usize,
+        n_ranges: usize,
+        hits: *mut u8,
+    );
+}
+
+/// Conservatively scan every live guest stack on this thread (active OS stack, any enclosing
+/// running fibers, and `parked_slices` from parked fibers) for words falling inside any `[lo, hi)`
+/// entry of `ranges`. Returns a `Vec<bool>` of the same length as `ranges` where `true` means at
+/// least one live stack word lies inside that code range (`#3325`).
+#[inline(never)]
+pub fn scan_live_stacks_for_ranges(
+    ranges: &[(usize, usize)],
+    parked_slices: &[&[u8]],
+) -> Vec<bool> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parked_slices;
+        return vec![true; ranges.len()];
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let los: Vec<usize> = ranges.iter().map(|r| r.0).collect();
+        let his: Vec<usize> = ranges.iter().map(|r| r.1).collect();
+        let mut hits = vec![0u8; ranges.len()];
+        let cur_anchor: usize = 0;
+        let cur_sp = (&cur_anchor as *const usize) as usize;
+        let cap_sp = LAST_CAP_CALL_SP.with(|c| c.get());
+        let scan_span = |lo: usize, hi: usize, active: bool, hits: &mut [u8]| {
+            if lo < hi {
+                // SAFETY: caller guarantees `[lo, hi)` is a mapped live/parked stack range on this
+                // quiescent single-threaded domain; both C helpers are `no_sanitize("address")`.
+                unsafe {
+                    if active {
+                        temen_scan_active_stack(
+                            lo,
+                            hi,
+                            los.as_ptr(),
+                            his.as_ptr(),
+                            ranges.len(),
+                            hits.as_mut_ptr(),
+                        );
+                    } else {
+                        temen_scan_stack_words(
+                            lo,
+                            hi,
+                            los.as_ptr(),
+                            his.as_ptr(),
+                            ranges.len(),
+                            hits.as_mut_ptr(),
+                        );
+                    }
+                }
+            }
+        };
+
+        // 1. Scan all parked fiber stacks passed by the runtime.
+        for slice in parked_slices {
+            let lo = slice.as_ptr() as usize;
+            let hi = lo.saturating_add(slice.len());
+            scan_span(lo, hi, false, &mut hits);
+        }
+
+        // 2. Scan active OS stack frames between current/paused SP and outermost entry SP.
+        let os_hi = ACTIVE_ENTRY_SP.with(|s| s.borrow().first().copied());
+        let active_os_lo = if let Some(hi) = os_hi {
+            if cap_sp > cur_sp && cap_sp < hi {
+                cap_sp
+            } else {
+                cur_sp
+            }
+        } else {
+            cur_sp
+        };
+        let (os_lo, os_is_active) = {
+            #[cfg(fiber_rt)]
+            {
+                ACTIVE_FIBERS.with(|s| match s.borrow().first() {
+                    Some(f) => (f.caller_sp, false),
+                    None => (active_os_lo, true),
+                })
+            }
+            #[cfg(not(fiber_rt))]
+            {
+                (active_os_lo, true)
+            }
+        };
+        if let Some(hi) = os_hi {
+            // Bound to a sane 32 MiB OS stack span in case of mismatched stacks.
+            if os_lo < hi && hi - os_lo <= 32 * 1024 * 1024 {
+                scan_span(os_lo, hi, os_is_active, &mut hits);
+            }
+        }
+
+        // 3. Scan any active (running) KernelFiber stacks on this thread.
+        #[cfg(fiber_rt)]
+        {
+            ACTIVE_FIBERS.with(|s| {
+                let frames = s.borrow();
+                for f in frames.iter() {
+                    let (flo, fhi) = f.fiber_stack_range;
+                    if flo < fhi {
+                        let on_this_fiber = cur_sp >= flo && cur_sp < fhi;
+                        let scan_lo = if cap_sp >= flo && cap_sp < fhi && cap_sp > cur_sp {
+                            cap_sp
+                        } else if on_this_fiber {
+                            cur_sp
+                        } else {
+                            flo
+                        };
+                        scan_span(scan_lo, fhi, on_this_fiber, &mut hits);
+                    }
+                }
+            });
+        }
+
+        hits.into_iter().map(|b| b != 0).collect()
+    }
 }
 
 #[cfg(fiber_rt)]
@@ -3540,11 +3735,17 @@ impl KernelFiber {
             ._memory
             .as_ref()
             .map_or((0, 0), |m| m.window.fault_range());
+        let (fs_lo, fs_hi) = fiber.full_extent();
+        let fiber_stack_range = (fs_lo as usize, fs_hi as usize);
+        let caller_anchor: usize = 0;
+        let caller_sp = (&caller_anchor as *const usize) as usize;
         let yield_slot_ptr = &raw mut (*raw).yield_slot;
         ACTIVE_FIBERS.with(|s| {
             s.borrow_mut().push(ActiveFiberFrame {
                 yield_slot: yield_slot_ptr,
                 fiber_fault_range,
+                fiber_stack_range,
+                caller_sp,
             });
         });
         let _active_guard = ActiveGuard;
@@ -4204,6 +4405,8 @@ unsafe fn krt_cap_call_inner(
     res_ptr: *mut i64,
     nresults: usize,
 ) {
+    let cap_sp_anchor: usize = 0;
+    let _cap_sp_guard = CapCallSpGuard::enter((&cap_sp_anchor as *const usize) as usize);
     let ctx = &*vmctx;
     let res = if nresults == 0 {
         &mut []

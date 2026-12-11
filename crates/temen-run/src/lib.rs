@@ -583,7 +583,8 @@ fn canonical_cap_name(import: &str) -> Option<&'static str> {
         | "vm_jit_release"
         | "vm_jit_install"
         | "vm_jit_uninstall"
-        | "vm_jit_unit_info" => "jit",
+        | "vm_jit_unit_info"
+        | "vm_jit_compact" => "jit",
         _ => return None,
     })
 }

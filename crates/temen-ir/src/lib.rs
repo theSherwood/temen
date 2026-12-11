@@ -164,7 +164,8 @@ pub mod cap_id {
     /// op 2 `release(code_handle) -> 0`, op 3 `install(code_handle) -> slot`,
     /// op 4 `uninstall(slot) -> 0`, op 5 `compile_linked(ir, ir_len, sym, sym_len) -> code_handle`,
     /// op 6 `unit_info(ir, ir_len, buf, cap) -> len`,
-    /// op 7 `link_library(code_handle, sym, sym_len) -> code_handle` (`#3273`).
+    /// op 7 `link_library(code_handle, sym, sym_len) -> code_handle` (`#3273`),
+    /// op 8 `compact() -> reclaimed_units` (`#3325`).
     pub const JIT: u32 = 9;
     /// `Budget` — 3-dimension durable budget tree node + D66 lanes (`0`=fuel, `1`=mem, `2`=tasks,
     /// `3`=lanes; `#3187` decision 7, `#3263`):
@@ -214,6 +215,7 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | Instantiator | 2, 3, 4 | `poll`, `detach`, `kill` | child | i32, or `-EBADF` for a spent child |
 /// | Instantiator | 5, 6 | `child_offer`, `grant` | child, export or handle | handle or `-errno` |
 /// | Jit | 3, 4 | `install`, `uninstall` | code handle, or slot | slot or `-errno`, or `0` or `-EINVAL` |
+/// | Jit | 8 | `compact` | | reclaimed unit count |
 /// | Code | 1 | `unbound` | grants ptr and count, buf, cap | name length, `0`, or `-EFAULT` |
 /// | self | 9..=12, 14 | `svc.wait`, `clone_caller`, `reap`, `fuel.remaining`, `pipe` | | i64 |
 /// | self | 13 | `exec_module` | code, grants ptr and count, entry, size_log2 | `-errno` |
@@ -227,6 +229,7 @@ pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'s
         (cap_id::INSTANTIATOR, 2..=4) => Some((&[I32], &[I32])),
         (cap_id::INSTANTIATOR, 5 | 6) => Some((&[I32, I64], &[I32])),
         (cap_id::JIT, 3 | 4) => Some((&[I64], &[I64])),
+        (cap_id::JIT, 8) => Some((&[], &[I64])),
         (cap_id::CODE, 1) => Some((&[I64; 4], &[I64])),
         (
             CAP_SELF_TYPE_ID,
@@ -5893,6 +5896,7 @@ pub fn default_cap_resolver(name: &str) -> Option<ResolvedCap> {
         "vm_jit_install" => (cap_id::JIT, 3),
         "vm_jit_uninstall" => (cap_id::JIT, 4),
         "vm_jit_unit_info" => (cap_id::JIT, 6),
+        "vm_jit_compact" => (cap_id::JIT, 8),
         _ => return None,
     };
     Some(ResolvedCap { type_id, op })
