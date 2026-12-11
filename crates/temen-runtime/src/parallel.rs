@@ -665,6 +665,24 @@ impl ParallelRun {
         &self.runtime.waits
     }
 
+    /// Out-of-band control handle (pause / interrupt / kill / freeze) for the root domain (`#2541`).
+    pub fn domain_ctl(&self) -> temen_kernel::DomainControl {
+        self.root_world.ctl.clone()
+    }
+
+    /// Trigger a live freeze on this [`ParallelRun`] (`#2541`, `#3318`), waking all parked
+    /// carriers and the pump wait loop so the next [`Self::step`] drains to `ParallelStep::Done`
+    /// carrying `RunOutput::snapshot`.
+    pub fn trigger_freeze(&self) {
+        self.root_world.ctl.trigger_freeze();
+        if !self.root_world.trigger_window_freeze() {
+            let _ = self.root_world.trigger_frame_freeze();
+        }
+        if let Some(ref sig) = self.signal {
+            sig.notify();
+        }
+    }
+
     /// §22 dispatch table `table_log2` of the root domain (`0` if no `Jit` grant reserved slots).
     pub fn jit_table_log2(&self) -> u8 {
         self.root_world

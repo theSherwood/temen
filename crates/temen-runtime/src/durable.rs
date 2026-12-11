@@ -15,9 +15,9 @@ use temen_ir::durable_abi::{ShadowArena, REISSUE_IN_REGION_OFF, STATE_NORMAL, ST
 use temen_ir::Module;
 use temen_kernel::{BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, SharedBacking, Trap};
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, DetachedChildSnap,
-    DurableHandleKind, DurableHandleSnap, FiberSnap, PageSnap, RegionSnap, RuntimeArtifact,
-    RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap, TwinSnap,
+    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesSnap,
+    DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap, PageSnap, RegionSnap,
+    RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap, TwinSnap,
 };
 use temen_snapshot::PAGE;
 
@@ -327,6 +327,8 @@ pub fn restore_budget_tree(
 pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotError> {
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
     let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
+    let mut visited: std::collections::HashSet<temen_kernel::DomainId> =
+        std::collections::HashSet::new();
     let mut stack: Vec<Arc<DomainWorld>> = Vec::new();
 
     #[allow(clippy::type_complexity)]
@@ -405,12 +407,25 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
         for c in w.live_child_domains() {
             children_out.push(c);
         }
+        for (_, tw) in w
+            .fork_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if tw.domain.terminal_exit().is_none() {
+                children_out.push(Arc::clone(tw));
+            }
+        }
         Ok(())
     };
 
+    visited.insert(world.domain.id);
     inspect_one(world, &mut regions, &mut pipes, &mut stack)?;
     while let Some(child) = stack.pop() {
-        inspect_one(&child, &mut regions, &mut pipes, &mut stack)?;
+        if visited.insert(child.domain.id) {
+            inspect_one(&child, &mut regions, &mut pipes, &mut stack)?;
+        }
     }
 
     for (reg, cut_refs) in regions.values() {
@@ -432,7 +447,41 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
     Ok(())
 }
 
-/// Capture a quiesced durable [`DomainWorld`] into canonical `FORMAT_VERSION = 56` wire bytes.
+/// Register all cut-internal [`RuntimeSharedRegion`]s referenced by `world` (either from prior
+/// `cut_regions` or live `SharedRegion`/`RegionPost` handles) into the single cut-wide table.
+pub(crate) fn collect_world_regions(
+    world: &DomainWorld,
+    cut_regions: &mut Vec<RegionSnap>,
+    region_id_to_idx: &mut BTreeMap<u64, u32>,
+) {
+    let (prior_regions, _) = world.snapshot_cut_resources();
+    for r in prior_regions {
+        region_id_to_idx.entry(r.id).or_insert_with(|| {
+            let idx = cut_regions.len() as u32;
+            cut_regions.push(r);
+            idx
+        });
+    }
+    let pb = world.powerbox.lock_read();
+    for (_, entry) in pb.caps.live() {
+        match &entry.kind {
+            CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
+                region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                    let idx = cut_regions.len() as u32;
+                    cut_regions.push(RegionSnap {
+                        id: r.region_id(),
+                        bytes: r.snapshot_bytes(),
+                        sealed_write: r.is_write_sealed(),
+                    });
+                    idx
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Capture a quiesced durable [`DomainWorld`] into a canonical [`RuntimeArtifact`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_domain_artifact(
     world: &DomainWorld,
@@ -442,13 +491,14 @@ pub(crate) fn capture_domain_artifact(
     serve_handlers: Vec<ServeHandlerSnap>,
     detached_children: Vec<DetachedChildSnap>,
     twins: Vec<TwinSnap>,
+    context_frames: Vec<ContextFramesSnap>,
+    cut_regions: &mut Vec<RegionSnap>,
+    region_id_to_idx: &mut BTreeMap<u64, u32>,
+    is_root: bool,
 ) -> RuntimeArtifact {
     let shadow = world.domain.shadow_arena();
-    let (mut regions, mut pipes) = world.snapshot_cut_resources();
-    let mut region_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
-    for (idx, r) in regions.iter().enumerate() {
-        region_id_to_idx.insert(r.id, idx as u32);
-    }
+    collect_world_regions(world, cut_regions, region_id_to_idx);
+    let (_, mut pipes) = world.snapshot_cut_resources();
     let mut pipe_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
     for (idx, p) in pipes.iter().enumerate() {
         pipe_id_to_idx.insert(p.id, idx as u32);
@@ -462,7 +512,7 @@ pub(crate) fn capture_domain_artifact(
         .unwrap_or_else(|e| e.into_inner())
         .capture_snapshot_with_remap();
 
-    // Snapshot durable powerbox handles, collecting any live `RuntimeSharedRegion`s & `PipeState`s.
+    // Snapshot durable powerbox handles, indexing into the cut-wide `cut_regions` & per-domain `pipes`.
     let handles: Vec<DurableHandleSnap> = {
         let pb = world.powerbox.lock_read();
         let mut out = Vec::new();
@@ -478,8 +528,8 @@ pub(crate) fn capture_domain_artifact(
                     writable,
                 } => {
                     let ridx = *region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
-                        let idx = regions.len() as u32;
-                        regions.push(RegionSnap {
+                        let idx = cut_regions.len() as u32;
+                        cut_regions.push(RegionSnap {
                             id: r.region_id(),
                             bytes: r.snapshot_bytes(),
                             sealed_write: r.is_write_sealed(),
@@ -497,8 +547,8 @@ pub(crate) fn capture_domain_artifact(
                     let ridx = *region_id_to_idx
                         .entry(region.region_id())
                         .or_insert_with(|| {
-                            let idx = regions.len() as u32;
-                            regions.push(RegionSnap {
+                            let idx = cut_regions.len() as u32;
+                            cut_regions.push(RegionSnap {
                                 id: region.region_id(),
                                 bytes: region.snapshot_bytes(),
                                 sealed_write: region.is_write_sealed(),
@@ -577,7 +627,22 @@ pub(crate) fn capture_domain_artifact(
         }
         None => (0, Vec::new(), 0, 0),
     };
-    let budgets = snapshot_budget_tree(&world.budgets);
+    let budgets = if is_root {
+        snapshot_budget_tree(&world.budgets)
+    } else {
+        Vec::new()
+    };
+    let mut host_caps = if is_root {
+        world.caps.snapshot_host_caps()
+    } else {
+        Vec::new()
+    };
+    host_caps.sort_by(|a, b| a.0.cmp(&b.0));
+    let regions = if is_root {
+        cut_regions.clone()
+    } else {
+        Vec::new()
+    };
     RuntimeArtifact {
         module_digest: world.module_digest.unwrap_or([0u8; 32]),
         reserved_log2,
@@ -598,7 +663,8 @@ pub(crate) fn capture_domain_artifact(
         handles,
         jit_table_log2,
         jit_tables,
-        host_caps: Vec::new(),
+        host_caps,
+        context_frames,
     }
 }
 
@@ -679,6 +745,8 @@ pub(crate) fn account_snapshot_cut(
         art: &RuntimeArtifact,
         depth: usize,
         root_declared_bytes: u64,
+        seen_regions: &mut std::collections::HashSet<u64>,
+        seen_pipes: &mut std::collections::HashSet<u64>,
         acc: &mut CutAccount,
     ) -> Result<(), RuntimeSnapshotError> {
         if depth > temen_snapshot::runtime::MAX_DETACHED_DEPTH {
@@ -721,26 +789,43 @@ pub(crate) fn account_snapshot_cut(
             ))?;
         add_mem(acc, fiber_mem)?;
 
-        // Cut-internal SharedRegions (root depth only).
-        if depth == 0 {
-            for r in &art.regions {
+        // Cut-internal SharedRegions (deduplicated across parent/child/twin by non-zero id).
+        for r in &art.regions {
+            if r.id == 0 || seen_regions.insert(r.id) {
                 add_mem(acc, r.bytes.len() as u64)?;
             }
         }
 
         // Pipes are charged their worst-case FIFO capacity (`p.cap`), never just `buffered.len()`
-        // (`#3160` — prevents a 0-buffered `cap = 4 GiB` pipe from bypassing the memory ceiling).
+        // (`#3160` — prevents a 0-buffered `cap = 4 GiB` pipe from bypassing the memory ceiling),
+        // deduplicated across parent/child/twin by non-zero id.
         for p in &art.pipes {
-            add_mem(acc, u64::from(p.cap))?;
+            if p.id == 0 || seen_pipes.insert(p.id) {
+                add_mem(acc, u64::from(p.cap))?;
+            }
         }
 
         for ch in &art.detached_children {
             if let Some(ref child_art) = ch.artifact {
-                walk(child_art, depth + 1, root_declared_bytes, acc)?;
+                walk(
+                    child_art,
+                    depth + 1,
+                    root_declared_bytes,
+                    seen_regions,
+                    seen_pipes,
+                    acc,
+                )?;
             }
         }
         for tw in &art.twins {
-            walk(&tw.artifact, depth + 1, root_declared_bytes, acc)?;
+            walk(
+                &tw.artifact,
+                depth + 1,
+                root_declared_bytes,
+                seen_regions,
+                seen_pipes,
+                acc,
+            )?;
         }
         Ok(())
     }
@@ -749,7 +834,16 @@ pub(crate) fn account_snapshot_cut(
         min_root_mem: 0,
         min_root_tasks: 0,
     };
-    walk(art, 0, root_declared_bytes, &mut acc)?;
+    let mut seen_regions = std::collections::HashSet::new();
+    let mut seen_pipes = std::collections::HashSet::new();
+    walk(
+        art,
+        0,
+        root_declared_bytes,
+        &mut seen_regions,
+        &mut seen_pipes,
+        &mut acc,
+    )?;
     Ok(acc)
 }
 
@@ -766,6 +860,27 @@ pub fn thaw(
     thaw_with_args(engine, expected_digest, entry_func, &[], artifact, cfg)
 }
 
+fn check_thaw_engine_compat(
+    engine: &Engine,
+    art: &RuntimeArtifact,
+) -> Result<(), RuntimeSnapshotError> {
+    if art.has_frames() {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if matches!(engine, Engine::Cranelift(_)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "FrameSnap thaw onto Cranelift requires Phase 3 (#3319)",
+            ));
+        }
+        return Ok(());
+    }
+    if engine.shadow().is_none() {
+        return Err(RuntimeSnapshotError::Malformed(
+            "cannot thaw durable artifact onto non-durable engine",
+        ));
+    }
+    Ok(())
+}
+
 /// Thaw an already-decoded [`RuntimeArtifact`] onto `engine` without redundant re-encoding.
 pub fn thaw_artifact(
     engine: Engine,
@@ -774,11 +889,7 @@ pub fn thaw_artifact(
     art: RuntimeArtifact,
     cfg: RunConfig,
 ) -> Result<RunOutput, RuntimeSnapshotError> {
-    if engine.shadow().is_none() {
-        return Err(RuntimeSnapshotError::Malformed(
-            "cannot thaw durable artifact onto non-durable engine",
-        ));
-    }
+    check_thaw_engine_compat(&engine, &art)?;
     run_thawed_entry(engine, entry_func, entry_args, art, cfg)
 }
 
@@ -798,10 +909,6 @@ pub fn thaw_with_args(
     {
         return Err(RuntimeSnapshotError::DigestMismatch);
     }
-    if engine.shadow().is_none() {
-        return Err(RuntimeSnapshotError::Malformed(
-            "cannot thaw durable artifact onto non-durable engine",
-        ));
-    }
+    check_thaw_engine_compat(&engine, &art)?;
     run_thawed_entry(engine, entry_func, entry_args, art, cfg)
 }

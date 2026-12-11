@@ -1494,6 +1494,14 @@ impl Runtime {
     }
 
     pub(crate) fn join_process_threads(&self) {
+        self.join_process_threads_inner(true);
+    }
+
+    pub(crate) fn join_process_threads_preserve_fibers(&self) {
+        self.join_process_threads_inner(false);
+    }
+
+    fn join_process_threads_inner(&self, clear_fibers: bool) {
         loop {
             let handles: Vec<_> = {
                 let mut g = self
@@ -1514,7 +1522,9 @@ impl Runtime {
                 if w.join_all_os_threads_nonempty() {
                     joined_any = true;
                 }
-                w.clear_fibers();
+                if clear_fibers {
+                    w.clear_fibers();
+                }
             }
             if !joined_any {
                 break;

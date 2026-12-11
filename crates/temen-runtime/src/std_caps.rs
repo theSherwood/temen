@@ -162,6 +162,37 @@ impl CapHandler for CapRouter {
             .is_some_and(|fb| fb.handles_external_powerbox())
     }
 
+    fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for h in self
+            .by_type_handle
+            .values()
+            .chain(self.by_type.values())
+            .chain(self.fallback.iter())
+        {
+            if seen.insert(Arc::as_ptr(h) as *const () as usize) {
+                out.extend(h.snapshot_host_caps());
+            }
+        }
+        out
+    }
+
+    fn restore_host_caps(&self, caps: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
+        let mut seen = std::collections::HashSet::new();
+        for h in self
+            .by_type_handle
+            .values()
+            .chain(self.by_type.values())
+            .chain(self.fallback.iter())
+        {
+            if seen.insert(Arc::as_ptr(h) as *const () as usize) {
+                h.restore_host_caps(caps)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reexec_on_replay(&self, handle: i32, type_id: u32, op: u32) -> bool {
         self.resolve(type_id, handle)
             .is_some_and(|h| h.reexec_on_replay(handle, type_id, op))
