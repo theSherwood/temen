@@ -34,10 +34,11 @@
 //! | 14 | `stat` | `(path_ptr, path_len, statbuf_ptr, statbuf_cap)` | 0 / `-errno` |
 //! | 15 | `mkdir` | `(path_ptr, path_len, _, _)` | 0 / `-errno` |
 //! | 16 | `rmdir` | `(path_ptr, path_len, _, _)` | 0 / `-errno` |
-//! | 17 | `opendir` | `(path_ptr, path_len, _, _)` | dir handle ≥ 0 / `-errno` |
+//! | 17 | `opendir` | `(path_ptr, path_len, flags, _)` | dir handle ≥ 0 / `-errno` (`flags`: 0 or `OPENDIR_STAT`) |
 //! | 18 | `readdir` | `(dh, name_ptr, name_cap, _)` | name length > 0, `0` = end, `-errno` |
 //! | 19 | `closedir` | `(dh, _, _, _)` | 0 / `-errno` |
 //! | 20 | `replace` | `(path_ptr, path_len, buf_ptr, len)` | 0 / `-errno` |
+//! | 21 | `readdir_stat` | `(dh, buf_ptr, buf_cap, _)` | packed bytes > 0, `0` = end, `-errno` |
 //!
 //! Op 12 (`crash_arm`) exists **only on the `*_crashy` test variants** (see [`FS_CRASH_ARM`]); op 13
 //! (`map_region`, the §4b zero-copy path — see [`FS_MAP_REGION`]) exists **only on [`host_fs_mmap`]**.
@@ -176,9 +177,9 @@ struct HostFsState {
     /// descriptor of the process's it holds (#2306).
     dir: Option<(Dir, Descriptor)>,
     open: Vec<Option<HostOpen>>,
-    /// Snapshots taken by [`FS_OPENDIR`]: `opendirs[dh]` is the remaining child names to yield
+    /// Snapshots taken by [`FS_OPENDIR`]: `opendirs[dh]` is the remaining child entries to yield
     /// (sorted, so a walk is deterministic and matches `mem_fs`).
-    opendirs: Vec<Option<Vec<String>>>,
+    opendirs: Vec<Option<OpenDir>>,
     maps: Vec<HostMapping>,
     /// `Some` only on the `host_fs_crashy` variant (test-only crash injection); `None` on `host_fs`.
     crash: Option<CrashCtl>,
@@ -570,10 +571,58 @@ impl HostFsState {
                 }
             }
             FS_OPENDIR => {
+                let flags = a(2);
+                if flags != 0 && flags != OPENDIR_STAT {
+                    return EINVAL;
+                }
                 let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
+                if flags == OPENDIR_STAT {
+                    let sub_listing = match names_with_stat(dir, &path) {
+                        Ok(l) => l,
+                        Err(e) => return io_errno(&e),
+                    };
+                    if !self.grow_tables(TABLE_ENTRY) {
+                        return ENOSPC;
+                    }
+                    let mut entries: Vec<(String, [u8; STATBUF_LEN])> = Vec::new();
+                    let mut charged = TABLE_ENTRY;
+                    for item in sub_listing {
+                        let refused = match item {
+                            Ok((name, md)) => match name.to_str() {
+                                Some(s) => {
+                                    let cost = TABLE_ENTRY + s.len() as u64 + STATBUF_LEN as u64;
+                                    if !self.grow_tables(cost) {
+                                        ENOSPC
+                                    } else {
+                                        charged += cost;
+                                        entries.push((s.to_string(), host_stat_bytes(&md)));
+                                        continue;
+                                    }
+                                }
+                                None => continue,
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => io_errno(&e),
+                        };
+                        self.shrink_tables(charged);
+                        return refused;
+                    }
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    entries.reverse(); // pop() yields sorted order
+                    let dh = self
+                        .opendirs
+                        .iter()
+                        .position(|s| s.is_none())
+                        .unwrap_or_else(|| {
+                            self.opendirs.push(None);
+                            self.opendirs.len() - 1
+                        });
+                    self.opendirs[dh] = Some(OpenDir::WithStat(entries));
+                    return dh as i64;
+                }
                 let listing = match names(dir, &path) {
                     Ok(names) => names,
                     Err(e) => return io_errno(&e),
@@ -612,12 +661,15 @@ impl HostFsState {
                         self.opendirs.push(None);
                         self.opendirs.len() - 1
                     });
-                self.opendirs[dh] = Some(names);
+                self.opendirs[dh] = Some(OpenDir::Names(names));
                 dh as i64
             }
             FS_READDIR => {
-                let Some(Some(entries)) = self.opendirs.get_mut(a(0) as usize) else {
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize) else {
                     return EBADF;
+                };
+                let OpenDir::Names(entries) = snap else {
+                    return EINVAL;
                 };
                 let Some(name) = entries.pop() else {
                     return 0; // exhausted
@@ -637,12 +689,25 @@ impl HostFsState {
                     EFAULT
                 }
             }
+            FS_READDIR_STAT => {
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize) else {
+                    return EBADF;
+                };
+                let OpenDir::WithStat(entries) = snap else {
+                    return EINVAL;
+                };
+                let (rc, freed) = pack_readdir_stat(entries, mem, a(1), a(2));
+                if freed > 0 {
+                    self.shrink_tables(freed);
+                }
+                rc
+            }
             FS_CLOSEDIR => {
-                let Some(Some(names)) = self.opendirs.get_mut(a(0) as usize).map(Option::take)
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize).map(Option::take)
                 else {
                     return EBADF;
                 };
-                self.shrink_tables(TABLE_ENTRY + listing_cost(&names));
+                self.shrink_tables(TABLE_ENTRY + snap.entries_cost());
                 0
             }
             FS_REPLACE => {
@@ -826,10 +891,47 @@ fn names(
         .read_dir(path)?
         .map(|entry| entry.map(|e| e.file_name())))
 }
+/// The names and lstat metadata of immediate entries in `path` beneath `dir`: opens `path` once
+/// and calls `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` directly on the opened directory handle,
+/// avoiding O(depth * N) path re-walks (#3303).
+#[cfg(not(windows))]
+fn names_with_stat(
+    dir: &Dir,
+    path: &str,
+) -> std::io::Result<
+    impl Iterator<Item = std::io::Result<(std::ffi::OsString, cap_std::fs::Metadata)>>,
+> {
+    let sub = dir.open_dir(path)?;
+    let rd = sub.entries()?;
+    Ok(rd.map(move |entry| {
+        let entry = entry?;
+        let name = entry.file_name();
+        let md = sub.symlink_metadata(&name)?;
+        Ok((name, md))
+    }))
+}
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
 use win::{mkdir, names, rename, rmdir, unlink};
+/// Windows counterpart of [`names_with_stat`]: iterates `win::names` and stats each single
+/// component directly relative to the opened directory handle, preserving #2643 junction safety.
+#[cfg(windows)]
+fn names_with_stat(
+    dir: &Dir,
+    path: &str,
+) -> std::io::Result<
+    impl Iterator<Item = std::io::Result<(std::ffi::OsString, cap_std::fs::Metadata)>>,
+> {
+    let mut listing = win::names(dir, path)?;
+    Ok(std::iter::from_fn(move || {
+        let item = listing.next()?;
+        Some(item.and_then(|name| {
+            let md = listing.dir().symlink_metadata(&name)?;
+            Ok((name, md))
+        }))
+    }))
+}
 
 // #2510 — `replace`'s steps on the target's directory: `unix` acts on descriptors, `win` on
 // handles.
@@ -2365,5 +2467,111 @@ mod tests {
 
         assert_eq!(call(&mut host, h, &mut win, FS_CLOSE, &[fd_b]), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3303 — `FS_OPENDIR(..., OPENDIR_STAT)` + `FS_READDIR_STAT` packs entries and lstat
+    /// metadata in sorted batches matching `FS_STAT` byte-for-byte, reports symlinks as `S_IFLNK`
+    /// without following them, and fails closed on unknown flags or mismatched op/handle modes.
+    #[test]
+    fn host_fs_readdir_stat_batches_and_matches_lstat() {
+        let base = std::env::temp_dir().join(format!("temen-readdir-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.txt"), b"hello").unwrap();
+        std::fs::write(base.join("z.bin"), vec![7u8; 128]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", base.join("link_a")).unwrap();
+
+        let mut host = Host::new();
+        let h = host.grant_cap(&host_fs(base.clone()));
+        let mut win = vec![0u8; 4096];
+        win[0] = b'.';
+
+        // Unknown flags fail closed.
+        assert_eq!(
+            call(&mut host, h, &mut win, FS_OPENDIR, &[0, 1, 99, 0]),
+            EINVAL
+        );
+
+        // Plain opendir rejects FS_READDIR_STAT.
+        let dh0 = call(&mut host, h, &mut win, FS_OPENDIR, &[0, 1, 0, 0]);
+        assert!(dh0 >= 0);
+        assert_eq!(
+            call(&mut host, h, &mut win, FS_READDIR_STAT, &[dh0, 64, 512, 0]),
+            EINVAL
+        );
+        assert_eq!(
+            call(&mut host, h, &mut win, FS_CLOSEDIR, &[dh0, 0, 0, 0]),
+            0
+        );
+
+        // Batched OPENDIR_STAT walk with a small 160-byte buffer forces multiple batches.
+        let dh = call(&mut host, h, &mut win, FS_OPENDIR, &[0, 1, OPENDIR_STAT, 0]);
+        assert!(dh >= 0);
+        assert_eq!(
+            call(&mut host, h, &mut win, FS_READDIR, &[dh, 64, 64, 0]),
+            EINVAL
+        );
+        assert_eq!(
+            call(&mut host, h, &mut win, FS_READDIR_STAT, &[dh, 64, 16, 0]),
+            EINVAL
+        );
+
+        let mut got: Vec<(String, [u8; STATBUF_LEN])> = Vec::new();
+        let mut batches = 0;
+        loop {
+            let n = call(&mut host, h, &mut win, FS_READDIR_STAT, &[dh, 64, 160, 0]);
+            assert!(n >= 0, "rc={n}");
+            if n == 0 {
+                break;
+            }
+            batches += 1;
+            let bytes = &win[64..64 + n as usize];
+            let mut at = 0;
+            while at < bytes.len() {
+                let nlen = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                let mut sb = [0u8; STATBUF_LEN];
+                sb.copy_from_slice(&bytes[at + 4..at + 4 + STATBUF_LEN]);
+                let name =
+                    std::str::from_utf8(&bytes[at + 4 + STATBUF_LEN..at + 4 + STATBUF_LEN + nlen])
+                        .unwrap()
+                        .to_string();
+                got.push((name, sb));
+                at += 4 + STATBUF_LEN + nlen;
+            }
+        }
+        assert!(batches >= 2, "expected multiple batches, got {batches}");
+        assert_eq!(call(&mut host, h, &mut win, FS_CLOSEDIR, &[dh, 0, 0, 0]), 0);
+
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        #[cfg(unix)]
+        assert_eq!(names, vec!["a.txt", "link_a", "sub", "z.bin"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, vec!["a.txt", "sub", "z.bin"]);
+
+        for (name, sb) in &got {
+            win[..name.len()].copy_from_slice(name.as_bytes());
+            assert_eq!(
+                call(
+                    &mut host,
+                    h,
+                    &mut win,
+                    FS_STAT,
+                    &[0, name.len() as i64, 512, STATBUF_LEN as i64],
+                ),
+                0
+            );
+            assert_eq!(
+                sb.as_slice(),
+                &win[512..512 + STATBUF_LEN],
+                "mismatch on {name}"
+            );
+            #[cfg(unix)]
+            if name == "link_a" {
+                let mode = u32::from_le_bytes(sb[..4].try_into().unwrap());
+                assert_eq!(mode & S_IFMT, S_IFLNK, "symlink must not be followed");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

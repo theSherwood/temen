@@ -206,6 +206,13 @@ pub(super) struct Names {
     done: bool,
 }
 
+impl Names {
+    /// The open directory handle this listing reads from, for single-component metadata lookups.
+    pub(super) fn dir(&self) -> &Dir {
+        &self.dir
+    }
+}
+
 impl Iterator for Names {
     type Item = io::Result<OsString>;
 
