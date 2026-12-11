@@ -1704,7 +1704,7 @@ fn parallel_tierup_detached_child_threads_allocate_distinct_context_slots() {
     extern "C" fn f_grow(_id: u32, _len: u64) -> u32 {
         0
     }
-    extern "C" fn f_release(id: u32) {
+    extern "C" fn f_release(id: u32, _dirty_len: u64) {
         table().lock().unwrap().remove(&id);
     }
 
@@ -1991,5 +1991,221 @@ block 0 () {
     assert!(
         !seen_exhaust.lock().unwrap().is_empty(),
         "at least one thread must run emitted on slot 1"
+    );
+}
+
+/// #3017 — synchronous built-in caps (`BUDGET` ops 0..=3, `CLOCK`, `EXIT`, `CODE`/`MODULE`) answer
+/// in dispatch and never park. Verify both inline `call.cap` and bound-import forms are accepted by
+/// `offer_leaf` with `parks = false` on both `CoopPump` and `ParallelRun`, and match the bytecode
+/// interpreter oracle identically (Invariant #9).
+#[test]
+fn leaf_rule_admits_sync_builtins_and_matches_oracle() {
+    // 1. Inline `call.cap` on `BUDGET` (op 1 = read fuel), `CLOCK` (op 0 = now_ns), and `CODE`
+    //    (op 0 = func_count).
+    let inline_src = r#"
+memory 16
+func (i64, i64, i64) -> (i64) {
+block 0 (vb: i64, vc: i64, vm: i64) {
+  vbh = i32.wrap_i64 vb
+  vch = i32.wrap_i64 vc
+  vmh = i32.wrap_i64 vm
+  vfield = i64.const 0
+  vfuel = call.cap 10 1 (i64) -> (i64) vbh (vfield)
+  vnow = call.cap 2 0 () -> (i64) vch ()
+  vnf = call.cap 8 0 () -> (i64) vmh ()
+  va = i64.gt_s vfuel vfield
+  vok1 = i64.extend_i32_u va
+  vb2 = i64.ge_s vnow vfield
+  vok2 = i64.extend_i32_u vb2
+  vsum = i64.add vok1 vok2
+  vres = i64.add vsum vnf
+  return vres
+}
+}
+"#;
+    let helper =
+        parse("memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v = i64.const 1\n  return v\n}\n}\n");
+    let helper_eng = compile_bytecode(&helper).expect("compile helper");
+
+    let m = parse(inline_src);
+    let eng = compile_bytecode(&m).expect("compile inline_src");
+
+    struct SyncClockCap;
+    impl temen_runtime::CapHandler for SyncClockCap {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == temen_ir::cap_id::CLOCK && op == 0 {
+                temen_kernel::CapOutcome::Ready(vec![12345])
+            } else {
+                temen_kernel::CapOutcome::Trap(Trap::CapFault)
+            }
+        }
+    }
+
+    let make_cfg = |eng_mod: temen_runtime::Engine| {
+        let mut cfg = RunConfig {
+            external_region: Some(flat_region(1 << 16)),
+            caps: Arc::new(SyncClockCap),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(temen_kernel::Limits {
+                        fuel: 1_000_000,
+                        ..temen_kernel::Limits::default()
+                    }),
+                },
+                InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: temen_ir::cap_id::CLOCK,
+                        inner_handle: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "code".into(),
+                    kind: GrantKind::Module(eng_mod),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        cfg.limits.fuel = 1_000_000;
+        cfg
+    };
+
+    let h_budget = i64::from(temen_ir::handles::pack(0, 1));
+    let h_clock = i64::from(temen_ir::handles::pack(1, 1));
+    let h_code = i64::from(temen_ir::handles::pack(2, 1));
+    let args = [h_budget, h_clock, h_code];
+
+    // Oracle (no tier-up).
+    let oracle_out = match CoopPump::new(eng.clone(), 0, &args, make_cfg(helper_eng.clone()))
+        .expect("oracle open")
+        .run_clockless()
+    {
+        PumpStep::Done(out) => out,
+        _ => panic!("expected oracle Done"),
+    };
+    assert_eq!(oracle_out.exit, ContextExit::Returned(vec![18]));
+
+    // CoopPump leaf tier: must accept with `parks == false` and match oracle.
+    let coop_seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let cs = Arc::clone(&coop_seen);
+    let tierup = TierUpConfig {
+        root: ProgramEmit::default(),
+        root_fallback: None,
+        leaf: Some(Arc::new(move |o| {
+            cs.lock().unwrap().push(o.parks);
+            true
+        })),
+        modules: None,
+    };
+    let mut pump =
+        CoopPump::new_with_tierup(eng.clone(), 0, &args, make_cfg(helper_eng.clone()), tierup)
+            .expect("coop leaf open");
+    let coop_out = loop {
+        match pump.run_clockless() {
+            PumpStep::TierUp { func, argv, .. } => {
+                let mut io = [0i64; 8];
+                io[..argv.len()].copy_from_slice(&argv);
+                let n = pump.bounce(func, &mut io, None).expect("bounce").unwrap();
+                pump.deliver_tierup(&io[..n]);
+            }
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected coop step"),
+        }
+    };
+    assert_eq!(coop_out.exit, oracle_out.exit);
+    assert_eq!(
+        *coop_seen.lock().unwrap(),
+        vec![false],
+        "inline BUDGET/CLOCK/CODE must be offered as non-parking leaf on CoopPump"
+    );
+
+    // 2. Bound-import form for `BUDGET` (op 1), `CLOCK` (op 0), and `CODE` (op 0).
+    let import_src = r#"
+memory 16
+import 0 "budget_read" (i64) -> (i64)
+import 1 "clock_now" () -> (i64)
+import 2 "code_funcs" () -> (i64)
+func () -> (i64) {
+block 0 () {
+  vfield = i64.const 0
+  vfuel = call.import 0 (vfield)
+  vnow = call.import 1 ()
+  vnf = call.import 2 ()
+  va = i64.gt_s vfuel vfield
+  vok1 = i64.extend_i32_u va
+  vb2 = i64.ge_s vnow vfield
+  vok2 = i64.extend_i32_u vb2
+  vsum = i64.add vok1 vok2
+  vres = i64.add vsum vnf
+  return vres
+}
+}
+"#;
+    let mi = parse(import_src);
+    let eng_i = compile_bytecode(&mi).expect("compile import_src");
+    let make_imp_cfg = || {
+        let mut cfg = make_cfg(helper_eng.clone());
+        cfg.import_slot_rules = vec![
+            Some(temen_runtime::ImportSlotRule::NamedOp {
+                grant_name: "budget".into(),
+                op: 1,
+            }),
+            Some(temen_runtime::ImportSlotRule::NamedOp {
+                grant_name: "clock".into(),
+                op: 0,
+            }),
+            Some(temen_runtime::ImportSlotRule::NamedOp {
+                grant_name: "code".into(),
+                op: 0,
+            }),
+        ];
+        cfg
+    };
+    let par_seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let ps = Arc::clone(&par_seen);
+    let mut par_cfg = make_imp_cfg();
+    par_cfg.parallel_tier = Some(temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: Some(Arc::new(move |o| {
+                ps.lock().unwrap().push(o.parks);
+                true
+            })),
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(|call| match call.target {
+            temen_runtime::EmittedTarget::Region { func, .. } => {
+                let mut io = [0i64; 8];
+                io[..call.argv.len()].copy_from_slice(call.argv);
+                let n = call.bounce(func, &mut io, 0)?;
+                call.results = io[..n].to_vec();
+                Ok(())
+            }
+            _ => Err(Trap::Malformed),
+        }),
+    });
+    let mut prun = temen_runtime::ParallelRun::new(eng_i, 0, &[], par_cfg, false).expect("par");
+    match prun.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, oracle_out.exit);
+        }
+        _ => panic!("expected ParallelStep::Done"),
+    }
+    assert_eq!(
+        *par_seen.lock().unwrap(),
+        vec![false],
+        "bound-import BUDGET/CLOCK/CODE must be offered as non-parking leaf on ParallelRun"
     );
 }

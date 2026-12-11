@@ -163,7 +163,10 @@ pub struct ForeignOps {
     pub copy_within: extern "C" fn(id: u32, dst: u64, src: u64, len: u64),
     pub atomic: extern "C" fn(id: u32, kind: u32, off: u64, width: u32, a: u64, b: u64) -> u64,
     pub grow: extern "C" fn(id: u32, len: u64) -> u32,
-    pub release: extern "C" fn(id: u32),
+    /// Retire foreign memory `id`, reporting the high-water byte extent `dirty_len` the region
+    /// ever made addressable (`[0, dirty_len)`), so the embedder need only zero that prefix when
+    /// recycling the backing (#2651).
+    pub release: extern "C" fn(id: u32, dirty_len: u64),
 }
 
 /// The [`ForeignOps::atomic`] kind for a plain load / store / compare-exchange.
@@ -183,7 +186,7 @@ pub struct Foreign {
 
 impl Drop for Foreign {
     fn drop(&mut self) {
-        (self.ops.release)(self.id)
+        (self.ops.release)(self.id, *self.len.get_mut())
     }
 }
 
@@ -2484,9 +2487,16 @@ mod mock_foreign {
         1
     }
 
+    static LAST_RELEASED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// A released memory's bytes go; its id is not reused.
-    extern "C" fn release(id: u32) {
+    extern "C" fn release(id: u32, dirty_len: u64) {
+        LAST_RELEASED_LEN.store(dirty_len, std::sync::atomic::Ordering::SeqCst);
         MEMS.lock().unwrap()[id as usize] = Vec::new();
+    }
+
+    pub fn last_released_len() -> u64 {
+        LAST_RELEASED_LEN.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether memory `id` is still held.
@@ -2557,7 +2567,8 @@ mod foreign_tests {
         assert_eq!(r.atomic_load(5000, 4), 0xdead_bef0);
     }
 
-    /// The embedder hears that a region is gone as it drops, and only then: its memory can go.
+    /// The embedder hears that a region is gone as it drops, with its high-water `dirty_len`
+    /// (#2651), and only then: its memory can go or be recycled after zeroing `[0, dirty_len)`.
     #[test]
     fn a_foreign_region_releases_its_memory_as_it_drops() {
         let id = mock_foreign::new_mem(4096);
@@ -2566,6 +2577,14 @@ mod foreign_tests {
         assert!(mock_foreign::held(id), "a live region holds its memory");
         drop(r);
         assert!(!mock_foreign::held(id), "the dropped region released it");
+        assert_eq!(mock_foreign::last_released_len(), 4096);
+
+        let id2 = mock_foreign::new_mem(4096);
+        let r2 = Region::foreign(id2, 4096, mock_foreign::OPS);
+        assert!(r2.grow_to(16384));
+        drop(r2);
+        assert!(!mock_foreign::held(id2));
+        assert_eq!(mock_foreign::last_released_len(), 16384);
     }
 }
 

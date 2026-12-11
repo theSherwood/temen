@@ -85,8 +85,15 @@ async function runPage({ noMultiMemory, bench }) {
     foreign_release(a);
     const back = mint(PAGE);
     const reused = back === a && headerOf(held(back)).base === PAGE && windowOf(back).every((b) => b === 0);
+    // #2651: a window larger than SPARE_BYTES still recycles when its reported `dirtyLen` fits
+    // within `SPARE_BYTES`, zeroing only the dirty prefix; a full-window release past `SPARE_BYTES`
+    // is still let go.
     const big = mint(SPARE_BYTES + PAGE);
-    foreign_release(big);
+    windowOf(big).fill(7, 0, PAGE);
+    foreign_release(big, BigInt(PAGE));
+    const bigReused = mint(SPARE_BYTES + PAGE);
+    const dirtyReused = bigReused === big && windowOf(bigReused).subarray(0, PAGE).every((b) => b === 0);
+    foreign_release(bigReused);
     const elsewhere = registerForeign(memory, new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true }));
     foreign_release(elsewhere);
     const burst = Array.from({ length: SPARE_MEMORIES + 2 }, () => mint(PAGE));
@@ -94,7 +101,7 @@ async function runPage({ noMultiMemory, bench }) {
     foreign_release(back);
     ex.temen_dealloc(desc, 64);
     const spares = {
-      reused,
+      reused: reused && dirtyReused,
       bigLetGo: held(big) === undefined,
       elsewhereLetGo: held(elsewhere) === undefined,
       burstKept: burst.filter((id) => held(id) !== undefined).length,

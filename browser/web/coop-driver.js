@@ -182,11 +182,12 @@ export function emittedTier(ex, memory, x) {
   // changed: after a bounce that may have grown the window (below). Every emitted function reloads
   // its `win` local from this global after each call, so the write takes effect immediately.
   const winGlobals = [];
+  let lastMapped = null, lastPs = null, lastWin = null;
   const register = (exports) => {
-    if (exports.mapped) mappedGlobals.push(exports.mapped);
+    if (exports.mapped) { mappedGlobals.push(exports.mapped); lastMapped = null; }
     if (exports.fuel) fuelGlobals.push(exports.fuel);
-    if (exports.pagestate) pagestateGlobals.push(exports.pagestate);
-    if (exports.win) winGlobals.push(exports.win);
+    if (exports.pagestate) { pagestateGlobals.push(exports.pagestate); lastPs = null; }
+    if (exports.win) { winGlobals.push(exports.win); lastWin = null; }
   };
   // #846/#880 — the shared driver table (Model B2): the region emit and every §22 unit
   // `call_indirect` through it, and the host populates its slots from the run's dispatch table (an
@@ -207,11 +208,19 @@ export function emittedTier(ex, memory, x) {
   const spillOff = ex.temen_wasmjit_spill_sp_off();
   const faultOff = ex.temen_wasmjit_fault_off();
   const tlsOff = ex.temen_wasmjit_tls_off();
+  // #1068: cache the DataView over `memory.buffer` (invalidated automatically if non-shared memory
+  // grows and replaces its ArrayBuffer) to avoid 3 DataView allocations on every cross-tier bounce.
+  let dvCache = null;
+  const dvOf = () => {
+    const buf = memory.buffer;
+    if (dvCache === null || dvCache.buffer !== buf) dvCache = new DataView(buf);
+    return dvCache;
+  };
   const loadTls = () => {
-    if (x.tls) new DataView(memory.buffer).setBigInt64(envCell + tlsOff, x.tls(), true);
+    if (x.tls) dvOf().setBigInt64(envCell + tlsOff, x.tls(), true);
   };
   const saveTls = () => {
-    if (x.setTls) x.setTls(new DataView(memory.buffer).getBigInt64(envCell + tlsOff, true));
+    if (x.setTls) x.setTls(dvOf().getBigInt64(envCell + tlsOff, true));
   };
   // #1822 — the code the running emitted frames last passed to `env.trap` before aborting (a memory
   // fault, spent fuel, a spill overflow), handed to the trap deliver so the guest sees that trap. Each
@@ -229,7 +238,10 @@ export function emittedTier(ex, memory, x) {
     : recordTrap;
   const armEnv = () => {
     lastTrap = 0;
-    const dv = new DataView(memory.buffer);
+    lastMapped = null;
+    lastPs = null;
+    lastWin = null;
+    const dv = dvOf();
     dv.setBigInt64(envCell, 1n << 61n, true);
     if (spillBase) {
       dv.setUint32(envCell + spillOff, spillBase, true);
@@ -241,7 +253,7 @@ export function emittedTier(ex, memory, x) {
     saveTls();
     // #1627: a spilling run hands the bounce the words its emitted frames pushed, `[base, cursor)`.
     const spillLen = spillBase
-      ? (new DataView(memory.buffer).getUint32(envCell + spillOff, true) - spillBase) / 8
+      ? (dvOf().getUint32(envCell + spillOff, true) - spillBase) / 8
       : 0;
     return x.callInterp(target, argsPtr, spillLen);
   };
@@ -250,6 +262,9 @@ export function emittedTier(ex, memory, x) {
   // #1009: rebuild the table only when the run's dispatch table changed (a §22 install/uninstall
   // moves its generation) — a card that never installs syncs the table once, not per tier-up.
   let syncedGen = -1;
+  // Shared table is inert when `tsize <= 1 && nfuncs === 0` (local-table child/leaf `windowTier`s):
+  // skip the per-bounce `tableGen()` FFI probe there.
+  const hasSharedTable = tsize > 1 || x.nfuncs() > 0;
   // What a bounce's return fans out to the live instances — and a parked call's (#1896).
   const afterBounce = (rc) => {
     // #1233: the bounce may have been a `Jit.install`/`uninstall` issued from the emitted frame
@@ -258,25 +273,41 @@ export function emittedTier(ex, memory, x) {
     // empty slot. Rebuild synchronously, before the globals fan-out below primes any instance this
     // creates (a word unit is tiny; one over the sync compile budget gets a bounce shim now and its
     // emitted unit at the next event-boundary sync).
-    if (rc === 0 && x.tableGen() !== syncedGen) syncTableSync();
+    if (rc === 0 && hasSharedTable && x.tableGen() !== syncedGen) syncTableSync();
     // #1009 paged: the grow rebuilt the page-state table (in `call_interp`) — fan the fresh coverage
     // to "mapped" and re-point "pagestate"; else the #717 scalar extent (the pump's twin).
-    if (x.paged()) {
-      const cover = x.mapped();
-      for (const g of mappedGlobals) g.value = cover;
-      const ps = Number(x.pagestatePtr());
-      for (const g of pagestateGlobals) g.value = ps;
-    } else {
-      const now = x.mappedNow();
-      for (const g of mappedGlobals) g.value = now;
+    if (mappedGlobals.length || pagestateGlobals.length) {
+      if (x.paged()) {
+        const cover = x.mapped();
+        if (cover !== lastMapped) {
+          for (const g of mappedGlobals) g.value = cover;
+          lastMapped = cover;
+        }
+        const ps = Number(x.pagestatePtr());
+        if (ps !== lastPs) {
+          for (const g of pagestateGlobals) g.value = ps;
+          lastPs = ps;
+        }
+      } else if (mappedGlobals.length) {
+        const now = x.mappedNow();
+        if (now !== lastMapped) {
+          for (const g of mappedGlobals) g.value = now;
+          lastMapped = now;
+        }
+      }
     }
     // #1312: the bounce ran interpreted guest code, which may have `vm_map`-grown the window. In the
     // engine's memory a grow reallocates the backing and can MOVE it, so publish the current base to
     // every live instance — the emitted frame reloads its `win` from this global on return from the
     // bounce. Read it fresh here (never cached): this is the one point in the run where it can change.
     // (A window in a memory of its own grows in place: its base is the header's end, always.)
-    const base = Number(x.winPtr());
-    for (const g of winGlobals) g.value = base;
+    if (winGlobals.length) {
+      const base = Number(x.winPtr());
+      if (base !== lastWin) {
+        for (const g of winGlobals) g.value = base;
+        lastWin = base;
+      }
+    }
     loadTls();
   };
   const callInterp = (target, argsPtr) => {
@@ -296,7 +327,7 @@ export function emittedTier(ex, memory, x) {
   const trapOf = (e) => {
     const code = lastTrap || nativeTrap(e);
     if (code === 8 /* MEMORY_FAULT */) {
-      x.deliverFaultAddr(new DataView(memory.buffer).getBigInt64(envCell + faultOff, true));
+      x.deliverFaultAddr(dvOf().getBigInt64(envCell + faultOff, true));
     }
     return code;
   };
@@ -490,26 +521,38 @@ export function windowTier(ex, memory, windowMemory, x) {
   // they are held. Made again only when one of them is not the one viewed.
   let views = null;
   const viewsFor = (argsPtr, scratch) => {
-    if (views?.argsPtr !== argsPtr || views.scratch !== scratch) {
+    const wb = windowMemory.buffer, eb = memory.buffer;
+    if (views?.argsPtr !== argsPtr || views.scratch !== scratch || views.wb !== wb || views.eb !== eb) {
+      const aligned = (argsPtr & 7) === 0 && (scratch & 7) === 0;
+      const slots = scratchBytes >>> 3;
       views = {
         argsPtr,
         scratch,
+        wb,
+        eb,
         win: span(windowMemory, argsPtr, scratchBytes),
         eng: span(memory, scratch, scratchBytes),
+        win64: aligned ? new BigInt64Array(wb, argsPtr, slots) : null,
+        eng64: aligned ? new BigInt64Array(eb, scratch, slots) : null,
       };
     }
     return views;
   };
-  // #2688: cache (inBytes, outBytes) per bounce target so `windowTier` copies only the live
-  // argument/result slots across the foreign-memory boundary instead of all `scratchBytes`.
+  // #2688/#1068: cache (inBytes, outBytes) per bounce target so `windowTier` copies only the live
+  // argument/result slots across the foreign-memory boundary instead of all `scratchBytes`. Skip
+  // the per-bounce `tableGen()` FFI probe when this tier has no shared table (`setProgram`/`imports`
+  // already invalidate `slotCache`).
+  const hasSharedTable = x.tableLog2 !== undefined && x.tableLog2() > 0;
   const slotCache = new Map();
   let slotGen = -1;
   const bounceBytes = (target) => {
     if (!x.bounceSlots) return [scratchBytes, scratchBytes];
-    const gen = x.tableGen ? x.tableGen() : 0;
-    if (gen !== slotGen) {
-      slotCache.clear();
-      slotGen = gen;
+    if (hasSharedTable && x.tableGen) {
+      const gen = x.tableGen();
+      if (gen !== slotGen) {
+        slotCache.clear();
+        slotGen = gen;
+      }
     }
     let pair = slotCache.get(target);
     if (pair === undefined) {
@@ -524,8 +567,15 @@ export function windowTier(ex, memory, windowMemory, x) {
   };
   let spills = null;
   const spillsFor = (ptr) => {
-    if (spills?.ptr !== ptr) {
-      spills = { ptr, win: span(windowMemory, spillAt, spillBytes), eng: span(memory, ptr, spillBytes) };
+    const wb = windowMemory.buffer, eb = memory.buffer;
+    if (spills?.ptr !== ptr || spills.wb !== wb || spills.eb !== eb) {
+      spills = {
+        ptr,
+        wb,
+        eb,
+        win: span(windowMemory, spillAt, spillBytes),
+        eng: span(memory, ptr, spillBytes),
+      };
     }
     return spills;
   };
@@ -552,13 +602,25 @@ export function windowTier(ex, memory, windowMemory, x) {
       const scratch = x.scratch();
       const v = viewsFor(argsPtr, scratch);
       const [inB, outB] = bounceBytes(target);
-      if (inB) v.eng.set(v.win.subarray(0, inB));
+      if (inB) {
+        if (v.win64) {
+          for (let i = 0, n = inB >>> 3; i < n; i++) v.eng64[i] = v.win64[i];
+        } else {
+          v.eng.set(v.win.subarray(0, inB));
+        }
+      }
       if (spillLen) {
         const sp = spillsFor(Number(x.spillPtr()));
         sp.eng.set(sp.win.subarray(0, spillLen * 8));
       }
       const rc = x.callInterp(target, scratch, spillLen);
-      if (outB) v.win.set(v.eng.subarray(0, outB));
+      if (outB) {
+        if (v.win64) {
+          for (let i = 0, n = outB >>> 3; i < n; i++) v.win64[i] = v.eng64[i];
+        } else {
+          v.win.set(v.eng.subarray(0, outB));
+        }
+      }
       return rc;
     },
     pagestatePtr: pagestateAt,
