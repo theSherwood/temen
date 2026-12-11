@@ -88,7 +88,11 @@ const res = await page.evaluate(async ({ script, bins }) => {
   const stdout = dec(Number(eng.ex.temen_stdout_ptr()), eng.ex.temen_stdout_len());
   eng.ex.temen_dealloc(mp, bytes.length); eng.ex.temen_dealloc(cp, cmdBytes.length);
   eng.ex.temen_dealloc(bp, blob.length);
-  return { status, exit, stdout };
+  // #2376: same GNU bash script on Executor 2 (parallel Web Workers + emitted /bin leaves).
+  const run = par.makeRunner(eng);
+  const pr = await run(bytes, { posix: true, argv: ['bash', '-c', script], bins: blob, tierup: true });
+  const parStdout = par.readParStdout(eng);
+  return { status, exit, stdout, parStdout, parExit: pr.exit ?? 0, parTierups: pr.tierups, parStarted: pr.started };
 }, { script: SCRIPT, bins: BINS });
 
 await browser.close();
@@ -103,5 +107,9 @@ if (res.stdout !== EXPECT) {
   console.error(`stdout mismatch:\n  got:      ${JSON.stringify(res.stdout)}\n  expected: ${JSON.stringify(EXPECT)}`);
   ok = false;
 }
-if (ok) { console.log(`✓ bash card: temen_run_bash produced the expected output (${res.stdout.length}B, status ${res.status})`); process.exit(0); }
+if (res.parExit !== 0 || res.parStdout !== EXPECT) {
+  console.error(`x2 bash mismatch: exit=${res.parExit}\n  got:      ${JSON.stringify(res.parStdout)}\n  expected: ${JSON.stringify(EXPECT)}`);
+  ok = false;
+}
+if (ok) { console.log(`✓ bash card: temen_run_bash & Executor 2 produced identical output (${res.stdout.length}B, status ${res.status}, x2 workers=${res.parStarted}, tierups=${res.parTierups})`); process.exit(0); }
 process.exit(1);

@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**301 exports** in 36 families — 259 referenced from JS, 42 referenced by nothing, 62 behind a `cfg`.
+**303 exports** in 36 families — 261 referenced from JS, 42 referenced by nothing, 64 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -26,7 +26,7 @@
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
 | `onramp` | 36 | 27 | 0 |
-| `par` | 19 | 19 | 16 |
+| `par` | 21 | 21 | 18 |
 | `parse` | 3 | 3 | 0 |
 | `pg` | 6 | 6 | 0 |
 | `prep` | 1 | 1 | 0 |
@@ -308,9 +308,11 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_par_powerbox_io` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_jit_codegen` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_jit_runtime` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_par_powerbox_nim` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_none` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_onramp` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_posix` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_par_powerbox_shell` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_powerbox_warm` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_set_workers` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_stderr_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

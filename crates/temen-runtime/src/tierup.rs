@@ -169,6 +169,7 @@ impl ImageCensus {
                     c.op & 0xFF,
                     temen_ir::self_op::SVC_WAIT
                         | temen_ir::self_op::CLONE_CALLER
+                        | temen_ir::self_op::EXEC_MODULE
                         | temen_ir::self_op::REAP
                 ),
                 _ => true,

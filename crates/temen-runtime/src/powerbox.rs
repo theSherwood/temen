@@ -902,9 +902,7 @@ impl Runtime {
             Engine::Cranelift(_) => return None,
         };
         let m = code.source_module.clone()?;
-        let digest = world
-            .module_digest
-            .unwrap_or_else(|| crate::durable::module_digest(&m));
+        let digest = world.current_module_digest(&m);
         let mut tbl = self
             .parallel_programs
             .lock()
@@ -1261,7 +1259,7 @@ impl Runtime {
     /// OS `std::thread::spawn` on native targets.
     pub(crate) fn spawn_carrier(
         &self,
-        window: Option<u32>,
+        window: Option<crate::SpawnWindow>,
         f: impl FnOnce() + Send + 'static,
     ) -> Result<crate::parallel::CarrierJoinHandle, ()> {
         if let Some(p) = self.parallel_platform.get() {

@@ -22,13 +22,24 @@ use crate::{Engine, RunConfig};
 /// Boxed closure handed to [`ParallelPlatform::spawn`] to execute a carrier thread.
 pub type ThreadStart = Box<dyn FnOnce() + Send + 'static>;
 
+/// Foreign-window hand-off descriptor passed to [`ParallelPlatform::spawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnWindow {
+    /// `Region::Foreign` id of the spawned carrier's window.
+    pub id: u32,
+    /// `true` when transferring a newly minted child window to another domain (the caller drops
+    /// its local handle after handing it off); `false` when spawning a sibling thread within the
+    /// caller's own domain (the caller keeps using the window).
+    pub hand_off: bool,
+}
+
 /// Platform hooks for [`crate::RunMode::Parallel`] on hosts without OS `std::thread` or
 /// `std::time::Instant::now` (e.g. `wasm32 + atomics` Web Workers).
 #[derive(Clone, Copy)]
 pub struct ParallelPlatform {
-    /// Start a carrier thread running `start`. `window` is the child domain's `Region::Foreign` id
-    /// when the thread's window lives in a browser foreign `WebAssembly.Memory`, or `None`.
-    pub spawn: fn(ThreadStart, Option<u32>) -> Result<(), ()>,
+    /// Start a carrier thread running `start`. `window` describes the carrier's `Region::Foreign`
+    /// window when it lives in a browser foreign `WebAssembly.Memory`, or `None`.
+    pub spawn: fn(ThreadStart, Option<SpawnWindow>) -> Result<(), ()>,
     /// Monotonic wall clock in nanoseconds (replaces `std::time::Instant::now()`).
     pub now_ns: fn() -> u64,
 }
@@ -266,6 +277,9 @@ pub struct EmittedCall<'a> {
     pub mapped: u64,
     pub end: &'a AtomicU64,
     pub memory: Option<u32>,
+    /// True when this call enters a whole-process leaf emit (`TierUpConfig::leaf`), false for a
+    /// region emit (`TierUpConfig::root`/`modules`) or §22 unit.
+    pub is_leaf: bool,
     /// Execution context slot within a foreign window's header (`0` for root/single-context,
     /// `1..child_window_contexts` for spawned detached child threads, `#2443`).
     pub context_slot: u32,
@@ -302,6 +316,7 @@ impl<'a> EmittedCall<'a> {
         tls: i64,
         fuel: &'a mut FuelCell,
         paged: bool,
+        is_leaf: bool,
         spill: &'a mut Vec<u64>,
     ) -> Self {
         let img = world.image();
@@ -331,6 +346,7 @@ impl<'a> EmittedCall<'a> {
             mapped,
             end: world.domain.poll_word(),
             memory,
+            is_leaf,
             context_slot,
             results: Vec::new(),
             work: 0,
@@ -542,7 +558,9 @@ impl ParallelRun {
 
         if pump {
             let sig = signal.clone().expect("pump signal");
-            let win_id = root_world.foreign_window_id();
+            let win_id = root_world
+                .foreign_window_id()
+                .map(|id| SpawnWindow { id, hand_off: true });
             let jh = runtime
                 .spawn_carrier(win_id, move || {
                     let out = run_parallel_root(prepared);

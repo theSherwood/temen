@@ -1245,8 +1245,11 @@ block 2 (vpid: i64) {
     assert_eq!(coop_out.exit, ContextExit::Trapped(Trap::Exit(0)));
     assert_eq!(coop_posix.stdout(), b"hi-x2\ndone\n");
 
-    // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf emitter.
+    // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf & module emitters
+    //    with `module_digest` pre-set on root (pinning that `execve` computes a fresh digest and
+    //    assigns a distinct `mod_id` instead of colliding with root `mod_id = 0`, #2376).
     let (mut par_cfg, par_posix) = build_posix_cfg(&parent_m, &child_eng);
+    par_cfg.module_digest = Some(temen_runtime::module_digest(&parent_m));
     let child_wins = Arc::new(AtomicUsize::new(0));
     let cw_cb = Arc::clone(&child_wins);
     let page = temen_mem::host_page_size();
@@ -1259,18 +1262,36 @@ block 2 (vpid: i64) {
     ));
     let leaf_hits = Arc::new(AtomicUsize::new(0));
     let lh_cb = Arc::clone(&leaf_hits);
+    let leaf_mod_ids = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let lm_cb = Arc::clone(&leaf_mod_ids);
     par_cfg.parallel_tier = Some(ParallelTier {
         config: TierUpConfig {
             root_fallback: None,
             root: ProgramEmit::default(),
             leaf: Some(Arc::new(|_| true)),
-            modules: None,
+            modules: Some(Arc::new(|o| {
+                let (_, emit) =
+                    temen_wasm_jit::compile_module_tierup_live(o.image, true, None, true).ok()?;
+                emit.contains(&true).then(|| ProgramEmit {
+                    eligible: emit.into(),
+                    page_checked: false,
+                    hot: temen_runtime::Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
         },
         spill_words: 0,
         run: Arc::new(move |call| {
-            lh_cb.fetch_add(1, Ordering::Relaxed);
+            if call.is_leaf {
+                lh_cb.fetch_add(1, Ordering::Relaxed);
+            }
             match call.target {
-                temen_runtime::EmittedTarget::Region { func, .. } => {
+                temen_runtime::EmittedTarget::Region { module, func } => {
+                    if call.is_leaf {
+                        lm_cb.lock().unwrap().push(module);
+                    }
                     let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
                     io[..call.argv.len()].copy_from_slice(call.argv);
                     let n = call.bounce(func, &mut io, 0)?;
@@ -1304,5 +1325,74 @@ block 2 (vpid: i64) {
     assert!(
         leaf_hits.load(Ordering::Relaxed) >= 1,
         "exec'd POSIX leaf process must tier up on ParallelTier"
+    );
+    let mods = leaf_mod_ids.lock().unwrap();
+    assert!(
+        mods.iter().all(|&id| id != 0),
+        "exec'd POSIX leaf must receive a distinct non-root module id (got {mods:?})"
+    );
+}
+
+/// #2376: the committed `temen-posix` shell (`shell.temen` + `__stage` ring pipeline + `primes` +
+/// `upper`) runs on Executor 2 (`ParallelRun` + `posix_shell_build`) and produces byte-identical
+/// stdout to `posix_shell_exec_with` (Invariant #9).
+#[test]
+fn x2_shell_pipeline_and_external_cmds_match_oracle() {
+    let load_fixture = |name: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{name}.temen"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        temen_encode::decode_module(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e:?}"))
+    };
+    let shell_m = load_fixture("shell");
+    let stage_m = load_fixture("stage_runner");
+    let primes_m = load_fixture("primes");
+    let upper_m = load_fixture("upper");
+    let script = b"echo hello\nprimes 10\necho shout it | upper\necho b > f\necho a >> f\necho b >> f\ncat f | sort | uniq\n";
+    let cmds: Vec<(&str, &temen_ir::Module)> = vec![
+        ("__stage", &stage_m),
+        ("primes", &primes_m),
+        ("upper", &upper_m),
+    ];
+
+    let oracle = temen_browser::posix_shell_exec_with(&shell_m, script, &cmds);
+    assert_eq!(oracle.status, 0, "shell oracle status");
+    let want = b"hello\n2\n3\n5\n7\nSHOUT IT\na\nb\n";
+    assert_eq!(oracle.stdout, want, "shell oracle stdout");
+
+    let mut stage_o = stage_m.clone();
+    let mut primes_o = primes_m.clone();
+    let mut upper_o = upper_m.clone();
+    temen_wasm_jit::outline_cap_calls(&mut stage_o);
+    temen_wasm_jit::outline_cap_calls(&mut primes_o);
+    temen_wasm_jit::outline_cap_calls(&mut upper_o);
+    let par_cmds: Vec<(&str, &temen_ir::Module)> = vec![
+        ("__stage", &stage_o),
+        ("primes", &primes_o),
+        ("upper", &upper_o),
+    ];
+    let (mut par_cfg, par_posix) = temen_browser::posix_shell_build(&shell_m, script, &par_cmds);
+    par_cfg.mode = temen_runtime::RunMode::Parallel;
+    par_cfg.parallel_platform = Some(x2_platform());
+    let page = temen_mem::host_page_size();
+    par_cfg.child_window = Some(Arc::new(move |sz_log2| {
+        temen_mem::Region::owned_zeroed(1u64 << sz_log2, page).map(Arc::new)
+    }));
+    let shell_eng = compile_bytecode(&shell_m).expect("compile shell");
+    let mut run = ParallelRun::new(shell_eng, 0, &[], par_cfg, false).expect("x2 shell open");
+    let out = match run.step() {
+        ParallelStep::Done(out) => *out,
+        _ => panic!("expected ParallelStep::Done for x2 shell"),
+    };
+    assert!(
+        matches!(out.exit, ContextExit::Returned(_) | ContextExit::Exited(0)),
+        "x2 shell exit: {:?}",
+        out.exit
+    );
+    assert_eq!(
+        par_posix.stdout(),
+        oracle.stdout,
+        "x2 shell stdout must match cooperative oracle byte-for-byte"
     );
 }

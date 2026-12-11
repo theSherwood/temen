@@ -275,13 +275,16 @@ try {
     ? ok('whole-program nim compiler card: nimony built + ran a Nim program in-browser')
     : fail(`nimc run: state=${nimc.state} result=${nimc.result} stdout=${nimc.stdout.slice(0, 120)}`);
 
-  // #1005: the compile runs on the snapshot worker's own engine, not the main thread. Confirm the nim
-  // worker was spawned (the offload path was taken, not the main-thread fallback).
-  const nimOffloaded = await page.evaluate(() =>
-    !!(globalThis.__snapshotClient && globalThis.__snapshotClient._workers.has('__nimc__')));
+  // #1005/#2376: the compile runs off the main thread — either on Executor 2's parallel Workers
+  // (`(parallel`) or on the cooperative snapshot worker (`__nimc__`). Confirm one of them ran.
+  const nimOffloaded = await page.evaluate((sel) => {
+    const st = document.querySelector(`${sel} .state`)?.textContent || '';
+    return st.includes('(parallel') ||
+      !!(globalThis.__snapshotClient && globalThis.__snapshotClient._workers.has('__nimc__'));
+  }, card(nimcCard));
   nimOffloaded
-    ? ok('nim compiler card: the compile ran on a Web Worker (page not blocked)')
-    : fail('nimc offload: no nim worker spawned — compile ran on the main thread');
+    ? ok('nim compiler card: the compile ran on Web Worker(s) (page not blocked)')
+    : fail('nimc offload: neither parallel Workers nor __nimc__ worker ran — compile ran on the main thread');
 
   // The real regression guard for #1005: while a compile is in flight the **main thread stays
   // responsive**. Start a re-run without awaiting it, then round-trip a trivial `page.evaluate` through

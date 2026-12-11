@@ -226,7 +226,9 @@ export function makeRunner({ module, memory, ex }) {
 
   // Pack `{ [name]: Uint8Array }` or `[[name, Uint8Array], ...]` into the `[u32 count][u32 nameLen][name][u32 dataLen][data]...`
   // blob wire format expected by `parse_shell_cmds` / `blob_entries` in `browser/src/lib.rs`.
+  // A `Uint8Array` is treated as an already-packed registry blob and passed through verbatim.
   const packBlob = (entries) => {
+    if (entries instanceof Uint8Array) return entries;
     const list = !entries ? [] : Array.isArray(entries) ? entries : Object.entries(entries);
     if (!list.length) return new Uint8Array(0);
     const enc = new TextEncoder();
@@ -246,7 +248,7 @@ export function makeRunner({ module, memory, ex }) {
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, shell = false, nim = null, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
     if ((caps.length || stdinLater || onCap || capModule) && !onramp && !warm) {
       throw new Error('`caps`, `onCap`, `capModule` and `stdinLater` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
@@ -349,6 +351,34 @@ export function makeRunner({ module, memory, ex }) {
         throw new Error('temen_par_powerbox_posix failed (not a valid POSIX module or missing grant)');
       }
     }
+    if (shell) {
+      const sin = stdin || new Uint8Array(0);
+      const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
+      if (sin.length) u8().set(sin, sptr);
+      const binsb = packBlob(bins);
+      const bptr = binsb.length ? ex.temen_par_alloc(binsb.length) : 0;
+      if (binsb.length) u8().set(binsb, bptr);
+      if (ex.temen_par_powerbox_shell(gptr, guestBytes.length, sptr, sin.length, bptr, binsb.length) !== 1) {
+        throw new Error('temen_par_powerbox_shell failed (not a valid shell module)');
+      }
+    }
+    if (nim) {
+      const enc = new TextEncoder();
+      const filesb = packBlob(nim.files);
+      const fptr = filesb.length ? ex.temen_par_alloc(filesb.length) : 0;
+      if (filesb.length) u8().set(filesb, fptr);
+      const argvb = nim.argv instanceof Uint8Array
+        ? nim.argv
+        : enc.encode((nim.argv || []).map((a) => `${a}\0`).join(''));
+      const aptr = argvb.length ? ex.temen_par_alloc(argvb.length) : 0;
+      if (argvb.length) u8().set(argvb, aptr);
+      const cwdb = nim.cwd instanceof Uint8Array ? nim.cwd : enc.encode(nim.cwd || '/');
+      const cptr = cwdb.length ? ex.temen_par_alloc(cwdb.length) : 0;
+      if (cwdb.length) u8().set(cwdb, cptr);
+      if (ex.temen_par_powerbox_nim(nim.token, fptr, filesb.length, aptr, argvb.length, cptr, cwdb.length) !== 1) {
+        throw new Error('temen_par_powerbox_nim failed (invalid toolchain token or build config)');
+      }
+    }
     if (inst) {
       let uptr = 0, ulen = 0;
       if (unit) {
@@ -360,7 +390,7 @@ export function makeRunner({ module, memory, ex }) {
         throw new Error('temen_par_powerbox_inst failed');
       }
     }
-    if (!jit && !jitCodegen && !io && !onramp && !warm && !posix && !inst && !jitRuntime) ex.temen_par_powerbox_none();
+    if (!jit && !jitCodegen && !io && !onramp && !warm && !posix && !shell && !nim && !inst && !jitRuntime) ex.temen_par_powerbox_none();
     // A runtime-compile guest reads its unit blobs from the window: they are staged here, and the run
     // copies them into its own window (`seedLen` bytes from `win`).
     const seedLen = jitBlobs.reduce((n, b) => Math.max(n, b.off + b.bytes.length), 0);

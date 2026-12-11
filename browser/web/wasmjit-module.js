@@ -83,7 +83,7 @@ const installed = new WeakMap();
 // so what the session prints is the program's. When the build fails, nothing is linked and what it
 // printed is nimony's diagnostics. Resolves `{ status, exit, stdout, stderr, built, leaves, resumes }`:
 // `built` is whether this build linked the program, and so ran it.
-export async function nimCompileRun(ex, memory, toolchain, source) {
+function nimPrepare(ex, memory, toolchain, source) {
   const enc = new TextEncoder();
   const text = (p, n) => new TextDecoder().decode(new Uint8Array(memory.buffer, p, n).slice());
   const held = [];
@@ -92,6 +92,9 @@ export async function nimCompileRun(ex, memory, toolchain, source) {
     new Uint8Array(memory.buffer).set(bytes, p);
     held.push([p, bytes.length]);
     return [p, bytes.length];
+  };
+  const freeHeld = () => {
+    for (const [p, n] of held.splice(0)) ex.temen_dealloc(p, n);
   };
   const { cwd } = toolchain;
   // `nimcache/t/<stem>/prog.temen`, `<stem>` nimony's for `prog.nim`, which lands on the stdout
@@ -102,7 +105,10 @@ export async function nimCompileRun(ex, memory, toolchain, source) {
   let seed = [];
   if (inst?.toolchain !== toolchain) {
     const token = Number(ex.temen_nim_toolchain(...put(toolchain.nimony), ...put(toolchain.commands)));
-    if (token < 0) throw new Error(`temen_nim_toolchain: status ${ex.temen_status()}`);
+    if (token < 0) {
+      freeHeld();
+      throw new Error(`temen_nim_toolchain: status ${ex.temen_status()}`);
+    }
     inst = { toolchain, token };
     installed.set(ex, inst);
     seed = toolchain.files;
@@ -112,10 +118,15 @@ export async function nimCompileRun(ex, memory, toolchain, source) {
   ex.temen_nim_remove(...put(program));
   const files = registryBlob([...seed, [`${cwd}/prog.nim`, enc.encode(source)]]);
   const argv = enc.encode(['bin/nimony', 't', '-r', '--novalidate', '--isMain', 'prog.nim'].map((a) => `${a}\0`).join(''));
+  return { enc, text, put, freeHeld, cwd, program, inst, files, argv };
+}
+
+export async function nimCompileRun(ex, memory, toolchain, source) {
+  const { enc, text, put, freeHeld, cwd, program, inst, files, argv } = nimPrepare(ex, memory, toolchain, source);
   const args = [put(files), put(argv), put(enc.encode(cwd))];
   const opened = ex.temen_nim_open(inst.token, ...args.flat(), suspendsLeaves ? 1 : 0);
   // The session holds its own copies of what it was opened with.
-  for (const [p, n] of held.splice(0)) ex.temen_dealloc(p, n);
+  freeHeld();
   if (opened !== 0) {
     // The next build gives the engine the toolchain again.
     installed.delete(ex);
@@ -127,8 +138,41 @@ export async function nimCompileRun(ex, memory, toolchain, source) {
   const stderr = text(Number(ex.temen_stderr_ptr()), ex.temen_stderr_len());
   const exit = ex.temen_exit_code();
   const built = Number(ex.temen_nim_file(...put(program))) >= 0;
-  for (const [p, n] of held.splice(0)) ex.temen_dealloc(p, n);
+  freeHeld();
   return { status, exit, stdout, stderr, built, ...counts };
+}
+
+// #2376 — parallel counterpart of [`nimCompileRun`]: runs the same nimony build + program over
+// Executor 2 (`par.js`'s `run`) so child processes (`nifler2`, `nimsem`, `shoggoth`, `osproc`) and
+// any Nim threads (`rawthreads`, `parfor`) run concurrently across real Web Workers. Shares
+// [`nimPrepare`] (toolchain cache + incremental memfs `#2099`, Invariant #15).
+export async function nimCompileRunParallel(eng, run, toolchain, source, { signal = null } = {}) {
+  const { ex, memory } = eng;
+  const { put, freeHeld, cwd, program, inst, files, argv } = nimPrepare(ex, memory, toolchain, source);
+  freeHeld();
+  let r;
+  try {
+    r = await run(null, { nim: { token: inst.token, files, argv, cwd }, tierup: true, signal });
+  } catch (e) {
+    // A failed or aborted parallel run may not have saved `TOOLCHAIN.dir`; force the next build
+    // to re-seed the toolchain files cleanly.
+    installed.delete(ex);
+    throw e;
+  }
+  const dec = new TextDecoder();
+  const readPar = (lenFn, ptrFn) => {
+    const n = Number(lenFn());
+    if (!n) return '';
+    const p = Number(ptrFn());
+    return dec.decode(new Uint8Array(memory.buffer, p, n).slice());
+  };
+  const stdout = readPar(() => ex.temen_par_stdout_len(), () => ex.temen_par_stdout_ptr());
+  const stderr = readPar(() => ex.temen_par_stderr_len(), () => ex.temen_par_stderr_ptr());
+  const exit = r.exit ?? 0;
+  const status = r.exit !== null && r.exit !== undefined ? 5 : 0;
+  const built = Number(ex.temen_nim_file(...put(program))) >= 0;
+  freeHeld();
+  return { status, exit, stdout, stderr, built, leaves: r.tierups, resumes: 0, started: r.started };
 }
 
 // `temen_coop_open`'s `mode`: offer the root program to run whole on emitted wasm, as a leaf.
