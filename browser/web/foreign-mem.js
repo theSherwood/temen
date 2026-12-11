@@ -64,7 +64,7 @@ export function headerOf(memory) {
 //   of window zeroing costs more than a fresh memory, so a bigger one goes back to the collector, as
 //   one past `SPARE_MEMORIES` does.
 const registries = new WeakMap();
-export const SPARE_MEMORIES = 8, SPARE_BYTES = 2 << 20;
+export const SPARE_MEMORIES = 8, SPARE_BYTES = 32 << 20;
 
 /** This agent's registry for `engineMemory`. */
 function registry(engineMemory) {
@@ -451,16 +451,31 @@ export function foreignImports(engineMemory) {
       const same = (a) => a.every((b, i) => b === d[i]);
       const needBytes = initial * 65536;
       let spare = -1, bestBytes = Infinity;
+      let growSpare = -1, biggestSmall = -1;
       for (let i = reg.spares.length - 1; i >= 0; i--) {
         const r = reg.mems[reg.spares[i]];
+        if (r.maximum !== maximum || !same(r.desc)) continue;
         const len = r.m.buffer.byteLength;
-        if (r.maximum === maximum && same(r.desc) && len >= needBytes && len < bestBytes) {
+        if (len >= needBytes && len < bestBytes) {
           spare = i;
           bestBytes = len;
           if (len === needBytes) break;
+        } else if (len < needBytes && len > biggestSmall) {
+          growSpare = i;
+          biggestSmall = len;
         }
       }
       if (spare >= 0) return reg.spares.splice(spare, 1)[0];
+      if (growSpare >= 0) {
+        const id = reg.spares[growSpare];
+        const r = reg.mems[id];
+        const delta = (needBytes - r.m.buffer.byteLength) >>> 16;
+        try {
+          if (delta > 0) r.m.grow(delta);
+          reg.spares.splice(growSpare, 1);
+          return id;
+        } catch { /* fall through to fresh allocation / drain */ }
+      }
       const alloc = () => {
         const m = new WebAssembly.Memory({ initial, maximum, shared: true });
         new Uint8Array(m.buffer).set(d);

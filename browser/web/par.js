@@ -136,6 +136,7 @@ function poolFor(memory) {
       activeWorkers: 0,
       reapTimer: null,
       broken: false,
+      drainWhenIdle: false,
     };
     pools.set(memory, pool);
   }
@@ -156,6 +157,7 @@ function removeFromAllIdle(w) {
 }
 
 function drainPool(pool) {
+  pool.drainWhenIdle = false;
   if (pool.reapTimer !== null) {
     clearTimeout(pool.reapTimer);
     pool.reapTimer = null;
@@ -172,6 +174,10 @@ function drainPool(pool) {
 
 function scheduleReap(pool) {
   if (pool.activeRuns > 0 || pool.activeWorkers > 0 || pool.idle.length === 0) return;
+  if (pool.drainWhenIdle) {
+    drainPool(pool);
+    return;
+  }
   if (pool.reapTimer !== null) clearTimeout(pool.reapTimer);
   pool.reapTimer = setTimeout(() => {
     pool.reapTimer = null;
@@ -636,14 +642,12 @@ export function makeRunner({ module, memory, ex }) {
       }
       for (const id of held) releaseForeign(memory, id);
       pool.activeRuns = Math.max(0, pool.activeRuns - 1);
-      // #3310: after a large multi-process build (many fork/execve foreign memories), terminate
-      // idle pooled Workers once quiescent so V8 synchronously frees their Isolate Wasm guard
-      // regions instead of letting uncollected garbage starve the next run's `new WebAssembly.Memory`.
-      if (childMems >= 16 && pool.activeRuns === 0 && pool.activeWorkers === 0) {
-        drainPool(pool);
-      } else {
-        scheduleReap(pool);
-      }
+      // #3310: after a multi-process build (many fork/execve foreign memories), terminate idle
+      // pooled Workers as soon as the pool goes quiescent (including when an `x2done` message
+      // arrives one tick after `root`'s `exit`/`done`) so V8 synchronously frees their Isolate
+      // Wasm guard regions instead of starving the next run's `new WebAssembly.Memory`.
+      if (childMems >= 4) pool.drainWhenIdle = true;
+      scheduleReap(pool);
     }
   };
   // The run, which resolves as above, with `feed(bytes)` and `end()` for a run fed later.

@@ -923,29 +923,30 @@ mod tests {
     #[test]
     fn page_image_dirty_tracking_matches_full_capture_and_restore() {
         let page = host_page_size();
+        let gran = temen_mem::host_region_granularity().max(page);
         let guard = temen_ir::module_null_guard();
-        let base_off = guard.max(page * 2);
+        let base_off = guard.max(gran);
 
         for growable in [false, true] {
-            let tracked = make_mem(18, 20, growable);
-            let oracle = make_mem(18, 20, growable);
+            let tracked = make_mem(19, 20, growable);
+            let oracle = make_mem(19, 20, growable);
             assert!(tracked.enable_dirty_tracking());
             assert!(!oracle.is_dirty_tracking_enabled());
 
-            // SharedRegion alias on a high host page (independent regions so restores stay isolated).
-            let zeros = vec![0u8; (page * 2) as usize];
+            // SharedRegion alias on a granularity-aligned offset (4 KiB Linux, 16 KiB macOS, 64 KiB Windows).
+            let zeros = vec![0u8; gran as usize];
             let reg_t =
                 RuntimeSharedRegion::from_bytes(&zeros, 101, temen_kernel::MemSpaceId(101), false)
                     .expect("region tracked");
             let reg_o =
                 RuntimeSharedRegion::from_bytes(&zeros, 101, temen_kernel::MemSpaceId(101), false)
                     .expect("region oracle");
-            let alias_off = base_off + page * 6;
+            let alias_off = base_off + gran * 2;
             tracked
                 .map_region(
                     alias_off,
                     0,
-                    page,
+                    gran,
                     true,
                     Arc::clone(&reg_t) as Arc<dyn SharedBacking>,
                 )
@@ -954,7 +955,7 @@ mod tests {
                 .map_region(
                     alias_off,
                     0,
-                    page,
+                    gran,
                     true,
                     Arc::clone(&reg_o) as Arc<dyn SharedBacking>,
                 )
@@ -972,8 +973,8 @@ mod tests {
                     let op = xs(&mut seed) % 8;
                     let rel = base_off + (xs(&mut seed) % (mapped - base_off - 64));
                     let rel_aligned = rel & !7;
-                    // Skip the aliased page for raw region ops (tested via write_bytes below).
-                    if rel_aligned >= alias_off && rel_aligned < alias_off + page {
+                    // Skip the aliased region for raw region ops (tested via write_bytes below).
+                    if rel_aligned >= alias_off && rel_aligned < alias_off + gran {
                         continue;
                     }
                     let val = xs(&mut seed);
@@ -999,7 +1000,7 @@ mod tests {
                         }
                         4 => {
                             let dst = base_off + ((xs(&mut seed) % (mapped - base_off - 64)) & !7);
-                            if dst < alias_off || dst >= alias_off + page {
+                            if dst < alias_off || dst >= alias_off + gran {
                                 tracked.region().copy_within(dst, rel_aligned, 16);
                                 oracle.region().copy_within(dst, rel_aligned, 16);
                             }
@@ -1148,18 +1149,19 @@ mod tests {
     #[test]
     fn moment_captures_and_restores_shared_region_aliases() {
         let page = host_page_size();
+        let gran = temen_mem::host_region_granularity().max(page);
         let guard = temen_ir::module_null_guard();
-        let anon_off = guard.max(page * 2);
-        let alias_off = anon_off + page * 2;
+        let anon_off = guard.max(gran);
+        let alias_off = anon_off + gran;
 
-        let mem = make_mem(18, 20, false);
-        let zeros = vec![0u8; (page * 2) as usize];
+        let mem = make_mem(19, 20, false);
+        let zeros = vec![0u8; gran as usize];
         let reg = RuntimeSharedRegion::from_bytes(&zeros, 77, temen_kernel::MemSpaceId(77), false)
             .expect("region");
         mem.map_region(
             alias_off,
             0,
-            page,
+            gran,
             true,
             Arc::clone(&reg) as Arc<dyn SharedBacking>,
         )
