@@ -205,11 +205,11 @@ pub fn dead_func_elim(m: &Module) -> Module {
         .collect();
 
     Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        data_ptrs: m.data_ptrs.clone(),
+        data_funcrefs: m.data_funcrefs.clone(),
         // None: a module whose data holds a function index bails above.
         data_funcref_slots: Vec::new(),
-        tls: Vec::new(),
+        tls: m.tls.clone(),
         funcs,
         memory: m.memory,
         data: m.data.clone(),
@@ -732,10 +732,10 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
         return m.clone();
     }
     Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        data_ptrs: m.data_ptrs.clone(),
+        data_funcrefs: m.data_funcrefs.clone(),
         data_funcref_slots: m.data_funcref_slots.clone(),
-        tls: Vec::new(),
+        tls: m.tls.clone(),
         funcs,
         memory: m.memory,
         data: m.data.clone(),
@@ -1054,10 +1054,10 @@ pub fn const_prop(m: &Module) -> Module {
         return m.clone();
     }
     Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        data_ptrs: m.data_ptrs.clone(),
+        data_funcrefs: m.data_funcrefs.clone(),
         data_funcref_slots: m.data_funcref_slots.clone(),
-        tls: Vec::new(),
+        tls: m.tls.clone(),
         funcs,
         memory: m.memory,
         data: m.data.clone(),
@@ -1181,10 +1181,10 @@ pub fn devirtualize(m: &Module) -> Module {
         return m.clone();
     }
     Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
+        data_ptrs: m.data_ptrs.clone(),
+        data_funcrefs: m.data_funcrefs.clone(),
         data_funcref_slots: m.data_funcref_slots.clone(),
-        tls: Vec::new(),
+        tls: m.tls.clone(),
         funcs,
         memory: m.memory,
         data: m.data.clone(),

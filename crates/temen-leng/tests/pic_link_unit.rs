@@ -435,3 +435,53 @@ block 0 (v0: i64) {
         assert_eq!(exit_values(&cr_out.exit), Some(&[94i64][..]));
     }
 }
+
+#[test]
+fn nim_pic_unit_preserves_static_data_pointers_across_optimize_linked() {
+    // Regression: `temen_opt::optimize_linked` previously cleared `data_ptrs`, `data_funcrefs`,
+    // and `tls`, zeroing static pointer tables (such as Nim string/array const pointers) in
+    // Stage 4 PIC units emitted by `link_nim_pic_unit`.
+    let mut mod_a = temen_text::parse_module(
+        r#"
+memory 18
+data 65536 "\x00\x00\x00\x00\x00\x00\x00\x00"
+data 65544 "\x2a\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "read_via_ptr" 0
+
+func () -> (i64) {
+block 0 () {
+  v0 = data.self 65536
+  v1 = i64.load v0
+  v2 = i64.load v1
+  return v2
+  }
+}
+"#,
+    )
+    .expect("parse mod_a");
+    mod_a.data_ptrs.push(temen_ir::DataPtr {
+        at: 65536,
+        tls: false,
+        target: temen_ir::DataPtrTarget::SelfOff(65544),
+    });
+    let merged = temen_ir::link_pic_unit(&[unit_from_module(mod_a)]).expect("link_pic_unit");
+    let optimized = temen_opt::optimize_linked(&merged.module, temen_opt::LinkOpt::Default);
+    assert!(
+        !optimized.data_ptrs.is_empty(),
+        "optimize_linked must retain PIC data_ptrs"
+    );
+    let opt_unit = unit_from_module(optimized);
+
+    let bc_lib = compile_library_bytecode(&opt_unit).expect("bc compile");
+    let bc_prog = link_libraries(&[bc_lib], Some("read_via_ptr")).expect("bc link");
+    let bc_out = run_linked(&bc_prog, &[], RunConfig::default());
+    assert_eq!(exit_values(&bc_out.exit), Some(&[42i64][..]));
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let cr_lib = compile_library_cranelift(&opt_unit).expect("cr compile");
+        let cr_prog = link_libraries(&[cr_lib], Some("read_via_ptr")).expect("cr link");
+        let cr_out = run_linked(&cr_prog, &[], RunConfig::default());
+        assert_eq!(exit_values(&cr_out.exit), Some(&[42i64][..]));
+    }
+}
