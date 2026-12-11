@@ -104,6 +104,17 @@ pub const FS_CLOSEDIR: u32 = 19;
 ///   the new.
 /// - `mem_fs` swaps the file's bytes in one step. It has no host protection to keep, nor links.
 pub const FS_REPLACE: u32 = 20;
+/// `FS_OPENDIR` flag (in its 3rd argument): also snapshot each entry's 72-byte [`StatBuf`]
+/// (lstat semantics) so the guest can read entries and metadata in batches with
+/// [`FS_READDIR_STAT`] (#3303).
+pub const OPENDIR_STAT: i64 = 1;
+/// `readdir_stat(dh, buf_ptr, buf_cap)` — pack as many `(name, StatBuf)` records from a dir
+/// handle opened with [`OPENDIR_STAT`] as fit into `[buf_ptr, buf_ptr + buf_cap)`. Each record
+/// is `[name_len: u32 LE][statbuf: [u8; STATBUF_LEN]][name: [u8; name_len]]`. Returns bytes
+/// written, `0` when exhausted, `-EINVAL` if `dh` was opened without `OPENDIR_STAT` or if
+/// `buf_cap` cannot hold the next entry (leaving the walk intact), `-EBADF` on a bad handle,
+/// `-EFAULT` on an unmapped buffer (#3303).
+pub const FS_READDIR_STAT: u32 = 21;
 /// The prefix of a [`FS_REPLACE`] temporary file's name.
 pub const REPLACE_TEMP: &str = ".temen-replace-";
 
@@ -205,6 +216,81 @@ const ENTRY: u64 = TABLE_ENTRY;
 /// #2306 — what `names` cost the host as a table entry each ([`ENTRY`]).
 fn names_cost(names: &[String]) -> u64 {
     names.iter().map(|n| ENTRY + n.len() as u64).sum()
+}
+
+/// Snapshot held for an open directory handle (`FS_OPENDIR`, #3303). Shared by `mem_fs` and
+/// `host_fs` so budget accounting and batched packing stay identical across both backends.
+pub enum OpenDir {
+    /// Names only (`flags == 0`), stored in reverse sorted order so `pop()` yields ascending order.
+    Names(Vec<String>),
+    /// Names paired with 72-byte `StatBuf`s (`flags == OPENDIR_STAT`), stored in reverse sorted
+    /// order so `pop()` yields ascending order.
+    WithStat(Vec<(String, [u8; STATBUF_LEN])>),
+}
+
+impl OpenDir {
+    /// Host table budget cost for the entries remaining in this snapshot (excluding the slot).
+    pub fn entries_cost(&self) -> u64 {
+        match self {
+            OpenDir::Names(names) => names_cost(names),
+            OpenDir::WithStat(entries) => entries
+                .iter()
+                .map(|(n, _)| ENTRY + n.len() as u64 + STATBUF_LEN as u64)
+                .sum(),
+        }
+    }
+}
+
+/// Packs as many `(name, statbuf)` records from `entries` (popping from the back) as fit into
+/// `cap` bytes of guest memory at `ptr`, writing `[name_len: u32 LE][statbuf: 72 B][name bytes]`.
+/// Caps the per-call host scratch buffer at [`COPY_CHUNK`] (#2306) and restores popped entries on
+/// `EFAULT`. Returns `(bytes_written_or_neg_errno, table_bytes_freed)` (#3303).
+pub fn pack_readdir_stat(
+    entries: &mut Vec<(String, [u8; STATBUF_LEN])>,
+    mem: Option<&dyn GuestMem>,
+    ptr: i64,
+    cap: i64,
+) -> (i64, u64) {
+    if ptr < 0 || cap < 0 {
+        return (EINVAL, 0);
+    }
+    let Some(m) = mem else {
+        return (EFAULT, 0);
+    };
+    let Some((next_name, _)) = entries.last() else {
+        return (0, 0);
+    };
+    let first_need = 4usize
+        .saturating_add(STATBUF_LEN)
+        .saturating_add(next_name.len());
+    if (cap as usize) < first_need {
+        return (EINVAL, 0);
+    }
+    let cap = (cap as usize).min(COPY_CHUNK);
+    let mut out = Vec::with_capacity(cap.min(4096));
+    let mut popped: Vec<(String, [u8; STATBUF_LEN])> = Vec::new();
+    while let Some((name, _)) = entries.last() {
+        let need = 4 + STATBUF_LEN + name.len();
+        if out.len() + need > cap {
+            break;
+        }
+        let (name, stat) = entries.pop().unwrap();
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&stat);
+        out.extend_from_slice(name.as_bytes());
+        popped.push((name, stat));
+    }
+    if write_slice(m, ptr as u64, &out).is_none() {
+        for e in popped.into_iter().rev() {
+            entries.push(e);
+        }
+        return (EFAULT, 0);
+    }
+    let freed: u64 = popped
+        .iter()
+        .map(|(n, _)| ENTRY + n.len() as u64 + STATBUF_LEN as u64)
+        .sum();
+    (out.len() as i64, freed)
 }
 
 /// The length of a copy between a file and a guest buffer that is made a piece at a time, so a
@@ -310,8 +396,8 @@ struct MemFsState {
     /// writing files still walk correctly; `dirs` records the empty ones a walk would otherwise miss.
     dirs: std::collections::BTreeSet<String>,
     open: Vec<Option<MemOpen>>,
-    /// Snapshots taken by [`FS_OPENDIR`]: `opendirs[dh]` is the remaining child names to yield.
-    opendirs: Vec<Option<Vec<String>>>,
+    /// Snapshots taken by [`FS_OPENDIR`]: `opendirs[dh]` is the remaining child entries to yield.
+    opendirs: Vec<Option<OpenDir>>,
     maps: Vec<MemMapping>,
     /// `Some` only on the `mem_fs_crashy` variant (test-only crash injection); `None` on `mem_fs`.
     crash: Option<CrashCtl>,
@@ -338,6 +424,34 @@ impl MemFsState {
             self.files.keys().any(|k| k.starts_with(&prefix))
                 || self.dirs.iter().any(|d| d.starts_with(&prefix))
         }
+    }
+    /// 72-byte [`StatBuf`] for normalized `key`, or `None` if `key` does not exist.
+    fn stat_of(&self, key: &str) -> Option<[u8; STATBUF_LEN]> {
+        // A file name wins over a same-named implicit dir prefix (there can't be both).
+        let (mode, size) = if let Some(data) = self.files.get(key) {
+            let len = data.lock().unwrap_or_else(|e| e.into_inner()).len() as i64;
+            (S_IFREG | 0o644, len)
+        } else if self.is_dir(key) {
+            // Owner-only (0700), the natural mode for a hermetic in-memory store — and the mode
+            // Postgres' `checkDataDir` demands of its data directory (0700 or 0750).
+            (S_IFDIR | 0o700, 0)
+        } else {
+            return None;
+        };
+        // A stable synthetic identity: mtime 0, one link, a hash-free ino of 0.
+        Some(stat_bytes(
+            mode,
+            1,
+            size,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4096,
+            (size + 511) / 512,
+        ))
     }
     /// Immediate child names of directory `key` (normalized), deduplicated, sorted for determinism.
     fn children_of(&self, key: &str) -> Vec<String> {
@@ -416,7 +530,7 @@ impl MemFsState {
                 .opendirs
                 .iter()
                 .flatten()
-                .map(|names| ENTRY + names_cost(names))
+                .map(|dir| ENTRY + dir.entries_cost())
                 .sum::<u64>()
     }
 
@@ -535,11 +649,19 @@ impl MemFsState {
         for d in &self.opendirs {
             match d {
                 None => out.push(0),
-                Some(names) => {
+                Some(OpenDir::Names(names)) => {
                     out.push(1);
                     put_u32(&mut out, names.len());
                     for n in names {
                         put_str(&mut out, n);
+                    }
+                }
+                Some(OpenDir::WithStat(entries)) => {
+                    out.push(2);
+                    put_u32(&mut out, entries.len());
+                    for (n, stat) in entries {
+                        put_str(&mut out, n);
+                        out.extend_from_slice(stat);
                     }
                 }
             }
@@ -629,7 +751,17 @@ impl MemFsState {
                     for _ in 0..r.u32()? {
                         names.push(r.str()?);
                     }
-                    Some(names)
+                    Some(OpenDir::Names(names))
+                }
+                2 => {
+                    let mut entries = Vec::new();
+                    for _ in 0..r.u32()? {
+                        let name = r.str()?;
+                        let mut stat = [0u8; STATBUF_LEN];
+                        stat.copy_from_slice(r.take(STATBUF_LEN)?);
+                        entries.push((name, stat));
+                    }
+                    Some(OpenDir::WithStat(entries))
                 }
                 _ => return Err("memfs state: bad opendir-slot tag".into()),
             });
@@ -1028,22 +1160,9 @@ impl MemFsState {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
-                // A file name wins over a same-named implicit dir prefix (there can't be both).
-                let (mode, size) = if let Some(d) = self.files.get(&key) {
-                    let len = d.lock().unwrap_or_else(|e| e.into_inner()).len() as i64;
-                    (S_IFREG | 0o644, len)
-                } else if self.is_dir(&key) {
-                    // Owner-only (0700), the natural mode for a hermetic in-memory store — and the mode
-                    // Postgres' `checkDataDir` demands of its data directory (0700 or 0750; a
-                    // world/group-readable data dir is a fatal error). Differential stat tests compare
-                    // only `S_IFMT`, so the perm bits are free to model an owner-private fs.
-                    (S_IFDIR | 0o700, 0)
-                } else {
+                let Some(buf) = self.stat_of(&key) else {
                     return ENOENT;
                 };
-                // A stable synthetic identity: mtime 0, one link, a hash-free ino of 0 (Postgres uses
-                // st_ino/st_dev only for cross-file identity, which a fresh per-run store never needs).
-                let buf = stat_bytes(mode, 1, size, 0, 0, 0, 0, 0, 0, 4096, (size + 511) / 512);
                 if a(2) < 0 || a(3) < STATBUF_LEN as i64 {
                     return EINVAL;
                 }
@@ -1091,6 +1210,10 @@ impl MemFsState {
                 0
             }
             FS_OPENDIR => {
+                let flags = a(2);
+                if flags != 0 && flags != OPENDIR_STAT {
+                    return EINVAL;
+                }
                 let key = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
@@ -1103,8 +1226,25 @@ impl MemFsState {
                 }
                 let mut kids = self.children_of(&key);
                 kids.reverse(); // pop() yields them in sorted order
-                                // #2306 — the snapshot is the guest's until it closes it: an entry, and one per name.
-                if !self.grow_tables(ENTRY + names_cost(&kids)) {
+                let snap = if flags == OPENDIR_STAT {
+                    let entries: Vec<(String, [u8; STATBUF_LEN])> = kids
+                        .into_iter()
+                        .filter_map(|name| {
+                            let child = if key.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{key}/{name}")
+                            };
+                            let stat = self.stat_of(&child)?;
+                            Some((name, stat))
+                        })
+                        .collect();
+                    OpenDir::WithStat(entries)
+                } else {
+                    OpenDir::Names(kids)
+                };
+                // #2306 — the snapshot is the guest's until it closes it: an entry, and one per item.
+                if !self.grow_tables(ENTRY + snap.entries_cost()) {
                     return ENOSPC;
                 }
                 let dh = self
@@ -1115,12 +1255,15 @@ impl MemFsState {
                         self.opendirs.push(None);
                         self.opendirs.len() - 1
                     });
-                self.opendirs[dh] = Some(kids);
+                self.opendirs[dh] = Some(snap);
                 dh as i64
             }
             FS_READDIR => {
-                let Some(Some(entries)) = self.opendirs.get_mut(a(0) as usize) else {
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize) else {
                     return EBADF;
+                };
+                let OpenDir::Names(entries) = snap else {
+                    return EINVAL;
                 };
                 let Some(name) = entries.pop() else {
                     return 0; // exhausted
@@ -1140,12 +1283,25 @@ impl MemFsState {
                     EFAULT
                 }
             }
+            FS_READDIR_STAT => {
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize) else {
+                    return EBADF;
+                };
+                let OpenDir::WithStat(entries) = snap else {
+                    return EINVAL;
+                };
+                let (rc, freed) = pack_readdir_stat(entries, mem, a(1), a(2));
+                if freed > 0 {
+                    self.shrink_tables(freed);
+                }
+                rc
+            }
             FS_CLOSEDIR => {
-                let Some(Some(names)) = self.opendirs.get_mut(a(0) as usize).map(Option::take)
+                let Some(Some(snap)) = self.opendirs.get_mut(a(0) as usize).map(Option::take)
                 else {
                     return EBADF;
                 };
-                self.shrink_tables(ENTRY + names_cost(&names));
+                self.shrink_tables(ENTRY + snap.entries_cost());
                 0
             }
             FS_REPLACE => {
@@ -1846,5 +2002,96 @@ mod tests {
                 "phase B sees phase A's write across the domain boundary"
             );
         });
+    }
+
+    #[test]
+    fn readdir_stat_batches_matches_stat_and_survives_freeze_thaw() {
+        let handle = MemFsHandle::seeded(
+            &[
+                ("a.txt".into(), b"hello".to_vec()),
+                ("sub/nested".into(), b"xyz".to_vec()),
+                ("z.bin".into(), vec![0u8; 42]),
+            ],
+            &["empty_dir".into()],
+        );
+        let fs = handle.cap_handler();
+        let mem = SliceGuestMem::new(4096);
+        mem.with_bytes_mut(|b| b[0] = b'.');
+
+        // Unknown flags fail closed with -EINVAL.
+        assert_eq!(call_cap(&fs, FS_OPENDIR, &[0, 1, 2], &mem), EINVAL);
+
+        // Plain opendir rejects FS_READDIR_STAT.
+        let dh_plain = call_cap(&fs, FS_OPENDIR, &[0, 1, 0], &mem);
+        assert!(dh_plain >= 0);
+        assert_eq!(
+            call_cap(&fs, FS_READDIR_STAT, &[dh_plain, 64, 512], &mem),
+            EINVAL
+        );
+        assert_eq!(call_cap(&fs, FS_CLOSEDIR, &[dh_plain], &mem), 0);
+
+        // OPENDIR_STAT rejects FS_READDIR.
+        let dh = call_cap(&fs, FS_OPENDIR, &[0, 1, OPENDIR_STAT], &mem);
+        assert!(dh >= 0);
+        assert_eq!(call_cap(&fs, FS_READDIR, &[dh, 64, 64], &mem), EINVAL);
+
+        // Buffer too small for the next single entry returns -EINVAL without consuming it.
+        assert_eq!(call_cap(&fs, FS_READDIR_STAT, &[dh, 64, 16], &mem), EINVAL);
+
+        // Read one entry with a tight buffer, then freeze/thaw mid-walk and finish reading.
+        let n1 = call_cap(&fs, FS_READDIR_STAT, &[dh, 64, 85], &mem);
+        assert!(n1 > 0);
+        let mut parsed: Vec<(String, [u8; STATBUF_LEN])> = Vec::new();
+        let parse_into = |bytes: &[u8], out: &mut Vec<(String, [u8; STATBUF_LEN])>| {
+            let mut at = 0;
+            while at < bytes.len() {
+                let nlen = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                let mut sb = [0u8; STATBUF_LEN];
+                sb.copy_from_slice(&bytes[at + 4..at + 4 + STATBUF_LEN]);
+                let name =
+                    std::str::from_utf8(&bytes[at + 4 + STATBUF_LEN..at + 4 + STATBUF_LEN + nlen])
+                        .unwrap()
+                        .to_string();
+                out.push((name, sb));
+                at += 4 + STATBUF_LEN + nlen;
+            }
+        };
+        mem.with_bytes(|b| parse_into(&b[64..64 + n1 as usize], &mut parsed));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "a.txt");
+
+        // Snapshot + restore mid-walk must preserve remaining WithStat entries identically.
+        let snap = handle.capture_state();
+        let restored = MemFsHandle::new(false);
+        restored
+            .restore_state(&snap)
+            .expect("restore OpenDir::WithStat");
+        let fs2 = restored.cap_handler();
+
+        loop {
+            let n = call_cap(&fs2, FS_READDIR_STAT, &[dh, 64, 1024], &mem);
+            assert!(n >= 0, "rc={n}");
+            if n == 0 {
+                break;
+            }
+            mem.with_bytes(|b| parse_into(&b[64..64 + n as usize], &mut parsed));
+        }
+        assert_eq!(call_cap(&fs2, FS_CLOSEDIR, &[dh], &mem), 0);
+
+        let names: Vec<&str> = parsed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "empty_dir", "sub", "z.bin"]);
+        for (name, sb) in &parsed {
+            mem.with_bytes_mut(|b| b[..name.len()].copy_from_slice(name.as_bytes()));
+            assert_eq!(
+                call_cap(
+                    &fs2,
+                    FS_STAT,
+                    &[0, name.len() as i64, 256, STATBUF_LEN as i64],
+                    &mem,
+                ),
+                0
+            );
+            mem.with_bytes(|b| assert_eq!(sb.as_slice(), &b[256..256 + STATBUF_LEN]));
+        }
     }
 }
