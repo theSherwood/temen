@@ -4491,6 +4491,21 @@ impl DomainWorld {
         false
     }
 
+    pub(crate) fn check_fused_wait_eq(&self, src: &crate::FusedWaitSource, expected: i32) -> bool {
+        if !self.domain.poll_flags().is_empty() {
+            return false;
+        }
+        match src {
+            crate::FusedWaitSource::GuestAddr(addr) => {
+                self.check_futex_eq(*addr, i64::from(expected), false)
+            }
+            crate::FusedWaitSource::SharedRegion { region, offset } => {
+                (temen_kernel::SharedBacking::atomic_load(region.as_ref(), *offset, 4) as u32)
+                    == (expected as u32)
+            }
+        }
+    }
+
     /// Unified `thread.join` / `Instantiator.join` lookup over [`Self::threads`] (`#2043`).
     pub(crate) fn lookup_thread_join(&self, handle: i32) -> ThreadJoinLookup {
         let finished_child: Option<(Arc<DomainWorld>, ContextExit)> = {
@@ -5364,6 +5379,15 @@ fn advance_serve_loop(
                         Err(t) => trap_err = Some(t),
                     }
                 }
+                ParkKind::CapFutex { .. } => {
+                    if matches!(reason, WakeReason::Freeze) {
+                        let _ = world.trigger_window_freeze();
+                    }
+                    match wake_to_futex_status(reason) {
+                        Ok(st) => exec.deliver_results(&[i64::from(st)]),
+                        Err(t) => trap_err = Some(t),
+                    }
+                }
                 ParkKind::Reexec | ParkKind::ServeWait => {
                     if matches!(reason, WakeReason::Freeze) {
                         let _ = world.trigger_window_freeze();
@@ -5755,6 +5779,12 @@ enum CarrierPause {
 #[derive(Clone)]
 enum ParkKind {
     Futex,
+    /// Fused `call.cap` doorbell `notify+wait` / `signal+wait` (`#3312`): delivers the futex
+    /// status (`WAIT_OK` / `WAIT_NOT_EQUAL` / `WAIT_TIMED_OUT`) as an `i64` cap result without
+    /// re-executing the notify side, and carries an optional single-woken-peer carrier hint.
+    CapFutex {
+        handoff_hint: Option<(temen_kernel::DomainId, ContextId)>,
+    },
     Reexec,
     CapCall,
     ServeWait,
@@ -7698,6 +7728,180 @@ fn step_carrier_once_inner(
                     CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
+                    CapResult::FusedFutexWait(plan) => {
+                        if crate::durable::is_window_unwinding(world) {
+                            task.exec
+                                .deliver_results(&[i64::from(temen_ir::durable_abi::WAIT_FROZEN)]);
+                            continue;
+                        }
+                        if plan.timeout_ns == 0 {
+                            if plan.notify_count > 0 {
+                                let _ = world.waits.notify(
+                                    plan.notify_key,
+                                    plan.notify_count,
+                                    WakeReason::Ready,
+                                );
+                            }
+                            let eq = world.check_fused_wait_eq(&plan.wait_source, plan.expected);
+                            task.exec.deliver_results(&[i64::from(if eq {
+                                WAIT_TIMED_OUT
+                            } else {
+                                WAIT_NOT_EQUAL
+                            })]);
+                            continue;
+                        }
+                        let deadline = (plan.timeout_ns > 0)
+                            .then(|| world.runtime.deadline_after(plan.timeout_ns as u64));
+                        let spec = WaiterSpec {
+                            domain: world.domain.id,
+                            ctx: task.ctx,
+                            kind: task.kind,
+                            interruptible: true,
+                        };
+                        crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
+                        let out = world.waits.notify_and_register_futex_checked(
+                            plan.notify_key,
+                            plan.notify_count,
+                            WakeReason::Ready,
+                            plan.wait_key,
+                            spec,
+                            || {
+                                !crate::durable::is_window_unwinding(world)
+                                    && !world.domain.poll_flags().contains(PollFlags::FREEZE)
+                                    && world.check_fused_wait_eq(&plan.wait_source, plan.expected)
+                            },
+                            || world.domain.is_interrupt_pending(),
+                        );
+                        match out.park {
+                            RegisteredPark::Immediate(_) => {
+                                world.maybe_activate_pending_freeze();
+                                if crate::durable::is_window_unwinding(world) {
+                                    task.exec.deliver_results(&[i64::from(
+                                        temen_ir::durable_abi::WAIT_FROZEN,
+                                    )]);
+                                    continue;
+                                }
+                                let pf = world.domain.poll_flags();
+                                if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                    let fallback = if pf.contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                    let exit = world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback));
+                                    return CarrierPause::Finished(exit);
+                                }
+                                task.exec.deliver_results(&[i64::from(WAIT_NOT_EQUAL)]);
+                                continue;
+                            }
+                            RegisteredPark::Paused => {
+                                // Deliver spurious WAIT_OK so resuming never re-executes notify.
+                                task.exec.deliver_results(&[i64::from(WAIT_OK)]);
+                                return CarrierPause::Paused;
+                            }
+                            RegisteredPark::Revoked => {
+                                let exit = world
+                                    .domain
+                                    .terminal_exit()
+                                    .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                                return CarrierPause::Finished(exit);
+                            }
+                            RegisteredPark::Interrupted => {
+                                task.exec.deliver_results(&[i64::from(WAIT_OK)]);
+                                continue;
+                            }
+                            RegisteredPark::Parked { slot, decision } => {
+                                let key = plan.wait_key;
+                                let timeout_ns = plan.timeout_ns;
+                                if decision == ParkDecision::YieldFiber {
+                                    let active =
+                                        task.fiber_stack.pop().expect("GuestFiber has resumer");
+                                    let fiber_exec =
+                                        std::mem::replace(&mut task.exec, active.resumer_exec);
+                                    {
+                                        let mut fibers =
+                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                            rec.exec = Some(fiber_exec);
+                                            world.set_fiber_parked(
+                                                rec,
+                                                FiberParkInfo {
+                                                    key,
+                                                    slot: Arc::clone(&slot),
+                                                    deadline,
+                                                    ctx: active.ctx,
+                                                    reexec_on_wake: false,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    let parked = world.domain.mark_fiber_parked(active.handle, key);
+                                    task.ctx = active.resumer_ctx;
+                                    task.kind = active.resumer_kind;
+                                    task.durable_slot = active.resumer_durable_slot;
+                                    if active.block && parked {
+                                        task.exec.rewind_for_reexec();
+                                        if matches!(task.kind, ContextKind::ServeHandler(_))
+                                            && !task.serve_stack.is_empty()
+                                        {
+                                            if let Some(pause) = park_active_serve(
+                                                world,
+                                                code,
+                                                task,
+                                                key,
+                                                slot,
+                                                deadline,
+                                                ParkKind::Reexec,
+                                            ) {
+                                                return pause;
+                                            }
+                                            continue;
+                                        }
+                                        return CarrierPause::BlockOn {
+                                            key,
+                                            slot,
+                                            deadline,
+                                            timeout_ns: (timeout_ns > 0)
+                                                .then_some(timeout_ns as u64),
+                                            kind: ParkKind::Reexec,
+                                        };
+                                    }
+                                    task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                                    continue;
+                                }
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ParkKind::CapFutex {
+                                            handoff_hint: out.handoff_hint,
+                                        },
+                                    ) {
+                                        return pause;
+                                    }
+                                    continue;
+                                }
+                                return CarrierPause::BlockOn {
+                                    key,
+                                    slot,
+                                    deadline,
+                                    timeout_ns: (timeout_ns > 0).then_some(timeout_ns as u64),
+                                    kind: ParkKind::CapFutex {
+                                        handoff_hint: out.handoff_hint,
+                                    },
+                                };
+                            }
+                        }
+                    }
                     CapResult::Ready0 | CapResult::Ready1(_) | CapResult::Ready2(_, _) => {
                         let tmp;
                         let slice: &[i64] = match cap_res {
@@ -8883,6 +9087,9 @@ fn drive_parallel_loop(
                 if matches!(reason, WakeReason::Paused) {
                     if matches!(kind, ParkKind::Futex | ParkKind::CapCall) {
                         task.exec.rewind_for_reexec();
+                    } else if matches!(kind, ParkKind::CapFutex { .. }) {
+                        // Never rewind fused notify+wait across pause — deliver spurious WAIT_OK.
+                        task.exec.deliver_results(&[i64::from(WAIT_OK)]);
                     }
                     if !world.domain.wait_while_paused() {
                         let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
@@ -8932,6 +9139,21 @@ fn drive_parallel_loop(
                         }
                         match wake_to_futex_status(reason) {
                             Ok(st) => task.exec.deliver_i32(st),
+                            Err(t) => {
+                                let exit = world
+                                    .domain
+                                    .terminal_exit()
+                                    .unwrap_or(ContextExit::Trapped(t));
+                                break exit;
+                            }
+                        }
+                    }
+                    ParkKind::CapFutex { .. } => {
+                        if matches!(reason, WakeReason::Freeze) {
+                            let _ = world.trigger_window_freeze();
+                        }
+                        match wake_to_futex_status(reason) {
+                            Ok(st) => task.exec.deliver_results(&[i64::from(st)]),
                             Err(t) => {
                                 let exit = world
                                     .domain
@@ -9345,6 +9567,8 @@ fn drive_cooperative_ex(
                 if matches!(reason, WakeReason::Paused) {
                     if matches!(p.kind, ParkKind::Futex | ParkKind::CapCall) {
                         p.entry.task.exec.rewind_for_reexec();
+                    } else if matches!(p.kind, ParkKind::CapFutex { .. }) {
+                        p.entry.task.exec.deliver_results(&[i64::from(WAIT_OK)]);
                     }
                     paused.push(p.entry);
                     continue;
@@ -9357,6 +9581,32 @@ fn drive_cooperative_ex(
                         match wake_to_futex_status(reason) {
                             Ok(st) => {
                                 p.entry.task.exec.deliver_i32(st);
+                                runnable.push_back(p.entry);
+                            }
+                            Err(t) => {
+                                let exit = p
+                                    .entry
+                                    .world
+                                    .domain
+                                    .terminal_exit()
+                                    .unwrap_or(ContextExit::Trapped(t));
+                                p.entry.world.refund_fuel(&mut p.entry.fuel);
+                                p.entry.world.finish_domain(exit);
+                                if p.entry.world.domain.id == root_id
+                                    && p.entry.task.kind == ContextKind::Root
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ParkKind::CapFutex { .. } => {
+                        if matches!(reason, WakeReason::Freeze) {
+                            let _ = p.entry.world.trigger_window_freeze();
+                        }
+                        match wake_to_futex_status(reason) {
+                            Ok(st) => {
+                                p.entry.task.exec.deliver_results(&[i64::from(st)]);
                                 runnable.push_back(p.entry);
                             }
                             Err(t) => {
@@ -9724,6 +9974,9 @@ fn drive_cooperative_ex(
                                         .task
                                         .exec
                                         .deliver_i32(temen_ir::durable_abi::WAIT_FROZEN),
+                                    ParkKind::CapFutex { .. } => p.entry.task.exec.deliver_results(
+                                        &[i64::from(temen_ir::durable_abi::WAIT_FROZEN)],
+                                    ),
                                     ParkKind::CapCall => {
                                         if p.key
                                             != WaitKey::Object(p.entry.world.serve.inbox_waitable())
@@ -9835,6 +10088,10 @@ fn drive_cooperative_ex(
                 timeout_ns: _,
                 kind,
             } => {
+                let handoff_hint = match kind {
+                    ParkKind::CapFutex { handoff_hint } => handoff_hint,
+                    _ => None,
+                };
                 entry.world.refund_fuel(&mut entry.fuel);
                 parked.push(ParkedCoop {
                     entry,
@@ -9843,6 +10100,30 @@ fn drive_cooperative_ex(
                     deadline,
                     kind,
                 });
+                // Opportunistic direct carrier hand-off (#3312, Invariant 4): when the caller
+                // just parked after waking a single peer and no other task is already runnable,
+                // promote that woken peer directly onto the runnable queue without rescanning
+                // every parked waiter. D66 lane ceilings are still enforced before stepping it.
+                if runnable.is_empty() {
+                    if let Some((peer_dom, peer_ctx)) = handoff_hint {
+                        if let Some(pos) = parked.iter().position(|p| {
+                            p.entry.world.domain.id == peer_dom
+                                && p.entry.task.ctx == peer_ctx
+                                && matches!(p.kind, ParkKind::Futex | ParkKind::CapFutex { .. })
+                                && p.slot.poll() == Some(WakeReason::Ready)
+                        }) {
+                            let mut peer = parked.remove(pos);
+                            match peer.kind {
+                                ParkKind::Futex => peer.entry.task.exec.deliver_i32(WAIT_OK),
+                                ParkKind::CapFutex { .. } => {
+                                    peer.entry.task.exec.deliver_results(&[i64::from(WAIT_OK)])
+                                }
+                                _ => unreachable!(),
+                            }
+                            runnable.push_front(peer.entry);
+                        }
+                    }
+                }
             }
             CarrierPause::TierUp { .. }
             | CarrierPause::JitInvoke { .. }
@@ -10255,6 +10536,95 @@ pub(crate) fn resume_inline_bytecode(
                     | CapResult::CloseHandleAndReturn { .. } => {
                         // Process ops cannot replace/fork an inline offer provider frame.
                         exec.deliver_results(&[temen_ir::errno::ENOSYS]);
+                    }
+                    CapResult::FusedFutexWait(plan) => {
+                        if plan.timeout_ns == 0 {
+                            if plan.notify_count > 0 {
+                                let _ = target_world.waits.notify(
+                                    plan.notify_key,
+                                    plan.notify_count,
+                                    WakeReason::Ready,
+                                );
+                            }
+                            let eq =
+                                target_world.check_fused_wait_eq(&plan.wait_source, plan.expected);
+                            exec.deliver_results(&[i64::from(if eq {
+                                WAIT_TIMED_OUT
+                            } else {
+                                WAIT_NOT_EQUAL
+                            })]);
+                            continue;
+                        }
+                        let spec = WaiterSpec {
+                            domain: target_world.domain.id,
+                            ctx: inline_ctx,
+                            kind: ContextKind::Root,
+                            interruptible: true,
+                        };
+                        let out = target_world.waits.notify_and_register_futex_checked(
+                            plan.notify_key,
+                            plan.notify_count,
+                            WakeReason::Ready,
+                            plan.wait_key,
+                            spec,
+                            || target_world.check_fused_wait_eq(&plan.wait_source, plan.expected),
+                            || target_world.domain.is_interrupt_pending(),
+                        );
+                        match out.park {
+                            RegisteredPark::Immediate(_) => {
+                                exec.deliver_results(&[i64::from(WAIT_NOT_EQUAL)]);
+                            }
+                            RegisteredPark::Interrupted | RegisteredPark::Paused => {
+                                exec.deliver_results(&[i64::from(WAIT_OK)]);
+                            }
+                            RegisteredPark::Revoked => {
+                                let t = target_world
+                                    .domain
+                                    .terminal_exit()
+                                    .and_then(|e| match e {
+                                        ContextExit::Trapped(t) => Some(t),
+                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                        ContextExit::Returned(_) => None,
+                                    })
+                                    .unwrap_or(Trap::ThreadFault);
+                                return InlineOutcome::Trapped(t);
+                            }
+                            RegisteredPark::Parked { slot, .. } => {
+                                fuel_world.refund_fuel(fuel);
+                                if let Some(busy) = single_busy {
+                                    busy.store(false, Ordering::Release);
+                                }
+                                let reason = if plan.timeout_ns > 0 {
+                                    match target_world.runtime.wait_slot_timeout(
+                                        &slot,
+                                        Duration::from_nanos(plan.timeout_ns as u64),
+                                    ) {
+                                        Some(r) => r,
+                                        None => {
+                                            if target_world.waits.cancel(
+                                                plan.wait_key,
+                                                inline_ctx,
+                                                WakeReason::Timeout,
+                                            ) {
+                                                WakeReason::Timeout
+                                            } else {
+                                                slot.poll().unwrap_or(WakeReason::Timeout)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    slot.wait_blocking()
+                                };
+                                if let Some(busy) = single_busy {
+                                    busy.store(true, Ordering::Release);
+                                }
+                                let _ = fuel_world.draw_fuel(fuel);
+                                match wake_to_futex_status(reason) {
+                                    Ok(st) => exec.deliver_results(&[i64::from(st)]),
+                                    Err(t) => return InlineOutcome::Trapped(t),
+                                }
+                            }
+                        }
                     }
                     CapResult::Kernel(CapOutcome::Park {
                         key,
@@ -13663,6 +14033,8 @@ impl CoopPump {
                     if matches!(reason, WakeReason::Paused) {
                         if matches!(p.kind, ParkKind::Futex | ParkKind::CapCall) {
                             p.entry.task.exec.rewind_for_reexec();
+                        } else if matches!(p.kind, ParkKind::CapFutex { .. }) {
+                            p.entry.task.exec.deliver_results(&[i64::from(WAIT_OK)]);
                         }
                         self.paused.push(p.entry);
                         continue;
@@ -13686,6 +14058,38 @@ impl CoopPump {
                             _ => match wake_to_futex_status(reason) {
                                 Ok(code) => {
                                     p.entry.task.exec.deliver_i32(code);
+                                    self.runnable.push_back(p.entry);
+                                }
+                                Err(t) => {
+                                    let exit = p
+                                        .entry
+                                        .world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(t));
+                                    if let Some(step) = self.handle_entry_finished(p.entry, exit) {
+                                        return step;
+                                    }
+                                }
+                            },
+                        },
+                        ParkKind::CapFutex { .. } => match reason {
+                            WakeReason::Freeze => {
+                                if p.entry.world.trigger_window_freeze() {
+                                    p.entry.task.exec.deliver_results(&[i64::from(
+                                        temen_ir::durable_abi::WAIT_FROZEN,
+                                    )]);
+                                    self.runnable.push_back(p.entry);
+                                } else {
+                                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                                    if let Some(step) = self.handle_entry_finished(p.entry, exit) {
+                                        return step;
+                                    }
+                                }
+                            }
+                            _ => match wake_to_futex_status(reason) {
+                                Ok(code) => {
+                                    p.entry.task.exec.deliver_results(&[i64::from(code)]);
                                     self.runnable.push_back(p.entry);
                                 }
                                 Err(t) => {

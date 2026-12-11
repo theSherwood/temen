@@ -187,6 +187,51 @@ fn wait_index_steady_state_notify_cancel_and_sweeps_are_zero_alloc() {
         "wake_domain allocated {wake_dom_allocs} (max {})",
         slot_wake_os_budget(3)
     );
+
+    // 6. Fused notify_and_register_futex_checked (#3312): 1 alloc for caller's WaitSlot when
+    //    parking, 0 allocs when check_eq == false (plus macOS lazy Mutex/Condvar wake budget).
+    let key_b = WaitKey::Futex {
+        space: MemSpaceId(1),
+        offset: 192,
+    };
+    let _ = idx.register_futex(key_b, spec(1, 200), || true);
+    let (fused_park_allocs, out) = count_allocs(|| {
+        idx.notify_and_register_futex_checked(
+            key_b,
+            1,
+            WakeReason::Ready,
+            key,
+            spec(0, 201),
+            || true,
+            || false,
+        )
+    });
+    assert_eq!(out.woken, 1);
+    assert_eq!(out.handoff_hint, Some((DomainId(1), ContextId(200))));
+    assert!(matches!(out.park, RegisteredPark::Parked { .. }));
+    assert!(
+        fused_park_allocs <= 1 + slot_wake_os_budget(1),
+        "fused notify+park allocated {fused_park_allocs} (max {})",
+        1 + slot_wake_os_budget(1)
+    );
+    let (fused_imm_allocs, out2) = count_allocs(|| {
+        idx.notify_and_register_futex_checked(
+            key,
+            1,
+            WakeReason::Ready,
+            key_b,
+            spec(1, 200),
+            || false,
+            || false,
+        )
+    });
+    assert_eq!(out2.woken, 1);
+    assert!(matches!(out2.park, RegisteredPark::Immediate(1)));
+    assert!(
+        fused_imm_allocs <= slot_wake_os_budget(1),
+        "fused notify+immediate allocated {fused_imm_allocs} (max {})",
+        slot_wake_os_budget(1)
+    );
 }
 
 #[test]
@@ -330,6 +375,64 @@ fn bench_kernel_hot_paths() {
         t0.elapsed()
     });
 
+    let key_b = WaitKey::Futex {
+        space: MemSpaceId(1),
+        offset: 128,
+    };
+    let _ = idx.register_futex(key_b, spec(0, 1), || true);
+    let _ = idx.notify(key_b, 1, WakeReason::Ready);
+
+    // Seed waiter on key_b so every notify wakes 1 real waiter.
+    let _ = idx.register_futex(key_b, spec(0, 2), || true);
+    let (a_sep_rt, t_sep_rt) = count_allocs(|| {
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let _ = std::hint::black_box(idx.notify(key_b, 1, WakeReason::Ready));
+            let _ = std::hint::black_box(idx.register_futex_checked(
+                key,
+                spec(0, 1),
+                || true,
+                || false,
+            ));
+            let _ = std::hint::black_box(idx.notify(key, 1, WakeReason::Ready));
+            let _ = std::hint::black_box(idx.register_futex_checked(
+                key_b,
+                spec(0, 2),
+                || true,
+                || false,
+            ));
+        }
+        t0.elapsed()
+    });
+    let _ = idx.notify(key_b, 1, WakeReason::Ready);
+
+    let _ = idx.register_futex(key_b, spec(0, 2), || true);
+    let (a_fused_rt, t_fused_rt) = count_allocs(|| {
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let _ = std::hint::black_box(idx.notify_and_register_futex_checked(
+                key_b,
+                1,
+                WakeReason::Ready,
+                key,
+                spec(0, 1),
+                || true,
+                || false,
+            ));
+            let _ = std::hint::black_box(idx.notify_and_register_futex_checked(
+                key,
+                1,
+                WakeReason::Ready,
+                key_b,
+                spec(0, 2),
+                || true,
+                || false,
+            ));
+        }
+        t0.elapsed()
+    });
+    let _ = idx.notify(key_b, 1, WakeReason::Ready);
+
     println!(
         "quiet_notify: {:.1} ns/op ({} allocs / {N} ops)",
         t_quiet.as_nanos() as f64 / N as f64,
@@ -339,6 +442,16 @@ fn bench_kernel_hot_paths() {
         "park+notify_1: {:.1} ns/op ({} allocs / {N} ops)",
         t_pair.as_nanos() as f64 / N as f64,
         a_pair
+    );
+    println!(
+        "separate_ping_pong_rt: {:.1} ns/rt ({} allocs / {N} rts)",
+        t_sep_rt.as_nanos() as f64 / N as f64,
+        a_sep_rt
+    );
+    println!(
+        "fused_ping_pong_rt: {:.1} ns/rt ({} allocs / {N} rts)",
+        t_fused_rt.as_nanos() as f64 / N as f64,
+        a_fused_rt
     );
     println!(
         "budget_charge+refund: {:.1} ns/op ({} allocs / {N} ops)",

@@ -359,6 +359,7 @@ impl DebugTask {
 #[derive(Clone, Copy)]
 enum DebugParkKind {
     Futex,
+    CapFutex,
     Reexec,
     CapCall {
         /// `Some(park_turn)` for non-reexec host-answered calls recorded in `CapTape` (`#2558`).
@@ -2177,6 +2178,10 @@ impl RuntimeDebugSession {
                 if matches!(reason, WakeReason::Paused) {
                     if matches!(p.kind, DebugParkKind::Futex) {
                         p.task.exec.rewind_for_reexec();
+                    } else if matches!(p.kind, DebugParkKind::CapFutex) {
+                        p.task
+                            .exec
+                            .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
                     }
                     self.paused.push(p.task);
                     continue;
@@ -2185,6 +2190,21 @@ impl RuntimeDebugSession {
                     DebugParkKind::Futex => match wake_to_futex_status(reason) {
                         Ok(st) => {
                             p.task.exec.deliver_i32(st);
+                            self.runnable.push_back(p.task);
+                        }
+                        Err(t) => {
+                            let exit = p
+                                .task
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(t));
+                            p.task.world.finish_domain(exit);
+                        }
+                    },
+                    DebugParkKind::CapFutex => match wake_to_futex_status(reason) {
+                        Ok(st) => {
+                            p.task.exec.deliver_results(&[i64::from(st)]);
                             self.runnable.push_back(p.task);
                         }
                         Err(t) => {
@@ -3425,6 +3445,89 @@ impl RuntimeDebugSession {
                     }
                     CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
+                    }
+                    CapResult::FusedFutexWait(plan) => {
+                        if plan.timeout_ns == 0 {
+                            if plan.notify_count > 0 {
+                                let _ = task.world.waits.notify(
+                                    plan.notify_key,
+                                    plan.notify_count,
+                                    WakeReason::Ready,
+                                );
+                            }
+                            let eq = task
+                                .world
+                                .check_fused_wait_eq(&plan.wait_source, plan.expected);
+                            let st = i64::from(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
+                            task.exec.deliver_results(&[st]);
+                            self.runnable.push_back(task);
+                            self.maybe_checkpoint();
+                            return DebugStop::Step;
+                        }
+                        let deadline = (plan.timeout_ns > 0)
+                            .then(|| task.world.runtime.deadline_after(plan.timeout_ns as u64));
+                        let spec = WaiterSpec {
+                            domain: task.world.domain.id,
+                            ctx: task.ctx,
+                            kind: task.kind,
+                            interruptible: true,
+                        };
+                        let out = task.world.waits.notify_and_register_futex_checked(
+                            plan.notify_key,
+                            plan.notify_count,
+                            WakeReason::Ready,
+                            plan.wait_key,
+                            spec,
+                            || {
+                                task.world
+                                    .check_fused_wait_eq(&plan.wait_source, plan.expected)
+                            },
+                            || task.world.domain.is_interrupt_pending(),
+                        );
+                        match out.park {
+                            RegisteredPark::Immediate(_) => {
+                                task.exec.deliver_results(&[i64::from(WAIT_NOT_EQUAL)]);
+                                self.runnable.push_back(task);
+                            }
+                            RegisteredPark::Paused => {
+                                task.exec
+                                    .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
+                                self.paused.push(task);
+                            }
+                            RegisteredPark::Revoked => {
+                                let exit = task
+                                    .world
+                                    .domain
+                                    .terminal_exit()
+                                    .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                                let finished_dom = task.world.domain.id;
+                                task.world.finish_domain(exit.clone());
+                                if finished_dom == root_id && task.kind == ContextKind::Root {
+                                    self.exited = Some(exit.clone());
+                                    return DebugStop::Exited(exit);
+                                }
+                            }
+                            RegisteredPark::Interrupted => {
+                                task.exec
+                                    .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
+                                self.runnable.push_back(task);
+                            }
+                            RegisteredPark::Parked { slot, .. } => {
+                                let key_off = match plan.wait_key {
+                                    WaitKey::Futex { offset, .. } => offset,
+                                    WaitKey::Object(id) => id.0,
+                                };
+                                self.parked.push(ParkedDebugTask {
+                                    task,
+                                    key: plan.wait_key,
+                                    slot: Some(slot),
+                                    deadline,
+                                    kind: DebugParkKind::CapFutex,
+                                    blocked: Some(BlockedOn::Futex(key_off)),
+                                    interruptible: true,
+                                });
+                            }
+                        }
                     }
                     CapResult::Ready0 | CapResult::Ready1(_) | CapResult::Ready2(_, _) => {
                         let tmp;
