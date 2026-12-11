@@ -197,6 +197,10 @@ pub struct MemModel {
     /// entry with clock `>= b` — exactly the changes the snapshot at `b` predates. Only kept while
     /// `snapshots` is on. One entry per *change*, never per stride.
     journal: Vec<(u64, Undo)>,
+    /// True once the engine has started driving exact rewind anchors/restores via
+    /// [`Self::on_rewind_event`] (`#2917`). When `true`, [`Self::observe`] does not guess
+    /// `CHECKPOINT_STRIDE` boundaries on backward clock jumps.
+    explicit_anchors: bool,
 }
 
 impl MemModel {
@@ -219,6 +223,7 @@ impl MemModel {
             pages: std::collections::BTreeSet::new(),
             words: std::collections::BTreeMap::new(),
             journal: Vec::new(),
+            explicit_anchors: false,
         }
     }
 
@@ -227,40 +232,81 @@ impl MemModel {
         self.snapshots = on;
     }
 
-    /// Observe one sink event. Handles time travel transparently: a backward clock jump restores
-    /// the snapshot ladder (see the module docs), a forward pass lays boundary snapshots down.
-    pub fn observe(&mut self, clock: u64, task: usize, ev: MemEvent) {
-        if self.last_clock != u64::MAX && clock < self.last_clock {
-            // A seek replay: restore the latest snapshot at-or-before this event's clock. The
-            // engine restored at a stride boundary (or 0) ≤ clock with no events in between, so
-            // that snapshot *is* the state at the engine's restore point.
-            while self.snaps.last().is_some_and(|(b, _)| *b > clock) {
-                self.snaps.pop();
+    /// Receive an explicit rewind anchor or restore notification from `RuntimeDebugSession`
+    /// (`#2917`) so cache/paging snapshots stay in lockstep with both `CHECKPOINT_STRIDE`
+    /// checkpoints and `segment_stride` undo-journal anchors.
+    pub fn on_rewind_event(&mut self, ev: temen_runtime::RewindEvent) {
+        self.explicit_anchors = true;
+        match ev {
+            temen_runtime::RewindEvent::Anchor(turn) => {
+                if !self.snapshots || turn == 0 {
+                    return;
+                }
+                while self.snaps.last().is_some_and(|(b, _)| *b > turn) {
+                    self.snaps.pop();
+                }
+                if self.snaps.last().is_some_and(|(b, _)| *b == turn) {
+                    return;
+                }
+                self.snaps.push((turn, self.state.clone()));
             }
-            match self.snaps.last() {
-                Some((b, s)) => {
+            temen_runtime::RewindEvent::Restored(turn) => {
+                while self.snaps.last().is_some_and(|(b, _)| *b > turn) {
+                    self.snaps.pop();
+                }
+                if turn == 0 {
+                    self.state = MemModel::new(self.cfg).state;
+                    self.rewind(0);
+                } else if let Some((b, s)) = self.snaps.last() {
                     let boundary = *b;
                     self.state = s.clone();
                     self.rewind(boundary);
-                }
-                None => {
+                } else {
                     self.state = MemModel::new(self.cfg).state;
                     self.rewind(0);
                 }
+                self.last_clock = u64::MAX;
             }
-        } else {
-            // Forward: snapshot each stride boundary crossed since the last event — the state
-            // *before* any event at-or-past the boundary (model state is constant between events).
-            let from = if self.last_clock == u64::MAX {
-                0
+        }
+    }
+
+    /// Observe one sink event. Handles time travel transparently: when explicit rewind events are
+    /// wired via [`Self::on_rewind_event`] (`#2917`), restores happen at the engine's exact anchor;
+    /// otherwise falls back to the `CHECKPOINT_STRIDE` boundary heuristic.
+    pub fn observe(&mut self, clock: u64, task: usize, ev: MemEvent) {
+        if !self.explicit_anchors {
+            if self.last_clock != u64::MAX && clock < self.last_clock {
+                // A seek replay: restore the latest snapshot at-or-before this event's clock. The
+                // engine restored at a stride boundary (or 0) ≤ clock with no events in between, so
+                // that snapshot *is* the state at the engine's restore point.
+                while self.snaps.last().is_some_and(|(b, _)| *b > clock) {
+                    self.snaps.pop();
+                }
+                match self.snaps.last() {
+                    Some((b, s)) => {
+                        let boundary = *b;
+                        self.state = s.clone();
+                        self.rewind(boundary);
+                    }
+                    None => {
+                        self.state = MemModel::new(self.cfg).state;
+                        self.rewind(0);
+                    }
+                }
             } else {
-                self.last_clock / CHECKPOINT_STRIDE + 1
-            };
-            if self.snapshots {
-                for b in from..=clock / CHECKPOINT_STRIDE {
-                    let boundary = b * CHECKPOINT_STRIDE;
-                    if boundary > 0 {
-                        self.snaps.push((boundary, self.state.clone()));
+                // Forward: snapshot each stride boundary crossed since the last event — the state
+                // *before* any event at-or-past the boundary (model state is constant between events).
+                let from = if self.last_clock == u64::MAX {
+                    0
+                } else {
+                    self.last_clock / CHECKPOINT_STRIDE + 1
+                };
+                if self.snapshots {
+                    for b in from..=clock / CHECKPOINT_STRIDE {
+                        let boundary = b * CHECKPOINT_STRIDE;
+                        if boundary > 0 {
+                            self.snaps.push((boundary, self.state.clone()));
+                        }
                     }
                 }
             }

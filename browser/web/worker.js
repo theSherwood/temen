@@ -5,7 +5,7 @@
 // a browser permits a blocking `Atomics.wait` only off the main thread, so the Workers do all the
 // blocking.
 
-import { adoptMemory, foreignMemory, headerOf, registerForeign, releaseAllForeign, releaseForeign } from './foreign-mem.js';
+import { adoptMemory, foreignMemory, foreignMeta, headerOf, registerForeign, releaseAllForeign, releaseForeign } from './foreign-mem.js';
 import { instantiateEngine } from './engine-imports.js';
 import { emittedTier, jsCapServicer, tierupJitArg, tierupJitRes, windowTier } from './coop-driver.js';
 const STACK = 1 << 20; // per-Worker stack
@@ -63,7 +63,13 @@ const x2_spawn = (threadStart, memId, handOff) => {
     msg.stackTop = ex.temen_par_alloc(STACK) + STACK;
     msg.tlsBase = tlsSize > 0 ? roundUp(ex.temen_par_alloc(tlsSize + tlsAlign), tlsAlign) : 0;
   }
-  if (memId >= 0) Object.assign(msg, { x2Mem: foreignMemory(memory, memId), x2MemId: memId });
+  if (memId >= 0) {
+    Object.assign(msg, {
+      x2Mem: foreignMemory(memory, memId),
+      x2MemId: memId,
+      x2MemMeta: handOff ? foreignMeta(memory, memId) : undefined,
+    });
+  }
   self.postMessage(msg);
   if (memId >= 0 && handOff) releaseForeign(memory, memId);
   return 0;
@@ -282,7 +288,7 @@ const js_cap_call = (slot, op, argsPtr, nArgs, mem) => {
 const cleanupTask = () => {
   for (const tier of [x2Tier, x2LeafTier]) tier?.free();
   if (x2Child !== null) ex.temen_dealloc(x2ChildScratch, ex.temen_wasmjit_call_scratch_bytes());
-  releaseAllForeign(memory);
+  releaseAllForeign(memory, 2);
   x2Tier = null;
   x2LeafTier = null;
   x2Leaves.clear();
@@ -324,7 +330,7 @@ const handleMessage = async (data) => {
     ex.__stack_pointer.value = workerStackTop;
 
     const { win, winSize, tierup, gptr, glen, tierupCell, start, seedLen,
-      x2Mem = null, x2MemId = -1, stream = false, capModule = null } = data;
+      x2Mem = null, x2MemId = -1, x2MemMeta = undefined, stream = false, capModule = null } = data;
     taskStream = !!stream;
     taskTierupCell = tierupCell || 0;
     taskX2Mem = x2Mem;
@@ -382,7 +388,7 @@ const handleMessage = async (data) => {
     }
     if (role === 'x2thread') {
       try {
-        if (x2Mem) registerForeign(memory, x2Mem, headerOf(x2Mem).base, x2MemId);
+        if (x2Mem) registerForeign(memory, x2Mem, headerOf(x2Mem).base, x2MemId, x2MemMeta);
         ex.temen_x2_thread(start);
       } finally {
         cleanupTask();

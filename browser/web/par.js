@@ -537,7 +537,7 @@ export function makeRunner({ module, memory, ex }) {
               // A thread of the run: the boxed closure at `start`, on a Worker of its own, with the
               // detached child's memory its window lives in, if any (B6-3c).
               if (m.x2Mem) childMems++;
-              startWorker({ role: 'x2thread', start: m.start, claimed: !!m.claimed, stackTop: m.stackTop, tlsBase: m.tlsBase, x2Mem: m.x2Mem, x2MemId: m.x2MemId });
+              startWorker({ role: 'x2thread', start: m.start, claimed: !!m.claimed, stackTop: m.stackTop, tlsBase: m.tlsBase, x2Mem: m.x2Mem, x2MemId: m.x2MemId, x2MemMeta: m.x2MemMeta });
             } else if (m.kind === 'x2done') {
               threads.delete(w);
               releaseWorker(pool, w);
@@ -613,6 +613,7 @@ export function makeRunner({ module, memory, ex }) {
             start: cfg.start,
             x2Mem: cfg.x2Mem,
             x2MemId: cfg.x2MemId,
+            x2MemMeta: cfg.x2MemMeta,
           });
         };
         // The run starts on a Worker of its own (the page can't Atomics.wait).
@@ -635,7 +636,14 @@ export function makeRunner({ module, memory, ex }) {
       }
       for (const id of held) releaseForeign(memory, id);
       pool.activeRuns = Math.max(0, pool.activeRuns - 1);
-      scheduleReap(pool);
+      // #3310: after a large multi-process build (many fork/execve foreign memories), terminate
+      // idle pooled Workers once quiescent so V8 synchronously frees their Isolate Wasm guard
+      // regions instead of letting uncollected garbage starve the next run's `new WebAssembly.Memory`.
+      if (childMems >= 16 && pool.activeRuns === 0 && pool.activeWorkers === 0) {
+        drainPool(pool);
+      } else {
+        scheduleReap(pool);
+      }
     }
   };
   // The run, which resolves as above, with `feed(bytes)` and `end()` for a run fed later.

@@ -676,3 +676,188 @@ block 3 (n: i64) {
     );
     assert_eq!(undo_n + replay_n, 120);
 }
+
+#[test]
+fn debug_replay_preserves_host_answered_cap_park_to_wake_timing() {
+    // Regression pin for #2558:
+    // Root spawns a worker thread and counts up in memory at addr 32800.
+    // The worker calls a declared host capability `"gfx"` (which parks until the host answers),
+    // then stores `1` at flag addr 32808 and returns the host value.
+    // While the worker is parked, root continues running across a `CHECKPOINT_STRIDE = 1024`
+    // boundary. Only then does the host answer the cap.
+    // On replay (from turn 0 AND from the mid-park checkpoint), the worker MUST stay parked until
+    // the exact recorded wake turn, raise the flag at the exact live turn, and never re-invoke
+    // the host capability.
+    let m = parse(
+        r#"
+memory 16
+data 32768 "gfx"
+func () -> (i64) {
+block 0 () {
+  sp = i64.const 49152
+  arg = i64.const 7
+  tid = thread.spawn 1 sp arg
+  i0 = i64.const 0
+  br 1(tid, i0)
+}
+block 1 (tid: i32, i: i64) {
+  lim = i64.const 400
+  c = i64.lt_s i lim
+  br_if c 2(tid, i) 3(tid, i)
+}
+block 2 (tid: i32, i: i64) {
+  caddr = i64.const 32800
+  i64.store caddr i
+  one = i64.const 1
+  ni = i64.add i one
+  br 1(tid, ni)
+}
+block 3 (tid: i32, n: i64) {
+  _st, wres = thread.join tid
+  out = i64.add n wres
+  return out
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (_sp: i64, x: i64) {
+  p = i64.const 32768
+  l = i64.const 3
+  h = self.resolve p l
+  r = call.cap 99 7 (i64) -> (i64) h (x)
+  faddr = i64.const 32808
+  one = i64.const 1
+  i64.store faddr one
+  return r
+}
+}
+"#,
+    );
+
+    let hub = DeclaredCapHub::new();
+    let mut router = CapRouter::new();
+    router.route_type(99, hub.handler("gfx"));
+    let cfg = RunConfig {
+        caps: Arc::new(router),
+        initial_grants: vec![InitialGrant {
+            name: "gfx".to_string(),
+            kind: GrantKind::Host {
+                type_id: 99,
+                inner_handle: 1,
+            },
+        }],
+        ..RunConfig::default()
+    };
+
+    let eng = compile_bytecode(&m).expect("compile");
+    let mut sess = RuntimeDebugSession::new(eng, 0, &[], cfg).expect("sess");
+
+    let read_i64 = |s: &RuntimeDebugSession, addr: u64| -> i64 {
+        let b = s.read_window(addr, 8).expect("read");
+        i64::from_le_bytes(b.try_into().unwrap())
+    };
+
+    // 1. Step until the worker parks on `"gfx"`.
+    let req = loop {
+        if let Some(req) = hub.pending_request() {
+            break req;
+        }
+        assert_eq!(sess.step_in(), DebugStop::Step);
+    };
+    let park_turn = sess.turn();
+    assert!(
+        park_turn < 1024,
+        "worker should park before checkpoint 1024 (parked at {park_turn})"
+    );
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "flag must be 0 when worker parks"
+    );
+
+    // 2. Keep the worker parked while root runs past CHECKPOINT_STRIDE (1024), so a checkpoint is
+    //    saved mid-park!
+    let answer_at_turn = (park_turn + 200).max(1150);
+    assert_eq!(sess.run_until_turn(answer_at_turn), DebugStop::Step);
+    assert!(
+        sess.checkpoint_count() >= 2,
+        "must have saved a mid-park checkpoint at turn 1024"
+    );
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "flag must still be 0 before host answers"
+    );
+
+    // 3. Answer the host cap now and step to find the exact turn `flag_turn` when flag becomes 1.
+    assert!(hub.provide_cap(req.id, 4242, Some(sess.wait_index())));
+    let flag_turn = loop {
+        assert_eq!(sess.step_in(), DebugStop::Step);
+        if read_i64(&sess, 32808) == 1 {
+            break sess.turn();
+        }
+    };
+    let counter_at_flag = read_i64(&sess, 32800);
+    assert!(
+        flag_turn > answer_at_turn,
+        "flag raised at {flag_turn} must be strictly after answer turn {answer_at_turn}"
+    );
+    assert_eq!(
+        sess.run_until_stop(),
+        DebugStop::Exited(ContextExit::Returned(vec![400 + 4242]))
+    );
+    assert!(
+        hub.pending_request().is_none(),
+        "no stray host requests after live run"
+    );
+
+    // 4. Replay from turn 0 across the entire park window:
+    //    - Mid-park turn (`park_turn + 50`): flag MUST still be 0!
+    assert_eq!(sess.seek(0), DebugStop::Step);
+    assert_eq!(sess.seek(park_turn + 50), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "replay from 0 must keep worker parked at turn {}",
+        park_turn + 50
+    );
+    //    - Turn just before `flag_turn`: flag MUST still be 0!
+    assert_eq!(sess.seek(flag_turn - 1), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "replay from 0 must not raise flag before live flag_turn {flag_turn}"
+    );
+    //    - Exact `flag_turn`: flag MUST now be 1 with identical root counter!
+    assert_eq!(sess.seek(flag_turn), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        1,
+        "replay from 0 must raise flag at exact live flag_turn {flag_turn}"
+    );
+    assert_eq!(read_i64(&sess, 32800), counter_at_flag);
+
+    // 5. Replay from the mid-park checkpoint (turn 1024 -> target `flag_turn - 1` and `flag_turn`):
+    assert_eq!(sess.seek(1030), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "mid-park checkpoint restore must keep worker parked at 1030"
+    );
+    assert_eq!(sess.seek(flag_turn - 1), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        0,
+        "mid-park checkpoint replay must not raise flag early"
+    );
+    assert_eq!(sess.seek(flag_turn), DebugStop::Step);
+    assert_eq!(
+        read_i64(&sess, 32808),
+        1,
+        "mid-park checkpoint replay must raise flag at exact live flag_turn {flag_turn}"
+    );
+    assert_eq!(read_i64(&sess, 32800), counter_at_flag);
+    assert!(
+        hub.pending_request().is_none(),
+        "replay must never re-invoke live DeclaredCapHub"
+    );
+}

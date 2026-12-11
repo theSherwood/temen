@@ -17,7 +17,8 @@ pub use temen_kernel::Trap;
 use temen_kernel::{ContextExit, DomainId, Limits, PageProt};
 use temen_runtime::debug::{
     reg_to_debug_value as reg_to_value, AccessSinkFn, BlockedOn, DebugStop, JournalPolicy,
-    MemEvent, SchedSinkFn, SchedTraceEvent, CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
+    MemEvent, RewindEvent, RewindSinkFn, SchedSinkFn, SchedTraceEvent,
+    CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
 };
 pub use temen_runtime::debug::{
     DebugValue as Value, DebugVarValue as VarValue, InspectorStop as Stop, ModulePc as IrPc,
@@ -45,6 +46,9 @@ pub type SharedSink = Arc<Mutex<dyn FnMut(u64, usize, MemEvent) + Send>>;
 /// A shared, re-installable scheduler-event consumer (`#1987`).
 pub type SharedSchedSink = Arc<Mutex<dyn FnMut(&SchedTraceEvent) + Send>>;
 
+/// A shared, re-installable rewind-event consumer (`#2917`).
+pub type SharedRewindSink = Arc<Mutex<dyn FnMut(RewindEvent) + Send>>;
+
 fn wrap_sink(sink: &SharedSink) -> AccessSinkFn {
     let s = Arc::clone(sink);
     Box::new(move |clock, task, ev| {
@@ -54,6 +58,14 @@ fn wrap_sink(sink: &SharedSink) -> AccessSinkFn {
 }
 
 fn wrap_sched_sink(sink: &SharedSchedSink) -> SchedSinkFn {
+    let s = Arc::clone(sink);
+    Box::new(move |ev| {
+        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+        (*g)(ev)
+    })
+}
+
+fn wrap_rewind_sink(sink: &SharedRewindSink) -> RewindSinkFn {
     let s = Arc::clone(sink);
     Box::new(move |ev| {
         let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,6 +236,9 @@ pub trait Debuggee {
         false
     }
     fn set_sched_sink(&mut self, _sink: SharedSchedSink) -> bool {
+        false
+    }
+    fn set_rewind_sink(&mut self, _sink: SharedRewindSink) -> bool {
         false
     }
 
@@ -494,6 +509,10 @@ impl BytecodeBackend {
 
     pub fn set_sched_sink(&mut self, sink: SharedSchedSink) {
         self.sess.set_sched_sink(Some(wrap_sched_sink(&sink)));
+    }
+
+    pub fn set_rewind_sink(&mut self, sink: SharedRewindSink) {
+        self.sess.set_rewind_sink(Some(wrap_rewind_sink(&sink)));
     }
 
     pub fn set_journaling(&mut self, on: bool) {
@@ -1064,6 +1083,11 @@ impl Debuggee for BytecodeBackend {
 
     fn set_sched_sink(&mut self, sink: SharedSchedSink) -> bool {
         BytecodeBackend::set_sched_sink(self, sink);
+        true
+    }
+
+    fn set_rewind_sink(&mut self, sink: SharedRewindSink) -> bool {
+        BytecodeBackend::set_rewind_sink(self, sink);
         true
     }
 

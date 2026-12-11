@@ -711,6 +711,14 @@ pub(crate) fn capture_domain_artifact(
         pipe_id_to_idx.insert(p.id, idx as u32);
     }
 
+    // Capture JIT state first so `JitCode` handles remap cleanly across `compact()` `None` holes
+    // (`#2327`).
+    let (jit_table_log2, jit_tables, jit_unit_remap) = world
+        .jit
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .capture_snapshot_with_remap();
+
     // Snapshot durable powerbox handles, collecting any live `RuntimeSharedRegion`s & `PipeState`s.
     let handles: Vec<DurableHandleSnap> = {
         let pb = world.powerbox.lock_read();
@@ -780,10 +788,16 @@ pub(crate) fn capture_domain_artifact(
                 CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
                     unit_idx,
-                }) => DurableHandleKind::JitCode {
-                    table_idx: *table_idx,
-                    unit_idx: *unit_idx,
-                },
+                }) => {
+                    let Some(&remapped_unit_idx) = jit_unit_remap.get(&(*table_idx, *unit_idx))
+                    else {
+                        continue;
+                    };
+                    DurableHandleKind::JitCode {
+                        table_idx: *table_idx,
+                        unit_idx: remapped_unit_idx,
+                    }
+                }
                 _ => continue,
             };
             out.push(DurableHandleSnap {
@@ -794,12 +808,6 @@ pub(crate) fn capture_domain_artifact(
         }
         out
     };
-
-    let (jit_table_log2, jit_tables) = world
-        .jit
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .capture_snapshot();
 
     let mut backed = world.backed_mappings_snapshot();
     if let Some(mem) = world.guest_mem_arc() {

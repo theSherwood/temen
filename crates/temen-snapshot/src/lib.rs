@@ -1,7 +1,7 @@
 //! `temen-snapshot` — the durable-domain **snapshot artifact codec** (DURABILITY.md §12).
 //!
 //! A **tooling-tier, +0-TCB, `#![forbid(unsafe_code)]`** crate that (de)serializes a quiesced
-//! durable domain into the canonical `KIND_SNAPSHOT` TLV container (`FORMAT_VERSION = 56`).
+//! durable domain into the canonical `KIND_SNAPSHOT` TLV container ([`FORMAT_VERSION`]).
 //!
 //! - [`runtime`]: engine-neutral codec used by `temen-runtime` (zero `temen-interp` dependency,
 //!   wasm32-clean, covers sparse `PageMap` `#2628`, uniform `ServeHandler` durable slots `#2804`,
@@ -17,7 +17,10 @@
 /// trust labels from the restoring host rather than trusting snapshot bytes (Invariant #3).
 /// v58 (`#3272`): carry `RegionSnap::sealed_write` (`F_SEAL_WRITE`) and
 /// `DurableHandleKind::SharedRegion::writable` (read-only attenuation) in `TAG_REGIONS`/`TAG_HANDLES`.
-pub const FORMAT_VERSION: u16 = 58;
+/// v59 (`#2327`): carry `JitTableSnap::live_ref_slots` so partially uninstalled unit-own `ref.func`
+/// slots survive freeze/thaw without colliding with reused slots, and remap unit indices across
+/// compacted holes.
+pub const FORMAT_VERSION: u16 = 59;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

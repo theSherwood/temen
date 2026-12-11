@@ -688,3 +688,89 @@ fn bytecode_warm_seek_matches_cold_with_a_region() {
          itself the moment the guest minted a region",
     );
 }
+
+/// #2917: `MemModel` stays bit-for-bit identical to a cold from-0 run across `step_back()` undo
+/// journal rewinds (which restore to `segment_stride = 64` anchors, NOT `CHECKPOINT_STRIDE = 1024`),
+/// landing directly on a `64 mod 1024` anchor (zero tail memory events), and forward `seek` past
+/// a 1024 checkpoint boundary.
+#[test]
+fn mem_model_matches_cold_oracle_across_undo_segment_and_checkpoint_rewinds() {
+    use std::sync::{Arc, Mutex};
+    use temen_dap::models::{MemModel, MemModelCfg};
+
+    let make_wired = || {
+        let mut b = bytecode_session(LOOP_WITH_MEM, vec![Value::I32(300)], false)();
+        let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
+        let m_acc = Arc::clone(&model);
+        b.set_access_sink(Arc::new(Mutex::new(move |clock, task, ev| {
+            m_acc.lock().unwrap().observe(clock, task, ev);
+        })));
+        let m_rew = Arc::clone(&model);
+        b.set_rewind_sink(Arc::new(Mutex::new(move |ev| {
+            m_rew.lock().unwrap().on_rewind_event(ev);
+        })));
+        (b, model)
+    };
+
+    let cold_counters = |target: u64| {
+        let (mut b, m) = make_wired();
+        b.seek(target);
+        let guard = m.lock().unwrap();
+        (guard.counters(), guard.stats_json())
+    };
+
+    // Advance warm session past CHECKPOINT_STRIDE (1024) into an undo-journal segment (`1350`).
+    let (mut warm, warm_model) = make_wired();
+    warm.seek(1350);
+    assert_eq!(
+        warm_model.lock().unwrap().counters(),
+        cold_counters(1350).0,
+        "forward run to 1350 must match cold oracle"
+    );
+
+    // Step back repeatedly across multiple `segment_stride = 64` anchors (including crossing
+    // 1344 and 1280, which are `!= 0 mod 1024` — where pre-#2917 MemModel snapped back to 1024
+    // and silently dropped [1024, seg_turn)!).
+    let mut saw_undo = false;
+    for _ in 0..80 {
+        warm.step_back();
+        let t = warm.turn();
+        let (u, _) = warm.backward_counts();
+        if u > 0 {
+            saw_undo = true;
+        }
+        let (got_c, got_j) = {
+            let g = warm_model.lock().unwrap();
+            (g.counters(), g.stats_json())
+        };
+        let (exp_c, exp_j) = cold_counters(t);
+        assert_eq!(
+            got_c, exp_c,
+            "MemModel counters drifted after step_back to turn {t}"
+        );
+        assert_eq!(
+            got_j, exp_j,
+            "MemModel stats_json drifted after step_back to turn {t}"
+        );
+    }
+    assert!(saw_undo, "test must exercise UndoJournal segment restores");
+
+    // Now seek backward into `[64, 1024)` (e.g. 520), step_back across a `64` boundary (512),
+    // and seek forward again past `1024` to `1400`.
+    warm.seek(520);
+    for _ in 0..12 {
+        warm.step_back();
+        let t = warm.turn();
+        assert_eq!(
+            warm_model.lock().unwrap().counters(),
+            cold_counters(t).0,
+            "MemModel counters drifted after seek(520)+step_back to turn {t}"
+        );
+    }
+    warm.seek(1400);
+    assert_eq!(
+        warm_model.lock().unwrap().counters(),
+        cold_counters(1400).0,
+        "MemModel counters drifted after forward seek past 1024 to turn 1400"
+    );
+}

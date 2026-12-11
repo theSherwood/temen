@@ -1167,7 +1167,9 @@ impl CapHandler for DeclaredCapHandler {
     }
 
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
-        true
+        // Replay via `CapTape` so both the park-to-wake turn span and the taped scalar result
+        // replay identically without re-invoking the live host (`#2558`).
+        false
     }
 
     fn handler_parks(&self, _handle: i32, _type_id: u32) -> crate::OpParks {

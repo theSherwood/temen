@@ -39,8 +39,8 @@ use temen_verify::{verify_module, VerifyError};
 
 pub use debug::{
     AccessSinkFn, BlockedOn, CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, JournalPolicy,
-    MemEvent, MemMapInfo, RuntimeDebugSession, SchedSinkFn, SchedTape, SchedTraceEvent,
-    ScheduledWrite,
+    MemEvent, MemMapInfo, RewindEvent, RewindSinkFn, RuntimeDebugSession, SchedSinkFn, SchedTape,
+    SchedTraceEvent, ScheduledWrite,
 };
 pub use driver::{
     probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld,
@@ -433,8 +433,9 @@ pub trait CapHandler: Send + Sync {
 
     /// Whether a call to `(handle, type_id, op)` must re-execute against rewound host/memory
     /// state during deterministic debugger replay (`true` for side-effecting or memory-writing
-    /// capabilities like `Stream`, `MemFs`, `Exit`, `DeclaredCapHub`; `false` for pure scalar
-    /// inputs like `Clock` whose return values are replayed from `CapTape`).
+    /// capabilities like `Stream`, `MemFs`, `Exit`; `false` for scalar / host-answered
+    /// inputs like `Clock` and `DeclaredCapHub` whose park spans and return values replay from
+    /// `CapTape` (`#2558`).
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
         false
     }

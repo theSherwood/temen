@@ -262,6 +262,10 @@ pub struct JitTableSnap {
     pub units: Vec<JitUnitSnap>,
     /// Live `(slot, unit_idx)` entries installed via `Jit.install` (canonical ascending `slot`).
     pub installed: Vec<(u32, u32)>,
+    /// Live `(slot, unit_idx)` unit-own `ref.func` entries still occupied in the dispatch table
+    /// (canonical ascending `slot`, `#2327`). Distinguishes live `ref_slots` from individually
+    /// uninstalled ones so thawed tables reproduce exact occupancy without false collisions.
+    pub live_ref_slots: Vec<(u32, u32)>,
 }
 
 /// Captured live or completed-unjoined §14 detached child domain (`#2533`).
@@ -784,6 +788,13 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 sorted_installed.sort_by_key(|&(slot, _)| slot);
                 put_uleb(b, sorted_installed.len() as u64);
                 for (slot, unit_idx) in sorted_installed {
+                    put_uleb(b, u64::from(slot));
+                    put_uleb(b, u64::from(unit_idx));
+                }
+                let mut sorted_live_refs = t.live_ref_slots.clone();
+                sorted_live_refs.sort_by_key(|&(slot, _)| slot);
+                put_uleb(b, sorted_live_refs.len() as u64);
+                for (slot, unit_idx) in sorted_live_refs {
                     put_uleb(b, u64::from(slot));
                     put_uleb(b, u64::from(unit_idx));
                 }
@@ -1412,6 +1423,25 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         }
                         installed.push((slot, unit_idx));
                     }
+                    let nlive_refs = sr.count(2)?;
+                    let mut live_ref_slots = Vec::with_capacity(nlive_refs.min(1024));
+                    let mut prev_ref_slot: Option<u32> = None;
+                    for _ in 0..nlive_refs {
+                        let slot = sr.u32_uleb()?;
+                        if prev_ref_slot.is_some_and(|p| slot <= p) {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "non-ascending jit live_ref_slots slot",
+                            ));
+                        }
+                        prev_ref_slot = Some(slot);
+                        let unit_idx = sr.u32_uleb()?;
+                        if (unit_idx as usize) >= units.len() {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "jit live_ref_slots unit_idx out of range",
+                            ));
+                        }
+                        live_ref_slots.push((slot, unit_idx));
+                    }
                     jit_tables.push(JitTableSnap {
                         mem_log2,
                         units_left,
@@ -1419,6 +1449,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         durable_mode,
                         units,
                         installed,
+                        live_ref_slots,
                     });
                 }
                 sr.expect_end()?;
@@ -1744,12 +1775,13 @@ mod tests {
                     ref_slots: Some(vec![8, 9]),
                 }],
                 installed: vec![(10, 0)],
+                live_ref_slots: vec![(8, 0), (9, 0)],
             }],
             host_caps: vec![("keyboard".into(), vec![1, 2, 3, 4])],
         };
 
         let bytes = encode_runtime_artifact(&art);
-        let decoded = decode_runtime_artifact(&bytes).expect("decode v56 runtime artifact");
+        let decoded = decode_runtime_artifact(&bytes).expect("decode runtime artifact");
         assert_eq!(decoded, art);
         assert_eq!(
             encode_runtime_artifact(&decoded),

@@ -251,11 +251,12 @@ fn full_runtime_artifact_roundtrips_canonically() {
             ref_slots: Some(vec![3, 4]),
         }],
         installed: vec![(1, 0), (5, 0)],
+        live_ref_slots: vec![(3, 0), (4, 0)],
     });
     art.host_caps = vec![("posix".into(), vec![1, 2, 3]), ("fs".into(), vec![])];
 
     let bytes = encode_runtime_artifact(&art);
-    let decoded = decode_runtime_artifact(&bytes).expect("decode canonical v56 artifact");
+    let decoded = decode_runtime_artifact(&bytes).expect("decode canonical runtime artifact");
     assert_eq!(decoded, art);
     assert_eq!(
         encode_runtime_artifact(&decoded),
@@ -326,6 +327,7 @@ fn decode_rejects_invalid_jit_handles_slots_and_table_log2() {
         durable_mode: 1,
         units: vec![],
         installed: vec![],
+        live_ref_slots: vec![],
     });
     bad_unit.handles.push(DurableHandleSnap {
         handle: 2,
@@ -352,6 +354,7 @@ fn decode_rejects_invalid_jit_handles_slots_and_table_log2() {
             ref_slots: None,
         }],
         installed: vec![(5, 0), (5, 0)],
+        live_ref_slots: vec![],
     });
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&bad_order)),
