@@ -340,6 +340,211 @@ const res = await page.evaluate(async ({ outputSrc, spinSrc, sleepSrc, fsSrc }) 
     const pump = frame();
     out.frame = { w: x2.w, h: x2.h, same: x2.w === pump.w && x2.h === pump.h && x2.px === pump.px, pumpW: pump.w };
   }
+  // #1651: outlined fiber scheduler (cont.new + cont.resume + cont.resume.block + futex + thread)
+  // runs emitted on Executor 2 and matches the bytecode result.
+  try {
+    const fiberSched = parse(`
+memory 16
+func () -> (i64) {
+block 0 () {
+  vx = i64.const 10
+  vr = call 1 (vx)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vf = ref.func 2
+  vsp = i64.const 0
+  vk = cont.new vf vsp
+  vs1, vv1 = cont.resume vk varg
+  vs2, vv2 = cont.resume vk varg
+  vz = i64.const 0
+  vt = thread.spawn 3 vz vz
+  vs3, vv3 = cont.resume.block vk vv1
+  vj0, vj1 = thread.join vt
+  vk1 = i64.const 100000
+  vk2 = i64.const 10000
+  vk3 = i64.const 1000
+  vs1e = i64.extend_i32_s vs1
+  vs2e = i64.extend_i32_s vs2
+  vs3e = i64.extend_i32_s vs3
+  va = i64.mul vs1e vk1
+  vb = i64.mul vs2e vk2
+  vc = i64.mul vs3e vk3
+  vd = i64.add va vb
+  ve = i64.add vd vc
+  vf2 = i64.add ve vv1
+  vg = i64.add vf2 vv3
+  vh = i64.add vg vj1
+  return vh
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vk3 = i64.const 3
+  vp = i64.mul varg vk3
+  vres = suspend vp
+  vaddr = i64.const 16384
+  vexp = i32.const 0
+  vto = i64.const -1
+  vst = i32.atomic.wait vaddr vexp vto
+  vk7 = i64.const 7
+  vr = i64.add vres vk7
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vaddr = i64.const 16384
+  vone = i32.const 1
+  i32.atomic.store vaddr vone
+  vn = atomic.notify vaddr vone
+  vret = i64.const 5
+  return vret
+}
+}
+`);
+    const r = await run(fiberSched, { tierup: true });
+    out.x2Fiber = { value: r.value.toString(), tierups: r.tierups };
+  } catch (e) {
+    out.x2Fiber = { err: e.message };
+  }
+
+  // #2317: warm session on Executor 2 (threaded eval_run + RO page + fresh-per-Run isolation).
+  try {
+    const warmMod = parse(`
+memory 17
+data ro 40960 "\\x2a\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  va = i64.const 49152
+  vv = i64.const 1000
+  i64.store va vv
+  vz = i64.const 0
+  return vz
+}
+}
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  va = i64.const 49152
+  vk7 = i64.const 7
+  vcur = i64.load va
+  vnxt = i64.add vcur vk7
+  i64.store va vnxt
+  vz = i64.const 0
+  vt1 = thread.spawn 2 va vz
+  vt2 = thread.spawn 2 va vz
+  vs1, vr1 = thread.join vt1
+  vs2, vr2 = thread.join vt2
+  vfinal = i64.load va
+  vro_addr = i64.const 40960
+  vro = i64.load vro_addr
+  vsum = i64.add vfinal vro
+  return vsum
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vaddr: i64, vunused: i64) {
+  vk = call 3 ()
+  vold = i64.atomic.rmw.add vaddr vk
+  return vold
+}
+}
+func () -> (i64) {
+block 0 () {
+  vk = i64.const 100
+  return vk
+}
+}
+export 0 func "warmup" 0
+export 1 func "eval_run" 1
+`);
+    const wp = Number(ex.temen_alloc(warmMod.length));
+    u8().set(warmMod, wp);
+    const live = ex.temen_warm_open(wp, warmMod.length);
+    ex.temen_dealloc(wp, warmMod.length);
+    const r1 = await run(null, { warm: true, tierup: true });
+    const r2 = await run(null, { warm: true, tierup: true });
+    ex.temen_warm_close();
+    out.x2Warm = {
+      live: live.toString(),
+      v1: r1.value.toString(),
+      v2: r2.value.toString(),
+      tierups: r1.tierups,
+    };
+  } catch (e) {
+    out.x2Warm = { err: e.message };
+  }
+
+  // #2376: POSIX process tree (pipe + fork + dup2 + execve + waitpid) on Executor 2.
+  try {
+    const posixChild = parse(`
+memory 16
+data ro 49152 "hi-x2\\n"
+data ro 49168 "posix"
+func () -> () {
+block 0 () {
+  vp = i64.const 49168
+  vl = i64.const 5
+  vpx = self.resolve vp vl
+  vfd = i64.const 1
+  vbuf = i64.const 49152
+  vlen = i64.const 6
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vpx (vfd, vbuf, vlen)
+  vcode = i64.const 0
+  call.cap 268435456 4 (i64) -> () vpx (vcode)
+  return
+}
+}
+`);
+    const posixParent = parse(`
+memory 16
+data ro 49152 "/bin/child\\x00"
+data ro 49168 "done\\n"
+import 0 "fork" () -> (i64)
+import 1 "execve" (i64, i64, i64) -> (i64)
+import 2 "write" (i64, i64, i64) -> (i64)
+import 3 "waitpid" (i64, i64, i64) -> (i64)
+import 4 "_exit" (i64) -> ()
+export 0 func "_start" 0
+func () -> () {
+block 0 () {
+  vpid = call.import 0 ()
+  vz = i64.const 0
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1 () 2 (vpid)
+}
+block 1 () {
+  vpath = i64.const 49152
+  vempty = i64.const 40960
+  ve = call.import 1 (vpath, vempty, vempty)
+  vfail = i64.const 99
+  call.import 4 (vfail)
+  return
+}
+block 2 (vpid: i64) {
+  vst = i64.const 40960
+  vz = i64.const 0
+  vwp = call.import 3 (vpid, vst, vz)
+  vone = i64.const 1
+  vbuf = i64.const 49168
+  vlen = i64.const 5
+  vw = call.import 2 (vone, vbuf, vlen)
+  call.import 4 (vz)
+  return
+}
+}
+`);
+    const r = await run(posixParent, { posix: true, tierup: true, bins: { '/bin/child': posixChild } });
+    out.x2Posix = {
+      exit: r.exit,
+      tierups: r.tierups,
+      stdout: dec(readParStdoutBytes(eng)),
+    };
+  } catch (e) {
+    out.x2Posix = { err: e.message };
+  }
   return out;
 }, { outputSrc: OUTPUT_SRC, spinSrc: SPIN_SRC, sleepSrc: SLEEP_SRC, fsSrc: FS_SRC });
 
@@ -364,6 +569,9 @@ const checks = {
   'a finished run\'s signal reaches no later run': res.lateAbort.value === '80',
   'x2 leaves the run\'s files as the pump does': res.fs.value === '9' && res.fs.status === 0 && res.fs.hasFile && res.fs.same,
   'x2 reports the frame the pump does': res.frame.w > 0 && res.frame.h > 0 && res.frame.same,
+  'x2 emits outlined fiber scheduler with futex park and cont.resume.block (#1651)': res.x2Fiber && res.x2Fiber.value === '31052' && res.x2Fiber.tierups >= 1,
+  'x2 runs warm sessions with threads and fresh-per-Run isolation (#2317)': res.x2Warm && BigInt(res.x2Warm.live) > 0n && res.x2Warm.v1 === '1249' && res.x2Warm.v2 === '1249' && res.x2Warm.tierups >= 1,
+  'x2 runs POSIX fork/execve/waitpid with tier-up (#2376)': res.x2Posix && res.x2Posix.exit === 0 && res.x2Posix.stdout === 'hi-x2\ndone\n' && res.x2Posix.tierups >= 1,
 };
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`);
 const ok = errors.length === 0 && Object.values(checks).every(Boolean);

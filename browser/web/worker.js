@@ -40,7 +40,7 @@ let taskStream = false, taskTierupCell = 0, taskX2Mem = null, taskX2MemId = -1, 
 const X2_SLICE = 1n << 20n;
 let x2Tier = null, x2LeafTier = null, x2Over = 0, x2Win = 0, x2Slices = 0;
 const x2Leaves = new Map();
-let x2Child = null, x2ChildModule = -1, x2ChildScratch = 0;
+let x2Child = null, x2ChildModule = -1, x2ChildMemId = -1, x2ChildScratch = 0;
 
 // Try to atomically claim an already-warm Worker or free stack+TLS slot in `par.js`'s pool (#2444).
 const tryClaimAvail = () => {
@@ -65,7 +65,7 @@ const x2_spawn = (threadStart, memId) => {
   }
   if (memId >= 0) Object.assign(msg, { x2Mem: foreignMemory(memory, memId), x2MemId: memId });
   self.postMessage(msg);
-  if (memId >= 0 && memId !== taskX2MemId) releaseForeign(memory, memId);
+  if (memId >= 0 && memId !== taskX2MemId && memId !== x2ChildMemId) releaseForeign(memory, memId);
   return 0;
 };
 
@@ -156,11 +156,12 @@ const x2Enter = (module, win, mapped, over) => {
 // A detached child's tier (#1414 ED-2): its granted module's emit over the child's own memory,
 // which this Worker registered for the child's root task (`windowTier`, the pump's too).
 const x2ChildEnter = (mem, module, mapped, over) => {
-  if (mem !== taskX2MemId) throw new Error(`memory ${mem} is not this Worker's`);
+  const childMem = mem === taskX2MemId ? taskX2Mem : foreignMemory(memory, mem);
+  if (!childMem) throw new Error(`memory ${mem} is not this Worker's`);
   x2Over = over;
-  if (x2Child === null) {
-    x2ChildScratch = Number(ex.temen_alloc(ex.temen_wasmjit_call_scratch_bytes()));
-    x2Child = windowTier(ex, memory, taskX2Mem, {
+  if (x2Child === null || x2ChildMemId !== mem) {
+    if (!x2ChildScratch) x2ChildScratch = Number(ex.temen_alloc(ex.temen_wasmjit_call_scratch_bytes()));
+    x2Child = windowTier(ex, memory, childMem, {
       context: ex.temen_x2_context_slot(),
       scratch: () => x2ChildScratch,
       tableGen: () => ex.temen_x2_table_gen(),
@@ -175,9 +176,13 @@ const x2ChildEnter = (mem, module, mapped, over) => {
       tls: () => ex.temen_x2_tls(),
       setTls: (v) => ex.temen_x2_set_tls(v),
     });
+    x2ChildMemId = mem;
+    x2ChildModule = -1;
   }
   if (module !== x2ChildModule) {
-    const bytes = x2Bytes(ex.temen_x2_program_len(module));
+    // #2376: a child running over its own foreign memory may have been accepted whole as a leaf
+    // (`X2_LEAVES`, e.g. an exec'd POSIX binary) or emitted as a region module (`X2_PROGRAMS`).
+    const bytes = x2Bytes(ex.temen_x2_leaf_len(module)) ?? x2Bytes(ex.temen_x2_program_len(module));
     if (bytes === null) throw new Error(`program ${module} has no emit`);
     x2Child.setProgram(new WebAssembly.Instance(compileCached(bytes), x2Child.imports()).exports);
     x2ChildModule = module;
@@ -279,6 +284,7 @@ const cleanupTask = () => {
   x2Leaves.clear();
   x2Child = null;
   x2ChildModule = -1;
+  x2ChildMemId = -1;
   x2ChildScratch = 0;
   x2Over = 0;
   x2Win = 0;

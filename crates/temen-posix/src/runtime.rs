@@ -661,6 +661,11 @@ impl CapHandler for PosixCapHandler {
         crate::classify_import_parks(&self.world, &self.proc_, name)
     }
 
+    fn cap_op_parks(&self, type_id: u32, op: u32) -> Option<temen_runtime::OpParks> {
+        (type_id == cap_id::GUEST_IMPL_BASE)
+            .then(|| crate::classify_op_parks(&self.world, &self.proc_, op))
+    }
+
     fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
         temen_runtime::OpParks::Otherwise
     }

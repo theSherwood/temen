@@ -2519,14 +2519,22 @@ pub(crate) fn classify_import_parks(
     import: &str,
 ) -> Option<temen_runtime::OpParks> {
     let op = resolve_import(import)?.op;
+    Some(classify_op_parks(world, proc_, op))
+}
+
+pub(crate) fn classify_op_parks(
+    world: &Arc<Mutex<World>>,
+    proc_: &Arc<Mutex<Proc>>,
+    op: u32,
+) -> temen_runtime::OpParks {
     if NEVER_PARKS.contains(&op) {
-        return Some(temen_runtime::OpParks::Never);
+        return temen_runtime::OpParks::Never;
     }
     if op == OP_WAIT4 || op == OP_PSPAWN {
-        return Some(temen_runtime::OpParks::OnChildren);
+        return temen_runtime::OpParks::OnChildren;
     }
     if op != OP_READ && op != OP_WRITE {
-        return Some(temen_runtime::OpParks::Otherwise);
+        return temen_runtime::OpParks::Otherwise;
     }
     let terminal = world
         .lock()
@@ -2539,11 +2547,11 @@ pub(crate) fn classify_import_parks(
         FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => terminal,
         _ => true,
     });
-    Some(if blocks {
+    if blocks {
         temen_runtime::OpParks::Otherwise
     } else {
         temen_runtime::OpParks::Never
-    })
+    }
 }
 
 /// #1896 — the ops that never park a process, whatever it holds: the file, directory, environment

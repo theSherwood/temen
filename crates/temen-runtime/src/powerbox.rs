@@ -8871,7 +8871,26 @@ fn clone_bytecode_domain_inner(
     };
 
     // 2. Clone memory snapshot, powerbox, and execution state (`reply_twin` delivered to twin).
-    let child_bmem = parent_img.bytecode_mem.as_ref().map(|m| m.clone_snapshot());
+    let child_bmem = match parent_img.bytecode_mem.as_ref() {
+        Some(m) => match parent.runtime.child_window() {
+            Some(make) => {
+                let sz_log2 = m
+                    .mapped()
+                    .max(m.page_size())
+                    .next_power_of_two()
+                    .trailing_zeros() as u8;
+                let Some(region) = make(sz_log2) else {
+                    drop(lane_guard);
+                    parent.budgets.refund_mem(budget, mem_bytes);
+                    parent.budgets.refund_tasks(budget, 1);
+                    return Err(errno::ENOMEM);
+                };
+                Some(m.clone_snapshot_into(region))
+            }
+            None => Some(m.clone_snapshot()),
+        },
+        None => None,
+    };
     let child_pb = parent.powerbox.lock_read().clone_for_fork();
     let mut child_exec = parent_exec.clone();
     child_exec.deliver_results(&[reply_twin]);

@@ -2669,8 +2669,9 @@ block 0 (v0: i64) {
     );
 }
 
-/// Pump port: a guest with **no** eligible leaf (all fiber ops, nothing emittable) must refuse the
-/// open (`STATUS_UNSUPPORTED`) so the page runs the plain bytecode path — same fail-closed gate.
+/// Pump port: a guest with **no** eligible leaf (`cont.resume.block` + `suspend` on coop `!parks`,
+/// nothing emittable) must refuse the open (`STATUS_UNSUPPORTED`) so the page runs the plain
+/// bytecode path — same fail-closed gate.
 #[test]
 fn coop_open_fails_closed_without_an_eligible_leaf() {
     let _g = ffi_guard();
@@ -2681,7 +2682,7 @@ block 0 () {
   vsp = i64.const 0
   vk = cont.new vf vsp
   varg = i64.const 1
-  vs1, vv1 = cont.resume vk varg
+  vs1, vv1 = cont.resume.block vk varg
   return vv1
   }
 }
@@ -2710,6 +2711,70 @@ export 0 func "_start" 0
         opened, -STATUS_UNSUPPORTED,
         "nothing for the emitted tier to run → clean refusal (bytecode fallback)"
     );
+    temen_coop_close();
+}
+
+/// #1651 — a fiber-hosting scheduler (`cont.new` + non-blocking `cont.resume` over a suspending
+/// fiber, with NO pure helper functions at all) now emits its scheduler function via outlined
+/// wrappers on the cooperative pump and matches the oracle byte-for-byte.
+#[test]
+fn coop_outlined_fiber_scheduler_emits_and_matches_oracle() {
+    let _g = ffi_guard();
+    let src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  vr = call 1 (v0)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vf = ref.func 2
+  vsp = i64.const 0
+  vk = cont.new vf vsp
+  vs1, vv1 = cont.resume vk varg
+  vs2, vv2 = cont.resume vk vv1
+  vr = i64.add vv1 vv2
+  return vr
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vk = i64.const 100
+  vs = i64.add varg vk
+  vv = suspend vs
+  vr = i64.add vv varg
+  return vr
+  }
+}
+export 0 func "_start" 0
+"#;
+    let m = temen_text::parse_module(src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let bytes = temen_encode::encode_module(&m);
+    let want = onramp_exec_root(&m, b"");
+    assert_eq!(want.status, STATUS_OK, "oracle sanity");
+    assert_eq!(want.value, (7 + 100) + (107 + 7), "expected generator sum");
+
+    let opened = temen_coop_open(
+        bytes.as_ptr(),
+        bytes.len(),
+        core::ptr::null(),
+        0,
+        0,
+        core::ptr::null(),
+        0,
+        0,
+    );
+    assert_eq!(opened, 0, "outlined fiber scheduler must open");
+    let (_d, tierups, _invokes) = drive_coop_b2_session(&m);
+    assert!(
+        tierups >= 1,
+        "outlined fiber scheduler (func 1) must tier up and run emitted (got {tierups})"
+    );
+    assert_eq!(temen_status(), want.status);
+    assert_eq!(temen_coop_value(), want.value);
     temen_coop_close();
 }
 
@@ -3005,8 +3070,8 @@ export 0 func "_start" 0
     let (d, tierups, _invokes) = drive_coop_b2_session(&m);
     assert!(tierups >= 1, "the leaf must tier up");
     assert!(
-        d.bounces().contains(&2),
-        "the fiber-hosting target must bounce through the slot shim: {:?}",
+        d.bounces().len() >= 4,
+        "the outlined cap/fiber wrappers (grow, write, cont.new, cont.resume) must bounce: {:?}",
         d.bounces()
     );
     assert_eq!(temen_status(), want.status, "status parity with the oracle");
@@ -3107,8 +3172,8 @@ export 0 func "_start" 0
     let (d, tierups, _invokes) = drive_coop_b2_session(&m);
     assert!(tierups >= 1, "the dispatching leaf must tier up");
     assert!(
-        d.bounces().contains(&2),
-        "the fiber-creating target must bounce: {:?}",
+        !d.bounces().is_empty(),
+        "the outlined fiber-creating/resuming wrappers must bounce: {:?}",
         d.bounces()
     );
     assert_eq!(temen_status(), want.status, "status parity with the oracle");

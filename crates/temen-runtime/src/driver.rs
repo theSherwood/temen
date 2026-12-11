@@ -8185,7 +8185,13 @@ fn step_carrier_once_inner(
             }
 
             Step::TierUp { module, func, args } => {
-                if allow_coop_yields {
+                // A `GuestFiber` cannot park across an emitted wasm frame (wasm has no stack
+                // switching and bounce tasks run with an empty `fiber_stack`), so only tier up
+                // inside a fiber when `func` is pure of parking/bounce ops; `Root`/`Thread`
+                // carriers tier up unconditionally (zero extra check on the hot path).
+                if allow_coop_yields
+                    && (task.kind != ContextKind::GuestFiber || !func_may_park_in_fiber(code, func))
+                {
                     if let Some(mapped) = crate::tierup::tierup_extent(
                         img.bytecode_mem.as_deref(),
                         task.exec.tierup_page_checked(),
@@ -8210,6 +8216,46 @@ fn step_carrier_once_inner(
             }
         }
     }
+}
+
+/// Conservative reachability check used only when a `GuestFiber` is about to tier up: returns
+/// `true` if `entry` can reach any op that may bounce-park or switch fibers/servers (so the call
+/// stays interpreted on the fiber's real `ExecState` and `fiber_stack`).
+fn func_may_park_in_fiber(code: &temen_bytecode::Code, entry: u32) -> bool {
+    use temen_bytecode::compile::BcOp;
+    let n = code.funcs.len();
+    let Some(start) = (entry as usize).checked_sub(0).filter(|&i| i < n) else {
+        return true;
+    };
+    let mut visited = vec![false; n];
+    let mut stack = vec![start];
+    visited[start] = true;
+    while let Some(fi) = stack.pop() {
+        for op in &code.funcs[fi].ops {
+            match *op {
+                BcOp::Call { func, .. } | BcOp::ReturnCall { func, .. } => {
+                    let target = func as usize;
+                    if target >= n {
+                        return true;
+                    }
+                    if !visited[target] {
+                        visited[target] = true;
+                        stack.push(target);
+                    }
+                }
+                BcOp::CallIndirect { .. }
+                | BcOp::ReturnCallIndirect { .. }
+                | BcOp::CapCall { .. }
+                | BcOp::PicCallSym { .. }
+                | BcOp::MemoryWait { .. }
+                | BcOp::ThreadJoin { .. }
+                | BcOp::ContResume { .. }
+                | BcOp::Suspend { .. } => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Shared bounce target resolver for both [`CoopPump::bounce`] and [`run_parallel_bounce`]
@@ -8271,8 +8317,7 @@ fn attach_parallel_tierup(
 ) -> Option<PendingLeaf> {
     let tier = world.runtime.parallel_tier()?;
     let prog = world.runtime.register_parallel_program(world, is_root);
-    let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
-    if !is_child_spawn && world.foreign_window_id().is_none() {
+    if let (false, Some((entry_func, entry_args))) = (is_child_spawn, entry.as_ref()) {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
             let img = world.image();
             let durable = img.engine.is_durable_instrumented();
@@ -8286,20 +8331,21 @@ fn attach_parallel_tierup(
                 m,
                 *mod_id as usize,
                 *digest,
-                entry_func,
+                *entry_func,
             );
             drop(pb);
             if let Some(leaf) = offered {
                 return Some(PendingLeaf {
                     module: *mod_id,
-                    entry_func,
-                    entry_args,
+                    entry_func: *entry_func,
+                    entry_args: entry_args.clone(),
                     paged: leaf.paged,
                     parks: leaf.parks,
                 });
             }
         }
     }
+    let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
     if is_root {
         let emit = if !tier.config.root.is_empty() {
             Some(tier.config.root.clone())

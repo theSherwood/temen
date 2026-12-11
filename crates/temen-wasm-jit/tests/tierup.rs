@@ -677,29 +677,48 @@ block 0 (vsp: i64, varg: i64) {{
     )
 }
 
-/// #2443 — a fiber the bounce's call resumes may run any function, and its stop cannot wait for
-/// the task even where the call's own can: interpreted, it would park the fiber alone. So in a
-/// module holding a scheduler op, a resume is a seed whatever the host, and f1 cascades off. With
-/// nothing a fiber could stop on, the resume stays a cross-tier leaf and f1 emits.
+/// #2443 / #1651 — a fiber the bounce's call resumes may run any function. When `!host.parks`
+/// (cooperative pump), a module holding a scheduler op (like `atomic.notify`) keeps `cont.resume`
+/// refused so `f1` cascades off. On a parking host (`host.parks = true`, Executor 2's
+/// `run_parallel_bounce`), the bounce runs the full parallel carrier loop so `f1` emits even beside
+/// futex/thread ops; only a server/serve op (`refused`) still cascades `f1` off. With nothing a
+/// fiber could stop on, `f1` emits on both hosts.
 #[test]
 fn a_resume_is_a_seed_where_a_fiber_may_stop() {
     let notify = build(&resume_into(
         "vaddr = i64.const 16384\n  vc = i32.const 1\n  vn = atomic.notify vaddr vc",
     ));
     let pure = build(&resume_into("vk = i64.const 2\n  vm = i64.mul varg vk"));
-    for host in [
-        BounceHost::default(),
-        BounceHost {
-            spill: false,
-            parks: true,
-            ..BounceHost::default()
-        },
-    ] {
-        let (_, stops) = compile_module_tierup_b2(&notify, false, 10, host).expect("B2 emit");
+    let server = build(&resume_into(
+        "vh = i32.const 0\n  vr = call.cap 268435456 0 (i64) -> (i64) vh (varg)",
+    ));
+    let coop = BounceHost::default();
+    let par = BounceHost {
+        spill: false,
+        parks: true,
+        ..BounceHost::default()
+    };
+
+    // Coop (`!parks`): scheduler op in module cascades `cont.resume` callers off.
+    let (_, coop_stops) = compile_module_tierup_b2(&notify, false, 10, coop).expect("B2 emit");
+    assert_eq!(
+        coop_stops,
+        vec![false, false, false, false],
+        "coop: f1 cascades off beside atomic.notify"
+    );
+    // Parallel (`parks`): unified `run_parallel_bounce` services futex/thread/fiber parks, so f1 emits.
+    let (_, par_runs) = compile_module_tierup_b2(&notify, false, 10, par).expect("B2 emit");
+    assert!(
+        par_runs[1],
+        "parallel: f1 emits beside atomic.notify: {par_runs:?}"
+    );
+    // Server op (`refused`): cascades `cont.resume` callers off on BOTH hosts.
+    for host in [coop, par] {
+        let (_, srv_stops) = compile_module_tierup_b2(&server, false, 10, host).expect("B2 emit");
         assert_eq!(
-            stops,
+            srv_stops,
             vec![false, false, false, false],
-            "{host:?}: f1 cascades off"
+            "{host:?}: f1 cascades off beside live server call"
         );
         let (_, runs) = compile_module_tierup_b2(&pure, false, 10, host).expect("B2 emit");
         assert!(
@@ -707,6 +726,101 @@ fn a_resume_is_a_seed_where_a_fiber_may_stop() {
             "{host:?}: nothing a fiber could stop on, so f1 emits: {runs:?}"
         );
     }
+}
+
+/// #1651 — `outline_cap_calls` hoists `cont.new`, `cont.resume`, and `cont.resume.block` into
+/// single-instruction wrappers so fiber-hosting/scheduling functions stay emitted while only
+/// `suspend` stays interpreted. Blocking `cont.resume.block` stays refused when `!host.parks` and
+/// emits when `host.parks` is true.
+#[test]
+fn outlined_fiber_ops_keep_scheduler_emitted() {
+    let nonblocking_src = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vf = ref.func 1
+  vsp = i64.const 0
+  vk = cont.new vf vsp
+  varg = i64.const 7
+  vs1, vv1 = cont.resume vk varg
+  vs2, vv2 = cont.resume vk varg
+  vr = i64.add vv1 vv2
+  return vr
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vk = i64.const 100
+  vs = i64.add varg vk
+  vv = suspend vs
+  return vv
+  }
+}
+"#;
+    let mut nonblocking = build(nonblocking_src);
+    temen_wasm_jit::outline_cap_calls(&mut nonblocking);
+    for host in [
+        BounceHost::default(),
+        BounceHost {
+            parks: true,
+            ..BounceHost::default()
+        },
+    ] {
+        let (_, emitted) = compile_module_tierup_b2(&nonblocking, false, 10, host).expect("B2");
+        assert!(
+            emitted[0],
+            "{host:?}: fiber scheduler (func 0) emits after outlining: {emitted:?}"
+        );
+        assert!(
+            !emitted[1],
+            "{host:?}: suspending fiber body (func 1) stays interpreted: {emitted:?}"
+        );
+    }
+
+    let blocking_src = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vf = ref.func 1
+  vsp = i64.const 0
+  vk = cont.new vf vsp
+  varg = i64.const 7
+  vs, vv = cont.resume.block vk varg
+  return vv
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vaddr = i64.const 16384
+  vexp = i32.const 0
+  vt = i64.const 0
+  vw = i32.atomic.wait vaddr vexp vt
+  return varg
+  }
+}
+"#;
+    let mut blocking = build(blocking_src);
+    temen_wasm_jit::outline_cap_calls(&mut blocking);
+    let (_, coop_emitted) =
+        compile_module_tierup_b2(&blocking, false, 10, BounceHost::default()).expect("B2 coop");
+    assert!(
+        !coop_emitted[0],
+        "coop (!parks): cont.resume.block scheduler must stay declined: {coop_emitted:?}"
+    );
+    let (_, par_emitted) = compile_module_tierup_b2(
+        &blocking,
+        false,
+        10,
+        BounceHost {
+            parks: true,
+            ..BounceHost::default()
+        },
+    )
+    .expect("B2 par");
+    assert!(
+        par_emitted[0],
+        "parallel (parks): cont.resume.block scheduler emits after outlining: {par_emitted:?}"
+    );
 }
 
 /// #2248 — [`compile_module_tierup_live`], the cooperative driver's emit for a granted module a

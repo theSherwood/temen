@@ -106,6 +106,7 @@ pub(crate) struct LeafStart {
 #[derive(Default)]
 struct ImageCensus {
     host_call: bool,
+    host_ops: Vec<(u32, u32)>,
     parks: bool,
     concurrency: bool,
     futex: bool,
@@ -136,7 +137,12 @@ impl ImageCensus {
             c.parks |= Self::may_park(i);
             if let Inst::CapCall(call) = i {
                 let (type_id, op) = (call.type_id, call.op);
-                c.host_call |= temen_ir::is_non_builtin_iface(type_id);
+                if temen_ir::is_non_builtin_iface(type_id) {
+                    c.host_call = true;
+                    if !c.host_ops.contains(&(type_id, op)) {
+                        c.host_ops.push((type_id, op));
+                    }
+                }
                 c.stream_read |= type_id == cap_id::STREAM && op == 0;
                 c.stream_write |= type_id == cap_id::STREAM && op == 1;
                 c.inst_join |= type_id == cap_id::INSTANTIATOR && op == 1;
@@ -263,10 +269,15 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
         {
             return Parks::Otherwise;
         }
-        match caps.host_procs_park() {
-            OpParks::Never => {}
-            OpParks::OnChildren | OpParks::OnHost => has_suspendable = true,
-            OpParks::Otherwise => return Parks::Otherwise,
+        for &(type_id, op) in &census.host_ops {
+            let p = caps
+                .cap_op_parks(type_id, op)
+                .unwrap_or_else(|| caps.host_procs_park());
+            match p {
+                OpParks::Never => {}
+                OpParks::OnChildren | OpParks::OnHost => has_suspendable = true,
+                OpParks::Otherwise => return Parks::Otherwise,
+            }
         }
     }
 

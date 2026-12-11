@@ -1559,11 +1559,16 @@ pub struct BounceHost {
 /// * **`suspend`** — `drive_nested`'s `FiberSuspend` arm needs a resumer on its chain, and the chain
 ///   is empty at a bounce entry, so it `CapFault`s. `cont.new` is *not* a seed: the drive owns both
 ///   sides of the fibers it makes, and gating it would drop working coverage.
-/// * **`cont.resume`** ([`resumes_a_fiber`]), but only in a module holding an op a fiber cannot run
-///   inside a bounce: a scheduler op, or one of the seeds below. The fiber runs whatever function
-///   its funcref names, which the closure below cannot follow, and its stop cannot wait even where
-///   the call's own can: interpreted, it parks the fiber alone and its resumer runs on, which a
-///   drive that stops cannot do (`temen-interp`'s `park_slot`), so it `CapFault`s.
+/// * **`cont.resume` / `cont.resume.block`** ([`resumes_a_fiber`], [`resumes_blocking`]):
+///   - `cont.resume.block` can park the calling task if the fiber parks, so it counts as a
+///     scheduler op (refused when `!host.parks`, serviced by `run_parallel_bounce` when
+///     `host.parks`).
+///   - Non-blocking `cont.resume` runs whatever function its funcref names, which the direct call
+///     graph cannot follow. In the unified runtime (`temen-runtime`), `run_parallel_bounce`
+///     (`host.parks = true`) runs the full parallel carrier loop, so a fiber that parks on a
+///     futex, thread join, or child op cleanly returns `FIBER_PARKED` to the resumer and wakes
+///     asynchronously; only server/serve ops (`refused`) keep `a_fiber_may_stop` true there. When
+///     `!host.parks`, any `schedules` or `refused` op in the module keeps `cont.resume` refused.
 ///
 /// The **`gc.roots`** seed (#1546) is here for a different and sharper reason than the ones
 /// above. The bounce *can* run it — and that is the problem: it completes and returns an **incomplete
@@ -1594,15 +1599,19 @@ pub struct BounceHost {
 /// The last seed, [`serves_or_calls_a_server`] (#744), holds whatever the host: a `svc.wait` or a
 /// live call parks its task in a way a bounce's host does not take back.
 ///
-/// **Keep the seeds in lockstep with `drive_nested`'s match arms.** Widening that loop to service an
-/// op (e.g. over #1359's yielding bounce) is what earns dropping a seed here — not the reverse.
+/// **Keep the seeds in lockstep with `CoopPump::bounce` / `run_parallel_bounce`.** Widening those
+/// loops to service an op is what earns dropping a seed here — not the reverse.
 fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     // #1627: in spill mode every emitted frame beneath a bounce has pushed its live words, so a
     // bounce into `gc.roots` scans them (`CoopRun::bounce`'s `spill`) and that seed drops.
     let _ = host.spill;
     let refused = |f: &Func| serves_or_calls_a_server(f, !host.sync_only_ifaces);
-    let schedules = |f: &Func| f.uses_threads() || f.uses_futex() || starts_or_joins(f);
-    let a_fiber_may_stop = m.funcs.iter().any(|f| refused(f) || schedules(f));
+    let schedules =
+        |f: &Func| f.uses_threads() || f.uses_futex() || starts_or_joins(f) || resumes_blocking(f);
+    let a_fiber_may_stop = m
+        .funcs
+        .iter()
+        .any(|f| refused(f) || (!host.parks && schedules(f)));
     reaches(m, |f| {
         f.uses_suspend()
             || refused(f)
@@ -1614,12 +1623,22 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     .collect()
 }
 
-/// Whether `f` resumes a fiber (`cont.resume`), running code the call graph does not name.
+/// Whether `f` resumes a fiber (`cont.resume` or `cont.resume.block`), running code the call graph
+/// does not name.
 fn resumes_a_fiber(f: &Func) -> bool {
     f.blocks
         .iter()
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i, Inst::ContResume { .. }))
+}
+
+/// Whether `f` performs a blocking fiber resume (`cont.resume.block`), which can park the calling
+/// task if the resumed fiber parks.
+fn resumes_blocking(f: &Func) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::ContResume { block: true, .. }))
 }
 
 /// #744 — whether `f` makes an `Instantiator` call: it starts a child, or joins, polls, detaches or
@@ -2329,9 +2348,10 @@ pub fn outline_cap_calls(m: &mut Module) {
     m.funcs.extend(wrappers);
 }
 
-/// #2443 — a scheduler op [`outline_cap_calls`] hoists: `thread.spawn`, `thread.join`,
-/// `memory.wait` or `memory.notify`. Returns its operands, the same op over a wrapper's parameters,
-/// and the wrapper's signature; `None` for any other op.
+/// #2443 / #1651 — a scheduler or fiber-host op [`outline_cap_calls`] hoists: `thread.spawn`,
+/// `thread.join`, `memory.wait`, `memory.notify`, `cont.new`, `cont.resume`, or
+/// `cont.resume.block`. Returns its operands, the same op over a wrapper's parameters, and the
+/// wrapper's signature; `None` for any other op.
 fn scheduler_op(inst: &Inst) -> Option<(Vec<u32>, Inst, FuncType)> {
     use ValType::{I32, I64};
     let sig = |params: Vec<ValType>, results: Vec<ValType>| FuncType { params, results };
@@ -2370,6 +2390,21 @@ fn scheduler_op(inst: &Inst) -> Option<(Vec<u32>, Inst, FuncType)> {
             vec![addr, count],
             Inst::MemoryNotify { addr: 0, count: 1 },
             sig(vec![I64, I32], vec![I32]),
+        ),
+        // #1651: fiber creation & resumption stay outlined so fiber schedulers/hosts emit.
+        Inst::ContNew { func, arg0 } => (
+            vec![func, arg0],
+            Inst::ContNew { func: 0, arg0: 1 },
+            sig(vec![I32, I64], vec![I64]),
+        ),
+        Inst::ContResume { k, arg, block } => (
+            vec![k, arg],
+            Inst::ContResume {
+                k: 0,
+                arg: 1,
+                block,
+            },
+            sig(vec![I64, I64], vec![I32, I64]),
         ),
         _ => return None,
     })
