@@ -13546,12 +13546,16 @@ int main(void) {
         );
     }
 
+    /// Serializes `--lib` tests that drive the process-global `COOP_RUN` FFI session.
+    static FFI_LOCK: Mutex<()> = Mutex::new(());
+
     /// Regression for `#2508`: opening the same `.temen` program on repeat `temen_coop_open` calls
     /// reuses the cached decode, outline, bytecode `Engine`, and region emit without re-decoding or
     /// re-compiling, and opening a different program replaces the 1-entry cache.
     #[test]
     fn coop_open_caches_decode_outline_and_bytecode_compile() {
         use std::sync::atomic::Ordering;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let m1 = temen_text::parse_module(
             r#"
 memory 16
@@ -13654,6 +13658,7 @@ block 0 () {
     /// readable through `temen_coop_read`.
     #[test]
     fn coop_no_regions_uses_sparse_window_for_high_vm_map() {
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let src = r#"
 memory 16
 import 0 "vm_map" (i64, i64, i32) -> (i64)
