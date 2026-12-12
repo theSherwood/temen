@@ -2497,27 +2497,29 @@ block 0 () {
     let bc_prog_b =
         Arc::new(link_libraries(&[bc_b, bc_lib], Some("main")).expect("link bc prog_b"));
 
-    let mut cases: Vec<(
-        &str,
-        temen_runtime::Engine,
-        RunMode,
-        Arc<temen_runtime::LinkedProgram>,
-        Arc<temen_runtime::LinkedProgram>,
-    )> = vec![
-        (
-            "bytecode-coop",
-            temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
-            RunMode::Cooperative,
-            Arc::clone(&bc_prog_a),
-            Arc::clone(&bc_prog_b),
-        ),
-        (
-            "bytecode-parallel",
-            temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
-            RunMode::Parallel,
-            bc_prog_a,
-            bc_prog_b,
-        ),
+    struct DriverCase {
+        label: &'static str,
+        parent_eng: temen_runtime::Engine,
+        mode: RunMode,
+        prog_a: Arc<temen_runtime::LinkedProgram>,
+        prog_b: Arc<temen_runtime::LinkedProgram>,
+    }
+
+    let mut cases = vec![
+        DriverCase {
+            label: "bytecode-coop",
+            parent_eng: temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
+            mode: RunMode::Cooperative,
+            prog_a: Arc::clone(&bc_prog_a),
+            prog_b: Arc::clone(&bc_prog_b),
+        },
+        DriverCase {
+            label: "bytecode-parallel",
+            parent_eng: temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
+            mode: RunMode::Parallel,
+            prog_a: bc_prog_a,
+            prog_b: bc_prog_b,
+        },
     ];
 
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -2530,16 +2532,23 @@ block 0 () {
         );
         let jit_prog_b =
             Arc::new(link_libraries(&[jit_b, jit_lib], Some("main")).expect("link jit prog_b"));
-        cases.push((
-            "cranelift-parallel",
-            temen_runtime::compile_cranelift(&parent_mod).expect("compile jit parent"),
-            RunMode::Parallel,
-            jit_prog_a,
-            jit_prog_b,
-        ));
+        cases.push(DriverCase {
+            label: "cranelift-parallel",
+            parent_eng: temen_runtime::compile_cranelift(&parent_mod).expect("compile jit parent"),
+            mode: RunMode::Parallel,
+            prog_a: jit_prog_a,
+            prog_b: jit_prog_b,
+        });
     }
 
-    for (label, parent_eng, mode, prog_a, prog_b) in cases {
+    for DriverCase {
+        label,
+        parent_eng,
+        mode,
+        prog_a,
+        prog_b,
+    } in cases
+    {
         let cache = Arc::new(temen_runtime::CodeCache::new());
         let out = temen_runtime::run(
             parent_eng,
