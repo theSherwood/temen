@@ -2307,3 +2307,376 @@ block 2 () {
         );
     }
 }
+
+/// `#3331`: Stage 4 compile-once PIC `LinkedProgram` spawns isolated §14 child domains via
+/// `GrantKind::LinkedProgram` / `CodeCap::LinkedProgram` across Bytecode (Coop + Parallel) and
+/// Cranelift JIT (Parallel), sharing `CompiledLibrary` machine code with zero per-child
+/// recompilation, isolated writable data segments, non-zero entry functions, `Code.window()`,
+/// `Code.unbound()`, and retained powerbox manifest imports.
+#[test]
+fn stage4_pic_linked_program_spawns_isolated_children_across_drivers() {
+    // Shared PIC library: writable i64 counter at `data.self + 0` initialized to 10;
+    // `bump(x)` increments the counter and returns `counter + x`.
+    let lib_src = r#"
+memory 20
+data 65536 "\x0a\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "bump" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vbase = data.self 65536
+  vcur = i64.load vbase offset=0
+  vone = i64.const 1
+  vnext = i64.add vcur vone
+  i64.store vbase vnext offset=0
+  vout = i64.add vnext vx
+  return vout
+}
+}
+"#;
+    // Child A: func 0 is an unused helper; exported `entry` is func 1 (non-zero entry index!).
+    // Calls `bump(5)` twice -> (11+5) + (12+5) = 33. Each spawned instance gets its own fresh data!
+    let child_a_src = r#"
+memory 20
+type 0 func (i64) -> (i64)
+import 0 func "bump" 0
+export 0 func "entry" 1
+func () -> (i64) {
+block 0 () {
+  v999 = i64.const 999
+  return v999
+}
+}
+func () -> (i64) {
+block 0 () {
+  vdummy = i32.const 0
+  v5 = i64.const 5
+  vr1 = call.sym 0 vdummy (v5)
+  vr2 = call.sym 0 vdummy (v5)
+  vsum = i64.add vr1 vr2
+  return vsum
+}
+}
+"#;
+    // Child B: retains a required powerbox manifest import (`"out_pipe"`, Stream op 1 = write)
+    // alongside the PIC library call `bump(100)` -> writes 111 to `"out_pipe"` and returns 111.
+    let child_b_src = r#"
+memory 20
+type 0 func (i64) -> (i64)
+type 1 func (i64, i64) -> (i64)
+type 2 interface { read: 1, write: 1 }
+import 0 func "bump" 0
+import 1 interface "out_pipe" 2
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  vdummy = i32.const 0
+  v100 = i64.const 100
+  vval = call.sym 0 vdummy (v100)
+  vbuf = i64.const 262144
+  i64.store vbuf vval offset=0
+  v8 = i64.const 8
+  vw = call.import 1.write (vbuf, v8)
+  return vval
+}
+}
+"#;
+
+    // Parent:
+    // 1. Queries `Code.window()` on `child_a` (expects 20).
+    // 2. Queries `Code.unbound()` on `child_b` with 0 grants (expects 8 == "out_pipe".len()).
+    // 3. Queries `Code.unbound()` on `child_b` with "out_pipe" granted (expects 0).
+    // 4. Spawns `child_a` twice (each returns 33 -> isolated data.self!).
+    // 5. Spawns `child_b` with "out_pipe" write end granted (returns 111 and writes 111).
+    // 6. Joins all three, reads pipe (111), and returns 20 + 8 + 0 + 33 + 33 + 111 + 111 = 316.
+    let parent_src = r#"
+memory 18
+data 32768 "inst"
+data 32784 "budget"
+data 32800 "child_a"
+data 32816 "child_b"
+data 32832 "out_pipe"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpb = i64.const 32784
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpa = i64.const 32800
+  vla = i64.const 7
+  vca = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  vpcb = i64.const 32816
+  vlcb = i64.const 7
+  vcb = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpcb, vlcb)
+
+  ; 1. Code.window() on child_a -> 20
+  vwin = call.cap 8 0 () -> (i64) vca ()
+
+  ; Pipe for child_b's retained manifest import "out_pipe"
+  vp_fds = i64.const 35000
+  vp_rc = call.cap 4294967295 14 (i64) -> (i32) vh0 (vp_fds)
+  vr_end = i32.load vp_fds offset=0
+  vw_end = i32.load vp_fds offset=4
+
+  ; Grant record at 36000: "out_pipe" -> vw_end
+  vg = i64.const 36000
+  vz32 = i32.const 0
+  vn0 = i32.const 32832
+  vl0 = i32.const 8
+  i32.store vg vn0 offset=0
+  i32.store vg vl0 offset=4
+  i32.store vg vw_end offset=8
+  i32.store vg vz32 offset=12
+
+  ; 2. Code.unbound() on child_b with 0 grants -> 8 ("out_pipe")
+  vz64 = i64.const 0
+  vubuf = i64.const 35500
+  vucap = i64.const 32
+  vunb0 = call.cap 8 1 (i64, i64, i64, i64) -> (i64) vcb (vg, vz64, vubuf, vucap)
+
+  ; 3. Code.unbound() on child_b with 1 grant ("out_pipe") -> 0
+  vone64 = i64.const 1
+  vunb1 = call.cap 8 1 (i64, i64, i64, i64) -> (i64) vcb (vg, vone64, vubuf, vucap)
+
+  ; 4. Spawn child_a twice (0 grants)
+  vr = i64.const 36864
+  vm1 = i32.const -1
+  vg32 = i32.const 36000
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vca offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vz32 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vh_a1 = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vh_a2 = call.cap 6 0 (i64) -> (i32) vinst (vr)
+
+  ; 5. Spawn child_b with 1 grant ("out_pipe")
+  vgn1 = i32.const 1
+  i32.store vr vcb offset=8
+  i32.store vr vgn1 offset=24
+  vh_b = call.cap 6 0 (i64) -> (i32) vinst (vr)
+
+  ; 6. Join all 3 children and read pipe
+  vs_a1, vv_a1 = call.cap 6 1 (i32) -> (i64, i64) vinst (vh_a1)
+  vs_a2, vv_a2 = call.cap 6 1 (i32) -> (i64, i64) vinst (vh_a2)
+  vs_b, vv_b = call.cap 6 1 (i32) -> (i64, i64) vinst (vh_b)
+
+  vrbuf = i64.const 35600
+  v8 = i64.const 8
+  vrn = call.cap 0 0 (i64, i64) -> (i64) vr_end (vrbuf, v8)
+  vpipe_val = i64.load vrbuf offset=0
+
+  vt0 = i64.add vwin vunb0
+  vt1 = i64.add vt0 vunb1
+  vt2 = i64.add vt1 vv_a1
+  vt3 = i64.add vt2 vv_a2
+  vt4 = i64.add vt3 vv_b
+  vt5 = i64.add vt4 vpipe_val
+  return vt5
+}
+}
+"#;
+
+    let lib_unit = unit(lib_src);
+    let child_a_unit = unit(child_a_src);
+    let child_b_unit = unit(child_b_src);
+    let parent_mod = parse_module(parent_src).expect("parse parent");
+
+    // Compile each library ONCE per engine.
+    let bc_lib = compile_library_bytecode(&lib_unit).expect("compile bc lib");
+    let bc_a = compile_library_bytecode(&child_a_unit).expect("compile bc child_a");
+    let bc_b = compile_library_bytecode(&child_b_unit).expect("compile bc child_b");
+    let bc_prog_a =
+        Arc::new(link_libraries(&[bc_a, bc_lib.clone()], Some("entry")).expect("link bc prog_a"));
+    let bc_prog_b =
+        Arc::new(link_libraries(&[bc_b, bc_lib], Some("main")).expect("link bc prog_b"));
+
+    struct DriverCase {
+        label: &'static str,
+        parent_eng: temen_runtime::Engine,
+        mode: RunMode,
+        prog_a: Arc<temen_runtime::LinkedProgram>,
+        prog_b: Arc<temen_runtime::LinkedProgram>,
+    }
+
+    let mut cases = vec![
+        DriverCase {
+            label: "bytecode-coop",
+            parent_eng: temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
+            mode: RunMode::Cooperative,
+            prog_a: Arc::clone(&bc_prog_a),
+            prog_b: Arc::clone(&bc_prog_b),
+        },
+        DriverCase {
+            label: "bytecode-parallel",
+            parent_eng: temen_runtime::compile_bytecode(&parent_mod).expect("compile bc parent"),
+            mode: RunMode::Parallel,
+            prog_a: bc_prog_a,
+            prog_b: bc_prog_b,
+        },
+    ];
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let jit_lib = compile_library_cranelift(&lib_unit).expect("compile jit lib");
+        let jit_a = compile_library_cranelift(&child_a_unit).expect("compile jit child_a");
+        let jit_b = compile_library_cranelift(&child_b_unit).expect("compile jit child_b");
+        let jit_prog_a = Arc::new(
+            link_libraries(&[jit_a, jit_lib.clone()], Some("entry")).expect("link jit prog_a"),
+        );
+        let jit_prog_b =
+            Arc::new(link_libraries(&[jit_b, jit_lib], Some("main")).expect("link jit prog_b"));
+        cases.push(DriverCase {
+            label: "cranelift-parallel",
+            parent_eng: temen_runtime::compile_cranelift(&parent_mod).expect("compile jit parent"),
+            mode: RunMode::Parallel,
+            prog_a: jit_prog_a,
+            prog_b: jit_prog_b,
+        });
+    }
+
+    for DriverCase {
+        label,
+        parent_eng,
+        mode,
+        prog_a,
+        prog_b,
+    } in cases
+    {
+        let cache = Arc::new(temen_runtime::CodeCache::new());
+        let out = temen_runtime::run(
+            parent_eng,
+            0,
+            &[],
+            RunConfig {
+                mode,
+                code_cache: Some(Arc::clone(&cache)),
+                initial_grants: vec![
+                    temen_runtime::InitialGrant {
+                        name: "inst".into(),
+                        kind: temen_runtime::GrantKind::Instantiator,
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "budget".into(),
+                        kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "child_a".into(),
+                        kind: temen_runtime::GrantKind::LinkedProgram(prog_a),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "child_b".into(),
+                        kind: temen_runtime::GrantKind::LinkedProgram(prog_b),
+                    },
+                ],
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![316]),
+            "{label}: expected 20 + 8 + 0 + 33 + 33 + 111 + 111 = 316"
+        );
+        assert_eq!(
+            cache.compiled(),
+            0,
+            "{label}: spawning LinkedProgram children must not compile any new module"
+        );
+        assert_eq!(
+            cache.compiled_libraries(),
+            0,
+            "{label}: spawning LinkedProgram children must not recompile any library"
+        );
+    }
+}
+
+/// `#3331`: spawning a `LinkedProgram` compiled for the wrong backend refuses cleanly with
+/// `SpawnRefusal::Module` rather than trapping or executing mismatched code.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn stage4_pic_linked_program_refuses_backend_mismatch() {
+    let child_src = r#"
+memory 20
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  v1 = i64.const 1
+  return v1
+}
+}
+"#;
+    let parent_src = r#"
+memory 18
+data 32768 "inst"
+data 32784 "budget"
+data 32800 "child"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpb = i64.const 32784
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpc = i64.const 32800
+  vlc = i64.const 5
+  vchild = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vchild offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vz32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vz32 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vrc = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vout = i64.extend_i32_s vrc
+  return vout
+}
+}
+"#;
+    let u = unit(child_src);
+    let bc_prog =
+        Arc::new(link_libraries(&[compile_library_bytecode(&u).unwrap()], Some("main")).unwrap());
+    let jit_parent = temen_runtime::compile_cranelift(&parse_module(parent_src).unwrap()).unwrap();
+    let out = temen_runtime::run(
+        jit_parent,
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "inst".into(),
+                    kind: temen_runtime::GrantKind::Instantiator,
+                },
+                temen_runtime::InitialGrant {
+                    name: "budget".into(),
+                    kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                temen_runtime::InitialGrant {
+                    name: "child".into(),
+                    kind: temen_runtime::GrantKind::LinkedProgram(bc_prog),
+                },
+            ],
+            ..RunConfig::default()
+        },
+    );
+    assert_eq!(
+        out.exit,
+        ContextExit::Returned(vec![temen_ir::SpawnRefusal::Module.errno()]),
+        "backend mismatch must refuse with SpawnRefusal::Module"
+    );
+}

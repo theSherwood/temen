@@ -401,6 +401,7 @@ pub struct LinkedProgram {
     backend: LinkedBackend,
     entry_lib: usize,
     entry_func: u32,
+    child_entry_ok: bool,
     exports: BTreeMap<String, (usize, u32)>,
     memory_size_log2: Option<u8>,
     initial_data: Arc<[Data]>,
@@ -416,6 +417,22 @@ impl LinkedProgram {
     /// Default entry `(lib_idx, func_idx)` resolved at link time.
     pub fn entry(&self) -> (usize, u32) {
         (self.entry_lib, self.entry_func)
+    }
+
+    /// True if the linked program's default entry satisfies [`temen_ir::child_entry_ok`]
+    /// for §14 child-domain spawn (`#3331`).
+    pub fn child_entry_ok(&self) -> bool {
+        self.child_entry_ok
+    }
+
+    /// True if this linked program targets the Bytecode backend.
+    pub fn is_bytecode(&self) -> bool {
+        matches!(self.backend, LinkedBackend::Bytecode { .. })
+    }
+
+    /// True if this linked program targets the Cranelift JIT backend.
+    pub fn is_cranelift(&self) -> bool {
+        !self.is_bytecode()
     }
 
     /// Look up an exported symbol across all linked libraries, returning `(lib_idx, local_func)`.
@@ -996,10 +1013,31 @@ fn link_libraries_impl(
         }
     };
 
+    let child_entry_ok = views[entry_lib]
+        .func_type_id(entry_func)
+        .is_some_and(|tid| {
+            use temen_ir::{FuncType, ValType};
+            const CANDIDATES: &[(&[ValType], &[ValType])] = &[
+                (&[], &[]),
+                (&[], &[ValType::I32]),
+                (&[], &[ValType::I64]),
+                (&[ValType::I64], &[ValType::I64]),
+                (&[ValType::I64, ValType::I64], &[ValType::I64]),
+            ];
+            CANDIDATES.iter().any(|(p, r)| {
+                temen_ir::child_entry_ok(p, r)
+                    && TypeId::of_func_type(&FuncType {
+                        params: p.to_vec(),
+                        results: r.to_vec(),
+                    }) == tid
+            })
+        });
+
     Ok(LinkedProgram {
         backend,
         entry_lib,
         entry_func,
+        child_entry_ok,
         exports: exports_map,
         memory_size_log2,
         initial_data: initial_data.into(),

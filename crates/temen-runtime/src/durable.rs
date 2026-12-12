@@ -362,6 +362,11 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                         "live CompiledLibrary handle",
                     ));
                 }
+                CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(_)) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live LinkedProgram handle",
+                    ));
+                }
                 CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
                     return Err(RuntimeSnapshotError::NonDurable(
                         "live Offer/LiveImpl handle",

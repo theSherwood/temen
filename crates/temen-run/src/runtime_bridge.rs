@@ -73,6 +73,8 @@ pub(crate) enum RuntimeGrant {
     ModuleLoader,
     /// Pre-verified `Module` capability (`HostCap::module(Arc<Module>)`).
     Module(Arc<Module>),
+    /// Stage 4 compile-once PIC `LinkedProgram` capability (`HostCap::linked_program`, `#3331`).
+    LinkedProgram(Arc<temen_runtime::LinkedProgram>),
     /// Child 3-dim `Budget` split from root (`HostCap::budget` / `HostCap::detached_budget`).
     Budget {
         fuel: Option<u64>,
@@ -502,6 +504,17 @@ fn wire_host_cap(
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Module(eng),
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::LinkedProgram(program) => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::LinkedProgram(Arc::clone(program)),
             });
             let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
                 grant_name: name.to_string(),
