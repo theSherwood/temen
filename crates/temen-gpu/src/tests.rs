@@ -841,3 +841,287 @@ fn the_js_form_of_every_command_is_balanced() {
     assert_eq!((depth, in_str), (0, false));
     assert!(out.contains(r#""// \"quoted\" \\ and\n\ta control \u0001""#));
 }
+
+#[test]
+fn guest_memory_uploads_round_trip_and_fail_closed() {
+    use buffer_usage as bu;
+    use texture_usage as tu;
+
+    let cmds = vec![
+        Command::CreateBuffer {
+            id: 1,
+            size: 128,
+            usage: bu::COPY_DST | bu::COPY_SRC,
+        },
+        Command::CreateTexture(Texture {
+            id: 2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: tu::COPY_DST | tu::TEXTURE_BINDING,
+            dimension: TextureDimension::D2,
+            size: [4, 2, 1],
+            mips: 1,
+            samples: 1,
+        }),
+        Command::WriteBufferFromGuest {
+            buffer: 1,
+            offset: 8,
+            guest_ptr: 1024,
+            len: 16,
+        },
+        Command::WriteTextureFromGuest {
+            texture: TextureCopy {
+                texture: 2,
+                mip: 0,
+                origin: [1, 0, 0],
+            },
+            size: [2, 2, 1],
+            bytes_per_row: 8,
+            rows_per_image: 2,
+            guest_ptr: 2048,
+            len: 16,
+        },
+    ];
+    let bytes = stream(&cmds);
+    assert_eq!(decode(&bytes).unwrap(), cmds);
+
+    // Non-zero padding word in WriteBufferFromGuest must fail decode closed.
+    let mut bad = stream(&[Command::WriteBufferFromGuest {
+        buffer: 1,
+        offset: 0,
+        guest_ptr: 1024,
+        len: 16,
+    }]);
+    bad[12] = 1; // reserved u32 right after buffer id
+    assert!(decode(&bad).is_err());
+
+    // Execute through Gpu::call with a valid guest window.
+    let mut gpu = Gpu::new(Fake::default());
+    let mut mem = Mem(vec![0u8; 4096]);
+    mem.0[..bytes.len()].copy_from_slice(&bytes);
+    mem.0[1024..1040].copy_from_slice(&[0xAA; 16]);
+    mem.0[2048..2064].copy_from_slice(&[0x55; 16]);
+    assert_eq!(
+        gpu.call(op::SUBMIT, &[0, bytes.len() as i64], Some(&mut mem)),
+        0
+    );
+    assert_eq!(gpu.backend.ran, 4);
+
+    // JS serialization reads guest bytes straight into blob and emits standard queue steps.
+    let (mut js_out, mut js_blob) = (String::new(), Vec::new());
+    js::to_js_with_window(&cmds[2..], Some(&mut mem), &mut js_out, &mut js_blob).unwrap();
+    assert_eq!(&js_blob[..16], &[0xAA; 16]);
+    assert_eq!(&js_blob[16..32], &[0x55; 16]);
+    assert!(js_out.contains(r#"["queue","writeBuffer",[{"$":1},8,{"@":[0,16]}]]"#));
+    assert!(js_out.contains(r#"["queue","writeTexture","#));
+
+    // OOB guest pointer fails closed with EFAULT without running or mutating Session!
+    let oob = stream(&[
+        Command::CreateBuffer {
+            id: 99,
+            size: 32,
+            usage: bu::COPY_DST,
+        },
+        Command::WriteBufferFromGuest {
+            buffer: 99,
+            offset: 0,
+            guest_ptr: 4090,
+            len: 16,
+        },
+    ]);
+    mem.0[..oob.len()].copy_from_slice(&oob);
+    assert_eq!(
+        gpu.call(op::SUBMIT, &[0, oob.len() as i64], Some(&mut mem)),
+        errno::EFAULT
+    );
+    assert_eq!(gpu.backend.ran, 4, "OOB stream must not execute");
+    assert_eq!(
+        gpu.session.kind(99),
+        None,
+        "OOB stream must leave Session untouched"
+    );
+
+    // Overflowing guest range and zero length fail closed with EINVAL.
+    let overflow = stream(&[Command::WriteBufferFromGuest {
+        buffer: 1,
+        offset: 0,
+        guest_ptr: u64::MAX - 4,
+        len: 16,
+    }]);
+    mem.0[..overflow.len()].copy_from_slice(&overflow);
+    assert_eq!(
+        gpu.call(op::SUBMIT, &[0, overflow.len() as i64], Some(&mut mem)),
+        errno::EINVAL
+    );
+    let zero = stream(&[Command::WriteTextureFromGuest {
+        texture: TextureCopy {
+            texture: 2,
+            mip: 0,
+            origin: [0, 0, 0],
+        },
+        size: [1, 1, 1],
+        bytes_per_row: 4,
+        rows_per_image: 1,
+        guest_ptr: 1024,
+        len: 0,
+    }]);
+    mem.0[..zero.len()].copy_from_slice(&zero);
+    assert_eq!(
+        gpu.call(op::SUBMIT, &[0, zero.len() as i64], Some(&mut mem)),
+        errno::EINVAL
+    );
+    assert_eq!(gpu.backend.ran, 4);
+
+    // Submitting WriteBufferFromGuest without a Window fails closed with EINVAL.
+    let no_win = stream(&[Command::WriteBufferFromGuest {
+        buffer: 1,
+        offset: 0,
+        guest_ptr: 0,
+        len: 16,
+    }]);
+    assert_eq!(gpu.submit(&no_win), errno::EINVAL);
+    assert_eq!(gpu.backend.ran, 4);
+}
+
+#[test]
+fn imported_texture_is_strictly_read_only_in_session() {
+    use buffer_usage as bu;
+
+    let mut s = Session::new();
+    // Invalid / colliding IDs fail atomically.
+    assert!(s.import_texture(0, 1).is_err());
+    assert!(s.import_texture(5, 5).is_err());
+    assert!(s.import_texture(10, 11).is_ok());
+    assert!(s.import_texture(10, 12).is_err());
+    assert_eq!(s.kind(12), None);
+    assert!(s.is_read_only(10));
+    assert!(s.is_read_only(11));
+
+    // Create a scratch buffer and a derived view of the imported texture.
+    s.check(&[
+        Command::CreateBuffer {
+            id: 1,
+            size: 256,
+            usage: bu::COPY_SRC | bu::COPY_DST,
+        },
+        Command::CreateView {
+            id: 12,
+            texture: 10,
+        },
+    ])
+    .unwrap();
+    assert!(s.is_read_only(12), "derived view must inherit read_only");
+
+    // Every mutation and render-target attempt against texture 10 / views 11 & 12 must be refused.
+    let forbidden: Vec<Vec<Command<'static>>> = vec![
+        vec![Command::WriteTexture {
+            texture: TextureCopy {
+                texture: 10,
+                mip: 0,
+                origin: [0, 0, 0],
+            },
+            size: [1, 1, 1],
+            bytes_per_row: 4,
+            rows_per_image: 1,
+            data: &[1, 2, 3, 4],
+        }],
+        vec![Command::WriteTextureFromGuest {
+            texture: TextureCopy {
+                texture: 10,
+                mip: 0,
+                origin: [0, 0, 0],
+            },
+            size: [1, 1, 1],
+            bytes_per_row: 4,
+            rows_per_image: 1,
+            guest_ptr: 0,
+            len: 4,
+        }],
+        vec![Command::CopyBufferToTexture {
+            buffer: BufferCopy {
+                buffer: 1,
+                offset: 0,
+                bytes_per_row: 256,
+                rows_per_image: 1,
+            },
+            texture: TextureCopy {
+                texture: 10,
+                mip: 0,
+                origin: [0, 0, 0],
+            },
+            size: [1, 1, 1],
+        }],
+        vec![Command::CopyTextureToBuffer {
+            buffer: BufferCopy {
+                buffer: 1,
+                offset: 0,
+                bytes_per_row: 256,
+                rows_per_image: 1,
+            },
+            texture: TextureCopy {
+                texture: 10,
+                mip: 0,
+                origin: [0, 0, 0],
+            },
+            size: [1, 1, 1],
+        }],
+        vec![
+            Command::BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    view: 11,
+                    resolve: None,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear: [0.0; 4],
+                }],
+            },
+            Command::EndPass,
+        ],
+        vec![
+            Command::BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    view: 12,
+                    resolve: None,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear: [0.0; 4],
+                }],
+            },
+            Command::EndPass,
+        ],
+    ];
+    for cmds in &forbidden {
+        assert!(
+            s.check(cmds).is_err(),
+            "expected read-only refusal for {cmds:?}"
+        );
+    }
+
+    // Binding imported view 11 in a bind group and destroying local refs must succeed.
+    s.check(&[
+        Command::CreateShaderModule { id: 2, wgsl: WGSL },
+        Command::CreateComputePipeline {
+            id: 3,
+            module: 2,
+            entry: "main",
+        },
+        Command::BindGroupLayoutOf {
+            id: 4,
+            pipeline: 3,
+            group: 0,
+        },
+        Command::CreateBindGroup {
+            id: 5,
+            layout: 4,
+            entries: vec![BindEntry {
+                binding: 0,
+                resource: Resource::View(11),
+            }],
+        },
+        Command::Destroy { id: 12 },
+        Command::Destroy { id: 11 },
+        Command::Destroy { id: 10 },
+    ])
+    .unwrap();
+    assert_eq!(s.kind(10), None);
+    assert_eq!(s.kind(11), None);
+}

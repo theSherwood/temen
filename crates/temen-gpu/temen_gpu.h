@@ -17,7 +17,16 @@ extern int __vm_cap_resolve(const char *name, long len);
 extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
 
 /* The ops. */
-enum { GPU_OP_SUBMIT = 0, GPU_OP_READ = 1, GPU_OP_ERROR = 2, GPU_OP_SURFACE = 3 };
+enum {
+  GPU_OP_SUBMIT = 0,
+  GPU_OP_READ = 1,
+  GPU_OP_ERROR = 2,
+  GPU_OP_SURFACE = 3,
+  GPU_OP_EXPORT_TEXTURE = 4,
+  GPU_OP_IMPORT_TEXTURE = 5,
+  GPU_OP_REVOKE_TEXTURE = 6,
+};
+enum { GPU_TEX_OP_INFO = 0, GPU_TEX_OP_STAGE = 1, GPU_TEX_OP_CLOSE = 2 };
 
 /* What the ops return besides a length or 0. */
 enum {
@@ -27,6 +36,7 @@ enum {
   GPU_EFAULT = -14,
   GPU_ENODEV = -19,
   GPU_EINVAL = -22,
+  GPU_ENOSPC = -28,
 };
 
 /* GPUBufferUsage, GPUTextureUsage and GPUColorWrite, as WebGPU numbers them. */
@@ -459,6 +469,51 @@ typedef struct {
 /* The surface the host bound: 0, or GPU_ENODEV with none. */
 static long gpu_surface(gpu_surface_info *out) {
   return __vm_host_call(gpu_cap(), GPU_OP_SURFACE, (long)out, 0, 0, 0);
+}
+
+/* Out-of-band guest-memory uploads (#3329): pass (ptr, len) instead of copying inline into `s`. */
+static void gpu_write_buffer_from_guest(gpu_stream *s, unsigned buffer, unsigned long long offset,
+                                        const void *data, unsigned long long n) {
+  struct {
+    unsigned buffer, pad;
+    unsigned long long offset, guest_ptr, len;
+  } r = {buffer, 0, offset, (unsigned long long)(unsigned long)data, n};
+  gpu__record(s, 30, &r, sizeof r);
+}
+
+static void gpu_write_texture_from_guest(gpu_stream *s, unsigned texture, unsigned x, unsigned y,
+                                         unsigned width, unsigned height, unsigned bytes_per_row,
+                                         const void *data, unsigned long long n) {
+  struct {
+    unsigned texture, mip, x, y, z, width, height, depth, bytes_per_row, rows_per_image;
+    unsigned long long guest_ptr, len;
+  } r = {texture, 0,      x,      y, 0, width, height, 1, bytes_per_row, height,
+         (unsigned long long)(unsigned long)data, n};
+  gpu__record(s, 31, &r, sizeof r);
+}
+
+/* Cross-domain read-only texture export/import (#3330). */
+typedef struct {
+  unsigned width, height, format, flags; /* flags & 1 == revoked */
+} gpu_texture_info;
+
+static long gpu_export_texture(unsigned texture) {
+  return __vm_host_call(gpu_cap(), GPU_OP_EXPORT_TEXTURE, texture, 0, 0, 0);
+}
+static long gpu_import_texture(long ticket, unsigned dst_texture, unsigned dst_view) {
+  return __vm_host_call(gpu_cap(), GPU_OP_IMPORT_TEXTURE, ticket, dst_texture, dst_view, 0);
+}
+static long gpu_revoke_texture(unsigned texture) {
+  return __vm_host_call(gpu_cap(), GPU_OP_REVOKE_TEXTURE, texture, 0, 0, 0);
+}
+static long gpu_tex_info(int tex_cap, gpu_texture_info *out) {
+  return __vm_host_call(tex_cap, GPU_TEX_OP_INFO, (long)out, 0, 0, 0);
+}
+static long gpu_tex_stage(int tex_cap) {
+  return __vm_host_call(tex_cap, GPU_TEX_OP_STAGE, 0, 0, 0, 0);
+}
+static long gpu_tex_close(int tex_cap) {
+  return __vm_host_call(tex_cap, GPU_TEX_OP_CLOSE, 0, 0, 0, 0);
 }
 
 #endif

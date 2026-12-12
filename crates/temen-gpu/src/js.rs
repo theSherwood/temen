@@ -21,10 +21,22 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::command::*;
-use crate::Id;
+use crate::{Id, Window};
 
 /// Appends the JSON form of `cmds` to `out`, and their data to `blob`.
 pub fn to_js(cmds: &[Command<'_>], out: &mut String, blob: &mut Vec<u8>) {
+    let _ = to_js_with_window(cmds, None, out, blob);
+}
+
+/// Appends the JSON form of `cmds` to `out`, and their data (including out-of-band guest-memory
+/// ranges from `WriteBufferFromGuest` / `WriteTextureFromGuest`, `#3329`) to `blob`.
+/// Returns `Err` if a guest-memory range could not be read from `window`.
+pub fn to_js_with_window(
+    cmds: &[Command<'_>],
+    mut window: Option<&mut dyn Window>,
+    out: &mut String,
+    blob: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     let mut j = Js {
         out,
         blob,
@@ -33,10 +45,11 @@ pub fn to_js(cmds: &[Command<'_>], out: &mut String, blob: &mut Vec<u8>) {
     };
     j.out.push('[');
     for c in cmds {
-        j.command(c);
+        j.command(c, &mut window)?;
     }
     j.flush();
     j.out.push(']');
+    Ok(())
 }
 
 struct Js<'o> {
@@ -75,6 +88,25 @@ impl Js<'_> {
         let at = self.blob.len();
         self.blob.extend_from_slice(data);
         let _ = write!(self.out, "{{\"@\":[{at},{}]}}", data.len());
+    }
+    fn guest_bytes(
+        &mut self,
+        window: &mut Option<&mut dyn Window>,
+        guest_ptr: u64,
+        len: u64,
+    ) -> Result<(), &'static str> {
+        let window = window
+            .as_mut()
+            .ok_or("guest-memory write requires a guest window")?;
+        let n = usize::try_from(len).map_err(|_| "guest-memory write length overflows")?;
+        let at = self.blob.len();
+        self.blob.resize(at + n, 0);
+        if window.read_into(guest_ptr, &mut self.blob[at..]).is_none() {
+            self.blob.truncate(at);
+            return Err("guest-memory range is outside the window");
+        }
+        let _ = write!(self.out, "{{\"@\":[{at},{n}]}}");
+        Ok(())
     }
     fn str(&mut self, s: &str) {
         self.out.push('"');
@@ -142,7 +174,11 @@ impl Js<'_> {
         let _ = write!(self.out, "[{},{},{}]", s[0], s[1], s[2]);
     }
 
-    fn command(&mut self, c: &Command<'_>) {
+    fn command(
+        &mut self,
+        c: &Command<'_>,
+        window: &mut Option<&mut dyn Window>,
+    ) -> Result<(), &'static str> {
         match c {
             Command::CreateBuffer { id, size, usage } => {
                 self.step("\"device\"", "createBuffer");
@@ -368,6 +404,43 @@ impl Js<'_> {
                 self.out.push(']');
                 self.close();
             }
+            Command::WriteBufferFromGuest {
+                buffer,
+                offset,
+                guest_ptr,
+                len,
+            } => {
+                self.flush();
+                self.step("\"queue\"", "writeBuffer");
+                self.out.push('[');
+                self.obj(Obj(*buffer));
+                let _ = write!(self.out, ",{offset},");
+                self.guest_bytes(window, *guest_ptr, *len)?;
+                self.out.push(']');
+                self.close();
+            }
+            Command::WriteTextureFromGuest {
+                texture,
+                size,
+                bytes_per_row,
+                rows_per_image,
+                guest_ptr,
+                len,
+            } => {
+                self.flush();
+                self.step("\"queue\"", "writeTexture");
+                self.out.push('[');
+                self.texture_copy(texture);
+                self.out.push(',');
+                self.guest_bytes(window, *guest_ptr, *len)?;
+                let _ = write!(
+                    self.out,
+                    ",{{\"offset\":0,\"bytesPerRow\":{bytes_per_row},\"rowsPerImage\":{rows_per_image}}},"
+                );
+                self.extent(*size);
+                self.out.push(']');
+                self.close();
+            }
             Command::BeginRenderPass { colors } => {
                 self.encoder();
                 self.step("\"enc\"", "beginRenderPass");
@@ -578,5 +651,6 @@ impl Js<'_> {
                 self.close();
             }
         }
+        Ok(())
     }
 }

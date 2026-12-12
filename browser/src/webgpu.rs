@@ -61,8 +61,17 @@ impl Drop for Js {
 
 impl Backend for Js {
     fn run(&mut self, cmds: &[Command<'_>]) -> Result<(), Fault> {
+        self.run_with_window(cmds, None)
+    }
+
+    fn run_with_window(
+        &mut self,
+        cmds: &[Command<'_>],
+        window: Option<&mut dyn temen_gpu::Window>,
+    ) -> Result<(), Fault> {
         let (mut json, mut blob) = (String::new(), Vec::new());
-        temen_gpu::js::to_js(cmds, &mut json, &mut blob);
+        temen_gpu::js::to_js_with_window(cmds, window, &mut json, &mut blob)
+            .map_err(|why| Fault::GuestFault(why.into()))?;
         // SAFETY: `json` and `blob` outlive the synchronous call, which only reads them.
         let r = unsafe {
             webgpu_submit(
@@ -136,12 +145,37 @@ pub struct KernelWindow<'m>(pub &'m dyn temen_kernel::GuestMem);
 
 impl temen_gpu::Window for KernelWindow<'_> {
     fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let len = usize::try_from(len).ok()?;
-        let mut buf = vec![0u8; len];
-        self.0.read_bytes(ptr, &mut buf).ok()?;
-        Some(buf)
+        self.0.read_vec(ptr, len).ok()
     }
     fn write(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
         self.0.write_bytes(ptr, bytes).ok()
+    }
+    fn read_into(&mut self, ptr: u64, dst: &mut [u8]) -> Option<()> {
+        self.0.read_bytes(ptr, dst).ok()
+    }
+    fn check_range(&mut self, ptr: u64, len: u64) -> bool {
+        let Some(end) = ptr.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        if end > self.0.reserved_size() {
+            return false;
+        }
+        let step = self.0.page_size().max(1);
+        let mut probe = [0u8; 1];
+        let mut at = ptr;
+        while at < end {
+            if self.0.read_bytes(at, &mut probe).is_err() {
+                return false;
+            }
+            let next = at.saturating_add(step);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        self.0.read_bytes(end - 1, &mut probe).is_ok()
     }
 }

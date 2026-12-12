@@ -22,20 +22,26 @@
 //! Kept in its own workspace-excluded crate (like `temen-llvm`) so the heavy `wgpu` dependency
 //! never enters the default build.
 
+#[cfg(feature = "cap")]
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+#[cfg(feature = "cap")]
+use std::sync::atomic::AtomicU64 as CapAtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use temen_gpu::command::*;
 use temen_gpu::enums::*;
-use temen_gpu::{Backend, Fault, Id, Readback, SurfaceInfo};
+#[cfg(feature = "cap")]
+use temen_gpu::{op, tex_op};
+use temen_gpu::{errno, Backend, Fault, Id, Readback, SurfaceInfo};
 #[cfg(feature = "cap")]
 use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
 #[cfg(feature = "cap")]
 use temen_run::HostCap;
 #[cfg(feature = "cap")]
-use temen_runtime::CapHandler;
+use temen_runtime::{CapHandler, CapResult};
 
 /// What an embedder's window must be for [`Surface::Window`]: wgpu's, so that an embedder names
 /// it without depending on wgpu itself. A winit window is one, as is anything with raw window and
@@ -139,43 +145,407 @@ impl Frames {
     }
 }
 
-/// The `webgpu` capability: grant it under the name `"webgpu"`. Each host instantiation holds its
-/// own device, made on first use.
+/// Maximum number of unstaged read-only texture import tickets a single domain may hold pending
+/// concurrently, preventing unbounded host-side growth.
 #[cfg(feature = "cap")]
-pub fn webgpu_cap(surface: Surface) -> HostCap {
-    struct WgpuCap(Mutex<temen_gpu::Gpu<Wgpu>>);
+const MAX_STAGED_PER_DOMAIN: usize = 64;
 
-    impl CapHandler for WgpuCap {
-        fn call(
-            &self,
-            _domain: DomainId,
-            _ctx: ContextId,
-            _handle: i32,
-            _type_id: u32,
-            op: u32,
-            args: &[i64],
-            mem: Option<&dyn GuestMem>,
-        ) -> CapOutcome {
-            let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let r = match mem {
-                Some(m) => gpu.call(op, args, Some(&mut Window(m))),
-                None => gpu.call(op, args, None),
-            };
-            CapOutcome::Ready(vec![r])
+/// Shared underlying WebGPU device, queue, and domain-scoped texture-export registry (`#3330`).
+///
+/// Domains granted capabilities from the same [`WebGpuHub`] share one `wgpu::Device` so a producer
+/// domain can export a read-only offscreen texture capability and a sibling compositor domain can
+/// sample it directly with zero CPU copies and zero GPU readback, while keeping each domain's
+/// [`temen_gpu::Session`], ID namespace, readbacks, and validation errors isolated.
+#[derive(Clone, Default)]
+pub struct WebGpuHub {
+    inner: Arc<HubInner>,
+}
+
+struct HubInner {
+    /// Optional window handle used to select a presentation-compatible adapter on first open.
+    preferred_window: Option<Arc<dyn WindowHandle>>,
+    device: Mutex<Option<Result<SharedDevice, String>>>,
+    /// Serializes `push_error_scope` / `pop_error_scope` across domains sharing one `wgpu::Device`
+    /// so validation/OOM errors are strictly attributed to the submitting domain.
+    scope_lock: Mutex<()>,
+    /// Domain-authenticated single-use import tickets: `(domain_id, ticket) -> ExportedTexture`.
+    #[cfg(feature = "cap")]
+    staged: Mutex<HashMap<(u64, u64), Arc<ExportedTexture>>>,
+    #[cfg(feature = "cap")]
+    next_ticket: CapAtomicU64,
+}
+
+impl Default for HubInner {
+    fn default() -> Self {
+        HubInner {
+            preferred_window: None,
+            device: Mutex::new(None),
+            scope_lock: Mutex::new(()),
+            #[cfg(feature = "cap")]
+            staged: Mutex::new(HashMap::new()),
+            #[cfg(feature = "cap")]
+            next_ticket: CapAtomicU64::new(1),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SharedDevice {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// A read-only exported offscreen texture owned by a [`WebGpuHub`] (`#3330`).
+///
+/// Holds a `wgpu::Texture` reference so the underlying GPU resource remains valid even if the
+/// producer domain exits or drops its local handle, until every importing domain drops its ref.
+pub struct ExportedTexture {
+    hub: Arc<HubInner>,
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    revoked: AtomicBool,
+}
+
+impl ExportedTexture {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn format(&self) -> TextureFormat {
+        self.format
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
+
+impl HubInner {
+    fn open_device(
+        &self,
+        window: Option<&Arc<dyn WindowHandle>>,
+    ) -> Result<(SharedDevice, Option<WindowSurface>), String> {
+        let mut guard = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let mut precreated_surface: Option<wgpu::Surface<'static>> = None;
+        let shared = match guard.as_ref() {
+            Some(Ok(d)) => d.clone(),
+            Some(Err(e)) => return Err(e.clone()),
+            None => {
+                let compat_win = window.or(self.preferred_window.as_ref());
+                let (d, surf) = SharedDevice::open(compat_win)?;
+                if window.is_some() {
+                    precreated_surface = surf;
+                }
+                *guard = Some(Ok(d.clone()));
+                d
+            }
+        };
+        drop(guard);
+        let ws = match window {
+            Some(w) => {
+                let surface = match precreated_surface {
+                    Some(s) => s,
+                    None => shared
+                        .instance
+                        .create_surface(wgpu::SurfaceTarget::Window(Box::new(Arc::clone(w))))
+                        .map_err(|e| format!("no surface for the window: {e}"))?,
+                };
+                Some(WindowSurface::new(surface, &shared.adapter)?)
+            }
+            None => None,
+        };
+        Ok((shared, ws))
+    }
+
+    #[cfg(feature = "cap")]
+    fn stage_for_domain(&self, domain: u64, exp: Arc<ExportedTexture>) -> Result<u64, i64> {
+        if exp.is_revoked() {
+            return Err(errno::ENOENT);
+        }
+        let mut map = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.keys().filter(|(d, _)| *d == domain).count();
+        if count >= MAX_STAGED_PER_DOMAIN {
+            return Err(errno::ENOSPC);
+        }
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        map.insert((domain, ticket), exp);
+        Ok(ticket)
+    }
+
+    #[cfg(feature = "cap")]
+    fn take_staged(&self, domain: u64, ticket: u64) -> Option<Arc<ExportedTexture>> {
+        let mut map = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let exp = map.remove(&(domain, ticket))?;
+        if exp.is_revoked() {
+            return None;
+        }
+        Some(exp)
+    }
+
+    fn purge_revoked(&self, _target: &Arc<ExportedTexture>) {
+        #[cfg(feature = "cap")]
+        {
+            let mut map = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| !Arc::ptr_eq(v, _target));
+        }
+    }
+}
+
+impl WebGpuHub {
+    /// Creates a new shared WebGPU hub (suitable for offscreen surfaces and headless testing).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new shared WebGPU hub whose shared adapter is selected to be compatible with
+    /// `window` so a windowed compositor and offscreen producer domains share one `wgpu::Device`.
+    pub fn with_window(window: Arc<dyn WindowHandle>) -> Self {
+        WebGpuHub {
+            inner: Arc::new(HubInner {
+                preferred_window: Some(window),
+                ..HubInner::default()
+            }),
         }
     }
 
-    // The guest's objects live on the GPU, which nothing here serializes (#1699).
-    HostCap::cap_handler(0, move || {
-        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::new(Wgpu::new(
-            surface.clone(),
+    /// Creates a `temen-runtime` [`CapHandler`] bound to `surface` and backed by this hub's shared
+    /// device (for direct `CapRouter` wiring).
+    #[cfg(feature = "cap")]
+    pub fn cap_handler(&self, surface: Surface) -> Arc<dyn CapHandler> {
+        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::new(Wgpu::new_in_hub(
+            self.clone(),
+            surface,
         )))))
-    })
+    }
+
+    /// Grants a `webgpu` capability bound to `surface` and backed by this hub's shared device.
+    ///
+    /// Each domain granted this capability receives its own isolated [`temen_gpu::Session`] and
+    /// object ID namespace, while sharing the underlying `wgpu::Device` so read-only exported
+    /// textures can be sampled across domains with zero CPU copies (`#3330`).
+    #[cfg(feature = "cap")]
+    pub fn cap(&self, surface: Surface) -> HostCap {
+        let hub = self.clone();
+        // The guest's objects live on the GPU, which nothing here serializes (#1699).
+        HostCap::cap_handler(0, move || hub.cap_handler(surface.clone()))
+    }
+}
+
+#[cfg(feature = "cap")]
+struct WgpuCap(Mutex<temen_gpu::Gpu<Wgpu>>);
+
+#[cfg(feature = "cap")]
+struct GpuTextureCap(Arc<ExportedTexture>);
+
+#[cfg(feature = "cap")]
+impl CapHandler for GpuTextureCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        CapOutcome::Ready(vec![errno::EINVAL])
+    }
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        _ctx: ContextId,
+        handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        match op {
+            tex_op::INFO => {
+                let Some(m) = mem else {
+                    return CapResult::ready1(errno::EFAULT);
+                };
+                let mut b = [0u8; 16];
+                b[..4].copy_from_slice(&self.0.width.to_le_bytes());
+                b[4..8].copy_from_slice(&self.0.height.to_le_bytes());
+                b[8..12].copy_from_slice(&self.0.format.code().to_le_bytes());
+                let flags: u32 = u32::from(self.0.is_revoked());
+                b[12..16].copy_from_slice(&flags.to_le_bytes());
+                if m.write_bytes(a(0) as u64, &b).is_err() {
+                    return CapResult::ready1(errno::EFAULT);
+                }
+                CapResult::ready1(0)
+            }
+            tex_op::STAGE => {
+                match self
+                    .0
+                    .hub
+                    .stage_for_domain(u64::from(domain.0), Arc::clone(&self.0))
+                {
+                    Ok(ticket) => CapResult::ready1(ticket as i64),
+                    Err(e) => CapResult::ready1(e),
+                }
+            }
+            tex_op::CLOSE => CapResult::CloseHandleAndReturn { handle, result: 0 },
+            _ => CapResult::ready1(errno::EINVAL),
+        }
+    }
+}
+
+#[cfg(feature = "cap")]
+impl CapHandler for WgpuCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let r = match mem {
+            Some(m) => gpu.call(op, args, Some(&mut Window(m))),
+            None => gpu.call(op, args, None),
+        };
+        CapOutcome::Ready(vec![r])
+    }
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op_code: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match op_code {
+            op::EXPORT_TEXTURE => {
+                let raw_id = a(0);
+                if !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_id) {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "export_texture: invalid texture id".into(),
+                    ));
+                }
+                let id = raw_id as Id;
+                if gpu.session.acquired().is_some_and(|(t, _)| t == id) {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "export_texture: cannot export the acquired surface texture".into(),
+                    ));
+                }
+                if gpu.session.is_read_only(id) {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "export_texture: cannot re-export an imported read-only texture".into(),
+                    ));
+                }
+                let Some(usage) = gpu.session.texture_usage(id) else {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "export_texture: id does not name a live texture".into(),
+                    ));
+                };
+                if usage & texture_usage::TEXTURE_BINDING == 0
+                    || usage & texture_usage::STORAGE_BINDING != 0
+                {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "export_texture: texture must have TEXTURE_BINDING and must not have STORAGE_BINDING"
+                            .into(),
+                    ));
+                }
+                match gpu.backend.export_texture(id) {
+                    Ok(exp) => CapResult::MintHostCap(Arc::new(GpuTextureCap(exp))),
+                    Err((e, msg)) => CapResult::ready1(gpu.record_error(e, msg)),
+                }
+            }
+            op::IMPORT_TEXTURE => {
+                let (ticket, raw_tex, raw_view) = (a(0), a(1), a(2));
+                if ticket <= 0
+                    || !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_tex)
+                    || !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_view)
+                {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "import_texture: invalid ticket or object ids".into(),
+                    ));
+                }
+                let (dst_tex, dst_view) = (raw_tex as Id, raw_view as Id);
+                let Some(exp) = gpu
+                    .backend
+                    .hub
+                    .inner
+                    .take_staged(u64::from(domain.0), ticket as u64)
+                else {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::ENOENT,
+                        "import_texture: unknown, cross-domain, or revoked texture ticket".into(),
+                    ));
+                };
+                if let Err(why) = gpu.session.import_texture(dst_tex, dst_view) {
+                    return CapResult::ready1(
+                        gpu.record_error(errno::EINVAL, format!("import_texture: {why}")),
+                    );
+                }
+                if let Err((e, msg)) = gpu.backend.import_texture(exp, dst_tex, dst_view) {
+                    return CapResult::ready1(gpu.record_error(e, msg));
+                }
+                CapResult::ready1(0)
+            }
+            op::REVOKE_TEXTURE => {
+                let raw_id = a(0);
+                if !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_id) {
+                    return CapResult::ready1(gpu.record_error(
+                        errno::EINVAL,
+                        "revoke_texture: invalid texture id".into(),
+                    ));
+                }
+                match gpu.backend.revoke_texture(raw_id as Id) {
+                    Ok(()) => CapResult::ready1(0),
+                    Err((e, msg)) => CapResult::ready1(gpu.record_error(e, msg)),
+                }
+            }
+            _ => {
+                let r = match mem {
+                    Some(m) => gpu.call(op_code, args, Some(&mut Window(m))),
+                    None => gpu.call(op_code, args, None),
+                };
+                CapResult::ready1(r)
+            }
+        }
+    }
+}
+
+/// The `webgpu` capability: grant it under the name `"webgpu"`. Each host instantiation holds its
+/// own device, made on first use. For cross-domain zero-copy texture sharing (`#3330`), construct
+/// capabilities from a shared [`WebGpuHub`].
+#[cfg(feature = "cap")]
+pub fn webgpu_cap(surface: Surface) -> HostCap {
+    let hub = match &surface {
+        Surface::Window { window, .. } => WebGpuHub::with_window(Arc::clone(window)),
+        _ => WebGpuHub::new(),
+    };
+    hub.cap(surface)
 }
 
 /// Whether this host has an adapter, hardware or software.
 pub fn adapter_available() -> bool {
-    Device::open(None).is_ok()
+    SharedDevice::open(None).is_ok()
 }
 
 /// The guest's window, as the protocol reaches it.
@@ -185,13 +555,38 @@ struct Window<'m>(&'m dyn GuestMem);
 #[cfg(feature = "cap")]
 impl temen_gpu::Window for Window<'_> {
     fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let len = usize::try_from(len).ok()?;
-        let mut buf = vec![0u8; len];
-        self.0.read_bytes(ptr, &mut buf).ok()?;
-        Some(buf)
+        self.0.read_vec(ptr, len).ok()
     }
     fn write(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
         self.0.write_bytes(ptr, bytes).ok()
+    }
+    fn read_into(&mut self, ptr: u64, dst: &mut [u8]) -> Option<()> {
+        self.0.read_bytes(ptr, dst).ok()
+    }
+    fn check_range(&mut self, ptr: u64, len: u64) -> bool {
+        let Some(end) = ptr.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        if end > self.0.reserved_size() {
+            return false;
+        }
+        let step = self.0.page_size().max(1);
+        let mut probe = [0u8; 1];
+        let mut at = ptr;
+        while at < end {
+            if self.0.read_bytes(at, &mut probe).is_err() {
+                return false;
+            }
+            let next = at.saturating_add(step);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        self.0.read_bytes(end - 1, &mut probe).is_ok()
     }
 }
 
@@ -215,10 +610,12 @@ struct WindowSurface {
     frame: Option<wgpu::SurfaceTexture>,
 }
 
-impl Device {
+impl SharedDevice {
     /// A hardware adapter if there is one, else a software one; for a window, one that can present
     /// to it.
-    fn open(window: Option<&Arc<dyn WindowHandle>>) -> Result<Device, String> {
+    fn open(
+        window: Option<&Arc<dyn WindowHandle>>,
+    ) -> Result<(SharedDevice, Option<wgpu::Surface<'static>>), String> {
         pollster::block_on(async {
             let instance = wgpu::Instance::default();
             let surface = match window {
@@ -248,15 +645,19 @@ impl Device {
                 .request_device(&wgpu::DeviceDescriptor::default(), None)
                 .await
                 .map_err(|e| format!("no WebGPU device: {e}"))?;
-            let window = match surface {
-                Some(surface) => Some(WindowSurface::new(surface, &adapter)?),
-                None => None,
-            };
-            Ok(Device {
-                device,
-                queue,
-                window,
-            })
+            // Validation and OOM errors are captured per-submit via `push_error_scope` /
+            // `pop_error_scope` so domains sharing a hub never see each other's errors; install a
+            // silent fallback so no uncaptured error can ever panic the host.
+            device.on_uncaptured_error(Box::new(|_| {}));
+            Ok((
+                SharedDevice {
+                    instance,
+                    adapter,
+                    device,
+                    queue,
+                },
+                surface,
+            ))
         })
     }
 }
@@ -343,7 +744,12 @@ impl WindowSurface {
 enum Obj {
     Free,
     Buffer(wgpu::Buffer),
-    Texture(wgpu::Texture),
+    Texture {
+        texture: wgpu::Texture,
+        format: TextureFormat,
+        exported: Option<Arc<ExportedTexture>>,
+    },
+    ImportedTexture(Arc<ExportedTexture>),
     View(wgpu::TextureView),
     Sampler(wgpu::Sampler),
     Module(wgpu::ShaderModule),
@@ -365,10 +771,14 @@ struct Pending {
 /// host that runs the protocol in-process, with no guest, such as a native compositor's tests, drives
 /// `temen_gpu::Gpu::new(Wgpu::new(surface))` itself: the same checks, device and surfaces.
 pub struct Wgpu {
+    hub: WebGpuHub,
     surface: Surface,
     device: Option<Result<Device, String>>,
     objs: Vec<Obj>,
     pending: Vec<Pending>,
+    /// Reusable staging buffer for `WriteTextureFromGuest` (and unaligned `WriteBufferFromGuest`)
+    /// so repeated guest-memory uploads avoid per-frame heap allocations (`#3329`).
+    upload_scratch: Vec<u8>,
     /// The offscreen surface's texture, made on the first acquire and again when its size changes.
     offscreen: Option<wgpu::Texture>,
     /// Whether the texture acquired is the surface's, which present shows, rather than a stand-in
@@ -380,11 +790,23 @@ pub struct Wgpu {
 
 impl Wgpu {
     pub fn new(surface: Surface) -> Self {
+        let hub = match &surface {
+            Surface::Window { window, .. } => WebGpuHub::with_window(Arc::clone(window)),
+            _ => WebGpuHub::new(),
+        };
+        Self::new_in_hub(hub, surface)
+    }
+
+    /// Creates a `Wgpu` backend sharing its underlying `wgpu::Device` with other backends on `hub`
+    /// (`#3330`).
+    pub fn new_in_hub(hub: WebGpuHub, surface: Surface) -> Self {
         Wgpu {
+            hub,
             surface,
             device: None,
             objs: Vec::new(),
             pending: Vec::new(),
+            upload_scratch: Vec::new(),
             offscreen: None,
             shown: false,
             error: Arc::default(),
@@ -392,17 +814,16 @@ impl Wgpu {
     }
 
     fn device(&mut self) -> Result<(), Fault> {
-        let error = Arc::clone(&self.error);
         let window = match &self.surface {
             Surface::Window { window, .. } => Some(window),
             _ => None,
         };
+        let hub = &self.hub.inner;
         let d = self.device.get_or_insert_with(|| {
-            Device::open(window).inspect(|d| {
-                // An error wgpu does not hand back is the guest's to read, never a host panic.
-                d.device.on_uncaptured_error(Box::new(move |e| {
-                    error.lock().unwrap().get_or_insert_with(|| e.to_string());
-                }));
+            hub.open_device(window).map(|(shared, window)| Device {
+                device: shared.device,
+                queue: shared.queue,
+                window,
             })
         });
         match d {
@@ -417,6 +838,93 @@ impl Wgpu {
             self.objs.resize_with(i + 1, || Obj::Free);
         }
         self.objs[i] = obj;
+    }
+
+    fn get_texture(&self, id: Id) -> &wgpu::Texture {
+        match &self.objs[id as usize] {
+            Obj::Texture { texture, .. } => texture,
+            Obj::ImportedTexture(exp) => &exp.texture,
+            _ => panic!("id {id} is not a live Texture"),
+        }
+    }
+
+    /// Exports a live local texture `id` as a read-only [`ExportedTexture`] shareable with sibling
+    /// domains on the same [`WebGpuHub`] (`#3330`).
+    pub fn export_texture(&mut self, id: Id) -> Result<Arc<ExportedTexture>, (i64, String)> {
+        if let Err(Fault::NoDevice(why) | Fault::GuestFault(why)) = self.device() {
+            return Err((errno::ENODEV, why));
+        }
+        let hub = Arc::clone(&self.hub.inner);
+        let Some(Obj::Texture {
+            texture,
+            format,
+            exported,
+        }) = self.objs.get_mut(id as usize)
+        else {
+            return Err((
+                errno::EINVAL,
+                format!("export_texture: id {id} is not a local texture"),
+            ));
+        };
+        if let Some(exp) = exported.as_ref() {
+            if !exp.is_revoked() {
+                return Ok(Arc::clone(exp));
+            }
+        }
+        let exp = Arc::new(ExportedTexture {
+            hub,
+            texture: texture.clone(),
+            width: texture.width(),
+            height: texture.height(),
+            format: *format,
+            revoked: AtomicBool::new(false),
+        });
+        *exported = Some(Arc::clone(&exp));
+        Ok(exp)
+    }
+
+    /// Imports a read-only [`ExportedTexture`] into `(dst_texture, dst_view)` on this backend
+    /// (`#3330`). Caller must have registered `(dst_texture, dst_view)` in `Session::import_texture`.
+    pub fn import_texture(
+        &mut self,
+        exp: Arc<ExportedTexture>,
+        dst_texture: Id,
+        dst_view: Id,
+    ) -> Result<(), (i64, String)> {
+        if !Arc::ptr_eq(&exp.hub, &self.hub.inner) {
+            return Err((
+                errno::EINVAL,
+                "import_texture: texture belongs to a different WebGpuHub".into(),
+            ));
+        }
+        if exp.is_revoked() {
+            return Err((errno::ENOENT, "import_texture: texture was revoked".into()));
+        }
+        if let Err(Fault::NoDevice(why) | Fault::GuestFault(why)) = self.device() {
+            return Err((errno::ENODEV, why));
+        }
+        let view = exp.texture.create_view(&Default::default());
+        self.set(dst_texture, Obj::ImportedTexture(exp));
+        self.set(dst_view, Obj::View(view));
+        Ok(())
+    }
+
+    /// Revokes any read-only export of local texture `id`, causing future staging/imports to fail
+    /// closed (`#3330`).
+    pub fn revoke_texture(&mut self, id: Id) -> Result<(), (i64, String)> {
+        let Some(Obj::Texture {
+            exported: Some(exp),
+            ..
+        }) = self.objs.get_mut(id as usize)
+        else {
+            return Err((
+                errno::ENOENT,
+                format!("revoke_texture: texture {id} has no export"),
+            ));
+        };
+        exp.revoked.store(true, Ordering::Release);
+        self.hub.inner.purge_revoked(exp);
+        Ok(())
     }
 }
 
@@ -433,19 +941,46 @@ macro_rules! get {
 
 impl Backend for Wgpu {
     fn run(&mut self, cmds: &[Command<'_>]) -> Result<(), Fault> {
+        self.run_with_window(cmds, None)
+    }
+
+    fn run_with_window(
+        &mut self,
+        cmds: &[Command<'_>],
+        window: Option<&mut dyn temen_gpu::Window>,
+    ) -> Result<(), Fault> {
         self.device()?;
-        let ran = catch_unwind(AssertUnwindSafe(|| self.execute(cmds)));
-        if let Err(panic) = ran {
-            let why = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            let why = format!("the WebGPU device failed, and is lost: {why}");
-            self.device = Some(Err(why.clone()));
-            return Err(Fault::NoDevice(why));
+        let hub_inner = Arc::clone(&self.hub.inner);
+        let scope_guard = hub_inner
+            .scope_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dev_handle = self.dev().device.clone();
+        dev_handle.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        dev_handle.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ran = catch_unwind(AssertUnwindSafe(|| self.execute(cmds, window)));
+        let val_err = pollster::block_on(dev_handle.pop_error_scope());
+        let oom_err = pollster::block_on(dev_handle.pop_error_scope());
+        drop(scope_guard);
+        for err in [val_err, oom_err].into_iter().flatten() {
+            self.error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| err.to_string());
         }
-        Ok(())
+        match ran {
+            Ok(res) => res,
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let why = format!("the WebGPU device failed, and is lost: {why}");
+                self.device = Some(Err(why.clone()));
+                Err(Fault::NoDevice(why))
+            }
+        }
     }
 
     fn readback(&mut self, buffer: Id) -> Readback {
@@ -508,7 +1043,11 @@ impl Backend for Wgpu {
 impl Wgpu {
     /// Runs a checked stream in order. Commands that record go into one encoder, which is
     /// submitted before anything that acts on the queue, so each command sees all before it.
-    fn execute(&mut self, cmds: &[Command<'_>]) {
+    fn execute(
+        &mut self,
+        cmds: &[Command<'_>],
+        mut window: Option<&mut dyn temen_gpu::Window>,
+    ) -> Result<(), Fault> {
         let mut enc: Option<wgpu::CommandEncoder> = None;
         let mut i = 0;
         while i < cmds.len() {
@@ -621,11 +1160,13 @@ impl Wgpu {
                 }
                 c @ (Command::WriteBuffer { .. }
                 | Command::WriteTexture { .. }
+                | Command::WriteBufferFromGuest { .. }
+                | Command::WriteTextureFromGuest { .. }
                 | Command::Readback { .. }
                 | Command::Present { .. }
                 | Command::Destroy { .. }) => {
                     self.flush(&mut enc);
-                    self.queue(c);
+                    self.queue(c, &mut window)?;
                 }
                 Command::Acquire { texture, view } => self.acquire(*texture, *view),
                 c => self.create(c),
@@ -633,6 +1174,7 @@ impl Wgpu {
             i += 1;
         }
         self.flush(&mut enc);
+        Ok(())
     }
 
     fn dev(&self) -> &Device {
@@ -650,7 +1192,7 @@ impl Wgpu {
 
     fn texture_copy(&self, t: &TextureCopy) -> wgpu::TexelCopyTextureInfo<'_> {
         wgpu::TexelCopyTextureInfo {
-            texture: get!(self, Texture, t.texture),
+            texture: self.get_texture(t.texture),
             mip_level: t.mip,
             origin: wgpu::Origin3d {
                 x: t.origin[0],
@@ -721,7 +1263,11 @@ impl Wgpu {
     }
 
     /// A command that acts on the queue, after the encoder before it is submitted.
-    fn queue(&mut self, c: &Command<'_>) {
+    fn queue(
+        &mut self,
+        c: &Command<'_>,
+        window: &mut Option<&mut dyn temen_gpu::Window>,
+    ) -> Result<(), Fault> {
         match c {
             Command::WriteBuffer {
                 buffer,
@@ -743,6 +1289,102 @@ impl Wgpu {
                 layout(0, *bytes_per_row, *rows_per_image),
                 extent(*size),
             ),
+            Command::WriteBufferFromGuest {
+                buffer,
+                offset,
+                guest_ptr,
+                len,
+            } => {
+                let Some(w) = window.as_mut() else {
+                    return Err(Fault::GuestFault(
+                        "write_buffer_from_guest requires a guest window".into(),
+                    ));
+                };
+                // Single-copy fast path directly into wgpu's staging belt when 4-byte aligned
+                // (every valid WebGPU buffer write); unaligned writes fall back to `write_buffer`
+                // so wgpu reports its standard validation error without panicking.
+                if *offset % wgpu::COPY_BUFFER_ALIGNMENT == 0
+                    && *len % wgpu::COPY_BUFFER_ALIGNMENT == 0
+                {
+                    if let Some(size) = NonZeroU64::new(*len) {
+                        if let Some(mut view) = self.dev().queue.write_buffer_with(
+                            get!(self, Buffer, *buffer),
+                            *offset,
+                            size,
+                        ) {
+                            if w.read_into(*guest_ptr, &mut view).is_none() {
+                                view.fill(0);
+                                return Err(Fault::GuestFault(format!(
+                                    "guest range [{guest_ptr:#x}, +{len}) faulted during write_buffer_from_guest"
+                                )));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let n = usize::try_from(*len)
+                    .map_err(|_| Fault::GuestFault("guest write length overflows usize".into()))?;
+                self.upload_scratch.resize(n, 0);
+                if w.read_into(*guest_ptr, &mut self.upload_scratch).is_none() {
+                    return Err(Fault::GuestFault(format!(
+                        "guest range [{guest_ptr:#x}, +{len}) faulted during write_buffer_from_guest"
+                    )));
+                }
+                let Some(Ok(d)) = &self.device else {
+                    panic!("no device");
+                };
+                let buf = match &self.objs[*buffer as usize] {
+                    Obj::Buffer(b) => b,
+                    _ => panic!("id {buffer} is not a live Buffer"),
+                };
+                d.queue.write_buffer(buf, *offset, &self.upload_scratch);
+            }
+            Command::WriteTextureFromGuest {
+                texture,
+                size,
+                bytes_per_row,
+                rows_per_image,
+                guest_ptr,
+                len,
+            } => {
+                let Some(w) = window.as_mut() else {
+                    return Err(Fault::GuestFault(
+                        "write_texture_from_guest requires a guest window".into(),
+                    ));
+                };
+                let n = usize::try_from(*len)
+                    .map_err(|_| Fault::GuestFault("guest write length overflows usize".into()))?;
+                self.upload_scratch.resize(n, 0);
+                if w.read_into(*guest_ptr, &mut self.upload_scratch).is_none() {
+                    return Err(Fault::GuestFault(format!(
+                        "guest range [{guest_ptr:#x}, +{len}) faulted during write_texture_from_guest"
+                    )));
+                }
+                let Some(Ok(d)) = &self.device else {
+                    panic!("no device");
+                };
+                let tex = match &self.objs[texture.texture as usize] {
+                    Obj::Texture { texture, .. } => texture,
+                    Obj::ImportedTexture(exp) => &exp.texture,
+                    _ => panic!("id {} is not a live Texture", texture.texture),
+                };
+                let copy = wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: texture.mip,
+                    origin: wgpu::Origin3d {
+                        x: texture.origin[0],
+                        y: texture.origin[1],
+                        z: texture.origin[2],
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                d.queue.write_texture(
+                    copy,
+                    &self.upload_scratch,
+                    layout(0, *bytes_per_row, *rows_per_image),
+                    extent(*size),
+                );
+            }
             Command::Readback {
                 buffer,
                 offset,
@@ -779,13 +1421,23 @@ impl Wgpu {
             Command::Destroy { id } => {
                 match std::mem::replace(&mut self.objs[*id as usize], Obj::Free) {
                     Obj::Buffer(b) => b.destroy(),
-                    Obj::Texture(t) => t.destroy(),
+                    Obj::Texture {
+                        texture, exported, ..
+                    } => {
+                        // Only destroy immediately when never exported; exported textures stay
+                        // alive via wgpu's internal refcount until every compositor drops its ref.
+                        if exported.is_none() {
+                            texture.destroy();
+                        }
+                    }
+                    Obj::ImportedTexture(_) => {}
                     _ => {}
                 }
                 self.pending.retain(|p| p.buffer != *id);
             }
             c => panic!("{} on the queue", c.name()),
         }
+        Ok(())
     }
 
     /// Gives `texture` and `view` the surface's next texture at its current size. A surface with
@@ -796,9 +1448,10 @@ impl Wgpu {
             Surface::None => panic!("acquire with no surface"),
             Surface::Offscreen { size, format, .. } => {
                 let (w, h) = size.get();
-                let format = texture_format(*format);
+                let proto_fmt = *format;
+                let format = texture_format(proto_fmt);
                 if w == 0 || h == 0 {
-                    Err(("the surface has no area".to_string(), format))
+                    Err(("the surface has no area".to_string(), format, proto_fmt))
                 } else {
                     let stale = self
                         .offscreen
@@ -807,7 +1460,7 @@ impl Wgpu {
                     if stale {
                         self.offscreen = Some(self.texture([w, h], format, "offscreen surface"));
                     }
-                    Ok(self.offscreen.clone().unwrap())
+                    Ok((self.offscreen.clone().unwrap(), proto_fmt))
                 }
             }
             Surface::Window { size, .. } => {
@@ -819,20 +1472,33 @@ impl Wgpu {
                     .window
                     .as_mut()
                     .expect("a window's device has its surface");
+                let proto_fmt = protocol_format(w.format).expect("chosen from the named formats");
                 if size.0 == 0 || size.1 == 0 {
-                    Err(("the window has no area".to_string(), w.format))
+                    Err(("the window has no area".to_string(), w.format, proto_fmt))
                 } else {
-                    w.acquire(&d.device, size).map_err(|why| (why, w.format))
+                    w.acquire(&d.device, size)
+                        .map(|t| (t, proto_fmt))
+                        .map_err(|why| (why, w.format, proto_fmt))
                 }
             }
         };
         self.shown = got.is_ok();
-        let t = got.unwrap_or_else(|(why, format)| {
+        let (t, proto_fmt) = got.unwrap_or_else(|(why, format, proto_fmt)| {
             self.error.lock().unwrap().get_or_insert(why);
-            self.texture([1, 1], format, "stand-in for a frame")
+            (
+                self.texture([1, 1], format, "stand-in for a frame"),
+                proto_fmt,
+            )
         });
         let v = t.create_view(&Default::default());
-        self.set(texture, Obj::Texture(t));
+        self.set(
+            texture,
+            Obj::Texture {
+                texture: t,
+                format: proto_fmt,
+                exported: None,
+            },
+        );
         self.set(view, Obj::View(v));
     }
 
@@ -933,24 +1599,28 @@ impl Wgpu {
             ),
             Command::CreateTexture(t) => (
                 t.id,
-                Obj::Texture(d.device.create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: extent(t.size),
-                    mip_level_count: t.mips,
-                    sample_count: t.samples,
-                    dimension: match t.dimension {
-                        TextureDimension::D1 => wgpu::TextureDimension::D1,
-                        TextureDimension::D2 => wgpu::TextureDimension::D2,
-                        TextureDimension::D3 => wgpu::TextureDimension::D3,
-                    },
-                    format: texture_format(t.format),
-                    usage: wgpu::TextureUsages::from_bits_truncate(t.usage),
-                    view_formats: &[],
-                })),
+                Obj::Texture {
+                    texture: d.device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: extent(t.size),
+                        mip_level_count: t.mips,
+                        sample_count: t.samples,
+                        dimension: match t.dimension {
+                            TextureDimension::D1 => wgpu::TextureDimension::D1,
+                            TextureDimension::D2 => wgpu::TextureDimension::D2,
+                            TextureDimension::D3 => wgpu::TextureDimension::D3,
+                        },
+                        format: texture_format(t.format),
+                        usage: wgpu::TextureUsages::from_bits_truncate(t.usage),
+                        view_formats: &[],
+                    }),
+                    format: t.format,
+                    exported: None,
+                },
             ),
             Command::CreateView { id, texture } => (
                 *id,
-                Obj::View(get!(self, Texture, *texture).create_view(&Default::default())),
+                Obj::View(self.get_texture(*texture).create_view(&Default::default())),
             ),
             Command::CreateSampler(s) => (
                 s.id,

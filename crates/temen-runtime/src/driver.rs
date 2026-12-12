@@ -8123,7 +8123,9 @@ fn step_carrier_once_inner(
                         let pid_or_err = execute_spawn_process(world, *plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
-                    CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                    CapResult::MintSharedRegion { .. }
+                    | CapResult::MintHostCap(_)
+                    | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
                     CapResult::FusedFutexWait(plan) => {
@@ -11099,6 +11101,7 @@ pub(crate) fn resume_inline_bytecode(
                     | CapResult::CloneDomain(_)
                     | CapResult::SpawnProcess(_)
                     | CapResult::MintSharedRegion { .. }
+                    | CapResult::MintHostCap(_)
                     | CapResult::CloseHandleAndReturn { .. } => {
                         // Process ops cannot replace/fork an inline offer provider frame.
                         exec.deliver_results(&[temen_ir::errno::ENOSYS]);
