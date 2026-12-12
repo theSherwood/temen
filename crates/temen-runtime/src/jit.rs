@@ -404,6 +404,10 @@ pub struct DomainJitState {
     pub bytecode_fn_table: Option<Arc<BytecodeFnTable>>,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub kernel_fn_table: Option<Arc<temen_jit::kernel_engine::KernelFnTable>>,
+    /// Lazily-compiled bytecode mirror of Cranelift §22 guest-JIT units keyed by `table_gen`,
+    /// used only when restoring/stepping a thawed Cranelift `FrameSnap` stack (`#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub thaw_bytecode_fn_table: Option<(u32, Arc<BytecodeFnTable>)>,
 }
 
 impl DomainJitState {
@@ -417,7 +421,71 @@ impl DomainJitState {
             bytecode_fn_table: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             kernel_fn_table: None,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            thaw_bytecode_fn_table: None,
         }
+    }
+
+    /// Build or return the cached bytecode mirror of this Cranelift domain's §22 guest-JIT
+    /// dispatch table and units (`#3319`), without touching `self.bytecode_fn_table`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn ensure_thaw_bytecode_fn_table(
+        &mut self,
+        base_code: &Arc<temen_bytecode::Code>,
+    ) -> Option<Arc<BytecodeFnTable>> {
+        if self.table_log2 == 0 && self.unit_registry.is_empty() {
+            return None;
+        }
+        if let Some((gen, ref tbl)) = self.thaw_bytecode_fn_table {
+            if gen == self.table_gen {
+                return Some(Arc::clone(tbl));
+            }
+        }
+        let bft = BytecodeFnTable::new(Arc::clone(base_code), self.table_log2);
+        for slot in &self.unit_registry {
+            let Some(unit) = slot.as_ref() else {
+                let _ = bft.register_unit(Arc::clone(base_code));
+                continue;
+            };
+            let bc_code = if let Some(m) = unit
+                .code
+                .as_cranelift()
+                .and_then(|c| c.source_module.as_ref())
+            {
+                match temen_bytecode::compile_module_with_ref_slots(m, unit.ref_slots.as_deref()) {
+                    Ok(c) => Arc::new(c),
+                    Err(_) => Arc::clone(base_code),
+                }
+            } else if !unit.unit_ir.is_empty() {
+                match temen_encode::decode_module(&unit.unit_ir)
+                    .ok()
+                    .and_then(|m| {
+                        temen_bytecode::compile_module_with_ref_slots(&m, unit.ref_slots.as_deref())
+                            .ok()
+                    }) {
+                    Some(c) => Arc::new(c),
+                    None => Arc::clone(base_code),
+                }
+            } else {
+                Arc::clone(base_code)
+            };
+            let uid = bft.register_unit(bc_code);
+            debug_assert_eq!(uid, unit.unit_id);
+            if let Some(ref rslots) = unit.ref_slots {
+                if bft.reserve_exact_slots(rslots) {
+                    bft.publish_reserved_slots(rslots, unit.unit_id);
+                }
+            }
+        }
+        for tbl in &self.tables {
+            for (&slot, &unit_idx) in &tbl.installed {
+                if let Some(Some(unit)) = tbl.units.get(unit_idx as usize) {
+                    let _ = bft.install_at(slot, unit.unit_id, 0);
+                }
+            }
+        }
+        self.thaw_bytecode_fn_table = Some((self.table_gen, Arc::clone(&bft)));
+        Some(bft)
     }
 
     /// Initialize the domain's mutable dispatch table (`BytecodeFnTable` or `KernelFnTable`) for

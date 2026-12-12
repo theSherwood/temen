@@ -1,0 +1,224 @@
+//! Canonical flat SSA register layout for verified IR functions (`#3318`, `#3319`, Invariant #15).
+//!
+//! Shared by `temen-bytecode` and `temen-jit` so both backends assign the exact same register
+//! indices (`0..num_regs`) and verified [`ValType`]s to every block-local [`ValIdx`] when
+//! capturing and restoring canonical `FrameSnap` continuations.
+
+use alloc::vec::Vec;
+
+use crate::{Func, Inst, Module, TypeEntry, ValType};
+
+/// Per-function canonical flat register layout matching `FrameSnap.values`.
+#[derive(Clone, Debug)]
+pub struct FuncRegLayout {
+    /// Per-block `ValIdx -> reg_idx` (captures alias their dominating ancestor's `reg_idx`).
+    pub val_regs: Vec<Vec<u32>>,
+    /// Per-block `ValIdx -> defining inst + 1` (`0` for params & captures, `ii + 1` for inst `ii`).
+    pub val_def_inst: Vec<Vec<u32>>,
+    /// Starting register index of each block's parameters.
+    pub param_bases: Vec<u32>,
+    /// `1:1` with `0..num_regs`: verified [`ValType`] of each register slot.
+    pub reg_types: Vec<ValType>,
+    /// Total number of register slots (`== reg_types.len()`).
+    pub num_regs: u32,
+}
+
+impl FuncRegLayout {
+    /// Return the `(first_reg, &[ValType])` assigned to instruction `inst_idx` in block `bi`.
+    /// Empty slice for 0-result instructions.
+    pub fn inst_results(&self, bi: usize, inst_idx: usize) -> Option<(u32, &[ValType])> {
+        let defs = self.val_def_inst.get(bi)?;
+        let regs = self.val_regs.get(bi)?;
+        let target = (inst_idx as u32).checked_add(1)?;
+        let start_val = defs.iter().position(|&d| d == target)?;
+        let mut count = 0usize;
+        while defs.get(start_val + count) == Some(&target) {
+            count += 1;
+        }
+        let first_reg = regs[start_val];
+        let end = (first_reg as usize).checked_add(count)?;
+        let tys = self.reg_types.get(first_reg as usize..end)?;
+        Some((first_reg, tys))
+    }
+}
+
+/// Compute the canonical flat register layout for verified function `f` in `m`.
+/// Returns `None` if an instruction references an invalid type/import index or `num_regs` overflows
+/// `u32`.
+pub fn compute_func_regs(m: &Module, f: &Func) -> Option<FuncRegLayout> {
+    let mut val_regs: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
+    let mut val_def_inst: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
+    let mut param_bases: Vec<u32> = Vec::with_capacity(f.blocks.len());
+    let mut reg_types: Vec<ValType> = Vec::new();
+    let mut next_reg: u32 = 0;
+
+    for b in &f.blocks {
+        let cap = b.params.len() + b.captures.len() + b.insts.len();
+        let mut regs = Vec::with_capacity(cap);
+        let mut defs = Vec::with_capacity(cap);
+        param_bases.push(next_reg);
+        for &pty in &b.params {
+            regs.push(next_reg);
+            defs.push(0);
+            reg_types.push(pty);
+            next_reg = next_reg.checked_add(1)?;
+        }
+        for &(anc_blk, anc_val) in &b.captures {
+            let r = *val_regs.get(anc_blk as usize)?.get(anc_val as usize)?;
+            regs.push(r);
+            defs.push(0);
+        }
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let n = push_inst_result_types(m, inst, &regs, &mut reg_types)?;
+            let def_after = (ii as u32).saturating_add(1);
+            for _ in 0..n {
+                regs.push(next_reg);
+                defs.push(def_after);
+                next_reg = next_reg.checked_add(1)?;
+            }
+        }
+        val_regs.push(regs);
+        val_def_inst.push(defs);
+    }
+    debug_assert_eq!(reg_types.len(), next_reg as usize);
+
+    Some(FuncRegLayout {
+        val_regs,
+        val_def_inst,
+        param_bases,
+        reg_types,
+        num_regs: next_reg,
+    })
+}
+
+fn func_sig(m: &Module, ty: u32) -> Option<&crate::FuncType> {
+    match m.types.get(ty as usize) {
+        Some(TypeEntry::Func(ft)) => Some(ft),
+        _ => None,
+    }
+}
+
+fn push_inst_result_types(
+    m: &Module,
+    inst: &Inst,
+    cur_regs: &[u32],
+    reg_types: &mut Vec<ValType>,
+) -> Option<u32> {
+    let before = reg_types.len();
+    match inst {
+        Inst::Store { .. }
+        | Inst::MemCopy { .. }
+        | Inst::MemMove { .. }
+        | Inst::MemFill { .. }
+        | Inst::AtomicStore { .. }
+        | Inst::AtomicFence { .. }
+        | Inst::VcpuTlsSet { .. }
+        | Inst::LongJmp { .. }
+        | Inst::V128Store { .. } => {}
+        Inst::ConstI32(_)
+        | Inst::IntCmp { .. }
+        | Inst::IntCmpImm { .. }
+        | Inst::Eqz { .. }
+        | Inst::FCmp { .. }
+        | Inst::RefFunc { .. }
+        | Inst::RefSym { .. }
+        | Inst::ExportHandle { .. }
+        | Inst::ImportAttach { .. }
+        | Inst::CapSelfTypeId { .. }
+        | Inst::CapSelfCovers { .. }
+        | Inst::SetJmp { .. }
+        | Inst::ThreadSpawn { .. }
+        | Inst::MemoryWait { .. }
+        | Inst::MemoryNotify { .. }
+        | Inst::VAnyTrue { .. }
+        | Inst::VAllTrue { .. }
+        | Inst::VBitmask { .. } => reg_types.push(ValType::I32),
+        Inst::ConstI64(_)
+        | Inst::DataSym(_)
+        | Inst::DataSelf { .. }
+        | Inst::DataTop
+        | Inst::VcpuTlsGet
+        | Inst::DurableShadowBase
+        | Inst::ContNew { .. }
+        | Inst::Suspend { .. } => reg_types.push(ValType::I64),
+        Inst::ConstF32(_) => reg_types.push(ValType::F32),
+        Inst::ConstF64(_) => reg_types.push(ValType::F64),
+        Inst::IntBin { ty, .. }
+        | Inst::IntBinImm { ty, .. }
+        | Inst::IntUn { ty, .. }
+        | Inst::AtomicLoad { ty, .. }
+        | Inst::AtomicRmw { ty, .. }
+        | Inst::AtomicCmpxchg { ty, .. } => reg_types.push(ty.val()),
+        Inst::FBin { ty, .. } | Inst::FUn { ty, .. } | Inst::Fma { ty, .. } => {
+            reg_types.push(ty.val());
+        }
+        Inst::Convert { op, .. } => reg_types.push(op.sig().2),
+        Inst::Cast { op, .. } => reg_types.push(op.sig().2),
+        Inst::FToISat { op, .. } | Inst::FToITrap { op, .. } => reg_types.push(op.parts().1.val()),
+        Inst::IToFConv { op, .. } => reg_types.push(op.parts().1.val()),
+        Inst::Load { op, .. } => reg_types.push(op.info().1),
+        Inst::Select { a, .. } => {
+            let reg = *cur_regs.get(*a as usize)?;
+            let ty = *reg_types.get(reg as usize)?;
+            reg_types.push(ty);
+        }
+        Inst::ExtractLane { shape, .. } => reg_types.push(shape.lane_val()),
+        Inst::ConstV128(_)
+        | Inst::V128Load { .. }
+        | Inst::Splat { .. }
+        | Inst::ReplaceLane { .. }
+        | Inst::VIntBin { .. }
+        | Inst::VIntCmp { .. }
+        | Inst::VFloatCmp { .. }
+        | Inst::VShift { .. }
+        | Inst::VIntUn { .. }
+        | Inst::VSatBin { .. }
+        | Inst::VWiden { .. }
+        | Inst::VNarrow { .. }
+        | Inst::VConvert { .. }
+        | Inst::VPMinMax { .. }
+        | Inst::VPopcnt { .. }
+        | Inst::VAvgr { .. }
+        | Inst::VDot { .. }
+        | Inst::VDotI8 { .. }
+        | Inst::VExtMul { .. }
+        | Inst::VExtAddPairwise { .. }
+        | Inst::VQ15MulrSat { .. }
+        | Inst::VFma { .. }
+        | Inst::VFloatBin { .. }
+        | Inst::VFloatUn { .. }
+        | Inst::VBitBin { .. }
+        | Inst::VNot { .. }
+        | Inst::Bitselect { .. }
+        | Inst::Shuffle { .. }
+        | Inst::Swizzle { .. } => reg_types.push(ValType::V128),
+        Inst::Call { func, .. } => {
+            if let Some(callee) = m.funcs.get(*func as usize) {
+                reg_types.extend_from_slice(&callee.results);
+            }
+        }
+        Inst::CallIndirect(c) => reg_types.extend_from_slice(&func_sig(m, c.ty)?.results),
+        Inst::CapCall(c) => reg_types.extend_from_slice(&func_sig(m, c.sig)?.results),
+        Inst::CallImport(c) => {
+            let sig = m.import_op_sig(c.import, c.op)?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::CallSym(c) => {
+            let sig = m.import_op_sig(c.import, 0)?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::CallImportDyn(c) => {
+            let sig = m.interface_ops(c.ty)?.get(c.op as usize).copied()?;
+            reg_types.extend_from_slice(&sig.results);
+        }
+        Inst::ContResume { .. } => {
+            reg_types.push(ValType::I32);
+            reg_types.push(ValType::I64);
+        }
+        Inst::ThreadJoin { .. } => {
+            reg_types.push(ValType::I64);
+            reg_types.push(ValType::I64);
+        }
+    }
+    Some((reg_types.len() - before) as u32)
+}

@@ -436,6 +436,9 @@ pub mod trap_code {
     pub const COMPILE_FAILED: i64 = 16;
     /// Terminated externally by a fatal signal or `DomainControl::kill()` (distinct from `OUT_OF_FUEL`).
     pub const KILLED: i64 = 17;
+    /// Reserved, JIT-internal: cold-path freeze/fork unwind capturing canonical `FrameSnap` frames
+    /// (`#3319`). Never surfaced to a guest as a trap.
+    pub const FREEZE: i64 = 18;
 
     /// The code for an exit with guest status `status`.
     pub const fn exit(status: i32) -> i64 {
@@ -8398,6 +8401,7 @@ pub const MAX_TABLE_LOG2: u8 = 20;
 
 pub mod cfg;
 pub mod dominance;
+pub mod frame_layout;
 pub mod handles;
 pub mod immediates;
 pub mod par;

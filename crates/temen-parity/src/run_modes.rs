@@ -469,11 +469,6 @@ pub fn exception(f: Feature, c: Config) -> Option<Cell> {
     Some(match (f, c.executor) {
         // The Cranelift JIT, whatever the run adds.
         (Threads | Fibers | Children, Cranelift) => conditional(FIBER_RT),
-        (Fork, Cranelift) => not_yet(
-            "declines a module with clone_caller or reap, which an Instance run folds to the \
-             bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own \
-             fork runs there (§9.5)",
-        ),
         (SharedRegion, Cranelift) => conditional(
             "for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), \
              which the JIT maps by its descriptor; a software-only one has none, so its map \
@@ -483,9 +478,6 @@ pub fn exception(f: Feature, c: Config) -> Option<Cell> {
         (Exec, _) if durable => {
             not_yet("a durable domain refuses exec_module with -EINVAL (#1696)")
         }
-        (Fork, Pump) if durable => not_yet(
-            "durable fork on the bytecode pump is still tracked under #2533",
-        ),
         // The pump's reactor, its entry called as frames.
         (Exec, Pump) if reactor => not_yet(
             "the frame that execs drops the reactor's window, so the next frame traps Malformed \

@@ -4213,15 +4213,7 @@ block 4 () {
             ..RunConfig::default()
         };
         let out = run(compile_engine(&fork_prog, *clif), 0, &[], cfg);
-        if *clif {
-            assert_eq!(
-                out.exit,
-                ContextExit::Returned(vec![errno::ENOSYS]),
-                "{label}: Cranelift fork returns -ENOSYS until Stage 2d durable fork"
-            );
-        } else {
-            assert_eq!(out.exit, ContextExit::Returned(vec![1009]), "{label}");
-        }
+        assert_eq!(out.exit, ContextExit::Returned(vec![1009]), "{label}");
     }
 }
 

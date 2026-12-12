@@ -46,6 +46,7 @@ use temen_kernel::{
     BackedRun, FuelCell, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, TypeId,
     MAX_CAP_ARGS,
 };
+use temen_snapshot::runtime::{ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal};
 
 use crate::mem::{self, GuestWindow, Prot};
 
@@ -841,6 +842,23 @@ impl KernelVmCtx {
         self.trap_code.load(Ordering::Acquire) == temen_ir::trap_code::HOST_UNWIND
     }
 
+    /// Record a cold-path `FrameSnap` freeze/fork unwind (`trap_code::FREEZE`, `#3319`).
+    #[inline]
+    pub fn raise_freeze(&self) {
+        let _ = self.trap_code.compare_exchange(
+            0,
+            temen_ir::trap_code::FREEZE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Whether this context is unwinding along the cold `TRAP_FREEZE` frame-capture path.
+    #[inline]
+    pub fn is_freeze(&self) -> bool {
+        self.trap_code.load(Ordering::Acquire) == temen_ir::trap_code::FREEZE
+    }
+
     /// Read any recorded software trap on this context.
     #[inline]
     pub fn take_trap(&self) -> Option<Trap> {
@@ -863,8 +881,38 @@ impl KernelVmCtx {
     }
 }
 
-/// Outcome of [`KernelBridge::cap_call`] returned to `krt_cap_call`.
+/// Outcome of [`KernelBridge::on_poll`] at an IR safepoint or post-cap-call poll.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PollOutcome {
+    /// Keep executing normally.
+    Continue,
+    /// Invoke an async signal upcall directly on the active stack.
+    Upcall {
+        func_idx: u32,
+        arg: i64,
+        alt_data_sp: u64,
+    },
+    /// Unwind along the cold `TRAP_FREEZE` path to capture canonical `FrameSnap` frames (`#3319`).
+    Freeze,
+}
+
+/// Error returned by blocking [`KernelBridge`] thunks, distinguishing guest traps from cold-path
+/// `TRAP_FREEZE` unwinds (`#3319`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BridgeErr {
+    Trap(Trap),
+    Freeze,
+}
+
+impl From<Trap> for BridgeErr {
+    #[inline]
+    fn from(t: Trap) -> Self {
+        Self::Trap(t)
+    }
+}
+
+/// Outcome of [`KernelBridge::cap_call`] returned to `krt_cap_call`.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum BridgeCapOutcome {
     /// Completed normally with result words already written into `results`.
     Ready,
@@ -877,6 +925,11 @@ pub enum BridgeCapOutcome {
     },
     /// Unwind this execution cleanly without trapping (`execve` image replacement).
     HostUnwind,
+    /// Unwind along the cold `TRAP_FREEZE` path (`#3319`). When `completed_results` is `Some`,
+    /// the cap call completed (host-triggered freeze or `fork`/`clone_caller`), so the finalized
+    /// top `FrameSnap` advances to `(block, inst + 1)` with those results injected into its
+    /// destination register(s); when `None`, the cap call parked and thaw re-executes it.
+    Freeze { completed_results: Option<Vec<i64>> },
     /// Decision 31 (#3155): invoke a §22 guest-JIT unit's entry trampoline directly on the active
     /// native stack (same `vmctx`, same `KernelFiber`, same `setjmp` table, zero nested hardware
     /// guard, zero lock held across the call). `tramp` is a valid `Entry` trampoline address
@@ -911,31 +964,167 @@ impl FastCapOutcome {
     }
 }
 
-/// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, and
-/// clean `HostUnwind` (`execve`).
+/// Canonical frames captured on the host during a Cranelift cold-path `TRAP_FREEZE` unwind
+/// (`#3319`), stored in bottom-to-top call order matching [`ContextFramesSnap`].
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct KernelCapturedFrames {
+    /// Frames in bottom-to-top order (`frames[0]` = entry, `frames.last()` = frozen leaf).
+    pub frames: Vec<FrameSnap>,
+    /// Strictly ascending 1-indexed frame depths (`2..=frames.len()`) of live async upcalls.
+    pub upcall_depths: Vec<u32>,
+    /// True if the frozen leaf was a `GuestFiber` suspended at `Inst::Suspend`.
+    pub pending_resume: bool,
+    /// When `Some`, the top frame froze immediately after a completed `CapCall` (or `fork` /
+    /// `clone_caller`); callers resolve `(block, inst) -> (block, inst + 1)` and inject these
+    /// results (or a fork override) via [`Self::into_context_frames_snap`].
+    pub completed_cap_results: Option<Vec<i64>>,
+    /// True if the context held at least one live native `setjmp` checkpoint at freeze time.
+    pub has_live_setjmp: bool,
+}
+
+impl KernelCapturedFrames {
+    /// Finalize into a canonical [`ContextFramesSnap`], optionally overriding completed-cap
+    /// results (e.g. injecting `0` for a fork child or `child_pid` for a fork parent) and
+    /// resolving any completed `CapCall` at `(block, inst)` to `(block, inst + 1)`.
+    pub fn into_context_frames_snap<'a>(
+        mut self,
+        kind: ContextFramesKind,
+        is_fiber: bool,
+        cap_result_override: Option<&[i64]>,
+        mut resolve_module: impl FnMut(u32) -> Option<&'a IrModule>,
+    ) -> Result<ContextFramesSnap, &'static str> {
+        if self.frames.is_empty() {
+            return Err("empty captured Cranelift frame stack");
+        }
+        if self.has_live_setjmp {
+            return Err("cannot capture Cranelift frame stack with active native setjmp");
+        }
+        let completed_vals: Option<Vec<i64>> = cap_result_override
+            .map(|s| s.to_vec())
+            .or(self.completed_cap_results.take());
+        if let Some(vals) = completed_vals {
+            let top = self.frames.last_mut().ok_or("missing top frame")?;
+            let m = resolve_module(top.unit_id).ok_or("missing module IR for completed CapCall")?;
+            let f = m
+                .funcs
+                .get(top.func as usize)
+                .ok_or("top frame func out of range")?;
+            let blk = f
+                .blocks
+                .get(top.block as usize)
+                .ok_or("top frame block out of range")?;
+            if (top.inst as usize) >= blk.insts.len() {
+                return Err("completed CapCall inst out of range");
+            }
+            let layout = temen_ir::frame_layout::compute_func_regs(m, f)
+                .ok_or("failed to compute func register layout")?;
+            if let Some((first_reg, tys)) =
+                layout.inst_results(top.block as usize, top.inst as usize)
+            {
+                for (k, &ty) in tys.iter().enumerate() {
+                    let raw = vals.get(k).copied().unwrap_or(0);
+                    let reg_idx = first_reg + k as u32;
+                    top.values.retain(|(r, _)| *r != reg_idx);
+                    if raw != 0 {
+                        let fv = match ty {
+                            ValType::I32 | ValType::Cap => FrameVal::I32(raw as i32),
+                            ValType::I64 | ValType::Ref => FrameVal::I64(raw),
+                            ValType::F32 => FrameVal::F32(raw as u32),
+                            ValType::F64 => FrameVal::F64(raw as u64),
+                            ValType::V128 => return Err("v128 CapCall result unsupported"),
+                        };
+                        top.values.push((reg_idx, fv));
+                    }
+                }
+            }
+            top.inst = top.inst.saturating_add(1);
+        }
+        for fr in &mut self.frames {
+            fr.values.sort_unstable_by_key(|(r, _)| *r);
+            fr.values.dedup_by_key(|(r, _)| *r);
+        }
+        Ok(ContextFramesSnap {
+            kind,
+            frames: self.frames,
+            setjmps: Vec::new(),
+            next_setjmp_token: 0x5E71_0001,
+            upcall_depths: self.upcall_depths,
+            pending_resume: self.pending_resume,
+            entry_pending_safepoint: false,
+            is_fiber,
+        })
+    }
+}
+
+/// Host-side accumulator populated during a native Cranelift `TRAP_FREEZE` unwind.
+#[derive(Default, Debug)]
+struct KernelFreezeCollector {
+    /// Frames pushed top-to-bottom as native frames unwind.
+    frames: Vec<FrameSnap>,
+    /// Indices into `frames` (top-to-bottom) marking the bottom frame of each live async upcall.
+    upcall_top_indices: Vec<usize>,
+    pending_resume: bool,
+    completed_cap_results: Option<Vec<i64>>,
+    has_live_setjmp: bool,
+}
+
+impl KernelFreezeCollector {
+    fn finalize(&mut self) -> KernelCapturedFrames {
+        let mut frames = core::mem::take(&mut self.frames);
+        let n = frames.len();
+        frames.reverse();
+        for fr in &mut frames {
+            fr.values.sort_unstable_by_key(|(r, _)| *r);
+            fr.values.dedup_by_key(|(r, _)| *r);
+        }
+        let mut upcall_depths: Vec<u32> = self
+            .upcall_top_indices
+            .drain(..)
+            .filter_map(|top_idx| {
+                let depth = n.checked_sub(top_idx)?;
+                (depth >= 2 && depth <= n).then_some(depth as u32)
+            })
+            .collect();
+        upcall_depths.sort_unstable();
+        upcall_depths.dedup();
+        let pending_resume = core::mem::take(&mut self.pending_resume);
+        let completed_cap_results = self.completed_cap_results.take();
+        let has_live_setjmp = core::mem::take(&mut self.has_live_setjmp);
+        KernelCapturedFrames {
+            frames,
+            upcall_depths,
+            pending_resume,
+            completed_cap_results,
+            has_live_setjmp,
+        }
+    }
+}
+
+/// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, clean
+/// `HostUnwind` (`execve`), and cold-path `FrameSnap` freeze/fork capture (`#3319`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum KernelRunOutcome {
     Returned(Vec<i64>),
     Trapped(Trap),
     HostUnwind,
+    Frozen(KernelCapturedFrames),
 }
 
 /// Runtime callbacks implemented by `temen-runtime` (`DomainWorld`) and invoked from compiled
 /// native Cranelift code via `extern "C"` thunks.
 ///
-/// Every method takes safe Rust references and returns `Result<..., Trap>`, keeping both
-/// `temen-jit` acyclic with `temen-runtime` (red-team refinement #1) and `temen-runtime`
+/// Every method takes safe Rust references and returns `Result<..., Trap>` / `BridgeErr`, keeping
+/// both `temen-jit` acyclic with `temen-runtime` (red-team refinement #1) and `temen-runtime`
 /// `#![forbid(unsafe_code)]`.
 pub trait KernelBridge: Send + Sync {
     /// Handle non-zero `PollFlags` observed at a safepoint on a context currently `upcall_depth`
-    /// async upcalls deep. Returns `Ok(Some((func_idx, arg, alt_data_sp)))` if an upcall should
-    /// be invoked at this safepoint.
+    /// async upcalls deep.
     fn on_poll(
         &self,
         flags: u64,
         upcall_depth: u32,
         fuel: &mut FuelCell,
-    ) -> Result<Option<(u32, i64, u64)>, Trap>;
+    ) -> Result<PollOutcome, Trap>;
 
     /// Called when an injected async upcall returns normally or is unwound past by `longjmp`.
     fn on_upcall_finished(&self) {}
@@ -956,7 +1145,7 @@ pub trait KernelBridge: Send + Sync {
         width64: bool,
         timeout_ns: i64,
         fuel: &mut FuelCell,
-    ) -> Result<i32, Trap>;
+    ) -> Result<i32, BridgeErr>;
 
     /// `memory.notify`: wake up to `count` waiters on `addr`.
     fn futex_notify(&self, addr: u64, count: u32) -> Result<i32, Trap>;
@@ -974,7 +1163,7 @@ pub trait KernelBridge: Send + Sync {
 
     /// `thread.join`: wait for `handle`; returns `(status, exit_val)` where `status` is `0` or
     /// `-EBADF`.
-    fn thread_join(&self, handle: i32, fuel: &mut FuelCell) -> Result<(i64, i64), Trap>;
+    fn thread_join(&self, handle: i32, fuel: &mut FuelCell) -> Result<(i64, i64), BridgeErr>;
 
     /// `cont.new`: allocate a `GuestFiber` backed by a [`KernelFiber`] control stack.
     fn fiber_new(&self, func_idx: u32, arg0: i64) -> Result<i64, Trap>;
@@ -988,15 +1177,16 @@ pub trait KernelBridge: Send + Sync {
         block: bool,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
-    ) -> Result<(i32, i64), Trap>;
+    ) -> Result<(i32, i64), BridgeErr>;
 
     /// `suspend`: yield from the running `GuestFiber` back to its resumer delivering `val`,
     /// returning the next resume's delivered argument.
-    fn fiber_suspend(&self, val: i64) -> Result<i64, Trap>;
+    fn fiber_suspend(&self, val: i64) -> Result<i64, BridgeErr>;
 
     /// `call.cap`: dispatch capability call; write results into `results`. Receives the active
     /// Carrier's `FuelCell` and current `upcall_depth` so `CapOutcome::Park` can handle fuel,
-    /// `^C` interruption + pending upcall delivery, `SA_RESTART`, and `execve` `HostUnwind`.
+    /// `^C` interruption + pending upcall delivery, `SA_RESTART`, `execve` `HostUnwind`, and
+    /// cold-path `FrameSnap` `Freeze`.
     #[allow(clippy::too_many_arguments)]
     fn cap_call(
         &self,
@@ -1037,9 +1227,9 @@ pub trait KernelBridge: Send + Sync {
 
     /// §2.2 demand-paged child page-table miss (`off..off+len`, `flags` = `0` read / `1` write /
     /// `2` fatal). Blocks the calling Carrier OS thread in place until the child's pager supplies
-    /// every missing page in `[null_guard, demand_limit)` or returns `Err(Trap::MemoryFault)`.
-    fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), Trap> {
-        Err(Trap::MemoryFault)
+    /// every missing page in `[null_guard, demand_limit)` or returns `Err(BridgeErr::Trap(Trap::MemoryFault))`.
+    fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), BridgeErr> {
+        Err(BridgeErr::Trap(Trap::MemoryFault))
     }
 }
 
@@ -1058,6 +1248,8 @@ pub struct KernelBridgeHolder {
     /// without loading `domain_poll` on every back-edge (#3285). Always `0` for unmetered cells
     /// and for `temen-runtime` default chunks (`fuel_chunk = 4096 <= SAFEPOINT_POLL_STRIDE`).
     banked_fuel: core::cell::Cell<u64>,
+    /// Cold-path `TRAP_FREEZE` frame accumulator (`#3319`), never touched on normal execution.
+    freeze: core::cell::RefCell<KernelFreezeCollector>,
 }
 
 impl KernelBridgeHolder {
@@ -1066,7 +1258,48 @@ impl KernelBridgeHolder {
         Self {
             bridge,
             banked_fuel: core::cell::Cell::new(0),
+            freeze: core::cell::RefCell::new(KernelFreezeCollector::default()),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_captured_frames(&self) -> KernelCapturedFrames {
+        self.freeze.borrow_mut().finalize()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_completed_cap_results(&self, vals: Vec<i64>) {
+        let mut f = self.freeze.borrow_mut();
+        if f.completed_cap_results.is_none() {
+            f.completed_cap_results = Some(vals);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_last_frame_jit_invoke(&self) {
+        const FRAME_JIT_INVOKE: u8 = 1;
+        let mut f = self.freeze.borrow_mut();
+        if let Some(fr) = f.frames.last_mut() {
+            fr.invoke_flags |= FRAME_JIT_INVOKE;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_upcall_boundary(&self) {
+        let mut f = self.freeze.borrow_mut();
+        if let Some(idx) = f.frames.len().checked_sub(1) {
+            f.upcall_top_indices.push(idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_pending_resume(&self) {
+        self.freeze.borrow_mut().pending_resume = true;
     }
 
     #[inline]
@@ -1591,6 +1824,51 @@ impl KernelMemory {
             fn_table as *const c_void,
             vmctx as *mut i64,
         )
+    }
+    /// Execute `f` with a zero-copy borrowed [`temen_mem::Region`] view over this window's live
+    /// mapping (`[0, mapped)`), plus its current [`temen_mask::Window`], per-page [`PageProt`]
+    /// snapshot, `null_guard`, `page_size`, and `demand_limit` so `Engine::Bytecode` can resume
+    /// thawed `FrameSnap` frames directly against `KernelMemory` with true shared memory and
+    /// hardware atomics across sibling Cranelift threads (`#3319`).
+    pub fn with_borrowed_region<R>(
+        &self,
+        f: impl FnOnce(
+            Option<(
+                &temen_mem::Region,
+                temen_mask::Window,
+                &[PageProt],
+                u64,
+                u64,
+                u64,
+            )>,
+        ) -> R,
+    ) -> R {
+        let base = self.window.base();
+        if base.is_null() || self.reserved == 0 {
+            return f(None);
+        }
+        let prots = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prots
+            .clone();
+        let mapped = self.mapped();
+        let size_log2 = self.reserved.trailing_zeros() as u8;
+        let win = temen_mask::Window::with_mapped(size_log2, mapped);
+        let demand_limit = self.demand_limit.load(Ordering::Acquire);
+        // SAFETY: `self.window` stays alive and pinned at `base` for the duration of `f`;
+        // `mapped <= self.reserved`, and `prots` enforces `PageProt::None`/`Ro` before any read
+        // or write touches a non-mapped or read-only page.
+        let region = unsafe { temen_mem::Region::shared(base, mapped) };
+        f(Some((
+            &region,
+            win,
+            &prots,
+            self.null_guard,
+            mem::page_size() as u64,
+            demand_limit,
+        )))
     }
 }
 
@@ -2471,7 +2749,7 @@ impl CompiledKernelModule {
         ) {
             KernelRunOutcome::Returned(v) => Ok(v),
             KernelRunOutcome::Trapped(t) => Err(t),
-            KernelRunOutcome::HostUnwind => Err(Trap::Killed),
+            KernelRunOutcome::HostUnwind | KernelRunOutcome::Frozen(_) => Err(Trap::Killed),
         }
     }
 
@@ -2620,6 +2898,9 @@ impl CompiledKernelModule {
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
         holder.unbank_fuel(fuel);
+        if vmctx.is_freeze() {
+            return KernelRunOutcome::Frozen(holder.take_captured_frames());
+        }
         if vmctx.is_host_unwind() {
             return KernelRunOutcome::HostUnwind;
         }
@@ -2692,7 +2973,7 @@ impl CompiledKernelModule {
             ) {
                 KernelRunOutcome::Returned(v) => Ok(v),
                 KernelRunOutcome::Trapped(t) => Err(t),
-                KernelRunOutcome::HostUnwind => Err(Trap::Killed),
+                KernelRunOutcome::HostUnwind | KernelRunOutcome::Frozen(_) => Err(Trap::Killed),
             };
         }
         let idx = func_idx as usize;
@@ -3177,7 +3458,7 @@ pub fn park_current_fiber() -> Option<i64> {
 }
 
 /// Result of one [`KernelFiber::resume`] step.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum KernelFiberStep {
     /// Guest `suspend(val)` yielded `val` and stays resumable.
     Suspended(i64),
@@ -3187,6 +3468,8 @@ pub enum KernelFiberStep {
     Complete(i64),
     /// Guest raised a software trap; fiber is finished.
     Trapped(Trap),
+    /// Fiber unwound along the cold `TRAP_FREEZE` path and captured canonical frames (`#3319`).
+    Frozen(KernelCapturedFrames),
 }
 
 /// Pre-add `RED_ZONE` to a raw stack low bound so guest prologues can compare `sp < stack_limit`
@@ -3769,7 +4052,9 @@ impl KernelFiber {
             }
             temen_fiber::State::Complete(v) => {
                 (*raw).fiber = None;
-                if let Some(trap) = (*raw).vmctx.take_trap() {
+                if (*raw).vmctx.is_freeze() {
+                    KernelFiberStep::Frozen(holder.take_captured_frames())
+                } else if let Some(trap) = (*raw).vmctx.take_trap() {
                     KernelFiberStep::Trapped(trap)
                 } else {
                     KernelFiberStep::Complete(v as i64)
@@ -3830,7 +4115,7 @@ impl KernelFiber {
                 drop(kf);
                 (None, step, vals)
             }
-            KernelFiberStep::Trapped(_) => {
+            KernelFiberStep::Trapped(_) | KernelFiberStep::Frozen(_) => {
                 drop(kf);
                 (None, step, Vec::new())
             }
@@ -3954,7 +4239,8 @@ unsafe fn bridge_of(vmctx: &KernelVmCtx) -> &dyn KernelBridge {
     holder_of(vmctx).bridge.as_ref()
 }
 
-/// Run `bridge.on_poll` for pending `flags`, invoking an upcall or raising a trap if signaled.
+/// Run `bridge.on_poll` for pending `flags`, invoking an upcall, raising a trap, or starting a
+/// cold-path `TRAP_FREEZE` unwind if signaled.
 #[cold]
 #[inline(never)]
 unsafe fn run_poll_flags(vmctx: *mut KernelVmCtx, flags: u64) {
@@ -3964,9 +4250,16 @@ unsafe fn run_poll_flags(vmctx: *mut KernelVmCtx, flags: u64) {
     holder.unbank_for_bridge(fuel);
     let depth = ctx.upcall_depth.load(Ordering::Relaxed);
     match holder.bridge.on_poll(flags, depth, fuel) {
-        Ok(None) => {}
-        Ok(Some((func_idx, arg, alt_data_sp))) => {
+        Ok(PollOutcome::Continue) => {}
+        Ok(PollOutcome::Upcall {
+            func_idx,
+            arg,
+            alt_data_sp,
+        }) => {
             invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
+        }
+        Ok(PollOutcome::Freeze) => {
+            ctx.raise_freeze();
         }
         Err(t) => {
             ctx.raise_trap(t);
@@ -4039,6 +4332,10 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
     if !ctx.fuel.is_null() {
         holder_of(&*vmctx).unbank_for_bridge(&mut *(*vmctx).fuel);
     }
+    if (*vmctx).is_freeze() {
+        holder_of(&*vmctx).mark_upcall_boundary();
+        return;
+    }
     bridge_of(&*vmctx).on_upcall_finished();
 }
 
@@ -4057,12 +4354,20 @@ unsafe extern "C" fn krt_safepoint_slow(vmctx: *mut KernelVmCtx) {
     if flags != 0 {
         let depth = ctx.upcall_depth.load(Ordering::Relaxed);
         match holder.bridge.on_poll(flags, depth, fuel) {
-            Ok(None) => {}
-            Ok(Some((func_idx, arg, alt_data_sp))) => {
+            Ok(PollOutcome::Continue) => {}
+            Ok(PollOutcome::Upcall {
+                func_idx,
+                arg,
+                alt_data_sp,
+            }) => {
                 invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
                 if ctx.trap_code.load(Ordering::Relaxed) != 0 {
                     return;
                 }
+            }
+            Ok(PollOutcome::Freeze) => {
+                ctx.raise_freeze();
+                return;
             }
             Err(t) => {
                 ctx.raise_trap(t);
@@ -4091,6 +4396,69 @@ unsafe extern "C" fn krt_safepoint_slow(vmctx: *mut KernelVmCtx) {
     holder.clamp_fuel(fuel, poll_pending);
 }
 
+/// Cold `TRAP_FREEZE` thunk (`#3319`): begin capturing one unwinding guest frame `(unit_id, func)`
+/// at IR location `(block, inst)`. Only invoked inside cold freeze stubs right before returning.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn krt_freeze_begin_frame(
+    vmctx: *mut KernelVmCtx,
+    unit_func: u64,
+    block_inst: u64,
+) {
+    let ctx = &*vmctx;
+    let holder = holder_of(ctx);
+    let unit_id = (unit_func >> 32) as u32;
+    let func = unit_func as u32;
+    let block = (block_inst >> 32) as u32;
+    let inst = block_inst as u32;
+    let mut f = holder.freeze.borrow_mut();
+    if !ctx.setjmp_table.is_null() {
+        let sj = &*(ctx.setjmp_table as *const KernelSetJmpTable);
+        if !sj.is_empty() {
+            f.has_live_setjmp = true;
+        }
+    }
+    f.frames.push(FrameSnap {
+        unit_id,
+        func,
+        block,
+        inst,
+        invoke_flags: 0,
+        values: Vec::new(),
+    });
+}
+
+/// Cold `TRAP_FREEZE` thunk (`#3319`): append one live typed SSA value to the currently unwinding
+/// [`FrameSnap`]. Zero values are omitted to keep `FrameSnap` sparse and canonical.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn krt_freeze_push_val(vmctx: *mut KernelVmCtx, reg_tag: u64, lo: u64, hi: u64) {
+    if lo == 0 && hi == 0 {
+        return;
+    }
+    let ctx = &*vmctx;
+    let holder = holder_of(ctx);
+    let reg_idx = (reg_tag >> 8) as u32;
+    let tag = (reg_tag & 0xff) as u8;
+    let val = match tag {
+        0 => FrameVal::I32(lo as i32),
+        1 => FrameVal::I64(lo as i64),
+        2 => FrameVal::F32(lo as u32),
+        3 => FrameVal::F64(lo),
+        4 => {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&lo.to_le_bytes());
+            bytes[8..].copy_from_slice(&hi.to_le_bytes());
+            FrameVal::V128(bytes)
+        }
+        _ => return,
+    };
+    let mut f = holder.freeze.borrow_mut();
+    if let Some(fr) = f.frames.last_mut() {
+        fr.values.push((reg_idx, val));
+    }
+}
+
 unsafe extern "C" fn krt_futex_wait(
     vmctx: *mut KernelVmCtx,
     addr: u64,
@@ -4110,7 +4478,11 @@ unsafe extern "C" fn krt_futex_wait(
             finish_thunk_fuel(ctx, holder, fuel);
             rc
         }
-        Err(t) => {
+        Err(BridgeErr::Freeze) => {
+            ctx.raise_freeze();
+            0
+        }
+        Err(BridgeErr::Trap(t)) => {
             ctx.raise_trap(t);
             0
         }
@@ -4170,7 +4542,12 @@ unsafe extern "C" fn krt_thread_join(
             *out_val = val;
             st
         }
-        Err(t) => {
+        Err(BridgeErr::Freeze) => {
+            ctx.raise_freeze();
+            *out_val = 0;
+            0
+        }
+        Err(BridgeErr::Trap(t)) => {
             ctx.raise_trap(t);
             *out_val = 0;
             0
@@ -4210,7 +4587,12 @@ unsafe extern "C" fn krt_fiber_resume(
             *out_val = rv;
             st
         }
-        Err(t) => {
+        Err(BridgeErr::Freeze) => {
+            ctx.raise_freeze();
+            *out_val = 0;
+            0
+        }
+        Err(BridgeErr::Trap(t)) => {
             ctx.raise_trap(t);
             *out_val = 0;
             0
@@ -4231,7 +4613,12 @@ unsafe extern "C" fn krt_fiber_suspend(vmctx: *mut KernelVmCtx, val: i64) -> i64
             }
             rv
         }
-        Err(t) => {
+        Err(BridgeErr::Freeze) => {
+            holder.mark_pending_resume();
+            ctx.raise_freeze();
+            0
+        }
+        Err(BridgeErr::Trap(t)) => {
             ctx.raise_trap(t);
             0
         }
@@ -4271,7 +4658,8 @@ unsafe extern "C" fn cap_fast_tramp_for<B: KernelBridge + 'static>(
             if flags == 0 {
                 return val;
             }
-            krt_cap_call_post_poll(vmctx, flags);
+            let (_, _, nresults) = unpack_cap_handle_counts(handle_counts);
+            krt_cap_call_post_poll(vmctx, flags, val, nresults);
             val
         }
         FastCapOutcome::TrapCode(code) => {
@@ -4302,7 +4690,8 @@ unsafe extern "C" fn krt_cap_call_r_dyn(
             if flags == 0 {
                 return val;
             }
-            krt_cap_call_post_poll(vmctx, flags);
+            let (_, _, nresults) = unpack_cap_handle_counts(handle_counts);
+            krt_cap_call_post_poll(vmctx, flags, val, nresults);
             val
         }
         FastCapOutcome::TrapCode(code) => {
@@ -4315,11 +4704,14 @@ unsafe extern "C" fn krt_cap_call_r_dyn(
 
 #[cold]
 #[inline(never)]
-unsafe fn krt_cap_call_post_poll(vmctx: *mut KernelVmCtx, flags: u64) {
+unsafe fn krt_cap_call_post_poll(vmctx: *mut KernelVmCtx, flags: u64, val: i64, nresults: usize) {
     let ctx = &*vmctx;
     let holder = holder_of(ctx);
     run_poll_flags(vmctx, flags);
-    if ctx.trap_code.load(Ordering::Relaxed) == 0 {
+    if ctx.is_freeze() {
+        let res = if nresults > 0 { vec![val] } else { Vec::new() };
+        holder.set_completed_cap_results(res);
+    } else if ctx.trap_code.load(Ordering::Relaxed) == 0 {
         finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
     }
 }
@@ -4394,6 +4786,17 @@ unsafe extern "C" fn krt_cap_call(
     krt_cap_call_inner(vmctx, handle, type_id, op, args, buf, nresults);
 }
 
+std::thread_local! {
+    static CURRENT_NATIVE_SETJMP_LIVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// True while a slow `krt_cap_call` is executing with a live native `setjmp` checkpoint on the
+/// active Cranelift stack (`#2877`, `#3319`).
+#[inline]
+pub fn current_has_live_setjmp() -> bool {
+    CURRENT_NATIVE_SETJMP_LIVE.with(|c| c.get())
+}
+
 /// Shared capability call driver backing both [`krt_cap_call`] and [`krt_cap_call_r_slow`]
 /// (Invariant 15).
 unsafe fn krt_cap_call_inner(
@@ -4425,6 +4828,16 @@ unsafe fn krt_cap_call_inner(
                 &mut *ctx.carrier_tls
             };
             let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+            let live_sj = !ctx.setjmp_table.is_null()
+                && !(&*(ctx.setjmp_table as *const KernelSetJmpTable)).is_empty();
+            let prev_sj = CURRENT_NATIVE_SETJMP_LIVE.with(|c| c.replace(live_sj));
+            struct ResetSj(bool);
+            impl Drop for ResetSj {
+                fn drop(&mut self) {
+                    CURRENT_NATIVE_SETJMP_LIVE.with(|c| c.set(self.0));
+                }
+            }
+            let _sj_guard = ResetSj(prev_sj);
             holder
                 .bridge
                 .cap_call(handle, type_id, op, args, res, depth, fuel, tls_ref)
@@ -4436,6 +4849,10 @@ unsafe fn krt_cap_call_inner(
                 let flags = (*ctx.domain_poll).load(Ordering::Acquire);
                 if flags != 0 {
                     run_poll_flags(vmctx, flags);
+                    if ctx.is_freeze() {
+                        holder.set_completed_cap_results(res.to_vec());
+                        break;
+                    }
                     if ctx.trap_code.load(Ordering::Relaxed) != 0 {
                         break;
                     }
@@ -4450,6 +4867,13 @@ unsafe fn krt_cap_call_inner(
             }
             Ok(BridgeCapOutcome::HostUnwind) => {
                 ctx.raise_host_unwind();
+                break;
+            }
+            Ok(BridgeCapOutcome::Freeze { completed_results }) => {
+                if let Some(vals) = completed_results {
+                    holder.set_completed_cap_results(vals);
+                }
+                ctx.raise_freeze();
                 break;
             }
             Ok(BridgeCapOutcome::InvokeUnit {
@@ -4500,6 +4924,9 @@ unsafe fn krt_cap_call_inner(
                     ctx.fn_table as *const c_void,
                     vmctx as *mut i64,
                 );
+                if ctx.is_freeze() {
+                    holder.mark_last_frame_jit_invoke();
+                }
                 break;
             }
             Ok(BridgeCapOutcome::Interrupted { upcall, restart }) => {
@@ -4531,11 +4958,11 @@ unsafe extern "C" fn krt_page_miss(vmctx: *mut KernelVmCtx, off: u64, len: u64, 
     let holder = holder_of(ctx);
     let fuel = &mut *ctx.fuel;
     holder.unbank_for_bridge(fuel);
-    if let Err(t) = holder.bridge.demand_page_miss(off, len, flags) {
-        ctx.raise_trap(t);
-        return;
+    match holder.bridge.demand_page_miss(off, len, flags) {
+        Ok(()) => finish_thunk_fuel(ctx, holder, fuel),
+        Err(BridgeErr::Freeze) => ctx.raise_freeze(),
+        Err(BridgeErr::Trap(t)) => ctx.raise_trap(t),
     }
-    finish_thunk_fuel(ctx, holder, fuel);
 }
 
 unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, len: u64) {
@@ -4675,6 +5102,10 @@ mod ksetjmp {
 
         pub(super) fn reset(&mut self) {
             self.live = 0;
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.live == 0
         }
 
         fn push(
@@ -4851,6 +5282,9 @@ mod ksetjmp {
             Self
         }
         pub(super) fn reset(&mut self) {}
+        pub(super) fn is_empty(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -4895,6 +5329,8 @@ fn func_sig(m: &IrModule, ty: u32) -> Result<&FuncType, KernelCompileError> {
 
 struct HostThunks {
     fuel_refill: FuncId,
+    freeze_begin_frame: FuncId,
+    freeze_push_val: FuncId,
     futex_wait: FuncId,
     futex_notify: FuncId,
     thread_spawn: FuncId,
@@ -4920,6 +5356,8 @@ struct HostThunks {
 
 struct LocalThunks {
     fuel_refill: FuncRef,
+    freeze_begin_frame: FuncRef,
+    freeze_push_val: FuncRef,
     futex_wait: FuncRef,
     futex_notify: FuncRef,
     thread_spawn: FuncRef,
@@ -4949,6 +5387,19 @@ pub fn compile_kernel_module(
     bound_mode: BoundMode,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
     compile_kernel_module_opts(m, bound_mode, false, None)
+}
+
+/// Compile a verified [`IrModule`] with explicit `freezable` toggle (used by benchmarks to compare
+/// cold-path `TRAP_FREEZE` frame-capture stubs against non-freezable codegen, `#3319`).
+pub fn compile_kernel_module_freezable(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    freezable: bool,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, _) =
+        compile_kernel_unit_inner(m, bound_mode, 0, None, false, None, None, None, freezable)?;
+    crate::record_module_compile();
+    Ok(compiled)
 }
 
 /// Compile a verified [`IrModule`] with optional §2.2 `demand_paged` inline access-table checks
@@ -4982,6 +5433,7 @@ pub fn compile_kernel_module_cached(
         fork_entry,
         code_dir,
         None,
+        true,
     )?;
     if !replayed {
         crate::record_module_compile();
@@ -5006,6 +5458,7 @@ pub fn compile_kernel_library(
         None,
         None,
         Some(unit),
+        false,
     )?;
     crate::record_module_compile();
     Ok(compiled)
@@ -5031,6 +5484,7 @@ pub fn compile_kernel_unit(
         None,
         None,
         None,
+        true,
     )?;
     Ok(compiled)
 }
@@ -5044,6 +5498,8 @@ pub fn compile_kernel_unit(
 fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
     let (cc, params, rets): (CallConv, &[Type], &[Type]) = match name {
         "krt_fuel_refill" => (CallConv::PreserveAll, &[I64], &[]),
+        "krt_freeze_begin_frame" => (CallConv::PreserveAll, &[I64, I64, I64], &[]),
+        "krt_freeze_push_val" => (CallConv::PreserveAll, &[I64, I64, I64, I64], &[]),
         "krt_futex_wait" => (c_cc, &[I64, I64, I64, I32, I64], &[I32]),
         "krt_futex_notify" => (c_cc, &[I64, I64, I32], &[I32]),
         "krt_thread_spawn" => (c_cc, &[I64, I64, I64, I64], &[I32]),
@@ -5077,27 +5533,37 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
     Some(sig)
 }
 
-/// Process-global `CallConv::PreserveAll` trampoline wrapping [`krt_safepoint_slow`].
-/// Keeps JIT code free of caller-saved XMM/GP clobbers at every IR safepoint while forwarding to
-/// the normal `extern "C"` Rust thunk. Validated via `validate::define_checked`.
-struct OwnedSafepointTrampoline {
+/// Process-global `CallConv::PreserveAll` trampolines wrapping [`krt_safepoint_slow`],
+/// [`krt_freeze_begin_frame`], and [`krt_freeze_push_val`].
+/// Keeps JIT hot paths free of caller-saved XMM/GP clobbers and callee-saved prologue spills at
+/// every IR safepoint and cold `TRAP_FREEZE` capture stub while forwarding to normal `extern "C"`
+/// Rust thunks (`#3285`, `#3319`). Validated via `validate::define_checked`.
+struct OwnedPreserveAllTrampolines {
     _jit: crate::code_ranges::NewModule,
-    ptr: *const u8,
+    fuel_refill: *const u8,
+    freeze_begin_frame: *const u8,
+    freeze_push_val: *const u8,
 }
 
-// SAFETY: `_jit` holds finalized immutable machine code for `'static`; `ptr` points into `_jit`
-// and remains valid for the life of the process.
-unsafe impl Send for OwnedSafepointTrampoline {}
-unsafe impl Sync for OwnedSafepointTrampoline {}
+// SAFETY: `_jit` holds finalized immutable machine code for `'static`; all three pointers point
+// into `_jit` and remain valid for the life of the process.
+unsafe impl Send for OwnedPreserveAllTrampolines {}
+unsafe impl Sync for OwnedPreserveAllTrampolines {}
 
-fn safepoint_trampoline() -> Result<*const u8, KernelCompileError> {
-    static TRAMPOLINE: std::sync::OnceLock<OwnedSafepointTrampoline> = std::sync::OnceLock::new();
-    if let Some(t) = TRAMPOLINE.get() {
-        return Ok(t.ptr);
+fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), KernelCompileError> {
+    static TRAMPOLINES: std::sync::OnceLock<OwnedPreserveAllTrampolines> =
+        std::sync::OnceLock::new();
+    if let Some(t) = TRAMPOLINES.get() {
+        return Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_push_val));
     }
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol("krt_safepoint_slow_c", krt_safepoint_slow as *const u8);
+    builder.symbol(
+        "krt_freeze_begin_frame_c",
+        krt_freeze_begin_frame as *const u8,
+    );
+    builder.symbol("krt_freeze_push_val_c", krt_freeze_push_val as *const u8);
     let mut jit = crate::code_ranges::arena_module(builder)
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
@@ -5108,51 +5574,79 @@ fn safepoint_trampoline() -> Result<*const u8, KernelCompileError> {
         other => KernelCompileError::Backend(format!("{other:?}")),
     };
 
-    let mut c_sig = Signature::new(c_cc);
-    c_sig.params.push(AbiParam::new(I64));
-    let c_id = jit
-        .declare_function("krt_safepoint_slow_c", Linkage::Import, &c_sig)
-        .map_err(backend)?;
-
-    let mut pa_sig = Signature::new(CallConv::PreserveAll);
-    pa_sig.params.push(AbiParam::new(I64));
-    let pa_id = jit
-        .declare_function("krt_safepoint_preserve_all", Linkage::Local, &pa_sig)
-        .map_err(backend)?;
+    let specs: &[(&str, &str, usize)] = &[
+        ("krt_safepoint_slow_c", "krt_safepoint_preserve_all", 1),
+        (
+            "krt_freeze_begin_frame_c",
+            "krt_freeze_begin_frame_preserve_all",
+            3,
+        ),
+        (
+            "krt_freeze_push_val_c",
+            "krt_freeze_push_val_preserve_all",
+            4,
+        ),
+    ];
+    let mut pairs = Vec::with_capacity(specs.len());
+    for &(c_name, pa_name, nargs) in specs {
+        let mut c_sig = Signature::new(c_cc);
+        let mut pa_sig = Signature::new(CallConv::PreserveAll);
+        for _ in 0..nargs {
+            c_sig.params.push(AbiParam::new(I64));
+            pa_sig.params.push(AbiParam::new(I64));
+        }
+        let c_id = jit
+            .declare_function(c_name, Linkage::Import, &c_sig)
+            .map_err(backend)?;
+        let pa_id = jit
+            .declare_function(pa_name, Linkage::Local, &pa_sig)
+            .map_err(backend)?;
+        pairs.push((c_id, pa_id, pa_sig));
+    }
 
     let contracts = kernel_callee_contracts(&jit);
     let callee = |id: u32| contracts.get(id as usize).copied().flatten();
     let mut ctx = jit.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
-    ctx.func.signature = pa_sig;
-    let target = jit.declare_func_in_func(c_id, &mut ctx.func);
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry = b.create_block();
-        b.append_block_params_for_function_params(entry);
-        b.switch_to_block(entry);
-        b.seal_block(entry);
-        let args: Vec<Value> = b.block_params(entry).to_vec();
-        b.ins().call(target, &args);
-        b.ins().return_(&[]);
-        b.finalize();
+    for &(c_id, pa_id, ref pa_sig) in &pairs {
+        jit.clear_context(&mut ctx);
+        ctx.func.signature = pa_sig.clone();
+        let target = jit.declare_func_in_func(c_id, &mut ctx.func);
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let args: Vec<Value> = b.block_params(entry).to_vec();
+            b.ins().call(target, &args);
+            b.ins().return_(&[]);
+            b.finalize();
+        }
+        let checked = crate::validate::compile_verified(
+            jit.isa(),
+            &mut ctx,
+            pa_id,
+            crate::validate::Entry::Host,
+            &callee,
+            None,
+        )
+        .map_err(map_jit_err)?;
+        crate::validate::define_checked(&mut jit, pa_id, &checked).map_err(map_jit_err)?;
     }
-    let checked = crate::validate::compile_verified(
-        jit.isa(),
-        &mut ctx,
-        pa_id,
-        crate::validate::Entry::Host,
-        &callee,
-        None,
-    )
-    .map_err(map_jit_err)?;
-    crate::validate::define_checked(&mut jit, pa_id, &checked).map_err(map_jit_err)?;
 
     jit.finalize_definitions().map_err(backend)?;
-    let ptr = jit.get_finalized_function(pa_id);
-    let built = OwnedSafepointTrampoline { _jit: jit, ptr };
-    let t = TRAMPOLINE.get_or_init(|| built);
-    Ok(t.ptr)
+    let fuel_refill = jit.get_finalized_function(pairs[0].1);
+    let freeze_begin_frame = jit.get_finalized_function(pairs[1].1);
+    let freeze_push_val = jit.get_finalized_function(pairs[2].1);
+    let built = OwnedPreserveAllTrampolines {
+        _jit: jit,
+        fuel_refill,
+        freeze_begin_frame,
+        freeze_push_val,
+    };
+    let t = TRAMPOLINES.get_or_init(|| built);
+    Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_push_val))
 }
 
 struct PicLowerInfo {
@@ -5201,15 +5695,18 @@ fn compile_kernel_unit_inner(
     fork_entry: Option<u32>,
     code_dir: Option<&crate::CodeDir>,
     pic_unit: Option<&temen_ir::LinkUnit>,
+    freezable: bool,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
-    let fuel_refill_tramp = safepoint_trampoline()?;
+    let (fuel_refill_tramp, freeze_begin_tramp, freeze_push_tramp) = preserve_all_trampolines()?;
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     for (name, ptr) in crate::libcalls() {
         builder.symbol(name, ptr);
     }
     builder.symbol("krt_fuel_refill", fuel_refill_tramp);
+    builder.symbol("krt_freeze_begin_frame", freeze_begin_tramp);
+    builder.symbol("krt_freeze_push_val", freeze_push_tramp);
     builder.symbol("krt_futex_wait", krt_futex_wait as *const u8);
     builder.symbol("krt_futex_notify", krt_futex_notify as *const u8);
     builder.symbol("krt_thread_spawn", krt_thread_spawn as *const u8);
@@ -5254,6 +5751,8 @@ fn compile_kernel_unit_inner(
 
     let host = HostThunks {
         fuel_refill: decl_host(&mut jit, "krt_fuel_refill")?,
+        freeze_begin_frame: decl_host(&mut jit, "krt_freeze_begin_frame")?,
+        freeze_push_val: decl_host(&mut jit, "krt_freeze_push_val")?,
         futex_wait: decl_host(&mut jit, "krt_futex_wait")?,
         futex_notify: decl_host(&mut jit, "krt_futex_notify")?,
         thread_spawn: decl_host(&mut jit, "krt_thread_spawn")?,
@@ -5440,7 +5939,7 @@ fn compile_kernel_unit_inner(
         let mode_tag = match bound_mode {
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
-        };
+        } | if freezable { 2 } else { 0 };
         let key = crate::code_dir::kernel_key(
             &digest,
             mode_tag,
@@ -5498,6 +5997,16 @@ fn compile_kernel_unit_inner(
 
                 let local_thunks = LocalThunks {
                     fuel_refill: declare_func_in_func_ro(decls, host.fuel_refill, &mut ctx.func),
+                    freeze_begin_frame: declare_func_in_func_ro(
+                        decls,
+                        host.freeze_begin_frame,
+                        &mut ctx.func,
+                    ),
+                    freeze_push_val: declare_func_in_func_ro(
+                        decls,
+                        host.freeze_push_val,
+                        &mut ctx.func,
+                    ),
                     futex_wait: declare_func_in_func_ro(decls, host.futex_wait, &mut ctx.func),
                     futex_notify: declare_func_in_func_ro(decls, host.futex_notify, &mut ctx.func),
                     thread_spawn: declare_func_in_func_ro(decls, host.thread_spawn, &mut ctx.func),
@@ -5543,6 +6052,7 @@ fn compile_kernel_unit_inner(
                     pic_info.as_ref(),
                     srcloc_map.as_ref(),
                     var_labels,
+                    freezable,
                     &mut ctx.func,
                     fb_ctx,
                 )?;
@@ -5990,8 +6500,7 @@ fn compile_kernel_unit_inner(
             child_entry_ok,
             demand_paged,
             fork_entry,
-            source_module: (unit_id == 0 && !demand_paged && pic_unit.is_none())
-                .then(|| Arc::new(m.clone())),
+            source_module: pic_unit.is_none().then(|| Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
             pic_meta,
@@ -6022,11 +6531,18 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
             if let (Some(c), Some(name)) = (c.as_mut(), decl.name.as_deref()) {
                 c.args = match name {
                     n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
-                    "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
-                    | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
-                    | "krt_cap_call_r" | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => {
-                        &[ArgTag::Vmctx]
-                    }
+                    "krt_fuel_refill"
+                    | "krt_freeze_begin_frame"
+                    | "krt_freeze_push_val"
+                    | "krt_futex_wait"
+                    | "krt_futex_notify"
+                    | "krt_thread_spawn"
+                    | "krt_fiber_new"
+                    | "krt_fiber_suspend"
+                    | "krt_cap_call_r"
+                    | "krt_mem_copy"
+                    | "krt_mem_fill"
+                    | "krt_page_miss" => &[ArgTag::Vmctx],
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
                     "krt_fiber_resume" => {
                         &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
@@ -6039,7 +6555,13 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                     "krt_trap_capture" => &[ArgTag::FramePointer],
                     _ => &[],
                 };
-                c.safepoint = matches!(name, "krt_fuel_refill" | "krt_trap_capture");
+                c.safepoint = matches!(
+                    name,
+                    "krt_fuel_refill"
+                        | "krt_trap_capture"
+                        | "krt_freeze_begin_frame"
+                        | "krt_freeze_push_val"
+                );
                 c.ret = match name {
                     "krt_setjmp_slot" => Ret::JmpBuf,
                     "krt_libc_setjmp" => Ret::Twice,
@@ -6215,6 +6737,80 @@ fn kernel_type_contracts(
     })
 }
 
+/// Per-function precomputed register layout and dominator-tree tables for cold-path `TRAP_FREEZE`
+/// frame capture (`#3319`). Computed once per function when `freezable == true`.
+struct FreezeCtx<'a> {
+    func_idx: u32,
+    f: &'a Func,
+    layout: temen_ir::frame_layout::FuncRegLayout,
+    /// `strict_ancestors[bi]`: strict dominators of block `bi`.
+    strict_ancestors: Vec<Vec<usize>>,
+    /// `captured_from[bi]`: deduplicated sorted `ValIdx` values defined in block `bi` that are
+    /// captured by at least one block in `f.blocks`.
+    captured_from: Vec<Vec<usize>>,
+}
+
+impl<'a> FreezeCtx<'a> {
+    fn new(m: &IrModule, func_idx: u32, f: &'a Func) -> Option<Self> {
+        let layout = temen_ir::frame_layout::compute_func_regs(m, f)?;
+        let n = f.blocks.len();
+        let mut strict_ancestors = vec![Vec::new(); n];
+        for (bi, ancs) in strict_ancestors.iter_mut().enumerate() {
+            let mut cur = bi;
+            while cur != 0 {
+                let p = f.blocks[cur].parent as usize;
+                if p >= n || p == cur {
+                    break;
+                }
+                ancs.push(p);
+                cur = p;
+            }
+        }
+        let mut captured_from = vec![Vec::new(); n];
+        for other in &f.blocks {
+            for &(ab, av) in &other.captures {
+                if (ab as usize) < n {
+                    captured_from[ab as usize].push(av as usize);
+                }
+            }
+        }
+        for vals in &mut captured_from {
+            vals.sort_unstable();
+            vals.dedup();
+        }
+        Some(Self {
+            func_idx,
+            f,
+            layout,
+            strict_ancestors,
+            captured_from,
+        })
+    }
+}
+
+/// Specific IR point where a cold `TRAP_FREEZE` stub captures live values.
+#[derive(Clone, Copy)]
+enum FreezeSite<'a> {
+    /// Function-entry safepoint before `block 0`: captures `(0, 0)` with function params.
+    Entry { params: &'a [Value] },
+    /// Back-edge safepoint to `target` with `edge_args`: captures `(target, 0)` with `target`'s
+    /// block params and dominating ancestor captures.
+    BackEdge {
+        target: u32,
+        edge_args: &'a [ValIdx],
+        vals: &'a [Value],
+        block_vars: &'a [Vec<Variable>],
+    },
+    /// Instruction site `(bi, inst_idx)` inside `lower_inst` or `emit_setjmp`.
+    Inst {
+        bi: usize,
+        inst_idx: usize,
+        include_self_operands: bool,
+        vals: &'a [Value],
+        block_vars: &'a [Vec<Variable>],
+    },
+}
+
 struct LowerCtx<'a> {
     m: &'a IrModule,
     local_funcs: &'a std::collections::HashMap<u32, FuncRef>,
@@ -6255,6 +6851,8 @@ struct LowerCtx<'a> {
     pic: Option<&'a PicLowerInfo>,
     /// Stage 4 (`#3192`): entry-hoisted `vmctx.got` (`Fact::Got`) when `pic.is_some()`.
     got_var: Option<Variable>,
+    /// Phase 3 (`#3319`): cold-path `TRAP_FREEZE` frame capture context (`Some` when `freezable`).
+    freeze: Option<FreezeCtx<'a>>,
     trap_blk: ClifBlock,
     unwind_blk: ClifBlock,
 }
@@ -6457,6 +7055,7 @@ fn lower_func(
     pic: Option<&PicLowerInfo>,
     srclocs: Option<&SrcLocsMap>,
     var_labels: Option<&VarLabelsMap>,
+    freezable: bool,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -6617,6 +7216,12 @@ fn lower_func(
         b.def_var(mem_guard_var, page_v);
     }
 
+    let freeze = if freezable && pic.is_none() {
+        FreezeCtx::new(m, func_idx, f)
+    } else {
+        None
+    };
+
     let lctx = LowerCtx {
         m,
         local_funcs,
@@ -6640,14 +7245,21 @@ fn lower_func(
         fp_var,
         pic,
         got_var,
+        freeze,
         trap_blk,
         unwind_blk,
     };
 
-    // Charge function-entry IR safepoint (Invariant 9).
-    emit_safepoint(&mut b, &lctx);
-
     let param_start = if sret_var.is_some() { 3 } else { 2 };
+    // Charge function-entry IR safepoint (Invariant 9).
+    emit_safepoint(
+        &mut b,
+        &lctx,
+        Some(FreezeSite::Entry {
+            params: &entry_params[param_start..],
+        }),
+    );
+
     let init_args: Vec<BlockArg> = entry_params[param_start..]
         .iter()
         .copied()
@@ -6702,7 +7314,17 @@ fn lower_func(
                 next_slot += 1;
                 continue;
             }
-            let produced = lower_inst(&mut b, &lctx, inst, &vals, &ubs, &mut checked)?;
+            let produced = lower_inst(
+                &mut b,
+                &lctx,
+                bi,
+                inst_idx,
+                inst,
+                &vals,
+                &ubs,
+                &block_vars,
+                &mut checked,
+            )?;
             if produced.len() == 1 {
                 let v = produced[0];
                 // Keep elision strictly within the bounds `validate::x86` can re-prove from
@@ -6751,7 +7373,15 @@ fn lower_func(
             }
         }
 
-        lower_term(&mut b, &lctx, bi as u32, &blk.term, &vals, &clif_blocks)?;
+        lower_term(
+            &mut b,
+            &lctx,
+            bi as u32,
+            &blk.term,
+            &vals,
+            &block_vars,
+            &clif_blocks,
+        )?;
         checked.leave(bi);
     }
 
@@ -6980,7 +7610,7 @@ fn emit_setjmp(
             k += 1;
         }
 
-        emit_check_trap(b, lctx);
+        emit_check_trap(b, lctx, None);
         emit_fuel_reload(b, lctx);
         Ok(r)
     }
@@ -7000,24 +7630,172 @@ fn zero_val(b: &mut FunctionBuilder, ty: Type) -> Value {
     }
 }
 
-fn emit_check_trap(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+/// Emit cold-path `TRAP_FREEZE` capture calls (`krt_freeze_begin_frame` + `krt_freeze_push_val`)
+/// for `site` (`#3319`). Never rejoins the hot path: caller jumps straight to `lctx.unwind_blk`.
+fn emit_freeze_stub(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    fctx: &FreezeCtx,
+    site: FreezeSite<'_>,
+) {
+    let vm = b.use_var(lctx.vmctx);
+    let unit_func = (u64::from(lctx.unit_id) << 32) | u64::from(fctx.func_idx);
+    let unit_func_v = b.ins().iconst(I64, unit_func as i64);
+
+    let (block, inst, live): (u32, u32, std::collections::BTreeMap<u32, Value>) = match site {
+        FreezeSite::Entry { params } => {
+            let mut live = std::collections::BTreeMap::new();
+            for (i, &pv) in params.iter().enumerate() {
+                if let Some(&reg) = fctx.layout.val_regs.first().and_then(|v| v.get(i)) {
+                    live.insert(reg, pv);
+                }
+            }
+            (0, 0, live)
+        }
+        FreezeSite::BackEdge {
+            target,
+            edge_args,
+            vals,
+            block_vars,
+        } => {
+            let t = target as usize;
+            let mut live = std::collections::BTreeMap::new();
+            for (k, &arg_idx) in edge_args.iter().enumerate() {
+                if let Some(&reg) = fctx.layout.val_regs.get(t).and_then(|v| v.get(k)) {
+                    live.insert(reg, vals[arg_idx as usize]);
+                }
+            }
+            for &anc in &fctx.strict_ancestors[t] {
+                for &av in &fctx.captured_from[anc] {
+                    let reg = fctx.layout.val_regs[anc][av];
+                    live.entry(reg)
+                        .or_insert_with(|| b.use_var(block_vars[anc][av]));
+                }
+            }
+            (target, 0, live)
+        }
+        FreezeSite::Inst {
+            bi,
+            inst_idx,
+            include_self_operands,
+            vals,
+            block_vars,
+        } => {
+            let blk = &fctx.f.blocks[bi];
+            let defined = vals.len();
+            let mut live_local = std::collections::BTreeSet::new();
+            let mut note = |v: &u32| {
+                let i = *v as usize;
+                if i < defined {
+                    live_local.insert(i);
+                }
+            };
+            let start = if include_self_operands {
+                inst_idx
+            } else {
+                inst_idx + 1
+            };
+            for inst in &blk.insts[start..] {
+                inst.for_each_operand(&mut note);
+            }
+            blk.term.for_each_operand(&mut note);
+            for &av in &fctx.captured_from[bi] {
+                if av < defined {
+                    live_local.insert(av);
+                }
+            }
+            let mut live = std::collections::BTreeMap::new();
+            for av in live_local {
+                let reg = fctx.layout.val_regs[bi][av];
+                live.insert(reg, vals[av]);
+            }
+            for &anc in &fctx.strict_ancestors[bi] {
+                for &av in &fctx.captured_from[anc] {
+                    let reg = fctx.layout.val_regs[anc][av];
+                    live.entry(reg)
+                        .or_insert_with(|| b.use_var(block_vars[anc][av]));
+                }
+            }
+            (bi as u32, inst_idx as u32, live)
+        }
+    };
+
+    let block_inst = (u64::from(block) << 32) | u64::from(inst);
+    let block_inst_v = b.ins().iconst(I64, block_inst as i64);
+    b.ins().call(
+        lctx.thunks.freeze_begin_frame,
+        &[vm, unit_func_v, block_inst_v],
+    );
+
+    let zero64 = b.ins().iconst(I64, 0);
+    for (reg, val) in live {
+        let Some(&ty) = fctx.layout.reg_types.get(reg as usize) else {
+            continue;
+        };
+        let (tag, lo, hi) = match ty {
+            ValType::I32 | ValType::Cap => (0u64, b.ins().uextend(I64, val), zero64),
+            ValType::I64 | ValType::Ref => (1u64, val, zero64),
+            ValType::F32 => {
+                let bits = b.ins().bitcast(I32, MemFlags::new(), val);
+                (2u64, b.ins().uextend(I64, bits), zero64)
+            }
+            ValType::F64 => (3u64, b.ins().bitcast(I64, MemFlags::new(), val), zero64),
+            ValType::V128 => {
+                let v64 = crate::vcast(b, val, I64X2);
+                let lo = b.ins().extractlane(v64, 0);
+                let hi = b.ins().extractlane(v64, 1);
+                (4u64, lo, hi)
+            }
+        };
+        let reg_tag = (u64::from(reg) << 8) | tag;
+        let reg_tag_v = b.ins().iconst(I64, reg_tag as i64);
+        b.ins()
+            .call(lctx.thunks.freeze_push_val, &[vm, reg_tag_v, lo, hi]);
+    }
+}
+
+fn emit_check_trap_inner(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    cold_cont: bool,
+    site: Option<FreezeSite<'_>>,
+) {
     let vm = b.use_var(lctx.vmctx);
     let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
     let cont = b.create_block();
-    b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
+    if cold_cont {
+        b.set_cold_block(cont);
+    }
+    if let (Some(fctx), Some(site)) = (lctx.freeze.as_ref(), site) {
+        let on_trap = b.create_block();
+        b.set_cold_block(on_trap);
+        b.ins().brif(code, on_trap, &[], cont, &[]);
+        b.switch_to_block(on_trap);
+        let is_freeze = b
+            .ins()
+            .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
+        let freeze_blk = b.create_block();
+        b.set_cold_block(freeze_blk);
+        b.ins()
+            .brif(is_freeze, freeze_blk, &[], lctx.unwind_blk, &[]);
+        b.switch_to_block(freeze_blk);
+        emit_freeze_stub(b, lctx, fctx, site);
+        b.ins().jump(lctx.unwind_blk, &[]);
+    } else {
+        b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
+    }
     b.switch_to_block(cont);
+}
+
+fn emit_check_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
+    emit_check_trap_inner(b, lctx, false, site);
 }
 
 /// Like [`emit_check_trap`], marking the continuation block cold so Cranelift keeps the entire
 /// slow path (trap check + reload + jump back) out-of-line instead of splitting the hot loop
 /// with extra taken jumps (#3285).
-fn emit_check_trap_cold(b: &mut FunctionBuilder, lctx: &LowerCtx) {
-    let vm = b.use_var(lctx.vmctx);
-    let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
-    let cont = b.create_block();
-    b.set_cold_block(cont);
-    b.ins().brif(code, lctx.unwind_blk, &[], cont, &[]);
-    b.switch_to_block(cont);
+fn emit_check_trap_cold(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
+    emit_check_trap_inner(b, lctx, true, site);
 }
 
 /// Flush the register-cached `FuelCell.remaining` back to `*vmctx.fuel`.
@@ -7039,7 +7817,7 @@ fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     b.def_var(lctx.fuel_rem, rem);
 }
 
-fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
     // Fuel-strided safepoint (#3285): `add r, -1; js slow` (2 instructions, 1 branch, zero memory
     // loads/stores on the hot path). Because `fuel_rem <= SAFEPOINT_POLL_STRIDE` (`<< i64::MAX`),
     // `rem - 1 < 0` (signed) iff `rem == 0`. On underflow, the cold `PreserveAll`
@@ -7060,7 +7838,7 @@ fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     let zero = b.ins().iconst(I64, 0);
     b.ins().store(MemFlags::trusted(), zero, fp, 0);
     b.ins().call(lctx.thunks.fuel_refill, &[vm]);
-    emit_check_trap_cold(b, lctx);
+    emit_check_trap_cold(b, lctx, site);
     emit_fuel_reload(b, lctx);
     b.ins().jump(done, &[]);
 
@@ -7384,6 +8162,7 @@ fn emit_kernel_page_check(
     phys: Value,
     len: u32,
     write: bool,
+    site: Option<FreezeSite<'_>>,
 ) {
     let Some((pages, shift, table_var)) = lctx.demand_page else {
         return;
@@ -7433,7 +8212,7 @@ fn emit_kernel_page_check(
     );
     b.ins()
         .call(lctx.thunks.page_miss, &[vm, off, len_v, flags_v]);
-    emit_check_trap_cold(b, lctx);
+    emit_check_trap_cold(b, lctx, site);
     emit_fuel_reload(b, lctx);
     b.ins().jump(done, &[]);
 
@@ -7579,15 +8358,33 @@ fn clif_rmw_op(op: AtomicRmwOp) -> ClifRmwOp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_inst(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
+    bi: usize,
+    inst_idx: usize,
     inst: &Inst,
     vals: &[Value],
     ubs: &[u64],
+    block_vars: &[Vec<Variable>],
     checked: &mut CheckedBases,
 ) -> Result<Vec<Value>, KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
+    let site_reexec = FreezeSite::Inst {
+        bi,
+        inst_idx,
+        include_self_operands: true,
+        vals,
+        block_vars,
+    };
+    let site_post = FreezeSite::Inst {
+        bi,
+        inst_idx,
+        include_self_operands: false,
+        vals,
+        block_vars,
+    };
     let out: Vec<Value> = match inst {
         Inst::ConstI32(c) => vec![b.ins().iconst(I32, i64::from(*c))],
         Inst::ConstI64(c) => vec![b.ins().iconst(I64, *c)],
@@ -7876,7 +8673,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false);
+            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
             let res = if matches!(rty, ValType::F32 | ValType::F64) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
             } else {
@@ -7911,7 +8708,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true);
+            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
             if matches!(vty, ValType::F32 | ValType::F64) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -7930,7 +8727,7 @@ fn lower_inst(
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_copy, &[vm, v(*dst), v(*src), v(*len)]);
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_reexec));
             emit_fuel_reload(b, lctx);
             vec![]
         }
@@ -7939,7 +8736,7 @@ fn lower_inst(
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_fill, &[vm, v(*dst), v(*val), v(*len)]);
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_reexec));
             emit_fuel_reload(b, lctx);
             vec![]
         }
@@ -7959,7 +8756,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, false);
+            emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b.ins().atomic_load(clif, mem_flags(), phys)]
         }
@@ -7982,7 +8779,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true);
+            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
             b.ins().atomic_store(mem_flags(), v(*value), phys);
             vec![]
         }
@@ -8006,7 +8803,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true);
+            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b
                 .ins()
@@ -8032,7 +8829,7 @@ fn lower_inst(
                 width,
                 ConfineMode::ElideExact,
             );
-            emit_kernel_page_check(b, lctx, phys, width, true);
+            emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
             vec![b
                 .ins()
                 .atomic_cas(mem_flags(), phys, v(*expected), v(*replacement))]
@@ -8064,7 +8861,7 @@ fn lower_inst(
                 &[vm, v(*addr), exp64, w64, v(*timeout)],
             );
             let res = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_reexec));
             emit_fuel_reload(b, lctx);
             vec![res]
         }
@@ -8077,7 +8874,7 @@ fn lower_inst(
                 .ins()
                 .call(lctx.thunks.futex_notify, &[vm, v(*addr), v(*count)]);
             let res = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, None);
             emit_fuel_reload(b, lctx);
             vec![res]
         }
@@ -8125,7 +8922,7 @@ fn lower_inst(
                 &[vm, target_v, v(*arg0), v(*arg1)],
             );
             let res = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, None);
             emit_fuel_reload(b, lctx);
             vec![res]
         }
@@ -8139,7 +8936,7 @@ fn lower_inst(
                 .ins()
                 .call(lctx.thunks.thread_join, &[vm, v(*handle), out_ptr]);
             let status = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_reexec));
             emit_fuel_reload(b, lctx);
             let val = b.ins().stack_load(I64, slot, 0);
             vec![status, val]
@@ -8151,12 +8948,12 @@ fn lower_inst(
                 .ins()
                 .call(lctx.thunks.fiber_new, &[vm, v(*func), v(*arg0)]);
             let res = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, None);
             emit_fuel_reload(b, lctx);
             vec![res]
         }
         Inst::ContResume { k, arg, block } => {
-            emit_safepoint(b, lctx);
+            emit_safepoint(b, lctx, Some(site_reexec));
             emit_fuel_flush(b, lctx);
             let slot =
                 b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
@@ -8168,7 +8965,7 @@ fn lower_inst(
                 &[vm, v(*k), v(*arg), blk_v, out_ptr],
             );
             let status = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_reexec));
             emit_fuel_reload(b, lctx);
             let val = b.ins().stack_load(I64, slot, 0);
             vec![status, val]
@@ -8178,7 +8975,7 @@ fn lower_inst(
             let vm = b.use_var(lctx.vmctx);
             let call = b.ins().call(lctx.thunks.fiber_suspend, &[vm, v(*value)]);
             let res = b.inst_results(call)[0];
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_post));
             emit_fuel_reload(b, lctx);
             vec![res]
         }
@@ -8208,7 +9005,7 @@ fn lower_inst(
             }
             let call = b.ins().call(lctx.local_funcs[func], &call_args);
             let raw: Vec<Value> = b.inst_results(call).to_vec();
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 callee_results
@@ -8296,7 +9093,7 @@ fn lower_inst(
 
             b.switch_to_block(join_blk);
             let raw: Vec<Value> = b.block_params(join_blk).to_vec();
-            emit_check_trap(b, lctx);
+            emit_check_trap(b, lctx, Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 ft.results
@@ -8313,9 +9110,6 @@ fn lower_inst(
             results
         }
         Inst::CapCall(c) => {
-            if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == temen_ir::self_op::CLONE_CALLER {
-                return Err(KernelCompileError::Unsupported("self.clone_caller"));
-            }
             let ft = func_sig(lctx.m, c.sig)?;
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
             emit_cap_call(
@@ -8327,6 +9121,7 @@ fn lower_inst(
                 &args,
                 &ft.params,
                 &ft.results,
+                Some(site_reexec),
             )?
         }
         Inst::CallImport(c) => {
@@ -8360,6 +9155,7 @@ fn lower_inst(
                     &args,
                     &ft.params,
                     &ft.results,
+                    Some(site_reexec),
                 )?
             } else {
                 emit_cap_call(
@@ -8371,6 +9167,7 @@ fn lower_inst(
                     &args,
                     &ft.params,
                     &ft.results,
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8418,7 +9215,7 @@ fn lower_inst(
                 let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
                 b.ins().store(MemFlags::trusted(), my_got, vm, OFF_GOT);
                 let raw: Vec<Value> = b.inst_results(call).to_vec();
-                emit_check_trap(b, lctx);
+                emit_check_trap(b, lctx, Some(site_post));
                 b.def_var(lctx.fuel_rem, raw[0]);
                 let results: Vec<Value> = if let Some(slot) = sret_slot {
                     ft.results
@@ -8445,6 +9242,7 @@ fn lower_inst(
                     &args,
                     &ft.params,
                     &ft.results,
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8476,6 +9274,7 @@ fn lower_inst(
                     &args,
                     &ft.params,
                     &ft.results,
+                    Some(site_reexec),
                 )?
             } else {
                 emit_cap_call(
@@ -8487,6 +9286,7 @@ fn lower_inst(
                     &args,
                     &ft.params,
                     &ft.results,
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8501,6 +9301,7 @@ fn lower_inst(
                 &[],
                 &[],
                 &[ValType::I32],
+                Some(site_reexec),
             )?
         }
         Inst::ImportAttach { import, handle } => {
@@ -8523,6 +9324,7 @@ fn lower_inst(
                     &[v(*handle)],
                     &[ValType::I32],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             } else {
                 emit_cap_call(
@@ -8534,6 +9336,7 @@ fn lower_inst(
                     &[v(*handle)],
                     &[ValType::I32],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8560,6 +9363,7 @@ fn lower_inst(
                     &[],
                     &[],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             } else {
                 emit_cap_call(
@@ -8571,6 +9375,7 @@ fn lower_inst(
                     &[],
                     &[],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8597,6 +9402,7 @@ fn lower_inst(
                     &[v(*handle)],
                     &[ValType::I32],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             } else {
                 emit_cap_call(
@@ -8608,6 +9414,7 @@ fn lower_inst(
                     &[v(*handle)],
                     &[ValType::I32],
                     &[ValType::I32],
+                    Some(site_reexec),
                 )?
             }
         }
@@ -8626,7 +9433,7 @@ fn lower_inst(
                 let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
                 b.ins()
                     .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
-                emit_check_trap(b, lctx);
+                emit_check_trap(b, lctx, None);
                 emit_fuel_reload(b, lctx);
                 vec![]
             }
@@ -8649,7 +9456,7 @@ fn lower_inst(
                 16,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, 16, false);
+            emit_kernel_page_check(b, lctx, phys, 16, false, Some(site_reexec));
             vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
         }
         Inst::V128Store {
@@ -8669,7 +9476,7 @@ fn lower_inst(
                 16,
                 ConfineMode::ElideOrShare,
             );
-            emit_kernel_page_check(b, lctx, phys, 16, true);
+            emit_kernel_page_check(b, lctx, phys, 16, true, Some(site_reexec));
             b.ins().store(mem_flags(), v(*value), phys, 0);
             vec![]
         }
@@ -9126,9 +9933,12 @@ fn emit_cap_call(
     args: &[Value],
     param_tys: &[ValType],
     result_tys: &[ValType],
+    site: Option<FreezeSite<'_>>,
 ) -> Result<Vec<Value>, KernelCompileError> {
     let op = b.ins().iconst(I32, i64::from(cap_op));
-    emit_cap_call_val(b, lctx, handle, type_id, op, args, param_tys, result_tys)
+    emit_cap_call_val(
+        b, lctx, handle, type_id, op, args, param_tys, result_tys, site,
+    )
 }
 
 /// Pack `(handle, nargs, nresults)` into a single 64-bit register argument for `krt_cap_call_r`.
@@ -9171,6 +9981,7 @@ fn emit_cap_call_val(
     args: &[Value],
     param_tys: &[ValType],
     result_tys: &[ValType],
+    site: Option<FreezeSite<'_>>,
 ) -> Result<Vec<Value>, KernelCompileError> {
     let nargs = args.len();
     let nresults = result_tys.len();
@@ -9205,7 +10016,7 @@ fn emit_cap_call_val(
             &[vm, handle_counts, tid_op, a0, a1, a2],
         );
         let ret = b.inst_results(inst)[0];
-        emit_check_trap(b, lctx);
+        emit_check_trap(b, lctx, site);
         emit_fuel_reload(b, lctx);
         if nresults == 1 {
             return Ok(vec![narrow_from_i64(b, result_tys[0], ret)?]);
@@ -9238,7 +10049,7 @@ fn emit_cap_call_val(
         lctx.thunks.cap_call,
         &[vm, buf_ptr, handle, tid, op, counts],
     );
-    emit_check_trap(b, lctx);
+    emit_check_trap(b, lctx, site);
     emit_fuel_reload(b, lctx);
     let mut res = Vec::with_capacity(nresults);
     for (i, &rt) in result_tys.iter().enumerate() {
@@ -9468,12 +10279,14 @@ fn emit_indirect_resolve(
     Ok((code_ptr, rec_got, sig_ref))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_term(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
     cur_blk: u32,
     term: &Terminator,
     vals: &[Value],
+    block_vars: &[Vec<Variable>],
     clif_blocks: &[ClifBlock],
 ) -> Result<(), KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
@@ -9483,7 +10296,16 @@ fn lower_term(
     match term {
         Terminator::Br { target, args } => {
             if *target <= cur_blk {
-                emit_safepoint(b, lctx);
+                emit_safepoint(
+                    b,
+                    lctx,
+                    Some(FreezeSite::BackEdge {
+                        target: *target,
+                        edge_args: args,
+                        vals,
+                        block_vars,
+                    }),
+                );
             }
             b.ins()
                 .jump(clif_blocks[*target as usize], &edge_args(args));
@@ -9512,14 +10334,32 @@ fn lower_term(
 
                 b.switch_to_block(t_tramp);
                 if then_back {
-                    emit_safepoint(b, lctx);
+                    emit_safepoint(
+                        b,
+                        lctx,
+                        Some(FreezeSite::BackEdge {
+                            target: *then_blk,
+                            edge_args: then_args,
+                            vals,
+                            block_vars,
+                        }),
+                    );
                 }
                 b.ins()
                     .jump(clif_blocks[*then_blk as usize], &edge_args(then_args));
 
                 b.switch_to_block(e_tramp);
                 if else_back {
-                    emit_safepoint(b, lctx);
+                    emit_safepoint(
+                        b,
+                        lctx,
+                        Some(FreezeSite::BackEdge {
+                            target: *else_blk,
+                            edge_args: else_args,
+                            vals,
+                            block_vars,
+                        }),
+                    );
                 }
                 b.ins()
                     .jump(clif_blocks[*else_blk as usize], &edge_args(else_args));
@@ -9548,14 +10388,32 @@ fn lower_term(
             for (tb, t_blk, t_args) in tramps {
                 b.switch_to_block(tb);
                 if t_blk <= cur_blk {
-                    emit_safepoint(b, lctx);
+                    emit_safepoint(
+                        b,
+                        lctx,
+                        Some(FreezeSite::BackEdge {
+                            target: t_blk,
+                            edge_args: t_args,
+                            vals,
+                            block_vars,
+                        }),
+                    );
                 }
                 b.ins()
                     .jump(clif_blocks[t_blk as usize], &edge_args(t_args));
             }
             b.switch_to_block(def_b);
             if default.0 <= cur_blk {
-                emit_safepoint(b, lctx);
+                emit_safepoint(
+                    b,
+                    lctx,
+                    Some(FreezeSite::BackEdge {
+                        target: default.0,
+                        edge_args: &default.1,
+                        vals,
+                        block_vars,
+                    }),
+                );
             }
             b.ins()
                 .jump(clif_blocks[default.0 as usize], &edge_args(&default.1));
@@ -9660,8 +10518,8 @@ mod tests {
             _flags: u64,
             _upcall_depth: u32,
             _fuel: &mut FuelCell,
-        ) -> Result<Option<(u32, i64, u64)>, Trap> {
-            Ok(None)
+        ) -> Result<PollOutcome, Trap> {
+            Ok(PollOutcome::Continue)
         }
         fn on_fuel_refill(&self, _fuel: &mut FuelCell) -> Result<(), Trap> {
             Err(Trap::OutOfFuel)
@@ -9673,8 +10531,8 @@ mod tests {
             _width64: bool,
             _timeout_ns: i64,
             _fuel: &mut FuelCell,
-        ) -> Result<i32, Trap> {
-            Err(Trap::MemoryFault)
+        ) -> Result<i32, BridgeErr> {
+            Err(Trap::MemoryFault.into())
         }
         fn futex_notify(&self, _addr: u64, _count: u32) -> Result<i32, Trap> {
             Err(Trap::MemoryFault)
@@ -9689,8 +10547,8 @@ mod tests {
         ) -> Result<i32, Trap> {
             Err(Trap::ThreadFault)
         }
-        fn thread_join(&self, _handle: i32, _fuel: &mut FuelCell) -> Result<(i64, i64), Trap> {
-            Err(Trap::ThreadFault)
+        fn thread_join(&self, _handle: i32, _fuel: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+            Err(Trap::ThreadFault.into())
         }
         fn fiber_new(&self, _func_idx: u32, _arg0: i64) -> Result<i64, Trap> {
             Err(Trap::FiberFault)
@@ -9702,11 +10560,11 @@ mod tests {
             _block: bool,
             _fuel: &mut FuelCell,
             _carrier_tls: &mut i64,
-        ) -> Result<(i32, i64), Trap> {
-            Err(Trap::FiberFault)
+        ) -> Result<(i32, i64), BridgeErr> {
+            Err(Trap::FiberFault.into())
         }
-        fn fiber_suspend(&self, _val: i64) -> Result<i64, Trap> {
-            Err(Trap::FiberFault)
+        fn fiber_suspend(&self, _val: i64) -> Result<i64, BridgeErr> {
+            Err(Trap::FiberFault.into())
         }
         fn cap_call(
             &self,
@@ -10074,6 +10932,7 @@ block 0 (va: i64) {
             None,
             Some(&dir),
             None,
+            true,
         )
         .expect("first compile");
         assert!(!replayed1, "first compile must populate CodeDir");
@@ -10087,6 +10946,7 @@ block 0 (va: i64) {
             None,
             Some(&dir),
             None,
+            true,
         )
         .expect("second compile (replay)");
         assert!(
@@ -10163,6 +11023,7 @@ block 0 (va: i64) {
             None,
             Some(&dir),
             None,
+            true,
         )
         .expect("parallel compile");
         assert!(!replayed1);
@@ -10176,6 +11037,7 @@ block 0 (va: i64) {
             None,
             Some(&dir),
             None,
+            true,
         )
         .expect("parallel replay");
         assert!(replayed2);
@@ -10280,12 +11142,12 @@ block 0 (vi: i64) {
                 _flags: u64,
                 _upcall_depth: u32,
                 _fuel: &mut FuelCell,
-            ) -> Result<Option<(u32, i64, u64)>, Trap> {
+            ) -> Result<PollOutcome, Trap> {
                 self.polls.fetch_add(1, Ordering::Relaxed);
                 if self.kill_on_poll {
                     Err(Trap::Killed)
                 } else {
-                    Ok(None)
+                    Ok(PollOutcome::Continue)
                 }
             }
             fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
@@ -10300,8 +11162,8 @@ block 0 (vi: i64) {
                 _: bool,
                 _: i64,
                 _: &mut FuelCell,
-            ) -> Result<i32, Trap> {
-                Err(Trap::ThreadFault)
+            ) -> Result<i32, BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
@@ -10316,8 +11178,8 @@ block 0 (vi: i64) {
             ) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
             }
-            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
-                Err(Trap::ThreadFault)
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
                 Err(Trap::FiberFault)
@@ -10329,11 +11191,11 @@ block 0 (vi: i64) {
                 _: bool,
                 _: &mut FuelCell,
                 _: &mut i64,
-            ) -> Result<(i32, i64), Trap> {
-                Err(Trap::FiberFault)
+            ) -> Result<(i32, i64), BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
-            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
-                Err(Trap::FiberFault)
+            fn fiber_suspend(&self, _: i64) -> Result<i64, BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
             fn cap_call(
                 &self,
@@ -10906,13 +11768,13 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
                 _flags: u64,
                 _upcall_depth: u32,
                 _fuel: &mut FuelCell,
-            ) -> Result<Option<(u32, i64, u64)>, Trap> {
+            ) -> Result<PollOutcome, Trap> {
                 self.polls.fetch_add(1, Ordering::Relaxed);
                 self.poll_word.store(0, Ordering::Release);
                 if self.kill_on_poll.load(Ordering::Relaxed) {
                     Err(Trap::Killed)
                 } else {
-                    Ok(None)
+                    Ok(PollOutcome::Continue)
                 }
             }
             fn on_fuel_refill(&self, _fuel: &mut FuelCell) -> Result<(), Trap> {
@@ -10925,8 +11787,8 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
                 _: bool,
                 _: i64,
                 _: &mut FuelCell,
-            ) -> Result<i32, Trap> {
-                Err(Trap::ThreadFault)
+            ) -> Result<i32, BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
@@ -10941,8 +11803,8 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
             ) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
             }
-            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
-                Err(Trap::ThreadFault)
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
                 Err(Trap::FiberFault)
@@ -10954,11 +11816,11 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
                 _: bool,
                 _: &mut FuelCell,
                 _: &mut i64,
-            ) -> Result<(i32, i64), Trap> {
-                Err(Trap::FiberFault)
+            ) -> Result<(i32, i64), BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
-            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
-                Err(Trap::FiberFault)
+            fn fiber_suspend(&self, _: i64) -> Result<i64, BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
             fn cap_call(
                 &self,
@@ -11162,13 +12024,8 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
             slow_calls: AtomicUsize,
         }
         impl KernelBridge for SlowOnlyBridge {
-            fn on_poll(
-                &self,
-                _: u64,
-                _: u32,
-                _: &mut FuelCell,
-            ) -> Result<Option<(u32, i64, u64)>, Trap> {
-                Ok(None)
+            fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<PollOutcome, Trap> {
+                Ok(PollOutcome::Continue)
             }
             fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
                 Ok(())
@@ -11180,8 +12037,8 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
                 _: bool,
                 _: i64,
                 _: &mut FuelCell,
-            ) -> Result<i32, Trap> {
-                Err(Trap::ThreadFault)
+            ) -> Result<i32, BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
@@ -11196,8 +12053,8 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
             ) -> Result<i32, Trap> {
                 Err(Trap::ThreadFault)
             }
-            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
-                Err(Trap::ThreadFault)
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+                Err(Trap::ThreadFault.into())
             }
             fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
                 Err(Trap::FiberFault)
@@ -11209,11 +12066,11 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
                 _: bool,
                 _: &mut FuelCell,
                 _: &mut i64,
-            ) -> Result<(i32, i64), Trap> {
-                Err(Trap::FiberFault)
+            ) -> Result<(i32, i64), BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
-            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
-                Err(Trap::FiberFault)
+            fn fiber_suspend(&self, _: i64) -> Result<i64, BridgeErr> {
+                Err(Trap::FiberFault.into())
             }
             fn cap_call(
                 &self,
@@ -11261,5 +12118,157 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
         );
         assert_eq!(slow_bridge.fast_calls.load(Ordering::Relaxed), 0);
         assert_eq!(slow_bridge.slow_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn freeze_trap_captures_canonical_frames() {
+        let src = r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (n: i64) {
+  r = call 1 (n)
+  return r
+}
+}
+func (i64) -> (i64) {
+block 0 (n: i64) {
+  vh = i32.const 1
+  f = f64.convert_i64_s n
+  v5 = i32.const 5
+  vv = i32x4.splat v5
+  z = i64.const 0
+  done = i64.eq n z
+  br_if done 1 (vh, f, vv) 2 (n, f, vv)
+}
+block 1 (vh: i32, f: f64, vv: v128) {
+  a = i64.const 42
+  c = call.cap 100 0 (i64) -> (i64) vh (a)
+  fi = i64.trunc_f64_s f
+  lane = i32x4.extract_lane 0 vv
+  l64 = i64.extend_i32_s lane
+  s1 = i64.add c fi
+  s2 = i64.add s1 l64
+  return s2
+}
+block 2 (n: i64, f: f64, vv: v128) {
+  one = i64.const 1
+  nm1 = i64.sub n one
+  sub = call 1 (nm1)
+  fi = i64.trunc_f64_s f
+  lane = i32x4.extract_lane 0 vv
+  l64 = i64.extend_i32_s lane
+  s1 = i64.add sub fi
+  s2 = i64.add s1 l64
+  return s2
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, true)
+            .expect("compile freezable");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+
+        struct FreezeOnceBridge;
+        impl KernelBridge for FreezeOnceBridge {
+            fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<PollOutcome, Trap> {
+                Ok(PollOutcome::Freeze)
+            }
+            fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
+                Ok(())
+            }
+            fn futex_wait(
+                &self,
+                _: u64,
+                _: i64,
+                _: bool,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, BridgeErr> {
+                Err(Trap::ThreadFault.into())
+            }
+            fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_spawn(
+                &self,
+                _: u32,
+                _: u32,
+                _: i64,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+                Err(Trap::ThreadFault.into())
+            }
+            fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_resume(
+                &self,
+                _: i64,
+                _: i64,
+                _: bool,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<(i32, i64), BridgeErr> {
+                Err(Trap::FiberFault.into())
+            }
+            fn fiber_suspend(&self, _: i64) -> Result<i64, BridgeErr> {
+                Err(Trap::FiberFault.into())
+            }
+            fn cap_call(
+                &self,
+                _: i32,
+                _: u32,
+                _: u32,
+                args: &[i64],
+                _: &mut [i64],
+                _: u32,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<BridgeCapOutcome, Trap> {
+                Ok(BridgeCapOutcome::Freeze {
+                    completed_results: Some(vec![args[0] + 10]),
+                })
+            }
+        }
+
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        let outcome = compiled.run_entry_with_table(
+            0,
+            &[3],
+            &mem,
+            &poll,
+            &mut fuel,
+            &mut tls,
+            0,
+            None,
+            KernelGotHandle::NULL,
+            Arc::new(FreezeOnceBridge),
+        );
+        let KernelRunOutcome::Frozen(captured) = outcome else {
+            panic!("expected KernelRunOutcome::Frozen, got {outcome:?}");
+        };
+        // Call stack: func 0 -> func 1 (n=3) -> func 1 (n=2) -> func 1 (n=1) -> func 1 (n=0).
+        assert_eq!(captured.frames.len(), 5);
+        assert_eq!(captured.frames[0].func, 0);
+        assert!(captured.frames[1..].iter().all(|fr| fr.func == 1));
+        // Finalize with completed cap_call result injected into top frame (inst advances past call.cap).
+        let snap = captured
+            .into_context_frames_snap(
+                temen_snapshot::runtime::ContextFramesKind::Root,
+                false,
+                None,
+                |uid| (uid == 0).then_some(&m),
+            )
+            .expect("finalize FrameSnap");
+        assert_eq!(snap.frames.len(), 5);
+        assert_eq!(snap.frames[4].block, 1);
+        assert_eq!(snap.frames[4].inst, 2); // advanced past `c = call.cap ...` (inst 1 -> 2)
     }
 }

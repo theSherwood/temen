@@ -356,21 +356,13 @@ block 6 (vpid: i64) {
         };
         posix.configure_run(&mut cfg);
         let out = run(compile_engine(&parent, clif), 0, &[], cfg);
-        if clif {
-            assert_eq!(
-                out.exit,
-                ContextExit::Returned(vec![temen_ir::errno::ENOSYS]),
-                "{label}: Cranelift fork returns -ENOSYS until Stage 2d"
-            );
-        } else {
-            // 123 + (7 << 8) = 1915
-            assert_eq!(out.exit, ContextExit::Returned(vec![1915]), "{label}");
-            assert_eq!(
-                String::from_utf8(posix.stdout()).unwrap(),
-                "CHILD\nPARENT\n",
-                "{label}: fork + execve + waitpid output"
-            );
-        }
+        // 123 + (7 << 8) = 1915
+        assert_eq!(out.exit, ContextExit::Returned(vec![1915]), "{label}");
+        assert_eq!(
+            String::from_utf8(posix.stdout()).unwrap(),
+            "CHILD\nPARENT\n",
+            "{label}: fork + execve + waitpid output"
+        );
     }
 }
 

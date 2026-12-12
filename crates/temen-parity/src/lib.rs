@@ -153,8 +153,6 @@ const SETJMP_RT: &str =
 const NO_WASM_OP: &str = "no core-wasm opcode (relaxed-SIMD / scalar-fma only)";
 const SERVE: &str =
     "native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to the oracle";
-const FORK_GAP: &str =
-    "native on tree-walk + bytecode; Cranelift declines the module, which an Instance run folds to the bytecode engine — native fork there is FORK.md §9.3 (#2855)";
 const FUEL_BC: &str = "declines the module (folds to the oracle) rather than adding a native op";
 const EXEC_GAP: &str =
     "image-replace on tree-walk (Step::Exec) + bytecode (Op::ExecModule); Cranelift declines the module, which an Instance run folds to the bytecode engine (#2555, FORK.md §8.6)";
@@ -199,9 +197,10 @@ fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
             leaf,
         ],
 
-        // FORK.md §9 — `clone_caller` (10) / `reap` (11): fork-returns-twice + wait.
+        // FORK.md §9 / #2855 / #3319 — `clone_caller` (10) / `reap` (11): native on tree-walk,
+        // bytecode, and un-instrumented Cranelift via `TRAP_FREEZE` + `FrameSnap`.
         (t, o) if t == self_ty && matches!(o, capcall::CLONE_CALLER | capcall::REAP) => {
-            [F, F, cell(Status::NotYet, FORK_GAP), leaf]
+            [F, F, F, leaf]
         }
 
         // `fuel.remaining` (12): Cranelift lowers it inline (it owns the fuel cell's address).

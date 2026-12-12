@@ -908,6 +908,8 @@ dependencies = [
  "temen-ir",
  "temen-kernel",
  "temen-mask",
+ "temen-mem",
+ "temen-snapshot",
  "temen-text",
  "temen-verify",
  "windows-sys 0.59.0",
