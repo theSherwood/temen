@@ -1626,3 +1626,131 @@ block 0 (_sp: i64) {{
         .expect("diff call_export");
     assert_eq!(got, expected, "Instance::start_diff must seed args/env");
 }
+
+/// `#3331`: `HostCap::linked_program` grants a Stage 4 compile-once PIC `LinkedProgram` to a root
+/// `Instance::run_with_caps` domain so it can spawn sibling §14 child domains sharing one compiled
+/// library on both `Backend::Bytecode` and `Backend::Jit`.
+#[test]
+fn host_cap_linked_program_spawns_pic_child_on_bytecode_and_jit() {
+    let lib_mod = parse_module(
+        r#"
+memory 20
+data 65536 "\x07\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "inc_add" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vbase = data.self 65536
+  vcur = i64.load vbase offset=0
+  vone = i64.const 1
+  vnext = i64.add vcur vone
+  i64.store vbase vnext offset=0
+  vout = i64.add vnext vx
+  return vout
+}
+}
+"#,
+    )
+    .expect("parse lib");
+    let app_mod = parse_module(
+        r#"
+memory 20
+type 0 func (i64) -> (i64)
+import 0 func "inc_add" 0
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  vdummy = i32.const 0
+  v10 = i64.const 10
+  vr = call.sym 0 vdummy (v10)
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse app");
+    let parent_mod = parse_module(
+        r#"
+memory 18
+data 32768 "inst"
+data 32784 "budget"
+data 32800 "pic_child"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpb = i64.const 32784
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpc = i64.const 32800
+  vlc = i64.const 9
+  vchild = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vchild offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vz32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vz32 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vc1 = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vc2 = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vinst (vc1)
+  vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vinst (vc2)
+  vsum = i64.add vv1 vv2
+  return vsum
+}
+}
+"#,
+    )
+    .expect("parse parent");
+
+    let to_unit = |m: temen_ir::Module| temen_ir::LinkUnit {
+        exports: m.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
+        data_exports: m.data_exports.clone(),
+        module: m,
+    };
+    let lib_unit = to_unit(lib_mod);
+    let app_unit = to_unit(app_mod);
+    let inst = instantiate(parent_mod).expect("instantiate parent");
+
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let (lib_compiled, app_compiled) = match backend {
+            Backend::Bytecode => (
+                temen_runtime::compile_library_bytecode(&lib_unit).expect("compile bc lib"),
+                temen_runtime::compile_library_bytecode(&app_unit).expect("compile bc app"),
+            ),
+            Backend::Jit => (
+                temen_runtime::compile_library_cranelift(&lib_unit).expect("compile jit lib"),
+                temen_runtime::compile_library_cranelift(&app_unit).expect("compile jit app"),
+            ),
+        };
+        let prog = Arc::new(
+            temen_runtime::link_libraries(&[app_compiled, lib_compiled], Some("main"))
+                .expect("link pic child"),
+        );
+        let run = inst
+            .run_with_caps(
+                backend,
+                &RunConfig::default(),
+                &[
+                    ("inst", HostCap::instantiator()),
+                    ("budget", HostCap::budget(None, None, None)),
+                    ("pic_child", HostCap::linked_program(prog)),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("run_with_caps({backend:?}): {e}"));
+        // Each child increments its own private 7 -> 8 and adds 10 -> 18; 18 + 18 = 36.
+        assert_eq!(
+            run.outcome,
+            Outcome::Returned(vec![Value::I64(36)]),
+            "{backend:?}: two sibling PIC children must each return 18"
+        );
+    }
+}

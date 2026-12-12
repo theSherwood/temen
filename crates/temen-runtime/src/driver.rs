@@ -1516,6 +1516,7 @@ impl DomainWorld {
             &[],
             &[],
             &[],
+            None,
         )
     }
 
@@ -1536,6 +1537,7 @@ impl DomainWorld {
         grant_aliases: &[(String, String)],
         import_slot_rules: &[Option<crate::ImportSlotRule>],
         empty_grants: &[String],
+        linked: Option<crate::pic_link::LinkedDomainSeed>,
     ) -> Result<Arc<DomainWorld>, Trap> {
         Self::new_in_runtime_inner(
             runtime,
@@ -1560,7 +1562,7 @@ impl DomainWorld {
             &[],
             &[],
             false,
-            None,
+            linked,
         )
     }
 
@@ -11346,18 +11348,28 @@ pub(crate) fn spawn_child_domain(
     child: Arc<DomainWorld>,
     lane_guard: Option<LaneGuard>,
     starter_handles: (i32, i32),
+    linked_entry: Option<(u32, u32)>,
 ) {
     child
         .keep_alive_on_root_return
         .store(true, Ordering::Release);
     let img = child.image();
-    let entry_func = img.engine.child_entry_func();
+    let (linked_entry_lib, entry_func) = match linked_entry {
+        Some((uid, fidx)) => (Some(uid), fidx),
+        None => (None, img.engine.child_entry_func()),
+    };
     let arity = img.engine.func_num_params(entry_func);
     let entry_args: Vec<i64> =
         temen_ir::child_entry_handles(arity, starter_handles.0, starter_handles.1).collect();
     match &img.engine {
         Engine::Bytecode(code) => {
-            let child_exec = match ExecState::new_entry(code, entry_func, &entry_args) {
+            let child_exec = match linked_entry_lib {
+                Some(uid) => {
+                    ExecState::new_unit_entry(Arc::clone(code), uid, entry_func, &entry_args)
+                }
+                None => ExecState::new_entry(code, entry_func, &entry_args),
+            };
+            let child_exec = match child_exec {
                 Ok(e) => e,
                 Err(t) => {
                     child.finish_domain(ContextExit::Trapped(t));
@@ -15824,6 +15836,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                None,
             )
             .unwrap();
             if detached {

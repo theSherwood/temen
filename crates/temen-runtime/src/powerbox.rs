@@ -34,7 +34,7 @@ use crate::jit::{
     JitDurableMode, JitGrantConfig, RuntimeJitUnit,
 };
 use crate::mem::BytecodeMem;
-use crate::pic_link::CompiledLibrary;
+use crate::pic_link::{CompiledLibrary, LinkedProgram};
 use crate::region::{
     PipeEndHandle, PipeState, RegionPostLease, RuntimeSharedRegion, DEFAULT_PIPE_CAP,
 };
@@ -133,6 +133,9 @@ pub enum GrantKind {
     /// independent compiled code re-grantable down the §14 child tree and linkable via
     /// `Jit.link_library` / `Jit.invoke` / `Jit.install` with per-domain GOTs and zero recompilation.
     CompiledLibrary(CompiledLibrary),
+    /// Stage 4 compile-once PIC linked program (`cap_id::CODE`, `#3331`): spawnable as confined
+    /// §14 child domains sharing compiled library code across sibling children.
+    LinkedProgram(Arc<LinkedProgram>),
     /// Explicit budget handle (`cap_id::BUDGET`).
     Budget(BudgetId),
     /// Domain's own budget (`world.domain.budget`) without splitting a new child node (`#2001`).
@@ -281,6 +284,10 @@ pub enum CodeCap {
     /// Stage 4 compile-once PIC shared library (`#3273`): read-only, domain-independent compiled
     /// code re-grantable down the §14 child tree and linkable into any child's `Jit` table.
     CompiledLibrary(CompiledLibrary),
+    /// Stage 4 compile-once PIC linked program (`#3331`): immutable linked blueprint of shared
+    /// [`CompiledLibrary`] code spawnable as confined §14 child domains with per-child GOTs and
+    /// isolated linear memories, with zero per-child recompilation.
+    LinkedProgram(Arc<LinkedProgram>),
 }
 
 /// One live entry in a domain's capability powerbox (`temen_ir::handles::Table<CapEntry>`).
@@ -2399,6 +2406,12 @@ fn materialize_grant_kind(
             type_id: cap_id::CODE,
             label,
             kind: CapKind::Code(CodeCap::CompiledLibrary(lib.clone())),
+            trust,
+        }),
+        GrantKind::LinkedProgram(prog) => Ok(CapEntry {
+            type_id: cap_id::CODE,
+            label,
+            kind: CapKind::Code(CodeCap::LinkedProgram(Arc::clone(prog))),
             trust,
         }),
         GrantKind::Budget(bid) => Ok(CapEntry {
@@ -6737,6 +6750,9 @@ fn dispatch_code_cap(
             CodeCap::CompiledLibrary(lib) => CapOutcome::Ready(vec![lib
                 .memory_size_log2()
                 .map_or(errno::EINVAL, i64::from)]),
+            CodeCap::LinkedProgram(prog) => CapOutcome::Ready(vec![prog
+                .memory_size_log2()
+                .map_or(errno::EINVAL, i64::from)]),
         },
         // op 1: `unbound(grants_ptr, grants_n, buf_ptr, buf_cap) -> name_len | 0 | -errno` (#2864)
         1 => {
@@ -6754,14 +6770,18 @@ fn dispatch_code_cap(
                 Ok(p) => p,
                 Err(out) => return out,
             };
-            let CodeCap::Module { engine, .. } = code else {
-                // Linked JIT units carry zero unresolved imports.
-                return CapOutcome::Ready(vec![0]);
+            let (imports, types) = match code {
+                CodeCap::Module { engine, .. } => (engine.imports(), engine.types()),
+                CodeCap::LinkedProgram(prog) => (prog.merged_imports(), prog.merged_types()),
+                CodeCap::JitUnit { .. } | CodeCap::StagedJit(_) | CodeCap::CompiledLibrary(_) => {
+                    // Linked JIT units and standalone PIC libraries carry zero unresolved manifest imports.
+                    return CapOutcome::Ready(vec![0]);
+                }
             };
             // Build a transient child powerbox identical to spawn (including starter grants) so
-            // `bind_imports_with_rules` gives the exact same answer as spawn, then drop it so any
-            // cloned pipe ends are immediately released.
-            let mut pb = Powerbox::new(engine.imports().len());
+            // `bind_imports_with_rules_from` gives the exact same answer as spawn, then drop it so
+            // any cloned pipe ends are immediately released.
+            let mut pb = Powerbox::new(imports.len());
             let _ = pb.insert(
                 CapEntry {
                     type_id: cap_id::INSTANTIATOR,
@@ -6796,7 +6816,7 @@ fn dispatch_code_cap(
             }
             pb.apply_aliases(&[("memory".to_string(), "addrspace".to_string())]);
             pb.empty_grants.extend(parsed.empty_grants);
-            match pb.bind_imports_with_rules(engine, &[]) {
+            match pb.bind_imports_with_rules_from(imports, types, &[]) {
                 Ok(()) => CapOutcome::Ready(vec![0]),
                 Err(missing) => {
                     let bytes = missing.as_bytes();
@@ -7148,6 +7168,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     enum SpawnCode {
         Module(Engine, bool),
         JitUnit(u32, u32),
+        LinkedProgram(Arc<LinkedProgram>),
     }
     let (spawn_code, parent_freeze) = {
         let pb = world.powerbox.lock_read();
@@ -7163,13 +7184,16 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                     table_idx,
                     unit_idx,
                 }) => SpawnCode::JitUnit(*table_idx, *unit_idx),
+                CapKind::Code(CodeCap::LinkedProgram(prog)) => {
+                    SpawnCode::LinkedProgram(Arc::clone(prog))
+                }
                 _ => return CapOutcome::Trap(Trap::CapFault),
             },
         };
         (sc, pb.holds_freeze_authority())
     };
-    let (mut child_engine, durable_attested) = match spawn_code {
-        SpawnCode::Module(eng, attested) => (eng, attested),
+    let (mut child_engine, durable_attested, linked_prog) = match spawn_code {
+        SpawnCode::Module(eng, attested) => (Some(eng), attested, None),
         SpawnCode::JitUnit(table_idx, unit_idx) => {
             let unit_ir = {
                 let jit = world.jit.read().unwrap_or_else(|e| e.into_inner());
@@ -7191,7 +7215,18 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
             else {
                 return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
             };
-            (compiled, false)
+            (Some(compiled), false, None)
+        }
+        SpawnCode::LinkedProgram(prog) => {
+            let backend_matches = match world.engine() {
+                Engine::Bytecode(_) => prog.is_bytecode(),
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => prog.is_cranelift(),
+            };
+            if !backend_matches {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            }
+            (None, false, Some(prog))
         }
     };
 
@@ -7218,11 +7253,19 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     };
 
     // 4. Entry signature & Invariant 14 R1 durable detached-spawn checks (#2864 order: Module before Record).
-    if !child_engine.child_entry_ok() {
+    let entry_ok = match (&child_engine, &linked_prog) {
+        (Some(eng), None) => eng.child_entry_ok(),
+        (None, Some(prog)) => prog.child_entry_ok(),
+        _ => unreachable!(),
+    };
+    if !entry_ok {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
     let parent_durable = world.is_durable_run(durable_attested);
-    if parent_durable && (!durable_attested || !child_engine.is_durable_instrumented()) {
+    let child_durable = child_engine
+        .as_ref()
+        .is_some_and(Engine::is_durable_instrumented);
+    if parent_durable && (!durable_attested || !child_durable) {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
     if parent_durable && !parent_freeze {
@@ -7233,12 +7276,18 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
     }
 
+    let child_decl_log2 = match (&child_engine, &linked_prog) {
+        (Some(eng), None) => eng.memory_size_log2(),
+        (None, Some(prog)) => prog.memory_size_log2(),
+        _ => unreachable!(),
+    };
+
     // 5. Validate window size override (exact declared window: #2864 / Invariant #13) before Budget.
     let size_override = if rec.size_log2 == 0 {
         None
     } else if (12..=32).contains(&rec.size_log2) {
         let req_log2 = rec.size_log2 as u8;
-        match child_engine.memory_size_log2() {
+        match child_decl_log2 {
             Some(decl) if req_log2 == decl => Some(req_log2),
             _ => return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]),
         }
@@ -7275,7 +7324,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     };
 
     if let Some((ref reg, _)) = premap_region {
-        let Some(child_log2) = size_override.or_else(|| child_engine.memory_size_log2()) else {
+        let Some(child_log2) = size_override.or(child_decl_log2) else {
             return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
         };
         let Some(child_size) = 1u64.checked_shl(u32::from(child_log2)) else {
@@ -7298,9 +7347,12 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // §2.2: if a pager export is bound, ensure the child engine carries demand-page checks
     // (no-op for Engine::Bytecode; compiles/fetches demand_paged Cranelift artifact for JIT).
     if pager_export.is_some() {
+        let Some(eng) = child_engine.as_ref() else {
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+        };
         let cache = Some(world.runtime.code_cache().as_ref());
-        match child_engine.compile_demand_paged(cache, size_override) {
-            Ok(paged_eng) => child_engine = paged_eng,
+        match eng.compile_demand_paged(cache, size_override) {
+            Ok(paged_eng) => child_engine = Some(paged_eng),
             Err(e) => {
                 world
                     .runtime
@@ -7326,7 +7378,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
 
     // 8. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and append
     //    parsed named grants.
-    let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
+    let child_log2 = size_override.or(child_decl_log2);
     let default_res = temen_ir::default_reserved_log2();
     let child_res_log2 = Some(default_res);
     let child_res_bytes = child_log2
@@ -7373,6 +7425,18 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     let child_end_post = parsed_grants.end_post;
 
     // 9. Construct child DomainWorld sharing this Runtime & BudgetTree.
+    let (child_engine, linked_seed, linked_entry) = match (child_engine, linked_prog) {
+        (Some(eng), None) => (eng, None, None),
+        (None, Some(prog)) => {
+            let (entry_lib, entry_func) = prog.entry();
+            let Ok(seed) = prog.materialize_domain_seed(entry_lib, entry_func, 0) else {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+            };
+            let eng = seed.engine.clone();
+            (eng, Some(seed), Some((entry_lib as u32, entry_func)))
+        }
+        _ => unreachable!(),
+    };
     let join_waitable = world.runtime.alloc_waitable();
     let child_aliases = [("memory".to_string(), "addrspace".to_string())];
     let child_digest = child_engine
@@ -7394,6 +7458,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         &child_aliases,
         &[],
         &child_empty_grants,
+        linked_seed,
     ) {
         Ok(w) => w,
         Err(Trap::MemoryFault | Trap::ThreadFault) => {
@@ -7488,7 +7553,13 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     }
 
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
-    spawn_child_domain(world, child_world, lane_guard, starter_handles);
+    spawn_child_domain(
+        world,
+        child_world,
+        lane_guard,
+        starter_handles,
+        linked_entry,
+    );
     CapOutcome::Ready(vec![i64::from(child_handle)])
 }
 

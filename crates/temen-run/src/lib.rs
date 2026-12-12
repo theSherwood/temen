@@ -1567,6 +1567,18 @@ impl HostCap {
         }
     }
 
+    /// A Stage 4 compile-once PIC `LinkedProgram` capability (`cap_id::CODE`, `#3331`) usable as
+    /// a §14 child image sharing compiled library code across sibling children with zero
+    /// per-child recompilation.
+    pub fn linked_program(program: Arc<temen_runtime::LinkedProgram>) -> HostCap {
+        HostCap {
+            type_id: cap_id::CODE,
+            op: 0,
+            unbound: false,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::LinkedProgram(program)),
+        }
+    }
+
     /// A **host-defined** capability implemented directly as a `temen-runtime` [`CapHandler`]
     /// using `temen_kernel::GuestMem` — runs natively on `temen-runtime` (`Bytecode` and `Jit`)
     /// with zero `ExternalProcAdapter` or `temen_interp::HostProc` indirection.
