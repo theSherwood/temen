@@ -39,7 +39,7 @@ use crate::region::{
     PipeEndHandle, PipeState, RegionPostLease, RuntimeSharedRegion, DEFAULT_PIPE_CAP,
 };
 use crate::{
-    compile_bytecode, BuildError, CapResult, CloneDomainPlan, Engine, ExecImageSource,
+    compile_bytecode, BuildError, CapHandler, CapResult, CloneDomainPlan, Engine, ExecImageSource,
     ReplaceImagePlan, RunConfig, RunMode, SpawnProcessPlan,
 };
 
@@ -337,6 +337,9 @@ pub enum CapKind {
         inner_handle: i32,
         vtable: Option<Arc<(Vec<String>, Vec<FuncType>)>>,
     },
+    /// Dynamically minted host capability object (`CapResult::MintHostCap`, `#3330`), dispatched
+    /// directly to its [`CapHandler`] and re-grantable down the grant graph.
+    HostObj(Arc<dyn CapHandler>),
 }
 
 /// One live §14 child domain tracked in a parent's unified child/thread table.
@@ -3712,11 +3715,29 @@ pub(crate) fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -
             mem,
             outside_writers,
         } => mint_shared_region_cap(world, *mem, outside_writers),
+        CapResult::MintHostCap(handler) => mint_host_cap(world, handler),
         CapResult::CloseHandleAndReturn { handle, result } => {
             close_handle_and_return(world, handle, result)
         }
         other => other,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn mint_host_cap(world: &Arc<DomainWorld>, handler: Arc<dyn CapHandler>) -> CapResult {
+    let mut pb = world.powerbox.lock_mut();
+    let entry = CapEntry {
+        type_id: cap_id::GUEST_IMPL_BASE,
+        label: None,
+        kind: CapKind::HostObj(handler),
+        trust: TrustLabel::Untrusted,
+    };
+    let ret = match pb.insert(entry, None) {
+        Ok(h) => i64::from(h),
+        Err(e) => e,
+    };
+    CapResult::Ready1(ret)
 }
 
 #[cold]
@@ -5084,6 +5105,18 @@ fn dispatch_powerbox_entry(
             args,
             mem,
         )),
+        CapKind::HostObj(handler) => {
+            let res = handler.call_ex(
+                world.domain.id,
+                ctx,
+                handle,
+                cap_id::GUEST_IMPL_BASE,
+                op,
+                args,
+                mem,
+            );
+            SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
+        }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
                 world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
@@ -7629,6 +7662,19 @@ fn invoke_offer_entry(
                 args,
                 mem_arc.as_deref(),
             ))
+        }
+        CapKind::HostObj(handler) => {
+            let mem_arc = caller_world.guest_mem_arc();
+            let res = handler.call_ex(
+                caller_world.domain.id,
+                ctx,
+                -1,
+                cap_id::GUEST_IMPL_BASE,
+                mapped_op,
+                args,
+                mem_arc.as_deref(),
+            );
+            SlowDispatchOutcome::Result(finish_host_cap_result(caller_world, res))
         }
 
         CapKind::PureOffer(pure) => {

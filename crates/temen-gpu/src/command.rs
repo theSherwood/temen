@@ -145,6 +145,26 @@ pub enum Command<'a> {
     Present { texture: Id, view: Id },
     /// `{id, 0}`
     Destroy { id: Id },
+    /// `{buffer, 0, u64 offset, u64 guest_ptr, u64 len}`: copies `len` bytes out-of-band from
+    /// `[guest_ptr, guest_ptr + len)` in the guest's linear memory straight into `buffer` at
+    /// `offset` (`#3329`), avoiding inline command-stream duplication.
+    WriteBufferFromGuest {
+        buffer: Id,
+        offset: u64,
+        guest_ptr: u64,
+        len: u64,
+    },
+    /// `{texture, mip, x, y, z, width, height, depth, bytes_per_row, rows_per_image, u64 guest_ptr,
+    /// u64 len}`: copies `len` bytes out-of-band from `[guest_ptr, guest_ptr + len)` in the
+    /// guest's linear memory straight into `texture` (`#3329`).
+    WriteTextureFromGuest {
+        texture: TextureCopy,
+        size: [u32; 3],
+        bytes_per_row: u32,
+        rows_per_image: u32,
+        guest_ptr: u64,
+        len: u64,
+    },
 }
 
 /// The wire codes of the commands, in the order of [`Command`]'s variants.
@@ -178,6 +198,8 @@ pub mod code {
     pub const ACQUIRE: u32 = 27;
     pub const PRESENT: u32 = 28;
     pub const DESTROY: u32 = 29;
+    pub const WRITE_BUFFER_FROM_GUEST: u32 = 30;
+    pub const WRITE_TEXTURE_FROM_GUEST: u32 = 31;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,6 +362,8 @@ impl Command<'_> {
             Command::Acquire { .. } => "acquire",
             Command::Present { .. } => "present",
             Command::Destroy { .. } => "destroy",
+            Command::WriteBufferFromGuest { .. } => "write_buffer_from_guest",
+            Command::WriteTextureFromGuest { .. } => "write_texture_from_guest",
         }
     }
 }
@@ -757,6 +781,45 @@ impl Encoder {
                 self.u32(*id);
                 self.u32(0);
                 DESTROY
+            }
+            Command::WriteBufferFromGuest {
+                buffer,
+                offset,
+                guest_ptr,
+                len,
+            } => {
+                self.u32(*buffer);
+                self.u32(0);
+                self.u64(*offset);
+                self.u64(*guest_ptr);
+                self.u64(*len);
+                WRITE_BUFFER_FROM_GUEST
+            }
+            Command::WriteTextureFromGuest {
+                texture,
+                size,
+                bytes_per_row,
+                rows_per_image,
+                guest_ptr,
+                len,
+            } => {
+                for v in [
+                    texture.texture,
+                    texture.mip,
+                    texture.origin[0],
+                    texture.origin[1],
+                    texture.origin[2],
+                    size[0],
+                    size[1],
+                    size[2],
+                    *bytes_per_row,
+                    *rows_per_image,
+                ] {
+                    self.u32(v);
+                }
+                self.u64(*guest_ptr);
+                self.u64(*len);
+                WRITE_TEXTURE_FROM_GUEST
             }
         };
         let size = (self.bytes.len() - at - 8) as u32;
@@ -1278,6 +1341,34 @@ fn one<'a>(command: u32, p: &mut Payload<'a>) -> R<Command<'a>> {
             let c = Command::Destroy { id: p.u32()? };
             p.zero()?;
             c
+        }
+        WRITE_BUFFER_FROM_GUEST => {
+            let buffer = p.u32()?;
+            p.zero()?;
+            Command::WriteBufferFromGuest {
+                buffer,
+                offset: p.u64()?,
+                guest_ptr: p.u64()?,
+                len: p.u64()?,
+            }
+        }
+        WRITE_TEXTURE_FROM_GUEST => {
+            let texture = TextureCopy {
+                texture: p.u32()?,
+                mip: p.u32()?,
+                origin: [p.u32()?, p.u32()?, p.u32()?],
+            };
+            let size = [p.u32()?, p.u32()?, p.u32()?];
+            let bytes_per_row = p.u32()?;
+            let rows_per_image = p.u32()?;
+            Command::WriteTextureFromGuest {
+                texture,
+                size,
+                bytes_per_row,
+                rows_per_image,
+                guest_ptr: p.u64()?,
+                len: p.u64()?,
+            }
         }
         _ => return Err("no such command"),
     })

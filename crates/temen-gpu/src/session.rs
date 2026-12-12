@@ -32,9 +32,12 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     kind: Option<Kind>,
-    /// A buffer's size and usage.
+    /// A buffer's size.
     size: u64,
+    /// A buffer's or texture's usage bitmask.
     usage: u32,
+    /// True for imported cross-domain read-only textures and views derived from them (`#3330`).
+    read_only: bool,
 }
 
 /// Why a stream was refused.
@@ -85,6 +88,49 @@ impl Session {
     /// The kind of object `id` names, if it is live.
     pub fn kind(&self, id: Id) -> Option<Kind> {
         self.slots.get(id as usize).and_then(|s| s.kind)
+    }
+
+    /// Whether `id` names a live imported read-only texture or view (`#3330`).
+    pub fn is_read_only(&self, id: Id) -> bool {
+        self.slots
+            .get(id as usize)
+            .is_some_and(|s| s.kind.is_some() && s.read_only)
+    }
+
+    /// The usage flags of a live texture `id`, if it is a locally created texture.
+    pub fn texture_usage(&self, id: Id) -> Option<u32> {
+        self.slots
+            .get(id as usize)
+            .filter(|s| s.kind == Some(Kind::Texture))
+            .map(|s| s.usage)
+    }
+
+    /// Registers an imported read-only texture and its default view atomically (`#3330`).
+    /// On error, leaves the session table unchanged.
+    pub fn import_texture(&mut self, texture: Id, view: Id) -> Result<(), &'static str> {
+        if texture == 0 || texture >= MAX_IDS || view == 0 || view >= MAX_IDS || texture == view {
+            return Err("imported texture and view ids must be distinct and within range");
+        }
+        if self.kind(texture).is_some() || self.kind(view).is_some() {
+            return Err("an id is already in use");
+        }
+        let max_i = texture.max(view) as usize;
+        if max_i >= self.slots.len() {
+            self.slots.resize(max_i + 1, Slot::default());
+        }
+        self.slots[texture as usize] = Slot {
+            kind: Some(Kind::Texture),
+            size: 0,
+            usage: texture_usage::TEXTURE_BINDING,
+            read_only: true,
+        };
+        self.slots[view as usize] = Slot {
+            kind: Some(Kind::View),
+            size: 0,
+            usage: texture_usage::TEXTURE_BINDING,
+            read_only: true,
+        };
+        Ok(())
     }
 
     /// The surface texture and its view, if one is acquired.
@@ -140,15 +186,16 @@ impl Session {
         kind: Kind,
         undo: &mut Vec<(Id, Slot)>,
     ) -> Result<(), &'static str> {
-        self.create_buffer(id, kind, 0, 0, undo)
+        self.create_slot(id, kind, 0, 0, false, undo)
     }
 
-    fn create_buffer(
+    fn create_slot(
         &mut self,
         id: Id,
         kind: Kind,
         size: u64,
         usage: u32,
+        read_only: bool,
         undo: &mut Vec<(Id, Slot)>,
     ) -> Result<(), &'static str> {
         if id == 0 || id >= MAX_IDS {
@@ -163,6 +210,7 @@ impl Session {
                 kind: Some(kind),
                 size,
                 usage,
+                read_only,
             },
             undo,
         );
@@ -179,6 +227,22 @@ impl Session {
             Some(_) => Err("an id names an object of another kind"),
             None => Err("an id names no live object"),
         }
+    }
+
+    fn is_writable_texture(&self, id: Id) -> Result<(), &'static str> {
+        self.is(id, Kind::Texture)?;
+        if self.is_read_only(id) {
+            return Err("an imported texture is read-only");
+        }
+        Ok(())
+    }
+
+    fn is_writable_view(&self, id: Id) -> Result<(), &'static str> {
+        self.is(id, Kind::View)?;
+        if self.is_read_only(id) {
+            return Err("an imported texture view is read-only");
+        }
+        Ok(())
     }
 
     /// A slice a pass reads vertices or indices from: inside the buffer, and not empty.
@@ -228,7 +292,7 @@ impl Session {
                 if *size == 0 || *usage == 0 || usage & !buffer_usage::ALLOWED != 0 {
                     return Err("a buffer needs a size, and usages from the allowed set");
                 }
-                self.create_buffer(*id, Kind::Buffer, *size, *usage, undo)
+                self.create_slot(*id, Kind::Buffer, *size, *usage, false, undo)
             }
             Command::CreateTexture(t) => {
                 inside(Pass::None)?;
@@ -238,12 +302,13 @@ impl Session {
                 if t.size.contains(&0) || t.mips == 0 || !matches!(t.samples, 1 | 4) {
                     return Err("a texture needs a size, mips, and 1 or 4 samples");
                 }
-                self.create(t.id, Kind::Texture, undo)
+                self.create_slot(t.id, Kind::Texture, 0, t.usage, false, undo)
             }
             Command::CreateView { id, texture } => {
                 inside(Pass::None)?;
                 self.is(*texture, Kind::Texture)?;
-                self.create(*id, Kind::View, undo)
+                let ro = self.is_read_only(*texture);
+                self.create_slot(*id, Kind::View, 0, 0, ro, undo)
             }
             Command::CreateSampler(s) => {
                 inside(Pass::None)?;
@@ -324,7 +389,43 @@ impl Session {
                 if data.is_empty() {
                     return Err("a write needs bytes");
                 }
-                self.is(texture.texture, Kind::Texture)
+                self.is_writable_texture(texture.texture)
+            }
+            Command::WriteBufferFromGuest {
+                buffer,
+                offset,
+                guest_ptr,
+                len,
+            } => {
+                inside(Pass::None)?;
+                if *len == 0 {
+                    return Err("a write needs bytes");
+                }
+                if *len > MAX_STREAM as u64 {
+                    return Err("a guest write is over the limit");
+                }
+                if guest_ptr.checked_add(*len).is_none() {
+                    return Err("a guest range overflows");
+                }
+                self.range(*buffer, *offset, *len)
+            }
+            Command::WriteTextureFromGuest {
+                texture,
+                guest_ptr,
+                len,
+                ..
+            } => {
+                inside(Pass::None)?;
+                if *len == 0 {
+                    return Err("a write needs bytes");
+                }
+                if *len > MAX_STREAM as u64 {
+                    return Err("a guest write is over the limit");
+                }
+                if guest_ptr.checked_add(*len).is_none() {
+                    return Err("a guest range overflows");
+                }
+                self.is_writable_texture(texture.texture)
             }
             Command::BeginRenderPass { colors } => {
                 inside(Pass::None)?;
@@ -332,9 +433,9 @@ impl Session {
                     return Err("a render pass has a colour attachment");
                 }
                 for a in colors {
-                    self.is(a.view, Kind::View)?;
+                    self.is_writable_view(a.view)?;
                     if let Some(r) = a.resolve {
-                        self.is(r, Kind::View)?;
+                        self.is_writable_view(r)?;
                     }
                 }
                 *pass = Pass::Render;
@@ -432,7 +533,7 @@ impl Session {
             } => {
                 inside(Pass::None)?;
                 self.range(buffer.buffer, buffer.offset, 0)?;
-                self.is(texture.texture, Kind::Texture)
+                self.is_writable_texture(texture.texture)
             }
             Command::Readback {
                 buffer,

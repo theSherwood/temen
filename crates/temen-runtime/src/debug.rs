@@ -3646,7 +3646,9 @@ impl RuntimeDebugSession {
                         task.exec.deliver_results(&[pid_or_err]);
                         self.runnable.push_back(task);
                     }
-                    CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                    CapResult::MintSharedRegion { .. }
+                    | CapResult::MintHostCap(_)
+                    | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
                     CapResult::FusedFutexWait(plan) => {

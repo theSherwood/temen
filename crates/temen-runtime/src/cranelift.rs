@@ -2028,7 +2028,9 @@ impl CraneliftBridge {
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
-                CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                CapResult::MintSharedRegion { .. }
+                | CapResult::MintHostCap(_)
+                | CapResult::CloseHandleAndReturn { .. } => {
                     unreachable!("powerbox-resolved CapResult escaped dispatch")
                 }
                 CapResult::FusedFutexWait(plan) => {

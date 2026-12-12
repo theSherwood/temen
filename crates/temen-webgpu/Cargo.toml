@@ -29,7 +29,9 @@ pollster = "0.4"
 
 [dev-dependencies]
 temen-gpu = { path = "../temen-gpu" }
+temen-ir = { path = "../temen-ir" }
 temen-llvm = { path = "../temen-llvm" }
+temen-text = { path = "../temen-text" }
 temen-verify = { path = "../temen-verify" }
 # Encode the guest-rendered RGBA into a PNG (demo 3 artifact) in the test.
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -49,12 +49,31 @@ pub use session::{Kind, Session};
 /// An object's id, chosen by the guest: 1 up to [`session::MAX_IDS`].
 pub type Id = u32;
 
-/// The ops' numbers.
+/// The ops' numbers on the `webgpu` capability handle.
 pub mod op {
     pub const SUBMIT: u32 = 0;
     pub const READ: u32 = 1;
     pub const ERROR: u32 = 2;
     pub const SURFACE: u32 = 3;
+    /// Exports a local `TEXTURE_BINDING` offscreen texture as a read-only `GpuTexture` capability
+    /// handle (`#3330`).
+    pub const EXPORT_TEXTURE: u32 = 4;
+    /// Imports a domain-staged read-only `GpuTexture` ticket into `(dst_texture_id, dst_view_id)`
+    /// (`#3330`).
+    pub const IMPORT_TEXTURE: u32 = 5;
+    /// Revokes any read-only export of a local texture id so future imports fail closed (`#3330`).
+    pub const REVOKE_TEXTURE: u32 = 6;
+}
+
+/// The ops' numbers on a read-only `GpuTexture` capability handle (`#3330`).
+pub mod tex_op {
+    /// Writes `{u32 width, u32 height, u32 format, u32 flags}` (bit 0 = revoked) into guest memory.
+    pub const INFO: u32 = 0;
+    /// Stages this texture for the calling domain's `webgpu` `IMPORT_TEXTURE`, returning a
+    /// domain-scoped single-use ticket (`> 0`) or `-ENOENT` if revoked.
+    pub const STAGE: u32 = 1;
+    /// Closes this capability handle in the calling domain's powerbox.
+    pub const CLOSE: u32 = 2;
 }
 
 /// The negative errnos the ops return.
@@ -64,6 +83,7 @@ pub mod errno {
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
+    pub const ENOSPC: i64 = -28;
 }
 
 /// The guest's window, as a host reaches it: reads copy out, writes copy in, and either fails for
@@ -71,6 +91,40 @@ pub mod errno {
 pub trait Window {
     fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>>;
     fn write(&mut self, ptr: u64, bytes: &[u8]) -> Option<()>;
+
+    /// Copies `dst.len()` bytes starting at `ptr` directly into `dst`, avoiding a temporary `Vec`.
+    fn read_into(&mut self, ptr: u64, dst: &mut [u8]) -> Option<()> {
+        let bytes = self.read(ptr, dst.len() as u64)?;
+        if bytes.len() != dst.len() {
+            return None;
+        }
+        dst.copy_from_slice(&bytes);
+        Some(())
+    }
+
+    /// Returns `true` iff every page in `[ptr, ptr + len)` is mapped and readable in the guest
+    /// window. Used to fail closed before running any command in a stream (`#3329`).
+    fn check_range(&mut self, ptr: u64, len: u64) -> bool {
+        let Some(end) = ptr.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let mut probe = [0u8; 1];
+        let mut at = ptr;
+        while at < end {
+            if self.read_into(at, &mut probe).is_none() {
+                return false;
+            }
+            let next = at.saturating_add(4096);
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        self.read_into(end - 1, &mut probe).is_some()
+    }
 }
 
 /// The surface a host binds: its size and format, which a guest's pipelines target.
@@ -93,12 +147,26 @@ pub enum Readback {
 pub enum Fault {
     /// The host has no adapter, or lost its device.
     NoDevice(String),
+    /// An out-of-band guest-memory read (`WriteBufferFromGuest` / `WriteTextureFromGuest`) faulted.
+    GuestFault(String),
 }
 
 /// What a host supplies: a GPU to run checked streams on.
 pub trait Backend {
     /// Runs a stream that [`Session::check`] passed, in order.
     fn run(&mut self, cmds: &[Command<'_>]) -> Result<(), Fault>;
+
+    /// Runs a checked stream that may include out-of-band guest-memory uploads (`#3329`).
+    /// Backends that do not override this fall back to [`Self::run`].
+    fn run_with_window(
+        &mut self,
+        cmds: &[Command<'_>],
+        window: Option<&mut dyn Window>,
+    ) -> Result<(), Fault> {
+        let _ = window;
+        self.run(cmds)
+    }
+
     /// Takes the readback of `buffer` once it has arrived.
     fn readback(&mut self, buffer: Id) -> Readback;
     /// The surface, if the host bound one.
@@ -123,9 +191,14 @@ impl<B: Backend> Gpu<B> {
         }
     }
 
-    fn fail(&mut self, errno: i64, message: String) -> i64 {
+    /// Records the first unread error message and returns `errno`.
+    pub fn record_error(&mut self, errno: i64, message: String) -> i64 {
         self.error.get_or_insert(message);
         errno
+    }
+
+    fn fail(&mut self, errno: i64, message: String) -> i64 {
+        self.record_error(errno, message)
     }
 
     /// Answers one op. `args` are its arguments; `window`, the guest's window.
@@ -143,7 +216,7 @@ impl<B: Backend> Gpu<B> {
                 let Some(stream) = window.read(ptr as u64, len as u64) else {
                     return errno::EFAULT;
                 };
-                self.submit(&stream)
+                self.submit_with_window(&stream, Some(window))
             }
             op::READ => {
                 let (buffer, ptr, len) = (a(0), a(1), a(2));
@@ -190,8 +263,19 @@ impl<B: Backend> Gpu<B> {
         }
     }
 
-    /// Decodes, checks and runs one stream.
+    /// Decodes, checks and runs one stream without an out-of-band guest window.
     pub fn submit(&mut self, stream: &[u8]) -> i64 {
+        self.submit_with_window(stream, None)
+    }
+
+    /// Decodes, checks (including every out-of-band guest-memory range), and runs one stream.
+    /// Any decode, validation, or guest-memory bounds failure leaves [`Self::session`] unchanged
+    /// and executes zero commands (`#3329`).
+    pub fn submit_with_window(
+        &mut self,
+        stream: &[u8],
+        mut window: Option<&mut dyn Window>,
+    ) -> i64 {
         let cmds = match decode(stream) {
             Ok(c) => c,
             Err(e) => {
@@ -212,15 +296,48 @@ impl<B: Backend> Gpu<B> {
                 );
             }
         }
+        // Fail closed on missing window or OOB/unmapped guest-memory slices BEFORE `session.check`
+        // mutates any live-object state. Size/overflow/zero-length errors still fall through to
+        // `session.check` so they report `EINVAL` consistently.
+        for (i, c) in cmds.iter().enumerate() {
+            let (guest_ptr, len) = match c {
+                Command::WriteBufferFromGuest { guest_ptr, len, .. }
+                | Command::WriteTextureFromGuest { guest_ptr, len, .. } => (*guest_ptr, *len),
+                _ => continue,
+            };
+            if len == 0 || len > command::MAX_STREAM as u64 || guest_ptr.checked_add(len).is_none()
+            {
+                continue;
+            }
+            let Some(w) = window.as_mut() else {
+                return self.fail(
+                    errno::EINVAL,
+                    format!(
+                        "command {i} ({}): guest-memory write requires a guest window",
+                        c.name()
+                    ),
+                );
+            };
+            if !w.check_range(guest_ptr, len) {
+                return self.fail(
+                    errno::EFAULT,
+                    format!(
+                        "command {i} ({}): guest range [{guest_ptr:#x}, +{len}) is outside the window",
+                        c.name()
+                    ),
+                );
+            }
+        }
         if let Err(r) = self.session.check(&cmds) {
             return self.fail(
                 errno::EINVAL,
                 format!("command {} ({}): {}", r.index, r.command, r.what),
             );
         }
-        match self.backend.run(&cmds) {
+        match self.backend.run_with_window(&cmds, window) {
             Ok(()) => 0,
             Err(Fault::NoDevice(why)) => self.fail(errno::ENODEV, why),
+            Err(Fault::GuestFault(why)) => self.fail(errno::EFAULT, why),
         }
     }
 }

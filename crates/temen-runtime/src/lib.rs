@@ -353,6 +353,10 @@ pub enum CapResult {
         mem: Box<temen_mem::SharedMem>,
         outside_writers: bool,
     },
+    /// Mint a host-owned capability object directly into the calling domain's powerbox
+    /// (`cap_id::GUEST_IMPL_BASE`) and return its handle (`#3330`). Re-grantable down the grant
+    /// graph (`Instantiator.spawn`, `Instantiator.grant`, `ValType::Cap`, Invariant 3).
+    MintHostCap(Arc<dyn CapHandler>),
     /// Retire a powerbox handle owned by the calling domain (dropping its [`CapEntry`] so e.g.
     /// `PipeEndHandle` refcounts decrement and wake EOF/EPIPE peers immediately) and deliver
     /// `result` as the capability return value (`#2885`).

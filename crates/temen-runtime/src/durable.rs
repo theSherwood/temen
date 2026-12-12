@@ -380,6 +380,11 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                         "unnamed host capability handle",
                     ));
                 }
+                CapKind::HostObj(_) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live host capability object handle",
+                    ));
+                }
                 CapKind::PipeEnd(end) => {
                     let p = end.pipe();
                     let e = pipe_map.entry(p.id).or_insert_with(|| (Arc::clone(p), 0));
