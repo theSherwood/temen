@@ -7779,7 +7779,11 @@ fn drive_parallel_task_keep_lane(
             if world.is_frame_freezing() {
                 world.record_frozen_carrier_task(&mut task);
                 let nres = world.active_result_types().len();
-                return (ContextExit::Returned(vec![0; nres]), task.tls, None);
+                let exit = ContextExit::Returned(vec![0; nres]);
+                if let Some(slot) = task.thread_slot {
+                    world.finish_thread(task.ctx, slot, exit.clone());
+                }
+                return (exit, task.tls, None);
             }
             let exit = world
                 .domain
@@ -7815,11 +7819,12 @@ fn drive_parallel_task_keep_lane(
     if let Some(slot) = task.thread_slot {
         // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a
         // joiner waking from `thread.join` can immediately re-spawn under an exact lane ceiling
-        // (#3214).
+        // (#3214). Call unconditionally: `finish_thread` itself distinguishes an unwound thread
+        // (`has_unwound_thread(ctx)` -> preserve `durable_threads`, mark `unwound`) from a thread
+        // that returned right before freeze fired (publish `rec.exit` so snapshot sees it completed
+        // rather than a live thread missing `context_frames`).
         drop(lane_guard.take());
-        if !world.is_frame_freezing() {
-            world.finish_thread(task.ctx, slot, exit.clone());
-        }
+        world.finish_thread(task.ctx, slot, exit.clone());
     }
     (exit, task.tls, lane_guard)
 }
@@ -13681,6 +13686,112 @@ mod tests {
             world.lookup_thread_join(handle),
             ThreadJoinLookup::FinishedThread(ContextExit::Returned(ref v)) if v == &[107]
         ));
+    }
+
+    #[test]
+    fn finish_thread_distinguishes_completed_vs_unwound_during_freeze() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let world = DomainWorld::new(eng, RunConfig::default()).unwrap();
+
+        let (h_done, slot_done) = world
+            .threads
+            .lock()
+            .unwrap()
+            .alloc(world.alloc_waitable())
+            .unwrap();
+        let ctx_done = world.domain.register_context(ContextKind::Thread);
+        world.threads.lock().unwrap().set_ctx(slot_done, ctx_done);
+        world.record_durable_thread(LiveDurableThread {
+            task: 1,
+            handle: h_done,
+            joinable: true,
+            ctx: ctx_done,
+            thread_slot: slot_done,
+            func_idx: 0,
+            arg0: 0,
+            arg1: 0,
+            tls: 0,
+        });
+
+        let (h_unw, slot_unw) = world
+            .threads
+            .lock()
+            .unwrap()
+            .alloc(world.alloc_waitable())
+            .unwrap();
+        let ctx_unw = world.domain.register_context(ContextKind::Thread);
+        world.threads.lock().unwrap().set_ctx(slot_unw, ctx_unw);
+        world.record_durable_thread(LiveDurableThread {
+            task: 2,
+            handle: h_unw,
+            joinable: true,
+            ctx: ctx_unw,
+            thread_slot: slot_unw,
+            func_idx: 0,
+            arg0: 0,
+            arg1: 0,
+            tls: 0,
+        });
+
+        // Freeze fires right after `ctx_done` returned from `drive_parallel_loop` (no captured
+        // frames), while `ctx_unw` actually froze and captured canonical frames.
+        assert!(world.trigger_frame_freeze());
+        world.push_captured_frame(temen_snapshot::runtime::ContextFramesSnap {
+            kind: temen_snapshot::runtime::ContextFramesKind::Thread(h_unw as u32),
+            frames: vec![temen_snapshot::runtime::FrameSnap {
+                unit_id: 0,
+                func: 0,
+                block: 0,
+                inst: 0,
+                invoke_flags: 0,
+                values: vec![],
+            }],
+            setjmps: vec![],
+            next_setjmp_token: 0,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        });
+
+        world.finish_thread(ctx_done, slot_done, ContextExit::Returned(vec![77]));
+        world.finish_thread(ctx_unw, slot_unw, ContextExit::Returned(vec![0]));
+
+        assert!(matches!(
+            world.lookup_thread_join(h_done),
+            ThreadJoinLookup::FinishedThread(ContextExit::Returned(ref v)) if v == &[77]
+        ));
+        assert!(
+            !world.is_thread_running(h_unw),
+            "unwound thread wakes joiners (`unwound = true`) so they can quiesce"
+        );
+        {
+            let tbl = world.threads.lock().unwrap();
+            let Some((_, ChildSlot::Thread(rec))) = tbl.table.get_live(h_unw) else {
+                panic!("unwound thread slot must remain live");
+            };
+            assert!(rec.unwound, "unwound thread marked unwound");
+            assert!(
+                rec.exit.is_none(),
+                "unwound thread must not record a terminal exit"
+            );
+        }
+        let live_handles: Vec<i32> = world
+            .durable_threads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.handle)
+            .collect();
+        assert_eq!(
+            live_handles,
+            vec![h_unw],
+            "only the unwound thread stays in durable_threads; completed thread removed"
+        );
     }
 
     #[test]
