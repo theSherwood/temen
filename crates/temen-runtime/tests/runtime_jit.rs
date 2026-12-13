@@ -21,7 +21,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_durable::transform_module_assume_confined;
 use temen_encode::{encode_module, encode_symbol_table, encode_unit};
 use temen_ir::{errno, Data, Module, Resolved, SpawnRec, SymbolTable};
 use temen_kernel::{
@@ -48,10 +47,8 @@ fn parse_raw(src: &str) -> Module {
 
 fn parse_durable(src: &str) -> (Module, [u8; 32]) {
     let m = parse(src);
-    let inst = transform_module_assume_confined(&m).expect("durable transform");
-    temen_verify::verify_module(&inst).expect("verify durable IR");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 fn push_bytes(m: &mut Module, offset: u64, bytes: &[u8]) {
@@ -1316,7 +1313,7 @@ block 0 (a: i64, b: i64, c: i64) {
 
     let raw_src = format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 
 func () -> (i64) {{
 block 0 () {{
@@ -1332,10 +1329,11 @@ block 0 () {{
   rel = call.cap 9 2 (i64) -> (i64) vjit (c1)
   slot = call.cap 9 3 (i64) -> (i64) vjit (c2)
 
-  ; Untainted suspending unit must be rejected (-EINVAL) by the durable install fence.
+  ; Under canonical FrameSnap, suspending guest-JIT units are natively freezable (no taint fence!).
   uu = i64.const {untainted_off}
   uul = i64.const {untainted_len}
-  fence = call.cap 9 0 (i64, i64) -> (i64) vjit (uu, uul)
+  csusp = call.cap 9 0 (i64, i64) -> (i64) vjit (uu, uul)
+  _rel_s = call.cap 9 2 (i64) -> (i64) vjit (csusp)
 
   ; Freeze checkpoint!
   v10 = i64.const 10
@@ -1350,14 +1348,13 @@ block 0 () {{
   v9 = i64.const 9
   vdyn = call.dyn (i64) -> (i64) s32 (v9)
 
-  ; - Quota was 3 units total; 2 used before freeze -> 1 compiles after thaw, 2nd returns -ENOMEM!
+  ; - Quota was 4 units total; 3 used before freeze -> 1 compiles after thaw, 2nd returns -ENOMEM!
   c3 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
   c4 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
 
-  veinval = i64.const {einval}
   venomem = i64.const {enomem}
   vzero = i64.const 0
-  ok_f = i64.eq fence veinval
+  ok_f = i64.ge_s csusp vzero
   ok_c3 = i64.ge_s c3 vzero
   ok_c4 = i64.eq c4 venomem
   b0 = i64.extend_i32_u ok_f
@@ -1378,7 +1375,6 @@ block 0 () {{
 "#,
         pure_len = pure_unit_bytes.len(),
         untainted_len = untainted_bytes.len(),
-        einval = errno::EINVAL,
         enomem = errno::ENOMEM,
     );
 
@@ -1391,7 +1387,7 @@ block 0 () {{
     // 1. Verify `JitDurableMode::Disabled` on a durable domain refuses `Jit.compile` (`-EINVAL`).
     let (mut disabled_m, _) = parse_durable(&format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 func () -> (i64) {{
 block 0 () {{
   vh0 = i32.const 0
@@ -1412,7 +1408,16 @@ block 0 () {{
     run_all_engines(
         &disabled_m,
         &[],
-        |mode, _| jit_cfg(mode, 6),
+        |mode, _| {
+            let mut cfg = RunConfig {
+                mode,
+                durable_run: Some(true),
+                ..RunConfig::default()
+            }
+            .with_jit_config(JitGrantConfig::new(6).with_durable_mode(JitDurableMode::Disabled));
+            cfg.limits = Limits::default();
+            cfg
+        },
         |tag, out| {
             assert_eq!(
                 out.exit,
@@ -1446,7 +1451,7 @@ block 0 () {{
         .with_jit_config(
             JitGrantConfig::new(6)
                 .with_durable_mode(JitDurableMode::AssumeConfined)
-                .with_quota(3, 1 << 20),
+                .with_quota(4, 1 << 20),
         );
         cfg.limits = Limits::default();
 
@@ -1467,7 +1472,7 @@ block 0 () {{
             .with_jit_config(
                 JitGrantConfig::new(6)
                     .with_durable_mode(JitDurableMode::AssumeConfined)
-                    .with_quota(3, 1 << 20),
+                    .with_quota(4, 1 << 20),
             );
             thaw_cfg.limits = Limits::default();
             let dst_eng = compile_for(&dur_m, *dst_cl);
@@ -1686,7 +1691,7 @@ block 0 (x: i64) {
 
     let raw_src = format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 
 func () -> (i64) {{
 block 0 () {{

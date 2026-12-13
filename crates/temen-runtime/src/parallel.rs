@@ -291,7 +291,6 @@ pub struct EmittedCall<'a> {
     ctx: ContextId,
     kind: temen_kernel::ContextKind,
     thread_slot: Option<u32>,
-    durable_slot: Option<u32>,
     /// Active vCPU's `vcpu.tls` word (#1773): seeded from the calling task on entry, synced across
     /// `bounce`, and written back to the task on return/trap.
     pub tls: i64,
@@ -311,7 +310,6 @@ impl<'a> EmittedCall<'a> {
         ctx: ContextId,
         kind: temen_kernel::ContextKind,
         thread_slot: Option<u32>,
-        durable_slot: Option<u32>,
         context_slot: u32,
         tls: i64,
         fuel: &'a mut FuelCell,
@@ -356,7 +354,6 @@ impl<'a> EmittedCall<'a> {
             ctx,
             kind,
             thread_slot,
-            durable_slot,
             tls,
             fuel,
             paged,
@@ -385,7 +382,6 @@ impl<'a> EmittedCall<'a> {
             self.ctx,
             self.kind,
             self.thread_slot,
-            self.durable_slot,
             self.context_slot,
             &mut self.tls,
             self.fuel,
@@ -675,9 +671,7 @@ impl ParallelRun {
     /// carrying `RunOutput::snapshot`.
     pub fn trigger_freeze(&self) {
         self.root_world.ctl.trigger_freeze();
-        if !self.root_world.trigger_window_freeze() {
-            let _ = self.root_world.trigger_frame_freeze();
-        }
+        let _ = self.root_world.trigger_frame_freeze();
         if let Some(ref sig) = self.signal {
             sig.notify();
         }

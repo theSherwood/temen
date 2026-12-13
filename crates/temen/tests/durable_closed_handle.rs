@@ -9,7 +9,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_durable::{init_durable_window, transform_module_assume_confined};
 use temen_ir::{cap_id, handles, Module};
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem};
 use temen_runtime::module_digest;
@@ -18,16 +17,12 @@ use temen_runtime::{
     InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_STDOUT,
 };
 
-const SIZE_LOG2: u8 = 18;
-const WINDOW: usize = 1 << SIZE_LOG2;
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 /// `-EBADF`, what a use of a closed handle answers.
 const EBADF: i64 = -9;
 
 /// func 0 `() -> (i64)`: closes stdout, reads clock (where the host triggers a freeze), then tries
 /// to write to the closed stdout handle.
-const SRC: &str = "memory 18 shadow 16448 65536
+const SRC: &str = "memory 18
 func () -> (i64) {
 block 0 () {
   vout = i32.const OUT_H
@@ -93,10 +88,9 @@ fn instrumented() -> (Module, [u8; 32]) {
         .replace("OUT_H", &handles::pack(0, 1).to_string())
         .replace("CLK_H", &handles::pack(1, 1).to_string());
     let m = temen_text::parse_module(&src).expect("parse");
-    let inst = transform_module_assume_confined(&m).expect("transform");
-    temen_verify::verify_module(&inst).expect("verify");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    temen_verify::verify_module(&m).expect("verify");
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 fn compile_engine(m: &Module, cranelift: bool) -> Engine {
@@ -159,14 +153,13 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
         ("cranelift", RunMode::Parallel, true),
     ];
     let (m, digest) = instrumented();
-    let window = init_durable_window(WINDOW, TEST_ARENA);
 
     for (src_name, src_mode, src_cl) in lanes {
         let base = run(
             compile_engine(&m, src_cl),
             0,
             &[],
-            make_cfg(src_mode, digest, Some(window.clone()), false),
+            make_cfg(src_mode, digest, None, false),
         );
         assert_eq!(
             base.exit,
@@ -178,7 +171,7 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
             compile_engine(&m, src_cl),
             0,
             &[],
-            make_cfg(src_mode, digest, Some(window.clone()), true),
+            make_cfg(src_mode, digest, None, true),
         );
         let snap = frozen
             .snapshot

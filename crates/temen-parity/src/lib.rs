@@ -325,8 +325,6 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         // Per-vCPU TLS register: supported on every Cranelift target and lowered to the env cell's
         // `ENV_TLS_OFF` word on wasm-JIT (#1773).
         Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => row(F, F),
-        // Durable shadow base: baked thunk over a thread-local on Cranelift; wasm-JIT leaf folds it.
-        Inst::DurableShadowBase => row(F, cell(Status::Declines, LEAF)),
 
         // ---- §12 fibers / threads / futex: Cranelift lowers them to host-runtime calls only where
         // the stack-switch substrate exists; the wasm-JIT (leaf) never runs concurrency itself. ---

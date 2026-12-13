@@ -12,7 +12,6 @@ use std::sync::{Arc, RwLock};
 
 use temen_bytecode::compile::InitialData;
 use temen_bytecode::{BackedPage, MemView};
-use temen_ir::durable_abi::ShadowArena;
 use temen_ir::errno;
 use temen_kernel::{BackedRun, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap};
 use temen_mask::Window;
@@ -21,7 +20,6 @@ use temen_mem::{host_page_size, host_region_granularity, Region};
 struct MemState {
     prots: Vec<PageProt>,
     backed: BTreeMap<u64, BackedPage>,
-    shadow: Option<ShadowArena>,
     /// True when every page in `[null_guard, mapped)` is `PageProt::Rw` (so `MemView` can omit
     /// per-access `page_prots` checks when not demand-paged).
     all_rw_above_guard: bool,
@@ -69,7 +67,6 @@ fn validate_page_range(
     reserved: u64,
     null_guard: u64,
     page: u64,
-    shadow: Option<ShadowArena>,
 ) -> Result<(u64, u64, u64), i64> {
     if len == 0 || !off.is_multiple_of(page) || off < null_guard {
         return Err(errno::EINVAL);
@@ -84,11 +81,6 @@ fn validate_page_range(
     }
     let first = off / page;
     let last = (rounded_end / page) - 1;
-    if let Some(sh) = shadow {
-        if sh.fences(first, last, page) {
-            return Err(errno::EINVAL);
-        }
-    }
     Ok((first, last, rounded_end))
 }
 
@@ -245,7 +237,6 @@ impl BytecodeMem {
             state: RwLock::new(MemState {
                 prots,
                 backed: BTreeMap::new(),
-                shadow: None,
                 all_rw_above_guard,
             }),
             null_guard,
@@ -303,7 +294,6 @@ impl BytecodeMem {
             state: RwLock::new(MemState {
                 prots: st.prots.clone(),
                 backed: st.backed.clone(),
-                shadow: st.shadow,
                 all_rw_above_guard: st.all_rw_above_guard,
             }),
             null_guard: self.null_guard,
@@ -516,22 +506,16 @@ impl BytecodeMem {
         self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Snapshot `(mapped, map_version, prots, backed, shadow)` under a single read lock for
+    /// Snapshot `(mapped, map_version, prots, backed)` under a single read lock for
     /// [`crate::page_image::PageImage`] capture.
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_state_meta(
         &self,
-    ) -> (
-        u64,
-        u64,
-        Vec<PageProt>,
-        BTreeMap<u64, BackedPage>,
-        Option<ShadowArena>,
-    ) {
+    ) -> (u64, u64, Vec<PageProt>, BTreeMap<u64, BackedPage>) {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mapped = self.mapped();
         let ver = self.map_version();
-        (mapped, ver, st.prots.clone(), st.backed.clone(), st.shadow)
+        (mapped, ver, st.prots.clone(), st.backed.clone())
     }
 
     /// Ensure the backing `Region` covers `mapped_bytes` (growing a growable region if needed).
@@ -548,40 +532,32 @@ impl BytecodeMem {
         true
     }
 
-    /// Install restored page protections, mapped extent, live `BackedPage` aliases, and optional
-    /// `ShadowArena` atomically under the write lock, bumping `map_version`.
+    /// Install restored page protections, mapped extent, and live `BackedPage` aliases
+    /// atomically under the write lock, bumping `map_version`.
     pub(crate) fn apply_restored_layout(
         &self,
         mapped: u64,
         prots: Vec<PageProt>,
         backed: BTreeMap<u64, BackedPage>,
-        shadow: Option<Option<ShadowArena>>,
     ) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.prots = prots;
         st.backed = backed;
-        if let Some(sh) = shadow {
-            st.shadow = sh;
-        }
         st.recompute_all_rw(self.null_guard, mapped, self.page_size);
         self.mapped.store(mapped, Ordering::Release);
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
     /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
-    /// child. Marks every page in `[0, mapped)` as `PageProt::None` except pages fenced by the
-    /// declared shadow arena (`ShadowArena::fences`), and sets `demand_limit = mapped`.
+    /// child. Marks every page in `[0, mapped)` as `PageProt::None` and sets `demand_limit = mapped`.
     pub fn enable_demand_paging(&self) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let initial_bytes = self.mapped();
         let page = self.page_size;
         let npages = initial_bytes.div_ceil(page) as usize;
-        let shadow = st.shadow;
         st.prots.resize(npages, PageProt::None);
-        for (pg, p) in st.prots.iter_mut().take(npages).enumerate() {
-            if !shadow.is_some_and(|sh| sh.fences(pg as u64, pg as u64, page)) {
-                *p = PageProt::None;
-            }
+        for p in st.prots.iter_mut().take(npages) {
+            *p = PageProt::None;
         }
         st.all_rw_above_guard = false;
         self.demand_limit.store(initial_bytes, Ordering::Release);
@@ -907,7 +883,7 @@ impl GuestMem for BytecodeMem {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let (first, last, rounded_end) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
         for pg in first..=last {
             if st.backed.contains_key(&pg) {
                 return Err(errno::EEXIST);
@@ -958,7 +934,7 @@ impl GuestMem for BytecodeMem {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let (first, last, rounded_end) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
         let cur_mapped = self.mapped().min(self.region.len());
         for pg in first..=last {
             let was_backed = st.backed.remove(&pg).is_some();
@@ -1003,7 +979,7 @@ impl GuestMem for BytecodeMem {
         let page = self.page_size;
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let Ok((first, last, rounded_end)) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)
         else {
             return 0;
         };
@@ -1032,7 +1008,7 @@ impl GuestMem for BytecodeMem {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let (first, last, rounded_end) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
         if prot == PageProt::Rw {
             for pg in first..=last {
                 if st.backed.get(&pg).is_some_and(|bp| !bp.max_writable) {
@@ -1092,14 +1068,8 @@ impl GuestMem for BytecodeMem {
         let page = self.page_size;
         let gran = self.region_page_size();
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) = validate_page_range(
-            win_off,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        )?;
+        let (first, last, rounded_end) =
+            validate_page_range(win_off, len, self.reserved, self.null_guard, page)?;
         if !region_off.is_multiple_of(page) {
             return Err(errno::EINVAL);
         }
@@ -1187,12 +1157,6 @@ impl GuestMem for BytecodeMem {
             });
         }
         runs
-    }
-
-    fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.shadow = shadow;
-        self.map_version.fetch_add(1, Ordering::Release);
     }
 
     fn snapshot_prefix(&self, len: usize) -> Option<Vec<u8>> {

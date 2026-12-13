@@ -1732,7 +1732,6 @@ pub fn module_for_mem(row: &MemRow, offset: u64) -> Module {
         }],
         memory: Some(Memory {
             size_log2: MEM_LOG2,
-            shadow: None,
         }),
         ..Default::default()
     }
@@ -1811,7 +1810,7 @@ pub fn coverage(inst: &Inst) -> Class {
         // Slice 7 — typing/encoding rows only (semantics out of scope, SPEC.md).
         Inst::Call { .. } | Inst::CallIndirect(_) | Inst::RefFunc { .. } => Class::Control,
         Inst::SetJmp { .. } | Inst::LongJmp { .. } => Class::Control,
-        Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } | Inst::DurableShadowBase => Class::Control,
+        Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => Class::Control,
         Inst::CapCall(_)
         | Inst::CallImport(_)
         | Inst::CallImportDyn(_)

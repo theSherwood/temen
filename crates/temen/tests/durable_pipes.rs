@@ -11,7 +11,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_durable::{init_durable_window, transform_module_assume_confined};
 use temen_ir::{handles, Module};
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem};
 use temen_runtime::{
@@ -21,14 +20,11 @@ use temen_runtime::{
 use temen_snapshot::runtime::encode_runtime_artifact;
 
 const SIZE_LOG2: u8 = 18;
-const WINDOW: usize = 1 << SIZE_LOG2;
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
 /// The root `(read_end, write_end)`: write `"hi"` through the write end, invoke a host cap where
 /// the freeze lands, count to 10 on a back-edge, then read 2 bytes from the read end into 70200
 /// and return `n·65536 + byte0·256 + byte1`.
-const SRC: &str = "memory 18 shadow 16448 65536
+const SRC: &str = "memory 18
 func (i32, i32) -> (i64) {
 block 0 (vread: i32, vwrite: i32) {
   a0 = i64.const 70000
@@ -101,12 +97,11 @@ impl CapHandler for FreezeOnTick {
 
 fn instrumented() -> Module {
     let m = temen_text::parse_module(SRC).expect("parse");
-    let inst = transform_module_assume_confined(&m).expect("transform");
-    temen_verify::verify_module(&inst).expect("verify");
-    inst
+    temen_verify::verify_module(&m).expect("verify");
+    m
 }
 
-fn pipe_cfg(mode: RunMode, digest: [u8; 32], win: Vec<u8>, freeze: bool) -> RunConfig {
+fn pipe_cfg(mode: RunMode, digest: [u8; 32], freeze: bool) -> RunConfig {
     let cap = Arc::new(FreezeOnTick {
         ctl: Mutex::new(None),
         freeze: AtomicBool::new(freeze),
@@ -115,7 +110,6 @@ fn pipe_cfg(mode: RunMode, digest: [u8; 32], win: Vec<u8>, freeze: bool) -> RunC
     RunConfig {
         mode,
         reserved_size_log2: Some(SIZE_LOG2),
-        init_mem: Some(win),
         module_digest: Some(digest),
         caps: cap,
         on_domain_created: Some(Arc::new(move |_id, ctl| {
@@ -163,12 +157,7 @@ fn a_pipe_with_bytes_in_it_rides_the_codec() {
         ("bytecode", bc.clone(), RunMode::Cooperative),
         ("cranelift", jit.clone(), RunMode::Parallel),
     ] {
-        let out = run(
-            eng,
-            0,
-            &args,
-            pipe_cfg(mode, digest, init_durable_window(WINDOW, TEST_ARENA), false),
-        );
+        let out = run(eng, 0, &args, pipe_cfg(mode, digest, false));
         assert_eq!(
             out.exit,
             ContextExit::Returned(vec![READ_HI]),
@@ -186,8 +175,7 @@ fn a_pipe_with_bytes_in_it_rides_the_codec() {
         ("bytecode", bc.clone(), RunMode::Cooperative),
         ("cranelift", jit.clone(), RunMode::Parallel),
     ] {
-        let win = init_durable_window(WINDOW, TEST_ARENA);
-        let out = run(eng, 0, &args, pipe_cfg(mode, digest, win, true));
+        let out = run(eng, 0, &args, pipe_cfg(mode, digest, true));
         assert!(
             matches!(out.exit, ContextExit::Returned(_)),
             "{from_label}: freeze unwinds cleanly, got {:?}",
@@ -239,10 +227,22 @@ fn a_pipe_with_bytes_in_it_rides_the_codec() {
                 "{from_label} -> {to_label}: the thaw reads the bytes written before the cut"
             );
         }
-        artifacts.push(artifact);
+        artifacts.push(decoded);
     }
     assert_eq!(
-        artifacts[0], artifacts[1],
-        "bytecode and Cranelift produce byte-identical pipe freeze artifacts"
+        artifacts[0].module_digest, artifacts[1].module_digest,
+        "bytecode and Cranelift agree on module_digest"
+    );
+    assert_eq!(
+        artifacts[0].pages, artifacts[1].pages,
+        "bytecode and Cranelift produce identical window pages"
+    );
+    assert_eq!(
+        artifacts[0].pipes, artifacts[1].pipes,
+        "bytecode and Cranelift produce identical pipe state"
+    );
+    assert_eq!(
+        artifacts[0].handles, artifacts[1].handles,
+        "bytecode and Cranelift produce identical handle tables"
     );
 }

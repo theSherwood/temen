@@ -286,7 +286,6 @@ name = "temen-browser"
 version = "0.0.0"
 dependencies = [
  "temen-dap",
- "temen-durable",
  "temen-encode",
  "temen-fs",
  "temen-gpu",
@@ -327,14 +326,6 @@ dependencies = [
  "temen-kernel",
  "temen-runtime",
  "temen-text",
-]
-
-[[package]]
-name = "temen-durable"
-version = "0.0.0"
-dependencies = [
- "temen-ir",
- "temen-verify",
 ]
 
 [[package]]
@@ -427,7 +418,6 @@ name = "temen-runtime"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
- "temen-durable",
  "temen-encode",
  "temen-ir",
  "temen-kernel",

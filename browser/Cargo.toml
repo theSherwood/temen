@@ -78,9 +78,6 @@ temen-verify = { path = "../crates/temen-verify" }
 # entry rewrites the module locally — the cdylib depends on neither temen-run nor its OS-bound PAL.
 # Pure (deps `temen-ir` + `temen-verify`), so it builds for wasm.
 temen-opt = { path = "../crates/temen-opt" }
-# The durability transform (freeze/thaw IR rewrite) — used by the `gencorpus` ground truth and the
-# `run_durable` probe to instrument a module + seed the durable window. Pure (only `temen-ir`).
-temen-durable = { path = "../crates/temen-durable" }
 # The `webgpu` capability's protocol (#2665): the decoder, checks and ops every host shares, so the
 # browser serves the same streams as `temen-webgpu` natively. Pure, no dependencies.
 temen-gpu = { path = "../crates/temen-gpu" }

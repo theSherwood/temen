@@ -26,7 +26,6 @@ temen-mask.workspace = true
 temen-mem.workspace = true
 temen-kernel.workspace = true
 temen-bytecode.workspace = true
-temen-durable.workspace = true
 temen-snapshot = { path = "../temen-snapshot", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

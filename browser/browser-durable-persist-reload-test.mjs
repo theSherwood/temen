@@ -36,10 +36,8 @@ const benign = (t) => /Failed to load resource|status of 404/i.test(t);
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error' && !benign(m.text())) errors.push(m.text()); });
 
-// The arena the guest declares (`ShadowArena`, #2518); `temen_durable_freeze` triggers the
-// host-authorized freeze on the Clock capability call (#2940).
-const ARENA_BASE = 16448;
-const GUEST_SRC = `memory 17 shadow ${ARENA_BASE} 65536
+// `temen_durable_freeze` triggers the host-authorized freeze on the Clock capability call (#2940, #3319).
+const GUEST_SRC = `memory 17
 func (i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32) {
   voff = i64.const 131072

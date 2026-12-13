@@ -58,10 +58,7 @@ fn calls_import(slot: u32) -> Func {
 
 fn unit(funcs: Vec<Func>, import_names: &[&str], exports: &[(&str, u32)]) -> Module {
     Module {
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         funcs,
         types: types(),
         imports: imports(import_names),

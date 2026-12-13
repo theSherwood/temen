@@ -18,16 +18,66 @@
 
 #![allow(dead_code)] // not every helper is used by both includers
 
-use std::sync::Arc;
-use temen_durable::{
-    arm_freeze_after, begin_thaw, init_durable_window, read_state, read_thaw_state,
-    transform_module, write_state, STATE_NORMAL, STATE_UNWINDING,
+use std::sync::{
+    atomic::{AtomicI64, AtomicU32, Ordering},
+    Arc, Mutex,
 };
-use temen_kernel::{ContextExit, Limits, Trap};
+use temen_ir::{
+    BinOp, Block, CastOp, CmpOp, ConvOp, FToI, Func, FuncType, IToF, Inst, IntTy, Memory, Module,
+    Terminator, TypeEntry, VShape, ValType,
+};
+use temen_kernel::{
+    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, Trap,
+};
 use temen_runtime::{
-    compile_bytecode, run, DurableFreezeHarvest, GrantKind, InitialGrant, RunConfig, RunMode,
-    RunOutput, StdPowerbox, ThawFiberSeed, ThawSeed, STD_HANDLE_CLOCK,
+    compile_bytecode, module_digest, run, thaw_with_args, CapHandler, GrantKind, InitialGrant,
+    RunConfig, RunMode, RunOutput,
 };
+use temen_snapshot::runtime::decode_runtime_artifact;
+
+pub struct FreezeClockCap {
+    pub ctl: Mutex<Option<DomainControl>>,
+    clock: AtomicI64,
+    calls: AtomicU32,
+    freeze_on_call: Option<u32>,
+}
+
+impl FreezeClockCap {
+    pub fn new(start_ns: i64, freeze_on_call: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            ctl: Mutex::new(None),
+            clock: AtomicI64::new(start_ns),
+            calls: AtomicU32::new(0),
+            freeze_on_call,
+        })
+    }
+
+    pub fn current_clock_ns(&self) -> i64 {
+        self.clock.load(Ordering::Acquire)
+    }
+}
+
+impl CapHandler for FreezeClockCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+        let tick = self.clock.fetch_add(1, Ordering::AcqRel);
+        if self.freeze_on_call == Some(idx) {
+            if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+        CapOutcome::Ready(vec![tick])
+    }
+}
 
 fn dg_exit(exit: &ContextExit) -> Result<Vec<i64>, Trap> {
     match exit {
@@ -37,100 +87,71 @@ fn dg_exit(exit: &ContextExit) -> Result<Vec<i64>, Trap> {
     }
 }
 
-fn dg_capture(out: &RunOutput, len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    if let Some(ref mem) = out.memory {
-        let page = mem.page_size().max(4096) as usize;
-        let total = len.min(mem.window_size() as usize);
-        let mut off = 0usize;
-        while off < total {
-            let chunk = (total - off).min(page);
-            let _ = mem.read_bytes(off as u64, &mut buf[off..off + chunk]);
-            off += chunk;
-        }
-    }
-    buf
-}
-
 fn dg_run(
     m: &Module,
-    clock_ns: Option<i64>,
-    win: Option<&[u8]>,
-    durable: bool,
-    thaw: Option<ThawSeed>,
-) -> (Result<Vec<i64>, Trap>, Vec<u8>, i64, RunOutput) {
-    let std_pb = StdPowerbox::new(Vec::new());
-    let mut args = Vec::new();
-    let mut grants = Vec::new();
-    if let Some(ns) = clock_ns {
-        std_pb.set_stepping_clock_ns(ns, 1);
-        grants.push(InitialGrant {
-            name: "clock".to_string(),
-            kind: GrantKind::Host {
-                type_id: temen_ir::cap_id::CLOCK,
-                inner_handle: STD_HANDLE_CLOCK,
-            },
-        });
-        args.push(i64::from(temen_ir::handles::pack(0, 1)));
-    }
+    digest: [u8; 32],
+    clock_ns: i64,
+    freeze_on_call: Option<u32>,
+    freeze_from_start: bool,
+) -> (Result<Vec<i64>, Trap>, i64, RunOutput) {
+    let cap = FreezeClockCap::new(clock_ns, freeze_on_call);
+    let cap_cb = Arc::clone(&cap);
+    let clk = i64::from(temen_ir::handles::pack(0, 1));
     let cfg = RunConfig {
         mode: RunMode::Cooperative,
         limits: Limits {
             fuel: 1_000_000,
             ..Limits::default()
         },
-        caps: Arc::clone(&std_pb) as Arc<dyn temen_runtime::CapHandler>,
-        initial_grants: grants,
-        reserved_size_log2: win.map(|_| SIZE_LOG2),
-        init_mem: win.map(|w| w.to_vec()),
-        durable_run: Some(durable),
-        initial_thaw: thaw,
+        caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "clock".to_string(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::CLOCK,
+                inner_handle: 0,
+            },
+        }],
+        module_digest: Some(digest),
+        on_domain_created: Some(Arc::new(move |id, ctl| {
+            if id == DomainId(0) {
+                *cap_cb.ctl.lock().unwrap() = Some(ctl.clone());
+                if freeze_from_start {
+                    ctl.trigger_freeze();
+                }
+            }
+        })),
         ..RunConfig::default()
     };
     let engine = compile_bytecode(m).expect("compile_bytecode");
-    let out = run(engine, 0, &args, cfg);
+    let out = run(engine, 0, &[clk], cfg);
     let res = dg_exit(&out.exit);
-    let snap = dg_capture(&out, win.map_or(0, |w| w.len()));
-    let clock_after = std_pb.current_clock_ns();
-    (res, snap, clock_after, out)
+    let clock_after = cap.current_clock_ns();
+    (res, clock_after, out)
 }
 
-fn dg_thaw_fibers(harvest: &DurableFreezeHarvest) -> ThawSeed {
-    ThawSeed {
-        rewind_root: false,
-        child_generations: harvest.child_generations.clone(),
-        fibers: harvest
-            .fibers
-            .iter()
-            .map(|f| {
-                let dslot = if f.shadow_sp >= TEST_ARENA.base && f.shadow_sp < TEST_ARENA.end {
-                    ((f.shadow_sp - TEST_ARENA.base) / TEST_ARENA.stride) as u32
-                } else {
-                    0
-                };
-                ThawFiberSeed {
-                    slot: f.slot as u32,
-                    gen: f.generation as u32,
-                    entry_func: f.func,
-                    arg0: f.arg0,
-                    durable_slot: dslot,
-                    sp: f.shadow_sp,
-                    consumed: f.consumed,
-                }
-            })
-            .collect(),
-        threads: Vec::new(),
-        detached: Vec::new(),
-    }
+fn dg_thaw(m: &Module, digest: [u8; 32], clock_ns: i64, snap: &[u8]) -> Result<Vec<i64>, Trap> {
+    let cap = FreezeClockCap::new(clock_ns, None);
+    let clk = i64::from(temen_ir::handles::pack(0, 1));
+    let cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        limits: Limits {
+            fuel: 1_000_000,
+            ..Limits::default()
+        },
+        caps: cap as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "clock".to_string(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::CLOCK,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let engine = compile_bytecode(m).expect("compile_bytecode");
+    let out = thaw_with_args(engine, digest, 0, &[clk], snap, cfg).expect("thaw_with_args");
+    dg_exit(&out.exit)
 }
-
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
-use temen_ir::{
-    BinOp, Block, CastOp, CmpOp, ConvOp, FToI, Func, FuncType, IToF, Inst, IntTy, Memory, Module,
-    Terminator, TypeEntry, VShape, ValType,
-};
 
 /// The one call signature every generated durable suspend site uses: `(i32) -> (i64)` (the clock
 /// arg in, the accumulated i64 out). #922 interns it as the module type section's single entry, so
@@ -555,7 +576,6 @@ pub fn gen_module(g: &mut Gen) -> Module {
         funcs,
         memory: Some(Memory {
             size_log2: SIZE_LOG2,
-            shadow: Some(TEST_ARENA),
         }),
         data: Vec::new(),
         imports: Vec::new(),
@@ -670,7 +690,6 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
         }],
         memory: Some(Memory {
             size_log2: SIZE_LOG2,
-            shadow: Some(TEST_ARENA),
         }),
         data: Vec::new(),
         imports: Vec::new(),
@@ -682,31 +701,11 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
     }
 }
 
-// §12.8 4A.5: the root context's shadow-SP word is the first 8 bytes of its region (at
-// `ShadowArena::region_base(0)`), not the legacy global `SHADOW_SP_OFF`. Frames grow past the region
-// header (`REGION_HEADER_LEN`), so an empty root stack reads `ShadowArena::frame_base(0)`.
-// (This used to say `+ 8` — the 4A.5 value from before §12.8 stage 1 added the thaw word — which
-// made the `read_sp > ROOT_EMPTY_SP` "a frame was pushed" assertions vacuous.)
-fn read_sp(w: &[u8]) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(
-        &w[TEST_ARENA.region_base(0) as usize..TEST_ARENA.region_base(0) as usize + 8],
-    );
-    u64::from_le_bytes(b)
-}
-
-/// The empty (no-frames) root shadow-SP under the 4A.5 per-context layout.
-const ROOT_EMPTY_SP: u64 = TEST_ARENA.frame_base(0);
-
-// ---- Fiber generator + freeze/thaw property (Phase 3.1 hardening) ----
+// ---- Fiber generator + freeze/thaw property ----
 //
-// A fiber'd module the §12.8 single-fiber freeze/thaw path round-trips: a root that creates one
-// fiber and resumes it `S+1` times, and a fiber that `suspend`s `S` times then returns. Pure
-// arithmetic (no caps) so the run is deterministic — freeze→thaw equals the uninterrupted run with
-// no clock bookkeeping. Both functions are single-block multi-point (the transform splits each at
-// its `cont.resume` / `suspend` ops). The fiber keeps its entry `arg` live across *every* suspend
-// (used in the final result), so each suspend point spills/reloads a live value; the root keeps the
-// fiber handle live across *every* resume, so each resume point reloads it for the re-issue.
+// A fiber'd module: a root taking `(clk: i32) -> (i64)` that creates one fiber and resumes it
+// `S+1` times, calling the clock cap once immediately after resume #1 while the fiber is parked
+// so `FreezeClockCap` triggers a mid-run freeze with a live parked fiber.
 
 /// The fiber `(i64 sp, i64 arg) -> (i64)`: suspend `S` times, folding `arg` in each round (so it is
 /// live across all of them), then return.
@@ -761,16 +760,18 @@ fn gen_fiber_func(g: &mut Gen, suspends: u32) -> Func {
     }
 }
 
-/// The root `() -> (i64)`: create fiber (func 1), resume it `S+1` times threading the handle, and
-/// sum every delivered value. The handle is live across every resume (spilled at each point).
+/// The root `(i32) -> (i64)`: create fiber (func 1), resume it `S+1` times threading the handle,
+/// issue a clock `call.cap` immediately after resume #1 while the fiber is parked, and fold every
+/// delivered value plus the clock result.
 fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
+    let clk = 0u32; // v0 = clock handle
     let resumes = suspends + 1;
     let mut insts: Vec<Inst> = Vec::new();
-    let mut next = 0u32;
+    let mut next = 1u32;
     insts.push(Inst::RefFunc { func: 1 });
     let vf = next;
     next += 1;
-    insts.push(Inst::ConstI64(4096)); // the entry's first argument (unused by the entry)
+    insts.push(Inst::ConstI64(4096));
     let vsp = next;
     next += 1;
     insts.push(Inst::ContNew {
@@ -780,7 +781,7 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
     let k = next;
     next += 1;
     let mut vals: Vec<u32> = Vec::new();
-    for _ in 0..resumes {
+    for i in 0..resumes {
         insts.push(Inst::ConstI64(g.u64v() as i64));
         let a = next;
         next += 1;
@@ -793,6 +794,21 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
         let val = next; // delivered value (i64)
         next += 1;
         vals.push(val);
+        if i == 0 {
+            // Fiber is now parked after its first suspend: call clock to trigger freeze.
+            insts.push(Inst::ConstI32(0));
+            let arg0 = next;
+            next += 1;
+            insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: CLOCK_TYPE_ID,
+                op: CLOCK_OP,
+                sig: 0,
+                handle: clk,
+                args: vec![arg0].into(),
+            })));
+            vals.push(next);
+            next += 1;
+        }
     }
     let mut acc = vals[0];
     for &v in &vals[1..] {
@@ -806,19 +822,19 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
         next += 1;
     }
     Func {
-        params: vec![],
+        params: vec![ValType::I32],
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
             captures: vec![],
-            params: vec![],
+            params: vec![ValType::I32],
             insts,
             term: Terminator::Return(vec![acc]),
         }],
     }
 }
 
-/// A fiber'd durable module: `[root, fiber]`, fiber suspends `1..=3` times.
+/// A fiber'd module: `[root, fiber]`, fiber suspends `1..=3` times.
 pub fn gen_fiber_module(g: &mut Gen) -> Module {
     let suspends = 1 + g.below(3); // 1..=3
     Module {
@@ -829,98 +845,74 @@ pub fn gen_fiber_module(g: &mut Gen) -> Module {
         funcs: vec![gen_fiber_root(g, suspends), gen_fiber_func(g, suspends)],
         memory: Some(Memory {
             size_log2: SIZE_LOG2,
-            shadow: Some(TEST_ARENA),
         }),
         data: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),
         data_exports: Vec::new(),
         impl_exports: Vec::new(),
-        types: Vec::new(),
+        types: durgen_type_section(),
         debug_info: None,
     }
 }
 
-/// The §12.8 single-fiber freeze/thaw property: instrumentation is inert in NORMAL, and freezing
-/// (with the driver flattening the parked fiber + exporting its `FrozenFiber` residue) then thawing
-/// (re-seeding the residue + re-entering under REWINDING) reproduces the uninterrupted run.
+/// Single-fiber canonical `FrameSnap` freeze/thaw property: freeze while the fiber is parked,
+/// assert the snapshot encodes 1 live fiber, and verify thawing reproduces the uninterrupted run.
 pub fn fuzz_fiber_one(g: &mut Gen) {
     let m = gen_fiber_module(g);
-    let inst = transform_module(&m).expect("an in-scope fiber module must transform");
-    temen_verify::verify_module(&inst).expect("instrumented fiber IR must verify");
+    let clock_v = g.u64v() as i64;
+    temen_verify::verify_module(&m).expect("generated fiber IR must verify");
+    let digest = module_digest(&m);
 
-    // (1) inert in NORMAL: un-instrumented == instrumented (NORMAL).
-    let (r_orig, _, _, _) = dg_run(&m, None, None, false, None);
-    let init = init_durable_window(WINDOW, TEST_ARENA);
-    let (r_base, _, _, _) = dg_run(&inst, None, Some(&init), true, None);
-    assert_eq!(r_orig, r_base, "instrumentation must be inert in NORMAL");
+    // (1) Uninterrupted baseline.
+    let (r_base, _, _) = dg_run(&m, digest, clock_v, None, false);
     let base = r_base.expect("generated fiber programs are trap-free");
 
-    // (2) freeze: UNWINDING from the start unwinds the root at resume #1 (fiber parked), then the
-    // driver flattens the fiber. Capture the window + the exported fiber residue.
-    let mut win = init_durable_window(WINDOW, TEST_ARENA);
-    write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-    let (r_freeze, snap, _, out) = dg_run(&inst, None, Some(&win), true, None);
-    let harvest = out.freeze_harvest.as_ref().expect("freeze harvest");
-    assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
-    assert_eq!(harvest.fibers.len(), 1, "the single fiber was flattened");
-    assert!(
-        read_sp(&snap) >= ROOT_EMPTY_SP,
-        "the root's shadow-SP is in-reserve"
-    );
+    // (2) Freeze while the fiber is parked (clock call #0 after resume #1).
+    let (r_freeze, clock_after, out) = dg_run(&m, digest, clock_v, Some(0), false);
+    assert!(r_freeze.is_ok(), "freeze returns cleanly, not a trap");
+    let snap = out.snapshot.expect("freeze snapshot");
+    let art = decode_runtime_artifact(&snap).expect("decode fiber snapshot");
+    assert_eq!(art.fibers.len(), 1, "the single parked fiber was captured");
 
-    // (3) thaw: re-seed the fiber residue, flip to REWINDING, re-enter; must equal the baseline.
-    let mut win = snap.clone();
-    begin_thaw(&mut win, TEST_ARENA, 0);
-    let (r_thaw, final_win, _, _) =
-        dg_run(&inst, None, Some(&win), true, Some(dg_thaw_fibers(harvest)));
+    // (3) Thaw on a fresh runtime with continued clock: must equal the uninterrupted run.
+    let r_thaw = dg_thaw(&m, digest, clock_after, &snap);
     assert_eq!(
         r_thaw,
         Ok(base),
         "thawed fiber run must equal the uninterrupted run"
     );
-    assert_eq!(
-        read_thaw_state(&final_win, TEST_ARENA, 0),
-        STATE_NORMAL,
-        "thaw must flip the state word back to NORMAL"
-    );
 }
 
-// ---- Recycling churn generator + freeze/thaw property (recycling step 4) ----
+// ---- Recycling churn generator + freeze/thaw property ----
 //
 // A fiber'd module that **recycles a slot before freezing**: the root creates + finishes
 // `throwaways` (1..=3) fibers — each reuses the lowest free slot (slot 0) and returns without
 // suspending, bumping that slot's generation — so the *next* `cont.new` lands the real fiber B in
-// slot 0 at generation `throwaways`. The freeze is then armed (`arm_freeze_after`) to land with B
-// parked after its first suspend, so the residue carries a **recycled** (generation > 0) fiber. This
-// is the path the freeze-before-start harness can't reach (a recycled parked fiber needs a prior
-// fiber-finish, i.e. a prior safepoint). A = func 2 (finishes), B = func 1 (the §12.8 fiber).
+// slot 0 at generation `throwaways`. Immediately after B's first suspend, the root calls the clock
+// cap, triggering a freeze with recycled (generation > 0) fiber B parked in slot 0.
 
-/// A generated recycling-churn module plus the freeze arming the generator computed for it.
+/// A generated recycling-churn module plus the expected generation of the parked fiber.
 pub struct RecycleModule {
     pub module: Module,
-    /// `arm_freeze_after` count that lands the freeze with B parked after its first suspend:
-    /// `throwaways` resume safepoints (the throwaways finish, no suspend) + B's resume#1 + B's
-    /// suspend#1.
-    pub arm: i64,
     /// B's slot generation at the freeze (== `throwaways`): slot 0 was recycled that many times.
     pub generation: u64,
 }
 
-/// The root for a recycling-churn module `() -> (i64)` (see the section comment): create+finish
-/// `throwaways` fibers (func 2), then create + resume the real fiber B (func 1) `suspends + 1`
-/// times, summing every delivered value (the throwaways' returns + B's), all live across the
-/// resumes so the freeze/thaw must reload them.
+/// The root for a recycling-churn module `(i32) -> (i64)`: create+finish `throwaways` fibers
+/// (func 2), then create + resume the real fiber B (func 1) `suspends + 1` times, calling the
+/// clock cap right after resume #1 while B is parked in recycled slot 0.
 fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
+    let clk = 0u32; // v0 = clock handle
     let mut insts: Vec<Inst> = Vec::new();
-    let mut next = 0u32;
+    let mut next = 1u32;
     insts.push(Inst::RefFunc { func: 2 }); // A: finishes immediately (recycles its slot)
     let v_fa = next;
     next += 1;
     insts.push(Inst::RefFunc { func: 1 }); // B: the real fiber
     let v_fb = next;
     next += 1;
-    insts.push(Inst::ConstI64(4096)); // shared data-stack base (unused by the interp)
+    insts.push(Inst::ConstI64(4096));
     let v_sp = next;
     next += 1;
 
@@ -954,7 +946,7 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
     });
     let kb = next;
     next += 1;
-    for _ in 0..(suspends + 1) {
+    for i in 0..(suspends + 1) {
         insts.push(Inst::ConstI64(g.u64v() as i64));
         let a = next;
         next += 1;
@@ -967,6 +959,21 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
         let val = next; // delivered value (i64)
         next += 1;
         vals.push(val);
+        if i == 0 {
+            // B is now parked in recycled slot 0 at generation `throwaways`.
+            insts.push(Inst::ConstI32(0));
+            let arg0 = next;
+            next += 1;
+            insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: CLOCK_TYPE_ID,
+                op: CLOCK_OP,
+                sig: 0,
+                handle: clk,
+                args: vec![arg0].into(),
+            })));
+            vals.push(next);
+            next += 1;
+        }
     }
     // Sum every delivered value (kept live across all the resumes).
     let mut acc = vals[0];
@@ -981,12 +988,12 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
         next += 1;
     }
     Func {
-        params: vec![],
+        params: vec![ValType::I32],
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
             captures: vec![],
-            params: vec![],
+            params: vec![ValType::I32],
             insts,
             term: Terminator::Return(vec![acc]),
         }],
@@ -994,7 +1001,7 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
 }
 
 /// A recycling-churn module `[root, fiberB, fiberA]` (B suspends `1..=3` times; the slot is
-/// recycled `1..=3` times first), with the freeze arming + expected generation the driver needs.
+/// recycled `1..=3` times first), with the expected generation of B.
 pub fn gen_recycle_fiber_module(g: &mut Gen) -> RecycleModule {
     let throwaways = 1 + g.below(3); // 1..=3 recycle cycles → B lands at generation `throwaways`
     let suspends = 1 + g.below(3); // 1..=3 (B's suspend count)
@@ -1010,134 +1017,95 @@ pub fn gen_recycle_fiber_module(g: &mut Gen) -> RecycleModule {
             funcs: vec![root, fiber_b, fiber_a],
             memory: Some(Memory {
                 size_log2: SIZE_LOG2,
-                shadow: Some(TEST_ARENA),
             }),
             data: Vec::new(),
             imports: Vec::new(),
             exports: Vec::new(),
             data_exports: Vec::new(),
             impl_exports: Vec::new(),
-            types: Vec::new(),
+            types: durgen_type_section(),
             debug_info: None,
         },
-        arm: throwaways as i64 + 2,
         generation: throwaways as u64,
     }
 }
 
-/// The recycling freeze/thaw property (recycling step 4, interpreter): a slot is recycled to
-/// generation `throwaways`, the real fiber reuses it, and the **mid-run** armed freeze flattens that
-/// recycled (generation > 0) parked fiber; the residue carries the generation, and the thaw re-seeds
-/// + re-enters to reproduce the uninterrupted run.
+/// The recycling freeze/thaw property: a slot is recycled to generation `throwaways`, the real
+/// fiber reuses it, a mid-run freeze captures that recycled (generation > 0) parked fiber in the
+/// canonical snapshot, and thawing reproduces the uninterrupted run.
 pub fn fuzz_recycle_fiber_one(g: &mut Gen) {
     let RecycleModule {
         module: m,
-        arm,
         generation,
     } = gen_recycle_fiber_module(g);
-    let inst = transform_module(&m).expect("an in-scope recycling fiber module must transform");
-    temen_verify::verify_module(&inst).expect("instrumented recycling IR must verify");
+    let clock_v = g.u64v() as i64;
+    temen_verify::verify_module(&m).expect("generated recycling IR must verify");
+    let digest = module_digest(&m);
 
-    // (1) inert in NORMAL: un-instrumented == instrumented (NORMAL).
-    let (r_orig, _, _, _) = dg_run(&m, None, None, false, None);
-    let init = init_durable_window(WINDOW, TEST_ARENA);
-    let (r_base, _, _, _) = dg_run(&inst, None, Some(&init), true, None);
-    assert_eq!(r_orig, r_base, "instrumentation must be inert in NORMAL");
+    // (1) Uninterrupted baseline.
+    let (r_base, _, _) = dg_run(&m, digest, clock_v, None, false);
     let base = r_base.expect("generated recycling programs are trap-free");
 
-    // (2) freeze, armed mid-run so the recycled fiber B is parked when the root unwinds.
-    let mut win = init_durable_window(WINDOW, TEST_ARENA);
-    arm_freeze_after(&mut win, TEST_ARENA, arm);
-    let (r_freeze, snap, _, out) = dg_run(&inst, None, Some(&win), true, None);
-    let harvest = out.freeze_harvest.as_ref().expect("freeze harvest");
-    assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
+    // (2) Freeze mid-run while recycled fiber B is parked in slot 0.
+    let (r_freeze, clock_after, out) = dg_run(&m, digest, clock_v, Some(0), false);
+    assert!(r_freeze.is_ok(), "freeze returns cleanly, not a trap");
+    let snap = out.snapshot.expect("freeze snapshot");
+    let art = decode_runtime_artifact(&snap).expect("decode recycle snapshot");
+    assert_eq!(art.fibers.len(), 1, "the recycled fiber B was captured");
     assert_eq!(
-        read_state(&snap, TEST_ARENA),
-        STATE_UNWINDING,
-        "the armed run promoted itself to UNWINDING at the recycled fiber's suspend"
-    );
-    let live_fibers: Vec<_> = harvest.fibers.iter().filter(|f| f.func >= 0).collect();
-    assert_eq!(live_fibers.len(), 1, "the recycled fiber B was flattened");
-    assert_eq!(
-        (live_fibers[0].slot, live_fibers[0].generation),
-        (0, generation),
+        (art.fibers[0].slot, art.fibers[0].gen),
+        (0, generation as u32),
         "B = recycled slot 0 at the bumped generation"
     );
 
-    // (3) thaw: re-seed the residue (at its generation), re-enter under REWINDING; equals baseline.
-    let mut win = snap.clone();
-    begin_thaw(&mut win, TEST_ARENA, 0);
-    let (r_thaw, final_win, _, _) =
-        dg_run(&inst, None, Some(&win), true, Some(dg_thaw_fibers(harvest)));
+    // (3) Thaw on a fresh runtime with continued clock: equals baseline.
+    let r_thaw = dg_thaw(&m, digest, clock_after, &snap);
     assert_eq!(
         r_thaw,
         Ok(base),
         "thawed recycled-fiber run must equal the uninterrupted run"
     );
-    assert_eq!(
-        read_thaw_state(&final_win, TEST_ARENA, 0),
-        STATE_NORMAL,
-        "thaw must flip the state word back to NORMAL"
-    );
 }
 
-/// Check the two properties on one generated module.
 /// `gen_module` call-chain round-trip property.
 pub fn fuzz_one(g: &mut Gen) {
     let m = gen_module(g);
     let clock_v = g.u64v() as i64;
-    check_roundtrip(&m, clock_v);
+    check_roundtrip(&m, clock_v, false);
 }
 
-/// `gen_loop_module` poll-free-loop round-trip property (Phase-4 Slice A back-edge poll): the
-/// freeze-from-start lands on the inserted loop-header poll, and the thaw re-enters the loop body.
+/// `gen_loop_module` poll-free-loop round-trip property: freeze-from-start lands on the
+/// back-edge poll, and thaw re-enters the loop body.
 pub fn fuzz_loop_one(g: &mut Gen) {
     let m = gen_loop_module(g);
     let clock_v = g.u64v() as i64;
-    check_roundtrip(&m, clock_v);
+    check_roundtrip(&m, clock_v, true);
 }
 
-/// The shared freeze/thaw round-trip property over an in-scope durable module: inert in NORMAL,
-/// freeze-from-start unwinds out to the host, and thaw on a continued-clock host equals the
-/// uninterrupted run (a buggy re-issue instead of reload/redeliver would diverge).
-fn check_roundtrip(m: &Module, clock_v: i64) {
-    let inst = transform_module(m).expect("an in-scope module must transform");
-    temen_verify::verify_module(&inst).expect("instrumented IR must verify");
+/// Shared freeze/thaw round-trip property over an un-instrumented module: freeze captures a
+/// canonical `FrameSnap` artifact, and thaw on a continued-clock host equals the uninterrupted run.
+fn check_roundtrip(m: &Module, clock_v: i64, freeze_from_start: bool) {
+    temen_verify::verify_module(m).expect("generated IR must verify");
+    let digest = module_digest(m);
+    let freeze_on_call = if freeze_from_start { None } else { Some(0) };
 
-    // --- (1) inert in NORMAL: instrumented (NORMAL) == un-instrumented ---
-    let (r_orig, _, _, _) = dg_run(m, Some(clock_v), None, false, None);
-    let init = init_durable_window(WINDOW, TEST_ARENA);
-    let (r_base, _, _, _) = dg_run(&inst, Some(clock_v), Some(&init), true, None);
-    assert_eq!(
-        r_orig, r_base,
-        "instrumentation must be inert in NORMAL state"
-    );
+    // (1) Uninterrupted baseline.
+    let (r_base, _, _) = dg_run(m, digest, clock_v, None, false);
     let base = r_base.expect("generated programs are trap-free");
 
-    // --- (2) freeze ---
-    let mut win = init_durable_window(WINDOW, TEST_ARENA);
-    write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-    let (r_freeze, snap, clock_after, _) = dg_run(&inst, Some(clock_v), Some(&win), true, None);
-    assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
-    assert_eq!(
-        read_state(&snap, TEST_ARENA),
-        STATE_UNWINDING,
-        "artifact is still UNWINDING (the stack unwound, did not complete)"
-    );
-    assert!(read_sp(&snap) > ROOT_EMPTY_SP, "a shadow frame was pushed");
+    // (2) Freeze.
+    let (r_freeze, clock_after, out) =
+        dg_run(m, digest, clock_v, freeze_on_call, freeze_from_start);
+    assert!(r_freeze.is_ok(), "freeze returns cleanly, not a trap");
+    let snap = out.snapshot.expect("freeze snapshot");
+    let art = decode_runtime_artifact(&snap).expect("decode snapshot");
+    assert!(art.has_frames(), "snapshot carries canonical FrameSnap");
 
-    // --- (3) thaw on a fresh host whose clock *continues* from the freeze ---
-    let mut win = snap.clone();
-    begin_thaw(&mut win, TEST_ARENA, 0);
-    let (r_thaw, final_win, _, _) = dg_run(&inst, Some(clock_after), Some(&win), true, None);
+    // (3) Thaw on a fresh host whose clock continues from the freeze.
+    let r_thaw = dg_thaw(m, digest, clock_after, &snap);
     assert_eq!(
         r_thaw,
         Ok(base),
-        "thawed run must equal the uninterrupted run (frozen result reloaded, not re-issued)"
-    );
-    assert_eq!(
-        read_thaw_state(&final_win, TEST_ARENA, 0),
-        STATE_NORMAL,
-        "thaw must flip the state word back to NORMAL"
+        "thawed run must equal the uninterrupted run"
     );
 }

@@ -350,10 +350,7 @@ fn directed_rule_rejects() {
 
     // Window size must be representable.
     let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
-    m.memory = Some(Memory {
-        size_log2: 64,
-        shadow: None,
-    });
+    m.memory = Some(Memory { size_log2: 64 });
     reject(&m, "memory too large", |e| {
         matches!(e, VerifyError::MemorySizeTooLarge { .. })
     });
@@ -369,10 +366,7 @@ fn directed_rule_rejects() {
         matches!(e, VerifyError::DataWithoutMemory { .. })
     });
     let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
-    m.memory = Some(Memory {
-        size_log2: 12,
-        shadow: None,
-    });
+    m.memory = Some(Memory { size_log2: 12 });
     m.data.push(Data {
         offset: u64::MAX, // offset+len overflows — must fail closed, not wrap
         readonly: false,

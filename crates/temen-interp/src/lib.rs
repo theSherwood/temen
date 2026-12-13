@@ -856,10 +856,6 @@ fn eval_module(
     let funcs = &m.funcs;
     let types = &m.types;
     let table_mask = funcs.len().max(1).next_power_of_two() - 1;
-    let shadow_root_base = m
-        .memory
-        .and_then(|mc| mc.shadow)
-        .map_or(0, |s| s.region_base(0)) as i64;
 
     let entry_vals: Vec<Reg> = args.iter().copied().map(Reg::from_value).collect();
     let mut frames: Vec<Frame> = vec![Frame::new(entry, entry_vals.into())];
@@ -915,9 +911,6 @@ fn eval_module(
                 }
                 Inst::VcpuTlsSet { val } => {
                     tls = get_i64(&frames[top].vals, *val)?;
-                }
-                Inst::DurableShadowBase => {
-                    frames[top].vals.push(Reg::from_i64(shadow_root_base));
                 }
                 Inst::SetJmp { buf } => {
                     let buf_addr = get_i64(&frames[top].vals, *buf)? as u64;
@@ -1184,8 +1177,7 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
         | Inst::CapSelfTypeId { .. }
         | Inst::CapSelfCovers { .. }
         | Inst::VcpuTlsGet
-        | Inst::VcpuTlsSet { .. }
-        | Inst::DurableShadowBase => return Err(Trap::Malformed),
+        | Inst::VcpuTlsSet { .. } => return Err(Trap::Malformed),
         Inst::IntBin { ty, op, a, b } => match ty {
             IntTy::I32 => Reg::from_i32(bin32(*op, get_i32(vals, *a)?, get_i32(vals, *b)?)?),
             IntTy::I64 => Reg::from_i64(bin64(*op, get_i64(vals, *a)?, get_i64(vals, *b)?)?),

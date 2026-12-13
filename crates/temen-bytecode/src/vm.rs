@@ -1067,8 +1067,6 @@ struct ExecStateInner {
     /// 1-indexed `frames.len()` depth of each live injected async upcall frame (e.g. POSIX signal
     /// handler). Popped on normal `Return` or unwound past by `LongJmp` (`Step::UpcallFinished`).
     upcall_frames: Vec<usize>,
-    /// Per-context durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
-    durable_shadow_base: u64,
     /// Optional browser wasm-JIT tier-up tracker (`None` on all non-tier-up paths).
     tierup: Option<Box<crate::tierup::TierUpTracker>>,
     /// True when this `ExecState` drives a `GuestFiber` (`(i64, i64) -> i64`); top-level return
@@ -1269,7 +1267,6 @@ impl ExecState {
             next_setjmp_token: 0x5E71_0001,
             scratch_moves: Vec::new(),
             upcall_frames: Vec::new(),
-            durable_shadow_base: 0,
             tierup: None,
             is_fiber: false,
             cap_args: [0i64; MAX_CAP_ARGS],
@@ -1418,18 +1415,6 @@ impl ExecState {
         s.push_frame_unit(frame_idx, Some(unit_code));
         s.entry_pending_safepoint = true;
         Ok(())
-    }
-
-    /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
-    #[inline]
-    pub fn set_durable_shadow_base(&mut self, base: u64) {
-        self.0.durable_shadow_base = base;
-    }
-
-    /// Return the guest-memory durable shadow-region base for this context (`0` if non-durable).
-    #[inline]
-    pub fn durable_shadow_base(&self) -> u64 {
-        self.0.durable_shadow_base
     }
 
     /// Current call-stack depth (`0` when finished).
@@ -1737,7 +1722,6 @@ impl ExecState {
         s.next_setjmp_token = 0x5E71_0001;
         s.scratch_moves.clear();
         s.upcall_frames.clear();
-        s.durable_shadow_base = 0;
         s.tierup = None;
         s.is_fiber = true;
         Ok(())
@@ -1754,7 +1738,6 @@ impl ExecState {
         s.scratch_moves.clear();
         s.upcall_frames.clear();
         s.tierup = None;
-        s.durable_shadow_base = 0;
     }
 
     /// Clear `entry_pending_safepoint` when the caller already charged the entry safepoint
@@ -2206,7 +2189,6 @@ impl ExecState {
             next_setjmp_token: snap.next_setjmp_token,
             scratch_moves: Vec::new(),
             upcall_frames,
-            durable_shadow_base: 0,
             tierup: None,
             is_fiber: snap.is_fiber,
             cap_args: [0i64; MAX_CAP_ARGS],
@@ -4290,13 +4272,6 @@ fn step_cold_op(
         BcOp::VAllTrue { dst, shape, a } => w!(dst, vall_true(shape, r!(a))),
         BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
         BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
-        BcOp::DurableShadowBase { dst } => {
-            if dst == u32::MAX {
-                tick_durable_backedge(code, mem);
-            } else {
-                w!(dst, Reg::from_i64(state.durable_shadow_base as i64));
-            }
-        }
         BcOp::PicDataSelf { dst, offset, tls } => {
             let Some(b_addr) = fn_table.and_then(|t| t.pic_data_base(cur_unit_id, tls)) else {
                 return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
@@ -4454,43 +4429,6 @@ fn remap_pic_cap_op(got: &BytecodeGot, type_id: u32, cap_op: u32) -> u32 {
         sub | (ty.wrapping_add(got.type_base) << 8)
     } else {
         cap_op
-    }
-}
-
-/// Tick the durable back-edge freeze countdown (`arm_freeze_after_backedges`, DURABILITY.md Phase-4
-/// Slice A) when `freeze_word == STATE_ARMED`, promoting to `STATE_UNWINDING` at 0.
-#[cold]
-#[inline(never)]
-fn tick_durable_backedge(code: &Code, mem: &MemView<'_>) {
-    let Some(sh) = code.shadow else {
-        return;
-    };
-    let (Some(state_off), Some(cd_off)) = (sh.freeze_word(), sh.backedge_countdown()) else {
-        return;
-    };
-    let Some(region) = mem.region else {
-        return;
-    };
-    if state_off.saturating_add(4) > region.len() || cd_off.saturating_add(8) > region.len() {
-        return;
-    }
-    let state = mem.read_word_raw(region, state_off, 4) as i32;
-    if state != temen_ir::durable_abi::STATE_ARMED {
-        return;
-    }
-    let cur = mem.read_word_raw(region, cd_off, 8) as i64;
-    if cur <= 0 {
-        return;
-    }
-    let next = cur - 1;
-    mem.write_word_raw(region, cd_off, 8, next as u64);
-    if next == 0 {
-        mem.write_word_raw(
-            region,
-            state_off,
-            4,
-            temen_ir::durable_abi::STATE_UNWINDING as u32 as u64,
-        );
     }
 }
 
@@ -4763,10 +4701,7 @@ mod tests {
         // f0(): if setjmp(buf=0) == 0 { call f1(0, 99); return -1 } else { return r }
         // f1(buf, v): longjmp(buf, v); unreachable
         let m = Module {
-            memory: Some(Memory {
-                size_log2: 16,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 16 }),
             funcs: vec![
                 Func {
                     params: vec![],
@@ -4863,10 +4798,7 @@ mod tests {
         // f0(n): if setjmp(0) == 0 { call f1(n) } else { return r }
         // f1(n): if n <= 1 { longjmp(0, 77); unreachable } else { call f1(n - 1); return 0 }
         let m = Module {
-            memory: Some(Memory {
-                size_log2: 16,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 16 }),
             funcs: vec![
                 Func {
                     params: vec![ValType::I64],

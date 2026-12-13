@@ -11,7 +11,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 - 🚧 **Not yet (parity not achieved)** — a real gap this backend could close but hasn't.
 - 🔶 **Conditional** — Full where a build/target cfg holds, Declines elsewhere (the note names the condition).
 
-**511 ops.** Across the two JIT columns: 962 ✅ Full · 49 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
+**510 ops.** Across the two JIT columns: 961 ✅ Full · 48 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -534,7 +534,6 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 | `call.import` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
 | `call.import.dyn` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
 | `call.sym` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `durable.shadow_base` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
 
 ## process, serve & fork
 

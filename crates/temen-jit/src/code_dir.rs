@@ -333,28 +333,19 @@ impl<'a> Reader<'a> {
 }
 
 /// The key a `temen-runtime` [`crate::kernel_engine::CompiledKernelModule`] is kept under:
-/// canonical module `digest`, confinement `bound_mode`, §2.2 `demand_paged` + host `page_size`,
-/// and optional `TransformOpts::fork` `fork_entry`.
+/// canonical module `digest`, confinement `bound_mode`, and §2.2 `demand_paged` + host `page_size`.
 #[cfg(not(loom))]
 pub(crate) fn kernel_key(
     digest: &[u8; 32],
     bound_mode: u8,
     demand_paged: bool,
     page_size: u64,
-    fork_entry: Option<u32>,
 ) -> [u8; 32] {
     let mut k = b"temen-jit kernel\0".to_vec();
     k.extend(digest);
     k.push(bound_mode);
     k.push(u8::from(demand_paged));
     k.extend(page_size.to_le_bytes());
-    match fork_entry {
-        Some(e) => {
-            k.push(1);
-            k.extend(e.to_le_bytes());
-        }
-        None => k.push(0),
-    }
     temen_encode::digest256(&k)
 }
 
@@ -659,10 +650,10 @@ mod tests {
         .expect("parse");
         let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
         // `compile_kernel_module_cached` compiles with `freezable = true` (`mode_tag = 0 | 2`).
-        let key = kernel_key(&digest, 2, false, crate::mem::page_size() as u64, None);
+        let key = kernel_key(&digest, 2, false, crate::mem::page_size() as u64);
 
         let compile =
-            || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, None, Some(&dir));
+            || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, Some(&dir));
         let run41 = |km: &crate::kernel_engine::CompiledKernelModule| {
             let mem = KernelMemory::empty();
             let poll = std::sync::atomic::AtomicU64::new(0);

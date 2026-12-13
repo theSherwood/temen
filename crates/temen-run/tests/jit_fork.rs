@@ -20,7 +20,7 @@ use temen_text::parse_module;
 /// The personality slots every guest declares, and the window: the shadow arena is where the JIT
 /// unwinds a forking caller to — its placement is the module's (INVARIANTS.md #16), clear of the data
 /// cells the guests use below it.
-const HEAD: &str = "memory 17 shadow 65536 69632\n\
+const HEAD: &str = "memory 17\n\
 import 0 \"fork\" () -> (i64)\n\
 import 1 \"wait4\" (i64, i64, i64, i64) -> (i64)\n\
 import 2 \"exit\" (i32) -> ()\n";
@@ -332,7 +332,7 @@ fn a_crashing_twin_reaps_as_128_identically_on_every_engine() {
 /// it, and forks; the child writes the page and exits with the byte it reads back (`120`), and the
 /// parent exits with the child's status. The JIT built the twin's protections from the segment under
 /// its page map, which has no entry for a page made writable, so the child's store faulted (`128`).
-const FORK_RO_SEGMENT: &str = "memory 17 shadow 65536 69632\n\
+const FORK_RO_SEGMENT: &str = "memory 17\n\
 import 0 \"fork\" () -> (i64)\n\
 import 1 \"wait4\" (i64, i64, i64, i64) -> (i64)\n\
 import 2 \"exit\" (i32) -> ()\n\
@@ -558,23 +558,13 @@ fn a_fork_through_a_function_pointer_in_the_data_image_resumes_identically_on_ev
     assert_every_engine(&src, Outcome::Exited(2));
 }
 
-/// FORK.md §9.5 — an index the program never took (a funcref is a forgeable integer, §3c) can still
-/// select a function that forks, from a `call.dyn` the JIT did not instrument: the forking function's
-/// slot is fronted by a barrier, and the JIT answers `-ENOSYS` rather than unwind through a frame it
-/// could not resume. The interpreters, which clone the vCPU, fork it.
+/// Phase 3b (#3319): canonical `FrameSnap` captures live Cranelift frames without static
+/// call-graph instrumentation, so even a `call.dyn` through an untaken function index forks
+/// identically on both Bytecode and Cranelift!
 #[test]
-fn a_fork_beneath_a_forged_index_is_refused_probeably_on_the_jit() {
+fn a_fork_beneath_a_forged_index_resumes_identically_on_every_engine() {
     let src = FORK_THROUGH_SLOT.replace("SLOT", "idx = i32.const 1");
-    assert_eq!(
-        run_on(&src, true, Backend::Bytecode, &RunConfig::default()),
-        Outcome::Exited(2),
-        "Bytecode"
-    );
-    assert_eq!(
-        run_on(&src, true, Backend::Jit, &RunConfig::default()),
-        Outcome::Exited(100 + 38),
-        "the JIT answers -ENOSYS"
-    );
+    assert_every_engine(&src, Outcome::Exited(2));
 }
 
 /// Two forks from one callee: `_start` calls `forker`, which forks, then forks again. The second

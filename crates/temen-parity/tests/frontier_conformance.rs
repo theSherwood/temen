@@ -16,8 +16,6 @@ mod support;
 use std::sync::Arc;
 use support::capability_probe::{a_module, rows, ProbeBox};
 use support::cites_an_issue;
-use temen_durable::{init_durable_window, transform_module_assume_confined, write_state};
-use temen_ir::durable_abi::{ShadowArena, STATE_UNWINDING};
 use temen_ir::SpawnRec;
 use temen_kernel::{ContextExit, Limits};
 use temen_parity::frontier::{capability_axes, Axis, Capability};
@@ -26,8 +24,6 @@ use temen_runtime::{
     compile_bytecode, module_digest, run, JitGrantConfig, RunMode, RuntimeSharedRegion,
     RuntimeSnapshotError,
 };
-
-const ARENA: ShadowArena = ShadowArena::new(32768, 49152);
 
 /// Index of an axis in the `[Cell; 7]` a row carries.
 fn col(a: Axis) -> usize {
@@ -147,27 +143,26 @@ block 0 (vclk: i32) {
 ",
     )
     .expect("parse");
-    let mut m = raw;
-    m.memory = Some(temen_ir::Memory {
-        size_log2: 16,
-        shadow: Some(ARENA),
-    });
-    let inst = transform_module_assume_confined(&m).expect("instrument");
-    temen_verify::verify_module(&inst).expect("verify");
-    let digest = module_digest(&inst);
-    let eng = compile_bytecode(&inst).expect("compile");
-
-    let mut win = init_durable_window(1 << 16, ARENA);
-    write_state(&mut win, ARENA, STATE_UNWINDING);
+    temen_verify::verify_module(&raw).expect("verify");
+    let digest = module_digest(&raw);
+    let eng = compile_bytecode(&raw).expect("compile");
 
     let mut pb = ProbeBox::new();
     pb.std_pb.set_stepping_clock_ns(0, 1);
     let clk = pb.grant_clock();
     setup(&mut pb);
     pb.durable_run = Some(true);
-    pb.init_mem = Some(win);
     pb.module_digest = Some(digest);
-    let (cfg, _std, _keep) = pb.into_run_config(RunMode::Cooperative);
+    let (mut cfg, _std, _keep) = pb.into_run_config(RunMode::Cooperative);
+    let prev_cb = cfg.on_domain_created.take();
+    cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+        if let Some(ref prev) = prev_cb {
+            prev(id, ctl.clone());
+        }
+        if id == temen_kernel::DomainId(0) {
+            ctl.trigger_freeze();
+        }
+    }));
     let out = run(eng, 0, &[i64::from(clk)], cfg);
     drop(_keep);
     if out.snapshot.is_some() {

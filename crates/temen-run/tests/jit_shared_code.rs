@@ -22,7 +22,7 @@ use temen_text::parse_module;
 /// The parent. `43000 + 32*i` is child `i`'s argv: `i + 1` pointers to `"x"` (at `42000`), then
 /// `NULL`. A child whose `execve` fails exits with the errno. `41000` receives each reaped status;
 /// its second byte is `WEXITSTATUS`.
-const PARENT: &str = r#"memory 17 shadow 65536 69632
+const PARENT: &str = r#"memory 17
 import 0 "execve" (i64, i64, i64) -> (i64)
 import 1 "exit" (i32) -> ()
 import 2 "fork" () -> (i64)

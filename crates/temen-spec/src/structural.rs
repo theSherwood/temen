@@ -54,10 +54,7 @@ fn inst_module(params: Vec<ValType>, op: Inst, needs_mem: bool, extra: Vec<Func>
     funcs.extend(extra);
     Module {
         funcs,
-        memory: needs_mem.then_some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: needs_mem.then_some(Memory { size_log2: 16 }),
         ..Default::default()
     }
 }
@@ -553,13 +550,6 @@ pub fn struct_rows() -> Vec<StructRow> {
         Inst::VcpuTlsSet { val: 0 },
         false,
     ));
-    rows.push(inst_row(
-        "durable.shadow_base",
-        Enc::Byte(0xED),
-        vec![],
-        Inst::DurableShadowBase,
-        false,
-    ));
 
     // ----- terminators (§3b rule 4) -----
     rows.push(StructRow {
@@ -797,8 +787,7 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::SetJmp { .. }
         | Inst::LongJmp { .. }
         | Inst::VcpuTlsGet
-        | Inst::VcpuTlsSet { .. }
-        | Inst::DurableShadowBase => RowHome::Structural,
+        | Inst::VcpuTlsSet { .. } => RowHome::Structural,
     }
 }
 
@@ -809,7 +798,7 @@ mod tests {
     #[test]
     fn structural_row_tally() {
         let rows = struct_rows();
-        assert_eq!(rows.len(), 39, "structural row count (update on new ops)");
+        assert_eq!(rows.len(), 38, "structural row count (update on new ops)");
         let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();

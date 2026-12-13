@@ -16,7 +16,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_durable::transform_module_assume_confined;
 use temen_ir::{errno, Data, Module, SpawnRec};
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, Trap,
@@ -37,10 +36,8 @@ fn parse(src: &str) -> Module {
 
 fn parse_durable(src: &str) -> (Module, [u8; 32]) {
     let m = parse(src);
-    let inst = transform_module_assume_confined(&m).expect("durable transform");
-    temen_verify::verify_module(&inst).expect("verify durable IR");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 fn push_str(m: &mut Module, offset: u64, s: &[u8]) {
@@ -144,7 +141,7 @@ impl CapHandler for FreezeOnCallCap {
 fn address_space_ops_sub_shadow_fencing_eexist_and_budget_refund() {
     let mut m = parse(
         r#"
-memory 18 shadow 32768 65536
+memory 18
 import 0 "vm_map" (i64, i64, i32) -> (i64)
 import 1 "vm_unmap" (i64, i64) -> (i64)
 import 2 "vm_protect" (i64, i64, i32) -> (i64)
@@ -176,13 +173,7 @@ block 0 () {
   vr_prot = call.import 2 (vg, v64k, vro)
   vread_ro = i64.load vg
 
-  ; 3) ShadowArena fencing: shadow is [32768, 65536), so protect/unmap over 32768 (16 KiB, aligned on 4K & 16K hosts) -> -EINVAL (-22)
-  vshad = i64.const 32768
-  v16k = i64.const 16384
-  vr_shad_prot = call.cap 3 2 (i64, i64, i32) -> (i64) vmh (vshad, v16k, vro)
-  vr_shad_unmap = call.cap 3 1 (i64, i64) -> (i64) vmh (vshad, v16k)
-
-  ; 4) create_region(65536) -> map SharedRegion at 524288 -> AddressSpace.map over it returns -EEXIST (-17)
+  ; 3) create_region(65536) -> map SharedRegion at 524288 -> AddressSpace.map over it returns -EEXIST (-17)
   vz = i64.const 0
   vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
   vsr_off = i64.const 524288
@@ -205,8 +196,6 @@ block 0 () {
   i64.store vo vread2 offset=48
   i64.store vo vr_prot offset=56
   i64.store vo vread_ro offset=64
-  i64.store vo vr_shad_prot offset=72
-  i64.store vo vr_shad_unmap offset=80
   i64.store vo vr_srmap offset=104
   i64.store vo vr_eexist offset=112
   i64.store vo vr_srunmap offset=120
@@ -259,16 +248,6 @@ block 0 () {
             assert_eq!(read(48), 0, "{label}: zero-filled on remap");
             assert_eq!(read(56), 0, "{label}: vm_protect RO");
             assert_eq!(read(64), 0, "{label}: read RO page");
-            assert_eq!(
-                read(72),
-                errno::EINVAL,
-                "{label}: protect over ShadowArena -> -EINVAL"
-            );
-            assert_eq!(
-                read(80),
-                errno::EINVAL,
-                "{label}: unmap over ShadowArena -> -EINVAL"
-            );
             assert_eq!(read(104), 0, "{label}: SharedRegion.map");
             assert_eq!(
                 read(112),
@@ -488,7 +467,7 @@ block 0 () {
     );
     let (child_durable, _) = parse_durable(
         r#"
-memory 18 shadow 16384 32768
+memory 18
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -621,9 +600,9 @@ block 0 () {
     // 1) Spawning non-durable child -> -ENOEXEC
     // 2) Spawning durable child WITHOUT FreezeAuthority -> -EPERM
     // 3) Spawning durable child WITH FreezeAuthority -> admitted, child attest.freeze_exposed == 1
-    let mut dur_parent_raw = parse(
+    let mut dur_parent = parse(
         r#"
-memory 18 shadow 32768 65536
+memory 18
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -672,12 +651,10 @@ block 2 (vd64 = 0.vd64) {
 }
 "#,
     );
-    push_str(&mut dur_parent_raw, 28672, b"inst");
-    push_str(&mut dur_parent_raw, 28688, b"plain");
-    push_str(&mut dur_parent_raw, 28704, b"durable");
-    push_str(&mut dur_parent_raw, 28720, b"budget");
-    let dur_parent =
-        transform_module_assume_confined(&dur_parent_raw).expect("instrument dur_parent");
+    push_str(&mut dur_parent, 28672, b"inst");
+    push_str(&mut dur_parent, 28688, b"plain");
+    push_str(&mut dur_parent, 28704, b"durable");
+    push_str(&mut dur_parent, 28720, b"budget");
 
     // Case A: durable parent WITHOUT FreezeAuthority -> plain = -ENOEXEC, durable = -EPERM
     run_all_engines(
@@ -685,6 +662,7 @@ block 2 (vd64 = 0.vd64) {
         &[],
         |mode, clif| RunConfig {
             mode,
+            durable_run: Some(true),
             initial_grants: vec![
                 InitialGrant {
                     name: "inst".into(),
@@ -692,7 +670,7 @@ block 2 (vd64 = 0.vd64) {
                 },
                 InitialGrant {
                     name: "plain".into(),
-                    kind: GrantKind::Module(compile_for(&child_plain, clif)),
+                    kind: GrantKind::NonDurableModule(compile_for(&child_plain, clif)),
                 },
                 InitialGrant {
                     name: "durable".into(),
@@ -725,6 +703,7 @@ block 2 (vd64 = 0.vd64) {
         &[],
         |mode, clif| RunConfig {
             mode,
+            durable_run: Some(true),
             initial_grants: vec![
                 InitialGrant {
                     name: "inst".into(),
@@ -736,7 +715,7 @@ block 2 (vd64 = 0.vd64) {
                 },
                 InitialGrant {
                     name: "plain".into(),
-                    kind: GrantKind::Module(compile_for(&child_plain, clif)),
+                    kind: GrantKind::NonDurableModule(compile_for(&child_plain, clif)),
                 },
                 InitialGrant {
                     name: "durable".into(),
@@ -914,9 +893,9 @@ fn durable_shared_region_live_realias_cross_engine_thaw_and_r4_closure() {
     // 3. After thaw, writes 0x2222 (8738) at win_a and reads from win_b (proving live aliasing
     //    via `map_region`, NOT independent page copies!), and re-resolves "freeze" to verify
     //    restored `FreezeAuthority` handle (+100 bonus -> 8838).
-    let mut raw = parse(
+    let mut dur = parse(
         r#"
-memory 18 shadow 32768 65536
+memory 18
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -961,10 +940,9 @@ block 0 () {
 }
 "#,
     );
-    push_str(&mut raw, 28672, b"memory");
-    push_str(&mut raw, 28688, b"trig");
-    push_str(&mut raw, 28704, b"freeze");
-    let dur = transform_module_assume_confined(&raw).expect("instrument durable shared region");
+    push_str(&mut dur, 28672, b"memory");
+    push_str(&mut dur, 28688, b"trig");
+    push_str(&mut dur, 28704, b"freeze");
     temen_verify::verify_module(&dur).expect("verify durable");
     let digest = module_digest(&dur);
 
@@ -2355,9 +2333,9 @@ block 0 () {
     );
 
     // Part 4: Cross-engine durable freeze/thaw preserves both `sealed_write` and RO handle attenuation.
-    let dur_src = parse(
+    let dur = parse(
         r#"
-memory 20 shadow 49152 65536
+memory 20
 type 0 () -> (i64)
 type 1 interface { checkpoint: 0 }
 import 0 interface "host_snap" 1
@@ -2409,8 +2387,6 @@ block 0 () {
 }
 "#,
     );
-    let dur = transform_module_assume_confined(&dur_src).expect("durable transform");
-    temen_verify::verify_module(&dur).expect("verify durable");
     let digest = module_digest(&dur);
     let make_freeze_cfg = |mode: RunMode| {
         let cap = FreezeOnCallCap::new(true);

@@ -197,7 +197,7 @@ mod op {
     // 0xEA reserved: retired `gc.roots` (#3188); decodes as `BadOpcode`.
     pub const VCPU_TLS_GET: u8 = 0xEB; // §12 per-vCPU TLS register: () -> i64
     pub const VCPU_TLS_SET: u8 = 0xEC; // §12 per-vCPU TLS register: val -> ()
-    pub const DURABLE_SHADOW_BASE: u8 = 0xED; // durable-internal: () -> i64 (current ctx shadow base)
+                                       // 0xED reserved: retired `durable.shadow_base` (#3319); decodes as `BadOpcode`.
     pub const SETJMP: u8 = 0xEE; // <setjmp.h>: buf -> i32 (0, or the longjmp value on re-entry)
     pub const LONGJMP: u8 = 0xEF; // <setjmp.h>: buf, val -> () (noreturn)
 
@@ -550,27 +550,16 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
         VERSION,
         0,
     );
-    // Memory descriptor: presence flag, then `size_log2`, then the shadow-arena flag and (if set)
-    // its `[base, end)` as two ulebs (v11: the arena is module-declared, INVARIANTS.md #16). Flag `2`
-    // adds the region stride as a third uleb (#1872); `1` is the default stride, so a module that
-    // keeps it encodes as before.
+    // Memory descriptor: presence flag, then `size_log2`, then a reserved `0` flags byte (the
+    // retired shadow-arena flags `1`/`2` now fail closed in `decode_impl` with `BadMemoryFlag`,
+    // `#3319`). Keeping the `0` flags byte preserves wire compatibility with all un-instrumented
+    // `.temen` / `.temeno` modules.
     match &m.memory {
         None => out.push(0),
         Some(mem) => {
             out.push(1);
             out.push(mem.size_log2);
-            match mem.shadow {
-                None => out.push(0),
-                Some(a) => {
-                    let default = a.stride == temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE;
-                    out.push(if default { 1 } else { 2 });
-                    write_uleb(&mut out, a.base);
-                    write_uleb(&mut out, a.end);
-                    if !default {
-                        write_uleb(&mut out, a.stride);
-                    }
-                }
-            }
+            out.push(0);
         }
     }
     // Data segments (§3a / D40): count, then each `readonly` flag, `offset`, and length-prefixed
@@ -1034,7 +1023,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool) {
             write_uleb(out, *ty as u64);
         }
         Inst::VcpuTlsGet => out.push(op::VCPU_TLS_GET),
-        Inst::DurableShadowBase => out.push(op::DURABLE_SHADOW_BASE),
         Inst::VcpuTlsSet { val } => {
             out.push(op::VCPU_TLS_SET);
             write_uleb(out, *val as u64);
@@ -2137,23 +2125,11 @@ fn decode_impl(bytes: &[u8], allow_object: bool) -> Result<Module, DecodeError> 
         0 => None,
         1 => {
             let size_log2 = c.byte()?;
-            let shadow = match c.byte()? {
-                0 => None,
-                1 => Some(temen_ir::durable_abi::ShadowArena::new(
-                    c.uleb()?,
-                    c.uleb()?,
-                )),
-                2 => {
-                    let (base, end, stride) = (c.uleb()?, c.uleb()?, c.uleb()?);
-                    // One encoding per arena: the default stride is flag `1`'s.
-                    if stride == temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE {
-                        return Err(DecodeError::BadMemoryFlag(2));
-                    }
-                    Some(temen_ir::durable_abi::ShadowArena { base, end, stride })
-                }
+            match c.byte()? {
+                0 => {}
                 other => return Err(DecodeError::BadMemoryFlag(other)),
-            };
-            Some(Memory { size_log2, shadow })
+            }
+            Some(Memory { size_log2 })
         }
         other => return Err(DecodeError::BadMemoryFlag(other)),
     };
@@ -2739,7 +2715,6 @@ fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
         // travel as `call.cap CAP_SELF op N` (decoded by the `CAP_CALL` arm).
         op::VCPU_TLS_GET => Inst::VcpuTlsGet,
         op::VCPU_TLS_SET => Inst::VcpuTlsSet { val: c.idx()? },
-        op::DURABLE_SHADOW_BASE => Inst::DurableShadowBase,
 
         op::CONST_F32 => Inst::ConstF32(c.u32_le()?),
         op::CONST_F64 => Inst::ConstF64(c.u64_le()?),
@@ -3220,20 +3195,14 @@ mod window_peek_tests {
     #[test]
     fn the_peek_reads_the_window_the_encoder_wrote() {
         for size_log2 in [0, 16, 25, 40] {
-            let m = with_window(Some(Memory {
-                size_log2,
-                shadow: Some(temen_ir::durable_abi::ShadowArena::new(64, 128)),
-            }));
+            let m = with_window(Some(Memory { size_log2 }));
             assert_eq!(module_window_log2(&encode_module(&m)), Some(size_log2));
         }
     }
 
     #[test]
     fn the_peek_answers_only_for_a_runnable_module_with_a_window() {
-        let windowed = with_window(Some(Memory {
-            size_log2: 20,
-            shadow: None,
-        }));
+        let windowed = with_window(Some(Memory { size_log2: 20 }));
         assert_eq!(module_window_log2(&encode_module(&with_window(None))), None);
         assert_eq!(
             module_window_log2(&encode_unit(&windowed)),
@@ -3256,10 +3225,7 @@ mod object_tests {
     /// kinds, a data export, and a function body carrying every link-form instruction.
     fn unit() -> Module {
         Module {
-            memory: Some(Memory {
-                size_log2: 16,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 16 }),
             data: vec![Data {
                 offset: 0,
                 readonly: false,
@@ -3357,86 +3323,22 @@ mod object_tests {
         assert_eq!(decode_unit(&bytes).expect("decode_unit"), m);
     }
 
-    /// v11: the memory descriptor carries the module-declared shadow arena, and both its presence
-    /// and its absence survive a round trip (INVARIANTS.md #16 — the declaration is the placement).
+    /// #3319: retired shadow-arena memory flags (`1` and `2`) fail closed with `BadMemoryFlag`.
     #[test]
-    fn memory_shadow_arena_roundtrips() {
-        use temen_ir::durable_abi::ShadowArena;
-        let base = Module {
-            data_ptrs: Vec::new(),
-            data_funcrefs: Vec::new(),
-            data_funcref_slots: Vec::new(),
-            tls: Vec::new(),
-            types: vec![],
-            funcs: vec![],
-            memory: None,
-            data: vec![],
-            imports: vec![],
-            exports: vec![],
-            data_exports: vec![],
-            impl_exports: vec![],
-            debug_info: None,
-        };
-        for shadow in [
-            None,
-            Some(ShadowArena::new(16448, 65536)),
-            Some(ShadowArena::new(0x74000, 0x80000)),
-            Some(ShadowArena {
-                base: 0x10000,
-                end: 0x30000,
-                stride: 1 << 15,
-            }),
-        ] {
-            let m = Module {
-                memory: Some(Memory {
-                    size_log2: 20,
-                    shadow,
-                }),
-                ..base.clone()
-            };
-            assert_eq!(decode_module(&encode_module(&m)).expect("decode"), m);
-        }
-    }
-
-    /// #1872: an arena of default-stride regions keeps the pre-stride encoding (flag `1`), so
-    /// existing artifacts decode unchanged, and flag `2` naming the default stride is refused.
-    #[test]
-    fn a_default_stride_arena_has_one_encoding() {
-        use temen_ir::durable_abi::{ShadowArena, DEFAULT_SHADOW_STRIDE};
-        let (base, end) = (0x10000u64, 0x30000u64);
+    fn retired_shadow_memory_flags_fail_closed() {
         let m = Module {
-            data_ptrs: Vec::new(),
-            data_funcrefs: Vec::new(),
-            data_funcref_slots: Vec::new(),
-            tls: Vec::new(),
-            types: vec![],
-            funcs: vec![],
-            memory: Some(Memory {
-                size_log2: 20,
-                shadow: Some(ShadowArena::new(base, end)),
-            }),
-            data: vec![],
-            imports: vec![],
-            exports: vec![],
-            data_exports: vec![],
-            impl_exports: vec![],
-            debug_info: None,
+            memory: Some(Memory { size_log2: 20 }),
+            ..Module::default()
         };
         let plain = encode_module(&m);
-        // The arena is `flag, uleb(base), uleb(end)`: find it, then forge flag 2 + the default stride.
-        let mut arena = vec![1u8];
-        write_uleb(&mut arena, base);
-        write_uleb(&mut arena, end);
-        let at = plain
-            .windows(arena.len())
-            .position(|w| w == arena.as_slice())
-            .expect("arena bytes");
-        let mut forged = plain.clone();
-        forged[at] = 2;
-        let mut stride = Vec::new();
-        write_uleb(&mut stride, DEFAULT_SHADOW_STRIDE);
-        forged.splice(at + arena.len()..at + arena.len(), stride);
-        assert_eq!(decode_module(&forged), Err(DecodeError::BadMemoryFlag(2)));
+        for flag in [1u8, 2u8] {
+            let mut forged = plain.clone();
+            forged[18] = flag;
+            assert_eq!(
+                decode_module(&forged),
+                Err(DecodeError::BadMemoryFlag(flag))
+            );
+        }
     }
 
     #[test]
@@ -3756,10 +3658,7 @@ mod debug_tests {
     #[test]
     fn identity_is_the_stripped_module_encoding() {
         let mut m = module(Some(sample_debug()));
-        m.memory = Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        });
+        m.memory = Some(Memory { size_log2: 16 });
         m.data = vec![Data {
             offset: 8,
             readonly: true,

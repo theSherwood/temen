@@ -56,9 +56,7 @@ wat = "1"
 temen-run = { path = "../temen-run" }
 # The optimizer, for `setjmp_repro.rs`: a checkpoint's liveness must survive optimization (#2877).
 temen-opt.workspace = true
-# The freeze/thaw transform, for the cross-backend durable differential (`durable_jit.rs`).
-temen-durable = { path = "../temen-durable" }
-# The §12 v56 runtime snapshot codec, exercised across backends by `durable_jit.rs`.
+# The §12 runtime snapshot codec, exercised across backends by `durable_jit.rs`.
 temen-snapshot = { path = "../temen-snapshot" }
 # The POSIX personality (libc as host caps): its `Posix::new_runtime` drives `cap_abi.rs` and
 # C-frontend ↔ personality integration tests on `temen-runtime`.

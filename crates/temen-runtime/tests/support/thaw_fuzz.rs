@@ -12,8 +12,6 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use temen_durable::transform_module_assume_confined;
-use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{Data, Module};
 use temen_kernel::{CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits};
 use temen_runtime::{
@@ -79,17 +77,15 @@ struct SeedCorpus {
 fn parse_durable(src: &str) -> (Module, [u8; 32]) {
     let raw = temen_text::parse_module(src).expect("parse seed module");
     temen_verify::verify_module(&raw).expect("verify seed module");
-    let inst = transform_module_assume_confined(&raw).expect("transform seed module");
-    temen_verify::verify_module(&inst).expect("verify transformed seed module");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let digest = module_digest(&raw);
+    (raw, digest)
 }
 
 fn build_seed_corpus() -> SeedCorpus {
     // 1. Fiber + pipe + region + budget seed.
     let (fiber_mod, fiber_digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vf = ref.func 1
@@ -155,7 +151,7 @@ block 0 (a0: i64, a1: i64) {
     // 2. Parked ServeHandler seed (#3034 Slice 3: handler parks via freeze-triggering host cap).
     let (serve_mod, serve_digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 type 0 func (i64) -> (i64)
 type 1 interface { bump: 0 }
 export 0 interface "counter" 1 { bump: 1 }
@@ -246,7 +242,7 @@ block 0 (x: i64) {
     let unit_off = 17200u64;
     let (mut jit_mod, _) = parse_durable(&format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 func () -> (i64) {{
 block 0 () {{
   vh0 = i32.const 0
@@ -401,12 +397,22 @@ fn mutate_artifact(art: &mut RuntimeArtifact, ops: &[u8]) {
     match kind {
         0 => art.reserved_log2 = (ops.get(1).copied().unwrap_or(56)) % 64,
         1 => art.mapped_bytes = art.mapped_bytes.wrapping_add(v << 12),
-        2 => art.root_sp = art.root_sp.wrapping_add((v as i8 as i64 * 8) as u64),
+        2 => {
+            if let Some(cf) = art.context_frames.first_mut() {
+                if let Some(f) = cf.frames.first_mut() {
+                    match v % 3 {
+                        0 => f.func = f.func.wrapping_add(v as u32),
+                        1 => f.block = f.block.wrapping_add(v as u32),
+                        _ => f.inst = f.inst.wrapping_add(v as u32),
+                    }
+                }
+            }
+        }
         3 => {
-            art.shadow = if v & 1 == 0 {
-                None
-            } else {
-                Some(ShadowArena::new(0, 4096))
+            if v & 1 == 0 {
+                art.context_frames.clear();
+            } else if let Some(cf) = art.context_frames.first_mut() {
+                cf.frames.clear();
             }
         }
         4 => {
@@ -420,21 +426,17 @@ fn mutate_artifact(art: &mut RuntimeArtifact, ops: &[u8]) {
         }
         5 => {
             if let Some(f) = art.fibers.first_mut() {
-                match v % 5 {
+                match v % 3 {
                     0 => f.slot = u32::MAX,
-                    1 => f.durable_slot = (v as u32) % 8,
-                    2 => f.entry_func = (v as u32) % 16,
-                    3 => f.sp = f.sp.wrapping_add(v * 64),
+                    1 => f.entry_func = (v as u32) % 16,
                     _ => f.consumed = !f.consumed,
                 }
             }
         }
         6 => {
             if let Some(h) = art.serve_handlers.first_mut() {
-                match v % 4 {
+                match v % 2 {
                     0 => h.func_idx = (v as u32) % 16,
-                    1 => h.durable_slot = (v as u32) % 8,
-                    2 => h.sp = h.sp.wrapping_add(v * 64),
                     _ => h.ticket = v,
                 }
             }
@@ -481,14 +483,11 @@ fn mutate_artifact(art: &mut RuntimeArtifact, ops: &[u8]) {
                 entry_func: (v as u32) % 8,
                 arg: 0,
                 arg1: 0,
-                durable_slot: ((v as u32) % 6) + 1,
-                sp: art.root_sp,
                 tls: 0,
                 completed: None,
             });
         }
         12 => {
-            // Tamper a shadow-page byte directly if any shadow page is present.
             for pg in &mut art.pages {
                 if let PageSnapState::ReadWrite(Some(ref mut bytes)) = pg.state {
                     if bytes.len() >= 16 {

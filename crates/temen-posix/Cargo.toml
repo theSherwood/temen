@@ -21,5 +21,4 @@ temen-encode = { path = "../temen-encode" }
 [dev-dependencies]
 temen-text = { path = "../temen-text" }
 temen-verify = { path = "../temen-verify" }
-temen-durable = { path = "../temen-durable" }
 temen-runtime = { path = "../temen-runtime" }

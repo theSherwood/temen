@@ -44,10 +44,8 @@ pub use debug::{
     SchedTraceEvent, ScheduledWrite,
 };
 pub use driver::{
-    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld,
-    DurableFreezeHarvest, HarvestedDetached, HarvestedFiber, HarvestedThread, PowerboxSlotKind,
-    PowerboxSummary, PumpStep, RunOutput, ThawDetachedSeed, ThawFiberSeed, ThawSeed,
-    ThawThreadSeed, TrapFrameLoc,
+    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PowerboxSlotKind,
+    PowerboxSummary, PumpStep, RunOutput, TrapFrameLoc,
 };
 pub use durable::{module_digest, thaw, thaw_artifact, thaw_with_args, BackedMapping};
 pub use jit::{
@@ -101,40 +99,12 @@ pub enum Engine {
 }
 
 impl Engine {
-    /// Declared durable [`temen_ir::durable_abi::ShadowArena`] of this compiled module, if any.
-    pub fn shadow(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
-        match self {
-            Engine::Bytecode(c) => c.shadow,
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(c) => c.shadow,
-        }
-    }
-
-    /// True if this compiled module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
-    pub fn is_durable_instrumented(&self) -> bool {
-        match self {
-            Engine::Bytecode(c) => c.durable_instrumented,
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(c) => c.durable_instrumented,
-        }
-    }
-
     /// Underlying verified IR module if retained on this compiled engine.
     pub(crate) fn source_module(&self) -> Option<&temen_ir::Module> {
         match self {
             Engine::Bytecode(c) => c.source_module.as_deref(),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.source_module.as_deref(),
-        }
-    }
-
-    /// Durable tainted function signatures of this compiled module (used by the §22 durable
-    /// install fence). Empty for non-durable modules.
-    pub fn tainted_sigs(&self) -> &[temen_ir::FuncType] {
-        match self {
-            Engine::Bytecode(c) => &c.tainted_sigs,
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(c) => &c.tainted_sigs,
         }
     }
 
@@ -155,15 +125,6 @@ impl Engine {
         match self {
             Engine::Bytecode(_) => None,
             Engine::Cranelift(c) => c.register_with_gdb(),
-        }
-    }
-
-    /// Remapped entry function index when auto-instrumented via `TransformOpts::fork` (`t.body[0]`).
-    pub fn fork_entry(&self) -> Option<u32> {
-        match self {
-            Engine::Bytecode(_) => None,
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            Engine::Cranelift(c) => c.fork_entry,
         }
     }
 
@@ -210,7 +171,7 @@ impl Engine {
                 if let Some(cc) = cache {
                     cc.get_or_compile_cranelift_paged(target_mod, c.bound_mode)
                 } else {
-                    compile_cranelift_with_opts(target_mod, c.bound_mode, true, None)
+                    compile_cranelift_with_opts(target_mod, c.bound_mode, true)
                 }
             }
         }
@@ -238,7 +199,7 @@ pub enum ExecImageSource {
     /// Pre-compiled [`Engine`] supplied directly by the personality / embedder.
     Compiled(Engine),
     /// Host-registered IR [`Module`] compiled on demand into the runtime's [`CodeCache`] (matching
-    /// the calling domain's backend flavor and `fork_transform`, without requiring `ModuleLoader`).
+    /// the calling domain's backend flavor, without requiring `ModuleLoader`).
     Module(Arc<Module>),
 }
 
@@ -638,10 +599,6 @@ pub struct RunConfig {
     /// Optional shared [`CodeCache`] deduplicating module compilations across runs, `execve`,
     /// `ModuleLoader`, and §14 child spawns (inherited by all descendant domains in the runtime).
     pub code_cache: Option<Arc<CodeCache>>,
-    /// Optional `TransformOpts::fork` auto-instrumentor for Cranelift `ModuleLoader` / `execve`
-    /// compilations (supplied by personalities such as `temen-posix` so `temen-runtime` remains
-    /// OS-neutral while runtime-compiled fork callers work natively on Cranelift).
-    pub fork_transform: Option<ForkTransformFn>,
     /// Optional browser wasm-JIT emitter for §22 guest-JIT units (`PumpStep::JitInvoke`).
     pub jit_wasm_emitter: Option<JitWasmEmitter>,
     /// Minimum shared dispatch-table size (`log2`, `0` = default) for browser B2 tier-up.
@@ -681,15 +638,11 @@ pub struct RunConfig {
     /// Optional pre-populated §22 Guest-JIT tables (e.g. restored from a durable snapshot via
     /// `Host` bridge), reconstructed via [`DomainJitState::restore_from_snapshot`].
     pub initial_jit_tables: Vec<temen_snapshot::runtime::JitTableSnap>,
-    /// Optional pre-thawed domain residue (fibers, threads, child generations, detached children)
-    /// injected before root entry (`#3235`).
-    pub initial_thaw: Option<ThawSeed>,
     /// Optional domain end-notification post (`#1936`) restored for a thawed detached child.
     pub initial_end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)>,
     /// Explicitly emptied capability grant names (`GRANT_EMPTY`, `#2219`) preserved across thaw.
     pub empty_grants: Vec<String>,
-    /// Explicit durable-run override (`Some(false)` = non-durable run even if the module is
-    /// durable-instrumented, `#2164`; `None` = infer from `engine.is_durable_instrumented()`).
+    /// Explicit durable-run override (`Some(false)` = non-durable run, `#2164`).
     pub durable_run: Option<bool>,
     /// Optional embedder factory for guest-minted §13 `SharedRegion` backings
     /// (`AddressSpace.create_region`, `#2306`). When set, its `Err(errno)` (e.g. `-EMFILE` on
@@ -743,11 +696,6 @@ pub enum HeldCallOutcome {
     Failed(i64),
 }
 
-/// Optional personality hook that instruments an un-instrumented `Module` for Cranelift `fork()`
-/// (`temen_durable::TransformOpts::fork`), returning `Some((transformed_module, entry_func))` or
-/// `None` if the module needs no fork instrumentation.
-pub type ForkTransformFn = Arc<dyn Fn(&Module) -> Option<(Module, u32)> + Send + Sync>;
-
 impl Default for RunConfig {
     fn default() -> RunConfig {
         RunConfig {
@@ -775,7 +723,6 @@ impl Default for RunConfig {
             external_wake: false,
             module_digest: None,
             code_cache: None,
-            fork_transform: None,
             jit_wasm_emitter: None,
             jit_table_log2: 0,
             declared_caps: None,
@@ -791,7 +738,6 @@ impl Default for RunConfig {
             max_mappings: None,
             initial_svc_requests: Vec::new(),
             initial_jit_tables: Vec::new(),
-            initial_thaw: None,
             initial_end_post: None,
             empty_grants: Vec::new(),
             durable_run: None,
@@ -822,15 +768,14 @@ impl RunConfig {
         self
     }
 
-    /// Grant §22 Guest-JIT with strict durable instrumentation (`temen_durable::transform_module`).
+    /// Grant §22 Guest-JIT allowing freeze/thaw of verified guest-JIT units (`JitDurableMode::Strict`).
     pub fn with_jit_durable(self, table_log2: u8) -> Self {
         self.with_jit_config(
             JitGrantConfig::new(table_log2).with_durable_mode(JitDurableMode::Strict),
         )
     }
 
-    /// Grant §22 Guest-JIT with cooperating-toolchain durable instrumentation
-    /// (`temen_durable::transform_module_assume_confined`).
+    /// Grant §22 Guest-JIT allowing freeze/thaw (`JitDurableMode::AssumeConfined`).
     pub fn with_jit_durable_confined(self, table_log2: u8) -> Self {
         self.with_jit_config(
             JitGrantConfig::new(table_log2).with_durable_mode(JitDurableMode::AssumeConfined),
@@ -863,10 +808,7 @@ impl std::error::Error for BuildError {}
 /// Verify `module` and compile it to `Engine::Bytecode`.
 pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let mut code = compile_module(module).map_err(BuildError::Compile)?;
-    if module.memory.and_then(|mc| mc.shadow).is_some() {
-        code.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
-    }
+    let code = compile_module(module).map_err(BuildError::Compile)?;
     Ok(Engine::Bytecode(Arc::new(code)))
 }
 
@@ -883,19 +825,18 @@ pub fn compile_cranelift_with_mode(
     module: &Module,
     mode: temen_jit::kernel_engine::BoundMode,
 ) -> Result<Engine, BuildError> {
-    compile_cranelift_with_opts(module, mode, false, None)
+    compile_cranelift_with_opts(module, mode, false)
 }
 
-/// Verify `module` and compile it to `Engine::Cranelift` with explicit `BoundMode`, §2.2
-/// `demand_paged` inline access-table checks, and optional `TransformOpts::fork` `fork_entry`.
+/// Verify `module` and compile it to `Engine::Cranelift` with explicit `BoundMode` and §2.2
+/// `demand_paged` inline access-table checks.
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_cranelift_with_opts(
     module: &Module,
     mode: temen_jit::kernel_engine::BoundMode,
     demand_paged: bool,
-    fork_entry: Option<u32>,
 ) -> Result<Engine, BuildError> {
-    compile_cranelift_with_opts_cached(module, mode, demand_paged, fork_entry, None)
+    compile_cranelift_with_opts_cached(module, mode, demand_paged, None)
 }
 
 /// Like [`compile_cranelift_with_opts`], additionally consulting an on-disk [`temen_jit::CodeDir`]
@@ -905,21 +846,16 @@ pub fn compile_cranelift_with_opts_cached(
     module: &Module,
     mode: temen_jit::kernel_engine::BoundMode,
     demand_paged: bool,
-    fork_entry: Option<u32>,
     code_dir: Option<&temen_jit::CodeDir>,
 ) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let mut compiled = temen_jit::kernel_engine::compile_kernel_module_cached(
+    let compiled = temen_jit::kernel_engine::compile_kernel_module_cached(
         module,
         mode,
         demand_paged,
-        fork_entry,
         code_dir,
     )
     .map_err(BuildError::Cranelift)?;
-    if module.memory.and_then(|mc| mc.shadow).is_some() {
-        compiled.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
-    }
     Ok(Engine::Cranelift(Arc::new(compiled)))
 }
 
@@ -930,7 +866,6 @@ enum CodeFlavor {
     Cranelift {
         mode: u8,
         demand_paged: bool,
-        fork_auto: bool,
     },
 }
 
@@ -1117,17 +1052,8 @@ impl CodeCache {
             CodeFlavor::Cranelift {
                 mode: bound_mode_tag(mode),
                 demand_paged: false,
-                fork_auto: false,
             },
-            || {
-                compile_cranelift_with_opts_cached(
-                    module,
-                    mode,
-                    false,
-                    None,
-                    self.disk_dir.as_ref(),
-                )
-            },
+            || compile_cranelift_with_opts_cached(module, mode, false, self.disk_dir.as_ref()),
         )
     }
 
@@ -1143,44 +1069,8 @@ impl CodeCache {
             CodeFlavor::Cranelift {
                 mode: bound_mode_tag(mode),
                 demand_paged: true,
-                fork_auto: false,
             },
-            || compile_cranelift_with_opts_cached(module, mode, true, None, self.disk_dir.as_ref()),
-        )
-    }
-
-    /// Look up or compile `module` for `Engine::Cranelift`, applying `transform`
-    /// (`TransformOpts::fork`) when it returns `Some((transformed_module, entry_func))`.
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    pub fn get_or_compile_cranelift_fork(
-        &self,
-        module: &Module,
-        mode: temen_jit::kernel_engine::BoundMode,
-        transform: &ForkTransformFn,
-    ) -> Result<Engine, BuildError> {
-        self.get_or_compile(
-            module,
-            CodeFlavor::Cranelift {
-                mode: bound_mode_tag(mode),
-                demand_paged: false,
-                fork_auto: true,
-            },
-            || match transform(module) {
-                Some((inst, entry)) => compile_cranelift_with_opts_cached(
-                    &inst,
-                    mode,
-                    false,
-                    Some(entry),
-                    self.disk_dir.as_ref(),
-                ),
-                None => compile_cranelift_with_opts_cached(
-                    module,
-                    mode,
-                    false,
-                    None,
-                    self.disk_dir.as_ref(),
-                ),
-            },
+            || compile_cranelift_with_opts_cached(module, mode, true, self.disk_dir.as_ref()),
         )
     }
 

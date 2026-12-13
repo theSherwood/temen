@@ -654,7 +654,6 @@ fn check_inst(
             w(*val, V::I64)?;
             vec![]
         }
-        Inst::DurableShadowBase => vec![V::I64],
 
         // ----- setjmp/longjmp: touch the guest jmp_buf, so they need a window -----
         Inst::SetJmp { buf } => {

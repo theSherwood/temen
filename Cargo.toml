@@ -5,7 +5,6 @@ members = [
     "crates/temen-mask",
     "crates/temen-mem",
     "crates/temen-text",
-    "crates/temen-durable",
     "crates/temen-encode",
     "crates/temen-verify",
     "crates/temen-opt",
@@ -51,7 +50,6 @@ temen-ir = { path = "crates/temen-ir" }
 temen-mask = { path = "crates/temen-mask" }
 temen-mem = { path = "crates/temen-mem" }
 temen-text = { path = "crates/temen-text" }
-temen-durable = { path = "crates/temen-durable" }
 temen-encode = { path = "crates/temen-encode" }
 temen-verify = { path = "crates/temen-verify" }
 # `default-features = false` here so dependents opt into `libm-floats` explicitly (the in-temen build

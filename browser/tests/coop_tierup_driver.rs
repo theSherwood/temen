@@ -2649,15 +2649,7 @@ block 0 (v0: i64) {
     temen_verify::verify_module(&unit).expect("verify futex unit");
     let blob = temen_encode::encode_module(&unit);
     assert!(
-        temen_runtime::validate_and_link_unit(
-            &blob,
-            Some(16),
-            &[],
-            false,
-            temen_runtime::JitDurableMode::Disabled,
-            &[],
-        )
-        .is_ok(),
+        temen_runtime::validate_and_link_unit(&blob, Some(16), &[]).is_ok(),
         "the gate admits a futex unit"
     );
     let m = temen_text::parse_module(&coop_jit_guest_text_with(&blob, "")).expect("parse");

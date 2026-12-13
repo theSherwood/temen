@@ -530,7 +530,7 @@ pub(crate) struct CoopSpawn {
     /// True for §14 `spawn` (eligible for `TierUpConfig::modules` as well as `leaf`).
     pub is_child_spawn: bool,
     /// Present when queuing a sibling thread (e.g. thawed bytecode thread) rather than a domain root.
-    pub thread_info: Option<(ContextId, u16, Option<u32>)>,
+    pub thread_info: Option<(ContextId, u16)>,
 }
 
 /// Wait-predicate target registered with [`Runtime`] so `still_waiting(key)` prevents lost wakes
@@ -709,7 +709,6 @@ pub struct Runtime {
     child_window_contexts: AtomicU32,
     region_factory: std::sync::OnceLock<crate::RegionFactory>,
     code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
-    fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
     jit_wasm_emitter: std::sync::OnceLock<crate::JitWasmEmitter>,
     declared_caps: std::sync::OnceLock<Arc<crate::DeclaredCapHub>>,
     parallel_platform: std::sync::OnceLock<crate::ParallelPlatform>,
@@ -840,7 +839,6 @@ impl Runtime {
             child_window_contexts: AtomicU32::new(1),
             region_factory: std::sync::OnceLock::new(),
             code_cache: std::sync::OnceLock::new(),
-            fork_transform: std::sync::OnceLock::new(),
             jit_wasm_emitter: std::sync::OnceLock::new(),
             declared_caps: std::sync::OnceLock::new(),
             parallel_platform: std::sync::OnceLock::new(),
@@ -1027,15 +1025,6 @@ impl Runtime {
     pub(crate) fn code_cache(&self) -> &Arc<crate::CodeCache> {
         self.code_cache
             .get_or_init(|| Arc::new(crate::CodeCache::new()))
-    }
-
-    pub(crate) fn set_fork_transform(&self, f: crate::ForkTransformFn) {
-        let _ = self.fork_transform.set(f);
-    }
-
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    pub(crate) fn fork_transform(&self) -> Option<&crate::ForkTransformFn> {
-        self.fork_transform.get()
     }
 
     pub(crate) fn set_jit_wasm_emitter(&self, f: crate::JitWasmEmitter) {
@@ -2202,12 +2191,11 @@ impl Engine {
         }
     }
 
-    /// Default entry function when spawned as a §14 child: `"_start"`, else `"main"`, else
-    /// `fork_entry()` (when `TransformOpts::fork` placed a barrier at func 0), else `0`.
+    /// Default entry function when spawned as a §14 child (`0`).
     pub fn child_entry_func(&self) -> u32 {
-        // #2219: §14 child images and POSIX exec/pspawn images always enter at function 0
-        // (or `fork_entry` when fork-instrumented), never a non-zero `"main"` / `"_start"` export.
-        self.fork_entry().unwrap_or(0)
+        // #2219: §14 child images and POSIX exec/pspawn images always enter at function 0,
+        // never a non-zero `"main"` / `"_start"` export.
+        0
     }
 
     /// §2.2: true iff `impl_exports[export_idx]` is a pager export with exact interface
@@ -2311,23 +2299,13 @@ impl Engine {
         }
     }
 
-    /// Compile `module` using `self`'s backend flavor, honoring `runtime.fork_transform()` and
-    /// `runtime.code_cache()` (used by `ModuleLoader.from_bytes`, `execve`, and `pspawn`).
+    /// Compile `module` using `self`'s backend flavor, consulting `runtime.code_cache()`
+    /// (used by `ModuleLoader.from_bytes`, `execve`, and `pspawn`).
     pub(crate) fn compile_same_for_runtime(
         &self,
         module: &temen_ir::Module,
         runtime: &Runtime,
     ) -> Result<Engine, BuildError> {
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if let Engine::Cranelift(c) = self {
-            if let Some(tf) = runtime.fork_transform() {
-                return runtime.code_cache().get_or_compile_cranelift_fork(
-                    module,
-                    c.bound_mode,
-                    tf,
-                );
-            }
-        }
         self.compile_same_cached(module, Some(runtime.code_cache()))
     }
 }
@@ -3164,8 +3142,8 @@ fn deliver_cap_result_cold(
 ///
 /// Hot hits (`CapKind::Host`, non-strict fallthrough, bound host imports, and Cranelift
 /// `Jit.invoke`) resolve lock-free via [`CAP_FAST_CACHE`] and write ready replies directly into
-/// `out`. Cache misses, durable domains (`has_shadow_arena()`), `Stream.close`, and cold built-in
-/// ops tail-call [`dispatch_cap_call_slow`].
+/// `out`. Cache misses, `Stream.close`, and cold built-in ops tail-call
+/// [`dispatch_cap_call_slow`].
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn dispatch_cap_call(
@@ -3184,10 +3162,7 @@ pub(crate) fn dispatch_cap_call(
     parallel: bool,
     mem: Option<&dyn GuestMem>,
 ) -> DispatchOutcome {
-    if !world.has_external_powerbox
-        && !world.domain.has_shadow_arena()
-        && usize::from(nresults) <= out.len()
-    {
+    if !world.has_external_powerbox && usize::from(nresults) <= out.len() {
         let pb_id = world.powerbox.id();
         let cur_epoch = world.powerbox.epoch();
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -3312,8 +3287,6 @@ fn dispatch_cap_call_slow_inner(
         )));
     }
 
-    let allow_fast_cache = !world.domain.has_shadow_arena();
-
     // 3. Bound import call (`Inst::CallImport` / `Inst::CallSym`).
     if type_id == CAP_IMPORT_TYPE_ID {
         let import_idx = (op & 0xFFFF) as usize;
@@ -3371,7 +3344,7 @@ fn dispatch_cap_call_slow_inner(
                 mapped_op,
                 epoch,
             } => {
-                if allow_fast_cache && !(host_tid == cap_id::STREAM && mapped_op == 2) {
+                if !(host_tid == cap_id::STREAM && mapped_op == 2) {
                     cap_cache_put(CapCacheSlot {
                         pb_id: world.powerbox.id(),
                         epoch,
@@ -3522,7 +3495,7 @@ fn dispatch_cap_call_slow_inner(
             inner_handle,
             epoch,
         } => {
-            if allow_fast_cache && cacheable_type_id {
+            if cacheable_type_id {
                 cap_cache_put(CapCacheSlot {
                     pb_id: world.powerbox.id(),
                     epoch,
@@ -3583,7 +3556,7 @@ fn dispatch_cap_call_slow_inner(
                     Trap::CapFault,
                 )));
             }
-            if allow_fast_cache && cacheable_type_id {
+            if cacheable_type_id {
                 cap_cache_put(CapCacheSlot {
                     pb_id: world.powerbox.id(),
                     epoch,
@@ -3631,9 +3604,7 @@ fn dispatch_host_cap(
     res
 }
 
-/// Invoke `world.caps.call_ex` and detect host-initiated durable freeze transitions written via
-/// `GuestMem` during the host callback (`#2940`) without letting pre-existing guest writes spoof
-/// a freeze. Non-durable domains (`!has_shadow_arena()`) take a single predicted-not-taken branch.
+/// Invoke `world.caps.call_ex` and finish any host-side powerbox mutation results.
 #[inline]
 fn call_host_cap(
     world: &Arc<DomainWorld>,
@@ -3644,65 +3615,9 @@ fn call_host_cap(
     args: &[i64],
     mem: Option<&dyn GuestMem>,
 ) -> CapResult {
-    if world.domain.has_shadow_arena() {
-        return call_host_cap_durable(world, ctx, handle, type_id, op, args, mem);
-    }
     let res = world
         .caps
         .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
-    finish_host_cap_result(world, res)
-}
-
-#[cold]
-#[inline(never)]
-fn call_host_cap_durable(
-    world: &Arc<DomainWorld>,
-    ctx: ContextId,
-    handle: i32,
-    type_id: u32,
-    op: u32,
-    args: &[i64],
-    mem: Option<&dyn GuestMem>,
-) -> CapResult {
-    let pre = if let Some(shadow) = world.domain.shadow_arena() {
-        if !world.is_freeze_triggered() {
-            mem.map(|m| {
-                let state = crate::durable::read_freeze_state(m, shadow);
-                let quiesce = shadow
-                    .quiesce_flag()
-                    .and_then(|off| {
-                        let mut b = [0u8; 1];
-                        m.read_bytes(off, &mut b).ok().map(|()| b[0])
-                    })
-                    .unwrap_or(0);
-                (shadow, state, quiesce)
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let res = world
-        .caps
-        .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
-    if let (Some((shadow, pre_state, pre_quiesce)), Some(m)) = (pre, mem) {
-        let post_state = crate::durable::read_freeze_state(m, shadow);
-        if post_state != pre_state {
-            if post_state == temen_ir::durable_abi::STATE_UNWINDING {
-                world.latch_freeze_triggered();
-            } else if post_state == temen_ir::durable_abi::STATE_ARMED {
-                world.authorize_freeze();
-            }
-        } else if pre_quiesce == 0 {
-            if let Some(off) = shadow.quiesce_flag() {
-                let mut b = [0u8; 1];
-                if m.read_bytes(off, &mut b).is_ok() && b[0] != 0 {
-                    world.authorize_freeze();
-                }
-            }
-        }
-    }
     finish_host_cap_result(world, res)
 }
 
@@ -3789,8 +3704,7 @@ fn mint_shared_region_cap(
 /// powerbox args region packed at `temen_ir::module_args_base()` (`[argc, envc, strings...]`).
 /// Returns `-errno` on refusal; never returns on success.
 fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64]) -> CapResult {
-    let durable = world.is_durable_run(world.image().engine.is_durable_instrumented());
-    if kind != ContextKind::Root || durable {
+    if kind != ContextKind::Root || world.is_durable_run() {
         return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
     }
     let module_h = *args.first().unwrap_or(&-1) as i32;
@@ -4055,7 +3969,7 @@ fn dispatch_self(
             }
             let mut served = 0i64;
             loop {
-                if crate::durable::is_window_unwinding(world) {
+                if world.is_frame_freezing() {
                     return CapOutcome::Ready(vec![0]);
                 }
                 let handoff_n = world.serve.take_handoff_served();
@@ -4066,14 +3980,6 @@ fn dispatch_self(
                     Ok(Some(req)) => {
                         match run_serve_request(world, carrier_id, req, fuel, tls, parallel) {
                             Err(StartServeErr::Skipped) => continue,
-                            Err(StartServeErr::Outcome(CapOutcome::Ready(v))) => {
-                                return CapOutcome::Ready(if served > 0 {
-                                    vec![served]
-                                } else {
-                                    v
-                                });
-                            }
-                            Err(StartServeErr::Outcome(other)) => return other,
                             Ok(CapOutcome::Ready(ref v)) if v.as_slice() == [1] => {
                                 served += 1;
                             }
@@ -4551,18 +4457,15 @@ pub(crate) enum StartServeErr {
     /// Request had an unknown export/op or wrong argument arity and was answered `-EINVAL`
     /// immediately; does not increment the `svc.poll` / `svc.wait` served count.
     Skipped,
-    /// Immediate cap outcome (e.g. `-EAGAIN` on bounded durable shadow-slot exhaustion).
-    Outcome(CapOutcome),
 }
 
 /// Prepare a popped [`SvcRequest`] for execution inside `world` as `ContextKind::ServeHandler`:
-/// resolve its export op function, allocate its durable shadow slot, register its `ActiveServeReq`,
-/// and register its context. Returns `Err(StartServeErr)` if the request was immediately
-/// answered/failed.
+/// resolve its export op function, register its `ActiveServeReq`, and register its context.
+/// Returns `Err(StartServeErr)` if the request was immediately answered/failed.
 pub(crate) fn start_serve_request(
     world: &Arc<DomainWorld>,
     req: SvcRequest,
-) -> Result<(SvcRequest, u32, ContextId, Option<u32>), StartServeErr> {
+) -> Result<(SvcRequest, u32, ContextId), StartServeErr> {
     let eng = world.engine();
     let func_idx = eng
         .impl_exports()
@@ -4587,18 +4490,6 @@ pub(crate) fn start_serve_request(
         return Err(StartServeErr::Skipped);
     }
 
-    // #2804: uniform durable shadow-slot allocation for `ServeHandler` (returns `-EAGAIN` on
-    // bounded `ShadowArena` exhaustion).
-    let durable_slot = match world.alloc_and_init_shadow_slot() {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(sink_id) = req.page_sink_id {
-                let _ = world.take_page_sink(sink_id);
-            }
-            world.serve.complete(&world.waits, &req, SvcReply::Err(e));
-            return Err(StartServeErr::Outcome(CapOutcome::Ready(vec![e])));
-        }
-    };
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
     world
         .active_serve_reqs
@@ -4613,8 +4504,8 @@ pub(crate) fn start_serve_request(
                 replied: false,
             },
         );
-    let handler_ctx = world.domain.register_context(ctx_kind, durable_slot);
-    Ok((req, func_idx, handler_ctx, durable_slot))
+    let handler_ctx = world.domain.register_context(ctx_kind);
+    Ok((req, func_idx, handler_ctx))
 }
 
 /// Complete a [`ServeHandler`] started by [`start_serve_request`] and deliver its [`SvcReply`] back
@@ -4624,8 +4515,6 @@ pub(crate) fn finish_serve_request(
     req: &SvcRequest,
     func_idx: u32,
     handler_ctx: ContextId,
-    durable_slot: Option<u32>,
-    tls: i64,
     outcome: InlineOutcome,
 ) -> CapOutcome {
     let already_replied = world
@@ -4634,12 +4523,9 @@ pub(crate) fn finish_serve_request(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&req.call_id)
         .is_some_and(|r| r.replied);
-    if crate::durable::is_window_unwinding(world) {
+    if world.is_frame_freezing() {
         if let Some(sink_id) = req.page_sink_id {
             let _ = world.take_page_sink(sink_id);
-        }
-        if let Some(slot) = durable_slot {
-            world.record_unwound_serve_handler(req.call_id.0, func_idx, tls, slot);
         }
         return CapOutcome::Ready(vec![0]);
     }
@@ -4707,29 +4593,16 @@ fn run_serve_request(
     tls: &mut i64,
     parallel: bool,
 ) -> Result<CapOutcome, StartServeErr> {
-    let (req, func_idx, handler_ctx, durable_slot) = start_serve_request(world, req)?;
+    let (req, func_idx, handler_ctx) = start_serve_request(world, req)?;
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
     let outcome = run_inline_func(
-        world,
-        world,
-        func_idx,
-        &req.args,
-        fuel,
-        tls,
-        carrier_id,
-        parallel,
-        None,
-        ctx_kind,
-        durable_slot,
-        false,
+        world, world, func_idx, &req.args, fuel, tls, carrier_id, parallel, None, ctx_kind, false,
     );
     Ok(finish_serve_request(
         world,
         &req,
         func_idx,
         handler_ctx,
-        durable_slot,
-        *tls,
         outcome,
     ))
 }
@@ -4800,7 +4673,7 @@ where
 {
     if !caller_world.runtime.handoff()
         || target_world.domain.id == caller_world.domain.id
-        || target_world.domain.has_shadow_arena()
+        || target_world.is_frame_freezing()
         || target_world.has_external_powerbox
         || target_world.has_pager()
         || !target_world.handler_never_parks(func_idx)
@@ -4842,7 +4715,6 @@ where
         parallel,
         None,
         ContextKind::ServeHandler(temen_kernel::CallId(0)),
-        None,
         false,
     );
 
@@ -5216,7 +5088,7 @@ fn jit_link_library_bytes(
     sym: &[u8],
 ) -> Result<u32, i64> {
     let mem_arc = world.guest_mem_arc();
-    let domain_is_durable = world.engine().is_durable_instrumented();
+    let domain_is_durable = world.is_durable_run();
     let sym_len = sym.len() as u64;
     let (mem_log2, hosts_threads) = {
         let jit = world.jit.read().unwrap_or_else(|e| e.into_inner());
@@ -5323,56 +5195,54 @@ fn dispatch_jit_cap(
                 )));
             }
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            if !world.domain.has_shadow_arena() {
-                if let Some(tramp) = unit
-                    .code
-                    .as_cranelift()
-                    .map(|c| c.entry_trampoline_addr())
-                    .filter(|&a| a != 0)
-                {
-                    // Stamp with the exact even powerbox epoch observed when verifying BOTH
-                    // `jit_handle` and `code_h` together under `lock_read()`, so an in-flight
-                    // `Jit.release`, `replace_image`, or `compact_jit` never leaves a stale slot.
-                    let pb_epoch = {
-                        let pb = world.powerbox.lock_read();
-                        let jit_live = matches!(
-                            pb.caps.get_live(jit_handle),
-                            Some((
-                                _,
-                                CapEntry {
-                                    type_id: cap_id::JIT,
-                                    kind: CapKind::Jit { table_idx: t, .. },
-                                    ..
-                                }
-                            )) if (*t as usize) == table_idx
-                        );
-                        let code_live = matches!(
-                            pb.caps.get_live(code_h),
-                            Some((
-                                _,
-                                CapEntry {
-                                    kind: CapKind::Code(CodeCap::JitUnit {
-                                        table_idx: code_tbl,
-                                        unit_idx: u,
-                                    }),
-                                    ..
-                                }
-                            )) if (*code_tbl as usize) == table_idx && *u == unit_idx
-                        );
-                        (jit_live && code_live).then(|| pb.epoch())
-                    };
-                    if let Some(epoch) = pb_epoch {
-                        if args.len() <= usize::from(u16::MAX) {
-                            cap_cache_put(CapCacheSlot {
-                                pb_id: world.powerbox.id(),
-                                epoch,
-                                key0: pack_i32_u32(jit_handle, code_h as u32),
-                                val0: tramp as u64,
-                                tag: jit_invoke_tag(args.len(), unit_nresults),
-                                aux_u32: 0,
-                                got,
-                            });
-                        }
+            if let Some(tramp) = unit
+                .code
+                .as_cranelift()
+                .map(|c| c.entry_trampoline_addr())
+                .filter(|&a| a != 0)
+            {
+                // Stamp with the exact even powerbox epoch observed when verifying BOTH
+                // `jit_handle` and `code_h` together under `lock_read()`, so an in-flight
+                // `Jit.release`, `replace_image`, or `compact_jit` never leaves a stale slot.
+                let pb_epoch = {
+                    let pb = world.powerbox.lock_read();
+                    let jit_live = matches!(
+                        pb.caps.get_live(jit_handle),
+                        Some((
+                            _,
+                            CapEntry {
+                                type_id: cap_id::JIT,
+                                kind: CapKind::Jit { table_idx: t, .. },
+                                ..
+                            }
+                        )) if (*t as usize) == table_idx
+                    );
+                    let code_live = matches!(
+                        pb.caps.get_live(code_h),
+                        Some((
+                            _,
+                            CapEntry {
+                                kind: CapKind::Code(CodeCap::JitUnit {
+                                    table_idx: code_tbl,
+                                    unit_idx: u,
+                                }),
+                                ..
+                            }
+                        )) if (*code_tbl as usize) == table_idx && *u == unit_idx
+                    );
+                    (jit_live && code_live).then(|| pb.epoch())
+                };
+                if let Some(epoch) = pb_epoch {
+                    if args.len() <= usize::from(u16::MAX) {
+                        cap_cache_put(CapCacheSlot {
+                            pb_id: world.powerbox.id(),
+                            epoch,
+                            key0: pack_i32_u32(jit_handle, code_h as u32),
+                            val0: tramp as u64,
+                            tag: jit_invoke_tag(args.len(), unit_nresults),
+                            aux_u32: 0,
+                            got,
+                        });
                     }
                 }
             }
@@ -5690,11 +5560,11 @@ fn jit_compile_bytes(
     linked: bool,
 ) -> Result<u32, i64> {
     let mem_arc = world.guest_mem_arc();
-    let domain_is_durable = world.engine().is_durable_instrumented();
+    let domain_is_durable = world.is_durable_run();
     let ir_len = ir.len() as u64;
     let sym_len = sym.len() as u64;
 
-    let (mem_log2, durable_mode, hosts_threads) = {
+    let (mem_log2, hosts_threads) = {
         let mut jit = world.jit.write().unwrap_or_else(|e| e.into_inner());
         let Some(tbl) = jit.tables.get_mut(table_idx) else {
             return Err(errno::EINVAL);
@@ -5711,11 +5581,11 @@ fn jit_compile_bytes(
             return Err(errno::ENOMEM);
         }
         tbl.bytes_left -= ir_len;
-        (tbl.mem_log2, tbl.durable_mode, tbl.hosts_threads)
+        (tbl.mem_log2, tbl.hosts_threads)
     };
 
     let engine = world.engine();
-    if linked && !domain_is_durable && world.runtime.jit_wasm_emitter().is_none() {
+    if linked && world.runtime.jit_wasm_emitter().is_none() {
         match crate::jit::try_compile_linked_pic(
             &world.jit,
             table_idx,
@@ -5731,14 +5601,7 @@ fn jit_compile_bytes(
             crate::jit::PicCompileAttempt::Fallback => {}
         }
     }
-    let (module, data) = validate_and_link_unit(
-        ir,
-        mem_log2,
-        sym,
-        domain_is_durable,
-        durable_mode,
-        engine.tainted_sigs(),
-    )?;
+    let (module, data) = validate_and_link_unit(ir, mem_log2, sym)?;
 
     if !hosts_threads && crate::jit::unit_uses_threads(&module.funcs) {
         return Err(errno::EINVAL);
@@ -7294,11 +7157,8 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     if !entry_ok {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
-    let parent_durable = world.is_durable_run(durable_attested);
-    let child_durable = child_engine
-        .as_ref()
-        .is_some_and(Engine::is_durable_instrumented);
-    if parent_durable && (!durable_attested || !child_durable) {
+    let parent_durable = world.is_durable_run();
+    if parent_durable && !durable_attested {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
     if parent_durable && !parent_freeze {
@@ -7579,10 +7439,10 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // signal the end post.
     child_world.set_end_post(child_end_post);
 
-    // #1760: if the parent is already unwinding for a durable freeze, start the newly spawned
-    // detached child with `STATE_UNWINDING` so it unwinds at its first safepoint instead of racing.
-    if crate::durable::is_window_unwinding(world) {
-        child_world.trigger_window_freeze();
+    // #1760: if the parent is already freezing, start the newly spawned detached child
+    // freezing immediately so it quiesces at its first safepoint instead of racing.
+    if world.is_frame_freezing() {
+        let _ = child_world.trigger_frame_freeze();
     }
 
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
@@ -7726,7 +7586,6 @@ fn invoke_offer_entry(
                 parallel,
                 None,
                 kind,
-                pure_world.domain.shadow_arena().map(|_| 0u32),
                 false,
             );
             let outcome = match out {
@@ -7879,7 +7738,6 @@ fn invoke_animated_offer(
             parallel,
             single_busy.as_ref(),
             kind,
-            provider.world.domain.shadow_arena().map(|_| 0u32),
             allow_park_handback,
         )
     };
@@ -8335,20 +8193,12 @@ fn invoke_live_offer(
     }
 
     // Re-entrant self-call via `export.handle` (`inline_self == true`): execute synchronously
-    // inline on its own durable shadow slot. Explicit `child_offer` / `GRANT_SERVE_LIVE_TAG`
-    // offers (`inline_self == false`) route through `live.target.serve.enqueue` so a single-vCPU
-    // self-call deadlocks and a handler calling its own domain is served by its serve loop (#2742).
+    // inline. Explicit `child_offer` / `GRANT_SERVE_LIVE_TAG` offers (`inline_self == false`)
+    // route through `live.target.serve.enqueue` so a single-vCPU self-call deadlocks and a
+    // handler calling its own domain is served by its serve loop (#2742).
     if live.inline_self && live.target.domain.id == caller_world.domain.id {
-        let durable_slot = match caller_world.alloc_and_init_shadow_slot() {
-            Ok(s) => s,
-            Err(e) => {
-                return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])))
-            }
-        };
         let self_kind = ContextKind::ServeHandler(temen_kernel::CallId(0));
-        let handler_ctx = caller_world
-            .domain
-            .register_context(self_kind, durable_slot);
+        let handler_ctx = caller_world.domain.register_context(self_kind);
         let outcome = run_inline_func(
             caller_world,
             caller_world,
@@ -8360,13 +8210,9 @@ fn invoke_live_offer(
             parallel,
             None,
             self_kind,
-            durable_slot,
             false,
         );
-        if crate::durable::is_window_unwinding(caller_world) {
-            if let Some(slot) = durable_slot {
-                caller_world.record_unwound_serve_handler(0, func_idx, *tls, slot);
-            }
+        if caller_world.is_frame_freezing() {
             return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![0])));
         }
         caller_world.domain.finish_context(handler_ctx);
@@ -9106,7 +8952,6 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         parent.reserved_size_log2,
         twin.caps,
     );
-    child_world.init_durable_window();
     // Launch child running `prepared.entry_func(prepared.entry_args)`.
     crate::driver::spawn_process_domain(
         parent,
@@ -9325,158 +9170,6 @@ pub(crate) fn execute_clone_caller_bytecode(
             reply_orig.unwrap_or(e)
         }
     }
-}
-
-/// Execute durable `fork` on `Engine::Cranelift` (`#3203`): after the parent unwound its live
-/// stack into shadow slot `0`, snapshot the parent's `KernelMemory` (`PageMap` + unwound shadow
-/// frames), inject leaf reply `0` into the child's shadow slot `0` and `STATE_REWINDING` into its
-/// thaw word, launch the child rewinding from `entry_func(entry_args)` with `parent_tls`, and
-/// return `child_pid` (or `-errno` on failure) for the caller to inject into the parent's leaf
-/// reply before rewinding the parent!
-#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-pub(crate) fn execute_fork_cranelift(
-    parent: &Arc<DomainWorld>,
-    entry_func: u32,
-    entry_args: &[i64],
-    parent_tls: i64,
-    plan: CloneDomainPlan,
-) -> i64 {
-    use temen_ir::durable_abi::{STATE_NORMAL, STATE_REWINDING};
-    use temen_kernel::GuestMem;
-
-    let CloneDomainPlan {
-        fork_factory,
-        child_pid,
-    } = plan;
-    let Some(shadow) = parent.domain.shadow_arena() else {
-        return errno::ENOSYS;
-    };
-    let parent_img = parent.image();
-    let compiled = match &parent_img.engine {
-        Engine::Cranelift(c) => Arc::clone(c),
-        Engine::Bytecode(_) => return errno::ENOSYS,
-    };
-    let Some(ref parent_kmem) = parent_img.kernel_mem else {
-        return errno::ENOSYS;
-    };
-    let budget = parent.domain.budget;
-    let mem_bytes = parent_kmem.window_size();
-
-    // 1. Charge tasks, memory, and D66 lane before calling `fork_factory`.
-    if !parent.budgets.charge_tasks(budget, 1) {
-        return errno::EAGAIN;
-    }
-    if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
-        parent.budgets.refund_tasks(budget, 1);
-        return errno::ENOMEM;
-    }
-    let Some(lane_guard) = LaneGuard::acquire(&parent.budgets, budget) else {
-        parent.budgets.refund_mem(budget, mem_bytes);
-        parent.budgets.refund_tasks(budget, 1);
-        return errno::EAGAIN;
-    };
-
-    // 2. Snapshot parent `KernelMemory` (preserving grown extent, RO/Unmapped pages, and the
-    //    unwound durable shadow stack in slot 0!) onto a fresh blank `KernelMemory`.
-    let (mapped, pages) = crate::durable::snapshot_guest_mem(parent_kmem.as_ref(), &[]);
-    let res_log2 = parent_kmem.reserved_size().trailing_zeros() as u8;
-    let init_log2 = compiled
-        .memory_size_log2
-        .unwrap_or_else(|| mapped.max(4096).next_power_of_two().trailing_zeros() as u8)
-        .min(res_log2);
-    let Some(child_kmem) =
-        temen_jit::kernel_engine::KernelMemory::try_new_growable(init_log2, res_log2, &[])
-    else {
-        drop(lane_guard);
-        parent.budgets.refund_mem(budget, mem_bytes);
-        parent.budgets.refund_tasks(budget, 1);
-        return errno::ENOMEM;
-    };
-    if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err()
-        || parent_kmem.clone_aliases_into(&child_kmem).is_err()
-    {
-        drop(lane_guard);
-        parent.budgets.refund_mem(budget, mem_bytes);
-        parent.budgets.refund_tasks(budget, 1);
-        return errno::ENOMEM;
-    }
-    child_kmem.set_shadow_arena(Some(shadow));
-
-    // Arm the child's shadow arena for rewind with `fork()` leaf reply = 0.
-    let _ = crate::durable::write_freeze_state(child_kmem.as_ref(), shadow, STATE_NORMAL);
-    let _ = crate::durable::write_thaw_state(child_kmem.as_ref(), shadow, 0, STATE_REWINDING);
-    let _ = crate::durable::inject_leaf_reply_mem(child_kmem.as_ref(), shadow, 0, 0);
-
-    let child_pb = parent.powerbox.lock_read().clone_for_fork();
-
-    // 3. Mint child `Domain` with `LateHooks` and invoke `fork_factory`.
-    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
-    let late_hooks = LateHooks::new();
-    let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
-    let child_id = parent.runtime.alloc_domain_id();
-    let child_dom = Domain::new(child_id, budget, hooks_dyn);
-    child_dom.set_attestation(parent.domain.attestation());
-    parent.runtime.register_domain(&child_dom);
-    let child_ctl =
-        temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
-
-    let Some(twin) = fork_factory(pid, child_id, child_ctl.clone(), Arc::clone(&parent.waits))
-    else {
-        parent.runtime.unregister_domain(child_id);
-        drop(lane_guard);
-        parent.budgets.refund_mem(budget, mem_bytes);
-        parent.budgets.refund_tasks(budget, 1);
-        return errno::EAGAIN;
-    };
-    late_hooks.set(twin.hooks);
-
-    let child_image = DomainImage::new(
-        Engine::Cranelift(compiled),
-        None,
-        Some(child_kmem),
-        mem_bytes,
-        None,
-        None,
-    );
-    let child_world = DomainWorld::from_prepared(
-        Arc::clone(&parent.runtime),
-        child_dom,
-        child_ctl,
-        child_image,
-        child_pb,
-        parent.fuel_chunk,
-        parent.quantum,
-        parent.reserved_size_log2,
-        twin.caps,
-    );
-    {
-        let child_eng = child_world.engine();
-        let cloned_jit = parent
-            .jit
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone_for_fork(&child_eng);
-        child_world.replace_jit_state(cloned_jit);
-    }
-    let _ = twin.abandon;
-    parent.record_fork_twin(pid, Arc::clone(&child_world));
-
-    let child_args = entry_args.to_vec();
-    let carrier_guard = parent.enter_spawned_carrier();
-    let jh = std::thread::spawn(move || {
-        let _carrier = carrier_guard;
-        let _ = crate::cranelift::run_cranelift_entry_with_tls(
-            &child_world,
-            entry_func,
-            &child_args,
-            parent_tls,
-            Some(lane_guard),
-        );
-    });
-    parent
-        .runtime
-        .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
-    i64::from(pid)
 }
 
 /// Shared Cranelift domain-cloning helper for un-instrumented `FrameSnap` `fork()` and

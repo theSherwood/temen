@@ -5,7 +5,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_durable::{transform_module_assume_confined, ShadowArena};
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, PageProt,
 };
@@ -24,10 +23,8 @@ use temen_snapshot::runtime::{
 fn parse_durable(src: &str) -> (temen_ir::Module, [u8; 32]) {
     let m = temen_text::parse_module(src).expect("parse IR");
     temen_verify::verify_module(&m).expect("verify raw IR");
-    let inst = transform_module_assume_confined(&m).expect("durable transform");
-    temen_verify::verify_module(&inst).expect("verify durable IR");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 fn compile_engine(m: &temen_ir::Module, cranelift: bool) -> Engine {
@@ -97,7 +94,7 @@ fn durable_freeze_thaw_basic_and_cross_engine() {
     // Expected result: (100 + 0 + 10) + (200 + 1 + 10) + 1000 = 110 + 211 + 1000 = 1321.
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   v100 = i64.const 100
@@ -138,9 +135,9 @@ block 0 (x: i64) {
         let snap = out
             .snapshot
             .unwrap_or_else(|| panic!("{label}: expected freeze snapshot"));
-        let art = decode_runtime_artifact(&snap).expect("decode canonical v56 artifact");
+        let art = decode_runtime_artifact(&snap).expect("decode canonical v61 artifact");
         assert_eq!(art.module_digest, digest, "{label}: digest preserved");
-        assert!(art.shadow.is_some(), "{label}: ShadowArena preserved");
+        assert!(art.has_frames(), "{label}: canonical FrameSnap preserved");
         frozen_artifacts.push((label, snap));
     }
 
@@ -244,7 +241,7 @@ impl CapHandler for PageMapSetupCap {
 fn durable_pagemap_grown_ro_unmapped_and_backed_2628() {
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vh = i32.const 1
@@ -337,14 +334,12 @@ block 0 () {
 }
 
 #[test]
-fn durable_serve_handler_uniform_slot_reentrant_and_eagain_2804() {
-    // Bounded 2-slot shadow arena: [32768, 40960) with default stride 4096 => 2 slots total
-    // (slot 0 = Root, slot 1 = 1 active ServeHandler).
-    // Calling self-offer depth=1 uses slot 1 and returns cleanly (reusable across multiple calls!).
-    // Calling self-offer depth=2 tries to allocate a 3rd slot -> returns `-EAGAIN` (-11) cleanly!
+fn durable_serve_handler_reentrant_unbounded() {
+    // Without a bounded in-window ShadowArena, re-entrant self-offer ServeHandlers succeed at
+    // arbitrary depth without hitting a fixed shadow-slot ceiling.
     let (m, _digest) = parse_durable(
         r#"
-memory 17 shadow 32768 40960
+memory 17
 type 0 (i64) -> (i64)
 type 1 interface { reenter: 0 }
 export 0 interface "self_reenter" 1 { 1 }
@@ -382,12 +377,7 @@ block 2 (depth: i64) {
 "#,
     );
 
-    // Verify our declared ShadowArena really has exactly 2 slots.
-    let sh = m.memory.as_ref().unwrap().shadow.unwrap();
-    assert_eq!(sh.contexts(), 2);
-
-    // Expected: vr1 = 100, vr2 = 100 (slot 1 freed & reused!), vr3 = -11 (-EAGAIN on 3rd slot!)
-    // Total = 100 + 100 - 11 = 189.
+    // Expected: vr1 = 100, vr2 = 100, vr3 = 100 => Total = 300.
     for (label, mode, clif) in all_modes() {
         let cfg = RunConfig {
             mode,
@@ -396,8 +386,8 @@ block 2 (depth: i64) {
         let out = run(compile_engine(&m, clif), 0, &[], cfg);
         assert_eq!(
             out.exit,
-            ContextExit::Returned(vec![189]),
-            "{label}: uniform ServeHandler slot reuse + bounded -EAGAIN (#2804)"
+            ContextExit::Returned(vec![300]),
+            "{label}: re-entrant ServeHandler succeeds without shadow-slot ceiling"
         );
     }
 }
@@ -406,10 +396,10 @@ block 2 (depth: i64) {
 fn durable_fibers_threads_budgets_and_untrusted_ceiling_2533() {
     // Root spawns a GuestFiber (`func 1`), resumes it once (gets yield 11), triggers freeze via
     // host cap while the fiber is suspended, thaws on every engine, resumes the SAME fiber handle
-    // spilled in slot 0 (gets final return 22), and returns 11 + 22 + 21 = 54!
+    // (gets final return 22), and returns 11 + 22 + 21 = 54!
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vf = ref.func 1
@@ -550,7 +540,7 @@ fn cranelift_durable_fork_and_dwarf_gdb_registration() {
     //    - Parent (returns pid > 0): waits for child via cap op 2, reads [81920] (still 123!), returns 123 + pid.
     let (m, _digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vp = i64.const 81920
@@ -743,7 +733,7 @@ fn durable_parked_thread_freeze_thaw_and_join_2533() {
     // - Root returns `worker_ret (177) + cap_res (10) = 187`.
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   v100 = i64.const 100
@@ -825,218 +815,13 @@ block 0 (va: i64, vb: i64) {
     }
 }
 
-#[test]
-fn shadow_arena_geometry_sanity() {
-    let sh = ShadowArena {
-        base: 32768,
-        end: 65536,
-        stride: 8192,
-    };
-    assert_eq!(sh.contexts(), 4);
-}
-
-/// #2940 — guest linear memory writes to the shadow `freeze_word` cannot spoof a durable freeze
-/// (even when followed by an innocent host `CapHandler` call), and overwriting `freeze_word` back
-/// to `STATE_NORMAL` after a host-authorized freeze cannot undo the latched freeze verdict.
-#[test]
-fn durable_guest_cannot_spoof_freeze_or_clear_real_freeze_2940() {
-    let (m, digest) = parse_durable(
-        r#"
-memory 17 shadow 32768 65536
-func (i64, i64) -> (i64) {
-block 0 (vfw: i64, vmode: i64) {
-  vz = i64.eqz vmode
-  br_if vz 1(vfw) 2(vfw)
-}
-block 1 (vfw: i64) {
-  vone = i32.const 1
-  i32.store vfw vone
-  vh = i32.const 1
-  vx = i64.const 5
-  vc = call.cap 100 0 (i64) -> (i64) vh (vx)
-  return vc
-}
-block 2 (vfw: i64) {
-  vh = i32.const 1
-  vx = i64.const 5
-  vc = call.cap 100 0 (i64) -> (i64) vh (vx)
-  vzero = i32.const 0
-  i32.store vfw vzero
-  return vc
-}
-}
-"#,
-    );
-    let fw_off = m
-        .memory
-        .as_ref()
-        .and_then(|d| d.shadow)
-        .expect("durable shadow arena")
-        .freeze_word()
-        .expect("freeze word") as i64;
-
-    // Part A: rogue guest writes STATE_UNWINDING (1) with NO host freeze authorized.
-    for (label, mode, clif) in all_modes() {
-        let cap = FreezeOnFirstCallCap::new(false);
-        let cfg = RunConfig {
-            mode,
-            module_digest: Some(digest),
-            caps: cap,
-            ..RunConfig::default()
-        };
-        let out = run(compile_engine(&m, clif), 0, &[fw_off, 0], cfg);
-        assert!(
-            out.snapshot.is_none(),
-            "{label}: guest write to freeze_word must not spoof a host freeze snapshot (#2940)"
-        );
-        assert!(
-            matches!(out.exit, ContextExit::Returned(_)),
-            "{label}: expected normal completion, got {:?}",
-            out.exit
-        );
-    }
-
-    // Part B: host triggers a genuine freeze, and a concurrent writer clears freeze_word back to
-    // STATE_NORMAL (0) before root finishes unwinding: the latched host verdict still captures.
-    for (label, mode, clif) in all_modes() {
-        let cap = FreezeOnFirstCallCap::new(true);
-        let cap_cb = Arc::clone(&cap);
-        let cfg = RunConfig {
-            mode,
-            module_digest: Some(digest),
-            caps: cap,
-            on_domain_created: Some(Arc::new(move |_id, ctl| {
-                *cap_cb.ctl.lock().unwrap() = Some(ctl);
-            })),
-            ..RunConfig::default()
-        };
-        let out = run(compile_engine(&m, clif), 0, &[fw_off, 1], cfg);
-        assert!(
-            out.snapshot.is_some(),
-            "{label}: host-authorized freeze must remain latched even if freeze_word is cleared (#2940)"
-        );
-    }
-}
-
-/// #3038 — under Cranelift freeze teardown, a concurrent sibling thread that spawns a grandchild
-/// while `STATE_UNWINDING` is active pushes to `deferred_freeze_threads` and unwinds without
-/// draining it; the teardown fixpoint loop must drain and capture that grandchild so thaw joins
-/// both threads cleanly.
-#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-#[test]
-fn durable_concurrent_grandchild_spawn_during_cranelift_freeze_3038() {
-    let fw_off = ShadowArena::new(32768, 98304)
-        .freeze_word()
-        .expect("freeze word");
-    let src = format!(
-        r#"
-memory 18 shadow 32768 98304
-func () -> (i64) {{
-block 0 () {{
-  vfw = i64.const {fw_off}
-  vz = i64.const 0
-  vth = thread.spawn 1 vfw vz
-  vready = i64.const 102400
-  v0_32 = i32.const 0
-  vm1 = i64.const -1
-  vw = i32.atomic.wait vready v0_32 vm1
-  vh = i32.const 1
-  vc = call.cap 100 0 (i64) -> (i64) vh (vz)
-  vst, vtr = thread.join vth
-  vsum = i64.add vtr vc
-  return vsum
-}}
-}}
-func (i64, i64) -> (i64) {{
-block 0 (vfw: i64, vunused: i64) {{
-  vready = i64.const 102400
-  v1 = i32.const 1
-  i32.atomic.store vready v1
-  vn = atomic.notify vready v1
-  call 3 (vfw)
-  v333 = i64.const 333
-  vz = i64.const 0
-  vg = thread.spawn 2 v333 vz
-  vh = i32.const 1
-  vc1 = call.cap 100 2 (i64) -> (i64) vh (vz)
-  vgst, vgv = thread.join vg
-  vout = i64.add vgv vc1
-  return vout
-}}
-}}
-func (i64, i64) -> (i64) {{
-block 0 (va: i64, vb: i64) {{
-  vh = i32.const 1
-  vc2 = call.cap 100 1 (i64) -> (i64) vh (va)
-  return vc2
-}}
-}}
-func (i64) -> () {{
-block 0 (vfw: i64) {{
-  br 1(vfw)
-}}
-block 1 (vfw: i64) {{
-  vs = i32.atomic.load vfw
-  vone = i32.const 1
-  vis = i32.eq vs vone
-  br_if vis 2() 1(vfw)
-}}
-block 2 () {{
-  return
-}}
-}}
-"#
-    );
-    let (m, digest) = parse_durable(&src);
-
-    let cap = FreezeOnFirstCallCap::new(true);
-    let cap_cb = Arc::clone(&cap);
-    let cfg = RunConfig {
-        mode: RunMode::Parallel,
-        module_digest: Some(digest),
-        caps: cap,
-        on_domain_created: Some(Arc::new(move |_id, ctl| {
-            *cap_cb.ctl.lock().unwrap() = Some(ctl);
-        })),
-        ..RunConfig::default()
-    };
-    let out = run(compile_engine(&m, true), 0, &[], cfg);
-    let snap = out.snapshot.expect("expected Cranelift freeze snapshot");
-    let art = decode_runtime_artifact(&snap).expect("decode artifact");
-    assert_eq!(
-        art.threads.len(),
-        2,
-        "#3038: both child thread and its concurrent unwinding grandchild must be captured"
-    );
-
-    // Thaw onto both Cranelift and Bytecode:
-    // - grandchild returns vc2 = 333 + 1 + 10 = 344
-    // - child returns vgv (344) + vc1 (0 + 2 + 10 = 12) = 356
-    // - root returns vtr (356) + vc (0 + 0 + 10 = 10) = 366.
-    for (dst_label, dst_mode, dst_clif) in all_modes() {
-        let cap = FreezeOnFirstCallCap::new(false);
-        let cfg = RunConfig {
-            mode: dst_mode,
-            caps: cap,
-            ..RunConfig::default()
-        };
-        let thawed = thaw(compile_engine(&m, dst_clif), digest, 0, &snap, cfg)
-            .unwrap_or_else(|e| panic!("thaw -> {dst_label}: {e}"));
-        assert_eq!(
-            thawed.exit,
-            ContextExit::Returned(vec![366]),
-            "#3038: thawed grandchild + child join mismatch on {dst_label}"
-        );
-    }
-}
-
 /// #3055 — a completed, unjoined child thread survives freeze -> thaw -> freeze -> thaw without
 /// losing its exit value to `-EBADF`.
 #[test]
 fn durable_completed_unjoined_thread_survives_double_freeze_3055() {
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   v77 = i64.const 77
@@ -1126,112 +911,6 @@ block 0 (va: i64, vb: i64) {
             out3.exit,
             ContextExit::Returned(vec![98]),
             "{label}: completed unjoined thread must survive double freeze (#3055)"
-        );
-    }
-}
-
-/// #3101 — in a durable run with an 11-context shadow arena (1 root + 10 fiber slots), creating
-/// 10 live fibers succeeds, creating the 11th live fiber traps `Trap::FiberFault` on every engine,
-/// and finishing one fiber frees its slot for reuse.
-#[test]
-fn durable_eleventh_live_fiber_faults_and_reuse_matches_all_engines_3101() {
-    // 11 contexts * DEFAULT_SHADOW_STRIDE (4096) = 45056 bytes: [32768, 77824).
-    let (m, _digest) = parse_durable(
-        r#"
-memory 17 shadow 32768 77824
-func (i64, i64) -> (i64) {
-block 0 (vn: i64, vrecycle: i64) {
-  vz = i64.const 0
-  vlast = i64.const 0
-  br 1(vz, vn, vrecycle, vlast)
-}
-block 1 (vi: i64, vn: i64, vrecycle: i64, vlast: i64) {
-  vdone = i64.ge_u vi vn
-  br_if vdone 3(vi, vrecycle, vlast) 2(vi, vn, vrecycle)
-}
-block 2 (vi: i64, vn: i64, vrecycle: i64) {
-  vf = ref.func 1
-  vsp = i64.const 114688
-  vk = cont.new vf vsp
-  vone = i64.const 1
-  vj = i64.add vi vone
-  br 1(vj, vn, vrecycle, vk)
-}
-block 3 (vcount: i64, vrecycle: i64, vlast: i64) {
-  vno = i64.eqz vrecycle
-  br_if vno 5(vcount) 4(vcount, vlast)
-}
-block 4 (vcount: i64, vlast: i64) {
-  vz = i64.const 0
-  vs, vv = cont.resume vlast vz
-  vf = ref.func 1
-  vsp = i64.const 114688
-  vk2 = cont.new vf vsp
-  vone = i64.const 1
-  vtot = i64.add vcount vone
-  br 5(vtot)
-}
-block 5 (vr: i64) {
-  return vr
-}
-}
-func (i64, i64) -> (i64) {
-block 0 (vsp: i64, varg: i64) {
-  v42 = i64.const 42
-  return v42
-}
-}
-"#,
-    );
-    assert_eq!(
-        m.memory.as_ref().and_then(|d| d.shadow).unwrap().contexts(),
-        11
-    );
-
-    for (label, mode, clif) in all_modes() {
-        let out10 = run(
-            compile_engine(&m, clif),
-            0,
-            &[10, 0],
-            RunConfig {
-                mode,
-                ..RunConfig::default()
-            },
-        );
-        assert_eq!(
-            out10.exit,
-            ContextExit::Returned(vec![10]),
-            "{label}: 10 live fibers fit in 11-context arena"
-        );
-
-        let out11 = run(
-            compile_engine(&m, clif),
-            0,
-            &[11, 0],
-            RunConfig {
-                mode,
-                ..RunConfig::default()
-            },
-        );
-        assert_eq!(
-            out11.exit,
-            ContextExit::Trapped(temen_kernel::Trap::FiberFault),
-            "{label}: 11th live fiber must trap FiberFault (#3101)"
-        );
-
-        let out_reuse = run(
-            compile_engine(&m, clif),
-            0,
-            &[10, 1],
-            RunConfig {
-                mode,
-                ..RunConfig::default()
-            },
-        );
-        assert_eq!(
-            out_reuse.exit,
-            ContextExit::Returned(vec![11]),
-            "{label}: finishing 1 of 10 live fibers frees its durable slot for an 11th"
         );
     }
 }

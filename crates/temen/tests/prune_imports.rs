@@ -75,10 +75,7 @@ fn stub() -> Func {
 
 fn module(funcs: Vec<Func>, imports: &[&str]) -> Module {
     Module {
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         funcs,
         types: types(),
         imports: imports.iter().map(|n| import(n)).collect(),

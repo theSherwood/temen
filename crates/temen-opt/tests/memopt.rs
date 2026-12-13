@@ -16,10 +16,7 @@ use temen_verify::verify_module;
 fn module(f: Func) -> Module {
     Module {
         funcs: vec![f],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     }
 }

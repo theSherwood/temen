@@ -17,7 +17,7 @@ use temen_encode::{encode_module, encode_symbol_table};
 use temen_ir::{Resolved, SymbolTable, DEFAULT_RESERVED_LOG2};
 use temen_jit::kernel_engine::CompiledKernelModule;
 use temen_jit::JitOutcome;
-use temen_runtime::{jit::validate_and_link_unit, JitDurableMode};
+use temen_runtime::jit::validate_and_link_unit;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -50,15 +50,8 @@ impl Repl {
         for (n, &(slot, _)) in &self.symbols {
             table.funcs.insert(n.clone(), Resolved::Slot(slot));
         }
-        let (unit_mod, _) = validate_and_link_unit(
-            &blob,
-            None,
-            &encode_symbol_table(&table),
-            false,
-            JitDurableMode::Disabled,
-            &[],
-        )
-        .expect("resolve the definition's imports against the REPL symbol table");
+        let (unit_mod, _) = validate_and_link_unit(&blob, None, &encode_symbol_table(&table))
+            .expect("resolve the definition's imports against the REPL symbol table");
 
         let compiled = self.dom.compile_unit(&unit_mod);
         let slot = self

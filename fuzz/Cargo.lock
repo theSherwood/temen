@@ -814,14 +814,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "temen-durable"
-version = "0.0.0"
-dependencies = [
- "temen-ir",
- "temen-verify",
-]
-
-[[package]]
 name = "temen-encode"
 version = "0.0.0"
 dependencies = [
@@ -861,7 +853,6 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "temen",
- "temen-durable",
  "temen-encode",
  "temen-interp",
  "temen-ir",
@@ -993,7 +984,6 @@ version = "0.0.0"
 dependencies = [
  "cap-std",
  "libc",
- "temen-durable",
  "temen-encode",
  "temen-exec",
  "temen-fs",
@@ -1016,7 +1006,6 @@ name = "temen-runtime"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
- "temen-durable",
  "temen-encode",
  "temen-ir",
  "temen-jit",

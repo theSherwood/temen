@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use temen_durable::transform_module_assume_confined;
-use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{Module, SpawnRec};
 use temen_kernel::{CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits, WaitableId};
 use temen_parity::run_modes::Feature;
@@ -81,24 +79,14 @@ impl Embedder {
     }
 }
 
-/// The shadow arena a durable run's modules declare (INVARIANTS #16): four context regions, in a
-/// part of the window no probe uses.
-pub const ARENA: ShadowArena = ShadowArena::new(32768, 49152);
-
-/// `m` made durable: its window, at least 64 KiB, declares [`ARENA`], and the `temen-durable`
-/// transform instruments it on the guarantee that the guest leaves the arena alone, which every
-/// probe does.
+/// `m` prepared for a durable run: canonical `FrameSnap` freezes and thaws un-instrumented IR
+/// directly, requiring no shadow arena and no IR transform (#3319).
 pub fn instrumented(m: &Module) -> Result<Module, String> {
     let mut m = m.clone();
     let size_log2 = m.memory.map_or(16, |w| w.size_log2.max(16));
-    m.memory = Some(temen_ir::Memory {
-        size_log2,
-        shadow: Some(ARENA),
-    });
-    let inst = transform_module_assume_confined(&m)
-        .map_err(|e| format!("the transform refuses the module: {e:?}"))?;
-    temen_verify::verify_module(&inst).map_err(|e| format!("{e:?}"))?;
-    Ok(inst)
+    m.memory = Some(temen_ir::Memory { size_log2 });
+    temen_verify::verify_module(&m).map_err(|e| format!("{e:?}"))?;
+    Ok(m)
 }
 
 /// An embedder's job control over `temen_kernel::DomainControl::set_paused`: the guest stops its

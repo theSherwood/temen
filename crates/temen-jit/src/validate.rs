@@ -4444,7 +4444,6 @@ pub(crate) mod x86 {
                         (false, Fact::Cell(Cell::CarrierTls))
                     }
                     d if d == i64::from(k::OFF_STACK_LIMIT) => (false, Fact::StackLimit),
-                    d if d == i64::from(k::OFF_DURABLE_SHADOW_BASE) => (false, Fact::Unknown),
                     _ => return None,
                 })
             }
@@ -10667,11 +10666,7 @@ pub(crate) mod x86 {
                 0x8b,
                 0x47,
                 ke::OFF_STACK_LIMIT as u8, // mov rax, [rdi + OFF_STACK_LIMIT]
-                0x48,
-                0x8b,
-                0x47,
-                ke::OFF_DURABLE_SHADOW_BASE as u8, // mov rax, [rdi + OFF_DURABLE_SHADOW_BASE]
-                0xc3,                              // ret
+                0xc3,                      // ret
             ];
             let f = check(&ok, &[], Entry::Guest(&kg), Frame::UNKNOWN);
             assert!(
@@ -10683,10 +10678,7 @@ pub(crate) mod x86 {
             for (name, bytes) in [
                 ("runtime_ctx (+16)", &[0x48, 0x8b, 0x47, 0x10, 0xc3][..]),
                 ("setjmp_table (+104)", &[0x48, 0x8b, 0x47, 0x68, 0xc3][..]),
-                (
-                    "trampolines (+128)",
-                    &[0x48, 0x8b, 0x87, 0x80, 0x00, 0x00, 0x00, 0xc3][..],
-                ),
+                ("trampolines (+120)", &[0x48, 0x8b, 0x47, 0x78, 0xc3][..]),
             ] {
                 let f = check(bytes, &[], Entry::Guest(&kg), Frame::UNKNOWN);
                 assert!(

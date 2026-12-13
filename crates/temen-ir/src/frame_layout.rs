@@ -138,7 +138,6 @@ fn push_inst_result_types(
         | Inst::DataSelf { .. }
         | Inst::DataTop
         | Inst::VcpuTlsGet
-        | Inst::DurableShadowBase
         | Inst::ContNew { .. }
         | Inst::Suspend { .. } => reg_types.push(ValType::I64),
         Inst::ConstF32(_) => reg_types.push(ValType::F32),

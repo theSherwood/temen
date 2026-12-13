@@ -196,7 +196,7 @@ pub trait GuestMem: Send + Sync {
 
     /// `AddressSpace` op 0 (`map`): sparsely commit & zero-fill anonymous pages over
     /// `[offset, offset + len)` (rounded up to whole pages) with `prot`, rejecting `-EEXIST`
-    /// over any `SharedRegion`-aliased page and enforcing NULL-guard and `ShadowArena` fences.
+    /// over any `SharedRegion`-aliased page and enforcing NULL-guard fences.
     /// Returns `Ok(())` or a negative errno (`-EINVAL`, `-EEXIST`, `-ENOMEM`).
     fn map_anon(&self, _offset: u64, _len: u64, _prot: PageProt) -> Result<(), i64> {
         Err(temen_ir::errno::EINVAL)
@@ -251,9 +251,6 @@ pub trait GuestMem: Send + Sync {
     fn backed_runs(&self) -> Vec<BackedRun> {
         Vec::new()
     }
-
-    /// Record the domain's declared durable `ShadowArena` so page ops fence it per Invariant 16.
-    fn set_shadow_arena(&self, _shadow: Option<temen_ir::durable_abi::ShadowArena>) {}
 
     /// Capture the low `len` bytes of guest memory for post-run inspection, including bytes
     /// preserved underneath `protect(PageProt::None)` pages (unmapped pages read as zero).

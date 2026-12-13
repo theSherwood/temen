@@ -901,10 +901,10 @@ block 0 () {
         );
     }
 
-    // 2. Durable shadow module (`memory 17 shadow 65536 69632`) executes natively on temen-runtime.
+    // 2. Un-instrumented module (`memory 17`) executes natively on temen-runtime.
     let m_shadow = parse_module(
         r#"
-memory 17 shadow 65536 69632
+memory 17
 func () -> (i64) {
 block 0 () {
   vp = i64.const 16384
@@ -916,17 +916,17 @@ block 0 () {
 }
 "#,
     )
-    .expect("parse shadow");
-    let inst_shadow = instantiate(m_shadow).expect("inst shadow");
+    .expect("parse module");
+    let inst_shadow = instantiate(m_shadow).expect("inst module");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let cut_before = runtime_cutover_count();
         let r = inst_shadow
             .run(backend, &RunConfig::default())
-            .unwrap_or_else(|e| panic!("shadow on {backend:?}: {e}"));
+            .unwrap_or_else(|e| panic!("module on {backend:?}: {e}"));
         assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(77)]));
         assert!(
             runtime_cutover_count() > cut_before,
-            "durable shadow module on {backend:?} must execute on temen-runtime"
+            "module on {backend:?} must execute on temen-runtime"
         );
     }
 
@@ -1087,10 +1087,10 @@ block 0 () {
 fn stage3b4_cranelift_fork_auto_instrument_and_demand_paging_execute_on_temen_runtime() {
     // 1. `nim_noc_run` with POSIX `fork()` + `waitpid()` runs natively on `temen-runtime` for
     //    BOTH `Backend::Bytecode` and `Backend::Jit` (auto-instrumenting Cranelift via
-    //    `temen_durable::TransformOpts::fork` without falling back to legacy `jit_proc`).
+    //    natively via canonical `FrameSnap` on Cranelift).
     let m_fork = parse_module(
         r#"
-memory 18 shadow 65536 81920
+memory 18
 import 0 "__px_fork" (i64) -> (i64)
 import 1 "__px_waitpid" (i64, i64, i64) -> (i64)
 import 2 "__px_write" (i64, i64, i64) -> (i64)

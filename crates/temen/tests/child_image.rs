@@ -28,7 +28,7 @@ const PARENT_LOG2: u8 = 17;
 
 /// A program whose child entry (function 1) reaches function 2 through `call.dyn` slot 2 and adds 2:
 /// 42 in an image that kept function 2 at slot 2. Function 0 is its root entry.
-const PROGRAM: &str = "memory 16 shadow 61440 65536
+const PROGRAM: &str = "memory 16
 data 1024 \"kept\"
 func () -> () {
 block 0 () {

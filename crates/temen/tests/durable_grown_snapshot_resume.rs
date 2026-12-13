@@ -9,7 +9,6 @@
 //! is an earlier resume point, so on thaw the growth is **not** re-issued — the grown pages can only
 //! be present because they rode the snapshot artifact.
 
-use temen_durable::{init_durable_window, transform_module_assume_confined};
 use temen_ir::{cap_id, handles, Memory, Module};
 use temen_kernel::ContextExit;
 use temen_runtime::{
@@ -18,10 +17,6 @@ use temen_runtime::{
 };
 use temen_snapshot::runtime::PageSnapState;
 use temen_snapshot::PAGE;
-
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
 const SIZE_LOG2: u8 = 17; // 128 KiB declared window (64 KiB durable reserve + guest-usable above it)
 const RESERVED_LOG2: u8 = 20; // 1 MiB mask domain the guest grows within
@@ -109,11 +104,9 @@ fn instrument() -> Module {
     let mut m = temen_text::parse_module(&guest_src()).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
-        shadow: Some(TEST_ARENA),
     });
-    let inst = transform_module_assume_confined(&m).expect("confined transform");
-    temen_verify::verify_module(&inst).expect("instrumented IR must verify");
-    inst
+    temen_verify::verify_module(&m).expect("IR must verify");
+    m
 }
 
 #[test]
@@ -139,7 +132,6 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
         RunConfig {
             mode,
             reserved_size_log2: Some(RESERVED_LOG2),
-            init_mem: Some(init_durable_window(WINDOW, TEST_ARENA)),
             module_digest: dig,
             caps: pb,
             on_domain_created: Some(std::sync::Arc::new(move |_id, ctl| {

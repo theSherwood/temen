@@ -35,7 +35,7 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 | `SharedRegion` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Post` | ✅ | 🔶 | ❔ | ❔ | ❔ | ❔ | ❔ |
 | `AddressSpace` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
-| `Instantiator` | ⛔ | 🚧 | ✅ | ❔ | ✅ | ✅ | ✅ |
+| `Instantiator` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Budget` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Code` | 🔶 | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `ModuleLoader` | ⛔ | ⛔ | ✅ | ❔ | ✅ | ✅ | ✅ |
@@ -61,7 +61,6 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 
 **`Instantiator`**
 - *nesting* ⛔ — the child is minted its own over its own window; the parent's names coordinates the child cannot use
-- *durability* 🚧 — op 0 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)
 
 **`Budget`**
 - *nesting* ⛔ — not re-grantable by name: a child's own budget is the node its spawn charged (#1944)

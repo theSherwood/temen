@@ -957,7 +957,7 @@ impl Posix {
 
     /// Register an IR [`temen_ir::Module`] at `path` as an executable for `temen-runtime` `execve`
     /// and `pspawn`, compiled on demand into the run's `CodeCache` matching the caller's backend
-    /// flavor and `fork_transform`.
+    /// flavor.
     pub fn register_executable_module(&self, path: &str, module: Arc<temen_ir::Module>) {
         let win_log2 = module.memory.map_or(0, |m| m.size_log2);
         let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());

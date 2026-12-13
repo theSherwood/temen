@@ -926,7 +926,7 @@ fn build_native_setup(
         }
         posix.configure_run(&mut cfg);
         if matches!(backend, Backend::Jit) {
-            cfg.fork_transform = Some(Arc::new(posix_fork_transform));
+            // Un-instrumented Cranelift forks natively via canonical `FrameSnap` (#3319).
         }
     }
 
@@ -1074,10 +1074,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
         )?;
         setup.cfg.attestation = config.attestation;
         setup.cfg.handoff = config.handoff;
-        let engine = match setup.cfg.fork_transform.as_ref() {
-            Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
-            None => compile_for_backend(b, module, code_cache)?,
-        };
+        let engine = compile_for_backend(b, module, code_cache)?;
         Some((engine, setup))
     };
     let (engine, setup) = match backend {
@@ -1104,8 +1101,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
     };
     note_cutover();
     let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
-    let entry_func = engine.fork_entry().unwrap_or(0);
-    let out = runtime_run(engine, entry_func, &[], setup.cfg);
+    let out = runtime_run(engine, 0, &[], setup.cfg);
     publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
     let (stdout, stderr) = setup.outputs.drain_outputs();
@@ -1225,10 +1221,7 @@ impl RuntimeSession {
                 code_cache,
             )?;
             setup.cfg.handoff = config.handoff;
-            let engine = match setup.cfg.fork_transform.as_ref() {
-                Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
-                None => compile_for_backend(b, module, code_cache)?,
-            };
+            let engine = compile_for_backend(b, module, code_cache)?;
             Some((engine, setup))
         };
         let (engine, setup) = match backend {
@@ -1241,7 +1234,6 @@ impl RuntimeSession {
         };
         note_cutover();
         let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
-        let entry_func = engine.fork_entry().unwrap_or(0);
         let mut session = match DomainSession::new(engine, setup.cfg) {
             Ok(s) => s,
             Err(KernelTrap::MemoryFault) if module.memory.is_some() => {
@@ -1249,7 +1241,7 @@ impl RuntimeSession {
             }
             Err(t) => return Some(Err(format!("guest trapped ({t:?}) — detect-and-kill (§5)"))),
         };
-        let out = session.call_func(entry_func, &[]);
+        let out = session.call_func(0, &[]);
         let window_refused = is_window_refused(module, &out);
         if let Err(e) = outcome_from_runtime(
             &module.funcs[0].results,
@@ -1315,85 +1307,6 @@ impl RuntimeSession {
     }
 }
 
-/// Auto-instrument a POSIX module for Cranelift `fork()` via `temen_durable::TransformOpts::fork`
-/// when it declares a `ShadowArena` (`region_fits(0)`), is not already durable-instrumented, and
-/// contains at least one POSIX `fork` call site (`CallImport` resolving to `OP_FORK`, or
-/// `CallCap(CAP_POSIX, OP_FORK)`).
-fn posix_fork_transform(m: &Module) -> Option<(Module, u32)> {
-    let arena = m.memory?.shadow?;
-    if !arena.region_fits(0) {
-        return None;
-    }
-    let already_instrumented = m.funcs.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, temen_ir::Inst::DurableShadowBase))
-        })
-    });
-    if already_instrumented {
-        return None;
-    }
-    let fork_imports: Vec<u32> = m
-        .imports
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, im)| {
-            temen_posix::resolve_import(&im.name)
-                .or_else(|| temen_posix::resolve(&im.name))
-                .is_some_and(|c| c.op == temen_posix::OP_FORK)
-                .then_some(idx as u32)
-        })
-        .collect();
-    let is_fork_inst = |inst: &temen_ir::Inst| match inst {
-        temen_ir::Inst::CallImport(c) => fork_imports.contains(&c.import),
-        temen_ir::Inst::CallSym(c) => fork_imports.contains(&c.import),
-        temen_ir::Inst::CapCall(c) => {
-            temen_ir::is_non_builtin_iface(c.type_id) && c.op == temen_posix::OP_FORK
-        }
-        _ => false,
-    };
-    let has_site = m
-        .funcs
-        .iter()
-        .any(|f| f.blocks.iter().any(|b| b.insts.iter().any(is_fork_inst)));
-    if !has_site {
-        return None;
-    }
-    let t = temen_durable::transform(m, &temen_durable::TransformOpts::fork(&is_fork_inst)).ok()?;
-    Some((t.module, t.body[0]))
-}
-
-fn compile_for_backend_with_fork(
-    backend: Backend,
-    m: &Module,
-    code_cache: Option<&Arc<CodeCache>>,
-    fork_tf: &temen_runtime::ForkTransformFn,
-) -> Option<Engine> {
-    match backend {
-        Backend::Bytecode => compile_for_backend(backend, m, code_cache),
-        Backend::Jit => match code_cache {
-            Some(cache) => cache
-                .get_or_compile_cranelift_fork(
-                    m,
-                    temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
-                    fork_tf,
-                )
-                .ok(),
-            None => match fork_tf(m) {
-                Some((inst, entry)) => temen_runtime::compile_cranelift_with_opts(
-                    &inst,
-                    temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
-                    false,
-                    Some(entry),
-                )
-                .ok(),
-                None => compile_cranelift(m).ok(),
-            },
-        },
-    }
-}
-
 /// Run a no-C Nim / POSIX program natively on `temen-runtime` (`Backend::Bytecode` or
 /// `Backend::Jit`), sharing `jit_code`'s `CodeCache` across root, `exec.commands`, and
 /// `ModuleLoader` built programs.
@@ -1408,13 +1321,12 @@ pub(crate) fn run_nim_noc_native(
     cpus: Option<usize>,
 ) -> Result<Outcome, String> {
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
-    let fork_tf: temen_runtime::ForkTransformFn = Arc::new(posix_fork_transform);
     type CompiledCmds<'a> = Vec<(Engine, &'a [String])>;
     let try_compile_all = |b: Backend| -> Option<(Engine, CompiledCmds<'_>, Backend)> {
-        let engine = compile_for_backend_with_fork(b, module, code_cache, &fork_tf)?;
+        let engine = compile_for_backend(b, module, code_cache)?;
         let mut compiled_cmds = Vec::with_capacity(exec.commands.len());
         for (cmd, paths) in exec.commands {
-            let cmd_eng = compile_for_backend_with_fork(b, cmd.as_ref(), code_cache, &fork_tf)?;
+            let cmd_eng = compile_for_backend(b, cmd.as_ref(), code_cache)?;
             compiled_cmds.push((cmd_eng, paths.as_slice()));
         }
         Some((engine, compiled_cmds, b))
@@ -1466,7 +1378,6 @@ pub(crate) fn run_nim_noc_native(
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
         args_blob,
         code_cache: code_cache.cloned(),
-        fork_transform: matches!(effective_backend, Backend::Jit).then_some(fork_tf),
         ..RuntimeConfig::default()
     };
     cfg.initial_grants.push(InitialGrant {
@@ -1484,8 +1395,7 @@ pub(crate) fn run_nim_noc_native(
     }
     posix.configure_run(&mut cfg);
     note_cutover();
-    let entry_func = engine.fork_entry().unwrap_or(0);
-    let out = runtime_run(engine, entry_func, &[], cfg);
+    let out = runtime_run(engine, 0, &[], cfg);
     publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
     outcome_from_runtime(
