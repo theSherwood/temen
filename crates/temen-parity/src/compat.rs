@@ -1,0 +1,941 @@
+//! # Unified runtime compatibility matrix (`COMPATIBILITY.md`, `#3356`, `INVARIANTS.md` #14 & #15)
+//!
+//! Replaces the overlapping `FRONTIER.md` (`#1413`) and `RUN_MODES.md` (`#2545`) matrices with
+//! **one** post-consolidation compatibility model over the single `temen-runtime` kernel:
+//!
+//! 1. **Capabilities** ([`Capability`] × [`Axis`]) — compile-time exhaustive over
+//!    `temen_ir::cap_id` (`0..=12`) plus non-builtin powerbox kinds (`PipeEnd`, `WebGPU`,
+//!    `HostIface`, `Offer`, `LiveImpl`).
+//! 2. **Runtime Mechanics** ([`Mechanic`] × [`ExecAxis`]) — derived mechanically by folding
+//!    [`mechanic_exception`] across the [`Runner`]s implementing each execution axis.
+//! 3. **Mode Compositions** ([`Composition`]) — explicit orthogonal combinations (replacing the
+//!    noisy 7×7 triangle and unexecuted `config_exception` prose), showing exact `N/M` pass counts
+//!    derived from the same [`mechanic_exception`] table.
+//!
+//! Every `NotYet` cell cites an open GitHub issue (`every_known_gap_names_its_issue`), and
+//! `tests/compat_conformance.rs` (native, Linux/macOS/Windows) + `browser/` (`#3357`, Node/Chromium)
+//! enforce every audited cell bidirectionally: unexpected failures break CI, and passing runs with
+//! a stale `NotYet` exception break CI until the gap is deleted and its issue closed.
+
+use crate::probes::Mechanic;
+use crate::{Cell, Status};
+
+const fn cell(status: Status, note: &'static str) -> Cell {
+    Cell { status, note }
+}
+
+const F: Cell = cell(Status::Full, "");
+
+const fn declines(note: &'static str) -> Cell {
+    cell(Status::Declines, note)
+}
+
+const fn not_yet(note: &'static str) -> Cell {
+    cell(Status::NotYet, note)
+}
+
+const fn conditional(note: &'static str) -> Cell {
+    cell(Status::Conditional, note)
+}
+
+// ---- Axes (INVARIANTS.md #14) --------------------------------------------------------------------
+
+/// The 12 compatibility columns — matching `INVARIANTS.md` #14's axes directly on the
+/// post-consolidation runtime.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Axis {
+    /// `Engine::Bytecode` with `RunMode::Cooperative` — the canonical reference executor.
+    Coop,
+    /// `Engine::Bytecode` with `RunMode::Parallel` (OS threads natively, Web Workers in browser).
+    Parallel,
+    /// `Engine::Cranelift` with `RunMode::Parallel`.
+    Cranelift,
+    /// `wasm32` browser build (`CoopPump` + Worker `Parallel`). Audited in `#3357`.
+    Browser,
+    /// Browser + `temen-wasm-jit` emitted tier (leaf accelerator). Audited in `#3357`.
+    WasmJit,
+    /// Embedder-driven stepping (`CoopPump` / `ParallelRun`).
+    Held,
+    /// Canonical `v61` `FrameSnap` freeze + same- and cross-engine thaw.
+    FreezeThaw,
+    /// `RuntimeDebugSession` (forward + reverse stepping + live-attach).
+    Debugger,
+    /// `DomainSession` multi-frame re-entry.
+    Reactor,
+    /// Re-granted into and executed inside a `§14` child domain.
+    Nesting,
+    /// Executed from a `§22` guest-JIT unit (installed & invoked) or Stage 4 PIC library.
+    CodeOrigin,
+    /// Multi-target parity (`Linux x86-64` · `macOS aarch64` · `Windows x86-64` · `wasm32`).
+    Targets,
+}
+
+impl Axis {
+    pub const ALL: [Axis; 12] = [
+        Axis::Coop,
+        Axis::Parallel,
+        Axis::Cranelift,
+        Axis::Browser,
+        Axis::WasmJit,
+        Axis::Held,
+        Axis::FreezeThaw,
+        Axis::Debugger,
+        Axis::Reactor,
+        Axis::Nesting,
+        Axis::CodeOrigin,
+        Axis::Targets,
+    ];
+
+    /// The 10 execution axes shown for Runtime Mechanics (`Nesting` and `CodeOrigin` are
+    /// capability-level axes).
+    pub const EXEC: [Axis; 10] = [
+        Axis::Coop,
+        Axis::Parallel,
+        Axis::Cranelift,
+        Axis::Browser,
+        Axis::WasmJit,
+        Axis::Held,
+        Axis::FreezeThaw,
+        Axis::Debugger,
+        Axis::Reactor,
+        Axis::Targets,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Axis::Coop => "coop",
+            Axis::Parallel => "parallel",
+            Axis::Cranelift => "cranelift",
+            Axis::Browser => "browser",
+            Axis::WasmJit => "wasm_jit",
+            Axis::Held => "held",
+            Axis::FreezeThaw => "freeze_thaw",
+            Axis::Debugger => "debugger",
+            Axis::Reactor => "reactor",
+            Axis::Nesting => "nesting",
+            Axis::CodeOrigin => "code_origin",
+            Axis::Targets => "targets",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Axis::Coop => "Coop",
+            Axis::Parallel => "Parallel",
+            Axis::Cranelift => "Cranelift",
+            Axis::Browser => "Browser",
+            Axis::WasmJit => "wasm-JIT",
+            Axis::Held => "Held",
+            Axis::FreezeThaw => "Freeze/Thaw",
+            Axis::Debugger => "Debugger",
+            Axis::Reactor => "Reactor",
+            Axis::Nesting => "Nesting",
+            Axis::CodeOrigin => "Code Origin",
+            Axis::Targets => "Targets",
+        }
+    }
+
+    pub fn question(self) -> &'static str {
+        match self {
+            Axis::Coop => {
+                "Engine::Bytecode on RunMode::Cooperative — the canonical reference executor"
+            }
+            Axis::Parallel => {
+                "Engine::Bytecode on RunMode::Parallel (OS threads natively, Web Workers in browser)"
+            }
+            Axis::Cranelift => "Engine::Cranelift native JIT on RunMode::Parallel",
+            Axis::Browser => "wasm32 browser build (CoopPump + Worker Parallel; audited in #3357)",
+            Axis::WasmJit => {
+                "temen-wasm-jit emitted leaf tier (cap/concurrency ops fold to Bytecode; runtime audited in #3357)"
+            }
+            Axis::Held => "embedder-held stepping via CoopPump (Cooperative and Parallel)",
+            Axis::FreezeThaw => {
+                "canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, and Reactor"
+            }
+            Axis::Debugger => {
+                "RuntimeDebugSession forward + reverse stepping and live-attach from frozen artifacts"
+            }
+            Axis::Reactor => "DomainSession multi-frame re-entry (one-shot call_func and held begin_pump)",
+            Axis::Nesting => "re-grantable into a §14 child domain via Instantiator op 0",
+            Axis::CodeOrigin => "identical answers from a §22 guest-JIT unit (install + invoke) and base module",
+            Axis::Targets => "native CI parity across Linux x86-64, macOS aarch64, Windows x86-64 (+ wasm32 in #3357)",
+        }
+    }
+
+    /// True when conformance tests actively enforce this column today.
+    pub fn conformed(self) -> bool {
+        !matches!(self, Axis::Browser)
+    }
+}
+
+// ---- Concrete Runners (the single source of truth for Mechanics & Compositions) ------------------
+
+/// Every concrete execution runner driven by conformance tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Runner {
+    /// `temen_runtime::run` on `Engine::Bytecode` (`RunMode::Cooperative`).
+    Coop,
+    /// `temen_runtime::run` on `Engine::Bytecode` (`RunMode::Parallel`).
+    Parallel,
+    /// `temen_runtime::run` on `Engine::Cranelift` (`RunMode::Parallel`).
+    Cranelift,
+    /// `CoopPump` on `Engine::Bytecode` (`RunMode::Cooperative`).
+    HeldCoop,
+    /// `CoopPump` on `Engine::Bytecode` (`RunMode::Parallel`).
+    HeldParallel,
+    /// Freeze + thaw (`v61` `FrameSnap`) on `Engine::Bytecode` (`RunMode::Cooperative`).
+    FreezeCoop,
+    /// Freeze + thaw (`v61` `FrameSnap`) on `Engine::Bytecode` (`RunMode::Parallel`).
+    FreezeParallel,
+    /// Freeze + thaw (`v61` `FrameSnap`) on `Engine::Cranelift` (`RunMode::Parallel`).
+    FreezeCranelift,
+    /// Cross-engine freeze + thaw: freeze `Bytecode` → thaw `Cranelift`, and freeze `Cranelift` → thaw `Bytecode`.
+    FreezeCrossEngine,
+    /// Freeze + thaw from a held `CoopPump` (`trigger_freeze` / `freeze_now` → `thaw_with_args`).
+    FreezeHeld,
+    /// Freeze + live-attach debug (`RuntimeDebugSession::from_artifact_bytes` → step/continue + `freeze()` → thaw).
+    FreezeDebugger,
+    /// Freeze between/during `DomainSession` frames + thaw.
+    FreezeReactor,
+    /// `RuntimeDebugSession` forward execution (plus reverse step smoke).
+    Debugger,
+    /// `DomainSession::call_func` (2 frames over one window and powerbox).
+    ReactorOneShot,
+    /// `DomainSession::begin_pump` (2 held frames over one window and powerbox).
+    ReactorHeld,
+}
+
+impl Runner {
+    pub const NATIVE_ALL: [Runner; 15] = [
+        Runner::Coop,
+        Runner::Parallel,
+        Runner::Cranelift,
+        Runner::HeldCoop,
+        Runner::HeldParallel,
+        Runner::FreezeCoop,
+        Runner::FreezeParallel,
+        Runner::FreezeCranelift,
+        Runner::FreezeCrossEngine,
+        Runner::FreezeHeld,
+        Runner::FreezeDebugger,
+        Runner::FreezeReactor,
+        Runner::Debugger,
+        Runner::ReactorOneShot,
+        Runner::ReactorHeld,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Runner::Coop => "Coop (Bytecode)",
+            Runner::Parallel => "Parallel (Bytecode)",
+            Runner::Cranelift => "Cranelift JIT",
+            Runner::HeldCoop => "Held (CoopPump · Coop)",
+            Runner::HeldParallel => "Held (CoopPump · Parallel)",
+            Runner::FreezeCoop => "Freeze/Thaw (Bytecode Coop)",
+            Runner::FreezeParallel => "Freeze/Thaw (Bytecode Parallel)",
+            Runner::FreezeCranelift => "Freeze/Thaw (Cranelift)",
+            Runner::FreezeCrossEngine => "Freeze/Thaw (Cross-Engine Bytecode↔Cranelift)",
+            Runner::FreezeHeld => "Freeze/Thaw (Held CoopPump)",
+            Runner::FreezeDebugger => "Freeze/Thaw (Debugger Live-Attach)",
+            Runner::FreezeReactor => "Freeze/Thaw (Reactor DomainSession)",
+            Runner::Debugger => "Debugger (RuntimeDebugSession)",
+            Runner::ReactorOneShot => "Reactor (DomainSession::call_func)",
+            Runner::ReactorHeld => "Reactor (DomainSession::begin_pump)",
+        }
+    }
+
+    pub fn uses_cranelift(self) -> bool {
+        matches!(
+            self,
+            Runner::Cranelift | Runner::FreezeCranelift | Runner::FreezeCrossEngine
+        )
+    }
+
+    pub fn is_unheld(self) -> bool {
+        matches!(
+            self,
+            Runner::Coop
+                | Runner::Parallel
+                | Runner::Cranelift
+                | Runner::FreezeCoop
+                | Runner::FreezeParallel
+                | Runner::FreezeCranelift
+                | Runner::FreezeCrossEngine
+                | Runner::FreezeReactor
+                | Runner::ReactorOneShot
+        )
+    }
+}
+
+/// Which native runners feed each [`Axis`] for the Runtime Mechanics table.
+pub fn runners_for_axis(axis: Axis) -> &'static [Runner] {
+    match axis {
+        Axis::Coop => &[Runner::Coop],
+        Axis::Parallel => &[Runner::Parallel],
+        Axis::Cranelift => &[Runner::Cranelift],
+        Axis::Held => &[Runner::HeldCoop, Runner::HeldParallel],
+        Axis::FreezeThaw => &[
+            Runner::FreezeCoop,
+            Runner::FreezeParallel,
+            Runner::FreezeCranelift,
+            Runner::FreezeCrossEngine,
+            Runner::FreezeHeld,
+            Runner::FreezeDebugger,
+            Runner::FreezeReactor,
+        ],
+        Axis::Debugger => &[Runner::Debugger],
+        Axis::Reactor => &[Runner::ReactorOneShot, Runner::ReactorHeld],
+        Axis::Targets => &[Runner::Coop, Runner::Parallel, Runner::Cranelift],
+        Axis::Browser | Axis::WasmJit | Axis::Nesting | Axis::CodeOrigin => &[],
+    }
+}
+
+// ---- Shared notes --------------------------------------------------------------------------------
+
+const FIBER_RT: &str =
+    "Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere";
+const OS_SHMEM_JIT: &str = "Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift";
+const LEAF_DECLINE: &str =
+    "leaf accelerator: cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
+const EXEC_REACTOR: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
+const FORK_FREEZE_REACTOR: &str = "fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681)";
+const TARGETS_NATIVE_ONLY: &str = "verified across Linux x86-64, macOS aarch64, Windows x86-64; wasm32 browser runner wired in #3357";
+const BROWSER_PENDING: &str = "browser/wasm-JIT portable probe runner wired in #3357";
+
+// ---- Mechanic × Runner Exception Table (THE single source of truth) ------------------------------
+
+/// What `runner` does with `mechanic` when it is not plain `Status::Full` (`None`).
+///
+/// Both the Runtime Mechanics table and the Mode Compositions table fold directly from this
+/// function, and `tests/compat_conformance.rs` holds every single `(Mechanic, Runner)` run to it.
+pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
+    use Mechanic::*;
+    use Runner::*;
+    Some(match (m, r) {
+        // Cranelift fiber/thread/child targets.
+        (Threads | Fibers | Children | Fork, r) if r.uses_cranelift() => conditional(FIBER_RT),
+
+        // SharedRegion on Cranelift needs an OS shmem backing (probe supplies one on native).
+        (SharedRegion, r) if r.uses_cranelift() => conditional(OS_SHMEM_JIT),
+
+        // Exec inside a multi-frame Reactor replaces the image on frame 0 so frame 1 cannot re-enter
+        // frame 0's signature with the original arguments.
+        (Exec, ReactorOneShot | ReactorHeld | FreezeReactor) => declines(EXEC_REACTOR),
+
+        // Fork spawns a persistent server child and holds a LiveImpl handle across frames, which
+        // blocks DomainSession::freeze_idle (#1681).
+        (Fork, FreezeReactor) => not_yet(FORK_FREEZE_REACTOR),
+
+        _ => return None,
+    })
+}
+
+/// Fold a slice of per-runner [`Status`] values into a single cell status.
+pub fn fold_status(statuses: &[Status]) -> Option<Status> {
+    if statuses.is_empty() {
+        return None;
+    }
+    if statuses.contains(&Status::NotYet) {
+        return Some(Status::NotYet);
+    }
+    if statuses.iter().all(|s| *s == Status::Full) {
+        return Some(Status::Full);
+    }
+    if statuses.iter().all(|s| *s == Status::Declines) {
+        return Some(Status::Declines);
+    }
+    if statuses.iter().all(|s| *s == Status::Unaudited) {
+        return Some(Status::Unaudited);
+    }
+    Some(Status::Conditional)
+}
+
+/// Fold [`mechanic_exception`] over the runners feeding `axis` to produce the matrix cell
+/// `(Status, summary_note)` for `(mechanic, axis)`.
+pub fn mechanic_axis_cell(m: Mechanic, axis: Axis) -> (Status, String) {
+    match axis {
+        Axis::Browser => return (Status::Unaudited, BROWSER_PENDING.into()),
+        Axis::WasmJit => {
+            // Every mechanic probe uses concurrency, caps, or dynamic code — all of which
+            // temen-wasm-jit leaf-folds to Bytecode by design; runtime tier-up interaction is
+            // audited in #3357.
+            return (Status::Unaudited, BROWSER_PENDING.into());
+        }
+        Axis::Nesting | Axis::CodeOrigin => {
+            return (Status::Unaudited, String::new());
+        }
+        _ => {}
+    }
+
+    let runners = runners_for_axis(axis);
+    let mut statuses = Vec::with_capacity(runners.len());
+    let mut notes: Vec<String> = Vec::new();
+    for &r in runners {
+        match mechanic_exception(m, r) {
+            None => statuses.push(Status::Full),
+            Some(c) => {
+                statuses.push(c.status);
+                if !c.note.is_empty() {
+                    let entry = format!("{}: {}", r.label(), c.note);
+                    if !notes.contains(&entry) {
+                        notes.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    let status = fold_status(&statuses).unwrap_or(Status::Unaudited);
+    if axis == Axis::Targets && status == Status::Full {
+        return (Status::Conditional, TARGETS_NATIVE_ONLY.into());
+    }
+    (status, notes.join("; "))
+}
+
+// ---- Section 1: Capabilities (compile-time exhaustive over temen_ir::cap_id) ---------------------
+
+/// Every powerbox capability kind (`temen_ir::cap_id` `0..=12` plus non-builtin powerbox shapes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Capability {
+    Stream,
+    PipeEnd,
+    Exit,
+    Clock,
+    AddressSpace,
+    SharedRegion,
+    Post,
+    Instantiator,
+    Budget,
+    Code,
+    ModuleLoader,
+    Jit,
+    FreezeAuthority,
+    Attester,
+    WebGpu,
+    HostIface,
+    Offer,
+    LiveImpl,
+}
+
+impl Capability {
+    pub const ALL: [Capability; 18] = [
+        Capability::Stream,
+        Capability::PipeEnd,
+        Capability::Exit,
+        Capability::Clock,
+        Capability::AddressSpace,
+        Capability::SharedRegion,
+        Capability::Post,
+        Capability::Instantiator,
+        Capability::Budget,
+        Capability::Code,
+        Capability::ModuleLoader,
+        Capability::Jit,
+        Capability::FreezeAuthority,
+        Capability::Attester,
+        Capability::WebGpu,
+        Capability::HostIface,
+        Capability::Offer,
+        Capability::LiveImpl,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Capability::Stream => "Stream",
+            Capability::PipeEnd => "PipeEnd",
+            Capability::Exit => "Exit",
+            Capability::Clock => "Clock",
+            Capability::AddressSpace => "AddressSpace",
+            Capability::SharedRegion => "SharedRegion",
+            Capability::Post => "Post",
+            Capability::Instantiator => "Instantiator",
+            Capability::Budget => "Budget",
+            Capability::Code => "Code",
+            Capability::ModuleLoader => "ModuleLoader",
+            Capability::Jit => "Jit",
+            Capability::FreezeAuthority => "FreezeAuthority",
+            Capability::Attester => "Attester",
+            Capability::WebGpu => "WebGPU",
+            Capability::HostIface => "HostIface",
+            Capability::Offer => "Offer",
+            Capability::LiveImpl => "LiveImpl",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Capability::Stream => "stream",
+            Capability::PipeEnd => "pipe_end",
+            Capability::Exit => "exit",
+            Capability::Clock => "clock",
+            Capability::AddressSpace => "address_space",
+            Capability::SharedRegion => "shared_region",
+            Capability::Post => "post",
+            Capability::Instantiator => "instantiator",
+            Capability::Budget => "budget",
+            Capability::Code => "code",
+            Capability::ModuleLoader => "module_loader",
+            Capability::Jit => "jit",
+            Capability::FreezeAuthority => "freeze_authority",
+            Capability::Attester => "attester",
+            Capability::WebGpu => "webgpu",
+            Capability::HostIface => "host_iface",
+            Capability::Offer => "offer",
+            Capability::LiveImpl => "live_impl",
+        }
+    }
+
+    /// Builtin `temen_ir::cap_id` constant for this capability, if it has one.
+    pub fn cap_id(self) -> Option<u32> {
+        use temen_ir::cap_id as c;
+        Some(match self {
+            Capability::Stream | Capability::PipeEnd => c::STREAM,
+            Capability::Exit => c::EXIT,
+            Capability::Clock => c::CLOCK,
+            Capability::AddressSpace => c::ADDRESS_SPACE,
+            Capability::SharedRegion => c::SHARED_REGION,
+            Capability::Post => c::POST,
+            Capability::Instantiator => c::INSTANTIATOR,
+            Capability::Budget => c::BUDGET,
+            Capability::Code => c::CODE,
+            Capability::ModuleLoader => c::MODULE_LOADER,
+            Capability::Jit => c::JIT,
+            Capability::FreezeAuthority => c::FREEZE_AUTHORITY,
+            Capability::Attester => c::ATTESTER,
+            Capability::WebGpu
+            | Capability::HostIface
+            | Capability::Offer
+            | Capability::LiveImpl => return None,
+        })
+    }
+}
+
+/// **Exhaustive capability manifest** across all 12 [`Axis`] columns.
+///
+/// Order matches [`Axis::ALL`]:
+/// `[Coop, Parallel, Cranelift, Browser, WasmJit, Held, FreezeThaw, Debugger, Reactor, Nesting, CodeOrigin, Targets]`.
+pub fn capability_axes(cap: Capability) -> [Cell; 12] {
+    let leaf = declines(LEAF_DECLINE);
+    let nat_targets = conditional(TARGETS_NATIVE_ONLY);
+    let browser_u = cell(Status::Unaudited, BROWSER_PENDING);
+
+    match cap {
+        Capability::Stream => [
+            F, F, F, browser_u, leaf, F, F, F, F, F, F, nat_targets,
+        ],
+        Capability::PipeEnd => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            conditional("cut-internal pipes ride the snapshot (#1680); external-endpoint pipes are the cut boundary"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+        Capability::Exit => [
+            F, F, F, browser_u, leaf, F, F, F, F, F, F, nat_targets,
+        ],
+        Capability::Clock => [
+            F, F, F, browser_u, leaf, F, F, F, F, F, F, nat_targets,
+        ],
+        Capability::AddressSpace => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            F,
+            F,
+            F,
+            declines("each child gets its own AddressSpace over its own window"),
+            F,
+            nat_targets,
+        ],
+        Capability::SharedRegion => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            conditional("cut-local regions ride the snapshot with aliases; external/file-backed regions are the cut boundary"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+        Capability::Post => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            conditional("posts targeting a cut-local SharedRegion ride with it; external targets are the cut boundary"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+        Capability::Instantiator => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            F,
+            F,
+            F,
+            declines("each child gets its own Instantiator over its own window"),
+            F,
+            nat_targets,
+        ],
+        Capability::Budget => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            F,
+            F,
+            F,
+            declines("not re-grantable by name: a child receives its own sub-budget node (#1944)"),
+            F,
+            nat_targets,
+        ],
+        Capability::Code => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            conditional("durable for attested-freezable Modules, JitUnits (TAG_JIT), and Stage 4 PIC CompiledLibrary/LinkedProgram (#3345); un-attested guest Code refuses snapshot"),
+            F,
+            F,
+            conditional("standalone Module/CompiledLibrary/LinkedProgram re-grants into children; domain-local JitUnit handles stay bound to their Jit table"),
+            F,
+            nat_targets,
+        ],
+        Capability::ModuleLoader => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            not_yet("NonDurableKind::ModuleLoader — a live loader refuses freeze (#1682)"),
+            F,
+            F,
+            declines("not re-grantable into children: minting authority must be granted explicitly"),
+            F,
+            nat_targets,
+        ],
+        Capability::Jit => [
+            F, F, F, browser_u, leaf, F, F, F, F, F, F, nat_targets,
+        ],
+        Capability::FreezeAuthority => [
+            F, F, F, browser_u, leaf, F, F, F, F, F, F, nat_targets,
+        ],
+        Capability::Attester => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            declines("Attester authority is never serialized into untrusted snapshot bytes (#3263)"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+        Capability::WebGpu => [
+            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
+            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
+            not_yet("WebGPU capability is not yet promoted into temen-run / standard native runtime (#2839)"),
+            conditional("available in browser where navigator.gpu (or lavapipe in CI) provides an adapter"),
+            leaf,
+            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
+            declines("live GPU device/buffer handles are external host state and non-durable"),
+            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
+            not_yet("WebGPU capability is not yet promoted into temen-run (#2839)"),
+            not_yet("WebGPU nesting promotion tracked in #2839"),
+            not_yet("WebGPU code-origin promotion tracked in #2839"),
+            conditional("tested on Linux lavapipe (temen-webgpu CI job) and browser; #2839 promotes across all targets"),
+        ],
+        Capability::HostIface => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            conditional("durable when the host re-supplies the matching named grant on thaw"),
+            F,
+            F,
+            conditional("only a forkable HostIface (carrying a fork factory) crosses into a child"),
+            F,
+            nat_targets,
+        ],
+        Capability::Offer => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            not_yet("wired Offer handles are non-durable (#1681)"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+        Capability::LiveImpl => [
+            F,
+            F,
+            F,
+            browser_u,
+            leaf,
+            F,
+            not_yet("LiveImpl handles pointing at a running peer domain are non-durable (#1681)"),
+            F,
+            F,
+            F,
+            F,
+            nat_targets,
+        ],
+    }
+}
+
+/// Convenience lookup for one `(Capability, Axis)` cell.
+pub fn capability_cell(cap: Capability, axis: Axis) -> Cell {
+    capability_axes(cap)[axis as usize]
+}
+
+// ---- Section 3: Mode Compositions (explicit orthogonal rows with N/M pass counts) ----------------
+
+/// One orthogonal mode × mode composition tracked directly in `COMPATIBILITY.md`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Composition {
+    FreezeCoop,
+    FreezeParallel,
+    FreezeCranelift,
+    FreezeCrossEngine,
+    FreezeHeld,
+    FreezeDebugger,
+    FreezeReactor,
+    FreezeBrowserWasmJit,
+    DebuggerForwardReverse,
+    DebuggerLiveAttachCranelift,
+    HeldNative,
+    HeldCranelift,
+    HeldBrowser,
+    ReactorNative,
+    ReactorParallelAndCranelift,
+    WarmBrowser,
+}
+
+impl Composition {
+    pub const ALL: [Composition; 16] = [
+        Composition::FreezeCoop,
+        Composition::FreezeParallel,
+        Composition::FreezeCranelift,
+        Composition::FreezeCrossEngine,
+        Composition::FreezeHeld,
+        Composition::FreezeDebugger,
+        Composition::FreezeReactor,
+        Composition::FreezeBrowserWasmJit,
+        Composition::DebuggerForwardReverse,
+        Composition::DebuggerLiveAttachCranelift,
+        Composition::HeldNative,
+        Composition::HeldCranelift,
+        Composition::HeldBrowser,
+        Composition::ReactorNative,
+        Composition::ReactorParallelAndCranelift,
+        Composition::WarmBrowser,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Composition::FreezeCoop => "freeze_coop",
+            Composition::FreezeParallel => "freeze_parallel",
+            Composition::FreezeCranelift => "freeze_cranelift",
+            Composition::FreezeCrossEngine => "freeze_cross_engine",
+            Composition::FreezeHeld => "freeze_held",
+            Composition::FreezeDebugger => "freeze_debugger",
+            Composition::FreezeReactor => "freeze_reactor",
+            Composition::FreezeBrowserWasmJit => "freeze_browser_wasm_jit",
+            Composition::DebuggerForwardReverse => "debugger_forward_reverse",
+            Composition::DebuggerLiveAttachCranelift => "debugger_live_attach_cranelift",
+            Composition::HeldNative => "held_native",
+            Composition::HeldCranelift => "held_cranelift",
+            Composition::HeldBrowser => "held_browser",
+            Composition::ReactorNative => "reactor_native",
+            Composition::ReactorParallelAndCranelift => "reactor_parallel_cranelift",
+            Composition::WarmBrowser => "warm_browser",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Composition::FreezeCoop => "Freeze → Thaw · Bytecode Coop",
+            Composition::FreezeParallel => "Freeze → Thaw · Bytecode Parallel",
+            Composition::FreezeCranelift => "Freeze → Thaw · Cranelift",
+            Composition::FreezeCrossEngine => "Freeze → Thaw · Cross-Engine (Bytecode ↔ Cranelift)",
+            Composition::FreezeHeld => "Freeze → Thaw · Held (CoopPump)",
+            Composition::FreezeDebugger => "Freeze → Thaw · Debugger (RuntimeDebugSession)",
+            Composition::FreezeReactor => "Freeze → Thaw · Reactor (DomainSession)",
+            Composition::FreezeBrowserWasmJit => "Freeze → Thaw · Browser + wasm-JIT",
+            Composition::DebuggerForwardReverse => "Debugger (Forward + Reverse) · Bytecode Coop",
+            Composition::DebuggerLiveAttachCranelift => {
+                "Debugger (Live-Attach) · Frozen Cranelift → Bytecode"
+            }
+            Composition::HeldNative => "Held (CoopPump) · Bytecode Coop & Parallel",
+            Composition::HeldCranelift => "Held · Cranelift",
+            Composition::HeldBrowser => "Held (CoopPump) · Browser & wasm-JIT",
+            Composition::ReactorNative => "Reactor (DomainSession) · One-shot & Held",
+            Composition::ReactorParallelAndCranelift => "Reactor · Bytecode Parallel & Cranelift",
+            Composition::WarmBrowser => "Warm Snapshot · Browser & wasm-JIT",
+        }
+    }
+
+    /// Backing native runners whose mechanic verdicts mechanically compute this row's `N/M` count
+    /// and status. Empty for compositions that are browser-only (`#3357`) or open design gaps.
+    pub fn runners(self) -> &'static [Runner] {
+        match self {
+            Composition::FreezeCoop => &[Runner::FreezeCoop],
+            Composition::FreezeParallel => &[Runner::FreezeParallel],
+            Composition::FreezeCranelift => &[Runner::FreezeCranelift],
+            Composition::FreezeCrossEngine => &[Runner::FreezeCrossEngine],
+            Composition::FreezeHeld => &[Runner::FreezeHeld],
+            Composition::FreezeDebugger => &[Runner::FreezeDebugger],
+            Composition::FreezeReactor => &[Runner::FreezeReactor],
+            Composition::DebuggerForwardReverse => &[Runner::Debugger],
+            Composition::HeldNative => &[Runner::HeldCoop, Runner::HeldParallel],
+            Composition::ReactorNative => &[Runner::ReactorOneShot, Runner::ReactorHeld],
+            // Dedicated scenario test (not all 14 mechanics): pinned directly in compat_conformance.
+            Composition::DebuggerLiveAttachCranelift => &[],
+            // Open native gaps / browser-only (#3357).
+            Composition::FreezeBrowserWasmJit
+            | Composition::HeldCranelift
+            | Composition::HeldBrowser
+            | Composition::ReactorParallelAndCranelift
+            | Composition::WarmBrowser => &[],
+        }
+    }
+}
+
+/// Summary of one [`Composition`] row for Markdown + JSON rendering.
+#[derive(Clone, Debug)]
+pub struct CompositionRow {
+    pub composition: Composition,
+    pub status: Status,
+    /// `(passed_or_conditional, total)` across all `(Mechanic, Runner)` pairs for runner-backed
+    /// compositions, or `None` for scenario-only / browser-pending / unimplemented rows.
+    pub counts: Option<(usize, usize)>,
+    pub note: String,
+}
+
+/// Compute the summary row for `comp` mechanically from [`mechanic_exception`] (zero drift!).
+pub fn composition_row(comp: Composition) -> CompositionRow {
+    let runners = comp.runners();
+    if !runners.is_empty() {
+        let mut total = 0usize;
+        let mut passed = 0usize;
+        let mut statuses = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        for &r in runners {
+            for &m in &Mechanic::ALL {
+                total += 1;
+                match mechanic_exception(m, r) {
+                    None => {
+                        passed += 1;
+                        statuses.push(Status::Full);
+                    }
+                    Some(c) => {
+                        if c.status == Status::Conditional {
+                            passed += 1;
+                        }
+                        statuses.push(c.status);
+                        let item = format!("{}: {}", m.label(), c.note);
+                        if !notes.contains(&item) {
+                            notes.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        let status = fold_status(&statuses).unwrap_or(Status::Full);
+        return CompositionRow {
+            composition: comp,
+            status,
+            counts: Some((passed, total)),
+            note: notes.join("; "),
+        };
+    }
+
+    match comp {
+        Composition::DebuggerLiveAttachCranelift => CompositionRow {
+            composition: comp,
+            status: Status::Full,
+            counts: Some((1, 1)),
+            note: "Cranelift freezes mid-run → RuntimeDebugSession::from_artifact_bytes attaches, steps backward, and resumes (#3344)".into(),
+        },
+        Composition::HeldCranelift => CompositionRow {
+            composition: comp,
+            status: Status::NotYet,
+            counts: None,
+            note: "embedder-held stepping is currently Bytecode-only; holding Cranelift is tracked in #2561".into(),
+        },
+        Composition::ReactorParallelAndCranelift => CompositionRow {
+            composition: comp,
+            status: Status::NotYet,
+            counts: None,
+            note: "DomainSession general-powerbox reactor currently runs on Bytecode Coop; Parallel & Cranelift reactors tracked in #2662".into(),
+        },
+        Composition::FreezeBrowserWasmJit
+        | Composition::HeldBrowser
+        | Composition::WarmBrowser => CompositionRow {
+            composition: comp,
+            status: Status::Unaudited,
+            counts: None,
+            note: BROWSER_PENDING.into(),
+        },
+        _ => unreachable!("all runner-backed compositions handled above"),
+    }
+}
+
+/// Summary counts across all Capability and Mechanic cells in `COMPATIBILITY.md`.
+pub fn summary_counts() -> (usize, usize, usize, usize, usize) {
+    let (mut full, mut cond, mut decl, mut notyet, mut unau) = (0, 0, 0, 0, 0);
+    let mut bump = |s: Status| match s {
+        Status::Full => full += 1,
+        Status::Conditional => cond += 1,
+        Status::Declines => decl += 1,
+        Status::NotYet => notyet += 1,
+        Status::Unaudited => unau += 1,
+    };
+    for &c in &Capability::ALL {
+        for cell in capability_axes(c) {
+            bump(cell.status);
+        }
+    }
+    for &m in &Mechanic::ALL {
+        for &a in &Axis::EXEC {
+            bump(mechanic_axis_cell(m, a).0);
+        }
+    }
+    (full, cond, decl, notyet, unau)
+}

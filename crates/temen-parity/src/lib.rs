@@ -1,10 +1,10 @@
-//! # The op × backend parity matrix
+//! # The pure-ISA op × backend parity matrix (`OPS_PARITY.md`, `#3355`)
 //!
 //! One **code-derived, test-checked** source of truth for how every IR op behaves across the four
-//! backends (DESIGN.md §3): the tree-walk interpreter (the oracle), the bytecode interpreter, the
-//! Cranelift JIT, and the wasm-JIT. It answers, at a glance, *where the backends diverge and why* —
-//! driving parity work, recording where parity is **not expected** (a leaf-accelerator fold), and
-//! flagging where parity is **not yet achieved** (a real gap with a convergence plan).
+//! pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9, #14): `OpOracle` (`temen-spec`, the pure-op
+//! mathematical spec), `Bytecode` (`temen-bytecode`, the canonical reference executor), `Cranelift`
+//! (`temen-jit`), and `wasm-JIT` (`temen-wasm-jit`). Runtime capability, concurrency, durability,
+//! and mode-composition compatibility live in [`compat`] (`COMPATIBILITY.md`).
 //!
 //! Two pieces, deliberately split so the classification cannot lie:
 //!
@@ -17,22 +17,19 @@
 //! The **conformance test** (`tests/conformance.rs`) is the honesty pin: it builds a minimal module
 //! for each catalogued op and checks the real backends' `compile` results against this manifest, so a
 //! `Full`/`Declines` here that the backend contradicts is a hard test failure — not silent drift
-//! (INVARIANTS.md #9: "one shared predicate, one definition", differential tests gate every backend
-//! feature). The human-readable [`render_markdown`] view (`OPS_PARITY.md`) is regenerated from the
-//! same data by the `temen-parity-gen` bin and kept fresh by a golden test.
+//! (INVARIANTS.md #9). The human-readable [`render_markdown`] view (`OPS_PARITY.md`) is regenerated
+//! from the same data by the `temen-parity-gen` bin and kept fresh by a golden test.
 
 use temen_ir::*;
 
-/// The four execution strategies (DESIGN.md §3), in matrix-column order. The names match the
-/// crate/short-id vocabulary the owner uses (`temen-tree-walk`, `temen-bytecode`, `temen-jit`,
-/// `temen-wasm-jit`).
+/// The four pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9), in matrix-column order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
-    /// `temen-interp::run` — walks the SSA IR directly. The **oracle**; runs every op.
-    TreeWalk,
-    /// `temen-interp::bytecode` — operand-resolved threaded bytecode. Held bit-exact; runs every op.
+    /// `temen-spec` (`OpOracle`) — pure-IR mathematical semantics oracle (replaces retired tree-walk).
+    OpOracle,
+    /// `temen-bytecode` — operand-resolved threaded bytecode. The canonical reference executor; runs every op.
     Bytecode,
-    /// `temen-jit` — the Cranelift native speed path. Fail-closed: folds its non-subset to the oracle.
+    /// `temen-jit` — the Cranelift native speed path. Fail-closed: folds its non-subset to Bytecode.
     Cranelift,
     /// `temen-wasm-jit` — emits wasm for a host engine's optimizing tiers. A **leaf accelerator**
     /// (DESIGN.md §3): never runs concurrency / cap-call / fiber ops itself.
@@ -41,7 +38,7 @@ pub enum Backend {
 
 impl Backend {
     pub const ALL: [Backend; 4] = [
-        Backend::TreeWalk,
+        Backend::OpOracle,
         Backend::Bytecode,
         Backend::Cranelift,
         Backend::WasmJit,
@@ -50,7 +47,7 @@ impl Backend {
     /// The owner-facing short id / crate name — the matrix column header.
     pub fn short(self) -> &'static str {
         match self {
-            Backend::TreeWalk => "temen-tree-walk",
+            Backend::OpOracle => "temen-spec",
             Backend::Bytecode => "temen-bytecode",
             Backend::Cranelift => "temen-jit",
             Backend::WasmJit => "temen-wasm-jit",
@@ -58,32 +55,26 @@ impl Backend {
     }
 }
 
-/// A backend's parity status for one op — the four buckets the owner asked the matrix to
-/// distinguish.
+/// A backend's parity status for one op or runtime compatibility cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
-    /// Runs the op with **oracle-identical** observable behavior — modulo the deliberately unpinned
+    /// Runs with **reference-identical** observable behavior — modulo the deliberately unpinned
     /// cross-backend deltas (float-NaN bit patterns on the JITs, backend-local handle/funcref index
     /// numbering; DESIGN.md §3/§3a). Parity **achieved**.
     Full,
-    /// **Folds to the oracle by design** — parity is *not expected*. The op runs correctly (some
-    /// faithful engine runs it), just never on *this* backend: a wasm-JIT concurrency/cap/fiber op
-    /// (leaf accelerator), or a lowering that has no counterpart on the target (scalar `fma` has no
-    /// core-wasm opcode).
+    /// **Folds to `Engine::Bytecode` or declines by design** — parity is *not expected*. The op
+    /// runs correctly on the reference executor, just never on *this* tier (e.g., a wasm-JIT
+    /// concurrency/cap/fiber op, or scalar `fma` which has no core-wasm opcode).
     Declines,
-    /// **Not yet lowered** — a real gap this backend *could* close but hasn't. Parity *not yet
-    /// achieved*; carries a convergence note (an ISSUES.md id where one is tracked).
+    /// **Not yet lowered / implemented** — a real gap that should be closed; carries a cited
+    /// GitHub issue (`#1234`).
     NotYet,
-    /// **Target-conditional** — `Full` where a build/target cfg holds, `Declines` elsewhere (the
-    /// Cranelift fiber/thread/`setjmp` ops need the x86-64-unix stack-switch substrate; the wasm-JIT
-    /// is absent on native and the Cranelift JIT on the browser). The note names the condition.
+    /// **Target- or condition-dependent** — `Full` where the noted condition holds, `Declines`
+    /// elsewhere (e.g., Cranelift fiber/thread/`setjmp` ops need `fiber_rt` / `setjmp_rt`).
     Conditional,
-    /// **Not audited** — nobody has established what this cell is. Distinct from [`Status::NotYet`],
-    /// which is a *known* gap with a convergence plan; this is an admission of ignorance.
-    ///
-    /// It exists so the frontier matrix ([`crate::frontier`]) can be honest while it is filled in:
-    /// an unaudited cell is visible, countable, and cannot be mistaken for a passing one. The op ×
-    /// backend matrix has none, and that is itself worth being able to state.
+    /// **Not audited** — no conformance runner enforces this cell yet. Distinct from
+    /// [`Status::NotYet`] (a known gap with a cited issue); this is an explicit admission of
+    /// missing automated coverage.
     Unaudited,
 }
 
@@ -99,10 +90,8 @@ impl Status {
         }
     }
 
-    /// A stable machine id for the JSON view (`OPS_PARITY.json`) — what the playground page keys
-    /// its filters and colours on. Deliberately not the glyph: an emoji is a rendering choice, and a
-    /// consumer that has to `if (cell === "✅")` is coupled to one. Never renumber or rename these
-    /// without updating `browser/web/parity.html`.
+    /// A stable machine id for the JSON views (`ops_parity.json`, `compatibility.json`) — what
+    /// `browser/web/parity.html` keys its filters and colours on.
     pub fn id(self) -> &'static str {
         match self {
             Status::Full => "full",
@@ -114,8 +103,7 @@ impl Status {
     }
 }
 
-/// One backend's verdict for one op: a [`Status`] plus a short human note (reason / issue id /
-/// condition). The note is `""` for a plain `Full`.
+/// One cell verdict: a [`Status`] plus a short human note (reason / issue id / condition).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
     pub status: Status,
@@ -129,38 +117,35 @@ const fn cell(status: Status, note: &'static str) -> Cell {
 /// `Full`, no note — the common case.
 const F: Cell = cell(Status::Full, "");
 
-/// Both interpreters run every op (INVARIANTS.md #9: the oracle never declines, the bytecode engine
-/// is held bit-exact against it). So a manifest row is really "what do the two JITs do?" — this
-/// helper fills the two interpreter columns and takes the two JIT cells.
+/// Both `OpOracle` (`temen-spec`) and `Bytecode` (`temen-bytecode`) cover every pure IR op
+/// (INVARIANTS.md #9). This helper fills the first two columns and takes the two JIT cells.
 const fn row(cranelift: Cell, wasm_jit: Cell) -> [Cell; 4] {
     [F, F, cranelift, wasm_jit]
 }
 
 // ---- shared notes (kept as consts so identical reasons read identically across the matrix) --------
 
-const LEAF: &str = "leaf accelerator: folds to the bytecode interp underneath (DESIGN §3)";
-const HOST_OP: &str = "host cap/handle op — serviced by the oracle, not emitted";
+const LEAF: &str = "leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3)";
+const HOST_OP: &str = "host cap/handle op — serviced by Engine::Bytecode, not emitted to wasm-JIT";
 /// The `fiber_rt` target set, from `temen-jit/build.rs`: unix x86-64, unix aarch64 and Windows
-/// x86-64 (`temen-fiber`'s stack switch). Elsewhere the JIT declines and the interpreters cover the op.
+/// x86-64 (`temen-fiber`'s stack switch). Elsewhere the JIT declines and Bytecode covers the op.
 const FIBER_RT: &str =
-    "Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp \
+    "Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode \
      elsewhere";
 /// `setjmp_rt` is `fiber_rt && unix` (`temen-jit/build.rs`): the JIT calls libc `_setjmp`/`_longjmp`
-/// inline, which is a unix-only dep here, and Windows `setjmp` is SEH-coupled (a separate
-/// follow-on), so the JIT keeps declining there.
+/// inline, which is a unix-only dep here, and Windows `setjmp` is SEH-coupled, so the JIT declines
+/// there.
 const SETJMP_RT: &str =
-    "Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to the interp elsewhere";
+    "Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to Bytecode elsewhere";
 const NO_WASM_OP: &str = "no core-wasm opcode (relaxed-SIMD / scalar-fma only)";
 const SERVE: &str =
-    "native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to the oracle";
-const FUEL_BC: &str = "declines the module (folds to the oracle) rather than adding a native op";
+    "native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode";
+const FUEL_BC: &str = "declines the module (folds to Bytecode) rather than adding a native op";
 const EXEC_GAP: &str =
-    "image-replace on tree-walk (Step::Exec) + bytecode (Op::ExecModule); Cranelift declines the module, which an Instance run folds to the bytecode engine (#2555, FORK.md §8.6)";
+    "image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6)";
 
 /// Reserved cap-interface ids and self-namespace op numbers that appear **directly** in `call.cap`
-/// IR encoding. These mirror `temen_interp::cap_id` and the `temen_interp::CAP_SELF_*` op constants
-/// (pinned equal by the conformance test `capcall_op_numbers_match_the_interpreter`) — duplicated
-/// here as bare data so the classifier keeps its "no backend dep" property (see `Cargo.toml`).
+/// IR encoding. Pinned equal to `temen-ir`'s ABI constants by `tests/conformance.rs`.
 pub mod capcall {
     /// `temen_ir::cap_id::INSTANTIATOR` — the §14 VM-in-VM interface.
     pub const INSTANTIATOR: u32 = temen_ir::cap_id::INSTANTIATOR;
@@ -456,10 +441,7 @@ pub fn supports_term(backend: Backend, term: &Terminator) -> bool {
 mod catalog;
 pub use catalog::{catalog, Focus, Op};
 
-pub mod frontier;
+pub mod compat;
+pub mod probes;
 mod render;
-pub mod run_modes;
-pub use render::{
-    render_frontier_json, render_frontier_markdown, render_json, render_markdown,
-    render_run_modes_json, render_run_modes_markdown,
-};
+pub use render::{render_compat_json, render_compat_markdown, render_json, render_markdown};

@@ -210,6 +210,10 @@ impl<T: LadderRung> CheckpointLadder<T> {
         self.rungs.first_mut().map(|(_, r)| r)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.rungs.iter().map(|(c, r)| (*c, r))
+    }
+
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut T)> {
         self.rungs.iter_mut().map(|(c, r)| (*c, r))
     }
