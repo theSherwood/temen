@@ -757,7 +757,13 @@ impl RuntimeDebugSession {
         for (_, e) in &self.replay_cap_wakes {
             capture_task(e, false);
         }
-        self.root_world.quiesce_and_capture_with_frames(0, &extra)
+        let extra_pbs: Vec<&Powerbox> = self
+            .checkpoints
+            .iter()
+            .flat_map(|(_, cp)| cp.domains.iter().map(|d| &d.powerbox))
+            .collect();
+        self.root_world
+            .quiesce_and_capture_with_frames(0, &extra, &extra_pbs)
     }
 
     /// Enable or disable forward-only mode (disables checkpointing and replay tapes, and drops any

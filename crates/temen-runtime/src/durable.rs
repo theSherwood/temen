@@ -138,6 +138,17 @@ pub fn restore_budget_tree(
 /// - refuses if any `SharedRegion` in the cut has an external `Arc` holder outside the cut
 ///   (`HolderOutsideCut`, Invariant 14 R4).
 pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotError> {
+    validate_durable_cut_with_internal_powerboxes(world, &[])
+}
+
+/// Like [`validate_durable_cut`], additionally crediting read-only internal [`Powerbox`] copies
+/// (such as [`crate::debug::RuntimeDebugSession`]'s internal checkpoint ladder) that hold cloned
+/// `Arc` references to cut-local `SharedRegion`/`PipeEnd` handles without exposing them outside
+/// the session.
+pub(crate) fn validate_durable_cut_with_internal_powerboxes(
+    world: &DomainWorld,
+    extra_pbs: &[&crate::powerbox::Powerbox],
+) -> Result<(), RuntimeSnapshotError> {
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
     let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
     let mut visited: std::collections::HashSet<temen_kernel::DomainId> =
@@ -238,6 +249,24 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
     while let Some(child) = stack.pop() {
         if visited.insert(child.domain.id) {
             inspect_one(&child, &mut regions, &mut pipes, &mut stack)?;
+        }
+    }
+
+    for extra_pb in extra_pbs {
+        for (_, entry) in extra_pb.caps.live() {
+            match &entry.kind {
+                CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
+                    if let Some(e) = regions.get_mut(&r.region_id()) {
+                        e.1 += 1;
+                    }
+                }
+                CapKind::PipeEnd(end) => {
+                    if let Some(e) = pipes.get_mut(&end.pipe().id) {
+                        e.1 += 1;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

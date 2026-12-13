@@ -1,21 +1,21 @@
 # Op × backend parity matrix
 
-**Generated — do not edit by hand.** Regenerate with `cargo run -p temen-parity` after changing the manifest (`crates/temen-parity/src/`). This file is the human-readable view of the exhaustive, test-checked classifier in `temen-parity`; the conformance test (`crates/temen-parity/tests/conformance.rs`) pins every non-skipped row against what the backends actually compile.
+**Generated — do not edit by hand.** Regenerate with `cargo run -p temen-parity` after changing the manifest (`crates/temen-parity/src/`). This file is the human-readable view of the exhaustive, test-checked classifier in `temen-parity`; `tests/conformance.rs` pins every non-skipped row against what the backends actually compile.
 
-Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines observable behavior); the bytecode interpreter is held bit-exact against it; the Cranelift and wasm JITs are fail-closed accelerators that fold their non-subset back to the oracle (INVARIANTS.md #9).
+Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracle`) defines pure-IR op semantics; **`temen-bytecode`** is the canonical reference executor; **`temen-jit`** (Cranelift) and **`temen-wasm-jit`** are fail-closed accelerators that fold unsupported ops to `Engine::Bytecode`. Runtime capability, durability, concurrency, and mode-composition compatibility live in [`COMPATIBILITY.md`](COMPATIBILITY.md).
 
 ## Legend
 
-- ✅ **Full** — runs the op, observable behavior identical to the oracle (modulo the deliberately unpinned float-NaN bits / backend-local handle indices; DESIGN §3/§3a).
-- ⛔ **Declines (parity not expected)** — folds to the oracle by design: a wasm-JIT concurrency/cap/fiber op (leaf accelerator), or a lowering with no target counterpart.
-- 🚧 **Not yet (parity not achieved)** — a real gap this backend could close but hasn't.
-- 🔶 **Conditional** — Full where a build/target cfg holds, Declines elsewhere (the note names the condition).
+- ✅ **Full** — lowers and executes identically to `OpOracle` / `Bytecode` (modulo unpinned float-NaN bits / backend-local handle indices; DESIGN §3/§3a).
+- ⛔ **Declines (parity not expected)** — folds to `Engine::Bytecode` by design (e.g. wasm-JIT leaf accelerator, or ops with no target counterpart).
+- 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
+- 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
 **510 ops.** Across the two JIT columns: 961 ✅ Full · 48 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `i32.const` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32.add` | ✅ | ✅ | ✅ | ✅ |  |
@@ -137,7 +137,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## scalar float
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `f32.const` | ✅ | ✅ | ✅ | ✅ |  |
 | `f32.add` | ✅ | ✅ | ✅ | ✅ |  |
@@ -186,7 +186,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## conversions
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `i64.extend_i32_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.extend_i32_u` | ✅ | ✅ | ✅ | ✅ |  |
@@ -224,7 +224,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## memory
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `i32.load` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.load` | ✅ | ✅ | ✅ | ✅ |  |
@@ -255,7 +255,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## atomics
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `i32.atomic.load` | ✅ | ✅ | ✅ | ✅ | hardware atomic over a shared memory, plain sequence over an unshared one |
 | `i32.atomic.store` | ✅ | ✅ | ✅ | ✅ | hardware atomic over a shared memory, plain sequence over an unshared one |
@@ -276,12 +276,12 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 | `i64.atomic.rmw.xchg` | ✅ | ✅ | ✅ | ✅ | hardware atomic over a shared memory, plain sequence over an unshared one |
 | `i64.atomic.cmpxchg` | ✅ | ✅ | ✅ | ✅ | hardware atomic over a shared memory, plain sequence over an unshared one |
 | `atomic.fence` | ✅ | ✅ | ✅ | ✅ |  |
-| `i32.atomic.wait` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `atomic.notify` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
+| `i32.atomic.wait` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `atomic.notify` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
 ## simd v128
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `v128.const` | ✅ | ✅ | ✅ | ✅ |  |
 | `v128.load` | ✅ | ✅ | ✅ | ✅ |  |
@@ -514,7 +514,7 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## calls & control
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `ref.func` | ✅ | ✅ | ✅ | ✅ |  |
 | `call` | ✅ | ✅ | ✅ | ✅ |  |
@@ -522,53 +522,53 @@ Backends (DESIGN.md §3): the tree-walk interpreter is the **oracle** (defines o
 
 ## capabilities & reflection
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
-| `call.cap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
+| `call.cap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 | `vcpu.tls.get` | ✅ | ✅ | ✅ | ✅ |  |
 | `vcpu.tls.set` | ✅ | ✅ | ✅ | ✅ |  |
-| `export.handle` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `import.attach` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `self.type_id` | ✅ | ✅ | ✅ | ⛔ | host cap/handle op — serviced by the oracle, not emitted |
-| `self.covers` | ✅ | ✅ | ✅ | ⛔ | host cap/handle op — serviced by the oracle, not emitted |
-| `call.import` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `call.import.dyn` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `call.sym` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
+| `export.handle` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `import.attach` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `self.type_id` | ✅ | ✅ | ✅ | ⛔ | host cap/handle op — serviced by Engine::Bytecode, not emitted to wasm-JIT |
+| `self.covers` | ✅ | ✅ | ✅ | ⛔ | host cap/handle op — serviced by Engine::Bytecode, not emitted to wasm-JIT |
+| `call.import` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `call.import.dyn` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `call.sym` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
 ## process, serve & fork
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
-| `spawn` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `join` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `poll` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `detach` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `kill` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `child_offer` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `grant` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `svc.wait` | ✅ | ✅ | ✅ | ⛔ | native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to the oracle; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `clone_caller` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `reap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `fuel.remaining` | ✅ | 🚧 | ✅ | ⛔ | declines the module (folds to the oracle) rather than adding a native op; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `exec_module` | ✅ | ✅ | 🚧 | ⛔ | image-replace on tree-walk (Step::Exec) + bytecode (Op::ExecModule); Cranelift declines the module, which an Instance run folds to the bytecode engine (#2555, FORK.md §8.6); leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `parallelism` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
+| `spawn` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `join` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `poll` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `detach` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `kill` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `child_offer` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `grant` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `svc.wait` | ✅ | ✅ | ✅ | ⛔ | native serve-loop core (svc.poll/svc.wait) for a serve-qualified module; else folds to Bytecode; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `clone_caller` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `reap` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `fuel.remaining` | ✅ | 🚧 | ✅ | ⛔ | declines the module (folds to Bytecode) rather than adding a native op; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `exec_module` | ✅ | ✅ | 🚧 | ⛔ | image-replace on Bytecode (Op::ExecModule); Cranelift declines the module (#2555, FORK.md §8.6); leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `parallelism` | ✅ | ✅ | ✅ | ⛔ | leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
 ## fibers, threads & non-local control
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
-| `cont.new` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `cont.resume` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `cont.resume.block` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `suspend` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `thread.spawn` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `thread.join` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `setjmp` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
-| `longjmp` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to the interp elsewhere; leaf accelerator: folds to the bytecode interp underneath (DESIGN §3) |
+| `cont.new` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `cont.resume` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `cont.resume.block` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `suspend` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `thread.spawn` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `thread.join` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `setjmp` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
+| `longjmp` | ✅ | ✅ | 🔶 | ⛔ | Full on unix x86-64 / unix aarch64 (setjmp_rt); Declines to Bytecode elsewhere; leaf accelerator: folds to Engine::Bytecode underneath (DESIGN §3) |
 
 ## terminators
 
-| op | temen-tree-walk | temen-bytecode | temen-jit | temen-wasm-jit | notes |
+| op | temen-spec | temen-bytecode | temen-jit | temen-wasm-jit | notes |
 |----|:----:|:----:|:----:|:----:|-------|
 | `return` | ✅ | ✅ | ✅ | ✅ |  |
 | `unreachable` | ✅ | ✅ | ✅ | ✅ |  |

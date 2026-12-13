@@ -6,21 +6,20 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# The op × backend **parity matrix** (DESIGN.md §3, INVARIANTS.md #9): a single, exhaustive,
-# code-derived source of truth for which ops each of the four backends runs vs. folds back to the
-# oracle, and why. The library is pure data over `temen-ir` (no backend deps, so it stays cheap and
-# the classification cannot accidentally depend on a backend's internals); the *conformance* test
-# (`tests/`) is the honesty pin — it dev-deps all four backends and proves the manifest matches what
-# they actually compile.
+# The parity & compatibility matrices (`OPS_PARITY.md` + `COMPATIBILITY.md`, DESIGN.md §3,
+# INVARIANTS.md #9, #14, #15): a single, exhaustive, code-derived source of truth for pure-ISA
+# lowering parity and runtime compatibility, plus `wasm32`-clean portable probes shared between
+# native and browser conformance runners. The library depends only on the pure-IR substrate
+# (`temen-ir`, `temen-text`, `temen-encode`) so it compiles identically to native and `wasm32`
+# with zero backend or OS coupling; the conformance tests (`tests/` and `browser/`) are the
+# bidirectional honesty pins.
 [dependencies]
 temen-ir.workspace = true
+temen-text.workspace = true
+temen-encode.workspace = true
 
 [dev-dependencies]
 temen-verify.workspace = true
-temen-text.workspace = true
-# #1413 slice 4: the code-origin probe installs a §22 unit, and a unit blob must be a real
-# wire-encoded module — the host re-decodes it for the unit's type section (#922 interning).
-temen-encode.workspace = true
 temen-kernel.workspace = true
 temen-runtime.workspace = true
 temen-jit.workspace = true

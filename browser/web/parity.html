@@ -172,66 +172,62 @@
       const MATRICES = {
         ops: {
           file: 'assets/ops_parity.json',
-          title: 'Op × backend parity',
-          sub: 'Every IR op against the four backends (DESIGN.md §3). The tree-walk interpreter is the ' +
-               'oracle — it defines observable behaviour; the bytecode interpreter is held bit-exact ' +
-               'against it; the two JITs are fail-closed accelerators that fold what they cannot run back ' +
-               'to the oracle (INVARIANTS.md #9).',
+          title: 'ISA Op × backend parity',
+          sub: 'Every pure IR op across the four pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9). ' +
+               'temen-spec (OpOracle) defines pure-op semantics; temen-bytecode is the canonical ' +
+               'reference executor; temen-jit (Cranelift) and temen-wasm-jit are fail-closed ' +
+               'accelerators that fold unsupported ops back to Bytecode.',
           source: 'OPS_PARITY.md',
           rowNoun: 'ops', colNoun: 'backends', rowHead: 'op', groupHead: 'family',
           search: 'Search op or family…',
-          // "The JITs disagree" — Cranelift (2) vs wasm-JIT (3). The interpreters are Full everywhere
-          // by construction, so a disagreement between those two is where the interesting work is.
+          // "The JITs disagree" — Cranelift (2) vs wasm-JIT (3).
           disagree: [2, 3],
           adapt: (d) => ({
             columns: d.backends.map((b) => ({ label: b.replace(/^temen-/, ''), title: b })),
             rows: d.ops.map((o) => ({ label: o.op, group: o.family, cells: o.cells, notes: o.notes })),
+            compositions: null,
           }),
         },
-        frontier: {
-          file: 'assets/frontier.json',
-          title: 'Capability × axis frontier',
-          sub: 'INVARIANTS.md #14 says an accepted capability must hold across seven axes. The op matrix ' +
-               'machine-checks one of them at op granularity; this is the machine for the rest (#1413). ' +
-               'An unaudited cell is not a passing cell — nobody has established what it is. Columns ' +
-               'marked ✓ are checked against live predicates by a conformance test; the rest state the ' +
-               'manifest’s belief and nothing more.',
-          source: 'FRONTIER.md',
-          rowNoun: 'capabilities', colNoun: 'axes', rowHead: 'capability', groupHead: null,
-          search: 'Search capability…',
+        compat: {
+          file: 'assets/compatibility.json',
+          title: 'Runtime compatibility',
+          sub: 'One unified post-consolidation compatibility matrix replacing FRONTIER.md and ' +
+               'RUN_MODES.md (INVARIANTS.md #14, #15): exhaustive powerbox capabilities, portable ' +
+               'runtime mechanics, and orthogonal mode compositions pinned bidirectionally by CI.',
+          source: 'COMPATIBILITY.md',
+          rowNoun: 'subjects', colNoun: 'axes', rowHead: 'subject', groupHead: 'section',
+          search: 'Search capability or mechanic…',
           disagree: null,
-          adapt: (d) => ({
-            columns: d.axes.map((a) => ({
-              label: a.short + (a.conformed ? ' ✓' : ''),
-              title: a.question + (a.conformed ? ' (conformance-tested)' : ''),
-            })),
-            rows: d.rows.map((r) => ({
-              label: r.capability, group: null, cells: r.cells,
-              notes: r.notes.map((n) => `${n.axis}: ${n.text}`),
-            })),
-          }),
-        },
-        modes: {
-          file: 'assets/run_modes.json',
-          title: 'Feature × run mode',
-          sub: 'Can a program that does something run in a given mode, and which modes combine (#2545)? ' +
-               'A run is one executor plus any properties it adds. Every cell is folded from runs: each ' +
-               'feature’s probe on each configuration a conformance test has a runner for. A property’s ' +
-               'row says which executors it runs on and which later properties it combines with; each ' +
-               'pair appears once. Unaudited means no runner covers the cell yet, and every not-yet ' +
-               'cell names the issue tracking its gap.',
-          source: 'RUN_MODES.md',
-          rowNoun: 'rows', colNoun: 'modes', rowHead: 'row', groupHead: 'kind',
-          search: 'Search feature or property…',
-          disagree: null,
-          adapt: (d) => ({
-            columns: d.columns.map((c) => ({ label: c.label, title: `${c.kind}: ${c.question}` })),
-            rows: d.rows.map((r) => ({
-              label: r.row, title: r.question, group: r.group, cells: r.cells,
-              notes: r.notes.map((n) => `${d.statuses[n.status].glyph} ${n.column}: ` +
-                                        `${n.runs ? `${n.runs} — ` : ''}${n.text}`),
-            })),
-          }),
+          adapt: (d) => {
+            const axisIndex = Object.fromEntries(d.axes.map((a, i) => [a.id, i]));
+            const capRows = d.capabilities.map((c) => ({
+              label: c.name,
+              group: 'capability',
+              cells: c.cells.map((x) => x.status),
+              notes: c.cells
+                .map((x, i) => x.note ? `${d.statuses[x.status].glyph} ${d.axes[i].short}: ${x.note}` : '')
+                .filter(Boolean),
+            }));
+            const mechRows = d.mechanics.map((m) => {
+              const cells = d.axes.map(() => '');
+              const notes = [];
+              d.exec_axes.forEach((axId, j) => {
+                const idx = axisIndex[axId];
+                const x = m.cells[j];
+                cells[idx] = x.status;
+                if (x.note) notes.push(`${d.statuses[x.status].glyph} ${d.axes[idx].short}: ${x.note}`);
+              });
+              return { label: m.label, title: m.description, group: 'mechanic', cells, notes };
+            });
+            return {
+              columns: d.axes.map((a) => ({
+                label: a.short + (a.conformed ? ' ✓' : ''),
+                title: a.question + (a.conformed ? ' (conformance-tested)' : ' (planned: #3357)'),
+              })),
+              rows: [...capRows, ...mechRows],
+              compositions: d.compositions,
+            };
+          },
         },
       };
 
@@ -440,8 +436,9 @@
           o.textContent = d.title;
           sel.append(o);
         }
-        const initial = new URLSearchParams(location.search).get('m');
-        const key = initial in MATRICES ? initial : 'ops';
+        const raw = new URLSearchParams(location.search).get('m');
+        const initial = (raw === 'frontier' || raw === 'modes') ? 'compat' : raw;
+        const key = initial in MATRICES ? initial : 'compat';
         sel.value = key;
         sel.addEventListener('change', (e) => load(e.target.value));
 

@@ -22,12 +22,13 @@ use temen_kernel::{
     CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits, SharedBacking, TrustSet,
     WaitIndex, WaitableId,
 };
-use temen_parity::frontier::Capability;
+use temen_parity::compat::Capability;
 use temen_runtime::region::{PipeEndHandle, PipeState};
 use temen_runtime::{
-    compile_bytecode, CapHandler, CapRouter, Engine, GrantKind, InitialGrant, InitialSvcRequest,
-    JitDurableMode, JitGrantConfig, RegionFactory, RunConfig, RunMode, RuntimeSharedRegion,
-    StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+    compile_bytecode, CapHandler, CapRouter, CompiledLibrary, Engine, GrantKind, InitialGrant,
+    InitialSvcRequest, JitDurableMode, JitGrantConfig, LinkedProgram, RegionFactory, RunConfig,
+    RunMode, RuntimeSharedRegion, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
+    STD_HANDLE_STDOUT,
 };
 
 pub fn a_module() -> temen_ir::Module {
@@ -204,6 +205,22 @@ impl ProbeBox {
             "attester",
             GrantKind::Attester(TrustSet::parse_lines(b"*").expect("wildcard trust set")),
         )
+    }
+
+    pub fn grant_freeze_authority(&mut self) -> i32 {
+        self.push_grant("freeze_authority", GrantKind::FreezeAuthority)
+    }
+
+    pub fn grant_compiled_library(&mut self, name: impl Into<String>, lib: CompiledLibrary) -> i32 {
+        self.push_grant(name, GrantKind::CompiledLibrary(lib))
+    }
+
+    pub fn grant_linked_program(
+        &mut self,
+        name: impl Into<String>,
+        prog: Arc<LinkedProgram>,
+    ) -> i32 {
+        self.push_grant(name, GrantKind::LinkedProgram(prog))
     }
 
     pub fn grant_shared_region(&mut self, region: Arc<RuntimeSharedRegion>) -> i32 {

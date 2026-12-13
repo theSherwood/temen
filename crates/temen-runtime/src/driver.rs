@@ -2859,18 +2859,19 @@ impl DomainWorld {
         &self,
         root_tls: i64,
     ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
-        self.quiesce_and_capture_with_frames(root_tls, &HashMap::new())
+        self.quiesce_and_capture_with_frames(root_tls, &HashMap::new(), &[])
     }
 
     /// Non-destructive twin of [`Self::quiesce_and_capture`] accepting caller-supplied per-domain
-    /// `ContextFramesSnap`s (used by [`crate::debug::RuntimeDebugSession::freeze_artifact`] so
-    /// live debug state is never mutated).
+    /// `ContextFramesSnap`s and optional internal checkpoint [`Powerbox`] references (used by
+    /// [`crate::debug::RuntimeDebugSession::freeze_artifact`] so live debug state is never mutated).
     pub(crate) fn quiesce_and_capture_with_frames(
         &self,
         root_tls: i64,
         extra: &HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
+        extra_pbs: &[&crate::powerbox::Powerbox],
     ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
-        crate::durable::validate_durable_cut(self)?;
+        crate::durable::validate_durable_cut_with_internal_powerboxes(self, extra_pbs)?;
         let effective_tls = extra
             .get(&self.domain.id)
             .and_then(|e| e.root_tls)
