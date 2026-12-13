@@ -26,7 +26,7 @@ pub use backend::{
     VarValue, WatchId, WatchKind,
 };
 pub use json::{parse, Json};
-pub use temen_runtime::debug::{BlockedOn, JournalPolicy, MemEvent, SchedTraceEvent};
+pub use temen_runtime::debug::{BlockedOn, MemEvent, SchedTraceEvent};
 
 /// The DAP server: protocol state + (after `launch`) a debug [`Session`]. Drive it by feeding parsed
 /// request objects to [`handle`](DapServer::handle), or run the wire loop with [`run_stdio`].
@@ -1714,12 +1714,6 @@ impl DapServer {
         (line, library)
     }
 
-    /// The line a step can stop on at the focused thread's innermost frame, if any
-    /// ([`step_position`](Self::step_position)).
-    fn current_source_line(&self) -> Option<(String, u32)> {
-        self.step_position().0
-    }
-
     fn on_step_back(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
         // Reverse step (DEBUGGING.md W1). With debug info it is the reverse of `next`: one *source
         // line* back, landing where a forward `next` would have stopped. `granularity: "instruction"`
@@ -1744,72 +1738,15 @@ impl DapServer {
     }
 
     /// One source line back — the reverse of [`step_source_line`](Self::step_source_line)'s `next`.
-    /// Op-step back until the focused frame is on a different (mapped) line, then on through that
-    /// line's run to its first op, where a forward `next` would have stopped. The run's start is only
-    /// known once a step has gone past it, so the last op-step is undone with a `seek` to the last
-    /// position that was still on the line. The op-steps are depth-aware (`Debuggee::step_back`
-    /// rewinds within the frame, not into a callee), so a line that called a function is one step.
+    /// Computed in a single backward scan of `stoppable_history` and executed with one
+    /// checkpoint-ladder `seek` (`#3337`).
     fn step_back_source_line(&mut self) -> Stop {
-        const CAP: usize = 1_000_000;
-        // The line to leave is the one the walked thread — the thread that ran last (#1942) — is on.
-        self.session.as_mut().unwrap().inspector.focus_last_ran();
-        let (start, from) = (self.current_source_line(), self.position());
-        let mut last = Stop::Blocked;
-        let mut target = None;
-        for _ in 0..CAP {
-            let before = self.position();
-            last = self.session.as_mut().unwrap().inspector.step_back();
-            if self.position() == before || !matches!(last, Stop::Break { .. }) {
-                break; // at the start of the program: nowhere further back
-            }
-            let now = self.current_source_line();
-            if now.is_some() && now != start {
-                target = now;
-                break;
-            }
-        }
-        let Some(line) = target else {
-            // No earlier source line — only sourceless startup code precedes this one. A forward
-            // `next` never stops on an unmapped op, so neither does its reverse: stay where we were.
-            if self.current_source_line().is_none() && start.is_some() {
-                return self.session.as_mut().unwrap().inspector.seek(from);
-            }
-            return last;
-        };
-        let (mut on_line, depth) = (self.position(), self.frame_depth());
-        for _ in 0..CAP {
-            let before = self.position();
-            let stop = self.session.as_mut().unwrap().inspector.step_back();
-            if self.position() == before {
-                return stop; // the line's run starts the program
-            }
-            match self.current_source_line() {
-                Some(l) if l == line => on_line = self.position(),
-                // An unmapped op in the same frame is not a stop position — keep looking. One in a
-                // shallower frame means the run began at the function's entry (its caller, e.g. the
-                // sourceless startup wrapper, is where this op sits).
-                None if self.frame_depth() >= depth => {}
-                _ => return self.session.as_mut().unwrap().inspector.seek(on_line),
-            }
-        }
-        last
-    }
-
-    /// Frames on the focused thread's stack.
-    fn frame_depth(&self) -> usize {
+        let jmc = self.just_my_code;
         self.session
-            .as_ref()
-            .map_or(0, |s| s.inspector.frame_pcs().len())
-    }
-
-    /// The time-travel coordinate: the global scheduler `turn` when multithreaded, the op `clock`
-    /// single-threaded.
-    fn position(&self) -> u64 {
-        match self.session.as_ref() {
-            Some(s) if s.scheduled => s.inspector.turn(),
-            Some(s) => s.inspector.clock(),
-            None => 0,
-        }
+            .as_mut()
+            .unwrap()
+            .inspector
+            .step_back_source_line(jmc)
     }
 
     fn on_reverse_continue(&mut self) -> (bool, Json, Vec<Event>) {

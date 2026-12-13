@@ -16,8 +16,8 @@ use temen_ir::{DebugInfo, FuncIdx, Inst, Module, ValType};
 pub use temen_kernel::Trap;
 use temen_kernel::{ContextExit, DomainId, Limits, PageProt};
 use temen_runtime::debug::{
-    reg_to_debug_value as reg_to_value, AccessSinkFn, BlockedOn, DebugStop, JournalPolicy,
-    MemEvent, RewindEvent, RewindSinkFn, SchedSinkFn, SchedTraceEvent,
+    reg_to_debug_value as reg_to_value, AccessSinkFn, BlockedOn, DebugStop, MemEvent, RewindEvent,
+    RewindSinkFn, SchedSinkFn, SchedTraceEvent, StoppableTurn,
     CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
 };
 pub use temen_runtime::debug::{
@@ -268,9 +268,6 @@ pub struct BytecodeBackend {
     hub: Arc<DeclaredCapHub>,
     mem_watch_ids: Vec<(WatchId, u32)>,
     value_watch_ids: Vec<(WatchId, u32)>,
-    journaling: bool,
-    undo_steps: usize,
-    replay_steps: usize,
 }
 
 impl BytecodeBackend {
@@ -456,7 +453,6 @@ impl BytecodeBackend {
         let root_domain = sess.root_world().domain.id;
         sess.set_lowest_index_sched(true);
         sess.set_sched_seed(seed);
-        sess.set_journal_armed(true);
 
         if let Some(ref pb) = pb_opt {
             let pb_cap = Arc::clone(pb);
@@ -497,9 +493,6 @@ impl BytecodeBackend {
             hub,
             mem_watch_ids: Vec::new(),
             value_watch_ids: Vec::new(),
-            journaling: true,
-            undo_steps: 0,
-            replay_steps: 0,
         })
     }
 
@@ -515,17 +508,9 @@ impl BytecodeBackend {
         self.sess.set_rewind_sink(Some(wrap_rewind_sink(&sink)));
     }
 
-    pub fn set_journaling(&mut self, on: bool) {
-        self.journaling = on;
-        self.sess.set_journal_armed(on);
-    }
-
-    pub fn set_journal_policy(&mut self, policy: JournalPolicy) {
-        self.sess.set_journal_policy(policy);
-    }
-
-    pub fn backward_counts(&self) -> (usize, usize) {
-        (self.undo_steps, self.replay_steps)
+    /// Rewind restore telemetry: `(dirty_fast_restores, full_restores)` (`#3337`).
+    pub fn rewind_restore_counts(&self) -> (usize, usize) {
+        self.sess.rewind_restore_counts()
     }
 
     pub fn checkpoint_count(&self) -> usize {
@@ -534,6 +519,102 @@ impl BytecodeBackend {
 
     pub fn set_schedule(&mut self, plan: Option<Vec<u64>>) {
         self.sess.set_sched_plan(plan);
+    }
+
+    fn line_for_pc(&self, pc: IrPc, just_my_code: bool) -> Option<(String, u32)> {
+        let src = self.source_loc(pc)?;
+        let library = just_my_code && src.library;
+        (src.line != 0 && !library).then_some((src.file, src.line))
+    }
+
+    fn line_of_turn(&self, e: &StoppableTurn, just_my_code: bool) -> Option<(String, u32)> {
+        if !e.has_source_loc {
+            return None;
+        }
+        self.line_for_pc(to_dap_pc(e.module, e.pc), just_my_code)
+    }
+
+    /// One source line back — the reverse of `next` — computed in a single backward scan of
+    /// `stoppable_history` and executed with **one** checkpoint-ladder `seek` (`#3337`).
+    pub fn step_back_source_line(&mut self, just_my_code: bool) -> Stop {
+        let now = self.sess.turn();
+        if now == 0 {
+            return self.step_stop();
+        }
+        let Some(last) = self
+            .sess
+            .stoppable_history()
+            .iter()
+            .rev()
+            .find(|e| e.turn < now)
+            .copied()
+        else {
+            return self.rewind_to(0);
+        };
+        let task = last.task;
+        let live = self.select_task(task) && self.sess.exited().is_none();
+        let start_line = self
+            .frame_pcs()
+            .first()
+            .and_then(|&pc| self.line_for_pc(pc, just_my_code));
+
+        // Walk `stoppable_history` backward in-memory:
+        // 1. Find the first backward stop on a different mapped source line (`target_line`).
+        // 2. Continue backward through `target_line`'s run to its first op (`on_line`), skipping
+        //    callees (`depth > cur_depth`) and same-frame unmapped ops (`depth >= target_depth`).
+        let mut cur_depth = self.sess.frames().len();
+        let mut is_live = live;
+        let mut target: Option<((String, u32), u64, usize)> = None;
+
+        for e in self
+            .sess
+            .stoppable_history()
+            .iter()
+            .rev()
+            .filter(|e| e.turn < now)
+        {
+            if e.task != task {
+                continue;
+            }
+            if is_live {
+                if e.depth > cur_depth {
+                    continue;
+                }
+            } else if !e.has_source_loc {
+                continue;
+            }
+            is_live = true;
+            cur_depth = e.depth;
+            let line = self.line_of_turn(e, just_my_code);
+            match target {
+                None => {
+                    if let Some(l) = line {
+                        if Some(&l) != start_line.as_ref() {
+                            target = Some((l, e.turn, e.depth));
+                        }
+                    }
+                }
+                Some((ref tgt, ref mut on_line, tgt_depth)) => match line {
+                    Some(l) if l == *tgt => *on_line = e.turn,
+                    None if e.depth >= tgt_depth => {}
+                    _ => break,
+                },
+            }
+        }
+
+        let Some((_, on_line, _)) = target else {
+            // No earlier source line — only sourceless startup precedes this one. A forward
+            // `next` never stops on an unmapped op, so neither does its reverse: stay where we are.
+            if start_line.is_some() {
+                return self.step_stop();
+            }
+            return self.rewind_to(0);
+        };
+        let stop = self.rewind_to(on_line);
+        if self.select_task(task) {
+            return self.step_stop();
+        }
+        stop
     }
 
     fn map_exit(&self, exit: &ContextExit) -> Stop {
@@ -647,12 +728,7 @@ impl BytecodeBackend {
     }
 
     fn rewind_to(&mut self, target: u64) -> Stop {
-        if self.journaling && self.sess.can_undo_to(target) && self.sess.undo_to(target) {
-            self.undo_steps += 1;
-        } else {
-            self.replay_steps += 1;
-            let _ = self.sess.seek(target);
-        }
+        let _ = self.sess.seek(target);
         self.sess.arm_breakpoint_skip();
         self.step_stop()
     }
@@ -705,9 +781,10 @@ impl Debuggee for BytecodeBackend {
             return self.step_stop();
         }
         let history = self.sess.stoppable_history();
-        let Some(&(_, task, _, _)) = history.iter().rev().find(|&&(t, ..)| t < now) else {
+        let Some(last) = history.iter().rev().find(|e| e.turn < now) else {
             return self.rewind_to(0);
         };
+        let task = last.task;
         let live = self.select_task(task) && self.sess.exited().is_none();
         let now_depth = self.sess.frames().len();
         let target = self
@@ -715,15 +792,21 @@ impl Debuggee for BytecodeBackend {
             .stoppable_history()
             .iter()
             .rev()
-            .find(|&&(c, t, d, sourced)| {
-                c < now && t == task && if live { d <= now_depth } else { sourced }
+            .find(|e| {
+                e.turn < now
+                    && e.task == task
+                    && if live {
+                        e.depth <= now_depth
+                    } else {
+                        e.has_source_loc
+                    }
             })
-            .map_or(0, |&(c, ..)| c);
+            .map_or(0, |e| e.turn);
         let stop = self.rewind_to(target);
         // `rewind_to(target)` replays through `target - 1`, leaving `sess.selected` on whichever
         // thread ran at `target - 1`. Re-focus `task` (the thread whose op at `target` was just
-        // undone) so callers like `step_back_source_line` inspect `task`'s position at `target`
-        // across context-switch boundaries.
+        // undone) so callers inspect `task`'s position at `target` across context-switch
+        // boundaries.
         if live && self.select_task(task) {
             return self.step_stop();
         }
@@ -1068,14 +1151,14 @@ impl Debuggee for BytecodeBackend {
 
     fn focus_last_ran(&mut self) {
         let now = self.sess.turn();
-        if let Some(&(_, task, _, _)) = self
+        if let Some(last) = self
             .sess
             .stoppable_history()
             .iter()
             .rev()
-            .find(|&&(t, ..)| t < now)
+            .find(|e| e.turn < now)
         {
-            self.select_task(task);
+            self.select_task(last.task);
         }
     }
 
