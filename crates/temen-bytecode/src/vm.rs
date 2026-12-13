@@ -1966,6 +1966,9 @@ impl ExecState {
         if snap.pending_resume && !snap.is_fiber {
             return Err("pending_resume set on non-fiber context");
         }
+        if snap.upcall_depths.len() > MAX_SIG_HANDLER_NEST {
+            return Err("upcall nesting exceeds MAX_SIG_HANDLER_NEST");
+        }
 
         // Validate strictly ascending upcall depths in `2..=nframes`.
         let mut prev_upcall: Option<u32> = None;
@@ -2151,11 +2154,22 @@ impl ExecState {
         }
 
         // Pass 4: validate and reconstruct every `SetJmpCheckpoint`.
-        let mut setjmps = Vec::with_capacity(snap.setjmps.len());
+        let mut setjmps: Vec<SetJmpCheckpoint> = Vec::with_capacity(snap.setjmps.len());
+        let mut prev_sj_depth: Option<u32> = None;
         for sj in &snap.setjmps {
+            if sj.token == 0 {
+                return Err("zero setjmp token");
+            }
             if sj.frame_depth == 0 || (sj.frame_depth as usize) > nframes {
                 return Err("setjmp frame_depth out of range");
             }
+            if prev_sj_depth.is_some_and(|p| sj.frame_depth < p) {
+                return Err("out-of-order setjmp frame_depth");
+            }
+            if setjmps.iter().any(|prev| prev.token == sj.token) {
+                return Err("duplicate setjmp token");
+            }
+            prev_sj_depth = Some(sj.frame_depth);
             let fidx = sj.frame_depth as usize - 1;
             let code_ref: &Code = resolved_units[fidx].as_deref().unwrap_or(base_code);
             let cf = &code_ref.funcs[frames[fidx].func as usize];

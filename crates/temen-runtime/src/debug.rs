@@ -571,6 +571,9 @@ impl RuntimeDebugSession {
             ));
         }
         cfg.mode = RunMode::Cooperative;
+        if cfg.module_digest.is_none() && art.module_digest != [0u8; 32] {
+            cfg.module_digest = Some(art.module_digest);
+        }
         let RestoredCut {
             world: root_world,
             root_task,
@@ -647,6 +650,30 @@ impl RuntimeDebugSession {
         };
         sess.save_checkpoint();
         Ok(sess)
+    }
+
+    /// Decode canonical `v61` artifact wire bytes, optionally verify `module_digest` against
+    /// `accepted_digests` (when non-empty and the artifact carries a non-zero digest), and open a
+    /// live time-travel [`RuntimeDebugSession`] (`#3344`).
+    pub fn from_artifact_bytes(
+        engine: Engine,
+        accepted_digests: &[[u8; 32]],
+        entry_func: u32,
+        entry_args: &[i64],
+        bytes: &[u8],
+        cfg: RunConfig,
+    ) -> Result<RuntimeDebugSession, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::{decode_runtime_artifact, RuntimeSnapshotError};
+        let art = decode_runtime_artifact(bytes)?;
+        if !accepted_digests.is_empty()
+            && art.module_digest != [0u8; 32]
+            && !accepted_digests.contains(&art.module_digest)
+        {
+            return Err(RuntimeSnapshotError::Malformed(
+                "artifact module_digest mismatch",
+            ));
+        }
+        Self::from_artifact(engine, entry_func, entry_args, &art, cfg)
     }
 
     /// Non-destructively export this live [`RuntimeDebugSession`]'s current state (memory,

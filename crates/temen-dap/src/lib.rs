@@ -228,7 +228,8 @@ impl DapServer {
 
         let (success, body, events) = match command.as_str() {
             "initialize" => self.on_initialize(),
-            "launch" => self.on_launch(args),
+            "launch" => self.on_launch(args, false),
+            "attach" => self.on_launch(args, true),
             "setBreakpoints" => self.on_set_breakpoints(args),
             "dataBreakpointInfo" => self.on_data_breakpoint_info(args),
             "setDataBreakpoints" => self.on_set_data_breakpoints(args),
@@ -248,6 +249,7 @@ impl DapServer {
             "provideCap" => self.on_provide_cap(args),
             "memModelStats" => self.on_mem_model_stats(),
             "fsImage" => self.on_fs_image(),
+            "temen/freezeArtifact" | "freezeArtifact" => self.on_freeze_artifact(),
             "blockedThreads" => self.on_blocked_threads(),
             "races" => self.on_races(),
             "memoryMap" => self.on_memory_map(),
@@ -327,18 +329,41 @@ impl DapServer {
         (true, caps, vec![("initialized", Json::obj(vec![]))])
     }
 
-    fn on_launch(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
+    fn on_launch(&mut self, args: Option<&Json>, is_attach: bool) -> (bool, Json, Vec<Event>) {
         let Some(args) = args else {
             return (false, Json::Null, vec![]);
         };
+        // On `attach`, pause at the thawed frozen moment on `configurationDone` unless the client
+        // explicitly sets `stopOnEntry: false`.
         self.stop_on_entry = args
             .get("stopOnEntry")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(is_attach);
         self.just_my_code = args
             .get("justMyCode")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        // Optional `v61` frozen artifact bytes (`artifactBase64` or `artifactPath`, `#3344`).
+        // Required on `attach`; optional on `launch`.
+        let artifact: Option<Vec<u8>> = if let Some(b64) = args.get("artifactBase64") {
+            let Some(bytes) = b64.as_str().and_then(base64_decode) else {
+                return (false, Json::Null, vec![]);
+            };
+            Some(bytes)
+        } else if let Some(path) = args.get("artifactPath") {
+            let Some(p) = path.as_str() else {
+                return (false, Json::Null, vec![]);
+            };
+            let Ok(bytes) = std::fs::read(p) else {
+                return (false, Json::Null, vec![]);
+            };
+            Some(bytes)
+        } else if is_attach {
+            return (false, Json::Null, vec![]);
+        } else {
+            None
+        };
 
         // `programText` (inline IR) wins for tests; otherwise read `program` (a path).
         let text = match args.get("programText").and_then(|v| v.as_str()) {
@@ -364,7 +389,12 @@ impl DapServer {
         let fuel = args
             .get("fuel")
             .and_then(|v| v.as_i64())
-            .unwrap_or(1_000_000_000) as u64;
+            .map(|v| v as u64)
+            .unwrap_or(if artifact.is_some() {
+                u64::MAX
+            } else {
+                1_000_000_000
+            });
 
         // Execution mode (DEBUGGING.md Milestone B): `seed` ⇒ a fuzzed interleaving; `schedule`
         // (possibly empty) ⇒ a fixed multithreaded interleaving (a witness, or the deterministic
@@ -442,19 +472,36 @@ impl DapServer {
             .and_then(|v| v.as_str())
             .and_then(base64_decode)
             .and_then(|bytes| temen_fs::decode_image(&bytes).ok());
-        let (mut inspector, scheduled) = match BytecodeBackend::new_with_fs_seed(
-            module,
-            func,
-            &call_args,
-            fuel,
-            powerbox,
-            stdin,
-            block_stdin,
-            mem_limit,
-            seed,
-            fs_seed,
-            host_caps,
-        ) {
+        let backend_opt = match artifact.as_deref() {
+            Some(art_bytes) => BytecodeBackend::from_artifact(
+                module,
+                func,
+                &call_args,
+                art_bytes,
+                fuel,
+                powerbox,
+                stdin,
+                block_stdin,
+                mem_limit,
+                seed,
+                fs_seed,
+                host_caps,
+            ),
+            None => BytecodeBackend::new_with_fs_seed(
+                module,
+                func,
+                &call_args,
+                fuel,
+                powerbox,
+                stdin,
+                block_stdin,
+                mem_limit,
+                seed,
+                fs_seed,
+                host_caps,
+            ),
+        };
+        let (mut inspector, scheduled) = match backend_opt {
             Some(mut b) => {
                 if schedule.is_some() {
                     b.set_schedule(schedule);
@@ -1546,6 +1593,25 @@ impl DapServer {
         };
         let image = base64_encode(&s.inspector.fs_image());
         (true, Json::obj(vec![("image", Json::s(image))]), vec![])
+    }
+
+    /// Custom `temen/freezeArtifact` request (`#3344`): non-destructively export the live debug
+    /// session as canonical `v61` artifact wire bytes (base64 `data` + `byteLength`) so a native
+    /// Cranelift or browser `CoopPump` runner can thaw and resume at full speed.
+    fn on_freeze_artifact(&mut self) -> (bool, Json, Vec<Event>) {
+        let Some(s) = self.session.as_ref() else {
+            return (false, Json::Null, vec![]);
+        };
+        let Some(bytes) = s.inspector.freeze_artifact() else {
+            return (false, Json::Null, vec![]);
+        };
+        let len = bytes.len() as i64;
+        let data = base64_encode(&bytes);
+        (
+            true,
+            Json::obj(vec![("data", Json::s(data)), ("byteLength", Json::i(len))]),
+            vec![],
+        )
     }
 
     /// The custom `memModelStats` request (slice 4): the armed memory model's counters + line-state
