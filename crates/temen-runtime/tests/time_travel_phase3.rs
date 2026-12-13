@@ -1548,3 +1548,264 @@ block 3 (i: i64, acc: i64) {
         );
     }
 }
+
+/// `#3344`: Full live-attach workflow across native Cranelift and `RuntimeDebugSession`:
+/// Cranelift parallel run → async `trigger_freeze` → `RuntimeDebugSession::from_artifact_bytes`
+/// (step forward, inspect frame/memory, rewind `seek(0)`, mutate guest window) → `freeze_artifact`
+/// → native Cranelift `thaw` → verify exact mutated output!
+#[test]
+fn cranelift_live_attach_debug_mutate_and_resume_3344() {
+    use temen_runtime::{DebugStop, RunMode, RuntimeDebugSession};
+
+    // Spin in a deterministic loop until mem[16384] >= 1 (signaled by host thread right before
+    // `trigger_freeze()`), then count from 0..50 adding to mem[16392] (initialized to 500) and
+    // return mem[16392].
+    let (m, digest) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  p_acc = i64.const 16392
+  v500 = i64.const 500
+  i64.store p_acc v500
+  i0 = i64.const 0
+  br 1 (i0)
+}
+block 1 (i: i64) {
+  ; Mark ready at mem[16384] = 1 so host knows we entered the loop.
+  p_rdy = i64.const 16384
+  one = i64.const 1
+  i64.store p_rdy one
+  p_go = i64.const 16400
+  go = i64.atomic.load p_go
+  z = i64.const 0
+  wait = i64.eq go z
+  br_if wait 1 (i) 2 (i)
+}
+block 2 (i: i64) {
+  lim = i64.const 50
+  c = i64.lt_s i lim
+  br_if c 3 (i) 4 ()
+}
+block 3 (i: i64) {
+  p_acc = i64.const 16392
+  cur = i64.load p_acc
+  one = i64.const 1
+  nxt = i64.add cur one
+  i64.store p_acc nxt
+  ni = i64.add i one
+  br 2 (ni)
+}
+block 4 () {
+  p_acc = i64.const 16392
+  res = i64.load p_acc
+  return res
+}
+}
+"#,
+    );
+
+    let clif = compile_cranelift(&m).expect("compile_cranelift");
+    let bc = compile_bytecode(&m).expect("compile_bytecode");
+
+    // 1. Run on native Cranelift in Parallel mode and trigger async freeze once inside block 1.
+    let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+    let ctl_cb = Arc::clone(&ctl_slot);
+    let stopper = std::thread::spawn(move || loop {
+        if let Some(ctl) = ctl_slot.lock().unwrap().clone() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ctl.trigger_freeze();
+            break;
+        }
+        std::thread::yield_now();
+    });
+
+    let out = run(
+        clif.clone(),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            module_digest: Some(digest),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        },
+    );
+    stopper.join().expect("stopper join");
+    let snap1 = out.snapshot.expect("Cranelift async freeze snapshot");
+
+    // 2. Attach `RuntimeDebugSession` directly to the Cranelift `v61` artifact.
+    let mut sess = RuntimeDebugSession::from_artifact_bytes(
+        bc,
+        &[digest],
+        0,
+        &[],
+        &snap1,
+        RunConfig::default(),
+    )
+    .expect("from_artifact_bytes");
+
+    assert!(!sess.frames().is_empty(), "live frozen frame visible");
+    let acc_before = i64::from_le_bytes(
+        sess.read_window(16392, 8)
+            .expect("read acc")
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        acc_before, 500,
+        "accumulator initialized to 500 before freeze"
+    );
+
+    // Step forward 20 turns, then rewind via `seek(0)` back to the frozen cut.
+    assert_eq!(sess.run_until_turn(20), DebugStop::Step);
+    assert_eq!(sess.turn(), 20);
+    assert_eq!(sess.seek(0), DebugStop::Step);
+    assert_eq!(sess.turn(), 0);
+
+    // Release the spin gate (`mem[16400] = 1`) AND mutate `mem[16392] = 1500` in the debugger!
+    assert!(sess.record_write_window(16400, &1i64.to_le_bytes()));
+    assert!(sess.record_write_window(16392, &1500i64.to_le_bytes()));
+    // Step forward 15 turns inside the debugger so we even advance past the spin gate.
+    assert_eq!(sess.run_until_turn(15), DebugStop::Step);
+
+    // 3. Export a fresh `v61` artifact from `RuntimeDebugSession` and resume on native Cranelift!
+    let snap2 = sess.freeze_artifact().expect("freeze_artifact");
+    let resumed = thaw(
+        clif,
+        digest,
+        0,
+        &snap2,
+        RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        },
+    )
+    .expect("Cranelift thaw from debugged artifact");
+    assert_eq!(
+        resumed.exit,
+        ContextExit::Returned(vec![1550]),
+        "Cranelift resumed run must finish at 1500 + 50 = 1550"
+    );
+}
+
+/// `#3344`: Multi-thread + live suspended `GuestFiber` + guest memory round-trip across
+/// native Cranelift → `RuntimeDebugSession::from_artifact_bytes` (step + `seek(0)` + step) →
+/// `freeze_artifact` → native Cranelift `thaw`.
+#[test]
+fn cranelift_multithread_fiber_debug_roundtrip_3344() {
+    use temen_runtime::{DebugStop, RunMode, RuntimeDebugSession};
+
+    let (m, digest) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  ; Spawn a worker thread that blocks on futex at mem[16384] == 0.
+  vsp = i64.const 0
+  varg = i64.const 30
+  vt = thread.spawn 1 vsp varg
+
+  ; Create a fiber and run it to its first `suspend` (returning 11).
+  vf = ref.func 2
+  v10 = i64.const 10
+  vh = cont.new vf v10
+  v1 = i64.const 1
+  vs1, vy1 = cont.resume vh v1
+
+  ; Freeze via host cap while worker is parked on futex AND fiber is suspended!
+  vcap = i32.const 1
+  vc = call.cap 100 0 (i64) -> (i64) vcap (vy1)
+
+  ; After thaw: wake worker (`mem[16384] = 1; atomic.notify`), join worker, and resume fiber.
+  p_flag = i64.const 16384
+  vone = i32.const 1
+  i32.atomic.store p_flag vone
+  vn = atomic.notify p_flag vone
+  vj_st, vj = thread.join vt
+  v2 = i64.const 2
+  vs2, vy2 = cont.resume vh v2
+  s1 = i64.add vy1 vy2
+  s2 = i64.add s1 vj
+  s3 = i64.add s2 vc
+  return s3
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, arg: i64) {
+  p_flag = i64.const 16384
+  vz = i32.const 0
+  vto = i64.const -1
+  vw = i32.atomic.wait p_flag vz vto
+  v100 = i64.const 100
+  vr = i64.add arg v100
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (a0: i64, a1: i64) {
+  sum = i64.add a0 a1
+  v_in = suspend sum
+  v20 = i64.const 20
+  vr = i64.add v20 v_in
+  return vr
+}
+}
+"#,
+    );
+
+    let clif = compile_cranelift(&m).expect("compile_cranelift");
+    let bc = compile_bytecode(&m).expect("compile_bytecode");
+
+    // 1. Freeze on native Cranelift while worker is live/parked and fiber is suspended.
+    let out = run(
+        clif.clone(),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            module_digest: Some(digest),
+            caps: FreezeOnNthCallCap::new(Some(0), false),
+            ..RunConfig::default()
+        },
+    );
+    let snap1 = out.snapshot.expect("Cranelift multithread+fiber freeze");
+
+    // 2. Attach `RuntimeDebugSession`, step forward, rewind to turn 0, step forward again, and
+    //    re-freeze into a fresh `v61` artifact.
+    let mut sess = RuntimeDebugSession::from_artifact_bytes(
+        bc,
+        &[digest],
+        0,
+        &[],
+        &snap1,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("from_artifact_bytes multithread+fiber");
+
+    assert_eq!(sess.run_until_turn(6), DebugStop::Step);
+    assert_eq!(sess.seek(0), DebugStop::Step);
+    assert_eq!(sess.run_until_turn(4), DebugStop::Step);
+    let snap2 = sess.freeze_artifact().expect("freeze_artifact");
+
+    // 3. Resume on native Cranelift and verify exact return:
+    //    vy1 (11) + vy2 (22) + vj (130) + vc (11 + 10 = 21) = 184.
+    let resumed = thaw(
+        clif,
+        digest,
+        0,
+        &snap2,
+        RunConfig {
+            mode: RunMode::Parallel,
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("Cranelift thaw multithread+fiber");
+    assert_eq!(resumed.exit, ContextExit::Returned(vec![184]));
+}

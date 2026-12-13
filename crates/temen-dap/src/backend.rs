@@ -316,6 +316,69 @@ impl BytecodeBackend {
         fs_seed: Option<FsSeed>,
         host_caps: Vec<String>,
     ) -> Option<BytecodeBackend> {
+        Self::open_inner(
+            module,
+            func,
+            args,
+            fuel,
+            powerbox,
+            stdin,
+            block_stdin,
+            mem_limit,
+            seed,
+            fs_seed,
+            host_caps,
+            None,
+        )
+    }
+
+    /// Attach a bytecode debug session to canonical `v61` frozen artifact wire bytes (`#3344`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_artifact(
+        module: Module,
+        func: FuncIdx,
+        args: &[Value],
+        artifact: &[u8],
+        fuel: u64,
+        powerbox: bool,
+        stdin: Vec<u8>,
+        block_stdin: bool,
+        mem_limit: Option<u64>,
+        seed: Option<u64>,
+        fs_seed: Option<FsSeed>,
+        host_caps: Vec<String>,
+    ) -> Option<BytecodeBackend> {
+        Self::open_inner(
+            module,
+            func,
+            args,
+            fuel,
+            powerbox,
+            stdin,
+            block_stdin,
+            mem_limit,
+            seed,
+            fs_seed,
+            host_caps,
+            Some(artifact),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        module: Module,
+        func: FuncIdx,
+        args: &[Value],
+        fuel: u64,
+        powerbox: bool,
+        stdin: Vec<u8>,
+        block_stdin: bool,
+        mem_limit: Option<u64>,
+        seed: Option<u64>,
+        fs_seed: Option<FsSeed>,
+        host_caps: Vec<String>,
+        artifact: Option<&[u8]>,
+    ) -> Option<BytecodeBackend> {
         // A seed is meaningless with one vCPU — decline rather than silently ignore it.
         if seed.is_some() && !module_spawns_threads(&module) {
             return None;
@@ -449,7 +512,18 @@ impl BytecodeBackend {
             }
         }
 
-        let mut sess = RuntimeDebugSession::new(engine, func, &raw_args, cfg).ok()?;
+        let mut sess = if let Some(bytes) = artifact {
+            let mut digests = vec![temen_runtime::module_digest(&module)];
+            if module.debug_info.is_some() {
+                let mut stripped = module.clone();
+                stripped.debug_info = None;
+                digests.push(temen_runtime::module_digest(&stripped));
+            }
+            RuntimeDebugSession::from_artifact_bytes(engine, &digests, func, &raw_args, bytes, cfg)
+                .ok()?
+        } else {
+            RuntimeDebugSession::new(engine, func, &raw_args, cfg).ok()?
+        };
         let root_domain = sess.root_world().domain.id;
         sess.set_lowest_index_sched(true);
         sess.set_sched_seed(seed);
@@ -494,6 +568,12 @@ impl BytecodeBackend {
             mem_watch_ids: Vec::new(),
             value_watch_ids: Vec::new(),
         })
+    }
+
+    /// Non-destructively export the live debug session as canonical `v61` artifact wire bytes
+    /// so execution can resume on native Cranelift or browser `CoopPump` (`#3344`).
+    pub fn freeze_artifact(&self) -> Option<Vec<u8>> {
+        self.sess.freeze_artifact().ok()
     }
 
     pub fn set_access_sink(&mut self, sink: SharedSink) {

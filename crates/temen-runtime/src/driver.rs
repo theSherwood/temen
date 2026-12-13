@@ -1844,6 +1844,7 @@ impl DomainWorld {
         quantum: u32,
         reserved_size_log2: Option<u8>,
         caps: Arc<dyn CapHandler>,
+        module_digest_override: Option<[u8; 32]>,
     ) -> Arc<DomainWorld> {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         if matches!(image.engine, Engine::Cranelift(_)) && image.kernel_mem.is_none() {
@@ -1871,10 +1872,12 @@ impl DomainWorld {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         let has_kernel_fn_table = jit_state.kernel_fn_table.is_some();
         let never_park_mask = image.never_park_mask;
-        let module_digest = image
-            .engine
-            .source_module()
-            .map(crate::durable::module_digest);
+        let module_digest = module_digest_override.or_else(|| {
+            image
+                .engine
+                .source_module()
+                .map(crate::durable::module_digest)
+        });
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -10896,9 +10899,23 @@ fn restore_domain_from_artifact(
     };
 
     // Index `TAG_FRAMES` by context kind and pre-validate EVERY context, `FrameSnap`, entry
-    // signature, and handle slot BEFORE allocating memory or spawning threads (`#3034`).
-    let frames_map: HashMap<ContextFramesKind, &temen_snapshot::runtime::ContextFramesSnap> =
-        art.context_frames.iter().map(|cf| (cf.kind, cf)).collect();
+    // signature, and handle slot BEFORE allocating memory or spawning threads (`#3034`, `#3342`).
+    let mut frames_map: HashMap<ContextFramesKind, &temen_snapshot::runtime::ContextFramesSnap> =
+        HashMap::with_capacity(art.context_frames.len());
+    for cf in &art.context_frames {
+        if frames_map.insert(cf.kind, cf).is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "duplicate ContextFramesKind entry",
+            ));
+        }
+        let want_fiber = matches!(cf.kind, ContextFramesKind::Fiber(_));
+        if cf.is_fiber != want_fiber {
+            return Err(RuntimeSnapshotError::Malformed(
+                "ContextFramesSnap is_fiber flag disagrees with kind",
+            ));
+        }
+    }
+    let mut matched_frames = 0usize;
     let mut prevalidated_root_exec: Option<ExecState> = None;
     let mut prevalidated_thread_execs: HashMap<u32, ExecState> = HashMap::new();
     let mut prevalidated_fiber_execs: HashMap<u32, ExecState> = HashMap::new();
@@ -10955,6 +10972,7 @@ fn restore_domain_from_artifact(
 
         if use_frames {
             if let Some(&root_cf) = frames_map.get(&ContextFramesKind::Root) {
+                matched_frames += 1;
                 prevalidated_root_exec = Some(restore_one_frame(root_cf)?);
             } else if !allow_idle {
                 return Err(RuntimeSnapshotError::Malformed(
@@ -10980,9 +10998,16 @@ fn restore_domain_from_artifact(
             let cf = frames_map.get(&ContextFramesKind::Fiber(f.slot)).ok_or(
                 RuntimeSnapshotError::Malformed("live fiber missing TAG_FRAMES entry"),
             )?;
+            matched_frames += 1;
             prevalidated_fiber_execs.insert(f.slot, restore_one_frame(cf)?);
         }
+        let mut seen_serve_tickets = std::collections::HashSet::new();
         for h in &art.serve_handlers {
+            if !seen_serve_tickets.insert(h.ticket) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "duplicate serve handler ticket",
+                ));
+            }
             let handler_ok = match &engine {
                 Engine::Bytecode(c) => c.funcs.get(h.func_idx as usize).is_some(),
                 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -10998,6 +11023,7 @@ fn restore_domain_from_artifact(
                 .ok_or(RuntimeSnapshotError::Malformed(
                     "live serve_handler missing TAG_FRAMES entry",
                 ))?;
+            matched_frames += 1;
             prevalidated_serve_execs.insert(h.ticket, restore_one_frame(cf)?);
         }
         let mut seen_thread_slots = std::collections::HashSet::new();
@@ -11021,8 +11047,14 @@ fn restore_domain_from_artifact(
                 let cf = frames_map.get(&ContextFramesKind::Thread(t.ctx_id)).ok_or(
                     RuntimeSnapshotError::Malformed("live thread missing TAG_FRAMES entry"),
                 )?;
+                matched_frames += 1;
                 prevalidated_thread_execs.insert(t.ctx_id, restore_one_frame(cf)?);
             }
+        }
+        if matched_frames != frames_map.len() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "orphaned ContextFramesKind entry in TAG_FRAMES",
+            ));
         }
         for ch in &art.detached_children {
             let needs_thread_slot = ch.completed.is_some()
@@ -11108,6 +11140,7 @@ fn restore_domain_from_artifact(
     // 2. Materialize initial grants (for root), merge captured durable handles, and bind imports.
     let mut initial_svc_requests = Vec::new();
     let mut import_slot_rules = Vec::new();
+    let cfg_digest = root_cfg.as_ref().and_then(|c| c.module_digest);
     let mut powerbox = if let Some(mut cfg) = root_cfg {
         initial_svc_requests = std::mem::take(&mut cfg.initial_svc_requests);
         import_slot_rules = cfg.import_slot_rules.clone();
@@ -11374,6 +11407,8 @@ fn restore_domain_from_artifact(
         None,
         None,
     );
+    let preserved_digest =
+        cfg_digest.or_else(|| (art.module_digest != [0u8; 32]).then_some(art.module_digest));
     let world = DomainWorld::from_prepared(
         Arc::clone(&cut.runtime),
         Arc::clone(&domain),
@@ -11384,6 +11419,7 @@ fn restore_domain_from_artifact(
         cut.quantum,
         Some(res_log2),
         Arc::clone(&cut.caps),
+        preserved_digest,
     );
     if let Some(jit_state) = restored_jit {
         world.replace_jit_state(jit_state);

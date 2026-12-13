@@ -8932,6 +8932,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         parent.quantum,
         parent.reserved_size_log2,
         twin.caps,
+        None,
     );
     // Launch child running `prepared.entry_func(prepared.entry_args)`.
     crate::driver::spawn_process_domain(
@@ -9064,6 +9065,7 @@ fn clone_bytecode_domain_inner(
         parent.quantum,
         parent.reserved_size_log2,
         twin.caps,
+        None,
     );
     {
         let child_eng = child_world.engine();
@@ -9255,6 +9257,7 @@ fn clone_cranelift_domain_frames_inner(
         parent.quantum,
         parent.reserved_size_log2,
         twin.caps,
+        None,
     );
     {
         let child_eng = child_world.engine();

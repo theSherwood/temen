@@ -1,9 +1,10 @@
-//! libFuzzer target: untrusted `FORMAT_VERSION = 56` thaw trust boundary (`#3034` Slice 3).
+//! libFuzzer target: untrusted `v61` thaw trust boundary (`#3034` Slice 3, `#3342`).
 //!
 //! Exercises raw arbitrary bytes (fail-closed decode + canonical re-encode identity) as well as
-//! coverage-guided mutations of real frozen artifacts carrying fibers, pipes, regions, budgets,
-//! parked `ServeHandler`s, and §22 guest-JIT tables across `Engine::Bytecode` and
-//! `Engine::Cranelift`.
+//! coverage-guided wire and structure-aware `TAG_FRAMES` (`FrameSnap` / `ContextFramesSnap`)
+//! mutations of real frozen artifacts carrying fibers, pipes, regions, budgets, parked
+//! `ServeHandler`s, and §22 guest-JIT tables across `Engine::Bytecode`, `Engine::Cranelift`, and
+//! `RuntimeDebugSession::from_artifact`.
 //!
 //! Run: `cargo +nightly fuzz run thaw_artifact`
 #![no_main]

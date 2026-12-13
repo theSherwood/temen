@@ -1226,3 +1226,265 @@ block 0 (x: i64) {
         assert_rejected("malformed child module_ir", bad);
     }
 }
+
+#[path = "support/thaw_fuzz.rs"]
+mod thaw_fuzz;
+
+/// `#3342`: Structure-aware `FrameSnap` / `ContextFramesSnap` trust-boundary assertions across
+/// `Engine::Bytecode`, `Engine::Cranelift`, and `RuntimeDebugSession::from_artifact`, plus
+/// deterministic regression seeds driving `thaw_fuzz::fuzz_thaw_one`.
+#[test]
+fn structure_aware_framesnap_fuzz_regression_seeds_3342() {
+    use temen_runtime::RuntimeDebugSession;
+    use temen_snapshot::runtime::{
+        ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal, SetJmpSnap,
+    };
+
+    let (m, digest) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v7 = i64.const 7
+  va = call.cap 100 0 (i64) -> (i64) vh (v7)
+  return va
+}
+}
+"#,
+    );
+    let bc_eng = compile_bytecode(&m).unwrap();
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    let clif_eng = temen_runtime::compile_cranelift(&m).unwrap();
+
+    let out = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(Some(0)),
+            ..RunConfig::default()
+        },
+    );
+    let snap = out.snapshot.expect("baseline freeze");
+    let base = decode_runtime_artifact(&snap).expect("decode baseline");
+
+    let assert_rejected_all_engines =
+        |label: &str, mutated: temen_snapshot::runtime::RuntimeArtifact| {
+            let bytes = encode_runtime_artifact(&mutated);
+            // 1. Bytecode thaw
+            let bc_res = thaw(
+                bc_eng.clone(),
+                digest,
+                0,
+                &bytes,
+                RunConfig {
+                    caps: FreezeOnNthCallCap::new(None),
+                    ..RunConfig::default()
+                },
+            );
+            assert!(
+                bc_res.is_err(),
+                "{label}: Bytecode thaw must reject tampered artifact"
+            );
+
+            // 2. Cranelift thaw
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            {
+                let clif_res = thaw(
+                    clif_eng.clone(),
+                    digest,
+                    0,
+                    &bytes,
+                    RunConfig {
+                        mode: RunMode::Parallel,
+                        caps: FreezeOnNthCallCap::new(None),
+                        ..RunConfig::default()
+                    },
+                );
+                assert!(
+                    clif_res.is_err(),
+                    "{label}: Cranelift thaw must reject tampered artifact"
+                );
+            }
+
+            // 3. RuntimeDebugSession::from_artifact (direct struct, bypassing wire decoder)
+            let dbg_res = RuntimeDebugSession::from_artifact(
+                bc_eng.clone(),
+                0,
+                &[],
+                &mutated,
+                RunConfig {
+                    caps: FreezeOnNthCallCap::new(None),
+                    ..RunConfig::default()
+                },
+            );
+            assert!(
+                dbg_res.is_err(),
+                "{label}: RuntimeDebugSession::from_artifact must reject tampered artifact"
+            );
+        };
+
+    // Out-of-range unit_id
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames[0].unit_id = 42;
+        assert_rejected_all_engines("OOB unit_id", bad);
+    }
+    // Out-of-range func
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames[0].func = 99;
+        assert_rejected_all_engines("OOB func", bad);
+    }
+    // Non-ascending register indices (struct-level APIs bypass canonicalizing encoder)
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames[0].values = vec![(1, FrameVal::I64(1)), (0, FrameVal::I32(1))];
+        assert!(
+            temen_runtime::thaw_artifact(
+                bc_eng.clone(),
+                0,
+                &[],
+                bad.clone(),
+                RunConfig {
+                    caps: FreezeOnNthCallCap::new(None),
+                    ..RunConfig::default()
+                },
+            )
+            .is_err(),
+            "thaw_artifact must reject non-ascending reg indices"
+        );
+        assert!(
+            RuntimeDebugSession::from_artifact(
+                bc_eng.clone(),
+                0,
+                &[],
+                &bad,
+                RunConfig {
+                    caps: FreezeOnNthCallCap::new(None),
+                    ..RunConfig::default()
+                },
+            )
+            .is_err(),
+            "from_artifact must reject non-ascending reg indices"
+        );
+    }
+    // Wrong SSA register ValType over wire + struct
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames[0].values = vec![(0, FrameVal::F64(42))];
+        assert_rejected_all_engines("mismatched SSA ValType", bad);
+    }
+    // Forged zero-token SetJmpSnap
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].setjmps.push(SetJmpSnap {
+            token: 0,
+            frame_depth: 1,
+            block: 0,
+            inst: 0,
+            saved_values: vec![],
+        });
+        assert_rejected_all_engines("zero setjmp token", bad);
+    }
+    // Upcall depth exceeding MAX_SIG_HANDLER_NEST (16)
+    {
+        let mut bad = base.clone();
+        let base_frame = bad.context_frames[0].frames[0].clone();
+        bad.context_frames[0].frames = vec![base_frame; 20];
+        bad.context_frames[0].upcall_depths = (2..=18).collect();
+        assert_rejected_all_engines("upcall_depths > MAX_SIG_HANDLER_NEST", bad);
+    }
+    // Duplicate ContextFramesKind::Root
+    {
+        let mut bad = base.clone();
+        let dup = bad.context_frames[0].clone();
+        bad.context_frames.push(dup);
+        assert_rejected_all_engines("duplicate Root ContextFramesKind", bad);
+    }
+    // Orphaned ContextFramesKind::Thread(999)
+    {
+        let mut bad = base.clone();
+        bad.context_frames.push(ContextFramesSnap {
+            kind: ContextFramesKind::Thread(999),
+            frames: bad.context_frames[0].frames.clone(),
+            setjmps: vec![],
+            next_setjmp_token: 1,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        });
+        assert_rejected_all_engines("orphaned Thread ContextFramesKind", bad);
+    }
+    // Orphaned ContextFramesKind::Fiber(7)
+    {
+        let mut bad = base.clone();
+        bad.context_frames.push(ContextFramesSnap {
+            kind: ContextFramesKind::Fiber(7),
+            frames: bad.context_frames[0].frames.clone(),
+            setjmps: vec![],
+            next_setjmp_token: 1,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: true,
+        });
+        assert_rejected_all_engines("orphaned Fiber ContextFramesKind", bad);
+    }
+    // Mismatched is_fiber flag on Root
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].is_fiber = true;
+        assert_rejected_all_engines("mismatched is_fiber on Root", bad);
+    }
+    // Excessive frame stack depth (> DEFAULT_MAX_CALL_DEPTH = 1024)
+    {
+        let mut bad = base.clone();
+        let f0 = bad.context_frames[0].frames[0].clone();
+        bad.context_frames[0].frames = vec![f0; 1030];
+        assert_rejected_all_engines("excessive frame depth", bad);
+    }
+    // Bottom frame carrying FRAME_JIT_INVOKE
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames[0].invoke_flags = 0x01;
+        assert_rejected_all_engines("bottom frame FRAME_JIT_INVOKE", bad);
+    }
+    // Non-call caller frame beneath a callee frame
+    {
+        let mut bad = base.clone();
+        bad.context_frames[0].frames.push(FrameSnap {
+            unit_id: 0,
+            func: 0,
+            block: 0,
+            inst: 0,
+            invoke_flags: 0,
+            values: vec![],
+        });
+        assert_rejected_all_engines("callee pushed on non-call caller op", bad);
+    }
+
+    // Drive deterministic regression seeds across every `mutate_frames` op (0..12), every seed
+    // corpus (fiber, serve, guest-JIT), and all three targets (Bytecode, Cranelift, DebugSession).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    let clif_fn: Option<fn(&temen_ir::Module) -> temen_runtime::Engine> =
+        Some(|m| temen_runtime::compile_cranelift(m).expect("compile clif seed"));
+    #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+    let clif_fn: Option<fn(&temen_ir::Module) -> temen_runtime::Engine> = None;
+
+    for corpus_sel in 1u8..=3u8 {
+        for target_flags in [0x48u8, 0x4Cu8, 0x68u8] {
+            // 0x48 = Bytecode + mutate_frames, 0x4C = Cranelift + mutate_frames,
+            // 0x68 = RuntimeDebugSession + mutate_frames
+            let sel = corpus_sel | target_flags | 0x10;
+            for op in 0u8..12u8 {
+                for sub in 0u8..4u8 {
+                    let seed = [sel, op, sub, op.wrapping_mul(3).wrapping_add(1)];
+                    thaw_fuzz::fuzz_thaw_one(&seed, clif_fn);
+                }
+            }
+        }
+    }
+}

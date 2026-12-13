@@ -17,10 +17,12 @@ use temen_kernel::{CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Lim
 use temen_runtime::{
     compile_bytecode, module_digest, run, thaw, CapHandler, CapRouter, Engine, GrantKind,
     InitialGrant, InitialSvcRequest, JitDurableMode, JitGrantConfig, RunConfig, RunMode,
+    RuntimeDebugSession,
 };
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, DurableHandleKind, DurableHandleSnap,
-    PageSnapState, PipeSnap, RegionSnap, RuntimeArtifact, ThreadSnap,
+    decode_runtime_artifact, encode_runtime_artifact, ContextFramesKind, ContextFramesSnap,
+    DurableHandleKind, DurableHandleSnap, FrameSnap, FrameVal, PageSnapState, PipeSnap, RegionSnap,
+    RuntimeArtifact, SetJmpSnap, ThreadSnap,
 };
 
 struct FreezeOnceCap {
@@ -388,12 +390,223 @@ fn mutate_bytes(seed: &[u8], ops: &[u8]) -> Vec<u8> {
     buf
 }
 
+fn mutate_frames(art: &mut RuntimeArtifact, ops: &[u8]) {
+    if ops.is_empty() {
+        return;
+    }
+    let op = ops[0] % 12;
+    let a = u64::from(ops.get(1).copied().unwrap_or(1));
+    let b = u64::from(ops.get(2).copied().unwrap_or(2));
+    match op {
+        0 => {
+            // Out-of-range unit_id / func / block / inst on a live FrameSnap.
+            if let Some(cf) = art.context_frames.first_mut() {
+                if let Some(f) = cf.frames.last_mut() {
+                    match a % 4 {
+                        0 => f.unit_id = (b as u32).max(1),
+                        1 => f.func = f.func.wrapping_add((b as u32).max(1)),
+                        2 => f.block = f.block.wrapping_add((b as u32).max(1)),
+                        _ => f.inst = f.inst.wrapping_add((b as u32).max(1)),
+                    }
+                }
+            }
+        }
+        1 => {
+            // Mismatched SSA register count / types / ordering in FrameSnap::values.
+            if let Some(cf) = art.context_frames.first_mut() {
+                if let Some(f) = cf.frames.last_mut() {
+                    let wrong_val = match b % 5 {
+                        0 => FrameVal::I32(a as i32),
+                        1 => FrameVal::I64(a as i64),
+                        2 => FrameVal::F32(a as u32),
+                        3 => FrameVal::F64(a),
+                        _ => FrameVal::V128([a as u8; 16]),
+                    };
+                    match a % 4 {
+                        0 => f.values.push((0, wrong_val)), // duplicate or wrong type
+                        1 => f.values.push((u32::MAX, wrong_val)), // OOB reg_idx
+                        2 => {
+                            // Non-ascending reg indices.
+                            f.values = vec![(2, wrong_val), (1, wrong_val)];
+                        }
+                        _ => f.values.clear(), // strip live defs
+                    }
+                }
+            }
+        }
+        2 => {
+            // Forged / out-of-order / duplicate SetJmpSnap marks.
+            if let Some(cf) = art.context_frames.first_mut() {
+                let (tok, depth) = match a % 4 {
+                    0 => (0, 1),            // zero token
+                    1 => (0x5E71_0001, 0),  // depth 0 (OOB)
+                    2 => (0x5E71_0001, 99), // depth > frames.len()
+                    _ => (0x5E71_0001, 1),  // valid depth but non-SetJmp PC
+                };
+                cf.setjmps.push(SetJmpSnap {
+                    token: tok,
+                    frame_depth: depth,
+                    block: 0,
+                    inst: (b as u32) % 8,
+                    saved_values: vec![(0, FrameVal::F64(a))],
+                });
+                if a % 4 == 3 {
+                    // Duplicate token or descending depth.
+                    cf.setjmps.push(SetJmpSnap {
+                        token: tok,
+                        frame_depth: 1,
+                        block: 0,
+                        inst: 0,
+                        saved_values: vec![],
+                    });
+                }
+            }
+        }
+        3 => {
+            // Upcall depths exceeding MAX_SIG_HANDLER_NEST, out-of-range, or non-ascending.
+            if let Some(cf) = art.context_frames.first_mut() {
+                match a % 3 {
+                    0 => {
+                        // > MAX_SIG_HANDLER_NEST (16) entries.
+                        cf.upcall_depths = (2..=20).collect();
+                    }
+                    1 => cf.upcall_depths = vec![1],    // < 2
+                    _ => cf.upcall_depths = vec![3, 2], // non-ascending
+                }
+            }
+        }
+        4 => {
+            // Duplicate or orphaned ContextFramesKind.
+            match a % 4 {
+                0 => {
+                    if let Some(cf) = art.context_frames.first().cloned() {
+                        art.context_frames.push(cf);
+                    }
+                }
+                1 => art.context_frames.push(ContextFramesSnap {
+                    kind: ContextFramesKind::Thread(9999),
+                    frames: vec![FrameSnap {
+                        unit_id: 0,
+                        func: 0,
+                        block: 0,
+                        inst: 0,
+                        invoke_flags: 0,
+                        values: vec![],
+                    }],
+                    setjmps: vec![],
+                    next_setjmp_token: 1,
+                    upcall_depths: vec![],
+                    pending_resume: false,
+                    entry_pending_safepoint: false,
+                    is_fiber: false,
+                }),
+                2 => art.context_frames.push(ContextFramesSnap {
+                    kind: ContextFramesKind::Fiber(77),
+                    frames: vec![FrameSnap {
+                        unit_id: 0,
+                        func: 0,
+                        block: 0,
+                        inst: 0,
+                        invoke_flags: 0,
+                        values: vec![],
+                    }],
+                    setjmps: vec![],
+                    next_setjmp_token: 1,
+                    upcall_depths: vec![],
+                    pending_resume: false,
+                    entry_pending_safepoint: false,
+                    is_fiber: true,
+                }),
+                _ => art.context_frames.push(ContextFramesSnap {
+                    kind: ContextFramesKind::ServeHandler(0xCAFE),
+                    frames: vec![FrameSnap {
+                        unit_id: 0,
+                        func: 0,
+                        block: 0,
+                        inst: 0,
+                        invoke_flags: 0,
+                        values: vec![],
+                    }],
+                    setjmps: vec![],
+                    next_setjmp_token: 1,
+                    upcall_depths: vec![],
+                    pending_resume: false,
+                    entry_pending_safepoint: false,
+                    is_fiber: false,
+                }),
+            }
+        }
+        5 => {
+            // Excessive frame stack depth exceeding DEFAULT_MAX_CALL_DEPTH (1024).
+            if let Some(cf) = art.context_frames.first_mut() {
+                if let Some(base) = cf.frames.first().cloned() {
+                    cf.frames = vec![base; 1030];
+                }
+            }
+        }
+        6 => {
+            // Flip `pending_resume` / `is_fiber` flags.
+            if let Some(cf) = art.context_frames.first_mut() {
+                if a & 1 == 0 {
+                    cf.pending_resume = !cf.pending_resume;
+                } else {
+                    cf.is_fiber = !cf.is_fiber;
+                }
+            }
+        }
+        7 => {
+            // Invalid `invoke_flags` (bottom frame carrying FRAME_JIT_INVOKE or unknown bit).
+            if let Some(cf) = art.context_frames.first_mut() {
+                if let Some(f) = cf.frames.first_mut() {
+                    f.invoke_flags = if a & 1 == 0 { 0x01 } else { 0x80 };
+                }
+            }
+        }
+        8 => {
+            // Push a fake callee frame onto a non-call caller op (breaks Pass 2 edge validation).
+            if let Some(cf) = art.context_frames.first_mut() {
+                cf.frames.push(FrameSnap {
+                    unit_id: 0,
+                    func: (a as u32) % 4,
+                    block: 0,
+                    inst: 0,
+                    invoke_flags: (b as u8) & 1,
+                    values: vec![],
+                });
+            }
+        }
+        9 => {
+            // Mutate a secondary context (fiber / serve handler / thread) rather than index 0.
+            if let Some(cf) = art.context_frames.last_mut() {
+                if let Some(f) = cf.frames.last_mut() {
+                    f.inst = f.inst.wrapping_add((b as u32).max(1));
+                }
+            }
+        }
+        10 => {
+            // Drop `Root` context while leaving fibers/threads intact.
+            art.context_frames
+                .retain(|cf| cf.kind != ContextFramesKind::Root);
+        }
+        _ => {
+            // Re-sort violation / empty frame stack on a live context.
+            if let Some(cf) = art.context_frames.last_mut() {
+                cf.frames.clear();
+            }
+        }
+    }
+}
+
 fn mutate_artifact(art: &mut RuntimeArtifact, ops: &[u8]) {
     if ops.is_empty() {
         return;
     }
-    let kind = ops[0] % 14;
+    let kind = ops[0] % 20;
     let v = u64::from(ops.get(1).copied().unwrap_or(1));
+    if kind >= 14 {
+        mutate_frames(art, &ops[1..]);
+        return;
+    }
     match kind {
         0 => art.reserved_log2 = (ops.get(1).copied().unwrap_or(56)) % 64,
         1 => art.mapped_bytes = art.mapped_bytes.wrapping_add(v << 12),
@@ -509,7 +722,8 @@ fn mutate_artifact(art: &mut RuntimeArtifact, ops: &[u8]) {
     }
 }
 
-/// Drive one fuzz input across the thaw trust boundary. Never panics, never OOMs, never hangs.
+/// Drive one fuzz input across the thaw trust boundary (`Engine::Bytecode`, `Engine::Cranelift`,
+/// and `RuntimeDebugSession::from_artifact`). Never panics, never OOMs, never hangs.
 pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
     if data.is_empty() {
         return;
@@ -518,6 +732,7 @@ pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
     let selector = data[0];
     let body = &data[1..];
     let use_cranelift = (selector & 0x04) != 0 && compile_clif.is_some();
+    let use_debug_session = (selector & 0x20) != 0;
 
     let run_thaw = |m: &Module,
                     digest: [u8; 32],
@@ -531,6 +746,16 @@ pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
         } else {
             FreezeOnceCap::new(false)
         };
+        if use_debug_session {
+            if let Ok(art) = decode_runtime_artifact(bytes) {
+                let eng = compile_bytecode(m).expect("compile bc seed");
+                let cfg = tight_thaw_cfg(RunMode::Cooperative, cap, with_jit, with_trig);
+                if let Ok(mut sess) = RuntimeDebugSession::from_artifact(eng, 0, &[], &art, cfg) {
+                    let _ = sess.run_until_turn(64);
+                }
+            }
+            return;
+        }
         let eng: Engine = if let (true, Some(clif_fn)) = (use_cranelift, compile_clif) {
             clif_fn(m)
         } else {
@@ -563,7 +788,11 @@ pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
                 mutate_bytes(&c.fiber_bytes, body)
             } else {
                 let mut art = c.fiber_art.clone();
-                mutate_artifact(&mut art, body);
+                if selector & 0x40 != 0 {
+                    mutate_frames(&mut art, body);
+                } else {
+                    mutate_artifact(&mut art, body);
+                }
                 encode_runtime_artifact(&art)
             };
             run_thaw(&c.fiber_mod, c.fiber_digest, &bytes, None, false);
@@ -574,7 +803,11 @@ pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
                 mutate_bytes(&c.serve_bytes, body)
             } else {
                 let mut art = c.serve_art.clone();
-                mutate_artifact(&mut art, body);
+                if selector & 0x40 != 0 {
+                    mutate_frames(&mut art, body);
+                } else {
+                    mutate_artifact(&mut art, body);
+                }
                 encode_runtime_artifact(&art)
             };
             run_thaw(&c.serve_mod, c.serve_digest, &bytes, None, true);
@@ -585,7 +818,11 @@ pub fn fuzz_thaw_one(data: &[u8], compile_clif: Option<fn(&Module) -> Engine>) {
                 mutate_bytes(&c.jit_bytes, body)
             } else {
                 let mut art = c.jit_art.clone();
-                mutate_artifact(&mut art, body);
+                if selector & 0x40 != 0 {
+                    mutate_frames(&mut art, body);
+                } else {
+                    mutate_artifact(&mut art, body);
+                }
                 encode_runtime_artifact(&art)
             };
             let grant = if selector & 0x10 != 0 {
