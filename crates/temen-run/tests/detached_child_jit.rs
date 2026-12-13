@@ -19,7 +19,7 @@ use temen_runtime::{GrantKind, RunOutput};
 /// What a refused spawn answers when its budget cannot pay (#2864).
 const NO_ROOM: i64 = SpawnRefusal::Room.errno();
 /// What a durable spawner's spawn of a module it cannot freeze answers (#2864).
-const NOT_FREEZABLE: i64 = SpawnRefusal::Module.errno();
+const NO_FREEZE_AUTHORITY: i64 = SpawnRefusal::Authority.errno();
 
 /// "hello-de" as a little-endian i64 — the word the child reads at `args_base + 8`.
 const ARGV_WORD: i64 = i64::from_le_bytes(*b"hello-de");
@@ -673,10 +673,11 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// #1412 / #1501 — a durable detached spawn of an un-attested module declines identically
-/// (`-ENOEXEC`, charging nothing) on both engines.
+/// #1412 / #1501 / #3319 — under canonical `FrameSnap` every verified module is natively
+/// freezable, so a durable detached spawn without `FreezeAuthority` declines identically
+/// (`-EPERM`, charging nothing) on both engines, and succeeds when `FreezeAuthority` is granted.
 #[test]
-fn a_durable_detached_spawn_of_an_unattested_module_declines_the_same_way_on_both_backends() {
+fn a_durable_detached_spawn_requires_freeze_authority_and_runs_uninstrumented_on_both_backends() {
     let p = module(&spawn_only_parent());
     let c = module(CHILD);
 
@@ -693,13 +694,30 @@ fn a_durable_detached_spawn_of_an_unattested_module_declines_the_same_way_on_bot
         );
         assert_eq!(
             returned_i64(&out),
-            NOT_FREEZABLE,
-            "{backend:?}: -ENOEXEC, not a trap"
+            NO_FREEZE_AUTHORITY,
+            "{backend:?}: -EPERM without FreezeAuthority, not a trap"
         );
         assert_eq!(
             budget_used_mem(&out, 2),
             0,
             "{backend:?}: the refusal charged the budget nothing"
+        );
+
+        let (mut g_auth, h_auth) = grants(backend, &c, 1 << 16);
+        g_auth.push(grant("freeze", GrantKind::FreezeAuthority));
+        let args_auth = [h_auth[0] as i64, h_auth[1] as i64, h_auth[2] as i64];
+        let out_auth = run_on_reserved(
+            backend,
+            &p,
+            g_auth,
+            &args_auth,
+            Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            |cfg| cfg.durable_run = Some(true),
+        );
+        assert!(
+            returned_i64(&out_auth) >= 0,
+            "{backend:?}: plain un-instrumented child spawns cleanly with FreezeAuthority, got {}",
+            returned_i64(&out_auth)
         );
     }
 }
