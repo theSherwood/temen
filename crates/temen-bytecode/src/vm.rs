@@ -1436,7 +1436,8 @@ impl ExecState {
         let fr = s.frames.get(idx)?;
         let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
-        let &(block, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
+        let pc = s.pending.as_ref().map_or(fr.pc, |p| p.op_pc);
+        let &(block, inst) = cf.pc_to_ir.get(pc as usize)?;
         Some(crate::debug::IrPc {
             func: fr.func,
             block,
@@ -1447,6 +1448,7 @@ impl ExecState {
     /// Full call stack of `IrPc`s from top frame (`0`) down to root.
     pub fn frames_ir(&self, code: &Code) -> Vec<crate::debug::IrPc> {
         let s = &*self.0;
+        let top = s.frames.len().saturating_sub(1);
         s.frames
             .iter()
             .enumerate()
@@ -1454,7 +1456,12 @@ impl ExecState {
             .filter_map(|(idx, fr)| {
                 let cur = s.frame_code(idx, code);
                 let cf = cur.funcs.get(fr.func as usize)?;
-                let pc = (fr.pc as usize).min(cf.pc_to_ir.len().saturating_sub(1));
+                let raw_pc = if idx == top {
+                    s.pending.as_ref().map_or(fr.pc, |p| p.op_pc)
+                } else {
+                    fr.pc
+                };
+                let pc = (raw_pc as usize).min(cf.pc_to_ir.len().saturating_sub(1));
                 let &(block, inst) = cf.pc_to_ir.get(pc)?;
                 Some(crate::debug::IrPc {
                     func: fr.func,

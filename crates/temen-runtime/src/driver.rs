@@ -23,7 +23,8 @@ use crate::powerbox::{
 };
 use crate::{CapHandler, CapResult, Engine, RunConfig, RunMode};
 use temen_bytecode::{
-    step_with_table as bc_step_with_table, BytecodeFnTable, Code, ExecState, MemView, StepConfig,
+    step_one_with_table as bc_step_one_with_table, step_with_table as bc_step_with_table,
+    BytecodeFnTable, Code, ExecState, MemView, StepConfig,
 };
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
@@ -4402,12 +4403,13 @@ impl Drop for SpawnedCarrierGuard {
 }
 
 /// Active nested fiber frame pushed onto a Carrier when `cont.resume` runs a `GuestFiber` inline.
-struct ActiveFiber {
-    handle: i64,
+#[derive(Clone)]
+pub(crate) struct ActiveFiber {
+    pub(crate) handle: i64,
     ctx: ContextId,
     resumer_ctx: ContextId,
     resumer_kind: ContextKind,
-    resumer_exec: ExecState,
+    pub(crate) resumer_exec: ExecState,
     block: bool,
 }
 
@@ -4926,7 +4928,7 @@ fn park_active_serve(
 
 /// Action returned by [`step_carrier_once`] to tell either the Cooperative or Parallel loop
 /// whether the context finished, yielded, paused, or needs to block on a [`WaitSlot`].
-enum CarrierPause {
+pub(crate) enum CarrierPause {
     Finished(ContextExit),
     Yielded,
     Paused,
@@ -4969,7 +4971,7 @@ enum CarrierPause {
 }
 
 #[derive(Clone)]
-enum ParkKind {
+pub(crate) enum ParkKind {
     Futex,
     /// Fused `call.cap` doorbell `notify+wait` / `signal+wait` (`#3312`): delivers the futex
     /// status (`WAIT_OK` / `WAIT_NOT_EQUAL` / `WAIT_TIMED_OUT`) as an `i64` cap result without
@@ -4992,7 +4994,7 @@ pub(crate) struct CarrierTask {
     pub(crate) ctx: ContextId,
     pub(crate) kind: ContextKind,
     pub(crate) exec: ExecState,
-    fiber_stack: Vec<ActiveFiber>,
+    pub(crate) fiber_stack: Vec<ActiveFiber>,
     serve_stack: Vec<ActiveServe>,
     parked_serves: Vec<ParkedBytecodeServe>,
     serve_wait_deadline: Option<Deadline>,
@@ -5005,7 +5007,7 @@ pub(crate) struct CarrierTask {
 }
 
 impl CarrierTask {
-    fn new_root(_world: &DomainWorld, exec: ExecState) -> CarrierTask {
+    pub(crate) fn new_root(_world: &DomainWorld, exec: ExecState) -> CarrierTask {
         CarrierTask {
             ctx: ContextId(0),
             kind: ContextKind::Root,
@@ -5021,13 +5023,13 @@ impl CarrierTask {
         }
     }
 
-    fn new_root_with_tls(world: &DomainWorld, exec: ExecState, tls: i64) -> CarrierTask {
+    pub(crate) fn new_root_with_tls(world: &DomainWorld, exec: ExecState, tls: i64) -> CarrierTask {
         let mut t = Self::new_root(world, exec);
         t.tls = tls;
         t
     }
 
-    fn new_thread(ctx: ContextId, slot: u16, exec: ExecState, tls: i64) -> CarrierTask {
+    pub(crate) fn new_thread(ctx: ContextId, slot: u16, exec: ExecState, tls: i64) -> CarrierTask {
         CarrierTask {
             ctx,
             kind: ContextKind::Thread,
@@ -5040,6 +5042,23 @@ impl CarrierTask {
             tls,
             thread_slot: Some(slot),
             foreign_ctx_slot: 0,
+        }
+    }
+
+    /// Snapshot this task's execution state for a time-travel debugger checkpoint (`#3320`).
+    pub(crate) fn clone_for_checkpoint(&self) -> CarrierTask {
+        CarrierTask {
+            ctx: self.ctx,
+            kind: self.kind,
+            exec: self.exec.clone(),
+            fiber_stack: self.fiber_stack.clone(),
+            serve_stack: Vec::new(),
+            parked_serves: Vec::new(),
+            serve_wait_deadline: self.serve_wait_deadline,
+            handoff_wait: None,
+            tls: self.tls,
+            thread_slot: self.thread_slot,
+            foreign_ctx_slot: self.foreign_ctx_slot,
         }
     }
 
@@ -5307,6 +5326,106 @@ fn bind_staged_jit_grants(
     Ok(())
 }
 
+/// Pre-dispatch action returned by [`StepObserver::on_cap_pre`] (`#3320`).
+pub(crate) enum CapPreAction {
+    Continue,
+    Replayed(Vec<i64>),
+    ReplayPark { wake_turn: u64 },
+}
+
+/// Zero-cost observer trait parameterizing [`step_carrier_once_inner`] so [`RuntimeDebugSession`]
+/// shares the single cooperative stepper in `driver.rs` instead of maintaining a duplicate `Step`
+/// match loop (`#3320`, `INVARIANTS.md` #15).
+///
+/// Production cooperative and parallel paths monomorphize with [`NoopObserver`] (a ZST with
+/// `SINGLE_STEP = false` and empty `#[inline(always)]` hooks), producing zero runtime overhead.
+pub(crate) trait StepObserver {
+    /// When `true`, step one IR instruction via `step_one_with_table` and yield after a single
+    /// host boundary instead of looping for a full quantum.
+    const SINGLE_STEP: bool = false;
+
+    #[inline(always)]
+    fn on_post_bc_step(&mut self, _task: &CarrierTask, _is_mem_fault: bool) {}
+
+    #[inline(always)]
+    fn on_value_op_done(&mut self) {}
+
+    #[inline(always)]
+    fn on_fuel_refilled(&mut self) {}
+
+    #[inline(always)]
+    fn on_futex_notify(
+        &mut self,
+        _world: &Arc<DomainWorld>,
+        _key: WaitKey,
+        _count: u32,
+        _woken: u32,
+    ) {
+    }
+
+    #[inline(always)]
+    fn on_park_wait(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, _addr: u64) {}
+
+    #[inline(always)]
+    fn on_park_cap_futex(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, _key: WaitKey) {}
+
+    #[inline(always)]
+    fn before_thread_join(&mut self, _world: &Arc<DomainWorld>, _handle: i32) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn on_join(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, _child_ctx: usize) {}
+
+    #[inline(always)]
+    fn on_park_join(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, _child_ctx: usize) {}
+
+    #[inline(always)]
+    fn on_cap_pre(
+        &mut self,
+        _world: &Arc<DomainWorld>,
+        _task: &mut CarrierTask,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+    ) -> CapPreAction {
+        CapPreAction::Continue
+    }
+
+    #[inline(always)]
+    fn on_cap_ready(
+        &mut self,
+        _world: &Arc<DomainWorld>,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _results: &[i64],
+    ) {
+    }
+
+    #[inline(always)]
+    fn on_cap_parked(
+        &mut self,
+        _world: &Arc<DomainWorld>,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _interruptible: bool,
+    ) {
+    }
+
+    #[inline(always)]
+    fn on_journal_invalidate(&mut self) {}
+
+    #[inline(always)]
+    fn on_replay_park(&mut self, _wake_turn: u64) {}
+}
+
+struct NoopObserver;
+impl StepObserver for NoopObserver {}
+
 /// Advance `task` on `carrier_id` using ONE shared state-transition loop for both Cooperative and
 /// Parallel modes.
 fn step_carrier_once(
@@ -5317,6 +5436,31 @@ fn step_carrier_once(
     parallel: bool,
     allow_coop_yields: bool,
     quantum_override: Option<u32>,
+) -> CarrierPause {
+    let mut noop = NoopObserver;
+    step_carrier_once_with_observer(
+        world,
+        carrier_id,
+        task,
+        fuel,
+        parallel,
+        allow_coop_yields,
+        quantum_override,
+        &mut noop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn step_carrier_once_with_observer<O: StepObserver>(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    task: &mut CarrierTask,
+    fuel: &mut FuelCell,
+    parallel: bool,
+    allow_coop_yields: bool,
+    quantum_override: Option<u32>,
+    obs: &mut O,
 ) -> CarrierPause {
     if let Some(tok) = task.handoff_wait.take() {
         tok.leave(&mut task.tls);
@@ -5329,12 +5473,14 @@ fn step_carrier_once(
         parallel,
         allow_coop_yields,
         quantum_override,
+        obs,
     );
     crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
     pause
 }
 
-fn step_carrier_once_inner(
+#[allow(clippy::too_many_arguments)]
+fn step_carrier_once_inner<O: StepObserver>(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     task: &mut CarrierTask,
@@ -5342,10 +5488,13 @@ fn step_carrier_once_inner(
     parallel: bool,
     allow_coop_yields: bool,
     quantum_override: Option<u32>,
+    obs: &mut O,
 ) -> CarrierPause {
     let mut img = world.image();
     let cfg = StepConfig {
-        quantum: if parallel {
+        quantum: if O::SINGLE_STEP {
+            1
+        } else if parallel {
             u32::MAX
         } else {
             quantum_override.unwrap_or(world.quantum).max(1)
@@ -5356,7 +5505,11 @@ fn step_carrier_once_inner(
     // bytecode quantum, so a loop that exits `bc_step` every few ops (e.g. polling a non-blocking
     // cap call like `waitpid(WNOHANG)` or `open()`) would otherwise never hit `YieldReason::Quantum`
     // and would starve sibling threads and newly spawned child domains in `coop_inbox`.
-    let max_host_steps: u32 = quantum_override.map_or(64, |q| q.min(64)).max(1);
+    let max_host_steps: u32 = if O::SINGLE_STEP {
+        1
+    } else {
+        quantum_override.map_or(64, |q| q.min(64)).max(1)
+    };
     let mut host_steps: u32 = 0;
 
     loop {
@@ -5369,7 +5522,33 @@ fn step_carrier_once_inner(
         let code = img.code();
         let fn_table = world.bytecode_fn_table();
         let poll_word = world.domain.poll_word();
-        let s = if let Some(ref bmem) = img.bytecode_mem {
+        let s = if O::SINGLE_STEP {
+            if let Some(ref bmem) = img.bytecode_mem {
+                bmem.with_mem_view(|mem| {
+                    bc_step_one_with_table(
+                        code,
+                        fn_table.as_deref(),
+                        &mut task.exec,
+                        mem,
+                        fuel,
+                        poll_word,
+                        &mut task.tls,
+                        cfg,
+                    )
+                })
+            } else {
+                bc_step_one_with_table(
+                    code,
+                    fn_table.as_deref(),
+                    &mut task.exec,
+                    &MemView::NONE,
+                    fuel,
+                    poll_word,
+                    &mut task.tls,
+                    cfg,
+                )
+            }
+        } else if let Some(ref bmem) = img.bytecode_mem {
             bmem.with_mem_view(|mem| {
                 bc_step_with_table(
                     code,
@@ -5394,6 +5573,12 @@ fn step_carrier_once_inner(
                 cfg,
             )
         };
+        if O::SINGLE_STEP {
+            obs.on_post_bc_step(
+                task,
+                matches!(s, Step::Finished(ContextExit::Trapped(Trap::MemoryFault))),
+            );
+        }
 
         match s {
             Step::FiberReturn { val } => {
@@ -5527,11 +5712,13 @@ fn step_carrier_once_inner(
             }
 
             Step::Yield(YieldReason::Quantum) => {
+                obs.on_value_op_done();
                 return CarrierPause::Yielded;
             }
 
             Step::Yield(YieldReason::FuelRefill) => {
                 if world.draw_fuel(fuel) {
+                    obs.on_fuel_refilled();
                     continue;
                 }
                 let exit = ContextExit::Trapped(Trap::OutOfFuel);
@@ -5588,6 +5775,7 @@ fn step_carrier_once_inner(
             Step::FutexNotify { addr, count } => {
                 let key = world.futex_key(addr);
                 let woken = world.waits.notify(key, count, WakeReason::Ready);
+                obs.on_futex_notify(world, key, count, woken);
                 task.exec.deliver_i32(woken as i32);
             }
 
@@ -5751,6 +5939,7 @@ fn step_carrier_once_inner(
                                     }
                                     continue;
                                 }
+                                obs.on_park_wait(world, task.ctx, addr);
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -5778,6 +5967,7 @@ fn step_carrier_once_inner(
                             }
                             continue;
                         }
+                        obs.on_park_wait(world, task.ctx, addr);
                         return CarrierPause::BlockOn {
                             key,
                             slot,
@@ -6283,9 +6473,11 @@ fn step_carrier_once_inner(
                     task.exec.rewind_for_reexec();
                     return CarrierPause::Frozen;
                 }
+                let child_ctx = obs.before_thread_join(world, handle);
                 match world.lookup_thread_join(handle) {
                     ThreadJoinLookup::FinishedThread(exit) => match exit {
                         ContextExit::Returned(v) => {
+                            obs.on_join(world, task.ctx, child_ctx);
                             task.exec
                                 .deliver_results(&[0, v.first().copied().unwrap_or(0)]);
                         }
@@ -6300,6 +6492,7 @@ fn step_carrier_once_inner(
                             ContextExit::Trapped(t) => (t.code(), 0),
                             ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
                         };
+                        obs.on_join(world, task.ctx, child_ctx);
                         task.exec.deliver_results(&[status, val]);
                     }
                     ThreadJoinLookup::Spent => {
@@ -6400,6 +6593,7 @@ fn step_carrier_once_inner(
                                     }
                                     continue;
                                 }
+                                obs.on_park_join(world, task.ctx, child_ctx);
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -6420,6 +6614,21 @@ fn step_carrier_once_inner(
                 nargs,
                 nresults,
             } => {
+                if O::SINGLE_STEP {
+                    match obs.on_cap_pre(world, task, handle, type_id, op) {
+                        CapPreAction::Continue => {}
+                        CapPreAction::Replayed(vals) => {
+                            task.exec.deliver_results(&vals);
+                            obs.on_value_op_done();
+                            continue;
+                        }
+                        CapPreAction::ReplayPark { wake_turn } => {
+                            task.exec.rewind_for_reexec();
+                            obs.on_replay_park(wake_turn);
+                            return CarrierPause::Yielded;
+                        }
+                    }
+                }
                 // #744/#2742: drive `svc.poll` / `svc.wait` directly in this step loop for every
                 // Bytecode mode (Cooperative, Parallel, CoopPump) so handlers share `task.tls`,
                 // lend tier-up state, and can park into `task.parked_serves` without blocking the
@@ -6513,7 +6722,7 @@ fn step_carrier_once_inner(
                     ) {
                         DispatchOutcome::Ready => {
                             let pf = world.domain.poll_flags();
-                            if pf.0 == 0 {
+                            if pf.0 == 0 && !O::SINGLE_STEP {
                                 task.exec.deliver_results(&fast_out[..nres_usize]);
                                 continue;
                             }
@@ -6595,40 +6804,47 @@ fn step_carrier_once_inner(
                     }
                 };
                 match cap_res {
-                    CapResult::ReplaceImage(plan) => match execute_replace_image(world, *plan) {
-                        Ok((entry_func, entry_args)) => {
-                            img = world.image();
-                            match ExecState::new_entry(img.code(), entry_func, &entry_args) {
-                                Ok(new_exec) => {
-                                    task.exec = new_exec;
-                                    task.fiber_stack.clear();
-                                    task.ctx = ContextId(0);
-                                    task.kind = ContextKind::Root;
-                                    if allow_coop_yields {
-                                        return CarrierPause::ExecCommitted {
-                                            entry_func,
-                                            entry_args,
-                                        };
+                    CapResult::ReplaceImage(plan) => {
+                        obs.on_journal_invalidate();
+                        match execute_replace_image(world, *plan) {
+                            Ok((entry_func, entry_args)) => {
+                                img = world.image();
+                                match ExecState::new_entry(img.code(), entry_func, &entry_args) {
+                                    Ok(new_exec) => {
+                                        task.exec = new_exec;
+                                        task.fiber_stack.clear();
+                                        task.ctx = ContextId(0);
+                                        task.kind = ContextKind::Root;
+                                        if allow_coop_yields {
+                                            return CarrierPause::ExecCommitted {
+                                                entry_func,
+                                                entry_args,
+                                            };
+                                        }
+                                        continue;
                                     }
-                                    continue;
-                                }
-                                Err(t) => {
-                                    let exit = ContextExit::Trapped(t);
-                                    world.ctl.end(exit.clone());
-                                    return CarrierPause::Finished(exit);
+                                    Err(t) => {
+                                        let exit = ContextExit::Trapped(t);
+                                        world.ctl.end(exit.clone());
+                                        return CarrierPause::Finished(exit);
+                                    }
                                 }
                             }
+                            Err(err_code) => {
+                                task.exec.deliver_results(&[err_code]);
+                            }
                         }
-                        Err(err_code) => {
-                            task.exec.deliver_results(&[err_code]);
-                        }
-                    },
+                    }
                     CapResult::CloneDomain(plan) => {
+                        obs.on_journal_invalidate();
                         let pid_or_err = execute_fork_bytecode(world, &task.exec, task.tls, *plan);
+                        obs.on_cap_ready(world, task.ctx, handle, type_id, op, &[pid_or_err]);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
                     CapResult::SpawnProcess(plan) => {
+                        obs.on_journal_invalidate();
                         let pid_or_err = execute_spawn_process(world, *plan);
+                        obs.on_cap_ready(world, task.ctx, handle, type_id, op, &[pid_or_err]);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
                     CapResult::MintSharedRegion { .. }
@@ -6798,6 +7014,7 @@ fn step_carrier_once_inner(
                                     }
                                     continue;
                                 }
+                                obs.on_park_cap_futex(world, task.ctx, key);
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -6824,7 +7041,9 @@ fn step_carrier_once_inner(
                             }
                             _ => unreachable!(),
                         };
+                        obs.on_cap_ready(world, task.ctx, handle, type_id, op, slice);
                         task.exec.deliver_results(slice);
+                        obs.on_value_op_done();
                         let pf = world.domain.poll_flags();
                         if pf.0 != 0 {
                             if pf.contains(PollFlags::FREEZE) && world.trigger_frame_freeze() {
@@ -6869,7 +7088,9 @@ fn step_carrier_once_inner(
                     }
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
                         world.maybe_activate_pending_freeze();
+                        obs.on_cap_ready(world, task.ctx, handle, type_id, op, &vals);
                         task.exec.deliver_results(&vals);
+                        obs.on_value_op_done();
                         let pf = world.domain.poll_flags();
                         if world.is_frame_freezing()
                             || (pf.contains(PollFlags::FREEZE) && world.trigger_frame_freeze())
@@ -6955,7 +7176,8 @@ fn step_carrier_once_inner(
                         };
                         let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
                         crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
-                        let is_handoff_wait = key == WaitKey::Object(world.serve.inbox_waitable())
+                        let is_handoff_wait = !O::SINGLE_STEP
+                            && key == WaitKey::Object(world.serve.inbox_waitable())
                             && dl_ns.is_none()
                             && !world.is_frame_freezing()
                             && task.parked_serves.is_empty()
@@ -7163,6 +7385,14 @@ fn step_carrier_once_inner(
                                 // can either deliver `-EINTR` or `rewind_for_reexec` (`SA_RESTART`)
                                 // before injecting the signal upcall!
                                 task.handoff_wait = handoff_tok.take();
+                                obs.on_cap_parked(
+                                    world,
+                                    task.ctx,
+                                    handle,
+                                    type_id,
+                                    op,
+                                    interruptible,
+                                );
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -7240,8 +7470,11 @@ fn step_carrier_once_inner(
             Step::PageFault { addr } => {
                 // §2.2 / #3166: demand-page faults block the whole vCPU (never yielding
                 // `FIBER_PARKED` even when a GuestFiber is active on `task.fiber_stack`).
-                match crate::powerbox::enqueue_page_fault(world, addr, Some((carrier_id, parallel)))
-                {
+                match crate::powerbox::enqueue_page_fault(
+                    world,
+                    addr,
+                    (!O::SINGLE_STEP).then_some((carrier_id, parallel)),
+                ) {
                     Err(t) => {
                         world.record_fault_addr(addr);
                         let exit = ContextExit::Trapped(t);
@@ -8407,16 +8640,16 @@ struct SuspendedLeaf {
     dst: TierUpDst,
 }
 
-struct CoopEntry {
-    world: Arc<DomainWorld>,
-    task: CarrierTask,
-    fuel: FuelCell,
+pub(crate) struct CoopEntry {
+    pub(crate) world: Arc<DomainWorld>,
+    pub(crate) task: CarrierTask,
+    pub(crate) fuel: FuelCell,
     pending_leaf: Option<PendingLeaf>,
     bounce_resume: Option<Box<SuspendedLeaf>>,
 }
 
 impl CoopEntry {
-    fn new(world: Arc<DomainWorld>, task: CarrierTask, fuel: FuelCell) -> Self {
+    pub(crate) fn new(world: Arc<DomainWorld>, task: CarrierTask, fuel: FuelCell) -> Self {
         Self {
             world,
             task,
@@ -8425,16 +8658,361 @@ impl CoopEntry {
             bounce_resume: None,
         }
     }
+
+    pub(crate) fn clone_for_checkpoint(&self) -> Self {
+        Self {
+            world: Arc::clone(&self.world),
+            task: self.task.clone_for_checkpoint(),
+            fuel: self.fuel,
+            pending_leaf: None,
+            bounce_resume: None,
+        }
+    }
 }
 
-struct ParkedCoop {
-    entry: CoopEntry,
+pub(crate) struct ParkedCoop {
+    pub(crate) entry: CoopEntry,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    key: WaitKey,
-    slot: Arc<WaitSlot>,
+    pub(crate) key: WaitKey,
+    pub(crate) slot: Arc<WaitSlot>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    deadline: Option<Deadline>,
-    kind: ParkKind,
+    pub(crate) deadline: Option<Deadline>,
+    pub(crate) kind: ParkKind,
+}
+
+/// Zero-cost observer for [`drain_coop_queues`] (`#3320`, `INVARIANTS.md` #15).
+pub(crate) trait CoopQueueObserver {
+    /// When `true`, also scan `runnable` for newly paused tasks (`DomainControl::set_paused(true)`,
+    /// `#2615`) so interactive debugger pauses take effect before picking the next turn.
+    const CHECK_RUNNABLE_PAUSED: bool = false;
+
+    #[inline(always)]
+    fn on_domain_spawned(&mut self, _world: &Arc<DomainWorld>) {}
+
+    #[inline(always)]
+    fn on_wake_timeout(&mut self, _dom: temen_kernel::DomainId, _ctx: ContextId) {}
+
+    #[inline(always)]
+    fn on_unparked(
+        &mut self,
+        _dom: temen_kernel::DomainId,
+        _ctx: ContextId,
+        _kind: &ParkKind,
+        _reason: WakeReason,
+    ) {
+    }
+}
+
+struct NoopQueueObserver;
+impl CoopQueueObserver for NoopQueueObserver {}
+
+/// Drain newly spawned cooperative tasks, re-admit unpaused tasks, and poll parked `WaitSlot`s /
+/// deadlines into `runnable` / `paused`. Shared by [`drive_cooperative_ex`] and
+/// [`crate::debug::RuntimeDebugSession`] (`#3320`, `INVARIANTS.md` #15).
+pub(crate) fn drain_coop_queues<O: CoopQueueObserver>(
+    runtime: &Runtime,
+    root_id: temen_kernel::DomainId,
+    runnable: &mut VecDeque<CoopEntry>,
+    paused: &mut Vec<CoopEntry>,
+    parked: &mut Vec<ParkedCoop>,
+    obs: &mut O,
+) {
+    // 0. Drain any newly spawned child/forked/pspawned domains in Cooperative mode.
+    let spawns: Vec<_> = {
+        let mut inbox = runtime.coop_inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.drain(..).collect()
+    };
+    for spawn in spawns {
+        obs.on_domain_spawned(&spawn.world);
+        let fuel = spawn.world.make_fuel_cell();
+        let task = if let Some((ctx, slot)) = spawn.thread_info {
+            CarrierTask::new_thread(ctx, slot, spawn.exec, spawn.tls)
+        } else {
+            CarrierTask::new_root_with_tls(&spawn.world, spawn.exec, spawn.tls)
+        };
+        runnable.push_back(CoopEntry::new(spawn.world, task, fuel));
+    }
+
+    // 0b. Re-admit any paused tasks whose domain resumed (`SIGCONT`), froze, or terminated.
+    let mut pi = 0;
+    while pi < paused.len() {
+        let dom = &paused[pi].world.domain;
+        let pf = dom.poll_flags();
+        if !dom.is_paused()
+            || pf.contains(PollFlags::FREEZE)
+            || pf.contains(PollFlags::ENDED)
+            || pf.contains(PollFlags::KILL)
+        {
+            let entry = paused.remove(pi);
+            runnable.push_back(entry);
+        } else {
+            pi += 1;
+        }
+    }
+
+    // 0c. (Debugger) Move any newly paused tasks out of `runnable` (`#2615`).
+    if O::CHECK_RUNNABLE_PAUSED {
+        let mut ri = 0;
+        while ri < runnable.len() {
+            let dom = &runnable[ri].world.domain;
+            let pf = dom.poll_flags();
+            if dom.is_paused() && !pf.contains(PollFlags::ENDED) && !pf.contains(PollFlags::KILL) {
+                let entry = runnable.remove(ri).unwrap();
+                paused.push(entry);
+            } else {
+                ri += 1;
+            }
+        }
+    }
+
+    // 1. Poll any parked cooperative tasks whose WaitSlot became ready or deadline elapsed.
+    let mut i = 0;
+    while i < parked.len() {
+        #[allow(unused_mut)]
+        let mut ready_reason = parked[i].slot.poll();
+        if ready_reason.is_none()
+            && matches!(parked[i].kind, ParkKind::ServeWait)
+            && parked[i].entry.task.has_ready_parked_serve(runtime)
+        {
+            let p = &parked[i];
+            let _ = runtime
+                .waits
+                .cancel(p.key, p.entry.task.ctx, WakeReason::Ready);
+            ready_reason = Some(WakeReason::Ready);
+        }
+        if ready_reason.is_none() {
+            if let Some(dl) = parked[i].deadline {
+                if runtime.deadline_expired(dl) {
+                    let p = &parked[i];
+                    if runtime
+                        .waits
+                        .cancel(p.key, p.entry.task.ctx, WakeReason::Timeout)
+                    {
+                        ready_reason = Some(WakeReason::Timeout);
+                    } else {
+                        ready_reason = p.slot.poll().or(Some(WakeReason::Timeout));
+                    }
+                }
+            }
+        }
+        if let Some(reason) = ready_reason {
+            let mut p = parked.remove(i);
+            let p_dom = p.entry.world.domain.id;
+            let p_ctx = p.entry.task.ctx;
+            if matches!(reason, WakeReason::Timeout) {
+                obs.on_wake_timeout(p_dom, p_ctx);
+            }
+            obs.on_unparked(p_dom, p_ctx, &p.kind, reason);
+            if matches!(reason, WakeReason::Paused) {
+                if matches!(p.kind, ParkKind::Futex | ParkKind::CapCall) {
+                    p.entry.task.exec.rewind_for_reexec();
+                } else if matches!(p.kind, ParkKind::CapFutex { .. }) {
+                    p.entry.task.exec.deliver_results(&[i64::from(WAIT_OK)]);
+                }
+                paused.push(p.entry);
+                continue;
+            }
+            match p.kind {
+                ParkKind::Futex => match reason {
+                    WakeReason::Freeze => {
+                        if p.entry.world.trigger_frame_freeze() {
+                            p.entry.task.exec.rewind_for_reexec();
+                            runnable.push_back(p.entry);
+                        } else {
+                            let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p_dom == root_id && p.entry.task.kind == ContextKind::Root {
+                                break;
+                            }
+                        }
+                    }
+                    _ => match wake_to_futex_status(reason) {
+                        Ok(st) => {
+                            p.entry.task.exec.deliver_i32(st);
+                            runnable.push_back(p.entry);
+                        }
+                        Err(t) => {
+                            let exit = p
+                                .entry
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(t));
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p_dom == root_id && p.entry.task.kind == ContextKind::Root {
+                                break;
+                            }
+                        }
+                    },
+                },
+                ParkKind::CapFutex { .. } => match reason {
+                    WakeReason::Freeze => {
+                        if p.entry.world.trigger_frame_freeze() {
+                            p.entry.task.exec.rewind_for_reexec();
+                            runnable.push_back(p.entry);
+                        } else {
+                            let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p_dom == root_id && p.entry.task.kind == ContextKind::Root {
+                                break;
+                            }
+                        }
+                    }
+                    _ => match wake_to_futex_status(reason) {
+                        Ok(st) => {
+                            p.entry.task.exec.deliver_results(&[i64::from(st)]);
+                            runnable.push_back(p.entry);
+                        }
+                        Err(t) => {
+                            let exit = p
+                                .entry
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(t));
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p_dom == root_id && p.entry.task.kind == ContextKind::Root {
+                                break;
+                            }
+                        }
+                    },
+                },
+                ParkKind::Reexec | ParkKind::ServeWait => {
+                    if matches!(reason, WakeReason::Freeze) {
+                        let _ = p.entry.world.trigger_frame_freeze();
+                    }
+                    let pf = p.entry.world.domain.poll_flags();
+                    if matches!(reason, WakeReason::Revoked)
+                        && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                    {
+                        let fallback = if pf.contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        let exit = p
+                            .entry
+                            .world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(fallback));
+                        p.entry.world.refund_fuel(&mut p.entry.fuel);
+                        p.entry.world.finish_domain(exit);
+                    } else {
+                        runnable.push_back(p.entry);
+                    }
+                }
+                ParkKind::CapCall => match reason {
+                    WakeReason::Freeze => {
+                        if p.entry.world.trigger_frame_freeze() {
+                            p.entry.task.exec.rewind_for_reexec();
+                            runnable.push_back(p.entry);
+                        } else {
+                            let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p_dom == root_id {
+                                break;
+                            }
+                        }
+                    }
+                    WakeReason::Interrupted => {
+                        match handle_cap_interrupted(&p.entry.world, &mut p.entry.task) {
+                            None => runnable.push_back(p.entry),
+                            Some(CarrierPause::Paused) => paused.push(p.entry),
+                            Some(CarrierPause::Finished(exit)) => {
+                                p.entry.world.refund_fuel(&mut p.entry.fuel);
+                                if let Some(slot) = p.entry.task.thread_slot {
+                                    p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                                } else {
+                                    p.entry.world.finish_domain(exit);
+                                    if p_dom == root_id {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(_) => runnable.push_back(p.entry),
+                        }
+                    }
+                    WakeReason::Revoked => {
+                        let pf = p.entry.world.domain.poll_flags();
+                        if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                            let fallback = if pf.contains(PollFlags::KILL) {
+                                Trap::Killed
+                            } else {
+                                Trap::OutOfFuel
+                            };
+                            let exit = p
+                                .entry
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback));
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                        } else {
+                            p.entry.task.exec.rewind_for_reexec();
+                            runnable.push_back(p.entry);
+                        }
+                    }
+                    WakeReason::Timeout
+                        if p.key == WaitKey::Object(p.entry.world.serve.inbox_waitable()) =>
+                    {
+                        p.entry.task.exec.deliver_results(&[0]);
+                        runnable.push_back(p.entry);
+                    }
+                    WakeReason::Ready
+                    | WakeReason::NotEqual
+                    | WakeReason::Timeout
+                    | WakeReason::Paused => {
+                        p.entry.task.exec.rewind_for_reexec();
+                        runnable.push_back(p.entry);
+                    }
+                },
+                ParkKind::PageFault { reply, addr } => {
+                    let pf = p.entry.world.domain.poll_flags();
+                    if matches!(reason, WakeReason::Revoked)
+                        && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                    {
+                        let fallback = if pf.contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        let exit = p
+                            .entry
+                            .world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(fallback));
+                        p.entry.world.refund_fuel(&mut p.entry.fuel);
+                        if let Some(slot) = p.entry.task.thread_slot {
+                            p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                        } else {
+                            p.entry.world.finish_domain(exit);
+                        }
+                    } else if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                        runnable.push_back(p.entry);
+                    } else {
+                        p.entry.world.record_fault_addr(addr);
+                        let exit = ContextExit::Trapped(Trap::MemoryFault);
+                        p.entry.world.refund_fuel(&mut p.entry.fuel);
+                        if let Some(slot) = p.entry.task.thread_slot {
+                            p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                        } else {
+                            p.entry.world.finish_domain(exit);
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Quiesce a set of cooperative [`CoopEntry`] tasks for a `FrameSnap` freeze (`#3318`), capture
@@ -8502,289 +9080,17 @@ fn drive_cooperative_ex(
     }
 
     let carrier_id = CarrierId(0);
+    let mut noop_q = NoopQueueObserver;
 
     let root_exit = loop {
-        // 0. Drain any newly spawned child/forked/pspawned domains in Cooperative mode.
-        {
-            let mut inbox = runtime.coop_inbox.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(spawn) = inbox.pop_front() {
-                let fuel = spawn.world.make_fuel_cell();
-                let task = if let Some((ctx, slot)) = spawn.thread_info {
-                    CarrierTask::new_thread(ctx, slot, spawn.exec, spawn.tls)
-                } else {
-                    CarrierTask::new_root_with_tls(&spawn.world, spawn.exec, spawn.tls)
-                };
-                runnable.push_back(CoopEntry::new(spawn.world, task, fuel));
-            }
-        }
-
-        // 0b. Re-admit any paused tasks whose domain resumed (`SIGCONT`), froze, or terminated.
-        let mut pi = 0;
-        while pi < paused.len() {
-            let dom = &paused[pi].world.domain;
-            let pf = dom.poll_flags();
-            if !dom.is_paused()
-                || pf.contains(PollFlags::FREEZE)
-                || pf.contains(PollFlags::ENDED)
-                || pf.contains(PollFlags::KILL)
-            {
-                let entry = paused.remove(pi);
-                runnable.push_back(entry);
-            } else {
-                pi += 1;
-            }
-        }
-
-        // 1. Poll any parked cooperative tasks whose WaitSlot became ready or deadline elapsed.
-        let mut i = 0;
-        while i < parked.len() {
-            #[allow(unused_mut)]
-            let mut ready_reason = parked[i].slot.poll();
-            if ready_reason.is_none()
-                && matches!(parked[i].kind, ParkKind::ServeWait)
-                && parked[i].entry.task.has_ready_parked_serve(&runtime)
-            {
-                let p = &parked[i];
-                let _ = runtime
-                    .waits
-                    .cancel(p.key, p.entry.task.ctx, WakeReason::Ready);
-                ready_reason = Some(WakeReason::Ready);
-            }
-            if ready_reason.is_none() {
-                if let Some(dl) = parked[i].deadline {
-                    if runtime.deadline_expired(dl) {
-                        let p = &parked[i];
-                        if runtime
-                            .waits
-                            .cancel(p.key, p.entry.task.ctx, WakeReason::Timeout)
-                        {
-                            ready_reason = Some(WakeReason::Timeout);
-                        } else {
-                            ready_reason = p.slot.poll().or(Some(WakeReason::Timeout));
-                        }
-                    }
-                }
-            }
-            if let Some(reason) = ready_reason {
-                let mut p = parked.remove(i);
-                if matches!(reason, WakeReason::Paused) {
-                    if matches!(p.kind, ParkKind::Futex | ParkKind::CapCall) {
-                        p.entry.task.exec.rewind_for_reexec();
-                    } else if matches!(p.kind, ParkKind::CapFutex { .. }) {
-                        p.entry.task.exec.deliver_results(&[i64::from(WAIT_OK)]);
-                    }
-                    paused.push(p.entry);
-                    continue;
-                }
-                match p.kind {
-                    ParkKind::Futex => match reason {
-                        WakeReason::Freeze => {
-                            if p.entry.world.trigger_frame_freeze() {
-                                p.entry.task.exec.rewind_for_reexec();
-                                runnable.push_back(p.entry);
-                            } else {
-                                let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                                if p.entry.world.domain.id == root_id
-                                    && p.entry.task.kind == ContextKind::Root
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        _ => match wake_to_futex_status(reason) {
-                            Ok(st) => {
-                                p.entry.task.exec.deliver_i32(st);
-                                runnable.push_back(p.entry);
-                            }
-                            Err(t) => {
-                                let exit = p
-                                    .entry
-                                    .world
-                                    .domain
-                                    .terminal_exit()
-                                    .unwrap_or(ContextExit::Trapped(t));
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                                if p.entry.world.domain.id == root_id
-                                    && p.entry.task.kind == ContextKind::Root
-                                {
-                                    break;
-                                }
-                            }
-                        },
-                    },
-                    ParkKind::CapFutex { .. } => match reason {
-                        WakeReason::Freeze => {
-                            if p.entry.world.trigger_frame_freeze() {
-                                p.entry.task.exec.rewind_for_reexec();
-                                runnable.push_back(p.entry);
-                            } else {
-                                let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                                if p.entry.world.domain.id == root_id
-                                    && p.entry.task.kind == ContextKind::Root
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        _ => match wake_to_futex_status(reason) {
-                            Ok(st) => {
-                                p.entry.task.exec.deliver_results(&[i64::from(st)]);
-                                runnable.push_back(p.entry);
-                            }
-                            Err(t) => {
-                                let exit = p
-                                    .entry
-                                    .world
-                                    .domain
-                                    .terminal_exit()
-                                    .unwrap_or(ContextExit::Trapped(t));
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                                if p.entry.world.domain.id == root_id
-                                    && p.entry.task.kind == ContextKind::Root
-                                {
-                                    break;
-                                }
-                            }
-                        },
-                    },
-                    ParkKind::Reexec | ParkKind::ServeWait => {
-                        if matches!(reason, WakeReason::Freeze) {
-                            let _ = p.entry.world.trigger_frame_freeze();
-                        }
-                        let pf = p.entry.world.domain.poll_flags();
-                        if matches!(reason, WakeReason::Revoked)
-                            && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
-                        {
-                            let fallback = if pf.contains(PollFlags::KILL) {
-                                Trap::Killed
-                            } else {
-                                Trap::OutOfFuel
-                            };
-                            let exit = p
-                                .entry
-                                .world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(fallback));
-                            p.entry.world.refund_fuel(&mut p.entry.fuel);
-                            p.entry.world.finish_domain(exit);
-                        } else {
-                            runnable.push_back(p.entry);
-                        }
-                    }
-                    ParkKind::CapCall => match reason {
-                        WakeReason::Freeze => {
-                            if p.entry.world.trigger_frame_freeze() {
-                                p.entry.task.exec.rewind_for_reexec();
-                                runnable.push_back(p.entry);
-                            } else {
-                                let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                                if p.entry.world.domain.id == root_id {
-                                    break;
-                                }
-                            }
-                        }
-                        WakeReason::Interrupted => {
-                            match handle_cap_interrupted(&p.entry.world, &mut p.entry.task) {
-                                None => runnable.push_back(p.entry),
-                                Some(CarrierPause::Paused) => paused.push(p.entry),
-                                Some(CarrierPause::Finished(exit)) => {
-                                    p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                    if let Some(slot) = p.entry.task.thread_slot {
-                                        p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
-                                    } else {
-                                        p.entry.world.finish_domain(exit);
-                                        if p.entry.world.domain.id == root_id {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Some(_) => runnable.push_back(p.entry),
-                            }
-                        }
-                        WakeReason::Revoked => {
-                            let pf = p.entry.world.domain.poll_flags();
-                            if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
-                                let fallback = if pf.contains(PollFlags::KILL) {
-                                    Trap::Killed
-                                } else {
-                                    Trap::OutOfFuel
-                                };
-                                let exit = p
-                                    .entry
-                                    .world
-                                    .domain
-                                    .terminal_exit()
-                                    .unwrap_or(ContextExit::Trapped(fallback));
-                                p.entry.world.refund_fuel(&mut p.entry.fuel);
-                                p.entry.world.finish_domain(exit);
-                            } else {
-                                p.entry.task.exec.rewind_for_reexec();
-                                runnable.push_back(p.entry);
-                            }
-                        }
-                        WakeReason::Timeout
-                            if p.key == WaitKey::Object(p.entry.world.serve.inbox_waitable()) =>
-                        {
-                            p.entry.task.exec.deliver_results(&[0]);
-                            runnable.push_back(p.entry);
-                        }
-                        WakeReason::Ready
-                        | WakeReason::NotEqual
-                        | WakeReason::Timeout
-                        | WakeReason::Paused => {
-                            p.entry.task.exec.rewind_for_reexec();
-                            runnable.push_back(p.entry);
-                        }
-                    },
-                    ParkKind::PageFault { reply, addr } => {
-                        let pf = p.entry.world.domain.poll_flags();
-                        if matches!(reason, WakeReason::Revoked)
-                            && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
-                        {
-                            let fallback = if pf.contains(PollFlags::KILL) {
-                                Trap::Killed
-                            } else {
-                                Trap::OutOfFuel
-                            };
-                            let exit = p
-                                .entry
-                                .world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(fallback));
-                            p.entry.world.refund_fuel(&mut p.entry.fuel);
-                            if let Some(slot) = p.entry.task.thread_slot {
-                                p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
-                            } else {
-                                p.entry.world.finish_domain(exit);
-                            }
-                        } else if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
-                            runnable.push_back(p.entry);
-                        } else {
-                            p.entry.world.record_fault_addr(addr);
-                            let exit = ContextExit::Trapped(Trap::MemoryFault);
-                            p.entry.world.refund_fuel(&mut p.entry.fuel);
-                            if let Some(slot) = p.entry.task.thread_slot {
-                                p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
-                            } else {
-                                p.entry.world.finish_domain(exit);
-                            }
-                        }
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
+        drain_coop_queues(
+            &runtime,
+            root_id,
+            &mut runnable,
+            &mut paused,
+            &mut parked,
+            &mut noop_q,
+        );
 
         if let Some(exit) = root_world.domain.terminal_exit() {
             break exit;
