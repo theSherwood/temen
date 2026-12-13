@@ -119,6 +119,27 @@
       .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 14px 0 0;
                 color: var(--muted); font-size: 12.5px; }
       .legend span { display: flex; align-items: center; gap: 6px; }
+      .pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; align-items: center; }
+      .pill {
+        font: 12.5px/1.3 inherit; padding: 4px 10px; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+        cursor: pointer;
+      }
+      .pill:hover { border-color: var(--accent); color: var(--fg); }
+      .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+      .pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .targets {
+        margin-left: auto; font-size: 12px; color: var(--muted);
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      }
+      h2.sec { font-size: 1.05rem; margin: 26px 0 6px; letter-spacing: -.01em; }
+      .sec-sub { color: var(--muted); font-size: 13px; margin: 0 0 10px; max-width: 74ch; }
+      .badge {
+        display: inline-block; font-family: ui-monospace, monospace; font-size: 12px;
+        padding: 1px 6px; border-radius: 4px; background: var(--surface);
+        border: 1px solid var(--border); white-space: nowrap;
+      }
+      td.note-col { color: var(--muted); font-size: 13px; }
       .empty { padding: 24px; color: var(--muted); text-align: center; }
       footer { margin-top: 28px; color: var(--faint); font-size: 12px; }
     </style>
@@ -152,6 +173,14 @@
         <button class="link" id="reset" type="button">Reset</button>
       </div>
 
+      <div class="pills" id="pills">
+        <button class="pill active" type="button" data-status="">All</button>
+        <button class="pill" type="button" data-status="notyet">🚧 Gaps</button>
+        <button class="pill" type="button" data-status="conditional">🔶 Conditional</button>
+        <button class="pill" type="button" data-status="declines">⛔ Declines</button>
+        <span class="targets" id="targets" hidden></span>
+      </div>
+
       <div class="tablewrap">
         <table>
           <thead><tr id="head"></tr></thead>
@@ -159,6 +188,24 @@
         </table>
         <div class="empty" id="empty" hidden>Nothing matches.</div>
       </div>
+
+      <section id="comp-section" hidden>
+        <h2 class="sec">Mode compositions</h2>
+        <p class="sec-sub">Orthogonal runtime mode combinations pinned mechanically by running the portable probe suite on every target (native Linux / macOS / Windows + browser wasm32 Node / Chromium).</p>
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th>composition</th>
+                <th class="c">status</th>
+                <th class="c">probes</th>
+                <th>notes</th>
+              </tr>
+            </thead>
+            <tbody id="comp-rows"></tbody>
+          </table>
+        </div>
+      </section>
 
       <div class="legend" id="legend"></div>
       <footer id="foot">Loading…</footer>
@@ -262,6 +309,75 @@
         for (const c of m.columns) th(c.label, 'c', c.title);
       }
 
+      function appendRichText(parent, text) {
+        const re = /#(\d+)/g;
+        let last = 0;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+          if (match.index > last) {
+            parent.append(document.createTextNode(text.slice(last, match.index)));
+          }
+          const a = document.createElement('a');
+          a.href = `https://github.com/theSherwood/temen/issues/${match[1]}`;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = match[0];
+          a.addEventListener('click', (e) => e.stopPropagation());
+          parent.append(a);
+          last = re.lastIndex;
+        }
+        if (last < text.length) {
+          parent.append(document.createTextNode(text.slice(last)));
+        }
+      }
+
+      function syncPills() {
+        for (const btn of el('pills').querySelectorAll('.pill')) {
+          btn.classList.toggle('active', btn.dataset.status === state.status);
+        }
+      }
+
+      function renderCompositions() {
+        const { data, m } = state;
+        const sec = el('comp-section');
+        if (!m.compositions || !m.compositions.length) {
+          sec.hidden = true;
+          return;
+        }
+        sec.hidden = false;
+        const tbody = el('comp-rows');
+        tbody.textContent = '';
+        const q = state.q.toLowerCase();
+        for (const c of m.compositions) {
+          if (q && !(c.label || '').toLowerCase().includes(q) && !(c.note || '').toLowerCase().includes(q)) {
+            continue;
+          }
+          if (state.status && c.status !== state.status) continue;
+          const tr = document.createElement('tr');
+          const tdName = document.createElement('td');
+          tdName.className = 'op';
+          tdName.textContent = c.label;
+          const tdStatus = document.createElement('td');
+          tdStatus.className = 'c';
+          const sp = document.createElement('span');
+          sp.className = 'cell ' + c.status;
+          sp.textContent = data.statuses[c.status].glyph;
+          sp.title = data.statuses[c.status].label;
+          tdStatus.append(sp);
+          const tdProbes = document.createElement('td');
+          tdProbes.className = 'c';
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.textContent = c.total !== null && c.total > 0 ? `${c.passed}/${c.total}` : '—';
+          tdProbes.append(badge);
+          const tdNote = document.createElement('td');
+          tdNote.className = 'note-col';
+          appendRichText(tdNote, c.note || '');
+          tr.append(tdName, tdStatus, tdProbes, tdNote);
+          tbody.append(tr);
+        }
+      }
+
       function render() {
         const { desc, data, m } = state;
         const rows = el('rows');
@@ -307,7 +423,7 @@
             const ul = document.createElement('ul');
             for (const n of row.notes) {
               const li = document.createElement('li');
-              li.textContent = n;
+              appendRichText(li, n);
               ul.append(li);
             }
             ntd.append(ul);
@@ -327,6 +443,8 @@
         }
 
         el('empty').hidden = shown.length > 0;
+        syncPills();
+        renderCompositions();
         el('foot').textContent =
           `Showing ${shown.length} of ${m.rows.length} ${desc.rowNoun}. Generated by \`cargo run -p temen-parity\`; ` +
           `pinned by crates/temen-parity/tests/golden.rs.`;
@@ -420,6 +538,13 @@
           col.append(o);
         });
         el('disagree').hidden = !desc.disagree;
+        const tgt = el('targets');
+        if (key === 'compat') {
+          tgt.hidden = false;
+          tgt.textContent = 'CI targets: Linux x86-64 · macOS aarch64 · Windows x86-64 · wasm32 Node/Chromium';
+        } else {
+          tgt.hidden = true;
+        }
 
         renderHead();
         renderSummary();
@@ -446,6 +571,13 @@
         el('status').addEventListener('change', (e) => { state.status = e.target.value; render(); });
         el('col').addEventListener('change', (e) => { state.col = e.target.value; render(); });
         el('disagree').addEventListener('click', () => { state.disagree = !state.disagree; render(); });
+        for (const btn of el('pills').querySelectorAll('.pill')) {
+          btn.addEventListener('click', () => {
+            state.status = btn.dataset.status;
+            el('status').value = state.status;
+            render();
+          });
+        }
         el('reset').addEventListener('click', () => {
           Object.assign(state, { q: '', status: '', col: '', disagree: false });
           el('q').value = ''; el('status').value = ''; el('col').value = '';

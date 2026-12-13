@@ -39,6 +39,7 @@ mod webgpu;
 // A powerbox whose capabilities are **defined in JS** (`temen_jspb_*`): the page names them, the
 // module's import manifest binds them, one wasm import services every call. Built on both targets —
 // natively the JS side is a test hook, so the binding path is testable off-browser (`tests/jspb.rs`).
+pub mod compat_runner;
 /// The JS ↔ Rust export ABI as data (#1414) — host-side tooling, kept out of the cdylib.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exports_abi;
@@ -13363,6 +13364,26 @@ pub extern "C" fn temen_foreign_bench(id: u32, size: u32, kind: u32, iters: u32)
         }
     }
     sum
+}
+
+/// **Portable compatibility suite (`#3357`)**: runs every `wasm32`-clean probe in
+/// `temen_parity::probes` against `BrowserCoop`, `BrowserWasmJit`, `BrowserFreezeWasmJit`, and
+/// `BrowserWarm` and enforces `temen_parity::compat::browser_mechanic_exception` bidirectionally.
+///
+/// Returns `0` on full conformance (summary stashed in `temen_stdout_ptr`/`_len`) or `1` on any
+/// mismatch (full diagnostic stashed in `temen_stdout_ptr`/`_len`).
+#[no_mangle]
+pub extern "C" fn temen_compat_run_all() -> i32 {
+    match compat_runner::run_browser_compat_suite() {
+        Ok(summary) => {
+            unsafe { stash(&mut *core::ptr::addr_of_mut!(OUT), summary.into_bytes()) };
+            0
+        }
+        Err(msg) => {
+            unsafe { stash(&mut *core::ptr::addr_of_mut!(OUT), msg.into_bytes()) };
+            1
+        }
+    }
 }
 
 #[cfg(test)]

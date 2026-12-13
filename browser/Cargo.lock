@@ -294,6 +294,7 @@ dependencies = [
  "temen-leng",
  "temen-mem",
  "temen-opt",
+ "temen-parity",
  "temen-posix",
  "temen-runtime",
  "temen-snapshot",
@@ -393,6 +394,15 @@ dependencies = [
  "libm",
  "temen-ir",
  "temen-verify",
+]
+
+[[package]]
+name = "temen-parity"
+version = "0.0.0"
+dependencies = [
+ "temen-encode",
+ "temen-ir",
+ "temen-text",
 ]
 
 [[package]]

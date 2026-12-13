@@ -10747,6 +10747,9 @@ pub(crate) fn restore_cut_from_artifact(
     if let Some(c) = cfg.code_cache.clone() {
         runtime.set_code_cache(c);
     }
+    if let Some(hub) = cfg.declared_caps.clone() {
+        runtime.set_declared_caps(hub);
+    }
 
     let mut host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary> = HashMap::new();
     let mut host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>> = HashMap::new();
@@ -12675,6 +12678,99 @@ impl CoopPump {
         Self::build_over_world(world, entry_func, args, tierup, false)
     }
 
+    /// Restore an embedder-pumped cooperative session from a decoded canonical v61
+    /// [`temen_snapshot::runtime::RuntimeArtifact`] (e.g. produced by [`Self::freeze_now`]),
+    /// preserving mid-flight frames, memory, powerbox handles, and tier-up configuration (`#3357`).
+    pub fn from_artifact(
+        engine: Engine,
+        entry_func: u32,
+        entry_args: &[i64],
+        art: &temen_snapshot::runtime::RuntimeArtifact,
+        mut cfg: RunConfig,
+        tierup: crate::tierup::TierUpConfig,
+    ) -> Result<CoopPump, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        if !matches!(engine, Engine::Bytecode(_)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "CoopPump::from_artifact requires Engine::Bytecode",
+            ));
+        }
+        cfg.mode = RunMode::Cooperative;
+        cfg.external_wake = true;
+        let restored = restore_cut_from_artifact(engine, entry_func, entry_args, art, cfg, false)?;
+        let root_task = restored.root_task.ok_or(RuntimeSnapshotError::Malformed(
+            "thawed CoopPump cut missing root task",
+        ))?;
+        let world = restored.world;
+        if !tierup.root.is_empty()
+            || tierup.root_fallback.is_some()
+            || tierup.leaf.is_some()
+            || tierup.modules.is_some()
+        {
+            world.runtime.set_handoff(false);
+        }
+        let root_digest = {
+            let img = world.image();
+            world.module_digest.unwrap_or_else(|| {
+                img.code()
+                    .source_module
+                    .as_deref()
+                    .map(crate::durable::module_digest)
+                    .unwrap_or([0u8; 32])
+            })
+        };
+        let mut root_entry = CoopEntry::new(Arc::clone(&world), root_task, world.make_fuel_cell());
+        let mut pump = CoopPump {
+            root_world: world,
+            persistent_root: false,
+            runnable: VecDeque::new(),
+            parked: Vec::new(),
+            paused: Vec::new(),
+            done: None,
+            tierup,
+            programs: vec![ProgramSlot {
+                digest: root_digest,
+                module_emit: None,
+            }],
+            pending_tierup: None,
+            pending_jit: None,
+            last_emitted_work: 0,
+        };
+        // Mid-flight thawed tasks cannot be offered as fresh entry leaves; attach region tier-up
+        // metadata only (`allow_leaf = false`).
+        Self::attach_program_with(
+            &pump.tierup,
+            &mut pump.programs,
+            &mut root_entry,
+            entry_func,
+            entry_args.to_vec(),
+            true,
+            false,
+            false,
+        );
+        pump.runnable.push_back(root_entry);
+        for (extra_world, extra_task) in restored.coop_extra_tasks {
+            let mut extra_entry = CoopEntry::new(
+                Arc::clone(&extra_world),
+                extra_task,
+                extra_world.make_fuel_cell(),
+            );
+            let is_root = extra_world.domain.id == pump.root_world.domain.id;
+            Self::attach_program_with(
+                &pump.tierup,
+                &mut pump.programs,
+                &mut extra_entry,
+                0,
+                Vec::new(),
+                is_root,
+                false,
+                false,
+            );
+            pump.runnable.push_back(extra_entry);
+        }
+        Ok(pump)
+    }
+
     /// Construct an embedder-pumped cooperative call over a persistent [`DomainWorld`] owned by a
     /// [`DomainSession`] (such as a browser reactor's per-frame `tick` call).
     pub(crate) fn over_persistent_world(
@@ -12792,9 +12888,11 @@ impl CoopPump {
             entry_args,
             is_root,
             is_child_spawn,
+            true,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attach_program_with(
         tierup: &crate::tierup::TierUpConfig,
         programs: &mut Vec<ProgramSlot>,
@@ -12803,6 +12901,7 @@ impl CoopPump {
         entry_args: Vec<i64>,
         is_root: bool,
         is_child_spawn: bool,
+        allow_leaf: bool,
     ) {
         let prog = Self::register_program_in(programs, &entry.world, is_root);
         if entry.world.is_durable_run() {
@@ -12815,33 +12914,35 @@ impl CoopPump {
         {
             return;
         }
-        if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tierup.leaf, &prog) {
-            if is_root || !child_table_exceeds_natural(&entry.world, m) {
-                let img = entry.world.image();
-                let durable = entry.world.is_durable_run();
-                let pb = entry.world.powerbox.lock_read();
-                let offered = crate::tierup::offer_leaf(
-                    leaf_emit,
-                    &pb,
-                    entry.world.caps.as_ref(),
-                    img.bytecode_mem.as_deref(),
-                    durable,
-                    m,
-                    *mod_id as usize,
-                    *digest,
-                    entry_func,
-                );
-                drop(pb);
-                if let Some(leaf) = offered {
-                    entry.pending_leaf = Some(PendingLeaf {
-                        module: *mod_id,
+        if allow_leaf {
+            if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tierup.leaf, &prog) {
+                if is_root || !child_table_exceeds_natural(&entry.world, m) {
+                    let img = entry.world.image();
+                    let durable = entry.world.is_durable_run();
+                    let pb = entry.world.powerbox.lock_read();
+                    let offered = crate::tierup::offer_leaf(
+                        leaf_emit,
+                        &pb,
+                        entry.world.caps.as_ref(),
+                        img.bytecode_mem.as_deref(),
+                        durable,
+                        m,
+                        *mod_id as usize,
+                        *digest,
                         entry_func,
-                        entry_args,
-                        paged: leaf.paged,
-                        parks: leaf.parks,
-                        is_leaf: true,
-                    });
-                    return;
+                    );
+                    drop(pb);
+                    if let Some(leaf) = offered {
+                        entry.pending_leaf = Some(PendingLeaf {
+                            module: *mod_id,
+                            entry_func,
+                            entry_args,
+                            paged: leaf.paged,
+                            parks: leaf.parks,
+                            is_leaf: true,
+                        });
+                        return;
+                    }
                 }
             }
         }
@@ -13615,6 +13716,7 @@ impl CoopPump {
                             ea,
                             false,
                             is_child_spawn,
+                            true,
                         );
                     }
                 }

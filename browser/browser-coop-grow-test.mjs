@@ -237,9 +237,17 @@ if (opened !== 0) {
   }
 }
 
+// ---- 4b. #3357: portable COMPATIBILITY.md suite inside real wasm32 --------------------------------
+// Runs in BOTH the plain wasm32 Node lane (above `if (plain)`) and the threads wasm32 Chromium lane.
+const compatRc = ex.temen_compat_run_all();
+const compatMsg = readStdout();
+if (compatRc !== 0) {
+  fail(`temen_compat_run_all failed (rc=${compatRc}): ${compatMsg}`);
+}
+
 const growOk = () => `ok — coop path, ${counts.tierups} tier-up(s), ${counts.bounces} bounce(s), `
   + `window ${winAtOpen} → ${winAtLastBounce} bytes, stdout matches the bytecode oracle; `
-  + 'as a root leaf, the same over a growing window';
+  + `as a root leaf, the same over a growing window; compat: ${compatMsg}`;
 if (plain) {
   if (process.exitCode) process.exit(process.exitCode);
   console.log(`${growOk()} (the plain build: the window grew in the engine's memory)`);

@@ -144,13 +144,13 @@ impl Axis {
                 "Engine::Bytecode on RunMode::Parallel (OS threads natively, Web Workers in browser)"
             }
             Axis::Cranelift => "Engine::Cranelift native JIT on RunMode::Parallel",
-            Axis::Browser => "wasm32 browser build (CoopPump + Worker Parallel; audited in #3357)",
+            Axis::Browser => "wasm32 browser build (CoopPump + DomainSession in Node & Chromium)",
             Axis::WasmJit => {
-                "temen-wasm-jit emitted leaf tier (cap/concurrency ops fold to Bytecode; runtime audited in #3357)"
+                "temen-wasm-jit emitted leaf tier (compute/mem/SIMD emitted; cap/concurrency ops fold to Bytecode)"
             }
             Axis::Held => "embedder-held stepping via CoopPump (Cooperative and Parallel)",
             Axis::FreezeThaw => {
-                "canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, and Reactor"
+                "canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, Reactor, and Browser"
             }
             Axis::Debugger => {
                 "RuntimeDebugSession forward + reverse stepping and live-attach from frozen artifacts"
@@ -158,13 +158,45 @@ impl Axis {
             Axis::Reactor => "DomainSession multi-frame re-entry (one-shot call_func and held begin_pump)",
             Axis::Nesting => "re-grantable into a §14 child domain via Instantiator op 0",
             Axis::CodeOrigin => "identical answers from a §22 guest-JIT unit (install + invoke) and base module",
-            Axis::Targets => "native CI parity across Linux x86-64, macOS aarch64, Windows x86-64 (+ wasm32 in #3357)",
+            Axis::Targets => "CI parity across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 (Node + Chromium)",
         }
     }
 
     /// True when conformance tests actively enforce this column today.
     pub fn conformed(self) -> bool {
-        !matches!(self, Axis::Browser)
+        true
+    }
+}
+
+/// Concrete browser/wasm32 conformance runners executed in `browser/src/compat_runner.rs`
+/// (driven in `wasm32 differential (Node)`, `real-browser (Chromium)`, and `browser host guests`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BrowserRunner {
+    /// `CoopPump` compiled to `wasm32-unknown-unknown` (no OS thread pool).
+    BrowserCoop,
+    /// `CoopPump` with `TierUpConfig` (`temen-wasm-jit`) armed in `wasm32` / `wasmi`.
+    BrowserWasmJit,
+    /// `CoopPump::freeze_now()` + `thaw_with_args()` with `TierUpConfig` armed (`#3343`) in `wasm32`.
+    BrowserFreezeWasmJit,
+    /// Warm snapshot (`DomainSession` frame 0 → `freeze_idle()` → `DomainSession::from_artifact()` → frame 1) in `wasm32`.
+    BrowserWarm,
+}
+
+impl BrowserRunner {
+    pub const ALL: [BrowserRunner; 4] = [
+        BrowserRunner::BrowserCoop,
+        BrowserRunner::BrowserWasmJit,
+        BrowserRunner::BrowserFreezeWasmJit,
+        BrowserRunner::BrowserWarm,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowserRunner::BrowserCoop => "Browser (wasm32 CoopPump)",
+            BrowserRunner::BrowserWasmJit => "Browser + wasm-JIT (TierUpConfig)",
+            BrowserRunner::BrowserFreezeWasmJit => "Freeze/Thaw (Browser + wasm-JIT)",
+            BrowserRunner::BrowserWarm => "Warm Snapshot (Browser DomainSession)",
+        }
     }
 }
 
@@ -297,17 +329,14 @@ const FIBER_RT: &str =
 const OS_SHMEM_JIT: &str = "Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift";
 const LEAF_DECLINE: &str =
     "leaf accelerator: cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
+const WASMJIT_LEAF_FOLD: &str = "runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
+const BROWSER_NO_OS_POOL: &str = "single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers";
 const EXEC_REACTOR: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
 const FORK_FREEZE_REACTOR: &str = "fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681)";
-const TARGETS_NATIVE_ONLY: &str = "verified across Linux x86-64, macOS aarch64, Windows x86-64; wasm32 browser runner wired in #3357";
-const BROWSER_PENDING: &str = "browser/wasm-JIT portable probe runner wired in #3357";
 
-// ---- Mechanic × Runner Exception Table (THE single source of truth) ------------------------------
+// ---- Mechanic × Runner Exception Tables (THE single source of truth) -----------------------------
 
-/// What `runner` does with `mechanic` when it is not plain `Status::Full` (`None`).
-///
-/// Both the Runtime Mechanics table and the Mode Compositions table fold directly from this
-/// function, and `tests/compat_conformance.rs` holds every single `(Mechanic, Runner)` run to it.
+/// What native `runner` does with `mechanic` when it is not plain `Status::Full` (`None`).
 pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
     use Mechanic::*;
     use Runner::*;
@@ -325,6 +354,32 @@ pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
         // Fork spawns a persistent server child and holds a LiveImpl handle across frames, which
         // blocks DomainSession::freeze_idle (#1681).
         (Fork, FreezeReactor) => not_yet(FORK_FREEZE_REACTOR),
+
+        _ => return None,
+    })
+}
+
+/// What browser/wasm32 `runner` does with `mechanic` when it is not plain `Status::Full` (`None`).
+/// Enforced bidirectionally by `browser/src/compat_runner.rs` (Node `wasm32`, Chromium, `wasmi`).
+pub fn browser_mechanic_exception(m: Mechanic, r: BrowserRunner) -> Option<Cell> {
+    use BrowserRunner::*;
+    use Mechanic::*;
+    Some(match (m, r) {
+        // wasm32 has no OS thread pool inside the wasm instance; browser async host work rides
+        // `HostAnswered` (`DeclaredCapHub`) or JS Workers.
+        (Offloaded, _) => declines(BROWSER_NO_OS_POOL),
+
+        // Exec inside a warm DomainSession replaces the image during frame 0 so frame 1 cannot
+        // re-enter frame 0's signature.
+        (Exec, BrowserWarm) => declines(EXEC_REACTOR),
+
+        // Fork leaves a live server child Offer/LiveImpl handle across frames, blocking freeze_idle
+        // (#1681) — identical to native `FreezeReactor`.
+        (Fork, BrowserWarm) => not_yet(FORK_FREEZE_REACTOR),
+
+        // Under wasm-JIT (`BrowserWasmJit`), every mechanic probe uses cap/concurrency/dynamic-code
+        // ops which cleanly leaf-fold to `Engine::Bytecode` while compute leaves execute emitted.
+        (_, BrowserWasmJit) => conditional(WASMJIT_LEAF_FOLD),
 
         _ => return None,
     })
@@ -350,16 +405,61 @@ pub fn fold_status(statuses: &[Status]) -> Option<Status> {
     Some(Status::Conditional)
 }
 
-/// Fold [`mechanic_exception`] over the runners feeding `axis` to produce the matrix cell
-/// `(Status, summary_note)` for `(mechanic, axis)`.
+/// Fold [`mechanic_exception`] / [`browser_mechanic_exception`] over the runners feeding `axis`.
 pub fn mechanic_axis_cell(m: Mechanic, axis: Axis) -> (Status, String) {
     match axis {
-        Axis::Browser => return (Status::Unaudited, BROWSER_PENDING.into()),
+        Axis::Browser => {
+            return match browser_mechanic_exception(m, BrowserRunner::BrowserCoop) {
+                None => (Status::Full, String::new()),
+                Some(c) => (
+                    c.status,
+                    format!("{}: {}", BrowserRunner::BrowserCoop.label(), c.note),
+                ),
+            };
+        }
         Axis::WasmJit => {
-            // Every mechanic probe uses concurrency, caps, or dynamic code — all of which
-            // temen-wasm-jit leaf-folds to Bytecode by design; runtime tier-up interaction is
-            // audited in #3357.
-            return (Status::Unaudited, BROWSER_PENDING.into());
+            return match browser_mechanic_exception(m, BrowserRunner::BrowserWasmJit) {
+                None => (Status::Full, String::new()),
+                Some(c) => (
+                    c.status,
+                    format!("{}: {}", BrowserRunner::BrowserWasmJit.label(), c.note),
+                ),
+            };
+        }
+        Axis::Targets => {
+            let mut statuses = Vec::new();
+            let mut notes = Vec::new();
+            for &r in &[Runner::Coop, Runner::Parallel, Runner::Cranelift] {
+                match mechanic_exception(m, r) {
+                    None => statuses.push(Status::Full),
+                    Some(c) => {
+                        statuses.push(c.status);
+                        if !c.note.is_empty() {
+                            let e = format!("{}: {}", r.label(), c.note);
+                            if !notes.contains(&e) {
+                                notes.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+            match browser_mechanic_exception(m, BrowserRunner::BrowserCoop) {
+                None => statuses.push(Status::Full),
+                Some(c) => {
+                    statuses.push(c.status);
+                    if !c.note.is_empty() {
+                        notes.push(format!(
+                            "{}: {}",
+                            BrowserRunner::BrowserCoop.label(),
+                            c.note
+                        ));
+                    }
+                }
+            }
+            return (
+                fold_status(&statuses).unwrap_or(Status::Full),
+                notes.join("; "),
+            );
         }
         Axis::Nesting | Axis::CodeOrigin => {
             return (Status::Unaudited, String::new());
@@ -368,7 +468,7 @@ pub fn mechanic_axis_cell(m: Mechanic, axis: Axis) -> (Status, String) {
     }
 
     let runners = runners_for_axis(axis);
-    let mut statuses = Vec::with_capacity(runners.len());
+    let mut statuses = Vec::with_capacity(runners.len() + 1);
     let mut notes: Vec<String> = Vec::new();
     for &r in runners {
         match mechanic_exception(m, r) {
@@ -384,11 +484,25 @@ pub fn mechanic_axis_cell(m: Mechanic, axis: Axis) -> (Status, String) {
             }
         }
     }
-    let status = fold_status(&statuses).unwrap_or(Status::Unaudited);
-    if axis == Axis::Targets && status == Status::Full {
-        return (Status::Conditional, TARGETS_NATIVE_ONLY.into());
+    if axis == Axis::FreezeThaw {
+        match browser_mechanic_exception(m, BrowserRunner::BrowserFreezeWasmJit) {
+            None => statuses.push(Status::Full),
+            Some(c) => {
+                statuses.push(c.status);
+                if !c.note.is_empty() {
+                    notes.push(format!(
+                        "{}: {}",
+                        BrowserRunner::BrowserFreezeWasmJit.label(),
+                        c.note
+                    ));
+                }
+            }
+        }
     }
-    (status, notes.join("; "))
+    (
+        fold_status(&statuses).unwrap_or(Status::Unaudited),
+        notes.join("; "),
+    )
 }
 
 // ---- Section 1: Capabilities (compile-time exhaustive over temen_ir::cap_id) ---------------------
@@ -515,8 +629,8 @@ impl Capability {
 /// `[Coop, Parallel, Cranelift, Browser, WasmJit, Held, FreezeThaw, Debugger, Reactor, Nesting, CodeOrigin, Targets]`.
 pub fn capability_axes(cap: Capability) -> [Cell; 12] {
     let leaf = declines(LEAF_DECLINE);
-    let nat_targets = conditional(TARGETS_NATIVE_ONLY);
-    let browser_u = cell(Status::Unaudited, BROWSER_PENDING);
+    let nat_targets = F;
+    let browser_u = F;
 
     match cap {
         Capability::Stream => [
@@ -835,6 +949,18 @@ impl Composition {
             | Composition::WarmBrowser => &[],
         }
     }
+    /// Backing browser runners whose mechanic verdicts mechanically compute this row's `N/M`
+    /// count and status (`browser/src/compat_runner.rs`, `#3357`).
+    pub fn browser_runners(self) -> &'static [BrowserRunner] {
+        match self {
+            Composition::FreezeBrowserWasmJit => &[BrowserRunner::BrowserFreezeWasmJit],
+            Composition::HeldBrowser => {
+                &[BrowserRunner::BrowserCoop, BrowserRunner::BrowserWasmJit]
+            }
+            Composition::WarmBrowser => &[BrowserRunner::BrowserWarm],
+            _ => &[],
+        }
+    }
 }
 
 /// Summary of one [`Composition`] row for Markdown + JSON rendering.
@@ -843,19 +969,44 @@ pub struct CompositionRow {
     pub composition: Composition,
     pub status: Status,
     /// `(passed_or_conditional, total)` across all `(Mechanic, Runner)` pairs for runner-backed
-    /// compositions, or `None` for scenario-only / browser-pending / unimplemented rows.
+    /// compositions, or `None` for unimplemented rows.
     pub counts: Option<(usize, usize)>,
     pub note: String,
 }
 
-/// Compute the summary row for `comp` mechanically from [`mechanic_exception`] (zero drift!).
+fn format_grouped_notes(entries: &[(&'static str, &'static str)]) -> String {
+    let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for &(mech, note) in entries {
+        if let Some((_, mechs)) = groups.iter_mut().find(|(n, _)| *n == note) {
+            if !mechs.contains(&mech) {
+                mechs.push(mech);
+            }
+        } else {
+            groups.push((note, vec![mech]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(note, mechs)| {
+            if mechs.len() >= 6 {
+                format!("{note} ({} mechanics)", mechs.len())
+            } else {
+                format!("{}: {note}", mechs.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Compute the summary row for `comp` mechanically from [`mechanic_exception`] and
+/// [`browser_mechanic_exception`] (zero drift!).
 pub fn composition_row(comp: Composition) -> CompositionRow {
     let runners = comp.runners();
     if !runners.is_empty() {
         let mut total = 0usize;
         let mut passed = 0usize;
         let mut statuses = Vec::new();
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<(&'static str, &'static str)> = Vec::new();
         for &r in runners {
             for &m in &Mechanic::ALL {
                 total += 1;
@@ -869,10 +1020,7 @@ pub fn composition_row(comp: Composition) -> CompositionRow {
                             passed += 1;
                         }
                         statuses.push(c.status);
-                        let item = format!("{}: {}", m.label(), c.note);
-                        if !notes.contains(&item) {
-                            notes.push(item);
-                        }
+                        notes.push((m.label(), c.note));
                     }
                 }
             }
@@ -882,7 +1030,40 @@ pub fn composition_row(comp: Composition) -> CompositionRow {
             composition: comp,
             status,
             counts: Some((passed, total)),
-            note: notes.join("; "),
+            note: format_grouped_notes(&notes),
+        };
+    }
+
+    let b_runners = comp.browser_runners();
+    if !b_runners.is_empty() {
+        let mut total = 0usize;
+        let mut passed = 0usize;
+        let mut statuses = Vec::new();
+        let mut notes: Vec<(&'static str, &'static str)> = Vec::new();
+        for &br in b_runners {
+            for &m in &Mechanic::ALL {
+                total += 1;
+                match browser_mechanic_exception(m, br) {
+                    None => {
+                        passed += 1;
+                        statuses.push(Status::Full);
+                    }
+                    Some(c) => {
+                        if c.status == Status::Conditional {
+                            passed += 1;
+                        }
+                        statuses.push(c.status);
+                        notes.push((m.label(), c.note));
+                    }
+                }
+            }
+        }
+        let status = fold_status(&statuses).unwrap_or(Status::Full);
+        return CompositionRow {
+            composition: comp,
+            status,
+            counts: Some((passed, total)),
+            note: format_grouped_notes(&notes),
         };
     }
 
@@ -904,14 +1085,6 @@ pub fn composition_row(comp: Composition) -> CompositionRow {
             status: Status::NotYet,
             counts: None,
             note: "DomainSession general-powerbox reactor currently runs on Bytecode Coop; Parallel & Cranelift reactors tracked in #2662".into(),
-        },
-        Composition::FreezeBrowserWasmJit
-        | Composition::HeldBrowser
-        | Composition::WarmBrowser => CompositionRow {
-            composition: comp,
-            status: Status::Unaudited,
-            counts: None,
-            note: BROWSER_PENDING.into(),
         },
         _ => unreachable!("all runner-backed compositions handled above"),
     }
