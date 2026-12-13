@@ -2705,6 +2705,11 @@ pub struct CompiledKernelModule {
     default_slots: Box<[AtomicPtr<KernelFnRecord>]>,
     pub fn_table_mask: u64,
     pub trampolines: Vec<*const u8>,
+    /// Raw-slot C-ABI entry trampolines for `v128`-signature functions (`func_idx -> (tramp,
+    /// param_i64_slots, result_i64_slots)`), used by [`Self::run_entry_raw_slots`] for resumed
+    /// Cranelift `Step::TierUp` and lazy OSR (`#3346`). Scalar-only functions stay in
+    /// `trampolines` with zero extra entries here.
+    v128_trampolines: std::collections::HashMap<u32, (*const u8, u16, u16)>,
     pub func_arities: Vec<(u16, u8)>,
     pub memory_size_log2: Option<u8>,
     /// Guaranteed minimum runtime window reservation (`1 << size_log2` for non-PIC base modules,
@@ -3003,6 +3008,82 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
+        self.run_entry_with_tramp(
+            tramp,
+            usize::from(nresults),
+            args,
+            memory,
+            domain_poll,
+            fuel,
+            carrier_tls,
+            fn_table,
+            initial_got,
+            bridge,
+        )
+    }
+
+    /// Execute `func_idx(args)` using packed `i64` slots (1 slot per scalar, 2 little-endian `i64`
+    /// slots per `v128` param/result), enabling resumed Cranelift frames to tier up directly into
+    /// both scalar and `v128`-signature functions and OSR loop entries (`#3346`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_entry_raw_slots(
+        &self,
+        func_idx: u32,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        fn_table: Option<&KernelFnTable>,
+        initial_got: KernelGotHandle,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> KernelRunOutcome {
+        let idx = func_idx as usize;
+        let (tramp, expected_args, result_slots) = match self.trampolines.get(idx).copied() {
+            Some(t) if !t.is_null() => {
+                let Some(&(nparams, nresults)) = self.func_arities.get(idx) else {
+                    return KernelRunOutcome::Trapped(Trap::IndirectCallType);
+                };
+                (t, usize::from(nparams), usize::from(nresults))
+            }
+            _ => match self.v128_trampolines.get(&func_idx).copied() {
+                Some((t, nparam_slots, nres_slots)) => {
+                    (t, usize::from(nparam_slots), usize::from(nres_slots))
+                }
+                None => return KernelRunOutcome::Trapped(Trap::IndirectCallType),
+            },
+        };
+        if args.len() != expected_args {
+            return KernelRunOutcome::Trapped(Trap::IndirectCallType);
+        }
+        self.run_entry_with_tramp(
+            tramp,
+            result_slots,
+            args,
+            memory,
+            domain_poll,
+            fuel,
+            carrier_tls,
+            fn_table,
+            initial_got,
+            bridge,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_entry_with_tramp(
+        &self,
+        tramp: *const u8,
+        result_slots: usize,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        fn_table: Option<&KernelFnTable>,
+        initial_got: KernelGotHandle,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> KernelRunOutcome {
         if self.min_reserved > 0 && memory.reserved() < self.min_reserved {
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
@@ -3029,7 +3110,7 @@ impl CompiledKernelModule {
         let holder = KernelBridgeHolder::new(bridge);
         let (cap_fast_tramp, cap_fast_data) = holder.fast_dispatch_pair();
         let mut setjmp_table = KernelSetJmpTable::new();
-        let mut results = vec![0i64; usize::from(nresults)];
+        let mut results = vec![0i64; result_slots];
         let mut vmctx = KernelVmCtx {
             domain_poll: domain_poll as *const AtomicU64,
             fuel: fuel as *mut FuelCell,
@@ -6336,26 +6417,44 @@ fn compile_kernel_unit_inner(
         }
     }
 
-    // Build C-ABI entry trampolines matching `mem::Entry` for each scalar-signature function so
-    // `run_guarded` can enter any function cleanly. Functions with `v128` params/results are
-    // internal-only (callable via `call` / `call.dyn` / tail calls; `run_entry` returns
-    // `Trap::IndirectCallType`).
+    // Build C-ABI entry trampolines matching `mem::Entry` for each function so `run_guarded` can
+    // enter any function cleanly. Scalar-only functions populate `trampolines[idx]` (reachable via
+    // `run_entry*`, fibers, and upcalls); `v128`-signature functions leave `trampolines[idx]` null
+    // (preserving `Trap::IndirectCallType` on scalar entry APIs) and populate `v128_trampolines`
+    // for packed raw-slot re-entry (`run_entry_raw_slots`, `#3346`).
+    let slot_count = |tys: &[ValType]| -> u16 {
+        tys.iter()
+            .map(|&t| if t == ValType::V128 { 2u16 } else { 1u16 })
+            .sum()
+    };
     let mut tramp_sig = Signature::new(c_cc);
     for _ in 0..5 {
         tramp_sig.params.push(AbiParam::new(I64));
     }
     let mut tramp_ids: Vec<Option<FuncId>> = Vec::with_capacity(m.funcs.len());
+    let mut v128_tramp_ids: Vec<(u32, FuncId, u16, u16)> = Vec::new();
     let mut tramp_work: Vec<(usize, FuncId)> = Vec::with_capacity(m.funcs.len());
     for (idx, f) in m.funcs.iter().enumerate() {
-        if f.params.contains(&ValType::V128) || f.results.contains(&ValType::V128) {
+        let has_v128 = f.params.contains(&ValType::V128) || f.results.contains(&ValType::V128);
+        if has_v128 {
             tramp_ids.push(None);
-            continue;
+            let tid = jit
+                .declare_function(&format!("ktramp_v128_{idx}"), Linkage::Local, &tramp_sig)
+                .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+            v128_tramp_ids.push((
+                idx as u32,
+                tid,
+                slot_count(&f.params),
+                slot_count(&f.results),
+            ));
+            tramp_work.push((idx, tid));
+        } else {
+            let tid = jit
+                .declare_function(&format!("ktramp_{idx}"), Linkage::Local, &tramp_sig)
+                .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+            tramp_ids.push(Some(tid));
+            tramp_work.push((idx, tid));
         }
-        let tid = jit
-            .declare_function(&format!("ktramp_{idx}"), Linkage::Local, &tramp_sig)
-            .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
-        tramp_ids.push(Some(tid));
-        tramp_work.push((idx, tid));
     }
     {
         let compile_tramp =
@@ -6389,12 +6488,23 @@ fn compile_kernel_unit_inner(
                         call_args.push(res_ptr);
                     }
                     call_args.push(fuel_in);
-                    for (i, &pt) in f.params.iter().enumerate() {
-                        let raw = b
-                            .ins()
-                            .load(I64, MemFlags::trusted(), args_ptr, (i * 8) as i32);
-                        let v = decode_slot_val(&mut b, pt, raw);
-                        call_args.push(v);
+                    let unaligned_notrap = MemFlags::new().with_notrap();
+                    let mut arg_byte_off: i32 = 0;
+                    for &pt in &f.params {
+                        if pt == ValType::V128 {
+                            let v = b
+                                .ins()
+                                .load(I8X16, unaligned_notrap, args_ptr, arg_byte_off);
+                            call_args.push(v);
+                            arg_byte_off += 16;
+                        } else {
+                            let raw =
+                                b.ins()
+                                    .load(I64, MemFlags::trusted(), args_ptr, arg_byte_off);
+                            let v = decode_slot_val(&mut b, pt, raw);
+                            call_args.push(v);
+                            arg_byte_off += 8;
+                        }
                     }
                     let call = b.ins().call(callee_ref, &call_args);
                     let raw_results: Vec<Value> = b.inst_results(call).to_vec();
@@ -6411,12 +6521,17 @@ fn compile_kernel_unit_inner(
                     b.ins()
                         .store(MemFlags::trusted(), new_fuel, fuel_ptr_out, 0);
                     if !sret {
-                        for (i, (&rt, &val)) in
-                            f.results.iter().zip(raw_results[1..].iter()).enumerate()
-                        {
-                            let wide = encode_slot_val(&mut b, rt, val);
-                            b.ins()
-                                .store(MemFlags::trusted(), wide, res_ptr, (i * 8) as i32);
+                        let mut res_byte_off: i32 = 0;
+                        for (&rt, &val) in f.results.iter().zip(raw_results[1..].iter()) {
+                            if rt == ValType::V128 {
+                                b.ins().store(unaligned_notrap, val, res_ptr, res_byte_off);
+                                res_byte_off += 16;
+                            } else {
+                                let wide = encode_slot_val(&mut b, rt, val);
+                                b.ins()
+                                    .store(MemFlags::trusted(), wide, res_ptr, res_byte_off);
+                                res_byte_off += 8;
+                            }
                         }
                     }
                     b.ins().jump(done_blk, &[]);
@@ -6611,6 +6726,10 @@ fn compile_kernel_unit_inner(
         .iter()
         .map(|id| id.map_or(core::ptr::null(), |tid| jit.get_finalized_function(tid)))
         .collect();
+    let v128_trampolines: std::collections::HashMap<u32, (*const u8, u16, u16)> = v128_tramp_ids
+        .into_iter()
+        .map(|(fidx, tid, ps, rs)| (fidx, (jit.get_finalized_function(tid), ps, rs)))
+        .collect();
     let call_sym_cap_thunks: Vec<*const u8> = pic_cap_thunk_ids
         .iter()
         .map(|&id| jit.get_finalized_function(id))
@@ -6667,6 +6786,7 @@ fn compile_kernel_unit_inner(
             default_slots,
             fn_table_mask,
             trampolines,
+            v128_trampolines,
             func_arities,
             memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
             min_reserved,

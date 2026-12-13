@@ -9470,7 +9470,133 @@ pub(crate) fn run_inline_func(
     }
 }
 
+/// Resolve the terminal trap when an inline wait registration is revoked (`#3340`).
+#[cold]
+#[inline(never)]
+fn inline_revoked_trap(target_world: &DomainWorld) -> Trap {
+    target_world
+        .domain
+        .terminal_exit()
+        .and_then(|e| match e {
+            ContextExit::Trapped(t) => Some(t),
+            ContextExit::Exited(c) => Some(Trap::Exit(c)),
+            ContextExit::Returned(_) => None,
+        })
+        .unwrap_or(Trap::ThreadFault)
+}
+
+/// Shared blocking wait helper for inline Bytecode execution (`FutexWait`, `FusedFutexWait`, and
+/// `CapOutcome::Park` in [`resume_inline_bytecode`], `#3340`): refunds fuel and releases any
+/// `OfferPolicy::Single` busy guard across the block, handles optional timeout cancellation, then
+/// CAS-reacquires the busy guard and redraws fuel before returning the [`WakeReason`].
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn wait_inline_slot_blocking(
+    target_world: &Arc<DomainWorld>,
+    fuel_world: &Arc<DomainWorld>,
+    fuel: &mut FuelCell,
+    single_busy: Option<&Arc<AtomicBool>>,
+    key: WaitKey,
+    inline_ctx: ContextId,
+    slot: &WaitSlot,
+    timeout_ns: Option<u64>,
+) -> WakeReason {
+    fuel_world.refund_fuel(fuel);
+    if let Some(busy) = single_busy {
+        busy.store(false, Ordering::Release);
+    }
+    let reason = match timeout_ns {
+        Some(ns) => match target_world
+            .runtime
+            .wait_slot_timeout(slot, Duration::from_nanos(ns))
+        {
+            Some(r) => r,
+            None => {
+                if target_world
+                    .waits
+                    .cancel(key, inline_ctx, WakeReason::Timeout)
+                {
+                    WakeReason::Timeout
+                } else {
+                    slot.poll().unwrap_or(WakeReason::Timeout)
+                }
+            }
+        },
+        None => slot.wait_blocking(),
+    };
+    if let Some(busy) = single_busy {
+        while busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            #[cfg(not(target_family = "wasm"))]
+            std::thread::yield_now();
+        }
+    }
+    let _ = fuel_world.draw_fuel(fuel);
+    reason
+}
+
+/// Shared blocking §2.2 demand-page miss handler for inline parallel Bytecode execution (`#3340`).
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn handle_inline_page_fault(
+    target_world: &Arc<DomainWorld>,
+    fuel_world: &Arc<DomainWorld>,
+    addr: u64,
+    carrier_id: CarrierId,
+    fuel: &mut FuelCell,
+) -> Result<(), Trap> {
+    loop {
+        match crate::powerbox::enqueue_page_fault(target_world, addr, Some((carrier_id, true))) {
+            Err(t) => {
+                target_world.record_fault_addr(addr);
+                return Err(t);
+            }
+            Ok(crate::powerbox::PageFaultEnqueue::Supplied) => return Ok(()),
+            Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                std::thread::yield_now();
+            }
+            Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                let spec = WaiterSpec {
+                    domain: target_world.domain.id,
+                    ctx: ContextId(0),
+                    kind: ContextKind::Thread,
+                    interruptible: false,
+                };
+                let still_waiting =
+                    || target_world.domain.poll_flags().is_empty() && reply.is_pending();
+                match target_world
+                    .waits
+                    .register_object_checked(key, spec, still_waiting, || false)
+                {
+                    RegisteredPark::Parked { slot, .. } => {
+                        fuel_world.refund_fuel(fuel);
+                        target_world.wait_slot_untimed(&slot)?;
+                        let _ = fuel_world.draw_fuel(fuel);
+                    }
+                    RegisteredPark::Revoked => return Err(Trap::Killed),
+                    RegisteredPark::Paused
+                    | RegisteredPark::Immediate(_)
+                    | RegisteredPark::Interrupted => {}
+                }
+                if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                    return Ok(());
+                }
+                target_world.record_fault_addr(addr);
+                return Err(Trap::MemoryFault);
+            }
+        }
+    }
+}
+
 /// Execute (or resume after `OfferParked`) a Bytecode `ExecState` inline on the calling Carrier.
+///
+/// Serves synchronous inline offer calls (`PureOffer`, `AnimatedOffer`, direct-handoff /
+/// `inline_self` `LiveOffer`, and Cranelift-triggered `run_serve_request`), sharing wait/park
+/// plumbing via [`wait_inline_slot_blocking`] and [`handle_inline_page_fault`] (`#3340`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resume_inline_bytecode(
     target_world: &Arc<DomainWorld>,
@@ -9547,9 +9673,7 @@ pub(crate) fn resume_inline_bytecode(
                 {
                     PollAction::Continue => continue,
                     PollAction::Terminate(t) => return InlineOutcome::Trapped(t),
-                    PollAction::Pause => {
-                        return InlineOutcome::Trapped(Trap::OutOfFuel);
-                    }
+                    PollAction::Pause => return InlineOutcome::Trapped(Trap::OutOfFuel),
                     PollAction::Freeze => {
                         if target_world.trigger_frame_freeze() {
                             if let ContextKind::ServeHandler(call_id) = ctx_kind {
@@ -9595,8 +9719,6 @@ pub(crate) fn resume_inline_bytecode(
                     continue;
                 }
                 if allow_park_handback {
-                    // Mid-run `OfferParked` handback: register `FutexEq` check so the caller's
-                    // outer `WaitIndex::register_object` checks Dekker-safely without lost wakes!
                     if !target_world.check_futex_eq(addr, expected, width64) {
                         exec.deliver_i32(WAIT_NOT_EQUAL);
                         continue;
@@ -9630,58 +9752,21 @@ pub(crate) fn resume_inline_bytecode(
                 }) {
                     RegisteredPark::Immediate(_)
                     | RegisteredPark::Interrupted
-                    | RegisteredPark::Paused => {
-                        exec.deliver_i32(WAIT_NOT_EQUAL);
-                    }
+                    | RegisteredPark::Paused => exec.deliver_i32(WAIT_NOT_EQUAL),
                     RegisteredPark::Revoked => {
-                        let t = target_world
-                            .domain
-                            .terminal_exit()
-                            .and_then(|e| match e {
-                                ContextExit::Trapped(t) => Some(t),
-                                ContextExit::Exited(c) => Some(Trap::Exit(c)),
-                                ContextExit::Returned(_) => None,
-                            })
-                            .unwrap_or(Trap::ThreadFault);
-                        return InlineOutcome::Trapped(t);
+                        return InlineOutcome::Trapped(inline_revoked_trap(target_world));
                     }
                     RegisteredPark::Parked { slot, .. } => {
-                        fuel_world.refund_fuel(fuel);
-                        if let Some(busy) = single_busy {
-                            busy.store(false, Ordering::Release);
-                        }
-                        let reason = if timeout_ns > 0 {
-                            match target_world
-                                .runtime
-                                .wait_slot_timeout(&slot, Duration::from_nanos(timeout_ns as u64))
-                            {
-                                Some(r) => r,
-                                None => {
-                                    if target_world.waits.cancel(
-                                        key,
-                                        inline_ctx,
-                                        WakeReason::Timeout,
-                                    ) {
-                                        WakeReason::Timeout
-                                    } else {
-                                        slot.poll().unwrap_or(WakeReason::Timeout)
-                                    }
-                                }
-                            }
-                        } else {
-                            slot.wait_blocking()
-                        };
-
-                        if let Some(busy) = single_busy {
-                            while busy
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                            {
-                                #[cfg(not(target_family = "wasm"))]
-                                std::thread::yield_now();
-                            }
-                        }
-                        let _ = fuel_world.draw_fuel(fuel);
+                        let reason = wait_inline_slot_blocking(
+                            target_world,
+                            fuel_world,
+                            fuel,
+                            single_busy,
+                            key,
+                            inline_ctx,
+                            &slot,
+                            (timeout_ns > 0).then_some(timeout_ns as u64),
+                        );
                         match wake_to_futex_status(reason) {
                             Ok(st) => exec.deliver_i32(st),
                             Err(t) => return InlineOutcome::Trapped(t),
@@ -9758,9 +9843,7 @@ pub(crate) fn resume_inline_bytecode(
                             if let Some(srv) = target_world.runtime.world_of(server) {
                                 srv.abandon_serve_twin(twin_domain.0 as i32);
                             }
-                            CapResult::Kernel(CapOutcome::Ready(vec![
-                                reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
-                            ]))
+                            CapResult::Ready1(reply_orig.unwrap_or(temen_ir::errno::EAGAIN))
                         }
                         SlowDispatchOutcome::Result(res) => res,
                     },
@@ -9789,7 +9872,6 @@ pub(crate) fn resume_inline_bytecode(
                     | CapResult::MintSharedRegion { .. }
                     | CapResult::MintHostCap(_)
                     | CapResult::CloseHandleAndReturn { .. } => {
-                        // Process ops cannot replace/fork an inline offer provider frame.
                         exec.deliver_results(&[temen_ir::errno::ENOSYS]);
                     }
                     CapResult::FusedFutexWait(plan) => {
@@ -9833,47 +9915,19 @@ pub(crate) fn resume_inline_bytecode(
                                 exec.deliver_results(&[i64::from(WAIT_OK)]);
                             }
                             RegisteredPark::Revoked => {
-                                let t = target_world
-                                    .domain
-                                    .terminal_exit()
-                                    .and_then(|e| match e {
-                                        ContextExit::Trapped(t) => Some(t),
-                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
-                                        ContextExit::Returned(_) => None,
-                                    })
-                                    .unwrap_or(Trap::ThreadFault);
-                                return InlineOutcome::Trapped(t);
+                                return InlineOutcome::Trapped(inline_revoked_trap(target_world));
                             }
                             RegisteredPark::Parked { slot, .. } => {
-                                fuel_world.refund_fuel(fuel);
-                                if let Some(busy) = single_busy {
-                                    busy.store(false, Ordering::Release);
-                                }
-                                let reason = if plan.timeout_ns > 0 {
-                                    match target_world.runtime.wait_slot_timeout(
-                                        &slot,
-                                        Duration::from_nanos(plan.timeout_ns as u64),
-                                    ) {
-                                        Some(r) => r,
-                                        None => {
-                                            if target_world.waits.cancel(
-                                                plan.wait_key,
-                                                inline_ctx,
-                                                WakeReason::Timeout,
-                                            ) {
-                                                WakeReason::Timeout
-                                            } else {
-                                                slot.poll().unwrap_or(WakeReason::Timeout)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    slot.wait_blocking()
-                                };
-                                if let Some(busy) = single_busy {
-                                    busy.store(true, Ordering::Release);
-                                }
-                                let _ = fuel_world.draw_fuel(fuel);
+                                let reason = wait_inline_slot_blocking(
+                                    target_world,
+                                    fuel_world,
+                                    fuel,
+                                    single_busy,
+                                    plan.wait_key,
+                                    inline_ctx,
+                                    &slot,
+                                    (plan.timeout_ns > 0).then_some(plan.timeout_ns as u64),
+                                );
                                 match wake_to_futex_status(reason) {
                                     Ok(st) => exec.deliver_results(&[i64::from(st)]),
                                     Err(t) => return InlineOutcome::Trapped(t),
@@ -9908,42 +9962,21 @@ pub(crate) fn resume_inline_bytecode(
                         }) {
                             RegisteredPark::Immediate(_)
                             | RegisteredPark::Interrupted
-                            | RegisteredPark::Paused => {
-                                exec.rewind_for_reexec();
-                            }
+                            | RegisteredPark::Paused => exec.rewind_for_reexec(),
                             RegisteredPark::Revoked => {
-                                let t = target_world
-                                    .domain
-                                    .terminal_exit()
-                                    .and_then(|e| match e {
-                                        ContextExit::Trapped(t) => Some(t),
-                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
-                                        ContextExit::Returned(_) => None,
-                                    })
-                                    .unwrap_or(Trap::ThreadFault);
-                                return InlineOutcome::Trapped(t);
+                                return InlineOutcome::Trapped(inline_revoked_trap(target_world));
                             }
                             RegisteredPark::Parked { slot, .. } => {
-                                fuel_world.refund_fuel(fuel);
-                                if let Some(busy) = single_busy {
-                                    busy.store(false, Ordering::Release);
-                                }
-                                let _ = slot.wait_blocking();
-                                if let Some(busy) = single_busy {
-                                    while busy
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
-                                        )
-                                        .is_err()
-                                    {
-                                        #[cfg(not(target_family = "wasm"))]
-                                        std::thread::yield_now();
-                                    }
-                                }
-                                let _ = fuel_world.draw_fuel(fuel);
+                                let _ = wait_inline_slot_blocking(
+                                    target_world,
+                                    fuel_world,
+                                    fuel,
+                                    single_busy,
+                                    key,
+                                    inline_ctx,
+                                    &slot,
+                                    None,
+                                );
                                 exec.rewind_for_reexec();
                             }
                         }
@@ -9953,63 +9986,11 @@ pub(crate) fn resume_inline_bytecode(
             Step::PageFault { addr } => {
                 #[cfg(not(target_family = "wasm"))]
                 if parallel {
-                    loop {
-                        match crate::powerbox::enqueue_page_fault(
-                            target_world,
-                            addr,
-                            Some((carrier_id, parallel)),
-                        ) {
-                            Err(t) => {
-                                target_world.record_fault_addr(addr);
-                                return InlineOutcome::Trapped(t);
-                            }
-                            Ok(crate::powerbox::PageFaultEnqueue::Supplied) => {
-                                break;
-                            }
-                            Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
-                                std::thread::yield_now();
-                                continue;
-                            }
-                            Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
-                                let spec = WaiterSpec {
-                                    domain: target_world.domain.id,
-                                    ctx: ContextId(0),
-                                    kind: ContextKind::Thread,
-                                    interruptible: false,
-                                };
-                                let still_waiting = || {
-                                    target_world.domain.poll_flags().is_empty()
-                                        && reply.is_pending()
-                                };
-                                match target_world.waits.register_object_checked(
-                                    key,
-                                    spec,
-                                    still_waiting,
-                                    || false,
-                                ) {
-                                    RegisteredPark::Parked { slot, .. } => {
-                                        fuel_world.refund_fuel(fuel);
-                                        if let Err(t) = target_world.wait_slot_untimed(&slot) {
-                                            return InlineOutcome::Trapped(t);
-                                        }
-                                        let _ = fuel_world.draw_fuel(fuel);
-                                    }
-                                    RegisteredPark::Revoked => {
-                                        return InlineOutcome::Trapped(Trap::Killed);
-                                    }
-                                    RegisteredPark::Paused
-                                    | RegisteredPark::Immediate(_)
-                                    | RegisteredPark::Interrupted => {}
-                                }
-                                if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
-                                    break;
-                                }
-                                target_world.record_fault_addr(addr);
-                                return InlineOutcome::Trapped(Trap::MemoryFault);
-                            }
-                        }
+                    match handle_inline_page_fault(target_world, fuel_world, addr, carrier_id, fuel)
+                    {
+                        Ok(()) => continue,
+                        Err(t) => return InlineOutcome::Trapped(t),
                     }
-                    continue;
                 }
                 target_world.record_fault_addr(addr);
                 return InlineOutcome::Trapped(Trap::MemoryFault);

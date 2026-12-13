@@ -2581,6 +2581,243 @@ impl CraneliftBridge {
     }
 }
 
+/// Non-blocking outcome of a fiber-context `CraneliftBridge` op (`#3339`).
+enum FiberBridgeOutcome<T> {
+    Ready(T),
+    Parked(FiberParkInfo),
+    Retry,
+    Freeze(Option<Vec<i64>>),
+    Trap(Trap),
+}
+
+impl CraneliftBridge {
+    /// Non-blocking fiber counterpart to [`KernelBridge::futex_wait`] (`#3339`).
+    fn futex_wait_fiber(
+        &self,
+        addr: u64,
+        expected: i64,
+        width64: bool,
+        timeout_ns: i64,
+        fuel: &mut FuelCell,
+    ) -> FiberBridgeOutcome<i32> {
+        if self.kernel_mem().atomic_load(addr, width64).is_none() {
+            return FiberBridgeOutcome::Trap(Trap::MemoryFault);
+        }
+        if timeout_ns == 0 {
+            let eq = self.world.check_futex_eq(addr, expected, width64);
+            return FiberBridgeOutcome::Ready(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
+        }
+        let deadline =
+            (timeout_ns > 0).then(|| self.world.runtime.deadline_after(timeout_ns as u64));
+        let key = self.world.futex_key(addr);
+        let (ctx, kind) = current_ctx_and_kind();
+        let spec = WaiterSpec {
+            domain: self.world.domain.id,
+            ctx,
+            kind,
+            interruptible: true,
+        };
+        match self.world.waits.register_futex_checked(
+            key,
+            spec,
+            || {
+                !self.world.is_frame_freezing()
+                    && !self.world.domain.poll_flags().contains(PollFlags::FREEZE)
+                    && self.world.check_futex_eq(addr, expected, width64)
+            },
+            || self.world.domain.is_interrupt_pending(),
+        ) {
+            RegisteredPark::Immediate(_) => {
+                if self.world.is_frame_freezing() {
+                    return FiberBridgeOutcome::Freeze(None);
+                }
+                let slot = WaitSlot::new();
+                slot.wake(WakeReason::NotEqual);
+                FiberBridgeOutcome::Parked(FiberParkInfo {
+                    key,
+                    slot,
+                    deadline: None,
+                    ctx,
+                    reexec_on_wake: false,
+                })
+            }
+            RegisteredPark::Parked { slot, .. } => FiberBridgeOutcome::Parked(FiberParkInfo {
+                key,
+                slot,
+                deadline,
+                ctx,
+                reexec_on_wake: false,
+            }),
+            RegisteredPark::Interrupted => FiberBridgeOutcome::Ready(WAIT_OK),
+            RegisteredPark::Paused => match self.wait_pause_gate(fuel) {
+                Ok(()) => FiberBridgeOutcome::Retry,
+                Err(t) => FiberBridgeOutcome::Trap(t),
+            },
+            RegisteredPark::Revoked => FiberBridgeOutcome::Trap(Trap::OutOfFuel),
+        }
+    }
+
+    /// Non-blocking fiber counterpart to [`KernelBridge::thread_join`] (`#3339`).
+    /// On [`FiberBridgeOutcome::Parked`], `info.reexec_on_wake` is `true` so the caller rewinds
+    /// its frame PC before yielding.
+    fn thread_join_fiber(&self, handle: i32) -> FiberBridgeOutcome<(i64, i64)> {
+        match self.world.lookup_thread_join(handle) {
+            ThreadJoinLookup::FinishedThread(exit) => match exit {
+                ContextExit::Returned(v) => {
+                    FiberBridgeOutcome::Ready((0, v.first().copied().unwrap_or(0)))
+                }
+                ContextExit::Trapped(t) => {
+                    self.world.ctl.end(ContextExit::Trapped(t));
+                    FiberBridgeOutcome::Trap(t)
+                }
+                _ => FiberBridgeOutcome::Trap(Trap::ThreadFault),
+            },
+            ThreadJoinLookup::FinishedChild(exit) => {
+                let (status, val) = match exit {
+                    ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+                    ContextExit::Trapped(t) => (t.code(), 0),
+                    ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
+                };
+                FiberBridgeOutcome::Ready((status, val))
+            }
+            ThreadJoinLookup::Spent => FiberBridgeOutcome::Ready((i64::from(ERRNO_EBADF), 0)),
+            ThreadJoinLookup::Fault => FiberBridgeOutcome::Trap(Trap::ThreadFault),
+            ThreadJoinLookup::Running(waitable, _) => {
+                let key = WaitKey::Object(waitable);
+                let (ctx, kind) = current_ctx_and_kind();
+                let spec = WaiterSpec {
+                    domain: self.world.domain.id,
+                    ctx,
+                    kind,
+                    interruptible: true,
+                };
+                match self.world.waits.register_object_checked(
+                    key,
+                    spec,
+                    || !self.world.is_frame_freezing() && self.world.is_thread_running(handle),
+                    || false,
+                ) {
+                    RegisteredPark::Parked { slot, .. } => {
+                        FiberBridgeOutcome::Parked(FiberParkInfo {
+                            key,
+                            slot,
+                            deadline: None,
+                            ctx,
+                            reexec_on_wake: true,
+                        })
+                    }
+                    RegisteredPark::Revoked => FiberBridgeOutcome::Trap(Trap::OutOfFuel),
+                    _ => FiberBridgeOutcome::Retry,
+                }
+            }
+        }
+    }
+
+    /// Non-blocking fiber counterpart to [`KernelBridge::cap_call`] (`#3339`).
+    #[allow(clippy::too_many_arguments)]
+    fn cap_call_fiber(
+        &self,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        nresults: u8,
+        results: &mut [i64],
+        upcall_depth: u32,
+        fuel: &mut FuelCell,
+        tls: &mut i64,
+    ) -> FiberBridgeOutcome<()> {
+        let (carrier_id, ctx, kind) = current_carrier_ctx_and_kind();
+        let kmem = self.kernel_mem();
+        let mem_ref: Option<&dyn GuestMem> = Some(kmem.as_ref() as &dyn GuestMem);
+        match dispatch_cap_call(
+            &self.world,
+            carrier_id,
+            ctx,
+            kind,
+            handle,
+            type_id,
+            op,
+            args,
+            nresults,
+            results,
+            fuel,
+            tls,
+            true,
+            mem_ref,
+        ) {
+            DispatchOutcome::Ready => FiberBridgeOutcome::Ready(()),
+            DispatchOutcome::Trap(t) => FiberBridgeOutcome::Trap(t),
+            DispatchOutcome::InvokeJitFast { .. } => FiberBridgeOutcome::Trap(Trap::CapFault),
+            DispatchOutcome::Slow(slow) => match *slow {
+                SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
+                    key,
+                    deadline: dl_ns,
+                    interruptible,
+                })) => {
+                    let deadline = dl_ns.map(|ns| self.world.runtime.deadline_after(ns));
+                    let spec = WaiterSpec {
+                        domain: self.world.domain.id,
+                        ctx,
+                        kind,
+                        interruptible,
+                    };
+                    match self.world.waits.register_object_checked(
+                        key,
+                        spec,
+                        || !self.world.is_frame_freezing() && self.world.still_waiting(key),
+                        || self.world.domain.is_interrupt_pending(),
+                    ) {
+                        RegisteredPark::Parked { slot, .. } => {
+                            FiberBridgeOutcome::Parked(FiberParkInfo {
+                                key,
+                                slot,
+                                deadline,
+                                ctx,
+                                reexec_on_wake: true,
+                            })
+                        }
+                        RegisteredPark::Immediate(_) => {
+                            let slot = WaitSlot::new();
+                            slot.wake(WakeReason::Ready);
+                            FiberBridgeOutcome::Parked(FiberParkInfo {
+                                key,
+                                slot,
+                                deadline: None,
+                                ctx,
+                                reexec_on_wake: true,
+                            })
+                        }
+                        RegisteredPark::Revoked => FiberBridgeOutcome::Trap(Trap::OutOfFuel),
+                        _ => FiberBridgeOutcome::Retry,
+                    }
+                }
+                other => match self.cap_call_slow(
+                    Some(other),
+                    carrier_id,
+                    ctx,
+                    kind,
+                    handle,
+                    type_id,
+                    op,
+                    args,
+                    results,
+                    upcall_depth,
+                    fuel,
+                    tls,
+                ) {
+                    Ok(BridgeCapOutcome::Ready) => FiberBridgeOutcome::Ready(()),
+                    Ok(BridgeCapOutcome::Freeze { completed_results }) => {
+                        FiberBridgeOutcome::Freeze(completed_results)
+                    }
+                    Err(t) => FiberBridgeOutcome::Trap(t),
+                    _ => FiberBridgeOutcome::Trap(Trap::FiberFault),
+                },
+            },
+        }
+    }
+}
+
 /// Capture canonical `FrameSnap` continuations for any suspended or parked Cranelift fibers
 /// prior to snapshot capture (`#3319`).
 fn unwind_live_cranelift_fibers_for_freeze(world: &Arc<DomainWorld>) {
@@ -4222,11 +4459,396 @@ fn try_handle_pending_fork_or_clone_native(
     NativeFreezeContinuation::NotForkOrClone(captured)
 }
 
+static CRANELIFT_OSR_COMPILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CRANELIFT_V128_TIERUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total lazy loop-header OSR compilations performed by thawed/resumed Cranelift frames (`#3346`).
+pub fn cranelift_osr_compiles() -> u64 {
+    CRANELIFT_OSR_COMPILES.load(Ordering::Relaxed)
+}
+
+/// Total `v128`-signature `Step::TierUp` native re-entries performed by resumed Cranelift frames
+/// (`#3346`).
+pub fn cranelift_v128_tierups() -> u64 {
+    CRANELIFT_V128_TIERUPS.load(Ordering::Relaxed)
+}
+
+/// Lazily compiled single-function Cranelift OSR entry for a hot self-contained loop header
+/// reached inside a thawed/fork-resumed frame (`#3346`).
+struct ResumedOsrEntry {
+    compiled: CompiledKernelModule,
+    /// `(orig_reg_idx, ty)` for `F_osr`'s entry params (`header.params` followed by deduplicated
+    /// outer captures).
+    entry_regs: Vec<(u32, temen_ir::ValType)>,
+    /// Result types of the original function `orig_func`.
+    result_types: Vec<temen_ir::ValType>,
+    /// Maps `osr_block` -> `orig_block` (`osr_block 0` is the entry trampoline for `header_block`).
+    osr_to_orig_block: Vec<u32>,
+    /// Maps `osr_reg` -> `Some(orig_reg)` for blocks `>= 1` (trampoline block `0` maps to `None`
+    /// so stale initial loop params never overwrite live loop-carried params on freeze).
+    osr_to_orig_reg: Vec<Option<u32>>,
+    /// All original register indices defined inside the OSR region (`reachable` blocks), cleared
+    /// before applying sparse-encoded remapped `FrameSnap` values on mid-OSR freeze.
+    reachable_orig_regs: Vec<u32>,
+}
+
+fn osr_inst_allowed(inst: &temen_ir::Inst) -> bool {
+    !matches!(
+        inst,
+        temen_ir::Inst::Call { .. }
+            | temen_ir::Inst::CallIndirect(..)
+            | temen_ir::Inst::CapCall(..)
+            | temen_ir::Inst::CallImport(..)
+            | temen_ir::Inst::CallImportDyn(..)
+            | temen_ir::Inst::CallSym(..)
+            | temen_ir::Inst::RefFunc { .. }
+            | temen_ir::Inst::RefSym { .. }
+            | temen_ir::Inst::DataSym(..)
+            | temen_ir::Inst::DataSelf { .. }
+            | temen_ir::Inst::DataTop
+            | temen_ir::Inst::ExportHandle { .. }
+            | temen_ir::Inst::ImportAttach { .. }
+            | temen_ir::Inst::CapSelfTypeId { .. }
+            | temen_ir::Inst::CapSelfCovers { .. }
+            | temen_ir::Inst::ContNew { .. }
+            | temen_ir::Inst::ContResume { .. }
+            | temen_ir::Inst::Suspend { .. }
+            | temen_ir::Inst::SetJmp { .. }
+            | temen_ir::Inst::LongJmp { .. }
+            | temen_ir::Inst::ThreadSpawn { .. }
+            | temen_ir::Inst::ThreadJoin { .. }
+            | temen_ir::Inst::MemoryWait { .. }
+            | temen_ir::Inst::MemoryNotify { .. }
+            | temen_ir::Inst::AtomicFence { .. }
+    )
+}
+
+fn is_dominated_by(blocks: &[temen_ir::Block], mut cur: u32, anc: u32) -> bool {
+    while cur > anc {
+        let p = blocks[cur as usize].parent;
+        if p >= cur {
+            return false;
+        }
+        cur = p;
+    }
+    cur == anc
+}
+
+#[cold]
+#[inline(never)]
+fn build_and_compile_osr_entry(
+    compiled: &CompiledKernelModule,
+    orig_func: u32,
+    header_block: u32,
+) -> Option<ResumedOsrEntry> {
+    let orig_mod = compiled.source_module.as_ref()?;
+    let f = orig_mod.funcs.get(orig_func as usize)?;
+    if (header_block as usize) >= f.blocks.len() {
+        return None;
+    }
+
+    // BFS all blocks reachable from `header_block`; reject tail calls and non-compute ops.
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(header_block);
+    queue.push_back(header_block);
+    while let Some(bi) = queue.pop_front() {
+        let blk = f.blocks.get(bi as usize)?;
+        if !blk.insts.iter().all(osr_inst_allowed) {
+            return None;
+        }
+        match &blk.term {
+            temen_ir::Terminator::Br { target, .. } => {
+                if visited.insert(*target) {
+                    queue.push_back(*target);
+                }
+            }
+            temen_ir::Terminator::BrIf {
+                then_blk, else_blk, ..
+            } => {
+                if visited.insert(*then_blk) {
+                    queue.push_back(*then_blk);
+                }
+                if visited.insert(*else_blk) {
+                    queue.push_back(*else_blk);
+                }
+            }
+            temen_ir::Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for &(t, _) in targets {
+                    if visited.insert(t) {
+                        queue.push_back(t);
+                    }
+                }
+                if visited.insert(default.0) {
+                    queue.push_back(default.0);
+                }
+            }
+            temen_ir::Terminator::Return(_) | temen_ir::Terminator::Unreachable => {}
+            temen_ir::Terminator::ReturnCall { .. }
+            | temen_ir::Terminator::ReturnCallIndirect { .. } => return None,
+        }
+    }
+
+    let mut reachable: Vec<u32> = visited.into_iter().collect();
+    reachable.sort_unstable();
+    if reachable.first().copied() != Some(header_block) {
+        return None;
+    }
+    for &bi in &reachable {
+        if !is_dominated_by(&f.blocks, bi, header_block) {
+            return None;
+        }
+    }
+
+    // Map `orig_block -> osr_block` (`osr_block 0` is the entry trampoline; `osr_block 1` is
+    // `header_block`, so backedges to `header_block` pass only `header.params` and zero `ValIdx`
+    // rewriting is needed in any block body!).
+    let mut orig_to_osr: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::with_capacity(reachable.len());
+    let mut osr_to_orig_block = Vec::with_capacity(reachable.len() + 1);
+    osr_to_orig_block.push(header_block);
+    for (idx, &bi) in reachable.iter().enumerate() {
+        let osr_bi = (idx + 1) as u32;
+        orig_to_osr.insert(bi, osr_bi);
+        osr_to_orig_block.push(bi);
+    }
+    for &bi in &reachable[1..] {
+        if !orig_to_osr.contains_key(&f.blocks[bi as usize].parent) {
+            return None;
+        }
+    }
+
+    let orig_layout = temen_ir::frame_layout::compute_func_regs(orig_mod, f)?;
+
+    // Collect deduplicated outer captures `(anc_blk, anc_val)` referenced by any reachable block.
+    let mut outer_map: std::collections::HashMap<(u32, u32), u32> =
+        std::collections::HashMap::new();
+    let mut outer_captures: Vec<(u32, u32, temen_ir::ValType)> = Vec::new();
+    for &bi in &reachable {
+        for &(cap_b, cap_v) in &f.blocks[bi as usize].captures {
+            if !orig_to_osr.contains_key(&cap_b) && !outer_map.contains_key(&(cap_b, cap_v)) {
+                let orig_r = *orig_layout
+                    .val_regs
+                    .get(cap_b as usize)?
+                    .get(cap_v as usize)?;
+                let ty = *orig_layout.reg_types.get(orig_r as usize)?;
+                let idx = outer_captures.len() as u32;
+                outer_map.insert((cap_b, cap_v), idx);
+                outer_captures.push((cap_b, cap_v, ty));
+            }
+        }
+    }
+
+    let header = &f.blocks[header_block as usize];
+    let n_header_params = header.params.len();
+    let mut osr_params = Vec::with_capacity(n_header_params + outer_captures.len());
+    let mut entry_regs = Vec::with_capacity(n_header_params + outer_captures.len());
+    for (i, &ty) in header.params.iter().enumerate() {
+        let orig_r = *orig_layout.val_regs.get(header_block as usize)?.get(i)?;
+        osr_params.push(ty);
+        entry_regs.push((orig_r, ty));
+    }
+    for &(cap_b, cap_v, ty) in &outer_captures {
+        let orig_r = *orig_layout
+            .val_regs
+            .get(cap_b as usize)?
+            .get(cap_v as usize)?;
+        osr_params.push(ty);
+        entry_regs.push((orig_r, ty));
+    }
+    let param_slots: usize = osr_params
+        .iter()
+        .map(|&t| if t == temen_ir::ValType::V128 { 2 } else { 1 })
+        .sum();
+    if param_slots > 32 {
+        return None;
+    }
+
+    let mut osr_blocks = Vec::with_capacity(reachable.len() + 1);
+    osr_blocks.push(temen_ir::Block {
+        parent: 0,
+        params: osr_params.clone(),
+        captures: Vec::new(),
+        insts: Vec::new(),
+        term: temen_ir::Terminator::Br {
+            target: 1,
+            args: (0..n_header_params as u32).collect(),
+        },
+    });
+    for &bi in &reachable {
+        let orig_blk = &f.blocks[bi as usize];
+        let parent = if bi == header_block {
+            0
+        } else {
+            *orig_to_osr.get(&orig_blk.parent)?
+        };
+        let mut captures = Vec::with_capacity(orig_blk.captures.len());
+        for &(cap_b, cap_v) in &orig_blk.captures {
+            if let Some(&osr_cap_b) = orig_to_osr.get(&cap_b) {
+                captures.push((osr_cap_b, cap_v));
+            } else {
+                let outer_idx = *outer_map.get(&(cap_b, cap_v))?;
+                captures.push((0, (n_header_params as u32) + outer_idx));
+            }
+        }
+        let mut term = orig_blk.term.clone();
+        match &mut term {
+            temen_ir::Terminator::Br { target, .. } => {
+                *target = orig_to_osr[target];
+            }
+            temen_ir::Terminator::BrIf {
+                then_blk, else_blk, ..
+            } => {
+                *then_blk = orig_to_osr[then_blk];
+                *else_blk = orig_to_osr[else_blk];
+            }
+            temen_ir::Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for (t, _) in targets.iter_mut() {
+                    *t = orig_to_osr[t];
+                }
+                default.0 = orig_to_osr[&default.0];
+            }
+            temen_ir::Terminator::Return(_)
+            | temen_ir::Terminator::Unreachable
+            | temen_ir::Terminator::ReturnCall { .. }
+            | temen_ir::Terminator::ReturnCallIndirect { .. } => {}
+        }
+        osr_blocks.push(temen_ir::Block {
+            parent,
+            params: orig_blk.params.clone(),
+            captures,
+            insts: orig_blk.insts.clone(),
+            term,
+        });
+    }
+
+    let osr_mod = temen_ir::Module {
+        memory: orig_mod.memory,
+        funcs: vec![temen_ir::Func {
+            params: osr_params,
+            results: f.results.clone(),
+            blocks: osr_blocks,
+        }],
+        ..Default::default()
+    };
+    temen_verify::verify_module(&osr_mod).ok()?;
+
+    let osr_layout = temen_ir::frame_layout::compute_func_regs(&osr_mod, &osr_mod.funcs[0])?;
+    let mut osr_to_orig_reg: Vec<Option<u32>> = vec![None; osr_layout.num_regs as usize];
+    let mut reachable_orig_regs = Vec::new();
+    for (osr_bi, &orig_bi) in osr_to_orig_block.iter().enumerate().skip(1) {
+        let osr_vregs = &osr_layout.val_regs[osr_bi];
+        let orig_vregs = &orig_layout.val_regs[orig_bi as usize];
+        let orig_blk = &f.blocks[orig_bi as usize];
+        let cap_start = orig_blk.params.len();
+        let cap_end = cap_start + orig_blk.captures.len();
+        for (vi, (&osr_r, &orig_r)) in osr_vregs.iter().zip(orig_vregs.iter()).enumerate() {
+            if vi >= cap_start && vi < cap_end {
+                // Capture alias: belongs to an ancestor block, not newly defined here.
+                continue;
+            }
+            osr_to_orig_reg[osr_r as usize] = Some(orig_r);
+            reachable_orig_regs.push(orig_r);
+        }
+    }
+
+    let osr_compiled = temen_jit::kernel_engine::compile_kernel_module_opts(
+        &osr_mod,
+        compiled.bound_mode,
+        compiled.demand_paged,
+    )
+    .ok()?;
+    CRANELIFT_OSR_COMPILES.fetch_add(1, Ordering::Relaxed);
+    Some(ResumedOsrEntry {
+        compiled: osr_compiled,
+        entry_regs,
+        result_types: f.results.clone(),
+        osr_to_orig_block,
+        osr_to_orig_reg,
+        reachable_orig_regs,
+    })
+}
+
+#[inline]
+fn capture_or_trap(
+    exec: &ExecState,
+    base_code: &temen_bytecode::Code,
+    frame_kind: ContextFramesKind,
+) -> ResumedExecOutcome {
+    match exec.capture_frames(base_code, frame_kind) {
+        Ok(snap) => ResumedExecOutcome::Frozen(snap),
+        Err(_) => ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel)),
+    }
+}
+
+fn handle_resumed_poll(
+    bridge: &CraneliftBridge,
+    exec: &mut ExecState,
+    base_code: &temen_bytecode::Code,
+    frame_kind: ContextFramesKind,
+    pf: PollFlags,
+    fuel: &mut FuelCell,
+) -> Option<ResumedExecOutcome> {
+    match bridge.on_poll(pf.0, exec.upcall_depth() as u32, fuel) {
+        Ok(PollOutcome::Continue) => None,
+        Ok(PollOutcome::Freeze) => Some(capture_or_trap(exec, base_code, frame_kind)),
+        Ok(PollOutcome::Upcall {
+            func_idx,
+            arg,
+            alt_data_sp,
+        }) => exec
+            .inject_upcall(
+                base_code,
+                func_idx,
+                arg,
+                alt_data_sp,
+                temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+            )
+            .err()
+            .map(|t| ResumedExecOutcome::Finished(ContextExit::Trapped(t))),
+        Err(t) => Some(ResumedExecOutcome::Finished(ContextExit::Trapped(t))),
+    }
+}
+
+fn handle_resumed_native_trap_or_unwind(
+    world: &Arc<DomainWorld>,
+    trap: Option<Trap>,
+) -> ResumedExecOutcome {
+    match trap {
+        Some(t) => ResumedExecOutcome::Finished(
+            world
+                .domain
+                .terminal_exit()
+                .unwrap_or(ContextExit::Trapped(t)),
+        ),
+        None => {
+            if let Some((ne, na)) = world
+                .pending_exec_entry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return ResumedExecOutcome::ExecCommitted(ne, na);
+            }
+            ResumedExecOutcome::Finished(
+                world
+                    .domain
+                    .terminal_exit()
+                    .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel)),
+            )
+        }
+    }
+}
+
 /// Drive a thawed or fork-resumed [`ExecState`] directly over `world`'s live mmap'd
 /// [`KernelMemory`] (zero copies via [`KernelMemory::with_borrowed_region`]), re-entering native
-/// Cranelift immediately on every scalar-signature `Call` / `CallIndirect` via `Step::TierUp`
-/// (`Hotness { per_call: 0, window: 0 }`) and delegating all kernel/cap operations to
-/// [`CraneliftBridge`] (`#3319`, Invariant #15).
+/// Cranelift immediately on every `Call` / `CallIndirect` (scalar and `v128` via `Step::TierUp`,
+/// `#3346`), lazily OSR-compiling hot call-free loop headers (`#3346`), and delegating all
+/// kernel/cap operations to [`CraneliftBridge`] (`#3319`, `#3339`, Invariant #15).
 fn run_cranelift_resumed_exec(
     world: &Arc<DomainWorld>,
     bridge: &CraneliftBridge,
@@ -4253,27 +4875,12 @@ fn run_cranelift_resumed_exec(
         (compiled, kmem)
     };
 
-    // Re-enter native Cranelift immediately on every scalar-signature `Call` / `CallIndirect`
-    // (skip on thawed `GuestFiber`, which executes on the resumer's OS stack rather than a
-    // `KernelFiber` coroutine stack, and skip if live `setjmp` checkpoints exist).
+    // Re-enter native Cranelift immediately on every `Call` / `CallIndirect` (both scalar and
+    // `v128` signatures via `run_entry_raw_slots`, `#3346`), skipping thawed `GuestFiber`s and
+    // frames with live `setjmp` checkpoints.
     let enable_tierup = !is_fiber && !exec.has_setjmps();
     if enable_tierup {
-        let eligible: Vec<bool> = base_code
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(fi, f)| {
-                let param_types = base_code
-                    .func_reg_types
-                    .get(fi)
-                    .map(|rt| &rt[..(f.num_params as usize).min(rt.len())])
-                    .unwrap_or(&[]);
-                !param_types
-                    .iter()
-                    .chain(f.result_types.iter())
-                    .any(|&t| t == temen_ir::ValType::V128)
-            })
-            .collect();
+        let eligible = vec![true; base_code.funcs.len()];
         exec.set_tierup(
             0,
             temen_bytecode::tierup::ProgramEmit {
@@ -4288,17 +4895,17 @@ fn run_cranelift_resumed_exec(
     }
 
     let step_cfg = StepConfig {
-        quantum: world.quantum,
+        quantum: world.quantum.min(256),
         max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
     };
     let bridge_dyn: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new(Arc::clone(world)));
+    let mut osr_hits: std::collections::HashMap<(u32, u32), u8> = std::collections::HashMap::new();
+    let mut osr_cache: std::collections::HashMap<(u32, u32), Option<ResumedOsrEntry>> =
+        std::collections::HashMap::new();
 
     loop {
         if world.is_frame_freezing() {
-            return match exec.capture_frames(&base_code, frame_kind) {
-                Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                Err(_) => ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel)),
-            };
+            return capture_or_trap(exec, &base_code, frame_kind);
         }
 
         let step = kmem.with_borrowed_region(|opt| {
@@ -4334,10 +4941,119 @@ fn run_cranelift_resumed_exec(
             Step::FiberReturn { val } => {
                 return ResumedExecOutcome::Finished(ContextExit::Returned(vec![val]));
             }
-            Step::FiberSuspend { val } => {
-                return ResumedExecOutcome::FiberSuspended(val);
+            Step::FiberSuspend { val } => return ResumedExecOutcome::FiberSuspended(val),
+            Step::Yield(YieldReason::Quantum) => {
+                // Lazy loop-header OSR (`#3346`): on the 2nd quantum yield at the same base-module
+                // loop header (512 backedges), compile a verified single-function OSR entry on
+                // demand and execute natively with seamless double-freeze remapping.
+                if enable_tierup && (!fuel.metered || fuel.remaining >= 1) {
+                    if let Some((osr_func, osr_block)) = exec.peek_osr_header(&base_code) {
+                        let hits = osr_hits.entry((osr_func, osr_block)).or_insert(0);
+                        *hits = hits.saturating_add(1);
+                        if *hits >= 2 {
+                            let entry_opt =
+                                osr_cache.entry((osr_func, osr_block)).or_insert_with(|| {
+                                    build_and_compile_osr_entry(&compiled, osr_func, osr_block)
+                                });
+                            if let Some(entry) = entry_opt {
+                                if let Some(already_at_header) = exec.commit_osr_header(&base_code)
+                                {
+                                    if let Some(raw_args) =
+                                        exec.pack_top_frame_regs(&entry.entry_regs)
+                                    {
+                                        if already_at_header && fuel.remaining != u64::MAX {
+                                            fuel.remaining = fuel.remaining.saturating_add(1);
+                                        }
+                                        match entry.compiled.run_entry_raw_slots(
+                                            0,
+                                            &raw_args,
+                                            &kmem,
+                                            world.domain.poll_word(),
+                                            fuel,
+                                            tls,
+                                            None,
+                                            KernelGotHandle::NULL,
+                                            Arc::clone(&bridge_dyn),
+                                        ) {
+                                            KernelRunOutcome::Returned(raw_vals) => {
+                                                if let Some(exit) = exec.finish_top_frame_osr(
+                                                    &entry.result_types,
+                                                    &raw_vals,
+                                                ) {
+                                                    return ResumedExecOutcome::Finished(exit);
+                                                }
+                                                continue;
+                                            }
+                                            KernelRunOutcome::Frozen(osr_captured) => {
+                                                if let Some(osr_frame) = osr_captured.frames.first()
+                                                {
+                                                    if osr_frame.block >= 1 {
+                                                        let Some(&orig_block) = entry
+                                                            .osr_to_orig_block
+                                                            .get(osr_frame.block as usize)
+                                                        else {
+                                                            return ResumedExecOutcome::Finished(
+                                                                ContextExit::Trapped(
+                                                                    Trap::OutOfFuel,
+                                                                ),
+                                                            );
+                                                        };
+                                                        let mapped_values: Vec<(
+                                                            u32,
+                                                            temen_snapshot::runtime::FrameVal,
+                                                        )> = osr_frame
+                                                            .values
+                                                            .iter()
+                                                            .filter_map(|&(r, v)| {
+                                                                entry
+                                                                    .osr_to_orig_reg
+                                                                    .get(r as usize)
+                                                                    .and_then(|o| *o)
+                                                                    .map(|orig_r| (orig_r, v))
+                                                            })
+                                                            .collect();
+                                                        if exec
+                                                            .update_top_frame_from_osr_freeze(
+                                                                &base_code,
+                                                                orig_block,
+                                                                osr_frame.inst,
+                                                                &entry.reachable_orig_regs,
+                                                                &mapped_values,
+                                                            )
+                                                            .is_err()
+                                                        {
+                                                            return ResumedExecOutcome::Finished(
+                                                                ContextExit::Trapped(
+                                                                    Trap::OutOfFuel,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                return capture_or_trap(
+                                                    exec, &base_code, frame_kind,
+                                                );
+                                            }
+                                            KernelRunOutcome::Trapped(t) => {
+                                                return handle_resumed_native_trap_or_unwind(
+                                                    world,
+                                                    Some(t),
+                                                );
+                                            }
+                                            KernelRunOutcome::HostUnwind => {
+                                                return handle_resumed_native_trap_or_unwind(
+                                                    world, None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
             }
-            Step::Yield(YieldReason::Quantum) => continue,
             Step::Yield(YieldReason::FuelRefill) => {
                 if !world.metered {
                     fuel.remaining = u64::MAX;
@@ -4349,32 +5065,10 @@ fn run_cranelift_resumed_exec(
                 }
             }
             Step::Yield(YieldReason::Poll(pf)) => {
-                match bridge.on_poll(pf.0, exec.upcall_depth() as u32, fuel) {
-                    Ok(PollOutcome::Continue) => {}
-                    Ok(PollOutcome::Freeze) => {
-                        return match exec.capture_frames(&base_code, frame_kind) {
-                            Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                            Err(_) => {
-                                ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel))
-                            }
-                        };
-                    }
-                    Ok(PollOutcome::Upcall {
-                        func_idx,
-                        arg,
-                        alt_data_sp,
-                    }) => {
-                        if let Err(t) = exec.inject_upcall(
-                            &base_code,
-                            func_idx,
-                            arg,
-                            alt_data_sp,
-                            temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                        ) {
-                            return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
-                        }
-                    }
-                    Err(t) => return ResumedExecOutcome::Finished(ContextExit::Trapped(t)),
+                if let Some(out) =
+                    handle_resumed_poll(bridge, exec, &base_code, frame_kind, pf, fuel)
+                {
+                    return out;
                 }
             }
             Step::UpcallFinished(count) => {
@@ -4389,92 +5083,26 @@ fn run_cranelift_resumed_exec(
                 timeout_ns,
             } => {
                 if is_fiber {
-                    if kmem.atomic_load(addr, width64).is_none() {
-                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                            Trap::MemoryFault,
-                        ));
-                    }
-                    if timeout_ns == 0 {
-                        let eq = world.check_futex_eq(addr, expected, width64);
-                        exec.deliver_results(&[i64::from(if eq {
-                            WAIT_TIMED_OUT
-                        } else {
-                            WAIT_NOT_EQUAL
-                        })]);
-                        continue;
-                    }
-                    let deadline =
-                        (timeout_ns > 0).then(|| world.runtime.deadline_after(timeout_ns as u64));
-                    let key = world.futex_key(addr);
-                    let (ctx, kind) = current_ctx_and_kind();
-                    let spec = WaiterSpec {
-                        domain: world.domain.id,
-                        ctx,
-                        kind,
-                        interruptible: true,
-                    };
-                    match world.waits.register_futex_checked(
-                        key,
-                        spec,
-                        || {
-                            !world.is_frame_freezing()
-                                && !world.domain.poll_flags().contains(PollFlags::FREEZE)
-                                && world.check_futex_eq(addr, expected, width64)
-                        },
-                        || world.domain.is_interrupt_pending(),
-                    ) {
-                        RegisteredPark::Immediate(_) => {
-                            if world.is_frame_freezing() {
-                                return match exec.capture_frames(&base_code, frame_kind) {
-                                    Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                    Err(_) => ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                        Trap::OutOfFuel,
-                                    )),
-                                };
-                            }
-                            let slot = WaitSlot::new();
-                            slot.wake(WakeReason::NotEqual);
-                            return ResumedExecOutcome::FiberParked(FiberParkInfo {
-                                key,
-                                slot,
-                                deadline: None,
-                                ctx,
-                                reexec_on_wake: false,
-                            });
+                    match bridge.futex_wait_fiber(addr, expected, width64, timeout_ns, fuel) {
+                        FiberBridgeOutcome::Ready(status) => {
+                            exec.deliver_results(&[i64::from(status)]);
                         }
-                        RegisteredPark::Parked { slot, .. } => {
-                            return ResumedExecOutcome::FiberParked(FiberParkInfo {
-                                key,
-                                slot,
-                                deadline,
-                                ctx,
-                                reexec_on_wake: false,
-                            });
+                        FiberBridgeOutcome::Parked(info) => {
+                            return ResumedExecOutcome::FiberParked(info);
                         }
-                        RegisteredPark::Interrupted => {
-                            exec.deliver_results(&[i64::from(WAIT_OK)]);
+                        FiberBridgeOutcome::Retry => {}
+                        FiberBridgeOutcome::Freeze(_) => {
+                            return capture_or_trap(exec, &base_code, frame_kind);
                         }
-                        RegisteredPark::Paused => {
-                            if let Err(t) = bridge.wait_pause_gate(fuel) {
-                                return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
-                            }
-                        }
-                        RegisteredPark::Revoked => {
-                            return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                Trap::OutOfFuel,
-                            ));
+                        FiberBridgeOutcome::Trap(t) => {
+                            return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
                         }
                     }
                 } else {
                     match bridge.futex_wait(addr, expected, width64, timeout_ns, fuel) {
                         Ok(status) => exec.deliver_results(&[i64::from(status)]),
                         Err(BridgeErr::Freeze) => {
-                            return match exec.capture_frames(&base_code, frame_kind) {
-                                Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                Err(_) => ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                    Trap::OutOfFuel,
-                                )),
-                            };
+                            return capture_or_trap(exec, &base_code, frame_kind);
                         }
                         Err(BridgeErr::Trap(t)) => {
                             return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
@@ -4497,81 +5125,29 @@ fn run_cranelift_resumed_exec(
             },
             Step::ThreadJoin { handle } => {
                 if is_fiber {
-                    match world.lookup_thread_join(handle) {
-                        ThreadJoinLookup::FinishedThread(exit) => match exit {
-                            ContextExit::Returned(v) => {
-                                exec.deliver_results(&[0, v.first().copied().unwrap_or(0)]);
-                            }
-                            ContextExit::Trapped(t) => {
-                                world.ctl.end(ContextExit::Trapped(t));
-                                return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
-                            }
-                            _ => {
-                                return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                    Trap::ThreadFault,
-                                ));
-                            }
-                        },
-                        ThreadJoinLookup::FinishedChild(exit) => {
-                            let (status, val) = match exit {
-                                ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                                ContextExit::Trapped(t) => (t.code(), 0),
-                                ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                            };
+                    match bridge.thread_join_fiber(handle) {
+                        FiberBridgeOutcome::Ready((status, val)) => {
                             exec.deliver_results(&[status, val]);
                         }
-                        ThreadJoinLookup::Spent => {
-                            exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
-                        }
-                        ThreadJoinLookup::Fault => {
-                            return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                Trap::ThreadFault,
-                            ));
-                        }
-                        ThreadJoinLookup::Running(waitable, _) => {
-                            let key = WaitKey::Object(waitable);
-                            let (ctx, kind) = current_ctx_and_kind();
-                            let spec = WaiterSpec {
-                                domain: world.domain.id,
-                                ctx,
-                                kind,
-                                interruptible: true,
-                            };
+                        FiberBridgeOutcome::Parked(info) => {
                             exec.rewind_for_reexec();
-                            match world.waits.register_object_checked(
-                                key,
-                                spec,
-                                || !world.is_frame_freezing() && world.is_thread_running(handle),
-                                || false,
-                            ) {
-                                RegisteredPark::Parked { slot, .. } => {
-                                    return ResumedExecOutcome::FiberParked(FiberParkInfo {
-                                        key,
-                                        slot,
-                                        deadline: None,
-                                        ctx,
-                                        reexec_on_wake: true,
-                                    });
-                                }
-                                RegisteredPark::Revoked => {
-                                    return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                        Trap::OutOfFuel,
-                                    ));
-                                }
-                                _ => {}
-                            }
+                            return ResumedExecOutcome::FiberParked(info);
+                        }
+                        FiberBridgeOutcome::Retry => {
+                            exec.rewind_for_reexec();
+                        }
+                        FiberBridgeOutcome::Freeze(_) => {
+                            return capture_or_trap(exec, &base_code, frame_kind);
+                        }
+                        FiberBridgeOutcome::Trap(t) => {
+                            return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
                         }
                     }
                 } else {
                     match bridge.thread_join(handle, fuel) {
                         Ok((status, val)) => exec.deliver_results(&[status, val]),
                         Err(BridgeErr::Freeze) => {
-                            return match exec.capture_frames(&base_code, frame_kind) {
-                                Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                Err(_) => ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                    Trap::OutOfFuel,
-                                )),
-                            };
+                            return capture_or_trap(exec, &base_code, frame_kind);
                         }
                         Err(BridgeErr::Trap(t)) => {
                             return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
@@ -4587,12 +5163,7 @@ fn run_cranelift_resumed_exec(
                 match bridge.fiber_resume(handle, val, block, fuel, tls) {
                     Ok((status, rval)) => exec.deliver_results(&[i64::from(status), rval]),
                     Err(BridgeErr::Freeze) => {
-                        return match exec.capture_frames(&base_code, frame_kind) {
-                            Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                            Err(_) => {
-                                ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel))
-                            }
-                        };
+                        return capture_or_trap(exec, &base_code, frame_kind);
                     }
                     Err(BridgeErr::Trap(t)) => {
                         return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
@@ -4611,206 +5182,43 @@ fn run_cranelift_resumed_exec(
                 let mut res_buf = [0i64; 16];
                 let res_len = usize::from(nresults).min(res_buf.len());
                 if is_fiber {
-                    let (carrier_id, ctx, kind) = current_carrier_ctx_and_kind();
-                    let mem_ref: Option<&dyn GuestMem> = Some(&*kmem as &dyn GuestMem);
-                    let outcome = dispatch_cap_call(
-                        world,
-                        carrier_id,
-                        ctx,
-                        kind,
+                    match bridge.cap_call_fiber(
                         handle,
                         type_id,
                         op,
                         args,
                         nresults,
                         &mut res_buf[..res_len],
+                        exec.upcall_depth() as u32,
                         fuel,
                         tls,
-                        true,
-                        mem_ref,
-                    );
-                    match outcome {
-                        DispatchOutcome::Ready => {
+                    ) {
+                        FiberBridgeOutcome::Ready(()) => {
                             exec.deliver_results(&res_buf[..res_len]);
                             let pf = world.domain.poll_flags();
                             if !pf.is_empty() {
-                                match bridge.on_poll(pf.0, exec.upcall_depth() as u32, fuel) {
-                                    Ok(PollOutcome::Continue) => {}
-                                    Ok(PollOutcome::Freeze) => {
-                                        return match exec.capture_frames(&base_code, frame_kind) {
-                                            Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                            Err(_) => ResumedExecOutcome::Finished(
-                                                ContextExit::Trapped(Trap::OutOfFuel),
-                                            ),
-                                        };
-                                    }
-                                    Ok(PollOutcome::Upcall {
-                                        func_idx,
-                                        arg,
-                                        alt_data_sp,
-                                    }) => {
-                                        if let Err(t) = exec.inject_upcall(
-                                            &base_code,
-                                            func_idx,
-                                            arg,
-                                            alt_data_sp,
-                                            temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                                        ) {
-                                            return ResumedExecOutcome::Finished(
-                                                ContextExit::Trapped(t),
-                                            );
-                                        }
-                                    }
-                                    Err(t) => {
-                                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                            t,
-                                        ));
-                                    }
+                                if let Some(out) = handle_resumed_poll(
+                                    bridge, exec, &base_code, frame_kind, pf, fuel,
+                                ) {
+                                    return out;
                                 }
                             }
-                            continue;
                         }
-                        DispatchOutcome::Trap(t) => {
+                        FiberBridgeOutcome::Parked(info) => {
+                            exec.rewind_for_reexec();
+                            return ResumedExecOutcome::FiberParked(info);
+                        }
+                        FiberBridgeOutcome::Retry => {
+                            exec.rewind_for_reexec();
+                        }
+                        FiberBridgeOutcome::Freeze(completed_results) => {
+                            if let Some(vals) = completed_results {
+                                exec.deliver_results(&vals);
+                            }
+                            return capture_or_trap(exec, &base_code, frame_kind);
+                        }
+                        FiberBridgeOutcome::Trap(t) => {
                             return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
-                        }
-                        DispatchOutcome::Slow(slow) => match *slow {
-                            SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
-                                key,
-                                deadline: dl_ns,
-                                interruptible,
-                            })) => {
-                                let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
-                                let spec = WaiterSpec {
-                                    domain: world.domain.id,
-                                    ctx,
-                                    kind,
-                                    interruptible,
-                                };
-                                exec.rewind_for_reexec();
-                                match world.waits.register_object_checked(
-                                    key,
-                                    spec,
-                                    || !world.is_frame_freezing() && world.still_waiting(key),
-                                    || world.domain.is_interrupt_pending(),
-                                ) {
-                                    RegisteredPark::Parked { slot, .. } => {
-                                        return ResumedExecOutcome::FiberParked(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline,
-                                            ctx,
-                                            reexec_on_wake: true,
-                                        });
-                                    }
-                                    RegisteredPark::Immediate(_) => {
-                                        let slot = WaitSlot::new();
-                                        slot.wake(WakeReason::Ready);
-                                        return ResumedExecOutcome::FiberParked(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline: None,
-                                            ctx,
-                                            reexec_on_wake: true,
-                                        });
-                                    }
-                                    RegisteredPark::Revoked => {
-                                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                            Trap::OutOfFuel,
-                                        ));
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                            other => {
-                                match bridge.cap_call_slow(
-                                    Some(other),
-                                    carrier_id,
-                                    ctx,
-                                    kind,
-                                    handle,
-                                    type_id,
-                                    op,
-                                    args,
-                                    &mut res_buf[..res_len],
-                                    exec.upcall_depth() as u32,
-                                    fuel,
-                                    tls,
-                                ) {
-                                    Ok(BridgeCapOutcome::Ready) => {
-                                        exec.deliver_results(&res_buf[..res_len]);
-                                        let pf = world.domain.poll_flags();
-                                        if !pf.is_empty() {
-                                            match bridge.on_poll(
-                                                pf.0,
-                                                exec.upcall_depth() as u32,
-                                                fuel,
-                                            ) {
-                                                Ok(PollOutcome::Continue) => {}
-                                                Ok(PollOutcome::Freeze) => {
-                                                    return match exec
-                                                        .capture_frames(&base_code, frame_kind)
-                                                    {
-                                                        Ok(snap) => {
-                                                            ResumedExecOutcome::Frozen(snap)
-                                                        }
-                                                        Err(_) => ResumedExecOutcome::Finished(
-                                                            ContextExit::Trapped(Trap::OutOfFuel),
-                                                        ),
-                                                    };
-                                                }
-                                                Ok(PollOutcome::Upcall {
-                                                    func_idx,
-                                                    arg,
-                                                    alt_data_sp,
-                                                }) => {
-                                                    if let Err(t) = exec.inject_upcall(
-                                                        &base_code,
-                                                        func_idx,
-                                                        arg,
-                                                        alt_data_sp,
-                                                        temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                                                    ) {
-                                                        return ResumedExecOutcome::Finished(
-                                                            ContextExit::Trapped(t),
-                                                        );
-                                                    }
-                                                }
-                                                Err(t) => {
-                                                    return ResumedExecOutcome::Finished(
-                                                        ContextExit::Trapped(t),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Ok(BridgeCapOutcome::Freeze { completed_results }) => {
-                                        if let Some(vals) = completed_results {
-                                            exec.deliver_results(&vals);
-                                        }
-                                        return match exec.capture_frames(&base_code, frame_kind) {
-                                            Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                            Err(_) => ResumedExecOutcome::Finished(
-                                                ContextExit::Trapped(Trap::OutOfFuel),
-                                            ),
-                                        };
-                                    }
-                                    Err(t) => {
-                                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                            t,
-                                        ));
-                                    }
-                                    _ => {
-                                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                            Trap::FiberFault,
-                                        ));
-                                    }
-                                }
-                            }
-                        },
-                        DispatchOutcome::InvokeJitFast { .. } => {
-                            return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                Trap::CapFault,
-                            ));
                         }
                     }
                     continue;
@@ -4835,42 +5243,14 @@ fn run_cranelift_resumed_exec(
                         }
                         let pf = world.domain.poll_flags();
                         if !pf.is_empty() {
-                            match bridge.on_poll(pf.0, exec.upcall_depth() as u32, fuel) {
-                                Ok(PollOutcome::Continue) => {}
-                                Ok(PollOutcome::Freeze) => {
-                                    return match exec.capture_frames(&base_code, frame_kind) {
-                                        Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                                        Err(_) => ResumedExecOutcome::Finished(
-                                            ContextExit::Trapped(Trap::OutOfFuel),
-                                        ),
-                                    };
-                                }
-                                Ok(PollOutcome::Upcall {
-                                    func_idx,
-                                    arg,
-                                    alt_data_sp,
-                                }) => {
-                                    if let Err(t) = exec.inject_upcall(
-                                        &base_code,
-                                        func_idx,
-                                        arg,
-                                        alt_data_sp,
-                                        temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                                    ) {
-                                        return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                            t,
-                                        ));
-                                    }
-                                }
-                                Err(t) => {
-                                    return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
-                                }
+                            if let Some(out) =
+                                handle_resumed_poll(bridge, exec, &base_code, frame_kind, pf, fuel)
+                            {
+                                return out;
                             }
                         }
                     }
                     Ok(BridgeCapOutcome::InvokeUnit { got: unit_got, .. }) => {
-                        // Look up the unit via `handle` (or `args[0]`): delegate to `Jit.invoke`
-                        // directly via `CompiledKernelModule::run_entry_with_table`.
                         let Some(unit_compiled) = world.resolve_jit_code_unit(handle, args) else {
                             return ResumedExecOutcome::Finished(ContextExit::Trapped(
                                 Trap::CapFault,
@@ -4888,9 +5268,7 @@ fn run_cranelift_resumed_exec(
                             unit_got,
                             Arc::clone(&bridge_dyn),
                         ) {
-                            KernelRunOutcome::Returned(vals) => {
-                                exec.deliver_results(&vals);
-                            }
+                            KernelRunOutcome::Returned(vals) => exec.deliver_results(&vals),
                             KernelRunOutcome::Frozen(mut unit_captured) => {
                                 if let Some(first) = unit_captured.frames.first_mut() {
                                     first.invoke_flags |= 1;
@@ -4911,25 +5289,10 @@ fn run_cranelift_resumed_exec(
                                 };
                             }
                             KernelRunOutcome::Trapped(t) => {
-                                return ResumedExecOutcome::Finished(
-                                    world
-                                        .domain
-                                        .terminal_exit()
-                                        .unwrap_or(ContextExit::Trapped(t)),
-                                );
+                                return handle_resumed_native_trap_or_unwind(world, Some(t));
                             }
                             KernelRunOutcome::HostUnwind => {
-                                if let Some((ne, na)) = world
-                                    .pending_exec_entry
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .take()
-                                {
-                                    return ResumedExecOutcome::ExecCommitted(ne, na);
-                                }
-                                return ResumedExecOutcome::Finished(ContextExit::Trapped(
-                                    Trap::OutOfFuel,
-                                ));
+                                return handle_resumed_native_trap_or_unwind(world, None);
                             }
                         }
                     }
@@ -4969,28 +5332,10 @@ fn run_cranelift_resumed_exec(
                         if let Some(vals) = completed_results {
                             exec.deliver_results(&vals);
                         }
-                        return match exec.capture_frames(&base_code, frame_kind) {
-                            Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                            Err(_) => {
-                                ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel))
-                            }
-                        };
+                        return capture_or_trap(exec, &base_code, frame_kind);
                     }
                     Ok(BridgeCapOutcome::HostUnwind) => {
-                        if let Some((ne, na)) = world
-                            .pending_exec_entry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
-                            return ResumedExecOutcome::ExecCommitted(ne, na);
-                        }
-                        return ResumedExecOutcome::Finished(
-                            world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel)),
-                        );
+                        return handle_resumed_native_trap_or_unwind(world, None);
                     }
                     Ok(BridgeCapOutcome::Interrupted { upcall, restart }) => {
                         if restart {
@@ -5015,14 +5360,7 @@ fn run_cranelift_resumed_exec(
             }
             Step::PageFault { addr } => match bridge.demand_page_miss(addr, 1, 0) {
                 Ok(()) => {}
-                Err(BridgeErr::Freeze) => {
-                    return match exec.capture_frames(&base_code, frame_kind) {
-                        Ok(snap) => ResumedExecOutcome::Frozen(snap),
-                        Err(_) => {
-                            ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::OutOfFuel))
-                        }
-                    };
-                }
+                Err(BridgeErr::Freeze) => return capture_or_trap(exec, &base_code, frame_kind),
                 Err(BridgeErr::Trap(t)) => {
                     return ResumedExecOutcome::Finished(ContextExit::Trapped(t));
                 }
@@ -5031,14 +5369,28 @@ fn run_cranelift_resumed_exec(
                 return ResumedExecOutcome::Finished(ContextExit::Trapped(Trap::ThreadFault));
             }
             Step::TierUp { module, func, args } => {
-                // Immediate native Cranelift re-entry (`#3319`): `bc_step` already charged the
-                // callee's entry safepoint, so credit +1 fuel before entering compiled code
+                // Immediate native Cranelift re-entry (`#3319`, `#3346`): covers both scalar and
+                // `v128`-signature functions via `run_entry_raw_slots`. `bc_step` already charged
+                // the callee's entry safepoint, so credit +1 fuel before entering compiled code
                 // (Invariant #9) and preserve seamless double-freeze / fork / clone_caller!
                 if fuel.remaining != u64::MAX {
                     fuel.remaining = fuel.remaining.saturating_add(1);
                 }
+                let f_meta = &base_code.funcs[func as usize];
+                let param_types = base_code
+                    .func_reg_types
+                    .get(func as usize)
+                    .map(|rt| &rt[..(f_meta.num_params as usize).min(rt.len())])
+                    .unwrap_or(&[]);
+                if param_types
+                    .iter()
+                    .chain(f_meta.result_types.iter())
+                    .any(|&t| t == temen_ir::ValType::V128)
+                {
+                    CRANELIFT_V128_TIERUPS.fetch_add(1, Ordering::Relaxed);
+                }
                 let fn_table = world.kernel_fn_table();
-                let res = compiled.run_entry_with_table(
+                let res = compiled.run_entry_raw_slots(
                     func,
                     &args,
                     &kmem,
@@ -5050,8 +5402,8 @@ fn run_cranelift_resumed_exec(
                     Arc::clone(&bridge_dyn),
                 );
                 match res {
-                    KernelRunOutcome::Returned(vals) => {
-                        exec.deliver_results(&vals);
+                    KernelRunOutcome::Returned(raw_vals) => {
+                        exec.deliver_typed_results(&f_meta.result_types, &raw_vals);
                         exec.emitted_returned(module, func, 1);
                         if world.has_kernel_fn_table.load(Ordering::Acquire) {
                             if let Some((_, refreshed)) = world.thaw_bytecode_code_and_table() {
@@ -5097,28 +5449,10 @@ fn run_cranelift_resumed_exec(
                         }
                     }
                     KernelRunOutcome::Trapped(t) => {
-                        return ResumedExecOutcome::Finished(
-                            world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(t)),
-                        );
+                        return handle_resumed_native_trap_or_unwind(world, Some(t));
                     }
                     KernelRunOutcome::HostUnwind => {
-                        if let Some((ne, na)) = world
-                            .pending_exec_entry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
-                            return ResumedExecOutcome::ExecCommitted(ne, na);
-                        }
-                        return ResumedExecOutcome::Finished(
-                            world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel)),
-                        );
+                        return handle_resumed_native_trap_or_unwind(world, None);
                     }
                 }
             }

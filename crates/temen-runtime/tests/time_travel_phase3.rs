@@ -1809,3 +1809,428 @@ block 0 (a0: i64, a1: i64) {
     .expect("Cranelift thaw multithread+fiber");
     assert_eq!(resumed.exit, ContextExit::Returned(vec![184]));
 }
+
+#[test]
+fn cranelift_resumed_v128_tierup_and_nested_freeze_3346() {
+    // `#3346` part 1: thawed Cranelift frame calls a `v128`-signature function (taking mixed
+    // `(v128, i64, v128)` params and returning `(v128, i64)`). Must tier up directly into native
+    // Cranelift via `run_entry_raw_slots`, support a nested second freeze INSIDE the tiered-up
+    // `v128` callee, and thaw cleanly onto both Cranelift and Bytecode matching the oracle.
+    let (m, digest) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v0 = i64.const 5
+  ; Freeze #1 in func 0 before calling the v128 helper.
+  vc = call.cap 100 0 (i64) -> (i64) vh (v0)
+
+  ; Build a = [1, 2, 3, 4], b = [10, 20, 30, 40].
+  c1 = i32.const 1
+  c2 = i32.const 2
+  c3 = i32.const 3
+  c4 = i32.const 4
+  a0 = i32x4.splat c1
+  a1 = i32x4.replace_lane 1 a0 c2
+  a2 = i32x4.replace_lane 2 a1 c3
+  va = i32x4.replace_lane 3 a2 c4
+
+  d1 = i32.const 10
+  d2 = i32.const 20
+  d3 = i32.const 30
+  d4 = i32.const 40
+  b0 = i32x4.splat d1
+  b1 = i32x4.replace_lane 1 b0 d2
+  b2 = i32x4.replace_lane 2 b1 d3
+  vb = i32x4.replace_lane 3 b2 d4
+
+  ; Call v128-signature helper (triggers Step::TierUp -> run_entry_raw_slots on resumed Cranelift).
+  vsum, vtag = call 1 (va, vc, vb)
+
+  l0 = i32x4.extract_lane 0 vsum
+  l1 = i32x4.extract_lane 1 vsum
+  l2 = i32x4.extract_lane 2 vsum
+  l3 = i32x4.extract_lane 3 vsum
+  s01 = i32.add l0 l1
+  s23 = i32.add l2 l3
+  sall = i32.add s01 s23
+  s64 = i64.extend_i32_s sall
+  out = i64.add s64 vtag
+  return out
+}
+}
+func (v128, i64, v128) -> (v128, i64) {
+block 0 (va: v128, tag: i64, vb: v128) {
+  ; Freeze #2 inside the natively re-entered v128 callee while both v128 params are live!
+  vh = i32.const 1
+  vc2 = call.cap 100 0 (i64) -> (i64) vh (tag)
+  vsum = i32x4.add va vb
+  return vsum, vc2
+}
+}
+"#,
+    );
+
+    let clif = compile_cranelift(&m).expect("compile_cranelift");
+    let bc = compile_bytecode(&m).expect("compile_bytecode");
+
+    // Oracle: vc = 15, vc2 = 25, lanes = [11, 22, 33, 44] -> sum 110 + 25 = 135.
+    let oracle = run(
+        clif.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    );
+    assert_eq!(oracle.exit, ContextExit::Returned(vec![135]));
+
+    // 1. Freeze #1 in func 0.
+    let out1 = run(
+        clif.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(Some(0), false),
+            ..RunConfig::default()
+        },
+    );
+    let snap1 = out1.snapshot.expect("freeze #1 snapshot");
+
+    // 2. Thaw on Cranelift and trigger freeze #2 INSIDE the tiered-up native `v128` callee!
+    let v128_before = temen_runtime::cranelift_v128_tierups();
+    let out2 = thaw(
+        clif.clone(),
+        digest,
+        0,
+        &snap1,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(Some(0), false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw #1 -> v128 Step::TierUp -> freeze #2");
+    assert!(
+        temen_runtime::cranelift_v128_tierups() > v128_before,
+        "resumed Cranelift frame must tier up natively on v128-signature Call"
+    );
+    let snap2 = out2.snapshot.expect("freeze #2 inside v128 callee");
+    let art2 = decode_runtime_artifact(&snap2).expect("decode snap2");
+    assert!(art2.has_frames());
+
+    // 3. Thaw snap2 onto BOTH Cranelift and Bytecode -> exact oracle result 135!
+    let res_clif = thaw(
+        clif,
+        digest,
+        0,
+        &snap2,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw snap2 on Cranelift");
+    assert_eq!(res_clif.exit, ContextExit::Returned(vec![135]));
+
+    let res_bc = thaw(
+        bc,
+        digest,
+        0,
+        &snap2,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw snap2 on Bytecode");
+    assert_eq!(res_bc.exit, ContextExit::Returned(vec![135]));
+}
+
+#[test]
+fn cranelift_resumed_hot_loop_osr_and_double_freeze_3346() {
+    use temen_runtime::{DebugStop, RunMode, RuntimeDebugSession};
+
+    // `#3346` part 2:
+    // (A) Thawed Cranelift nested frame resumes inside a long call-free loop with an outer
+    //     capture + v128 loop accumulator -> lazily compiles and enters native OSR, returns
+    //     exact result to caller frame matching oracle.
+    // (B) Mid-OSR async freeze (`ctl.trigger_freeze()` while executing native OSR loop) remaps
+    //     the OSR `FrameSnap` back to the original function's `(block, inst, regs)` preserving
+    //     caller frames and outer captures, then resumes cleanly on both Cranelift and Bytecode!
+    let (m_det, digest_det) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  limit = i64.const 2000
+  scale = i64.const 3
+  outer_bias = i64.const 1000
+  r = call 1 (limit, scale)
+  tot = i64.add r outer_bias
+  return tot
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (limit: i64, scale: i64) {
+  vh = i32.const 1
+  ; Freeze inside func 1 BEFORE the call-free loop so func 1 resumes in hybrid mode!
+  vc = call.cap 100 0 (i64) -> (i64) vh (scale)
+  z = i64.const 0
+  one32 = i32.const 1
+  vone = i32x4.splat one32
+  vzero32 = i32.const 0
+  vzero = i32x4.splat vzero32
+  br 1 (z, z, vzero)
+}
+block 1 in 0 (i: i64, acc: i64, vacc: v128, lim = 0.limit) {
+  done = i64.ge_u i lim
+  br_if done 3 (acc, vacc) 2 ()
+}
+block 2 in 1 (ci = 1.i, cacc = 1.acc, cvacc = 1.vacc, cscale = 0.scale, cvone = 0.vone) {
+  prod = i64.mul ci cscale
+  acc2 = i64.add cacc prod
+  one64 = i64.const 1
+  i2 = i64.add ci one64
+  vacc2 = i32x4.add cvacc cvone
+  br 1 (i2, acc2, vacc2)
+}
+block 3 in 1 (final_acc: i64, final_v: v128, cvc = 0.vc) {
+  lane0 = i32x4.extract_lane 0 final_v
+  l64 = i64.extend_i32_s lane0
+  s1 = i64.add final_acc l64
+  s2 = i64.add s1 cvc
+  return s2
+}
+}
+"#,
+    );
+
+    let clif_det = compile_cranelift(&m_det).expect("compile_cranelift det");
+    let bc_det = compile_bytecode(&m_det).expect("compile_bytecode det");
+
+    let oracle_det = run(
+        clif_det.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    );
+    // sum(0..2000)*3 = 1999*1000*3 = 5_997_000; lane0 = 2000; vc = 13; outer_bias = 1000 => 6_000_013
+    assert_eq!(oracle_det.exit, ContextExit::Returned(vec![6_000_013]));
+
+    let out1 = run(
+        clif_det.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(Some(0), false),
+            ..RunConfig::default()
+        },
+    );
+    let snap1 = out1.snapshot.expect("freeze before hot loop");
+
+    let osr_before = temen_runtime::cranelift_osr_compiles();
+    let thawed_det = thaw(
+        clif_det,
+        digest_det,
+        0,
+        &snap1,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw + OSR hot loop");
+    assert_eq!(thawed_det.exit, ContextExit::Returned(vec![6_000_013]));
+    assert!(
+        temen_runtime::cranelift_osr_compiles() > osr_before,
+        "resumed hot call-free loop must trigger lazy Cranelift OSR compilation"
+    );
+
+    // Cross-engine sanity: Bytecode thaw produces identical result.
+    let bc_thawed = thaw(
+        bc_det,
+        digest_det,
+        0,
+        &snap1,
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(None, false),
+            ..RunConfig::default()
+        },
+    )
+    .expect("bytecode thaw");
+    assert_eq!(bc_thawed.exit, ContextExit::Returned(vec![6_000_013]));
+
+    // (B) Deterministic double-freeze mid-OSR: loop spins until `mem[16384] != 0`, so the
+    //     watcher triggers `ctl.trigger_freeze()` only after OSR has compiled and entered!
+    let (m_spin, digest_spin) = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  outer_k = i64.const 77
+  r = call 1 ()
+  tot = i64.add r outer_k
+  return tot
+}
+}
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v0 = i64.const 0
+  ; Freeze #1 before entering the OSR loop.
+  _vc = call.cap 100 0 (i64) -> (i64) vh (v0)
+  p_stop = i64.const 16384
+  z = i64.const 0
+  br 1 (z, z)
+}
+block 1 in 0 (i: i64, acc: i64, cp_stop = 0.p_stop) {
+  flag = i32.atomic.load cp_stop
+  z32 = i32.const 0
+  stop = i32.ne flag z32
+  br_if stop 3 (i, acc) 2 ()
+}
+block 2 in 1 (ci = 1.i, cacc = 1.acc) {
+  one = i64.const 1
+  i2 = i64.add ci one
+  acc2 = i64.add cacc one
+  br 1 (i2, acc2)
+}
+block 3 in 1 (i_end: i64, acc_end: i64) {
+  ; Return `i_end + acc_end` (must equal `2 * i_end` if registers stayed consistent across freeze).
+  s = i64.add i_end acc_end
+  return s
+}
+}
+"#,
+    );
+
+    let clif_spin = compile_cranelift(&m_spin).expect("compile_cranelift spin");
+    let bc_spin = compile_bytecode(&m_spin).expect("compile_bytecode spin");
+
+    let spin_out1 = run(
+        clif_spin.clone(),
+        0,
+        &[],
+        RunConfig {
+            caps: FreezeOnNthCallCap::new(Some(0), false),
+            ..RunConfig::default()
+        },
+    );
+    let spin_snap1 = spin_out1.snapshot.expect("spin freeze #1");
+
+    // Capture `DomainControl` on thaw and trigger freeze #2 once OSR has compiled and entered.
+    struct CaptureCtlCap {
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+    }
+    impl CapHandler for CaptureCtlCap {
+        fn bind_control(&self, _domain: DomainId, ctl: DomainControl) {
+            *self.ctl.lock().unwrap() = Some(ctl);
+        }
+        fn call(
+            &self,
+            _d: DomainId,
+            _c: ContextId,
+            _h: i32,
+            _t: u32,
+            _o: u32,
+            _a: &[i64],
+            _m: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Ready(vec![0])
+        }
+    }
+
+    let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+    let osr_before_spin = temen_runtime::cranelift_osr_compiles();
+    let ctl_watcher = Arc::clone(&ctl_slot);
+    let watcher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while temen_runtime::cranelift_osr_compiles() == osr_before_spin {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for OSR compile"
+            );
+            std::thread::yield_now();
+        }
+        // Let the native OSR loop run past the prologue before triggering freeze #2.
+        std::thread::sleep(Duration::from_millis(5));
+        loop {
+            if let Some(ctl) = ctl_watcher.lock().unwrap().clone() {
+                ctl.trigger_freeze();
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for DomainControl"
+            );
+            std::thread::yield_now();
+        }
+    });
+
+    let spin_out2 = thaw(
+        clif_spin.clone(),
+        digest_spin,
+        0,
+        &spin_snap1,
+        RunConfig {
+            mode: RunMode::Parallel,
+            caps: Arc::new(CaptureCtlCap {
+                ctl: Arc::clone(&ctl_slot),
+            }),
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw spin -> OSR -> freeze #2");
+    watcher.join().expect("watcher join");
+
+    let spin_snap2 = spin_out2
+        .snapshot
+        .expect("mid-OSR freeze #2 must produce canonical snapshot");
+    let spin_art2 = decode_runtime_artifact(&spin_snap2).expect("decode mid-OSR snap2");
+    assert!(spin_art2.has_frames());
+    assert_eq!(
+        spin_art2.context_frames[0].frames.len(),
+        2,
+        "mid-OSR freeze must preserve caller + remapped callee frame"
+    );
+
+    // Flip `mem[16384] = 1` via `RuntimeDebugSession` so the loop exits immediately on resume,
+    // re-freeze into `spin_snap3`, and verify BOTH Cranelift and Bytecode return identical values!
+    let mut dbg = RuntimeDebugSession::from_artifact_bytes(
+        bc_spin.clone(),
+        &[digest_spin],
+        0,
+        &[],
+        &spin_snap2,
+        RunConfig::default(),
+    )
+    .expect("attach debugger to mid-OSR snap2");
+    assert_eq!(dbg.seek(0), DebugStop::Step);
+    dbg.write_window(16384, &1i32.to_le_bytes())
+        .expect("write stop flag");
+    let spin_snap3 = dbg.freeze_artifact().expect("freeze snap3");
+
+    let fin_clif = thaw(clif_spin, digest_spin, 0, &spin_snap3, RunConfig::default())
+        .expect("resume mid-OSR snap3 on Cranelift");
+    let fin_bc = thaw(bc_spin, digest_spin, 0, &spin_snap3, RunConfig::default())
+        .expect("resume mid-OSR snap3 on Bytecode");
+
+    assert_eq!(fin_clif.exit, fin_bc.exit);
+    match fin_clif.exit {
+        ContextExit::Returned(vals) => {
+            assert_eq!(vals.len(), 1);
+            let total = vals[0];
+            // `total = 77 + 2 * i_end` with `i_end >= 512` (2 quantums before OSR + OSR iters).
+            assert!(
+                total >= 77 + 2 * 512 && (total - 77) % 2 == 0,
+                "unexpected mid-OSR resumed result: {total}"
+            );
+        }
+        other => panic!("expected Returned after mid-OSR resume, got {other:?}"),
+    }
+}
