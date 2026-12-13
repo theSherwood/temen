@@ -2503,8 +2503,9 @@ fn coop_pump_freeze_preempts_infinite_loop_and_declines_tierup_3343() {
     // Without `#3343`'s freeze/durability tier-up guards, a `CoopPump` with `TierUpConfig` would
     // hand `func 1` (or the whole leaf) off to wasm-JIT where `PollFlags::FREEZE` cannot preempt
     // mid-loop.
+    // Omit `memory` (unused by this loop) so `tierup_extent` returns `Some(0)` on every OS,
+    // including Windows where `Region::new` uses non-`one_span` `Sparse` backing.
     let src = r#"
-memory 16
 func () -> (i64) {
 block 0 () {
   r = call 1 ()
@@ -2559,7 +2560,7 @@ block 1 (i: i64) {
         _ => panic!("durable CoopPump must pause on Bytecode without TierUp"),
     }
     dur_pump.domain_ctl().trigger_freeze();
-    match dur_pump.pump() {
+    match dur_pump.pump_for(64) {
         PumpStep::Done(out) => {
             let snap = out
                 .snapshot
@@ -2572,14 +2573,14 @@ block 1 (i: i64) {
     }
 
     // Part B: Even on a non-`durable_run` domain with `leaf` + `root` tier-up armed, calling
-    // `domain_ctl().trigger_freeze()` before `pump()` must decline `pending_leaf` and `Step::TierUp`
-    // fail-closed and capture canonical `FrameSnap` immediately!
+    // `domain_ctl().trigger_freeze()` before `pump_for` must decline `pending_leaf` and
+    // `Step::TierUp` fail-closed and capture canonical `FrameSnap` immediately!
     let mut host_cfg = RunConfig::default();
     host_cfg.limits.fuel = u64::MAX;
     let mut host_pump =
         CoopPump::new_with_tierup(eng.clone(), 0, &[], host_cfg, make_tierup()).expect("open host");
     host_pump.domain_ctl().trigger_freeze();
-    match host_pump.pump() {
+    match host_pump.pump_for(64) {
         PumpStep::Done(out) => {
             let snap = out
                 .snapshot
@@ -2603,7 +2604,7 @@ block 1 (i: i64) {
     normal_cfg.limits.fuel = u64::MAX;
     let mut normal_pump =
         CoopPump::new_with_tierup(eng, 0, &[], normal_cfg, make_tierup()).expect("open normal");
-    match normal_pump.pump() {
+    match normal_pump.pump_for(64) {
         PumpStep::TierUp { .. } => {}
         _ => panic!("non-durable_run FreezeAuthority domain must preserve wasm-JIT TierUp"),
     }
