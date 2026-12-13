@@ -5007,6 +5007,10 @@ pub(crate) struct CarrierTask {
     /// Context slot inside a foreign window header (`0` for root/single-context, `1..n` for
     /// spawned child threads, `#2443`).
     foreign_ctx_slot: u32,
+    /// Owning RAII guard for `foreign_ctx_slot` on a spawned parallel child thread (`#3352`).
+    /// Dropped strictly before `finish_thread` publishes `rec.exit` so a joiner waking from
+    /// `thread.join` can immediately re-acquire the released slot.
+    foreign_ctx_guard: Option<ForeignContextGuard>,
 }
 
 impl CarrierTask {
@@ -5023,6 +5027,7 @@ impl CarrierTask {
             tls: 0,
             thread_slot: None,
             foreign_ctx_slot: 0,
+            foreign_ctx_guard: None,
         }
     }
 
@@ -5045,6 +5050,7 @@ impl CarrierTask {
             tls,
             thread_slot: Some(slot),
             foreign_ctx_slot: 0,
+            foreign_ctx_guard: None,
         }
     }
 
@@ -5066,6 +5072,7 @@ impl CarrierTask {
             tls: self.tls,
             thread_slot: self.thread_slot,
             foreign_ctx_slot: self.foreign_ctx_slot,
+            foreign_ctx_guard: None,
         }
     }
 
@@ -6427,6 +6434,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                         }
                     }
                     let Some(os_guard) = world.try_begin_os_spawn() else {
+                        drop(foreign_ctx_guard);
                         let exit = world
                             .domain
                             .terminal_exit()
@@ -6441,10 +6449,10 @@ fn step_carrier_once_inner<O: StepObserver>(
                         }),
                         move || {
                             let _carrier = carrier_guard;
-                            let _ctx_slot = foreign_ctx_guard;
                             let mut child_task =
                                 CarrierTask::new_thread(ctx, slot, child_exec, dense_tls);
                             child_task.foreign_ctx_slot = foreign_ctx_slot;
+                            child_task.foreign_ctx_guard = foreign_ctx_guard;
                             drive_parallel_task_with_leaf(
                                 &w,
                                 cid,
@@ -7957,6 +7965,7 @@ pub(crate) fn run_parallel_bounce(
         tls: *tls,
         thread_slot: thread_slot.map(|s| s as u16),
         foreign_ctx_slot: context_slot,
+        foreign_ctx_guard: None,
     };
     let start_epoch = world.image_epoch();
     let exit = drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None);
@@ -8020,6 +8029,7 @@ fn drive_parallel_task_keep_lane(
                 let nres = world.active_result_types().len();
                 let exit = ContextExit::Returned(vec![0; nres]);
                 if let Some(slot) = task.thread_slot {
+                    drop(task.foreign_ctx_guard.take());
                     world.finish_thread(task.ctx, slot, exit.clone());
                 }
                 return (exit, task.tls, None);
@@ -8029,6 +8039,7 @@ fn drive_parallel_task_keep_lane(
                 .terminal_exit()
                 .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
             if let Some(slot) = task.thread_slot {
+                drop(task.foreign_ctx_guard.take());
                 world.finish_thread(task.ctx, slot, exit.clone());
             }
             return (exit, task.tls, None);
@@ -8056,13 +8067,15 @@ fn drive_parallel_task_keep_lane(
     );
     world.refund_fuel(&mut fuel);
     if let Some(slot) = task.thread_slot {
-        // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a
-        // joiner waking from `thread.join` can immediately re-spawn under an exact lane ceiling
-        // (#3214). Call unconditionally: `finish_thread` itself distinguishes an unwound thread
-        // (`has_unwound_thread(ctx)` -> preserve `durable_threads`, mark `unwound`) from a thread
-        // that returned right before freeze fired (publish `rec.exit` so snapshot sees it completed
-        // rather than a live thread missing `context_frames`).
+        // Release the D66 lane and any foreign context slot *before* `finish_thread` publishes
+        // `rec.exit = Some(...)` so a joiner waking from `thread.join` can immediately re-spawn
+        // under an exact lane/context-slot ceiling (#3214, #3352). Call unconditionally:
+        // `finish_thread` itself distinguishes an unwound thread (`has_unwound_thread(ctx)` ->
+        // preserve `durable_threads`, mark `unwound`) from a thread that returned right before
+        // freeze fired (publish `rec.exit` so snapshot sees it completed rather than a live thread
+        // missing `context_frames`).
         drop(lane_guard.take());
+        drop(task.foreign_ctx_guard.take());
         world.finish_thread(task.ctx, slot, exit.clone());
     }
     (exit, task.tls, lane_guard)
@@ -13232,6 +13245,7 @@ impl CoopPump {
             tls,
             thread_slot,
             foreign_ctx_slot: 0,
+            foreign_ctx_guard: None,
         };
         let carrier_id = CarrierId(0);
         let outcome = loop {
