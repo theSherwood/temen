@@ -1,26 +1,16 @@
-//! **`step_back` served by the undo journal** (#1556), against the replay path as the oracle.
+//! **Dirty-aware checkpoint restores, single-seek source-line `stepBack`, and cross-thread
+//! `thread.spawn` rewind parity** (`#3337`, `#3338`).
 //!
-//! Reverse debugging used to be one mechanism: rebuild the run and re-drive it to the target, bounded
-//! by the checkpoint ladder. The journal adds a second, cheaper one for targets whose history it
-//! holds — put the window back from its pre-images and the continuation back from the nearest segment
-//! boundary, in place, without rebuilding anything.
-//!
-//! Two things have to be true for that to be worth having, and they are separate claims:
-//!
-//! 1. **It agrees with replay.** `dap_checkpoints.rs` is the warm≡cold oracle for the whole backend
-//!    and already covers this — it passes with undo serving `step_back`. What it cannot see is *which*
-//!    path served each step.
-//! 2. **It is actually used.** A fallback that silently never fires looks exactly like one that always
-//!    does. `backward_counts()` distinguishes them, and these tests assert on it — the same lesson as
-//!    a fuzz target that never reaches the code it guards.
+//! With the legacy `UndoJournal` retired (`#3337`), time-travel reverse stepping runs over a single
+//! unified mechanism: `CheckpointLadder<Checkpoint>` + dirty-aware `PageImage` restore
+//! (`O(|dirty|)` pages rather than full-window scans) + single-seek `step_back_source_line` over
+//! `StoppableTurn` history.
 
 use temen_dap::{BytecodeBackend, Debuggee, Value};
 use temen_text::parse_module;
 
 /// A counter loop that stores its running sum to the window each iteration, so a faithful backward
-/// step has to put back both the call stack and the window bytes. (Same shape as
-/// `dap_checkpoints.rs::LOOP_WITH_MEM`, deliberately — it is the fixture the replay oracle is pinned
-/// on, so using it keeps the two comparable.)
+/// step has to put back both the call stack and the window bytes.
 const LOOP_WITH_MEM: &str = "\
 memory 16
 func (i32) -> (i32) {
@@ -45,150 +35,180 @@ block 3 (v6: i32, v7: i32) {
   }
 }";
 
-fn backend(arg: i32) -> BytecodeBackend {
-    let m = parse_module(LOOP_WITH_MEM).expect("parses");
-    BytecodeBackend::new(
-        m,
-        0,
-        &[Value::I32(arg)],
-        u64::MAX,
-        false,
-        Vec::new(),
-        false,
-        None,
-        None,
-    )
-    .expect("the bytecode engine accepts the single-vCPU loop")
+/// Multi-line program with `-g` source mapping where each source line spans multiple IR ops.
+const MULTI_OP_LINES: &str = r#"
+memory 16
+func () -> (i32) {
+block 0 () {
+  v0 = i32.const 10
+  v1 = i32.const 20
+  v2 = i32.add v0 v1
+  v3 = i32.const 30
+  v4 = i32.add v2 v3
+  v5 = i64.const 16384
+  i32.store v5 v4
+  v6 = i32.const 1
+  v7 = i32.add v4 v6
+  return v7
+  }
 }
 
-/// What a backward step lands on, in full: turn, logical clock, and the window word the loop writes.
+debug.file 0 "/work/lines.c"
+debug.fname 0 "main"
+debug.loc 0 0 0 0 1 1
+debug.loc 0 0 1 0 1 1
+debug.loc 0 0 2 0 1 1
+debug.loc 0 0 3 0 2 1
+debug.loc 0 0 4 0 2 1
+debug.loc 0 0 5 0 2 1
+debug.loc 0 0 6 0 3 1
+debug.loc 0 0 7 0 3 1
+debug.loc 0 0 8 0 3 1
+"#;
+
+/// Multithreaded program (`thread.spawn` + `thread.join`) mutating shared window cells across two
+/// threads (`#3338` regression pin).
+const THREAD_SPAWN_MEM: &str = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vsp = i64.const 0
+  va = i64.const 100
+  vt = thread.spawn 1 vsp va
+  vaddr = i64.const 16384
+  v1 = i64.const 1
+  v_a = i64.atomic.rmw.add vaddr v1
+  v2 = i64.const 2
+  v_b = i64.atomic.rmw.add vaddr v2
+  v3 = i64.const 3
+  v_c = i64.atomic.rmw.add vaddr v3
+  vj_st, vj = thread.join vt
+  vsum = i64.load vaddr
+  vtot = i64.add vsum vj
+  return vtot
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, arg: i64) {
+  vaddr = i64.const 16384
+  v10 = i64.const 10
+  v_x = i64.atomic.rmw.add vaddr v10
+  v20 = i64.const 20
+  v_y = i64.atomic.rmw.add vaddr v20
+  vout = i64.add arg v20
+  return vout
+  }
+}
+"#;
+
+fn backend(src: &str, args: &[Value]) -> BytecodeBackend {
+    let m = parse_module(src).expect("parses");
+    BytecodeBackend::new(m, 0, args, u64::MAX, false, Vec::new(), false, None, None)
+        .expect("bytecode backend")
+}
+
 fn observe(b: &mut BytecodeBackend) -> (u64, u64, Vec<u8>) {
     (
         b.turn(),
         b.clock(),
-        b.read_window(16384, 4).unwrap_or_default(),
+        b.read_window(16384, 8).unwrap_or_default(),
     )
 }
 
-/// **The wiring is live.** Stepping back repeatedly from deep in a run is served by undo, not by the
-/// replay fallback — and the sequence of positions is the same one replay produces.
+/// Consecutive `step_back()` calls hit the dirty-aware `PageImage::restore_bytecode_mem_tracked`
+/// fast path (`O(|dirty|)` pages) and match a cold from-0 oracle byte-for-byte.
 #[test]
-fn step_back_is_served_by_undo_and_agrees_with_replay() {
-    // Undo path: one backend, stepped forward then walked back.
-    let mut hot = backend(400);
+fn step_back_uses_dirty_fast_restore_and_agrees_with_cold_oracle() {
+    let mut hot = backend(LOOP_WITH_MEM, &[Value::I32(400)]);
     for _ in 0..3000 {
         hot.step();
     }
-    let start = hot.turn();
-    let mut undone = Vec::new();
+    let mut walked = Vec::new();
     for _ in 0..40 {
         hot.step_back();
-        undone.push(observe(&mut hot));
+        walked.push(observe(&mut hot));
     }
-    let (undo_steps, replay_steps) = hot.backward_counts();
+    let (fast_restores, full_restores) = hot.rewind_restore_counts();
+    assert!(
+        fast_restores >= 39,
+        "consecutive rewinds to the same checkpoint must hit dirty-aware fast path \
+         (fast={fast_restores}, full={full_restores})"
+    );
 
-    // Replay path: the same walk on a backend with the journal off, so every step is a `seek`.
-    let mut cold = backend(400);
-    cold.set_journaling(false);
-    for _ in 0..3000 {
-        cold.step();
+    for (turn, clock, mem) in walked {
+        let mut cold = backend(LOOP_WITH_MEM, &[Value::I32(400)]);
+        cold.seek(turn);
+        assert_eq!(observe(&mut cold), (turn, clock, mem));
     }
-    assert_eq!(cold.turn(), start, "both runs start from the same turn");
-    let mut replayed = Vec::new();
-    for _ in 0..40 {
-        cold.step_back();
-        replayed.push(observe(&mut cold));
-    }
-
-    assert_eq!(
-        undone, replayed,
-        "an undo-served step_back must land exactly where the replay path lands"
-    );
-    assert_eq!(
-        undo_steps, 40,
-        "every backward step should have been served by the journal, not by replay \
-         (undo {undo_steps}, replay {replay_steps})"
-    );
-    assert_eq!(
-        cold.backward_counts(),
-        (0, 40),
-        "the control used replay only"
-    );
 }
 
-/// **It declines rather than lying.** With the journal disarmed the backend still steps back — through
-/// the replay path — so the fallback is a real path and not a hypothetical one.
+/// Source-line `step_back_source_line` computes the target turn from `StoppableTurn` history in
+/// memory and executes **one** checkpoint-ladder rewind (not one rewind per IR op on the line).
 #[test]
-fn a_disarmed_journal_falls_back_to_replay() {
-    let mut b = backend(200);
-    b.set_journaling(false);
-    for _ in 0..500 {
+fn step_back_source_line_uses_single_rewind_per_line() {
+    let mut b = backend(MULTI_OP_LINES, &[]);
+    // Advance onto line 3 (inst 6..8).
+    for _ in 0..7 {
         b.step();
     }
-    let before = observe(&mut b);
-    b.step_back();
-    let after = observe(&mut b);
+    assert_eq!(b.rewind_restore_counts(), (0, 0));
 
-    assert_ne!(before.0, after.0, "the step went somewhere");
+    // One source-line step back from line 3 -> first op of line 2 (inst 3) in ONE rewind!
+    b.step_back_source_line(false);
+    let (fast1, full1) = b.rewind_restore_counts();
     assert_eq!(
-        b.backward_counts(),
-        (0, 1),
-        "with no journal every backward step is a replay"
+        fast1 + full1,
+        1,
+        "stepping back a 3-op source line must perform exactly 1 rewind, got fast={fast1} full={full1}"
     );
+    assert_eq!(b.frame_pcs()[0].inst, 3, "lands on first op of line 2");
+
+    // Second source-line step back from line 2 -> first op of line 1 (inst 0) in ONE more rewind!
+    b.step_back_source_line(false);
+    let (fast2, full2) = b.rewind_restore_counts();
+    assert_eq!(
+        fast2 + full2,
+        2,
+        "second source-line step back must add exactly 1 rewind, got fast={fast2} full={full2}"
+    );
+    assert_eq!(b.frame_pcs()[0].inst, 0, "lands on first op of line 1");
 }
 
-/// **A backward walk past the journal's reach falls through mid-sequence**, and the two paths still
-/// agree across the seam.
-///
-/// The budget drops the **oldest** history, so a walk has to be long enough to reach past what
-/// remains before any target falls through — a short walk back from the end stays inside the retained
-/// tail and is served entirely by undo. (That is worth stating because it is the first thing this test
-/// got wrong: 60 steps back from turn 3000 under a 512-byte budget were all undo, and the seam this
-/// test exists for was never exercised.)
+/// Regression pin (`#3338`): stepping backward across `thread.spawn` and interleaved worker writes
+/// via `BytecodeBackend` reproduces the exact turn, clock, and shared-window state of a cold
+/// from-0 replay at every step.
 #[test]
-fn a_bounded_journal_hands_the_far_targets_back_to_replay() {
-    let mut b = backend(400);
-    b.set_journal_policy(temen_dap::JournalPolicy {
-        byte_budget: 512, // ~128 of this loop's 4-byte stores
-        ..Default::default()
-    });
-    for _ in 0..3000 {
-        b.step();
-    }
-    // Far enough to walk off the end of what a 512-byte budget retains: an iteration is 9 steps
-    // (seven instructions and two branches, #1713), so 1500 steps reach ~166 stores back, past ~128.
-    const BACK: usize = 1500;
-    let mut seen = Vec::new();
-    for _ in 0..BACK {
-        b.step_back();
-        seen.push(observe(&mut b));
-    }
-    let (undo_steps, replay_steps) = b.backward_counts();
-    assert_eq!(undo_steps + replay_steps, BACK);
-    assert!(
-        undo_steps > 0,
-        "the retained tail should still be served by undo (undo {undo_steps}, replay {replay_steps})"
-    );
-    assert!(
-        replay_steps > 0,
-        "a budget this small must push some targets onto the replay path \
-         (undo {undo_steps}, replay {replay_steps})"
+fn step_back_across_thread_spawn_matches_cold_oracle() {
+    let mut warm = backend(THREAD_SPAWN_MEM, &[]);
+    let final_stop = warm.run_until_stop();
+    assert_eq!(
+        final_stop,
+        temen_dap::Stop::Finished(Ok(vec![Value::I64(1 + 2 + 3 + 10 + 20 + 120)]))
     );
 
-    // And the walk is still correct across the seam — same oracle as the first test.
-    let mut cold = backend(400);
-    cold.set_journaling(false);
-    for _ in 0..3000 {
-        cold.step();
+    let end_turn = warm.turn();
+    assert!(end_turn >= 10, "threaded program ran multiple turns");
+
+    // Walk backward all the way across `thread.join`, worker ops, and `thread.spawn` to turn 0.
+    for _ in 0..end_turn {
+        warm.step_back();
+        let obs = observe(&mut warm);
+        let mut cold = backend(THREAD_SPAWN_MEM, &[]);
+        cold.seek(obs.0);
+        assert_eq!(
+            obs,
+            observe(&mut cold),
+            "step_back across thread.spawn drifted at turn {}",
+            obs.0
+        );
+        if obs.0 == 0 {
+            break;
+        }
     }
-    let replayed: Vec<_> = (0..BACK)
-        .map(|_| {
-            cold.step_back();
-            observe(&mut cold)
-        })
-        .collect();
+    assert_eq!(warm.turn(), 0);
+    // Re-running to completion after rewinding across `thread.spawn` reproduces the exact return.
     assert_eq!(
-        seen, replayed,
-        "mixing undo and replay across one walk must not change where it lands"
+        warm.run_until_stop(),
+        temen_dap::Stop::Finished(Ok(vec![Value::I64(1 + 2 + 3 + 10 + 20 + 120)]))
     );
 }

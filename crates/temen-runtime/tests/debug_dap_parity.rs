@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use temen_ir::{DebugInfo, FuncName, Loc, VarInfo, VarLoc};
 use temen_kernel::{ContextExit, Trap};
 use temen_runtime::debug::{
-    func_name, BlockedOn, IrPc, JournalPolicy, MemEvent, SchedTraceEvent, ValueSite, VarValue,
+    func_name, BlockedOn, IrPc, MemEvent, SchedTraceEvent, ValueSite, VarValue,
 };
 use temen_runtime::{
     compile_bytecode, CapRouter, DebugStop, DeclaredCapHub, GrantKind, InitialGrant, RunConfig,
@@ -583,7 +583,7 @@ block 0 () {
 }
 
 #[test]
-fn dap_undo_journal_parity_and_budget_eviction_fallback() {
+fn dap_dirty_fast_restore_parity_and_checkpoint_budget_eviction() {
     // Tight loop writing 8 bytes per iteration into `[32768, 33568)`.
     let m = parse(
         r#"
@@ -594,7 +594,7 @@ block 0 () {
   br 1(i0)
 }
 block 1 (i: i64) {
-  lim = i64.const 80
+  lim = i64.const 250
   c = i64.lt_s i lim
   br_if c 2(i) 3(i)
 }
@@ -621,60 +621,48 @@ block 3 (n: i64) {
         RuntimeDebugSession::new(eng, 0, &[], RunConfig::default()).expect("sess")
     };
 
-    // Session A: armed UndoJournal (default policy).
-    let mut fast = make();
-    // Session B: cold checkpoint-replay oracle (journal disarmed).
-    let mut cold = make();
-    cold.set_journal_armed(false);
+    // Session A: runs past CHECKPOINT_STRIDE (1024), then steps back repeatedly on the dirty-aware
+    // O(|dirty|) PageImage restore path.
+    let mut warm = make();
+    assert_eq!(warm.run_until_turn(1500), DebugStop::Step);
+    assert!(warm.checkpoint_count() >= 2);
 
-    // Advance both 500 turns.
-    assert_eq!(fast.run_until_turn(500), DebugStop::Step);
-    assert_eq!(cold.run_until_turn(500), DebugStop::Step);
-
-    // Walk backward 40 turns on both and assert exact PC + memory parity at every step!
     for _ in 0..40 {
-        assert!(fast.can_undo_to(fast.turn() - 1));
-        assert_eq!(fast.step_back(), DebugStop::Step);
-        assert_eq!(cold.step_back(), DebugStop::Step);
-        assert_eq!(fast.turn(), cold.turn());
-        assert_eq!(fast.current_ir_pc(), cold.current_ir_pc());
+        assert_eq!(warm.step_back(), DebugStop::Step);
+        let t = warm.turn();
+        let mut oracle = make();
+        assert_eq!(oracle.run_until_turn(t), DebugStop::Step);
+        assert_eq!(warm.current_ir_pc(), oracle.current_ir_pc());
         assert_eq!(
-            fast.read_window(32768, 640).unwrap(),
-            cold.read_window(32768, 640).unwrap()
+            warm.read_window(32768, 2000).unwrap(),
+            oracle.read_window(32768, 2000).unwrap(),
+            "dirty-aware restore drifted from cold oracle at turn {t}"
         );
     }
-    assert_eq!(fast.backward_counts(), (40, 0));
-    assert_eq!(cold.backward_counts(), (0, 40));
-
-    // Session C: tight byte_budget forces eviction -> serves recent steps via UndoJournal and
-    // older steps transparently via checkpoint-ladder replay, matching cold oracle byte-for-byte.
-    let mut tight = make();
-    tight.set_journal_policy(JournalPolicy {
-        byte_budget: 64,
-        segment_stride: 16,
-    });
-    let mut oracle = make();
-    oracle.set_journal_armed(false);
-
-    assert_eq!(tight.run_until_turn(500), DebugStop::Step);
-    assert_eq!(oracle.run_until_turn(500), DebugStop::Step);
-
-    for _ in 0..120 {
-        assert_eq!(tight.step_back(), DebugStop::Step);
-        assert_eq!(oracle.step_back(), DebugStop::Step);
-        assert_eq!(tight.turn(), oracle.turn());
-        assert_eq!(tight.current_ir_pc(), oracle.current_ir_pc());
-        assert_eq!(
-            tight.read_window(32768, 640).unwrap(),
-            oracle.read_window(32768, 640).unwrap()
-        );
-    }
-    let (undo_n, replay_n) = tight.backward_counts();
+    let (fast_restores, full_restores) = warm.rewind_restore_counts();
     assert!(
-        undo_n > 0 && replay_n > 0,
-        "tight budget must exercise both undo ({undo_n}) and replay fallback ({replay_n})"
+        fast_restores >= 39,
+        "consecutive rewinds to the same checkpoint must hit dirty-aware fast path \
+         (fast={fast_restores}, full={full_restores})"
     );
-    assert_eq!(undo_n + replay_n, 120);
+
+    // Session B: tight checkpoint budget forces furthest-rung eviction (pinning checkpoint 0),
+    // yet rewinding across evicted rungs still matches the cold oracle byte-for-byte.
+    let mut tight = make();
+    tight.set_checkpoint_budget(1);
+    assert_eq!(tight.run_until_turn(2200), DebugStop::Step);
+    assert_eq!(
+        tight.checkpoint_count(),
+        1,
+        "1-byte budget must keep only pinned checkpoint 0"
+    );
+    assert_eq!(tight.seek(1337), DebugStop::Step);
+    let mut oracle = make();
+    assert_eq!(oracle.run_until_turn(1337), DebugStop::Step);
+    assert_eq!(
+        tight.read_window(32768, 2000).unwrap(),
+        oracle.read_window(32768, 2000).unwrap()
+    );
 }
 
 #[test]

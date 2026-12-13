@@ -39,9 +39,9 @@ use temen_kernel::{
 use temen_verify::{verify_module, VerifyError};
 
 pub use debug::{
-    AccessSinkFn, BlockedOn, CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, JournalPolicy,
-    MemEvent, MemMapInfo, RewindEvent, RewindSinkFn, RuntimeDebugSession, SchedSinkFn, SchedTape,
-    SchedTraceEvent, ScheduledWrite,
+    AccessSinkFn, BlockedOn, CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, MemEvent,
+    MemMapInfo, RewindEvent, RewindSinkFn, RuntimeDebugSession, SchedSinkFn, SchedTape,
+    SchedTraceEvent, ScheduledWrite, StoppableTurn,
 };
 pub use driver::{
     probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PowerboxSlotKind,
@@ -54,7 +54,8 @@ pub use jit::{
 };
 pub use mem::BytecodeMem;
 pub use moment::{
-    Ladder, Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
+    CheckpointLadder, Ladder, LadderRung, Moment, MomentReactor, ReactorInput, ReactorTimeline,
+    Refusal, SteppableReactor,
 };
 pub use page_image::{LiveBackedPage, PageEntry, PageImage};
 pub use parallel::{

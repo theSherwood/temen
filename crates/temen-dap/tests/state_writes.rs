@@ -121,11 +121,10 @@ fn window_write_survives_seek_and_predates_nothing() {
     );
 }
 
-/// **Stepping back past a window write undoes it** (#1871): `step_back` rewinds through the undo
-/// journal, which restores window bytes from the pre-images it holds. A debugger write is not an op,
-/// so it used to leave none, and the rewind left the written bytes in place wherever the guest had
-/// not stored since. Break before the load, write the untouched cell, step back — served by undo, not
-/// a replay — and the cell reads its original zeros; step forward and the write is re-applied.
+/// **Stepping back past a window write undoes it** (#1871, #3337): `step_back` rewinds through the
+/// checkpoint ladder's dirty-aware `PageImage` restore. Because debugger window writes go through
+/// `BytecodeMem::write_bytes` (which marks the touched page dirty), stepping back past the write
+/// restores the original zeros; stepping forward re-applies the scheduled write.
 #[test]
 fn step_back_undoes_a_window_write() {
     let mut b = backend(LOAD_CELL, &[]);
@@ -145,9 +144,9 @@ fn step_back_undoes_a_window_write() {
     );
     let _ = Debuggee::step_back(&mut b);
     assert_eq!(
-        b.backward_counts(),
+        b.rewind_restore_counts(),
         (1, 0),
-        "the step back is served by undo"
+        "the step back is served by the dirty-aware checkpoint restore"
     );
     assert_eq!(
         Debuggee::read_window(&b, 16392, 8).expect("readable"),
@@ -163,9 +162,7 @@ fn step_back_undoes_a_window_write() {
 }
 
 /// **A write made at turn `t` is part of the state at `t` on every path** (#1871). The live run shows
-/// it there; stepping forward and back onto `t` (undo) and seeking to `t` (rebuild) must too. Both
-/// landings used to stop just before the op at `t`, where a tick applies the writes due at `t`, and
-/// the undo left its write cursor past the edit so its re-execution never re-applied it.
+/// it there; stepping forward and back onto `t` and seeking to `t` must too.
 #[test]
 fn a_write_is_part_of_the_state_at_its_turn_on_every_path() {
     let mut b = backend(LOOP_SUM_DBG, &[Value::I32(3)]);
@@ -187,7 +184,7 @@ fn a_write_is_part_of_the_state_at_its_turn_on_every_path() {
     let acc = |b: &BytecodeBackend| Debuggee::read_var(b, 0, "acc", 4);
     let written = Some(VarValue::Value(Value::I32(100)));
 
-    // Forward one op and back onto `t`, served by undo.
+    // Forward one op and back onto `t`.
     let _ = Debuggee::step(&mut b);
     let _ = Debuggee::step_back(&mut b);
     assert_eq!(
@@ -195,10 +192,9 @@ fn a_write_is_part_of_the_state_at_its_turn_on_every_path() {
         t,
         "the step back lands on the write's turn"
     );
-    assert_eq!(b.backward_counts(), (1, 0), "served by undo");
-    assert_eq!(acc(&b), written, "undo onto `t` keeps the write");
+    assert_eq!(acc(&b), written, "step_back onto `t` keeps the write");
 
-    // Run out, then seek to `t`, served by a rebuild.
+    // Run out, then seek to `t`.
     Debuggee::clear_breakpoint(&mut b, bp);
     assert_eq!(finish(&mut b), vec![Value::I32(106)], "3+2+1 on top of 100");
     let _ = Debuggee::seek(&mut b, t);

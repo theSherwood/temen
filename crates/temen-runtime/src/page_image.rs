@@ -397,17 +397,70 @@ impl PageImage {
     }
 
     /// Restore this image (anonymous pages, protections, mapped extent, and live §13 `SharedRegion`
-    /// aliases + bytes) into `bmem` in-place.
+    /// aliases + bytes) into `bmem` in-place, taking the `O(|dirty|)` dirty-page fast path when
+    /// `bmem`'s dirty bitmap is synchronized with `self` (`#3337`).
     ///
     /// Returns `false` if `self.mapped_bytes` exceeds `bmem`'s reservation or cannot be backed.
     pub fn restore_bytecode_mem(&self, bmem: &BytecodeMem) -> bool {
+        self.restore_bytecode_mem_inner(bmem).0
+    }
+
+    /// Like [`Self::restore_bytecode_mem`], and re-synchronizes `self`'s `(map_version,
+    /// dirty_epoch)` cursor with `bmem` after restoring so consecutive rewinds to this same
+    /// checkpoint continue hitting the `O(|dirty|)` dirty-page fast path (`#3337`).
+    ///
+    /// Returns `(ok, used_dirty_fast_path)`.
+    pub fn restore_bytecode_mem_tracked(&mut self, bmem: &BytecodeMem) -> (bool, bool) {
+        let (ok, fast) = self.restore_bytecode_mem_inner(bmem);
+        if ok && bmem.is_dirty_tracking_enabled() {
+            self.source_state = Some((bmem.map_version(), bmem.dirty_epoch()));
+        }
+        (ok, fast)
+    }
+
+    fn restore_bytecode_mem_inner(&self, bmem: &BytecodeMem) -> (bool, bool) {
+        let null_guard = bmem.null_guard();
+        let region = bmem.region();
+
+        // Fast path (#3337): if `bmem` has dirty tracking armed and no page-map / extent / alias
+        // changes occurred since this `PageImage` was captured (or last restored), restore ONLY
+        // the 4 KiB pages written since then — O(|dirty|) instead of scanning `[0, mapped_bytes)`.
+        if bmem.is_dirty_tracking_enabled()
+            && self.live_backed.is_empty()
+            && !bmem.has_aliased()
+            && bmem.mapped() == self.mapped_bytes
+            && self.source_state == Some((bmem.map_version(), bmem.dirty_epoch()))
+        {
+            if let Some(dirty_pages) = bmem.take_dirty_pages() {
+                for pg_4k in dirty_pages {
+                    let off = pg_4k * PAGE_SIZE;
+                    if off >= self.mapped_bytes {
+                        continue;
+                    }
+                    let span = (self.mapped_bytes - off).min(PAGE_SIZE) as usize;
+                    match self.pages.get(&pg_4k) {
+                        Some(PageEntry::ReadWrite(bytes))
+                        | Some(PageEntry::ReadOnly(Some(bytes))) => {
+                            region.write_from(off, &bytes[..span]);
+                        }
+                        Some(PageEntry::ReadOnly(None)) | Some(PageEntry::Unmapped) | None => {
+                            if off >= null_guard && !region.is_unallocated_at(off) {
+                                region.zero(off, span as u64);
+                            }
+                        }
+                        Some(PageEntry::Backed { .. }) => {}
+                    }
+                }
+                bmem.clear_dirty_pages();
+                return (true, true);
+            }
+        }
+
         if !bmem.ensure_mapped_backing(self.mapped_bytes) {
-            return false;
+            return (false, false);
         }
         let host_page = bmem.page_size();
-        let null_guard = bmem.null_guard();
         let old_mapped = bmem.mapped();
-        let region = bmem.region();
 
         // Build live backed map and restore each aliased host page's SharedBacking contents.
         let mut backed_map: BTreeMap<u64, BackedPage> = BTreeMap::new();
@@ -512,7 +565,7 @@ impl PageImage {
 
         bmem.apply_restored_layout(self.mapped_bytes, prots, backed_map);
         bmem.clear_dirty_pages();
-        true
+        (true, false)
     }
 
     /// Capture any [`GuestMem`] (`BytecodeMem` or Cranelift `KernelMemory`) plus its serialized

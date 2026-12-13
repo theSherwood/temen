@@ -2708,18 +2708,19 @@ fn make_live_offer_entry_inner(
 }
 
 /// Classify a `Step::CallCap` for deterministic debugger replay (`RuntimeDebugSession`):
-/// returns `(reexec_on_replay, invalidates_undo_journal)`.
+/// returns `true` when the capability must be re-executed on replay (vs replayed from `CapTape`).
 pub(crate) fn classify_cap_for_replay(
     world: &DomainWorld,
     handle: i32,
     type_id: u32,
     op: u32,
-) -> (bool, bool) {
+) -> bool {
     if type_id == CAP_SELF_TYPE_ID
         || type_id == CAP_ATTEST_TYPE_ID
         || type_id == CAP_IMPORT_ATTACH_TYPE_ID
+        || type_id == CAP_DYN_TYPE_ID
     {
-        return (true, false);
+        return true;
     }
     let resolved: Option<(CapKind, u32, u32)> = if type_id == CAP_IMPORT_TYPE_ID {
         let import_idx = (op & 0xFFFF) as usize;
@@ -2733,8 +2734,6 @@ pub(crate) fn classify_cap_for_replay(
                 let (_, entry) = pb.caps.get_live(*h)?;
                 Some((entry.kind.clone(), entry.type_id, mapped))
             })
-    } else if type_id == CAP_DYN_TYPE_ID {
-        return (true, false);
     } else {
         let pb = world.powerbox.lock_read();
         pb.caps
@@ -2743,28 +2742,10 @@ pub(crate) fn classify_cap_for_replay(
     };
     match resolved {
         Some((CapKind::Host { inner_handle, .. }, tid, mapped_op)) => {
-            let reexec = world.caps.reexec_on_replay(inner_handle, tid, mapped_op);
-            let inv = tid == cap_id::ADDRESS_SPACE || tid == cap_id::EXIT;
-            (reexec, inv)
+            world.caps.reexec_on_replay(inner_handle, tid, mapped_op)
         }
-        Some((
-            CapKind::AddressSpace { .. }
-            | CapKind::Instantiator
-            | CapKind::SharedRegion { .. }
-            | CapKind::RegionPost { .. }
-            | CapKind::Jit { .. }
-            | CapKind::ModuleLoader
-            | CapKind::Code(_)
-            | CapKind::Budget(_)
-            | CapKind::Attester(_),
-            _,
-            _,
-        )) => (true, true),
-        Some(_) => (true, false),
-        None => (
-            world.caps.reexec_on_replay(handle, type_id, op),
-            type_id == cap_id::ADDRESS_SPACE || type_id == cap_id::INSTANTIATOR,
-        ),
+        Some(_) => true,
+        None => world.caps.reexec_on_replay(handle, type_id, op),
     }
 }
 

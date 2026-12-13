@@ -33,6 +33,7 @@ use crate::driver::{
     ExtraDomainFrames, FiberRecord, ParkKind, ParkedCoop, RestoredCut, StepObserver, ThreadTable,
 };
 use crate::mem::BytecodeMem;
+use crate::moment::{CheckpointLadder, LadderRung};
 use crate::page_image::PageImage;
 use crate::powerbox::{classify_cap_for_replay, Powerbox};
 use crate::{Engine, RunConfig, RunMode};
@@ -140,13 +141,13 @@ pub type AccessSinkFn = Box<dyn FnMut(u64, usize, MemEvent) + Send>;
 /// Callback invoked for every [`SchedTraceEvent`].
 pub type SchedSinkFn = Box<dyn FnMut(&SchedTraceEvent) + Send>;
 
-/// Lifecycle event emitted when [`RuntimeDebugSession`] records a rewind anchor (checkpoint or
-/// undo segment) or restores to one (`#2917`).
+/// Lifecycle event emitted when [`RuntimeDebugSession`] records a rewind anchor (checkpoint) or
+/// restores to one (`#2917`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewindEvent {
-    /// The engine just saved a rewind anchor at `turn` (state before instruction `turn`).
+    /// The engine just saved a checkpoint anchor at `turn` (state before instruction `turn`).
     Anchor(u64),
-    /// The engine just restored to anchor `turn` (via `undo_to` or `seek`), before replaying
+    /// The engine just restored to checkpoint anchor `turn` (via `seek`), before replaying
     /// `[turn, target_turn)`.
     Restored(u64),
 }
@@ -181,22 +182,16 @@ pub enum ScheduledWrite {
     },
 }
 
-/// Retention policy for the incremental [`RuntimeDebugSession`] undo journal (`#1556` / `#1558`).
+/// One recorded executable instruction turn for O(1) backward-stepping and single-seek source-line
+/// `stepBack` target lookup (`#3337`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JournalPolicy {
-    /// Maximum total pre-image bytes retained before evicting oldest undo history.
-    pub byte_budget: usize,
-    /// Turn interval between lightweight execution-state segment boundaries.
-    pub segment_stride: u64,
-}
-
-impl Default for JournalPolicy {
-    fn default() -> Self {
-        Self {
-            byte_budget: 16 << 20,
-            segment_stride: 64,
-        }
-    }
+pub struct StoppableTurn {
+    pub turn: u64,
+    pub task: u64,
+    pub depth: usize,
+    pub module: u32,
+    pub pc: IrPc,
+    pub has_source_loc: bool,
 }
 
 /// One recorded host capability call outcome for deterministic replay.
@@ -338,99 +333,43 @@ struct Checkpoint {
     extra_states: Vec<ExtraStateBox>,
 }
 
+impl LadderRung for Checkpoint {
+    fn share_with(&mut self, below: &Self) {
+        for d in &mut self.domains {
+            if let Some(ref mut img) = d.mem {
+                if let Some(prev_img) = below
+                    .domains
+                    .iter()
+                    .find(|pd| pd.world.domain.id == d.world.domain.id)
+                    .and_then(|pd| pd.mem.as_ref())
+                {
+                    img.share_with(prev_img);
+                }
+            }
+        }
+    }
+
+    fn unique_bytes_beyond(&self, below: Option<&Self>) -> usize {
+        let mut total = 0usize;
+        for d in &self.domains {
+            if let Some(ref img) = d.mem {
+                let prev_img = below
+                    .and_then(|p| {
+                        p.domains
+                            .iter()
+                            .find(|pd| pd.world.domain.id == d.world.domain.id)
+                    })
+                    .and_then(|pd| pd.mem.as_ref());
+                total += img.unique_bytes_beyond(prev_img);
+            }
+        }
+        total
+    }
+}
+
 struct ExtraStateHook {
     capture: ExtraCaptureFn,
     restore: ExtraRestoreFn,
-}
-
-struct UndoWrite {
-    turn: u64,
-    world: Arc<DomainWorld>,
-    addr: u64,
-    old_bytes: Vec<u8>,
-}
-
-struct UndoSegment {
-    turn: u64,
-    tasks: Vec<CoopEntry>,
-    selected: (DomainId, ContextId),
-    sched_rng: u64,
-    extra_states: Vec<ExtraStateBox>,
-}
-
-struct UndoJournal {
-    armed: bool,
-    policy: JournalPolicy,
-    writes: VecDeque<UndoWrite>,
-    segments: VecDeque<UndoSegment>,
-    bytes_used: usize,
-    floor_turn: u64,
-}
-
-impl UndoJournal {
-    fn new(armed: bool) -> Self {
-        Self {
-            armed,
-            policy: JournalPolicy::default(),
-            writes: VecDeque::new(),
-            segments: VecDeque::new(),
-            bytes_used: 0,
-            floor_turn: 0,
-        }
-    }
-
-    fn clear(&mut self, floor: u64) {
-        self.writes.clear();
-        self.segments.clear();
-        self.bytes_used = 0;
-        self.floor_turn = floor;
-    }
-
-    fn record_write(&mut self, turn: u64, world: Arc<DomainWorld>, addr: u64, old_bytes: Vec<u8>) {
-        if !self.armed || old_bytes.is_empty() {
-            return;
-        }
-        let cost = old_bytes.len();
-        self.bytes_used += cost;
-        self.writes.push_back(UndoWrite {
-            turn,
-            world,
-            addr,
-            old_bytes,
-        });
-        while self.bytes_used > self.policy.byte_budget {
-            let Some(evicted) = self.writes.pop_front() else {
-                break;
-            };
-            self.bytes_used = self.bytes_used.saturating_sub(evicted.old_bytes.len());
-            self.floor_turn = self.floor_turn.max(evicted.turn.saturating_add(1));
-        }
-        while self
-            .segments
-            .front()
-            .is_some_and(|s| s.turn < self.floor_turn)
-        {
-            self.segments.pop_front();
-        }
-    }
-
-    fn truncate_after(&mut self, turn: u64) {
-        while self.writes.back().is_some_and(|w| w.turn > turn) {
-            if let Some(w) = self.writes.pop_back() {
-                self.bytes_used = self.bytes_used.saturating_sub(w.old_bytes.len());
-            }
-        }
-        while self.segments.back().is_some_and(|s| s.turn > turn) {
-            self.segments.pop_back();
-        }
-    }
-
-    fn can_undo_to(&self, target_turn: u64, cur_turn: u64) -> bool {
-        self.armed
-            && target_turn < cur_turn
-            && target_turn >= self.floor_turn
-            && self.segments.iter().any(|s| s.turn <= target_turn)
-    }
 }
 
 /// Interactive debugger & time-travel session over a Bytecode [`DomainWorld`].
@@ -451,9 +390,7 @@ pub struct RuntimeDebugSession {
     turn: u64,
     cap_tape: CapTape,
     sched_tape: SchedTape,
-    checkpoints: Vec<Checkpoint>,
-    /// Deduplicated page-payload byte budget for `checkpoints` (`0` = unbounded, `#3317`).
-    checkpoint_budget: usize,
+    checkpoints: CheckpointLadder<Checkpoint>,
     extra_hooks: Vec<ExtraStateHook>,
     exited: Option<ContextExit>,
     /// Retained root task after trap/exit so post-mortem `stackTrace`, `variables`, and `evaluate`
@@ -492,16 +429,15 @@ pub struct RuntimeDebugSession {
     scheduled_writes: Vec<(u64, ScheduledWrite)>,
     /// Most recently stepped task (for `focus_last_ran`).
     last_ran: Option<(DomainId, ContextId)>,
-    /// Bounded incremental undo journal (`#1556`).
-    journal: UndoJournal,
-    undo_steps: usize,
-    replay_steps: usize,
-    /// When `true`, skip reverse-debugging history (checkpoints, undo journal, `sched_tape`,
-    /// `cap_tape`, `stoppable_history`) so forward-only capture runs at full speed with O(1) RAM.
+    /// Rewind restore telemetry: `(dirty_fast_restores, full_restores)` (`#3337`).
+    dirty_fast_restores: usize,
+    full_restores: usize,
+    /// When `true`, skip reverse-debugging history (checkpoints, `sched_tape`, `cap_tape`,
+    /// `stoppable_history`) so forward-only capture runs at full speed with O(1) RAM.
     forward_only: bool,
-    /// Incremental `(turn, ctx_id, depth, has_source_loc)` history for O(1) depth-aware
-    /// `step_back` target search (replaces the legacy O(N) probe replay).
-    stoppable_history: Vec<(u64, u64, usize, bool)>,
+    /// Incremental turn history for O(1) depth-aware `step_back` and single-seek source-line
+    /// `stepBack` target lookup (`#3337`).
+    stoppable_history: Vec<StoppableTurn>,
     /// Deterministic `module_id -> (DomainId, DomainWorld)` registry (module 0 = root; module 1+ =
     /// spawned child domains, `#2239`).
     domain_modules: Vec<(DomainId, Arc<DomainWorld>)>,
@@ -567,8 +503,7 @@ impl RuntimeDebugSession {
             turn: 0,
             cap_tape: CapTape::default(),
             sched_tape: SchedTape::default(),
-            checkpoints: Vec::new(),
-            checkpoint_budget: DEFAULT_CHECKPOINT_BUDGET,
+            checkpoints: CheckpointLadder::new(CHECKPOINT_STRIDE, 0, DEFAULT_CHECKPOINT_BUDGET),
             extra_hooks: Vec::new(),
             exited: None,
             finished_root: None,
@@ -589,9 +524,8 @@ impl RuntimeDebugSession {
             forced_switches: Vec::new(),
             scheduled_writes: Vec::new(),
             last_ran: None,
-            journal: UndoJournal::new(!forward_only),
-            undo_steps: 0,
-            replay_steps: 0,
+            dirty_fast_restores: 0,
+            full_restores: 0,
             forward_only,
             stoppable_history: Vec::new(),
             domain_modules,
@@ -600,13 +534,12 @@ impl RuntimeDebugSession {
         };
         if !forward_only {
             sess.save_checkpoint();
-            sess.save_undo_segment();
         }
         Ok(sess)
     }
 
     /// Construct a forward-only [`RuntimeDebugSession`] that skips reverse-history recording
-    /// (checkpoints, undo journal, tapes) for fast breakpoint/watchpoint capture (e.g. Futamura).
+    /// (checkpoints, tapes) for fast breakpoint/watchpoint capture (e.g. Futamura).
     pub fn new_forward_only(
         engine: Engine,
         entry_func: u32,
@@ -683,8 +616,7 @@ impl RuntimeDebugSession {
             turn: 0,
             cap_tape: CapTape::default(),
             sched_tape: SchedTape::default(),
-            checkpoints: Vec::new(),
-            checkpoint_budget: DEFAULT_CHECKPOINT_BUDGET,
+            checkpoints: CheckpointLadder::new(CHECKPOINT_STRIDE, 0, DEFAULT_CHECKPOINT_BUDGET),
             extra_hooks: Vec::new(),
             exited: None,
             finished_root: None,
@@ -705,9 +637,8 @@ impl RuntimeDebugSession {
             forced_switches: Vec::new(),
             scheduled_writes: Vec::new(),
             last_ran: None,
-            journal: UndoJournal::new(true),
-            undo_steps: 0,
-            replay_steps: 0,
+            dirty_fast_restores: 0,
+            full_restores: 0,
             forward_only: false,
             stoppable_history: Vec::new(),
             domain_modules,
@@ -715,7 +646,6 @@ impl RuntimeDebugSession {
             line_bps: Vec::new(),
         };
         sess.save_checkpoint();
-        sess.save_undo_segment();
         Ok(sess)
     }
 
@@ -803,12 +733,11 @@ impl RuntimeDebugSession {
         self.root_world.quiesce_and_capture_with_frames(0, &extra)
     }
 
-    /// Enable or disable forward-only mode (disables checkpointing, undo journal, and replay
-    /// tapes, and drops any buffered history when enabled).
+    /// Enable or disable forward-only mode (disables checkpointing and replay tapes, and drops any
+    /// buffered history when enabled).
     pub fn set_forward_only(&mut self, on: bool) {
         self.forward_only = on;
         if on {
-            self.set_journal_armed(false);
             self.checkpoints.clear();
             self.stoppable_history.clear();
         }
@@ -854,30 +783,17 @@ impl RuntimeDebugSession {
     /// Configure the maximum deduplicated page-payload bytes retained by time-travel checkpoints
     /// (`0` = unbounded; default [`DEFAULT_CHECKPOINT_BUDGET`]). Checkpoint 0 is always pinned.
     pub fn set_checkpoint_budget(&mut self, bytes: usize) {
-        self.checkpoint_budget = bytes;
-        self.evict_checkpoints_over_budget();
+        self.checkpoints.set_budget(bytes, self.turn);
     }
 
     /// Total deduplicated page-payload bytes currently held across all stored checkpoints.
     pub fn checkpoint_held_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut prev: Option<&Checkpoint> = None;
-        for cp in &self.checkpoints {
-            for d in &cp.domains {
-                if let Some(ref img) = d.mem {
-                    let below = prev
-                        .and_then(|p| {
-                            p.domains
-                                .iter()
-                                .find(|pd| pd.world.domain.id == d.world.domain.id)
-                        })
-                        .and_then(|pd| pd.mem.as_ref());
-                    total += img.unique_bytes_beyond(below);
-                }
-            }
-            prev = Some(cp);
-        }
-        total
+        self.checkpoints.held_bytes()
+    }
+
+    /// Rewind restore telemetry: `(dirty_fast_restores, full_restores)` (`#3337`).
+    pub fn rewind_restore_counts(&self) -> (usize, usize) {
+        (self.dirty_fast_restores, self.full_restores)
     }
 
     // ---- Breakpoints & Watchpoints -------------------------------------------------------------
@@ -1006,8 +922,8 @@ impl RuntimeDebugSession {
         self.module_id_for_domain(self.selected.0)
     }
 
-    /// Recorded `(turn, ctx_id, frame_depth, has_source_loc)` history of executed turns.
-    pub fn stoppable_history(&self) -> &[(u64, u64, usize, bool)] {
+    /// Recorded executable turn history for O(1) backward-stepping and source-line `stepBack`.
+    pub fn stoppable_history(&self) -> &[StoppableTurn] {
         &self.stoppable_history
     }
 
@@ -1338,11 +1254,6 @@ impl RuntimeDebugSession {
                     cp.sched_rng = self.sched_rng;
                 }
             }
-            if let Some(seg) = self.journal.segments.front_mut() {
-                if seg.turn == 0 {
-                    seg.sched_rng = self.sched_rng;
-                }
-            }
         }
     }
 
@@ -1439,23 +1350,15 @@ impl RuntimeDebugSession {
     /// Mutate guest window bytes at `offset` and record the write so time-travel `seek` replays it
     /// deterministically at the current turn.
     pub fn record_write_window(&mut self, offset: u64, bytes: &[u8]) -> bool {
-        let Some((domain, world, mem)) = self.selected_task().and_then(|t| {
-            Some((
-                t.world.domain.id,
-                Arc::clone(&t.world),
-                t.world.guest_mem_arc()?,
-            ))
-        }) else {
+        let Some((domain, mem)) = self
+            .selected_task()
+            .and_then(|t| Some((t.world.domain.id, t.world.guest_mem_arc()?)))
+        else {
             return false;
         };
         let module = self.module_id_for_domain(domain);
-        let mut old = vec![0u8; bytes.len()];
-        let had_old = mem.read_bytes(offset, &mut old).is_ok();
         if mem.write_bytes(offset, bytes).is_err() {
             return false;
-        }
-        if had_old {
-            self.journal.record_write(self.turn, world, offset, old);
         }
         self.scheduled_writes.push((
             self.turn,
@@ -1473,7 +1376,7 @@ impl RuntimeDebugSession {
     pub fn write_var(&mut self, frame_depth: usize, name: &str, value: i64, width: usize) -> bool {
         let target = self.selected;
         let module = self.module_id_for_domain(target.0);
-        let ok = self.apply_var_write(target.0, target.1, frame_depth, name, value, width, true);
+        let ok = self.apply_var_write(target.0, target.1, frame_depth, name, value, width);
         if ok {
             self.scheduled_writes.push((
                 self.turn,
@@ -1490,7 +1393,6 @@ impl RuntimeDebugSession {
         ok
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_var_write(
         &mut self,
         domain: DomainId,
@@ -1499,7 +1401,6 @@ impl RuntimeDebugSession {
         name: &str,
         value: i64,
         width: usize,
-        record_journal: bool,
     ) -> bool {
         let entry = self
             .runnable
@@ -1528,17 +1429,7 @@ impl RuntimeDebugSession {
         let img = entry.world.image();
         let code = img.code();
         let mem_arc = entry.world.guest_mem_arc();
-        let pre_image = if record_journal && self.journal.armed {
-            var_addr(code, &entry.task.exec, entry.task.tls, frame_depth, name).and_then(|addr| {
-                let n = width.min(8);
-                let mut old = vec![0u8; n];
-                mem_arc.as_deref()?.read_bytes(addr, &mut old).ok()?;
-                Some((Arc::clone(&entry.world), addr, old))
-            })
-        } else {
-            None
-        };
-        let ok = write_var(
+        write_var(
             code,
             &mut entry.task.exec,
             mem_arc.as_deref(),
@@ -1547,13 +1438,7 @@ impl RuntimeDebugSession {
             name,
             value,
             width,
-        );
-        if ok {
-            if let Some((world, addr, old)) = pre_image {
-                self.journal.record_write(self.turn, world, addr, old);
-            }
-        }
-        ok
+        )
     }
 
     fn apply_scheduled_writes_at(&mut self, turn: u64) {
@@ -1572,13 +1457,6 @@ impl RuntimeDebugSession {
                 } => {
                     if let Some(world) = self.find_world_by_module(module) {
                         if let Some(mem) = world.guest_mem_arc() {
-                            if self.journal.armed && !bytes.is_empty() {
-                                let mut old = vec![0u8; bytes.len()];
-                                if mem.read_bytes(addr, &mut old).is_ok() && old != bytes {
-                                    self.journal
-                                        .record_write(turn, Arc::clone(&world), addr, old);
-                                }
-                            }
                             let _ = mem.write_bytes(addr, &bytes);
                         }
                     }
@@ -1593,8 +1471,7 @@ impl RuntimeDebugSession {
                 } => {
                     if let Some((domain, _)) = self.domain_modules.get(module as usize) {
                         let domain = *domain;
-                        let _ =
-                            self.apply_var_write(domain, ctx, frame, &name, value, width, false);
+                        let _ = self.apply_var_write(domain, ctx, frame, &name, value, width);
                     }
                 }
             }
@@ -1608,7 +1485,7 @@ impl RuntimeDebugSession {
     }
 
     /// Register an external state capture/restore hook (e.g. `StdPowerbox` streams or
-    /// `MemFsHandle` state) so checkpoints and undo segments rewind external host state cleanly.
+    /// `MemFsHandle` state) so checkpoints rewind external host state cleanly.
     pub fn add_extra_state_hook<T: Send + Sync + 'static>(
         &mut self,
         capture: impl Fn() -> T + Send + 'static,
@@ -1623,131 +1500,12 @@ impl RuntimeDebugSession {
                 }
             }),
         });
-        // Backfill the initial turn-0 checkpoint and undo segment.
-        for cp in &mut self.checkpoints {
+        // Backfill the initial turn-0 checkpoint.
+        for (_, cp) in self.checkpoints.iter_mut() {
             if cp.extra_states.len() < self.extra_hooks.len() {
                 cp.extra_states.push(Arc::clone(&init));
             }
         }
-        for seg in &mut self.journal.segments {
-            if seg.extra_states.len() < self.extra_hooks.len() {
-                seg.extra_states.push(Arc::clone(&init));
-            }
-        }
-    }
-
-    /// Arm or disarm the incremental undo journal (`#1556`).
-    pub fn set_journal_armed(&mut self, on: bool) {
-        self.journal.armed = on;
-        if on && self.journal.segments.is_empty() {
-            self.journal.floor_turn = self.turn;
-            self.save_undo_segment();
-        }
-    }
-
-    /// Replace the incremental undo journal retention policy (`#1558`).
-    pub fn set_journal_policy(&mut self, policy: JournalPolicy) {
-        self.journal.policy = policy;
-    }
-
-    /// `(backward steps served by undo journal, backward steps served by checkpoint replay)`.
-    pub fn backward_counts(&self) -> (usize, usize) {
-        (self.undo_steps, self.replay_steps)
-    }
-
-    /// Returns `true` when `target_turn` can be reached in-place via the undo journal without a
-    /// full checkpoint replay.
-    pub fn can_undo_to(&self, target_turn: u64) -> bool {
-        self.parked.is_empty()
-            && self.paused.is_empty()
-            && self.replay_cap_wakes.is_empty()
-            && self.journal.can_undo_to(target_turn, self.turn)
-    }
-
-    /// Rewind in-place to `target_turn` using the incremental undo journal (`#1556`). Returns
-    /// `false` (leaving state untouched) if `target_turn` is outside the journal's retained reach.
-    pub fn undo_to(&mut self, target_turn: u64) -> bool {
-        if !self.can_undo_to(target_turn) {
-            return false;
-        }
-        let Some(seg_idx) = self
-            .journal
-            .segments
-            .iter()
-            .rposition(|s| s.turn <= target_turn)
-        else {
-            return false;
-        };
-        let seg_turn = self.journal.segments[seg_idx].turn;
-        let seg_tasks: Vec<CoopEntry> = self.journal.segments[seg_idx]
-            .tasks
-            .iter()
-            .map(CoopEntry::clone_for_checkpoint)
-            .collect();
-        let seg_selected = self.journal.segments[seg_idx].selected;
-        let seg_rng = self.journal.segments[seg_idx].sched_rng;
-        let seg_extra = self.journal.segments[seg_idx].extra_states.clone();
-
-        // Revert every journaled memory write at or after `seg_turn` in reverse order.
-        while self
-            .journal
-            .writes
-            .back()
-            .is_some_and(|w| w.turn >= seg_turn)
-        {
-            if let Some(w) = self.journal.writes.pop_back() {
-                self.journal.bytes_used = self.journal.bytes_used.saturating_sub(w.old_bytes.len());
-                if let Some(mem) = w.world.guest_mem_arc() {
-                    let _ = mem.write_bytes(w.addr, &w.old_bytes);
-                }
-            }
-        }
-        while self
-            .journal
-            .segments
-            .back()
-            .is_some_and(|s| s.turn > seg_turn)
-        {
-            self.journal.segments.pop_back();
-        }
-
-        // Restore register/frame state and external hooks at `seg_turn`.
-        self.root_world.domain.clear_terminal_for_rewind();
-        self.runnable.clear();
-        self.paused.clear();
-        self.parked.clear();
-        self.park_meta.clear();
-        self.replay_cap_wakes.clear();
-        for t in seg_tasks {
-            t.world.domain.clear_terminal_for_rewind();
-            self.runnable.push_back(t);
-        }
-        for (hook, snap) in self.extra_hooks.iter().zip(seg_extra.iter()) {
-            (hook.restore)(snap.as_ref());
-        }
-        self.turn = seg_turn;
-        self.selected = seg_selected;
-        self.sched_rng = seg_rng;
-        self.exited = None;
-        self.finished_root = None;
-        self.last_bp_turn = None;
-        self.last_mem_watch_turn = None;
-        self.last_fault_addr = None;
-        self.emit_rewind(RewindEvent::Restored(seg_turn));
-
-        // Re-step the short segment tail `[seg_turn, target_turn)`, re-recording writes into the
-        // journal so consecutive `step_back()` calls continue to hit the undo path.
-        self.replaying = true;
-        while self.turn < target_turn {
-            match self.step_one_turn(false, false) {
-                DebugStop::Step => continue,
-                _ => break,
-            }
-        }
-        self.apply_scheduled_writes_at(self.turn);
-        self.replaying = false;
-        self.undo_steps += 1;
-        true
     }
 
     fn emit_sched(&mut self, ev: SchedTraceEvent) {
@@ -1767,46 +1525,6 @@ impl RuntimeDebugSession {
 
     fn capture_extra_states(&self) -> Vec<ExtraStateBox> {
         self.extra_hooks.iter().map(|h| (h.capture)()).collect()
-    }
-
-    fn save_undo_segment(&mut self) {
-        if !self.journal.armed
-            || !self.parked.is_empty()
-            || !self.paused.is_empty()
-            || !self.replay_cap_wakes.is_empty()
-        {
-            return;
-        }
-        if self
-            .journal
-            .segments
-            .back()
-            .is_some_and(|s| s.turn == self.turn)
-        {
-            return;
-        }
-        let tasks: Vec<CoopEntry> = self
-            .runnable
-            .iter()
-            .map(CoopEntry::clone_for_checkpoint)
-            .collect();
-        let extra_states = self.capture_extra_states();
-        self.journal.segments.push_back(UndoSegment {
-            turn: self.turn,
-            tasks,
-            selected: self.selected,
-            sched_rng: self.sched_rng,
-            extra_states,
-        });
-        let anchor_turn = self.turn;
-        self.emit_rewind(RewindEvent::Anchor(anchor_turn));
-    }
-
-    fn maybe_save_undo_segment(&mut self) {
-        let stride = self.journal.policy.segment_stride.max(1);
-        if self.journal.armed && self.turn > 0 && self.turn.is_multiple_of(stride) {
-            self.save_undo_segment();
-        }
     }
 
     // ---- Stepping & Execution Control ----------------------------------------------------------
@@ -1925,18 +1643,13 @@ impl RuntimeDebugSession {
 
     // ---- Time-Travel (`step_back` / `seek`) ----------------------------------------------------
 
-    /// Step backward by one deterministic instruction turn — via the incremental undo journal when
-    /// retained, falling back transparently to checkpoint-ladder replay (`#1556`).
+    /// Step backward by one deterministic instruction turn via checkpoint-ladder restore +
+    /// deterministic replay (`#3337`).
     pub fn step_back(&mut self) -> DebugStop {
         if self.turn == 0 {
             return DebugStop::Step;
         }
-        let target = self.turn - 1;
-        if self.undo_to(target) {
-            return DebugStop::Step;
-        }
-        self.replay_steps += 1;
-        self.seek(target)
+        self.seek(self.turn - 1)
     }
 
     /// Seek to an arbitrary deterministic instruction turn (backward via nearest checkpoint +
@@ -1969,14 +1682,11 @@ impl RuntimeDebugSession {
         // Find nearest checkpoint with `cp.turn <= target_turn`.
         let cp_idx = self
             .checkpoints
-            .iter()
-            .rposition(|cp| cp.turn <= target_turn)
+            .nearest_index_at_or_before(target_turn)
             .unwrap_or(0);
         self.restore_checkpoint(cp_idx);
         let restored_turn = self.turn;
         self.emit_rewind(RewindEvent::Restored(restored_turn));
-        self.journal.clear(self.turn);
-        self.save_undo_segment();
         self.replaying = true;
         while self.turn < target_turn {
             match self.step_one_turn(false, false) {
@@ -1992,7 +1702,23 @@ impl RuntimeDebugSession {
         DebugStop::Step
     }
 
+    fn has_active_serves(&self) -> bool {
+        self.runnable.iter().any(|e| e.task.has_active_serves())
+            || self.paused.iter().any(|e| e.task.has_active_serves())
+            || self.parked.iter().any(|p| p.entry.task.has_active_serves())
+            || self
+                .replay_cap_wakes
+                .iter()
+                .any(|(_, e)| e.task.has_active_serves())
+    }
+
     fn save_checkpoint(&mut self) {
+        // Active / parked serve frames hold live `SvcRequest` reply slots whose `Drop` revokes the
+        // caller — cloning them into a checkpoint would corrupt live callers on eviction (`#3338`,
+        // Invariant #7). Defer post-turn-0 checkpoints until the serve completes.
+        if self.turn > 0 && self.has_active_serves() {
+            return;
+        }
         let mut seen_worlds: Vec<Arc<DomainWorld>> = vec![Arc::clone(&self.root_world)];
         let mut record_world = |w: &Arc<DomainWorld>| {
             if !seen_worlds.iter().any(|s| s.domain.id == w.domain.id) {
@@ -2053,7 +1779,9 @@ impl RuntimeDebugSession {
                     let prev_img = self
                         .checkpoints
                         .last()
-                        .and_then(|cp| cp.domains.iter().find(|d| d.world.domain.id == w.domain.id))
+                        .and_then(|(_, cp)| {
+                            cp.domains.iter().find(|d| d.world.domain.id == w.domain.id)
+                        })
                         .and_then(|d| d.mem.as_ref());
                     PageImage::capture_bytecode_mem_tracked(bmem, prev_img)
                 })
@@ -2084,46 +1812,45 @@ impl RuntimeDebugSession {
             });
         }
         let extra_states = self.capture_extra_states();
-        self.checkpoints.push(Checkpoint {
-            turn: self.turn,
-            runnable,
-            paused,
-            parked,
-            replay_cap_wakes,
-            domains,
-            domain_modules: self.domain_modules.clone(),
-            selected: self.selected,
-            sched_rng: self.sched_rng,
-            extra_states,
-        });
-        self.evict_checkpoints_over_budget();
-        let anchor_turn = self.turn;
-        self.emit_rewind(RewindEvent::Anchor(anchor_turn));
-    }
-
-    fn evict_checkpoints_over_budget(&mut self) {
-        if self.checkpoint_budget == 0 {
-            return;
-        }
-        let here = self.turn;
-        while self.checkpoints.len() > 1 && self.checkpoint_held_bytes() > self.checkpoint_budget {
-            let victim = (1..self.checkpoints.len())
-                .max_by_key(|&i| self.checkpoints[i].turn.abs_diff(here))
-                .expect("len > 1");
-            self.checkpoints.remove(victim);
-        }
+        let turn = self.turn;
+        self.checkpoints.take(
+            turn,
+            Checkpoint {
+                turn,
+                runnable,
+                paused,
+                parked,
+                replay_cap_wakes,
+                domains,
+                domain_modules: self.domain_modules.clone(),
+                selected: self.selected,
+                sched_rng: self.sched_rng,
+                extra_states,
+            },
+        );
+        self.emit_rewind(RewindEvent::Anchor(turn));
     }
 
     fn restore_checkpoint(&mut self, idx: usize) {
-        let cp = &self.checkpoints[idx];
-        for d in &cp.domains {
+        let mut fast_hits = 0usize;
+        let mut full_hits = 0usize;
+        let cp = self
+            .checkpoints
+            .get_mut(idx)
+            .expect("checkpoint index in bounds");
+        for d in &mut cp.domains {
             d.world
                 .waits
                 .wake_domain(d.world.domain.id, WakeReason::Revoked, false);
-            if let Some(ref snap) = d.mem {
+            if let Some(ref mut snap) = d.mem {
                 let img = d.world.image();
                 if let Some(ref bmem) = img.bytecode_mem {
-                    let _ = snap.restore_bytecode_mem(bmem);
+                    let (_, used_fast) = snap.restore_bytecode_mem_tracked(bmem);
+                    if used_fast {
+                        fast_hits += 1;
+                    } else {
+                        full_hits += 1;
+                    }
                 }
             }
             let mut timed_parked = 0usize;
@@ -2168,6 +1895,10 @@ impl RuntimeDebugSession {
             *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
             *d.world.powerbox.lock_mut() = d.powerbox.clone();
         }
+        let cp = self
+            .checkpoints
+            .get(idx)
+            .expect("checkpoint index in bounds");
         let extra = cp.extra_states.clone();
         self.domain_modules = cp.domain_modules.clone();
         self.root_world.ctl.clear_terminal_for_rewind();
@@ -2233,6 +1964,7 @@ impl RuntimeDebugSession {
                     key: sp.key,
                     slot,
                     deadline: sp.deadline,
+                    deadline_ns: None,
                     kind: sp.kind.clone(),
                 });
             } else {
@@ -2242,6 +1974,8 @@ impl RuntimeDebugSession {
         self.turn = cp.turn;
         self.selected = cp.selected;
         self.sched_rng = cp.sched_rng;
+        self.dirty_fast_restores += fast_hits;
+        self.full_restores += full_hits;
         self.exited = None;
         self.finished_root = None;
         self.last_bp_turn = None;
@@ -2391,12 +2125,10 @@ impl RuntimeDebugSession {
         }
 
         if !self.replaying {
-            // Stepping forward from a rewound turn invalidates any future checkpoints/journal/tape tail.
-            if self.checkpoints.last().is_some_and(|c| c.turn > self.turn) {
-                let now = self.turn;
-                self.checkpoints.retain(|c| c.turn <= now);
+            // Stepping forward from a rewound turn invalidates any future checkpoints/tape tail.
+            if self.checkpoints.last().is_some_and(|(t, _)| t > self.turn) {
+                self.checkpoints.truncate_after(self.turn);
             }
-            self.journal.truncate_after(self.turn);
             if self.sched_tape.turns.len() > self.turn as usize {
                 self.sched_tape.turns.truncate(self.turn as usize);
             }
@@ -2404,7 +2136,7 @@ impl RuntimeDebugSession {
             while self
                 .stoppable_history
                 .last()
-                .is_some_and(|&(t, ..)| t >= self.turn)
+                .is_some_and(|e| e.turn >= self.turn)
             {
                 self.stoppable_history.pop();
             }
@@ -2442,8 +2174,8 @@ impl RuntimeDebugSession {
         let code = img.code();
         let cur_pc = entry.task.exec.current_ir_pc(code);
 
-        // Single-decode memory inspection shared by watchpoints, access_sink, fault_addr, and
-        // undo-journal pre-image capture (Invariant 15).
+        // Single-decode memory inspection shared by watchpoints, access_sink, and fault_addr
+        // (Invariant 15).
         let mem_ev = inspect_mem_event(code, &entry.task.exec);
 
         // Pre-instruction breakpoint & memory watchpoint checks.
@@ -2477,37 +2209,6 @@ impl RuntimeDebugSession {
             if let Some(ref mut sink) = self.access_sink {
                 sink(cur_turn, task_idx, ev);
             }
-            if self.journal.armed {
-                let write_range = match ev {
-                    MemEvent::Store { addr, width }
-                    | MemEvent::AtomicStore { addr, width }
-                    | MemEvent::AtomicRmw { addr, width }
-                    | MemEvent::AtomicCmpxchg { addr, width } => Some((addr, u64::from(width))),
-                    MemEvent::Copy { dst, len, .. } | MemEvent::Fill { dst, len } => {
-                        Some((dst, len))
-                    }
-                    MemEvent::Load { .. } | MemEvent::AtomicLoad { .. } => None,
-                };
-                if let Some((addr, len)) = write_range {
-                    if len > self.journal.policy.byte_budget as u64 {
-                        // Write exceeds journal retention budget: advance floor past this turn so
-                        // `can_undo_to` falls back to checkpoint replay rather than skipping it.
-                        self.journal.clear(cur_turn.saturating_add(1));
-                    } else if len > 0 {
-                        if let Some(ref bmem) = img.bytecode_mem {
-                            let mut old = vec![0u8; len as usize];
-                            if bmem.read_bytes(addr, &mut old).is_ok() {
-                                self.journal.record_write(
-                                    cur_turn,
-                                    Arc::clone(&entry.world),
-                                    addr,
-                                    old,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
         }
         let pending_fault_addr = mem_ev.map(|ev| ev.fault_addr());
 
@@ -2516,17 +2217,19 @@ impl RuntimeDebugSession {
             self.sched_tape
                 .record(entry.world.domain.id, entry.task.ctx);
             if let Some(pc) = cur_pc {
-                let sourced = code
+                let has_source_loc = code
                     .debug_info
                     .as_deref()
                     .and_then(|di| source_loc(di, pc))
                     .is_some();
-                self.stoppable_history.push((
-                    cur_turn,
-                    u64::from(entry.task.ctx.0),
-                    entry.task.exec.frame_depth(),
-                    sourced,
-                ));
+                self.stoppable_history.push(StoppableTurn {
+                    turn: cur_turn,
+                    task: u64::from(entry.task.ctx.0),
+                    depth: entry.task.exec.frame_depth(),
+                    module: mod_id,
+                    pc,
+                    has_source_loc,
+                });
             }
         }
         drop(img);
@@ -2555,7 +2258,6 @@ impl RuntimeDebugSession {
                 replaying: self.replaying,
                 forward_only: self.forward_only,
                 cap_tape: &mut self.cap_tape,
-                journal: &mut self.journal,
                 sched_trace: &mut self.sched_trace,
                 sched_sink: &mut self.sched_sink,
                 parked: &self.parked,
@@ -2648,11 +2350,6 @@ impl RuntimeDebugSession {
                 tls,
                 ..
             } => {
-                // `thread.spawn` mutates `DomainWorld` (`domain` context table, `threads`,
-                // `budgets`, `next_carrier`) which `UndoSegment` does not snapshot. Advance the
-                // journal floor past this turn so `undo_to` never replays across a spawn without
-                // restoring the domain checkpoint, then anchor a fresh post-spawn segment.
-                self.journal.clear(cur_turn.saturating_add(1));
                 self.emit_sched(SchedTraceEvent::Spawn {
                     turn: cur_turn,
                     parent: task_idx,
@@ -2663,7 +2360,6 @@ impl RuntimeDebugSession {
                 let child_entry = CoopEntry::new(Arc::clone(&entry.world), child_task, child_fuel);
                 self.runnable.push_back(entry);
                 self.runnable.push_back(child_entry);
-                self.save_undo_segment();
                 self.maybe_checkpoint();
                 DebugStop::Step
             }
@@ -2689,6 +2385,7 @@ impl RuntimeDebugSession {
                     key,
                     slot,
                     deadline,
+                    deadline_ns: None,
                     kind,
                 });
                 self.maybe_checkpoint();
@@ -2718,14 +2415,14 @@ impl RuntimeDebugSession {
     }
 
     fn maybe_checkpoint(&mut self) {
-        if self.forward_only {
+        if self.forward_only || self.replaying || self.turn == 0 {
             return;
         }
-        self.maybe_save_undo_segment();
-        if !self.replaying
-            && self.turn > 0
-            && self.turn.is_multiple_of(CHECKPOINT_STRIDE)
-            && self.checkpoints.last().is_none_or(|c| c.turn < self.turn)
+        let stride = self.checkpoints.stride();
+        if self
+            .checkpoints
+            .last()
+            .is_none_or(|(c, _)| self.turn.saturating_sub(c) >= stride)
         {
             self.save_checkpoint();
         }
@@ -2840,7 +2537,6 @@ struct DebugStepObserver<'a> {
     replaying: bool,
     forward_only: bool,
     cap_tape: &'a mut CapTape,
-    journal: &'a mut UndoJournal,
     sched_trace: &'a mut Option<Vec<SchedTraceEvent>>,
     sched_sink: &'a mut Option<SchedSinkFn>,
     parked: &'a [ParkedCoop],
@@ -2990,11 +2686,8 @@ impl StepObserver for DebugStepObserver<'_> {
         type_id: u32,
         op: u32,
     ) -> CapPreAction {
-        let (reexec, inv_journal) = classify_cap_for_replay(world, handle, type_id, op);
+        let reexec = classify_cap_for_replay(world, handle, type_id, op);
         self.cur_cap_reexec = reexec;
-        if inv_journal {
-            self.journal.clear(self.cur_turn.saturating_add(1));
-        }
         if self.replaying && !reexec {
             if let Some(vals) = self
                 .cap_tape
@@ -3050,10 +2743,6 @@ impl StepObserver for DebugStepObserver<'_> {
                 .record_park(self.cur_turn, world.domain.id, ctx);
             self.park_meta.replay_park_turn = Some(self.cur_turn);
         }
-    }
-
-    fn on_journal_invalidate(&mut self) {
-        self.journal.clear(self.cur_turn.saturating_add(1));
     }
 
     fn on_replay_park(&mut self, wake_turn: u64) {
