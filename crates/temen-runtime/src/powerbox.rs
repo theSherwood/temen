@@ -5097,7 +5097,7 @@ fn jit_link_library_bytes(
         mem_arc.as_deref(),
         lib,
         &table,
-        Vec::new(),
+        lib.raw_unit_ir().to_vec(),
         sym.to_vec(),
         mem_log2,
         hosts_threads,

@@ -77,6 +77,8 @@ const HANDLE_BUDGET: u8 = 4;
 const HANDLE_PIPE_END: u8 = 5;
 const HANDLE_JIT: u8 = 6;
 const HANDLE_JIT_CODE: u8 = 7;
+const HANDLE_COMPILED_LIBRARY: u8 = 8;
+const HANDLE_LINKED_PROGRAM: u8 = 9;
 
 const PAGE_RW: u8 = 0;
 const PAGE_RO: u8 = 1;
@@ -263,6 +265,16 @@ pub enum DurableHandleKind {
     JitCode {
         table_idx: u32,
         unit_idx: u32,
+    },
+    /// Stage 4 compile-once PIC shared library handle (`#3345`), matched fail-closed by canonical
+    /// `link_unit_digest` against the restoring host's granted libraries on thaw.
+    CompiledLibrary {
+        digest: [u8; 32],
+    },
+    /// Stage 4 compile-once PIC linked program handle (`#3345`), matched fail-closed by canonical
+    /// program digest against the restoring host's granted linked programs on thaw.
+    LinkedProgram {
+        digest: [u8; 32],
     },
 }
 
@@ -976,6 +988,14 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         put_uleb(b, u64::from(*table_idx));
                         put_uleb(b, u64::from(*unit_idx));
                     }
+                    DurableHandleKind::CompiledLibrary { digest } => {
+                        b.push(HANDLE_COMPILED_LIBRARY);
+                        b.extend_from_slice(digest);
+                    }
+                    DurableHandleKind::LinkedProgram { digest } => {
+                        b.push(HANDLE_LINKED_PROGRAM);
+                        b.extend_from_slice(digest);
+                    }
                 }
             }
         });
@@ -1626,6 +1646,16 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             table_idx: sr.u32_uleb()?,
                             unit_idx: sr.u32_uleb()?,
                         },
+                        HANDLE_COMPILED_LIBRARY => {
+                            let mut digest = [0u8; 32];
+                            digest.copy_from_slice(sr.take(32)?);
+                            DurableHandleKind::CompiledLibrary { digest }
+                        }
+                        HANDLE_LINKED_PROGRAM => {
+                            let mut digest = [0u8; 32];
+                            digest.copy_from_slice(sr.take(32)?);
+                            DurableHandleKind::LinkedProgram { digest }
+                        }
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
                     handles.push(DurableHandleSnap { handle, name, kind });
@@ -2966,6 +2996,16 @@ mod tests {
                         table_idx: 0,
                         unit_idx: 0,
                     },
+                },
+                DurableHandleSnap {
+                    handle: 6,
+                    name: Some("alloc_lib".into()),
+                    kind: DurableHandleKind::CompiledLibrary { digest: [0xA5; 32] },
+                },
+                DurableHandleSnap {
+                    handle: 7,
+                    name: Some("worker_prog".into()),
+                    kind: DurableHandleKind::LinkedProgram { digest: [0x5A; 32] },
                 },
             ],
             jit_table_log2: 6,

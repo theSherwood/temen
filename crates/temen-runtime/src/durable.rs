@@ -170,16 +170,6 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                         "live un-attested Code handle",
                     ));
                 }
-                CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(_)) => {
-                    return Err(RuntimeSnapshotError::NonDurable(
-                        "live CompiledLibrary handle",
-                    ));
-                }
-                CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(_)) => {
-                    return Err(RuntimeSnapshotError::NonDurable(
-                        "live LinkedProgram handle",
-                    ));
-                }
                 CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
                     return Err(RuntimeSnapshotError::NonDurable(
                         "live Offer/LiveImpl handle",
@@ -411,6 +401,16 @@ pub(crate) fn capture_domain_artifact(
                     DurableHandleKind::JitCode {
                         table_idx: *table_idx,
                         unit_idx: remapped_unit_idx,
+                    }
+                }
+                CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(lib)) => {
+                    DurableHandleKind::CompiledLibrary {
+                        digest: lib.digest(),
+                    }
+                }
+                CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(prog)) => {
+                    DurableHandleKind::LinkedProgram {
+                        digest: prog.digest(),
                     }
                 }
                 _ => continue,

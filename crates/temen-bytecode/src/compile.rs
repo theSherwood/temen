@@ -749,6 +749,12 @@ pub struct BcPicMeta {
     pub entry_params: Box<[temen_ir::ValType]>,
     pub entry_results: Box<[temen_ir::ValType]>,
     pub unit_flags: u8,
+    /// Canonical 32-byte `link_unit_digest` populated by `temen-runtime::compile_library_bytecode`
+    /// (`#3345`).
+    pub unit_digest: [u8; 32],
+    /// Canonical encoded `LinkUnit` IR bytes shared via `Arc<[u8]>` so `Jit.link_library` units
+    /// can materialize runnable `TAG_JIT` IR on freeze (`#3345`).
+    pub raw_unit_ir: std::sync::Arc<[u8]>,
 }
 
 /// Compiled, immutable module artifact for `Engine::Bytecode`.
@@ -934,6 +940,8 @@ fn compile_module_inner(
                 .map(|f| f.results.clone().into_boxed_slice())
                 .unwrap_or_default(),
             unit_flags: temen_ir::pic_unit_flags(m),
+            unit_digest: [0u8; 32],
+            raw_unit_ir: std::sync::Arc::from([]),
         })),
         _ => None,
     };

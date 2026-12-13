@@ -1421,12 +1421,14 @@ pub(crate) fn link_compiled_library_into_jit(
         }
     }
 
+    let unit_id = jit.next_unit_id();
     let mut got_words = vec![0u64; layout.total_words()];
     got_words[0] = dbase;
     got_words[1] = 0;
     got_words[2] = 0;
     got_words[3] = u64::from(ref_func_base);
     got_words[4] = 0;
+    got_words[5] = u64::from(unit_id);
     for (i, &addr) in data_sym_addrs.iter().enumerate() {
         got_words[layout.data_sym_word(i)] = addr;
     }
@@ -1461,7 +1463,6 @@ pub(crate) fn link_compiled_library_into_jit(
         mem_log2,
     };
 
-    let unit_id = jit.next_unit_id();
     jit.tables[table_idx].units_left -= 1;
     let unit = Arc::new(RuntimeJitUnit::new_pic_from_sig(
         unit_id,

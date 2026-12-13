@@ -6756,7 +6756,7 @@ fn step_carrier_once_inner<O: StepObserver>(
                             SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
                                 let args_copy = task.exec.cap_args_copy();
                                 let invoke_args = &args_copy[1..nargs as usize];
-                                if allow_coop_yields {
+                                if allow_coop_yields && !tierup_blocked_by_freeze(world) {
                                     if let Some(ref wasm) = unit.wasm {
                                         if invoke_args.len() != unit.entry_params.len()
                                             || nresults as usize != unit.entry_results.len()
@@ -7574,10 +7574,12 @@ fn step_carrier_once_inner<O: StepObserver>(
 
             Step::TierUp { module, func, args } => {
                 // A `GuestFiber` cannot park across an emitted wasm frame (wasm has no stack
-                // switching and bounce tasks run with an empty `fiber_stack`), so only tier up
-                // inside a fiber when `func` is pure of parking/bounce ops; `Root`/`Thread`
-                // carriers tier up unconditionally (zero extra check on the hot path).
+                // switching and bounce tasks run with an empty `fiber_stack`), and a durable
+                // (`FreezeAuthority`) or actively freezing domain cannot preempt mid-wasm-loop to
+                // capture canonical `FrameSnap` (`#3343`), so decline tier-up back to Bytecode
+                // whenever freeze preemption is required.
                 if allow_coop_yields
+                    && !tierup_blocked_by_freeze(world)
                     && (task.kind != ContextKind::GuestFiber || !func_may_park_in_fiber(code, func))
                 {
                     if let Some(mapped) = crate::tierup::tierup_extent(
@@ -7604,6 +7606,16 @@ fn step_carrier_once_inner<O: StepObserver>(
             }
         }
     }
+}
+
+/// True when `world` must stay on preemptible Bytecode instead of entering an emitted wasm-JIT
+/// frame (`#3343`): domains holding `FreezeAuthority` (`is_durable_run()`) or actively handling a
+/// `PollFlags::FREEZE` / frame-freeze request cannot safely enter an un-preemptible wasm loop.
+#[inline]
+fn tierup_blocked_by_freeze(world: &DomainWorld) -> bool {
+    world.is_durable_run()
+        || world.is_frame_freezing()
+        || world.domain.poll_flags().contains(PollFlags::FREEZE)
 }
 
 /// Conservative reachability check used only when a `GuestFiber` is about to tier up: returns
@@ -7713,6 +7725,9 @@ fn attach_parallel_tierup(
     is_child_spawn: bool,
 ) -> Option<PendingLeaf> {
     let tier = world.runtime.parallel_tier()?;
+    if world.is_durable_run() {
+        return None;
+    }
     let prog = world.runtime.register_parallel_program(world, is_root);
     if let (false, Some((entry_func, entry_args))) = (is_child_spawn, entry.as_ref()) {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
@@ -8095,44 +8110,46 @@ fn drive_parallel_loop(
     let has_tier = world.runtime.parallel_tier().is_some();
     loop {
         if let Some(leaf) = pending_leaf.take() {
-            if let Some(tier) = world.runtime.parallel_tier() {
-                let mut call = crate::parallel::EmittedCall::new(
-                    crate::parallel::EmittedTarget::Region {
-                        module: leaf.module,
-                        func: leaf.entry_func,
-                    },
-                    &leaf.entry_args,
-                    world,
-                    carrier_id,
-                    task.ctx,
-                    task.kind,
-                    task.thread_slot.map(u32::from),
-                    task.foreign_ctx_slot,
-                    task.tls,
-                    fuel,
-                    leaf.paged,
-                    leaf.is_leaf,
-                    spill,
-                );
-                let res = (tier.run)(&mut call);
-                task.tls = call.tls;
-                if let Some(addr) = call.fault {
-                    world.record_fault_addr(addr);
-                }
-                match res {
-                    Ok(()) => return ContextExit::Returned(call.results),
-                    Err(Trap::Exit(code)) => {
-                        let exit = ContextExit::Exited(code);
-                        world.ctl.end(exit.clone());
-                        return exit;
+            if !tierup_blocked_by_freeze(world) {
+                if let Some(tier) = world.runtime.parallel_tier() {
+                    let mut call = crate::parallel::EmittedCall::new(
+                        crate::parallel::EmittedTarget::Region {
+                            module: leaf.module,
+                            func: leaf.entry_func,
+                        },
+                        &leaf.entry_args,
+                        world,
+                        carrier_id,
+                        task.ctx,
+                        task.kind,
+                        task.thread_slot.map(u32::from),
+                        task.foreign_ctx_slot,
+                        task.tls,
+                        fuel,
+                        leaf.paged,
+                        leaf.is_leaf,
+                        spill,
+                    );
+                    let res = (tier.run)(&mut call);
+                    task.tls = call.tls;
+                    if let Some(addr) = call.fault {
+                        world.record_fault_addr(addr);
                     }
-                    Err(t) => {
-                        let exit = world
-                            .domain
-                            .terminal_exit()
-                            .unwrap_or(ContextExit::Trapped(t));
-                        world.ctl.end(exit.clone());
-                        return exit;
+                    match res {
+                        Ok(()) => return ContextExit::Returned(call.results),
+                        Err(Trap::Exit(code)) => {
+                            let exit = ContextExit::Exited(code);
+                            world.ctl.end(exit.clone());
+                            return exit;
+                        }
+                        Err(t) => {
+                            let exit = world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(t));
+                            world.ctl.end(exit.clone());
+                            return exit;
+                        }
                     }
                 }
             }
@@ -10619,6 +10636,8 @@ struct ThawCutContext {
     hooks: Arc<dyn LifecycleHooks>,
     caps: Arc<dyn CapHandler>,
     host_jit_grant: Option<JitGrantConfig>,
+    host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary>,
+    host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>>,
     attestation: Option<temen_kernel::Attestation>,
     on_domain_created: Option<Arc<dyn Fn(temen_kernel::DomainId, DomainControl) + Send + Sync>>,
 }
@@ -10728,6 +10747,24 @@ pub(crate) fn restore_cut_from_artifact(
         runtime.set_code_cache(c);
     }
 
+    let mut host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary> = HashMap::new();
+    let mut host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>> = HashMap::new();
+    for g in &cfg.initial_grants {
+        let mut kind = &g.kind;
+        while let crate::powerbox::GrantKind::WithTrust { inner, .. } = kind {
+            kind = inner;
+        }
+        match kind {
+            crate::powerbox::GrantKind::CompiledLibrary(lib) => {
+                host_pic_libs.insert(lib.digest(), lib.clone());
+            }
+            crate::powerbox::GrantKind::LinkedProgram(prog) => {
+                host_pic_progs.insert(prog.digest(), Arc::clone(prog));
+            }
+            _ => {}
+        }
+    }
+
     let mut cut = ThawCutContext {
         runtime,
         budgets,
@@ -10741,6 +10778,8 @@ pub(crate) fn restore_cut_from_artifact(
         hooks: cfg.hooks.clone(),
         caps: Arc::clone(&cfg.caps),
         host_jit_grant,
+        host_pic_libs,
+        host_pic_progs,
         attestation: cfg.attestation,
         on_domain_created: cfg.on_domain_created.clone(),
     };
@@ -11273,17 +11312,83 @@ fn restore_domain_from_artifact(
                     }),
                 )
             }
+            temen_snapshot::runtime::DurableHandleKind::CompiledLibrary { digest } => {
+                let lib = cut
+                    .host_pic_libs
+                    .get(digest)
+                    .ok_or(RuntimeSnapshotError::DigestMismatch)?;
+                (
+                    temen_ir::cap_id::CODE,
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(
+                        lib.clone(),
+                    )),
+                )
+            }
+            temen_snapshot::runtime::DurableHandleKind::LinkedProgram { digest } => {
+                let prog = cut
+                    .host_pic_progs
+                    .get(digest)
+                    .ok_or(RuntimeSnapshotError::DigestMismatch)?;
+                (
+                    temen_ir::cap_id::CODE,
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(
+                        Arc::clone(prog),
+                    )),
+                )
+            }
         };
         if let Some(ref name) = dh.name {
             if let Some(&existing_h) = powerbox.names.get(name) {
-                if let crate::powerbox::CapKind::Jit { table_idx, config } = kind {
-                    if let Some((slot, _)) = powerbox.caps.get_live(existing_h) {
-                        if let Some(entry) = powerbox.caps.get_mut(slot) {
-                            entry.kind = crate::powerbox::CapKind::Jit { table_idx, config };
+                match &kind {
+                    crate::powerbox::CapKind::Jit { table_idx, config } => {
+                        if let Some((slot, _)) = powerbox.caps.get_live(existing_h) {
+                            if let Some(entry) = powerbox.caps.get_mut(slot) {
+                                entry.kind = crate::powerbox::CapKind::Jit {
+                                    table_idx: *table_idx,
+                                    config: *config,
+                                };
+                            }
+                        }
+                        continue;
+                    }
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(
+                        want_lib,
+                    )) => {
+                        let matched = powerbox.caps.get_live(existing_h).is_some_and(|(_, e)| {
+                            matches!(
+                                &e.kind,
+                                crate::powerbox::CapKind::Code(
+                                    crate::powerbox::CodeCap::CompiledLibrary(got)
+                                ) if got.digest() == want_lib.digest()
+                            )
+                        });
+                        if !matched {
+                            return Err(RuntimeSnapshotError::DigestMismatch);
+                        }
+                        if existing_h == dh.handle {
+                            continue;
                         }
                     }
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::LinkedProgram(
+                        want_prog,
+                    )) => {
+                        let matched = powerbox.caps.get_live(existing_h).is_some_and(|(_, e)| {
+                            matches!(
+                                &e.kind,
+                                crate::powerbox::CapKind::Code(
+                                    crate::powerbox::CodeCap::LinkedProgram(got)
+                                ) if got.digest() == want_prog.digest()
+                            )
+                        });
+                        if !matched {
+                            return Err(RuntimeSnapshotError::DigestMismatch);
+                        }
+                        if existing_h == dh.handle {
+                            continue;
+                        }
+                    }
+                    _ => continue,
                 }
-                continue;
             }
         }
         let entry = crate::powerbox::CapEntry {
@@ -12699,6 +12804,9 @@ impl CoopPump {
         is_child_spawn: bool,
     ) {
         let prog = Self::register_program_in(programs, &entry.world, is_root);
+        if entry.world.is_durable_run() {
+            return;
+        }
         if tierup.root.is_empty()
             && tierup.root_fallback.is_none()
             && tierup.leaf.is_none()
@@ -13560,29 +13668,31 @@ impl CoopPump {
                 return PumpStep::Idle { next_deadline_ns };
             };
 
-            // Whole-process leaf start (`#1896`): if accepted and window fits, surface `TierUp`
-            // directly at entry before running any bytecode.
+            // Whole-process leaf start (`#1896`): if accepted, not freezing (`#3343`), and window
+            // fits, surface `TierUp` directly at entry before running any bytecode.
             if let Some(leaf) = entry.pending_leaf.take() {
-                let extent = {
-                    let img = entry.world.image();
-                    crate::tierup::tierup_extent(img.bytecode_mem.as_deref(), leaf.paged)
-                        .map(|m| (m, img.bytecode_mem.as_ref().and_then(|b| b.foreign_id())))
-                };
-                if let Some((mapped, memory)) = extent {
-                    self.pending_tierup = Some(PendingTierUp {
-                        entry,
-                        dst: TierUpDst::Entry {
-                            module: leaf.module,
-                            parks: leaf.parks,
-                        },
-                    });
-                    return PumpStep::TierUp {
-                        module: leaf.module,
-                        func: leaf.entry_func,
-                        argv: leaf.entry_args.into_boxed_slice(),
-                        mapped,
-                        memory,
+                if !tierup_blocked_by_freeze(&entry.world) {
+                    let extent = {
+                        let img = entry.world.image();
+                        crate::tierup::tierup_extent(img.bytecode_mem.as_deref(), leaf.paged)
+                            .map(|m| (m, img.bytecode_mem.as_ref().and_then(|b| b.foreign_id())))
                     };
+                    if let Some((mapped, memory)) = extent {
+                        self.pending_tierup = Some(PendingTierUp {
+                            entry,
+                            dst: TierUpDst::Entry {
+                                module: leaf.module,
+                                parks: leaf.parks,
+                            },
+                        });
+                        return PumpStep::TierUp {
+                            module: leaf.module,
+                            func: leaf.entry_func,
+                            argv: leaf.entry_args.into_boxed_slice(),
+                            mapped,
+                            memory,
+                        };
+                    }
                 }
             }
 
