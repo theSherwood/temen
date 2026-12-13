@@ -81,7 +81,10 @@ pub use temen_kernel::trust::{TrustLabel, TrustPattern, TrustSet};
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_mem::Region;
 pub use temen_snapshot::runtime::{
-    decode_runtime_artifact, ContextFramesKind, ContextFramesSnap, DurableHandleKind,
+    apply_page_delta, artifact_digest, decode_runtime_artifact, decode_runtime_artifact_or_delta,
+    diff_page_snaps, encode_delta_artifact, encode_delta_artifact_with_pages,
+    encode_runtime_artifact, materialize_artifact_chain, ContextFramesKind, ContextFramesSnap,
+    DeltaArchive, DeltaBaseSnap, DeltaEmitKind, DeltaFoldPolicy, DeltaRecord, DurableHandleKind,
     DurableHandleSnap, FrameSnap, FrameVal, JitTableSnap, JitUnitSnap, RuntimeArtifact,
     RuntimeSnapshotError, SetJmpSnap,
 };

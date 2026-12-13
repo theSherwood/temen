@@ -985,6 +985,14 @@ mod pal {
         libc::mprotect(base as *mut c_void, len, p) == 0
     }
 
+    /// Async-signal-safe RW upgrade for write-protect dirty-page fault handling (`#3314`).
+    ///
+    /// # Safety
+    /// `[base, base+len)` must be a page-aligned committed sub-range of a live `GuestWindow`.
+    pub(super) unsafe fn protect_single_rw(base: *mut u8, len: usize) -> bool {
+        libc::mprotect(base as *mut c_void, len, libc::PROT_READ | libc::PROT_WRITE) == 0
+    }
+
     /// Release a whole reservation from [`reserve`].
     ///
     /// # Safety
@@ -1229,6 +1237,15 @@ mod pal {
             };
         }
         true
+    }
+
+    /// Single-page RW upgrade for write-protect dirty-page fault handling inside Windows VEH (`#3314`).
+    ///
+    /// # Safety
+    /// `[base, base+len)` must be a page-aligned committed private sub-range of a live `GuestWindow`.
+    pub(super) unsafe fn protect_single_rw(base: *mut u8, len: usize) -> bool {
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) != 0
     }
 
     /// Release a whole reservation from [`reserve`] — **every fragment of it**. After [`commit_rw`]
@@ -1549,8 +1566,15 @@ mod pal {
         let ep = &*ep;
         let rec = &*ep.ExceptionRecord;
         if rec.ExceptionCode == STATUS_ACCESS_VIOLATION {
+            // ExceptionInformation[0]: 0 = read, 1 = write, 8 = DEP.
             // ExceptionInformation[1] is the faulting address for an access violation.
+            let is_write = rec.ExceptionInformation[0] == 1;
             let addr = rec.ExceptionInformation[1];
+            // #3314 — opt-in write-protect dirty-page tracking: upgrade logically-RW overlay pages
+            // transparently before TRY/GUARD unwinding; real Ro/None faults decline and fall through.
+            if is_write && super::try_handle_wp_fault(addr, 1) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             // #2996 — a host access to the window that may fault: back to its own landing, the
             // guarded call's state untouched.
             if let Some(f) = TRY
@@ -1831,6 +1855,9 @@ mod pal {
     pub(super) unsafe fn protect(_base: *mut u8, _len: usize, _prot: Prot) -> bool {
         false
     }
+    pub(super) unsafe fn protect_single_rw(_base: *mut u8, _len: usize) -> bool {
+        false
+    }
     pub(super) unsafe fn release(_base: *mut u8, _total: usize) {}
     pub(super) fn install_guard() {}
     #[allow(clippy::too_many_arguments)]
@@ -1861,6 +1888,306 @@ mod pal {
     pub(super) fn swap_fault_range(_lo: usize, _hi: usize) -> Option<(usize, usize)> {
         None
     }
+}
+
+// ======================= Write-protect dirty-page feeder (`#3314`) ============================
+// Lock-free, async-signal-safe (Unix `SIGSEGV`/`SIGBUS`) and VEH-safe (Windows) write-protect
+// fault handler feeding `temen_mem::DirtyBitmap` directly (Invariant #15: one canonical dirty
+// bitmap, no shadow-copy pool). Zero overhead when unarmed (fast path is a single relaxed atomic
+// load of `WP_ACTIVE_COUNT == 0` only on hardware faults).
+
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use temen_mem::DirtyBitmap;
+
+/// Maximum concurrent dirty-tracked `KernelMemory` windows process-wide.
+const MAX_WP_TRACKERS: usize = 1024;
+/// Maximum byte span covered by the per-host-page write-protect overlay (4 GiB, matching
+/// `temen_mem::DirtyBitmap`'s 4 GiB ceiling).
+const MAX_WP_BYTES: u64 = 1u64 << 32;
+
+static WP_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WP_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+/// Number of fault handlers currently scanning or servicing `WP_SLOTS`. `WpHandle::drop` waits
+/// for this counter to drain to 0 after clearing its slot (`SeqCst`) before freeing `WpTracker`,
+/// preventing use-after-free with zero locks in the signal handler.
+static WP_SCAN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static WP_SLOTS: [AtomicPtr<WpTracker>; MAX_WP_TRACKERS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const NULL_SLOT: AtomicPtr<WpTracker> = AtomicPtr::new(core::ptr::null_mut());
+    [NULL_SLOT; MAX_WP_TRACKERS]
+};
+/// Host-only mutex serializing slot allocation/free in `WP_SLOTS` — NEVER acquired by the
+/// signal/VEH fault handler.
+static WP_REG_LOCK: Mutex<()> = Mutex::new(());
+
+struct WpTracker {
+    base: usize,
+    tracked_bytes: usize,
+    host_page: usize,
+    npages: usize,
+    /// Per-host-page bitmask: `1` iff this host page is logically `PageProt::Rw` (anonymous,
+    /// non-backed, above `null_guard`) and therefore eligible for transparent RW upgrade on a
+    /// write fault. Cleared + drained (`wait_in_flight`) BEFORE any OS downgrade to `Ro`/`None`
+    /// or `SharedRegion` aliasing so a true guest `Ro`/`None` fault is never mistaken for a
+    /// dirty-tracking fault.
+    wp_armed: Box<[AtomicU64]>,
+    /// Canonical lock-free 4 KiB dirty-page bitmap (`temen_mem::DirtyBitmap`).
+    dirty: DirtyBitmap,
+    /// Active fault handlers currently servicing a page inside this tracker.
+    in_flight: AtomicU32,
+    /// Fast toggle for `is_active()`.
+    active: AtomicBool,
+}
+
+impl WpTracker {
+    #[inline]
+    fn is_wp_armed(&self, hp: usize, ord: Ordering) -> bool {
+        if hp >= self.npages {
+            return false;
+        }
+        let w = self.wp_armed[hp >> 6].load(ord);
+        (w & (1u64 << (hp & 63))) != 0
+    }
+
+    #[inline]
+    fn set_wp_bit(&self, hp: usize) {
+        if hp < self.npages {
+            self.wp_armed[hp >> 6].fetch_or(1u64 << (hp & 63), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_wp_bit(&self, hp: usize) {
+        if hp < self.npages {
+            self.wp_armed[hp >> 6].fetch_and(!(1u64 << (hp & 63)), Ordering::SeqCst);
+        }
+    }
+
+    fn clear_all_wp_bits(&self) {
+        for w in self.wp_armed.iter() {
+            if w.load(Ordering::Relaxed) != 0 {
+                w.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Owned registration handle for a `KernelMemory`'s opt-in write-protect dirty tracker (`#3314`).
+pub(crate) struct WpHandle {
+    slot: usize,
+    ptr: *mut WpTracker,
+}
+
+// SAFETY: `WpTracker` uses atomic synchronization exclusively and is pinned on the heap for
+// the lifetime of `WpHandle` (freed only after unregistering from `WP_SLOTS` and draining
+// `WP_SCAN_IN_FLIGHT`).
+unsafe impl Send for WpHandle {}
+unsafe impl Sync for WpHandle {}
+
+impl WpHandle {
+    /// Register a new write-protect tracker for `[base, base + reserved.min(4 GiB))`.
+    /// Returns `None` if `base` is null, `reserved == 0`, or all `MAX_WP_TRACKERS` slots are full.
+    pub(crate) fn try_register(base: *mut u8, reserved: u64) -> Option<Self> {
+        if base.is_null() || reserved == 0 {
+            return None;
+        }
+        install_guard();
+        let host_page = page_size();
+        let tracked_bytes = reserved.min(MAX_WP_BYTES) as usize;
+        let npages = tracked_bytes.div_ceil(host_page);
+        let nwords = npages.div_ceil(64).max(1);
+        let mut wp_armed = Vec::with_capacity(nwords);
+        for _ in 0..nwords {
+            wp_armed.push(AtomicU64::new(0));
+        }
+        let tracker = Box::new(WpTracker {
+            base: base as usize,
+            tracked_bytes,
+            host_page,
+            npages,
+            wp_armed: wp_armed.into_boxed_slice(),
+            dirty: DirtyBitmap::new(tracked_bytes as u64),
+            in_flight: AtomicU32::new(0),
+            active: AtomicBool::new(true),
+        });
+        let raw = Box::into_raw(tracker);
+        let _guard = WP_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, slot) in WP_SLOTS.iter().enumerate() {
+            if slot.load(Ordering::Relaxed).is_null() {
+                slot.store(raw, Ordering::Release);
+                let prev_hw = WP_HIGH_WATER.load(Ordering::Relaxed);
+                if idx + 1 > prev_hw {
+                    WP_HIGH_WATER.store(idx + 1, Ordering::Release);
+                }
+                WP_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
+                return Some(Self {
+                    slot: idx,
+                    ptr: raw,
+                });
+            }
+        }
+        // Registry full: drop the allocation and fail soft (caller falls back to compare-by-page).
+        // SAFETY: `raw` was never published to `WP_SLOTS`.
+        unsafe { drop(Box::from_raw(raw)) };
+        None
+    }
+
+    #[inline]
+    fn tracker(&self) -> &WpTracker {
+        // SAFETY: `self.ptr` stays valid until `Drop::drop` finishes draining `WP_SCAN_IN_FLIGHT`.
+        unsafe { &*self.ptr }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.tracker().active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_active(&self, active: bool) {
+        self.tracker().active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn tracked_bytes(&self) -> u64 {
+        self.tracker().tracked_bytes as u64
+    }
+
+    #[inline]
+    pub(crate) fn dirty(&self) -> &DirtyBitmap {
+        &self.tracker().dirty
+    }
+
+    /// Mark host page range `[first_hp, last_hp)` eligible for write-protect upgrade.
+    pub(crate) fn set_wp_range(&self, first_hp: usize, last_hp: usize) {
+        let t = self.tracker();
+        let hi = last_hp.min(t.npages);
+        for hp in first_hp..hi {
+            t.set_wp_bit(hp);
+        }
+    }
+
+    /// Clear host page range `[first_hp, last_hp)` from write-protect eligibility and wait for
+    /// any concurrent in-flight fault handler on this tracker to complete before the caller
+    /// downgrades OS permissions (`Ro`/`None`) or aliases a `SharedRegion`.
+    pub(crate) fn clear_wp_range_and_drain(&self, first_hp: usize, last_hp: usize) {
+        let t = self.tracker();
+        let hi = last_hp.min(t.npages);
+        for hp in first_hp..hi {
+            t.clear_wp_bit(hp);
+        }
+        self.wait_in_flight();
+    }
+
+    /// Clear all host-page write-protect bits and drain in-flight fault handlers.
+    pub(crate) fn clear_all_and_drain(&self) {
+        let t = self.tracker();
+        t.clear_all_wp_bits();
+        self.wait_in_flight();
+    }
+
+    #[inline]
+    pub(crate) fn wait_in_flight(&self) {
+        let t = self.tracker();
+        while t.in_flight.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for WpHandle {
+    fn drop(&mut self) {
+        {
+            let _guard = WP_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            WP_SLOTS[self.slot].store(core::ptr::null_mut(), Ordering::SeqCst);
+            WP_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        // Wait for every signal/VEH handler that could have observed `self.ptr` before our
+        // `SeqCst` null store to finish scanning/handling before freeing the heap allocation.
+        while WP_SCAN_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+        // SAFETY: `self.ptr` is unreachable from `WP_SLOTS` and no fault handler is scanning.
+        unsafe { drop(Box::from_raw(self.ptr)) };
+    }
+}
+
+/// Lock-free, async-signal-safe write-protect dirty-page fault handler (`#3314`).
+///
+/// `is_write`: `1` = confirmed write fault, `0` = confirmed read/exec fault, `-1` = unknown arch
+/// (allowed because `wp_armed == 1` guarantees OS protection is `>= PROT_READ`, never `PROT_NONE`).
+/// Returns `true` if the fault was a write-protect dirty fault (page upgraded to RW and recorded
+/// in `DirtyBitmap` so the CPU may retry the faulting store).
+pub(crate) fn try_handle_wp_fault(addr: usize, is_write: i32) -> bool {
+    // Fast path: 1 relaxed atomic load when no window has dirty tracking armed.
+    if is_write == 0 || WP_ACTIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    WP_SCAN_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let mut handled = false;
+    let hw = WP_HIGH_WATER.load(Ordering::Acquire).min(MAX_WP_TRACKERS);
+    for slot in &WP_SLOTS[..hw] {
+        let ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `WP_SCAN_IN_FLIGHT > 0` guarantees `WpHandle::drop` will not free `ptr` until
+        // after our `fetch_sub` below.
+        let t = unsafe { &*ptr };
+        if addr < t.base || addr - t.base >= t.tracked_bytes {
+            continue;
+        }
+        let off = addr - t.base;
+        let hp = off / t.host_page;
+        if !t.is_wp_armed(hp, Ordering::Acquire) {
+            break;
+        }
+        // Announce in-flight handling and re-check `wp_armed` with `SeqCst` so a concurrent
+        // `clear_wp_range_and_drain` either sees `in_flight > 0` and waits for us, or we see
+        // `wp_armed == 0` here and decline before calling `mprotect`.
+        t.in_flight.fetch_add(1, Ordering::SeqCst);
+        if t.is_wp_armed(hp, Ordering::SeqCst) {
+            let page_base = (t.base + hp * t.host_page) as *mut u8;
+            // SAFETY: `wp_armed[hp] == 1` guarantees this host page is committed anonymous RW
+            // guest memory within `t`'s live `GuestWindow`.
+            let upgraded = unsafe { pal::protect_single_rw(page_base, t.host_page) };
+            if upgraded {
+                t.dirty
+                    .mark_range((hp * t.host_page) as u64, t.host_page as u64);
+                handled = true;
+            } else {
+                // Rare `ENOMEM` (`vm.max_map_count` on Linux): merge the maximal contiguous
+                // `wp_armed == 1` run containing `hp` back into a single RW VMA (strictly
+                // reducing VMA count without ever touching any Ro/None/Backed page).
+                let mut lo = hp;
+                while lo > 0 && t.is_wp_armed(lo - 1, Ordering::Acquire) {
+                    lo -= 1;
+                }
+                let mut hi = hp + 1;
+                while hi < t.npages && t.is_wp_armed(hi, Ordering::Acquire) {
+                    hi += 1;
+                }
+                let run_off = lo * t.host_page;
+                let run_len = (hi - lo) * t.host_page;
+                // SAFETY: every page in `[lo, hi)` has `wp_armed == 1` (committed anonymous RW).
+                if unsafe { pal::protect_single_rw((t.base + run_off) as *mut u8, run_len) } {
+                    t.dirty.mark_range(run_off as u64, run_len as u64);
+                    handled = true;
+                }
+            }
+        }
+        t.in_flight.fetch_sub(1, Ordering::Release);
+        break;
+    }
+    WP_SCAN_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    handled
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn temen_try_handle_wp_fault(addr: usize, is_write: i32) -> i32 {
+    i32::from(try_handle_wp_fault(addr, is_write))
 }
 
 // ============================ PAL conformance test ============================================

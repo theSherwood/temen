@@ -484,6 +484,7 @@ pub(crate) fn capture_domain_artifact(
         jit_tables,
         host_caps,
         context_frames,
+        delta_base: None,
     }
 }
 
