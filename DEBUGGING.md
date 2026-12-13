@@ -1,37 +1,38 @@
-# Debugging & observability — work scoping
+# Debugging & observability — architecture & work scoping
 
-Status: **scoping draft**, written 2026-06-15. Branch: `claude/charming-johnson-pmlsnr`.
+> **Status (updated 2026-12, `#3316` / `#3336`–`#3344`): single-runtime `RuntimeDebugSession` over
+> `driver.rs` (`StepObserver` / `CoopQueueObserver`), unified `CheckpointLadder<T>` over 4 KiB
+> `PageImage` (retiring `UndoJournal`, `#3337`), `CapTape` park-to-wake replay (`#2558`), and
+> DAP `attach` / `temen/freezeArtifact` live-attach over canonical `v61` `FrameSnap` artifacts
+> (`#3344`).** The legacy `temen-interp::Inspector`, `DebugRun`, `ScheduledDebugRun`, and
+> `UndoJournal` are retired; historical workstream notes below preserve design rationale.
 
-This document is the **work-breakdown and detailed design** for the debugging effort. The
-**rationale and decisions** live in `DESIGN.md` §19 (pillars), §12/§23 (concurrency), §5/§3d
+This document is the **architecture, work-breakdown, and detailed design** for the debugging effort.
+The **rationale and decisions** live in `DESIGN.md` §19 (pillars), §12/§23 (concurrency), §5/§3d
 (the two-stack split), §15 (metering/`Monitor`), §18 (the model checker), §2a (debug info is
-untrusted-for-escape). This doc does not restate those; it scopes the *work* each pillar
-implies — current substrate, design sketch, API surface, dependencies, open questions, effort,
-and acceptance — and proposes a build sequence. Keep §19 as the canonical "why"; keep this as
-the canonical "what/how/when."
+untrusted-for-escape). Keep §19 as the canonical "why"; keep this as the canonical "what/how/when."
 
 ---
 
 ## 0. Framing
 
-§19 names four pillars. The 2026-06 reassessment (this branch) established that their
-*architectural premises are built and cross-platform-validated* — the out-of-band control
-stack + per-fiber two-stack split (§5/§3d, `temen-fiber`), the deterministic interpreter oracle
-(§12/§18, `run_scheduled`/`explore_all`), capabilities (§3c/§7), and SSA promotion (§3d) — but
-the *debug surfaces themselves* are not. So this is not green-field design; it is wiring known
-surfaces onto substrate that already exists and is tested.
+§19 names four pillars, all now shipped on the unified `temen-runtime` substrate — the out-of-band
+control stack + per-fiber two-stack split (§5/§3d, `temen-fiber`), deterministic `RunMode::Cooperative`
+execution (`temen-runtime`), capabilities (§3c/§7), and SSA promotion (§3d).
 
 Design invariants every workstream inherits (do not relitigate; see §19/§2a):
 
-- **Debugger = a host-side capability** (an `Inspector`/`Debugger`, shaped like §15 `Monitor`):
+- **Debugger = a host-side capability** (`RuntimeDebugSession`, shaped like §15 `Monitor`):
   it *observes* from outside, never widens the guest's authority.
 - **Debug info is tooling, untrusted for escape** (§2a): strippable; the verifier never trusts
   it; corrupt/malicious debug info can degrade the debugging experience but **cannot** break
   confinement.
-- **The interpreter is the debug engine; the JIT is the production engine.** The interpreter
-  owns the scheduler (M:N green threads on one OS thread), which is what makes deterministic,
-  controllable multithread debugging possible at all. Surfaces land on the interpreter first;
-  the JIT path is differential-checked against it.
+- **One shared cooperative stepper (`driver.rs`) for production and debugging (`INVARIANTS.md` #15):**
+  `RuntimeDebugSession` (`crates/temen-runtime/src/debug.rs`) drives `Engine::Bytecode` through
+  `driver.rs`'s `step_carrier_once_with_observer` and `drain_coop_queues` using zero-cost generic
+  `StepObserver` and `CoopQueueObserver` traits (`NoopObserver` on production runs; `DebugObserver`
+  under debugging). Production `Engine::Cranelift` domains freeze at any point into a canonical
+  `v61` `FrameSnap` artifact and attach directly into `RuntimeDebugSession` / `temen-dap` (`#3344`).
 
 ---
 
@@ -39,60 +40,60 @@ Design invariants every workstream inherits (do not relitigate; see §19/§2a):
 
 | Capability | State | Where |
 |---|---|---|
-| Out-of-band per-fiber control stack (CFI; backtrace *integrity*) | **Built** | §5/§3d, `temen-fiber`, `fiber_rt` |
-| Deterministic scheduled replay (seed) | **Built** | `temen-interp` `run_scheduled` |
-| Exhaustive DPOR model checker (all interleavings) | **Built** | `temen-interp` `explore_all` (+ `_bruteforce` oracle) |
-| Interp↔JIT differential testing of concurrency | **Built** | `jit_fuzz.rs`, `concurrent_fuzz.rs`, `fiber_fuzz.rs` |
-| SSA promotion (the inspectability-tension source) | **Built** | §3d, frontend promote pass |
-| Fuel/grant metering *properties* | **Built** | `Host::set_grant`, the budget tree, §15 |
-| `call.cap` I/O record log (`CapTape`) — input caps `Clock` + stdin `read` + **any host-fn** (slots **and** buffer writes); replayed for faithful `seek` | **Built — W1 slices 2, 5** | `temen-interp` `Host::record_caps` / `CapTape` / `RecordingMem` |
-| Schedule record log (`SchedTape`) — capture a live interleaving as a replayable plan; seeded schedule fuzzing | **Built — W1 slice 4** (interp; SC ⇒ schedule *is* memory order) | `temen-interp` `Inspector::sched_tape` / `attach_scheduled_seeded` |
-| W7 model-check → replayable witness (find a failing interleaving, reproduce it) | **Built — slice 1** | `temen-interp` `find_schedule` / `replay_schedule` / `Witness` |
-| W1 time-travel — `seek(t)` / `step_back`: single-threaded (op `clock`) **and** multithreaded (global `turn`); faithful via `CapTape` | **Built — slices 1–3** | `temen-interp` `Inspector::seek` / `turn` / `step_back` |
-| Interpreter stepping / breakpoint / watchpoint / call.cap stop / backtrace / value+window read | **Built — slices 1–3** | `temen-interp` `Inspector` (single-threaded) |
-| Multithreaded debugging — fixed-schedule `thread.spawn` guest, per-thread breakpoints, replay a failing interleaving, inspect any thread (`select_task`), time-travel to a global turn | **Built — Milestone B slices 1–3** | `temen-interp` `Inspector::attach_scheduled` / `SchedDriver` |
-| Source-level debugging — chibicc `-g` → `debug.var` + `debug.loc` → named locals & `file:line` (interpreter `source_loc` nearest-preceding) | **Built — W4 slices 5–6** | `codegen_ir.c`, `temen-text`, `temen-interp` |
-| Backtrace *materialization* (unwind tables → frames) | **Built** — gdb-facing DWARF CFI (`.debug_frame`) + a host-side fiber-rooted walk of a *suspended* fiber (W5 JIT/DWARF Stage 4), **and** the always-on **trap-time** backtrace: a JIT trap (memory fault *or* explicit check) symbolizes its stack into `last_trap_backtrace()`, folded into the host kill message (W3 Stages 0–3, unix) | §5, `temen-jit` `trap_backtrace`/`fiber_backtrace`/`dwarf` |
-| Debug-info ABI (frontend-neutral IR waist; source locs + var locs + structured types) | **Built — neutral core + structured `TypeRef` table (text **and** binary); chibicc `-g` emits the full waist; **wasm ingests embedded DWARF (source lines + vars + aggregate/pointer/array types)**; **LLVM ingests `!DILocation` source lines + (`-O0`) `dbg.declare` variables/types from the textual `.ll` metadata (`ll::debug`)** — three independent producers on both halves; DAP consumes types** (D-DBG-7/§6) | `temen-ir` `DebugInfo`/`TypeDef`, `temen-text`, `temen-encode`, `temen-interp`, `codegen_ir.c`, `temen-wasm`, `temen-llvm` |
-| DAP server (interpreter-backed: source breakpoints + **conditions**, **data breakpoints** (watchpoints, incl. cross-thread), frames, locals, **source-line** stepping (in/over/out), **reverse debugging** (single + multithreaded), **multithreaded** per-thread stacks, **`evaluate`** expressions/hover incl. **member/index/arrow** (`a.b`, `arr[i]`, `p->x`), **Variables-pane struct/array/pointer expansion**, **`powerbox` launch mode** — run a capability-using guest (a chibicc `printf`) under the on-ramp I/O powerbox, streaming its captured stdout as `output` events that **rewind on reverse** via the CapTape replay; #1528: it grants the same §14 by-name set the two Run paths do — `instantiator`, plus `budget` (and `child` for a program that exports `_child`) for a guest that spawns detached — so a §5/§14 guest is debuggable at all; **library frames + `justMyCode`** — #2341: §6 `lib_files` (text `debug.lib <file>`) marks a library's code, set where a unit becomes a resident library (`temen_link_lib_open`) and, #2401, by chibicc `-g` for a system header (a file it found on the include search path, such as `<pthread.h>`'s thread trampoline compiled into the program), and relocated by `link`, so it holds per module; its frames are `presentationHint: "subtle"`, and under the launch arg `justMyCode` a step does not end in them and `stopOnEntry` stops on the program's own first line; **structured value shapes** — #2341: a variable or `evaluate` result whose type is in §6's table carries `typeInfo` (`kind` scalar/pointer/array/aggregate/opaque, `size`, a scalar's `encoding`, an array's `count`, and the pointee's or element's summary as `target`), so a client renders it from data, not a C spelling) | **Built — W5 slices 1–6 + W4 slices 8, 10, 11** | `temen-dap` (`DapServer` / `backend` / `expr` / `run_stdio`) |
-| DWARF emission (gdb/lldb on JIT native code) | **Built — W5 JIT/DWARF tier, Stages 0–4** — source-line breakpoints, `print` of register **and** spilled variables, `bt` across guest frames, type DIEs, GDB JIT registration, and a fiber-rooted backtrace; all confirmed under gdb 15.1 (Stage 5 DAP-over-JIT + guest-window-memory var forms deferred) | `temen-jit` `dwarf`/`gdb`/`symbolize`/`var_locations` |
-| `Inspector`/`Monitor` capability *type* | **Missing** (pattern only) | — |
+| Out-of-band per-fiber control stack (CFI; backtrace *integrity*) | **Built** | §5/§3d, `temen-fiber`, `temen-jit` |
+| Unified cooperative debug driver (`RuntimeDebugSession` sharing `driver.rs` via `StepObserver` / `CoopQueueObserver` + `drain_coop_queues`) | **Built (`#3336`, `#3338`)** | `crates/temen-runtime/src/debug.rs`, `driver.rs` |
+| Time-travel debugging (`seek`, `step_back`, single-seek `step_back_source_line`, `reverseContinue`) over unified `CheckpointLadder<T>` + 4 KiB `PageImage` + dirty-aware `restore_bytecode_mem_tracked` (`UndoJournal` retired) | **Built (`#3337`, `#3338`)** | `crates/temen-runtime/src/debug.rs`, `moment.rs` |
+| `call.cap` I/O record/replay log (`CapTape`) — synchronous + park-to-wake async cap completions (`#2558`) replayed faithfully across `seek` / reverse stepping | **Built** | `crates/temen-runtime/src/debug.rs`, `driver.rs` |
+| Live-attach & export workflow — `RuntimeDebugSession::from_artifact` / `from_artifact_bytes`, `freeze_artifact`, DAP `attach` + `temen/freezeArtifact` (Cranelift freeze → DAP time-travel debug/mutate → Cranelift thaw) | **Built (`#3344`)** | `crates/temen-runtime/src/debug.rs`, `crates/temen-dap/src/lib.rs`, `backend.rs` |
+| Stepping, conditional breakpoints, watchpoints, backtrace, value+window read/write, multithreaded & fiber `select_task`, `fork`/pipe debugging | **Built** | `crates/temen-runtime/src/debug.rs` |
+| Exhaustive DPOR model checker & witness replay (all interleavings) | **Built** | `temen-interp` (`explore_all`, `find_schedule`, `replay_schedule`) |
+| Interp↔JIT differential testing of concurrency | **Built** | `crates/temen/tests/`, `crates/temen-runtime/tests/` |
+| Backtrace *materialization* (unwind tables → frames) | **Built** — gdb-facing DWARF CFI (`.debug_frame`), fiber-rooted walk of suspended fibers, and always-on symbolized trap-time backtraces (`last_trap_backtrace()`) | §5, `temen-jit` `trap_backtrace`/`fiber_backtrace`/`dwarf` |
+| Debug-info ABI (frontend-neutral IR waist; `debug.loc` + `debug.var` + structured `TypeDef` + `debug.lib`) | **Built** — chibicc `-g`, `temen-wasm` DWARF, `temen-llvm` `!DILocation`/`dbg.declare`, and `temen-text::parse_module_debug` auto-synthesis | `temen-ir`, `temen-text`, `temen-encode`, `temen-runtime`, `temen-wasm`, `temen-llvm` |
+| DAP server (`temen-dap` over `RuntimeDebugSession` — native stdio & browser wasm32 FFI `temen_dap_request`): `launch` + `attach`, `temen/freezeArtifact`, source + conditional + data breakpoints, forward/reverse stepping, multithreaded stacks, `evaluate`, structured `typeInfo`, `justMyCode`, powerbox streaming | **Built** | `crates/temen-dap`, `browser/` (`web/dap.js`) |
+| DWARF emission (gdb/lldb on Cranelift native code) | **Built (Stages 0–4)** — source-line breakpoints, register + spilled variables, guest backtraces, type DIEs, GDB JIT registration, fiber-rooted backtraces | `temen-jit` `dwarf`/`gdb`/`symbolize`/`var_locations` |
+| `Inspector`/`Monitor` guest capability *type* | **Missing** (host-side `RuntimeDebugSession` only) | — |
 | DRF-or-trap hardened race-detection tier | **Missing** (designed, §12) | — |
 
 ---
 
 ## 1b. Cross-engine debug parity
 
-The project has **three execution engines** but only **two debug modalities**, so "parity" means
-different things depending on which pair you compare:
+Post-`#3191` / `#3316` / `#3344`, production execution runs on **`Engine::Bytecode`** and
+**`Engine::Cranelift`** (plus browser `temen-wasm-jit`), and interactive debugging runs through
+**one** unified engine surface:
 
-- **Tree-walker** (`temen-interp`, the default `run`/`Inspector` path) — the **reference debug engine and
-  correctness oracle**. The full `Inspector` surface (breakpoints + conditions, watchpoints, in/over/out
-  + reverse stepping, time-travel, multithreaded, the whole DAP server) runs here. When you debug *via
-  DAP*, you are always on the tree-walker.
-- **Bytecode** (`temen-interp::bytecode`, the perf rewrite reached by `run_with_host_fast`) — preserves the
-  `IrPc = (block, inst)` debug seam *by construction* (`Program::src` reverse map). `bytecode::ir_trace`
-  reproduces the tree-walker's `seek(0,1,…)` stepping-location sequence op-for-op, but only for
-  **single-vCPU, seam-free** runs; it **falls back to the tree-walker** for watchpoints, real
-  breakpoint-stops, concurrency/coroutines, and time-travel.
-- **JIT** (`temen-jit`) — a *different modality*: it emits **DWARF** for **gdb/lldb** (W5 Stages 0–4) and an
-  always-on trap-time source backtrace; it does **not** use the `Inspector`, and DAP-over-JIT (Stage 5)
-  is deferred. The unifying mechanism that keeps all three agreeing on *where in the source* a program
-  point is, is the §6 debug-info **narrow waist** (W4): every engine consumes the *same* neutral
-  `DebugInfo` (`debug.loc`/`debug.var`/types).
+- **Unified bytecode debug session (`temen-runtime::RuntimeDebugSession`)** — drives `Engine::Bytecode`
+  through the exact same `driver.rs` cooperative stepper (`step_carrier_once_with_observer`,
+  `drain_coop_queues`) that production `run_entry` / `CoopPump` execute, with zero-cost `StepObserver`
+  / `CoopQueueObserver` hooks. Supports breakpoints + conditions, watchpoints, forward + reverse
+  stepping (`CheckpointLadder<T>` + dirty-aware `restore_bytecode_mem_tracked`), `CapTape` replay
+  (including park-to-wake `#2558`), multithreading, fibers, §14 detached children, and `fork`/pipes.
+  `temen-dap` (both native CLI and browser wasm32) drives `RuntimeDebugSession` directly.
+- **Cranelift native JIT (`Engine::Cranelift`)** — provides **two** complementary debug modalities:
+  1. **Live-attach via canonical `v61` `FrameSnap` (`#3344`):** freeze a running Cranelift domain
+     at any safepoint (`DomainControl::trigger_freeze()` or `FreezeAuthority`) into canonical
+     `v61` bytes, attach `RuntimeDebugSession::from_artifact_bytes` (or DAP `attach`) to step,
+     time-travel, inspect, and mutate memory/state, then export via `freeze_artifact` /
+     `temen/freezeArtifact` and thaw straight back onto native Cranelift (with scalar/`v128`
+     `Step::TierUp` + lazy loop OSR, `#3346`).
+  2. **Native DWARF for gdb/lldb** (W5 Stages 0–4) plus always-on symbolized trap-time backtraces.
+- **Historical note:** the legacy `temen-interp::Inspector`, `DebugRun`, `ScheduledDebugRun`, and
+  `UndoJournal` described in older sections below were retired during the single-runtime convergence
+  (`#3191`, `#3336`, `#3337`). Every engine consumes the same §6 neutral `DebugInfo` narrow waist
+  (`debug.loc` / `debug.var` / `TypeDef`).
 
 **What is already protected by tests:**
-- *Bytecode ↔ tree-walker* — `bytecode_debug.rs` (stepping/breakpoint **locations** op-for-op:
-  straight-line/branch/loop/call/trap, results too) + `bytecode_diff.rs` and ~15 per-feature
-  `bytecode_*` suites (value/trap/memory exact-equality, tree-walker as oracle).
+- *Live-attach Cranelift ↔ DAP Bytecode round-trip* — `crates/temen-runtime/tests/time_travel_phase3.rs`
+  (`cranelift_live_attach_debug_mutate_and_resume_3344`, `cranelift_multithread_fiber_debug_roundtrip_3344`)
+  and `crates/temen-dap/tests/` (DAP `attach` + `temen/freezeArtifact`).
 - *JIT debug emission* — `jit_srcloc.rs` (`debug.loc` → `symbolize` → DWARF `.debug_line` round-trip),
   `jit_trap_backtrace.rs`/`interp_trap_backtrace.rs`/`jit_per_fiber_trap.rs` (source backtraces),
   in-crate `symbolize` tests, the `gdb_attach` example (gdb 15.1).
-- *Interp ↔ JIT value/trap parity* — a large cross-engine suite (`simd`, `fiber_fuzz`, `jit_*`,
-  `multivcpu_trap_origin`, `dynlink`, plus temen-llvm `cross_engine`/`corpus_diff`). This is **result**
-  parity, not **debug** parity.
+- *Bytecode ↔ Cranelift value/trap/freeze parity* — `time_travel_phase2.rs`, `time_travel_phase3.rs`,
+  `pic_libraries.rs`, `thaw_trust_boundary.rs`, plus `temen-llvm` `cross_engine`/`corpus_diff`.
 
-### Known gaps (the regression risks this section tracks)
+### Known gaps (historical regression tracker — superseded by single-runtime `RuntimeDebugSession`)
 
 - **G1 — direct cross-engine *source-location* parity assertion. ✅ Landed (`crates/temen/tests/debug_parity.rs`).**
   Compiles one `-g` module and checks the tree-walker's `source_loc`, the bytecode engine's `ir_trace`
@@ -2456,7 +2457,18 @@ end-to-end by every producer and both consumers.
 - *Uninitialized / out-of-scope (S2)*: a `LocList` gap (no range covers the `IrPc`) reports
   `<not yet live>`; reuse the same honest-unavailable path as JIT `<optimized out>`.
 
-## 14. The undo journal — incremental history instead of replay (#1556)
+## 14. The undo journal — incremental history instead of replay (#1556) [RETIRED — `#3337`]
+
+> **Retired (2026-12, `#3337` / `#3338`, PR `#3349`):** `UndoJournal` and its separate per-op
+> pre-image log have been **deleted** in favour of **one** reverse-execution path:
+> `CheckpointLadder<T>` (`#3338`) over 4 KiB page-deduped `PageImage` checkpoints with dirty-aware
+> `restore_bytecode_mem_tracked` (`#3337`) and single-seek `step_back_source_line` (`#3338`).
+> Because `BytecodeMem` tracks dirty 4 KiB pages natively and `restore_bytecode_mem_tracked` writes
+> back only the pages that differ from the target checkpoint, short-tail replay from a nearby
+> `CheckpointLadder` rung delivers sub-millisecond reverse stepping without maintaining a second
+> state-inversion subsystem (`INVARIANTS.md` #15) or per-op watch/pre-image recording overhead.
+> The historical measurements and design analysis below record why the journal was originally built
+> for the retired tree-walker `Inspector`.
 
 §11's sequencing and INTERACTIVE_EMBEDDING.md direction item 2 both put v1 time travel on
 **snapshot-at-intervals + deterministic replay**: `seek(t)` restores the nearest §13 `Ladder` rung and
@@ -2581,18 +2593,26 @@ that as `None` instead of leaving every backward step to fall to `seek` unremark
 Open: DURABILITY.md **R4** (§13 shared-region edges — a design call, since a `Backed`/`SharedRegion`
 page has writers the journal cannot see).
 
-## 15. Ladder rungs share pages (#1459)
+## 15. Ladder rungs share pages (`#1459`, `#3314`, `#3337`, `#3338`)
 
-A `Ladder` rung holds the window as 4 KiB pages, and each page equal to the same page of the rung
-below is shared with it rather than copied (`moment::Image`). So the first rung holds a window and
-each later one the pages the guest changed since. Rungs stay whole, reference-counted images: any
-one restores and evicts on its own, and none is a delta another depends on. `held_bytes`, which the
-byte budget bounds, counts a shared page once.
+`temen-runtime::moment::PageImage` is now the **single** 4 KiB page-deduped window representation
+shared across `moment.rs` (reactor timelines), `debug.rs` (`RuntimeDebugSession`), and
+`temen-snapshot` (`FORMAT_VERSION = 61`). Every rung in the unified **`CheckpointLadder<T>`**
+(`#3338` — serving both `ReactorTimeline` and `RuntimeDebugSession` on one bounded, tick-0-pinned
+eviction structure) shares unchanged 4 KiB `Arc<[u8; 4096]>` pages with the rung below, counting
+each shared page once against `held_bytes`:
 
-It costs one compare of the window per rung taken and nothing between rungs. No write is tracked,
-so it works the same on every tier, the playground's emitted reactors included, and touches nothing
-in the confinement path. `journal_cost` measures it on the DAP's checkpoint ladder (a rung every 1024
-turns, 300 000 turns), taking the debug engine's own snapshots:
+- **Bytecode dirty-page tracking (`#3337`):** `BytecodeMem` maintains a dirty-page bitset across
+  guest writes and `restore_bytecode_mem_tracked` restores only the pages that differ from the
+  target `PageImage`, avoiding full-window copies on every `seek` / `step_back` (and replacing
+  the retired `UndoJournal`).
+- **Native Cranelift write-protect dirty-page tracking (`#3314`):** `KernelMemory` arms OS-level
+  write-protection (`WpTracker` / `WpHandle` in `temen-mem`) so incremental snapshots fold only
+  written 4 KiB pages into `PageImage` and serialize bounded-chain incremental delta artifacts
+  (`TAG_DELTA_BASE = 12`, `DeltaArchive`).
+
+Historical `journal_cost` measurements on the original 4 KiB page-deduped ladder (1024-turn stride,
+300 000 turns):
 
 | guest | window | rungs | flat | held | per rung after the first | take |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -2600,13 +2620,3 @@ turns, 300 000 turns), taking the debug engine's own snapshots:
 | forth | 1 MiB | 103 | 103 MiB | 1.7 MiB (1.6%) | 6.7 KiB | 83 µs |
 | chibicc | 2 MiB | 292 | 602 MiB | 4.6 MiB (0.77%) | 9.3 KiB | 193 µs |
 | synthetic, 1% of pages rewritten | 16 MiB | 32 | 512 MiB | 21 MiB | — | 3.9–4.5 ms |
-
-forth stops at 103 rungs because it compiles its word definitions as `Jit` units, and a unit ends
-the checkpointable subset. A granted `Jit` table with no unit in it does not (#2015): the rebuilt
-run's fresh grant matches it but for the compile quota, which the replay substate carries. The undo
-journal restores into the same run instead, so it cannot take a unit back either; an undo across any
-`compile` attempt declines and `seek` serves it.
-
-#1459's second mechanism, a write-protect overlay that records which pages a guest writes, would
-replace the compare with a fault per first write. At these costs there is nothing yet for it to win
-on the interpreters; it waits for a guest whose window makes the compare the bottleneck.

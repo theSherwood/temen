@@ -1,99 +1,87 @@
 # Durable Domains — Snapshot / Restore / Clone
 
-> **Status (2026-12, `#3316` / `#3319`): canonical host-captured IR frames (`FrameSnap` / `TAG_FRAMES`),
-> unified `PageImage`, and one quiesce path across `Engine::Bytecode` and `Engine::Cranelift` —
-> `temen-durable` and the in-window `ShadowArena` are retired.** This file is the single source of
-> truth for the *design and implementation status* of durable domains. Every verified module (and
-> every §22 guest-JIT unit) freezes and thaws natively without IR instrumentation, without any
-> runtime-private words in guest memory (`INVARIANTS.md` #16), and with seamless cross-engine
-> portability (`Bytecode <-> Cranelift`, `Cooperative <-> Parallel`, plus native un-instrumented
-> Cranelift `fork()` / `self.clone_caller` / `self.reap`). Snapshot format v61 removes `ShadowArena`,
-> `root_sp`, and `durable_slot`/`sp` and requires canonical `TAG_FRAMES` entries for every live
-> thread, fiber, and `ServeHandler`. Historical sections below describing the retired `temen-durable`
-> shadow-stack transform and `ShadowArena` record how the protocol evolved before `#3316`. The
-> master design is `DESIGN.md` (D-notes, §-sections).
->
-> Proposed decision: **D60** (D59 is currently the last). See bottom of file.
+> **Status (2026-12, `#3316` / `#3319` / `#3314` / `#3337`–`#3346`): canonical host-captured IR
+> frames (`FrameSnap` / `TAG_FRAMES`), unified 4 KiB `PageImage` + `WpTracker` dirty-page deltas
+> (`TAG_DELTA_BASE`), and one quiesce/restore path across all five runtime drivers — `temen-durable`,
+> `ShadowArena`, `Memory::shadow`, `Inst::DurableShadowBase`, and `durgen` are retired.** This file
+> is the single source of truth for the *design and implementation status* of durable domains. Every
+> verified module (including §22 guest-JIT units and Stage 4 PIC shared libraries, `#3345`) freezes
+> and thaws natively without IR instrumentation, without any runtime-private words in guest memory
+> (`INVARIANTS.md` #16), and with seamless cross-engine portability (`Bytecode <-> Cranelift`,
+> `Cooperative <-> Parallel`, live-attach into `RuntimeDebugSession`/`temen-dap` `#3344`, plus
+> native uninstrumented Cranelift `fork()` / `self.clone_caller` / `self.reap`). Snapshot
+> `FORMAT_VERSION = 61` carries canonical `TAG_FRAMES` entries for every live root, thread, fiber,
+> and `ServeHandler`, optional bounded-chain `TAG_DELTA_BASE` incremental deltas (`#3314`), and
+> `HANDLE_COMPILED_LIBRARY` / `HANDLE_LINKED_PROGRAM` (`#3345`). Historical sections below noting
+> the retired `temen-durable` shadow-stack transform and `ShadowArena` record how the protocol
+> evolved before `#3316`. The master design is `DESIGN.md` (D60, §21).
 
-**Carve placement is retired** (INVARIANTS.md #13, ruling 2026-09-29; deleted in #1867): every §14
-child runs in a detached window, and the nested carve path is gone from every engine. For this
-document that means the nested subtree freeze that rode the parent's window image (the `UNWINDING`
-broadcast into a child's carve, `FrozenNested` re-attach records, thaw's in-place carve re-attach, the
-carve-named `FreezeAuthority`) is deleted; the surviving mechanism is the detached child's own
-root-shaped artifact (Section 8), rung to unwind by its freeze doorbell under freeze authority over
-the holder's detached progeny (§4, "Detached children"). Carve descriptions below are marked
-**Retired** and are history. Every engine traps the carve spawn `CapFault` (#1867 slice 2), and the
-nested freeze/thaw is deleted on every engine (#1867 slice 3): snapshot v44 drops Section 2's
-nested-child block and the carve-named freeze authority, so an older artifact carrying either is
-refused by its version. The tests that pinned it by spawning a carve child are deleted with the spawn
-(`durable_nesting.rs`'s nested half, `durable_nesting_jit.rs`); the detached path's twins are
-`durable_detached_jit.rs` and temen-interp's `durable_detached_parity.rs`. New work targets the
-detached path, and planned work below that would extend the carve path (JIT nesting parity,
-separate-module carve children, carve-masking fuzz units, nested freeze declines "to be closed") is
-withdrawn — those gaps close by deletion. #1814's divergence (concurrent use of a carve) went with
-the spawn.
+**Carve placement is retired** (`INVARIANTS.md` #13, deleted in `#1867`): every §14 child runs in a
+detached window, and the nested carve path is gone from every engine. Detached children ride
+`TAG_DETACHED` as their own root-shaped `v61` artifacts.
 
-A "durable" domain can be quiesced, serialized to `(window pages + prots, shadow
-control state, handle table)`, and later restored to bytewise-equivalent execution —
-possibly on the other backend, possibly on a different host. The artifact must
-survive: a recompile, a Cranelift version bump, ASLR, and JIT↔interp migration
-(see §1 for the precise meaning of "survive a recompile" — it is narrower than it
-sounds).
+A durable domain can be quiesced, serialized to `(sparse 4 KiB window pages + prots, canonical
+host-captured IR frames, budgets, regions/pipes, durable handles, detached children/twins)`, and
+later restored to bytewise-equivalent execution — on either `Engine::Bytecode` or
+`Engine::Cranelift`, under `RunMode::Cooperative` or `RunMode::Parallel`, or attached into
+`RuntimeDebugSession` / `temen-dap`. The artifact survives recompiles, Cranelift upgrades, ASLR,
+and cross-engine migration.
 
 ---
 
 ## 0. Orientation — how this lands on the existing VM
 
-Grounding the proposal in what already exists (verified against the tree):
+Grounding the post-`#3316` architecture in the live tree:
 
-- **IR shape is ideal for the codec.** `temen-ir` is a flat CFG of block-local typed
-  SSA with explicit block params and **no phi nodes** (`crates/temen-ir/src/lib.rs`
-  `Block { params, insts, term }`). So resume-point liveness is *free*: a
-  continuation block's `params` already are the live set, and the verifier
-  (`temen-verify`) does no liveness/dominance analysis — it is a single linear forward
-  type pass. A function whose blocks capture values of their dominators (#2454) is
-  first converted to that block-local form (`Func::localize`), so the transform's
-  per-block liveness still holds; only the functions it instruments change.
-- **Dispatch primitive exists.** `Terminator::BrTable` (verifier-constrained: valid
-  well-typed arm or trapping default, checks in `crates/temen-verify/src/lib.rs`) is
-  exactly the rewind dispatch we need. No new instruction.
-- **Suspension is explicit IR.** `Suspend`, `ContResume`, `ContNew`, and `CapCall`
-  are real instructions; `Func::uses_concurrency()` already scans for them.
-- **Memory substrate is close.** `temen-mem` owns the window; page protections
-  (`PageProt`) and bulk snapshot-read (`read_into`, `SNAP_CAP`) already exist for the
-  escape-oracle. **Restore (write pages back + re-establish prots) does not exist yet
-  and is new escape-TCB code** — see §6/§9.
-- **Nesting is real.** A child window was a power-of-two sub-range of the parent's via
-  `Window::sub()` (`crates/temen-mask/src/lib.rs`), the §4 subtree. *(Retired: every §14 child now
-  has a window of its own, and `Window::sub` is deleted, #1867.)*
-- **The oracle is production machinery.** `crates/temen/tests/jit_diff.rs` and
-  `fuzz/fuzz_targets/diff.rs` already run every program on interp and JIT and assert
-  equivalence. The new snapshot property (§7) plugs straight in.
-- **Tooling-tier precedent.** `temen-text` is a non-TCB crate depending only on
-  `temen-ir`. The transform pass follows the same pattern (+0 TCB).
+- **One runtime, one freeze/thaw path (`INVARIANTS.md` #15).** All five runtime drivers
+  (`run_entry` Cooperative/Parallel, `CoopPump`, `ParallelRun`, and `RuntimeDebugSession`) share
+  **one** quiesce/capture path (`DomainWorld::quiesce_and_capture_with_frames` +
+  `capture_domain_artifact` in `crates/temen-runtime/src/durable.rs`) and **one** fail-closed thaw
+  path (`restore_cut_from_artifact` in `crates/temen-runtime/src/driver.rs`).
+- **Canonical IR frame schema (`FrameSnap`, `temen-ir::frame_layout`).** `temen-ir` is a flat CFG
+  of typed SSA with explicit block parameters (`Block { params, insts, term }`) and dominator
+  captures verified in a single linear forward pass (`temen-verify`, D74). Every live frame on
+  either engine maps canonically to `(unit_id, func, block, inst, sparse typed SSA values)` with
+  **zero** guest IR transformation and **zero** runtime-private words in guest memory.
+- **Cold-path Cranelift capture (`TRAP_FREEZE`) & resumed re-entry (`#3334`, `#3346`).**
+  `temen-jit` emits out-of-line cold `TRAP_FREEZE` spill blocks at poll safepoints and call/cap
+  boundaries (reading dynamic `unit_id` from `[got + PicLayout::OFF_UNIT_ID]` in PIC libraries,
+  `#3345`). On thaw, `Engine::Cranelift` resumes frozen frames via `ExecState` over live
+  `KernelMemory` and immediately re-enters native Cranelift on both scalar and `v128` calls
+  (`Step::TierUp`) plus lazy loop-header OSR (`#3346`).
+- **Unified 4 KiB `PageImage` + dirty-page tracking (`#3314`, `#3337`, `#3338`).** `moment.rs`,
+  `debug.rs`, and `temen-snapshot` all share 4 KiB page-deduped `PageImage`s, backed by
+  `BytecodeMem` dirty-page bitsets on Bytecode and OS write-protection (`WpTracker` / `WpHandle` in
+  `temen-mem`) on native Cranelift, with bounded-chain incremental deltas (`TAG_DELTA_BASE = 12`,
+  `DeltaArchive`).
+- **Browser wasm-JIT freeze guard (`#3343`).** `CoopPump` and `ParallelRun` check
+  `tierup_blocked_by_freeze` (`is_durable_run() || is_frame_freezing() || PollFlags::FREEZE`) and
+  decline un-preemptible wasm-JIT `Step::TierUp` / `pending_leaf` transitions so durable and
+  actively freezing domains always stay preemptible at bytecode backedges.
+- **Structure-aware fuzzing & differential tests (`#3342`).** `fuzz/fuzz_targets/framesnap_thaw.rs`
+  continuously fuzzes untrusted `FrameSnap` artifacts against `restore_cut_from_artifact`, and
+  `time_travel_phase2.rs` / `time_travel_phase3.rs` / `pic_libraries.rs` / `thaw_trust_boundary.rs`
+  pin cross-engine freeze/thaw equivalence.
 
 ---
 
 ## 1. Goal & non-goals
 
-**Goal.** Capture a running durable domain into a backend-independent,
-recompile-survivable artifact and resume it later.
+**Goal.** Capture any running verified domain into a backend-independent, recompile-survivable
+canonical `FORMAT_VERSION = 61` artifact and resume it later on any engine or interactive debugger.
 
-**What "survives a recompile" precisely means** (this needs to be exact — see
-Risk R5):
-- **Backend recompile / Cranelift bump / ASLR / JIT↔interp:** yes. The suspended
-  state is IR-level and references no native address, register, or compiled code.
-- **Re-running the *transform* (different block-splitting → different resume-id
-  numbering):** **no, not automatically.** The shadow-stack schema is a function of
-  the instrumented module's structure. The artifact is therefore *backend-portable*
-  but *coupled to a specific instrumented-module identity*. The snapshot format must
-  carry the instrumented-module hash; restore requires the same instrumented module.
-  (This is asyncify's "can't thaw into a differently-compiled binary.")
+**What "survives a recompile" precisely means:**
+- **Backend recompile / Cranelift bump / ASLR / `Bytecode <-> Cranelift` / `Coop <-> Parallel` /
+  DAP live-attach:** **yes.** Suspended state is canonical IR `(unit_id, func, block, inst, typed
+  SSA values)` and references no native address, register assignment, or compiled code layout.
+- **Changing the source module's IR:** **no.** The artifact binds the canonical 32-byte
+  `module_digest` of the uninstrumented verified module (and per-library `link_unit_digest` /
+  `program_digest` for Stage 4 PIC handles, `#3345`); restore refuses on mismatch.
 
-**Non-goals.** Snapshotting non-durable domains (they pay nothing — §6). Capturing a
-native stack as bytes (dies on relocation/recompile — §2). A built-in scheduler or
-M:N runtime (orthogonal; honours D22/D56 — the VM ships *mechanism, not a
-scheduler*).
+**Non-goals.** Capturing a raw native stack as bytes (dies on relocation/recompile). A built-in
+scheduler or M:N runtime (orthogonal; honours D22/D56 — the VM ships *mechanism, not a
+scheduler*). Freezable execution inside browser wasm-JIT emitted code (`#3343` declines tier-up when
+freeze is authorized or active so execution stays on preemptible `Engine::Bytecode`).
 
 **Clarification — a reactor *moment* is not a counter-example to the first non-goal (2026-09-15,
 #1457).** A reactor moment (a `temen_runtime::moment::Moment` — moved from retired `temen_interp::moment::Moment` in `#3236` — whose continuation is `None`) captures an **un-instrumented**
@@ -222,82 +210,86 @@ committed extent, which this host is about to allocate, has to fit a `usize`
 
 ---
 
-## 2. Mechanism — IR-level freeze/thaw (the codec)
+## 2. Mechanism — canonical host-captured IR frames (`FrameSnap` / `TRAP_FREEZE`)
 
-The native stack is a continuation in the least durable schema possible: *these exact
-addresses in this exact build*. So we never serialize it. Instead a **durable** domain
-is compiled through one IR→IR pass that lets each fiber flatten itself into
-guest-resident, IR-level state and rebuild itself from it. The native stack remains
-the runtime suspension mechanism (scheduling, fault-driven yield, hot suspend); the
-transform is only the **codec** for `fiber.freeze` / `fiber.thaw`.
+The native stack is a continuation in the least durable schema possible: *these exact addresses in
+this exact build*. So we never serialize raw native stack bytes. Instead, post-`#3316`, **every**
+verified module captures and restores **canonical IR frames** (`FrameSnap` in `TAG_FRAMES`) on the
+host side without rewriting guest IR and without storing any control words in guest memory
+(`INVARIANTS.md` #16):
 
-**The transform** (output is ordinary verifier-passing IR; no new instructions):
+- **Canonical frame representation (`crates/temen-ir/src/frame_layout.rs`, `temen-snapshot`):**
+  Each live frame is `(unit_id, func_idx, block_idx, inst_idx, invoke_flags, values)` where
+  `values` is a sparse ascending list of `(reg_idx, FrameVal)` (with zero values elided) over the
+  function's deterministic `FrameLayout` (`i32`/`i64`/`f32`/`f64`/`v128`). A frame's `(block, inst)`
+  is either a safepoint (entry/backedge/call/cap/join/wait/suspend) or an active call frame waiting
+  for its callee's return values.
+- **Capture on `Engine::Bytecode`:** When `PollFlags::FREEZE` fires or `DomainWorld::trigger_frame_freeze()`
+  latches, every live carrier stops at its next safepoint and `ExecState::capture_frames` directly
+  reads the bytecode register file into canonical `Vec<FrameSnap>`.
+- **Capture on `Engine::Cranelift` (`#3334`, `#3345`):** Each function compiled with `freezable = true`
+  emits out-of-line cold `TRAP_FREEZE` spill blocks at poll safepoints and call/cap/join/wait/suspend
+  boundaries. On the hot path, `PollFlags::FREEZE` rides the existing single-word `domain_poll`
+  check; when triggered, the guest jumps to the cold stub, calls `krt_freeze_push_frame` with its
+  `(unit_id, func, block, inst)` (loading dynamic `unit_id` from `[got + PicLayout::OFF_UNIT_ID]` in
+  Stage 4 PIC libraries, `#3345`) plus live SSA values, and unwinds `TRAP_FREEZE` back through every
+  active caller frame — including §22 guest-JIT units (`mark_last_frame_jit_invoke`) and native
+  `fork()` / `self.clone_caller` / `self.reap`.
+- **Restore & resumed execution (`#3334`, `#3346`):** `restore_cut_from_artifact` validates every
+  `FrameSnap` against the target module/unit's `FrameLayout`, rebuilds `ExecState` over the domain's
+  live memory (`BytecodeMem` or `KernelMemory`), and resumes:
+  - On `Engine::Bytecode` (and `RuntimeDebugSession` / `temen-dap`), `ExecState` executes directly.
+  - On `Engine::Cranelift`, `run_cranelift_resumed_exec` steps the restored frame(s) over live
+    `KernelMemory` via `CraneliftBridge`, immediately re-entering native Cranelift via `Step::TierUp`
+    on every scalar **and `v128`** `Call` / `CallIndirect` (`ktramp_v128_{idx}` + `run_entry_raw_slots`,
+    `#3346`), and lazily OSR-compiling hot resumed loops at the 2nd 256-backedge quantum (`512`
+    backedges) into a verified 1-function `IrModule` (`osr_block 0 -> osr_block 1`) that supports
+    full mid-OSR double-freeze remapping (`#3346`).
 
-- **State word** (per vCPU, in-window): `NORMAL | UNWINDING | REWINDING`.
-- **Shadow stack** (in-window): per frame, a *resume id* (small int enumerating a
-  function's resume points) + the values live across that point.
-- **Resume points = block heads.** Split each block after a may-suspend call; the
-  continuation block's params *are* the live set (block-local SSA → liveness is
-  explicit, no analysis).
-- **Unwind:** after each may-suspend call, `if UNWINDING → spill continuation block's
-  args to the shadow frame, push resume id, return`. Propagates out to the host.
-- **Rewind:** function prologue, `if REWINDING → br_table over resume blocks`; each
-  arm reloads its params from the shadow frame and re-issues the in-flight call.
-  Dispatch is the existing, verified `br_table`.
-
-**Freeze** = host sets `UNWINDING`, drives every fiber (suspend sites are resume
-points) until all native stacks are empty. **Thaw** = restore memory, set
-`REWINDING`, re-enter; the stack rebuilds itself through verified code.
-
-**Why not host-side frame capture (annotate existing stacks).** Capture is feasible
-(FP-walk + call-site stack maps decode frames into the interp `Frame`). Restore is
-not: native re-entry stubs that rebuild each frame *are* asyncify's rewind, but
-implemented in `temen-jit` with per-arch unsafe, *outside the differential oracle*. The
-transform puts the same logic in verified IR, inside the oracle. (Full comparison: §8.
-Note: the rejection rests on "per-arch unsafe outside the oracle," **not** on D56 —
-see §8 for why the earlier D56 framing was wrong.)
+*Historical note (`#3316` / `#3335`):* Prior to `#3316`, Temen used an IR→IR asyncify-style transform
+(`temen-durable`, `ShadowArena`, `Memory::shadow`, `Inst::DurableShadowBase`, `durgen`) to avoid
+per-arch stack-map unsafe in Cranelift. Moving frame capture into cold verifier-checked Cranelift
+IR stubs (zero per-arch stack walking!) and resuming thawed frames via `ExecState` + `Step::TierUp`
++ OSR eliminated all guest IR bloat, retired `temen-durable` and `ShadowArena`, removed all
+runtime-private words from guest memory, and unified durability with `fork()` and DAP live-attach
+debugging.
 
 ---
 
 ## 3. Security
 
-The shadow stack holds **IR-level tokens only** — never a native address. Adversarial
-writes to it reduce to guest-harms-guest, already conceded by the §2a threat model:
+Post-`#3316`, **zero control state lives in guest memory** (`INVARIANTS.md` #16): frames are
+captured host-side into `TAG_FRAMES` (`FrameSnap`) and cannot be forged or corrupted by guest
+stores during execution. Confinement remains the access lowering (`INVARIANTS.md` #2); freeze
+capture touches only verified SSA registers and host-side capture buffers.
 
-| Guest tampering | Outcome |
-| --- | --- |
-| Forge a resume id | `br_table` is verifier-constrained: lands on a valid, well-typed arm in the same function, or the trapping default. Wrong data or trap — **never a control escape.** |
-| Corrupt saved values | Garbage in well-typed slots — a wild store could already do this. |
-| Forge the state word | Spurious self-unwind / broken self-rewind — self-DoS. |
+**The artifact is untrusted input (`#3034`, `#3342`), and `restore_cut_from_artifact` is the trust
+boundary.** Every field of a decoded `v61` artifact (and every nested detached child or fork twin)
+is validated fail-closed before any host memory is allocated or any carrier is spawned:
 
-This is the `call.dyn` story exactly: the guest already keeps control-adjacent
-state (function-table indices, the in-window data stack) in its window, and the answer
-is **masked, verified dispatch** — not memory integrity.
+1. **Wire & canonicality (`temen-snapshot::decode_runtime_artifact`):** strictly ascending TLV tags
+   (`0..=12`), bounded nesting depth, bounded delta chain depth (`MAX_DELTA_CHAIN_DEPTH = 1024`),
+   canonical ascending sparse page indices with zero-page elision, no writable pages or posts on
+   sealed regions, and bounded §22 `table_log2`.
+2. **Cut-wide multi-dimension budget accounting (`account_snapshot_cut` + `restore_budget_tree`):**
+   computes true `mem` (root growth + nested windows + `SharedRegion`s + pipe capacities + fiber
+   stacks) and `tasks` (root + live threads + nested domains) directly from artifact contents,
+   reconciles against `cfg.limits` without trusting serialized `used_*` counters, and clamps
+   window reservations against the restoring host's cap (`#3100`, `#3149`, `#3159`, `#3160`).
+3. **Module, PIC library, and §22 JIT re-verification (`#3096`, `#3345`):** root and child
+   `module_digest`s must match; `GrantKind::Jit` quotas are attenuated against the restoring host's
+   grant and every §22 JIT unit's IR is re-decoded and re-verified via `temen_verify::verify_module`;
+   `HANDLE_COMPILED_LIBRARY` and `HANDLE_LINKED_PROGRAM` handles must match a host-granted library
+   or linked program by exact 32-byte digest (`RuntimeSnapshotError::DigestMismatch` fail-closed).
+4. **Structural & type validation of every `FrameSnap` (`#3318`, `#3342`):** every `(unit_id, func,
+   block, inst)` and every `(reg_idx, FrameVal)` in `TAG_FRAMES` is checked against the verified
+   module/unit's `FrameLayout` (valid PC, valid instruction boundary, exact SSA value type and
+   dominance/liveness at that PC, matching caller/callee arity) and continuously fuzzed by
+   `fuzz/fuzz_targets/framesnap_thaw.rs`.
+5. **Opaque guest bytes:** window pages, pipe buffers, and region bytes reach guest code only
+   through the existing trap-confinement lowering (`INVARIANTS.md` #2).
 
-**Why this is +0 to the security argument.** Per `DESIGN.md` §4/D38, the escape hinge
-is the **confinement-masking lowering** (`temen-mask`), not the verifier. The shadow
-stack is ordinary guest memory, so its stores/loads go through that same masked path
-as any guest access — the existing hinge already covers it. The verifier still secures
-typing/control-flow/index-ranges of the instrumented IR. A transform bug is a
-*correctness* bug, never a confinement bug.
-
-**The artifact is untrusted input (owner, 2026-11-13, #3034), and restore is the trust
-boundary.** The shadow stack itself crosses as opaque window bytes, as above; but an artifact
-also carries structured data the host parses and acts on — the thaw residue (frozen fibers and
-vCPUs, the root's extent, the child table, detached children and fork twins), the serve state,
-the handle table, guest-JIT units — and on the Cranelift JIT some of it picks the offsets of raw
-host stores. Every value restore reads is therefore one of:
-
-1. **checked against the module and the cut** — by the decoder (`temen-snapshot`: geometry,
-   canonical order, counts no larger than the bytes left, handle bindings, the serve tickets,
-   guest-JIT installs) or by the **one thaw pass**, `temen_ir::thaw::validate`, which admits a
-   domain's residue whole only if every value in it is one a run of the module could have made
-   (each nested artifact through the same pass, against its own module);
-2. **handed to an embedder hook that may only narrow it** — named capabilities, budget ceilings,
-   module grants;
-3. **re-verified** — a guest-JIT unit's IR goes through the verifier again; or
-4. **opaque guest bytes** — window pages, pipe buffers, region bytes — which reach the guest
-   only through the confinement lowering, like any other guest memory.
+*Historical notes below record pre-`#3316` shadow-stack security analysis and cut-trap rulings:*
 
 An engine thaws only a residue admitted for the code it runs (#3034 slice 2). The interpreters take
 it with `Host::take_admitted`, which runs the pass (`temen_ir::thaw::admit`) against their own code
@@ -1152,239 +1144,117 @@ and not by journaling the shared edge:
 
 ---
 
-## 5. STW & the non-instrumented residue
+## 5. STW quiescence (post-`#3316` unified path)
 
-Two states can't be translated and are **drained**, not decoded:
+Freeze is a single cooperative STW protocol shared across all five runtime drivers
+(`DomainWorld::quiesce_and_capture_with_frames`):
 
-- **Fault-suspended fiber** (parked at an arbitrary PC, demand-paged coroutine):
-  supply the page, let it run to the next poll site, then it unwinds.
-- **vCPU inside a host `call.cap`:** let the call return, then unwind.
-
-So freeze = cooperative STW: request unwind, wait for quiescence-at-safepoints (the
-Go/JVM shape). The drain protocol is **host-side and identical on both backends** — no
-codegen, no native-stack decode. Snapshot latency is bounded by the longest host call
-**plus the longest poll-free code path** (until back-edge polls land in phase 4 — see
-R6); needs a cancellation story for `Blocking.work` before latency guarantees are
-tight.
+1. `DomainControl::trigger_freeze()` (or `FreezeAuthority` / `quiesce_and_capture_with_frames`)
+   sets `PollFlags::FREEZE` in the domain's single atomic `domain_poll` word, latches
+   `frame_freezing`, and wakes any futex/join/cap/serve waiters.
+2. Every live Bytecode carrier stops at its next safepoint and captures its `ExecState` frames;
+   every live Cranelift native carrier hits its next poll/call/cap safepoint, spills live SSA
+   values through its cold `TRAP_FREEZE` block into the host capture buffer, and unwinds cleanly.
+   Browser `CoopPump` / `ParallelRun` domains decline un-preemptible wasm-JIT tier-up while
+   freeze is authorized or active (`#3343`), guaranteeing bounded preemption even in infinite loops.
+3. Suspended fibers, live §14 detached children, and fork twins are quiesced recursively into the
+   consistent cut, and `validate_durable_cut` verifies all live handles/regions/pipes belong to
+   the cut (failing closed with `RuntimeSnapshotError::NonDurable` otherwise).
 
 ---
 
 ## 6. Performance
 
-**Non-durable modules: zero, structurally.** The pass runs only on request; an
-uninstrumented module's bytes, verification, and codegen are byte-identical to today.
-No always-on safepoint infra, no global regalloc constraint, no metadata sections.
+**Post-`#3316` (canonical `FrameSnap` + cold `TRAP_FREEZE` + `WpTracker` dirty pages):**
 
-**Durable modules:**
-
-| Cost | When | Estimate |
-| --- | --- | --- |
-| Poll (load+cmp+branch on state word) | after may-suspend calls; (later) back-edges | epoch-interruption shape; low single-digit %, worst case 10–30% call/loop-dense |
-| Code size | cold-path dispatch + spill/reload blocks | +50–100% in instrumented functions (icache, not host binary) |
-| Spill/reload | only on actual unwind | snapshot frequency, not exec frequency |
-
-**Key mitigation — may-suspend analysis:** only calls that transitively reach a
-`call.cap` (conservatively: any indirect call) get polls; only functions on such paths
-get instrumented. *(Phase-1 status: only **directly** `call.cap`-bearing functions are
-instrumented — the transitive analysis arrives with call-chain propagation.)*
-
-**Cost unit is the state-word load, not the branch.** In `NORMAL` state the poll
-branch is perfectly predicted; the real cost is the `i32.load` of the state word. That
-word lives **in the guest window** (a masked load each poll) deliberately — so the
-window snapshot captures it for free (§12.0). A register/host-side state word would be
-faster but needs separate capture: that's the main perf lever if `NORMAL`-state
-overhead ever shows up on `temen-bench`. **Non-durable modules pay none of this** — the
-pass is opt-in and no runtime/TCB crate depends on `temen-durable`.
-
-**Measured (interpreter, back-edge polls).** `cargo run --release --example
-durable_overhead -p temen-durable` times a transformed loop vs the same loop
-un-transformed (steady-state, large/small-`n` subtraction), plus freeze/thaw. On the
-**tree-walking interpreter** the always-on back-edge poll costs **~+25–28 ns/iter**,
-which is **+50% on a realistic arithmetic-body loop and ~+75% on a minimal-body loop** —
-*higher* than the table's "10–30%" estimate, because (a) it's the worst case (a loop-only
-back-edge poll, not a call-gated safepoint) and (b) the interpreter's baseline per-op is
-already cheap, so a masked window load is a large *relative* add. (On the JIT, where the
-baseline op is ~1 ns and the poll lowers to a register-friendly epoch check, the relative
-tax should be smaller — that path is not yet measured here.) Freeze/thaw are dominated by
-loop execution: freeze runs to the checkpoint with the countdown armed (heavier than the
-inert poll) then unwinds + spills; **thaw rewinds the loop header to the checkpoint**, so
-thaw cost grows with freeze depth — i.e. **checkpoint at shallow safepoints / loop
-boundaries, not deep inside long-running loops.** The serialized image is the full
-reserved window (here 256 KiB); the live loop-carried spill is a small prefix.
-
-**Caveat on "pure compute untouched":** the conservative rule treats *any indirect
-call* as may-suspend, and `call.dyn` is the normal lowering for C function
-pointers / vtables. So "untouched" holds for **direct-call** compute (sha256/perlin/
-xxhash shapes); function-pointer-heavy C still gets instrumented. The 10–30% worst
-case may be more common than "compute is free" implies. *Validate by running the pass
-over `temen-bench` + demos — the harness makes this ~a day.*
+- **Zero guest IR instrumentation & zero guest-memory overhead:** Guest IR is never split or
+  rewritten, and no shadow arena bytes or masked window loads exist on the hot path.
+- **Cranelift hot path:** `PollFlags::FREEZE` rides the existing single-word `domain_poll` check
+  (already required for fuel/interrupt/kill). The `TRAP_FREEZE` capture blocks are emitted cold
+  out-of-line so hot loops pay **0%** extra instructions (`ir-guard.sh`: `+0.0%` on `alu`, `call`,
+  `call_indirect`, `mem`, `tls`). `compile_kernel_module_freezable(..., false)` also exists for
+  A/B overhead benchmarking.
+- **Cranelift resumed throughput (`#3346`):** Thawed Cranelift frames immediately re-enter native
+  Cranelift via `Step::TierUp` on both scalar and `v128` calls (`ktramp_v128_{idx}`), and hot
+  resumed loops lazily OSR-compile at 512 backedges into verified freezable Cranelift code.
+- **Incremental page capture (`#3314`, `#3337`):** `BytecodeMem` tracks dirty 4 KiB pages in a
+  bitset (and `restore_bytecode_mem_tracked` restores only differing pages); native `KernelMemory`
+  uses OS write-protection (`WpTracker` / `WpHandle`) so repeated snapshots fold only modified
+  4 KiB pages and emit compact bounded-chain `TAG_DELTA_BASE` deltas (`DeltaArchive`).
 
 ---
 
 ## 7. Backend equivalence
 
-Both backends run the **same instrumented IR**; the suspended representation is
-IR-level, so the artifact references no native address, recompiled code, or register
-layout. Consequences: snapshots are **backend-portable** (freeze under JIT, thaw under
-interp), and the existing generative fuzzer **proves** it via one new property:
+Every engine runs the **same uninstrumented verified IR** and produces/consumes the **same
+canonical `FORMAT_VERSION = 61` `FrameSnap` artifact**:
 
-> for any valid module and any snapshot point:
-> run-to-snapshot → serialize → restore → run-to-end  ≡  uninterrupted run
+> for any verified module and any freeze point:
+> `run-to-freeze (engine A, mode X) → encode v61 → decode & verify → thaw (engine B, mode Y) ≡ uninterrupted run`
 
-checked on interp, on JIT, and cross-backend (extends `crates/temen/tests/jit_diff.rs`
-and `fuzz/fuzz_targets/diff.rs`). Equivalence is continuously tested, not asserted.
-The §5 residue is drained identically on both backends, so no backend ever decodes a
-native stack.
-
-**Landed — the equivalence surface is now wider than the original two backends.** The
-**bytecode engine** runs the same instrumented IR through its own durable-capture entry,
-including the fiber freeze driver + thaw seeding, checked **byte-for-byte** against the
-tree-walker oracle and the §12 codec (`crates/temen/tests/bytecode_durable.rs`,
-`bytecode_durable_fibers.rs`, `bytecode_durable_fibers_freeze.rs`). And the engine's **wasm
-port** proves the same single-fiber freeze/thaw *in wasm*: a NORMAL run, an UNWINDING freeze
-to a 128 KiB snapshot byte-identical to native, and a REWINDING thaw fed that snapshot back —
-via the browser differential corpus and the self-contained `run_durable` probe
-(`browser/src/lib.rs`; BROWSER.md — wasm64 `run_durable() == 2001` under Wasmtime). So a
-frozen artifact is portable across four execution venues of the same IR.
+Continuously verified across:
+- `Bytecode <-> Cranelift` and `Cooperative <-> Parallel` (`time_travel_phase2.rs`,
+  `time_travel_phase3.rs`, `runtime_durable.rs`), including recursion, loops, `f64`/`v128`, TLS,
+  multithreading + futex + `thread.join`, fibers, §14 detached children, §13 shared regions &
+  pipes, §22 guest-JIT units (`#3108`, `#3116`), Stage 4 PIC shared libraries (`pic_libraries.rs`,
+  `#3345`), and double-freeze mid-OSR (`#3346`).
+- `Cranelift -> RuntimeDebugSession / temen-dap -> Cranelift` live-attach round-trips (`#3344`).
+- `thaw_trust_boundary.rs` and `fuzz/fuzz_targets/framesnap_thaw.rs` (`#3342`) for adversarial /
+  mutated untrusted artifacts.
 
 ---
 
-## 8. Alternatives considered
+## 8. Alternatives considered (historical record)
 
 | Path | Capture | Restore | Complexity lands in |
 | --- | --- | --- | --- |
-| **Freeze/thaw transform (chosen)** | guest unwinds itself | guest rewinds itself | verified IR, both backends, oracle-checked |
-| Annotate existing stacks (B-lite) | FP-walk + call-site maps | native re-entry stubs (≈ asyncify, in JIT) | per-arch unsafe, outside oracle |
-| CRIU-lite (pin code arena + stacks) | memcpy | memcpy | host-heap pointer aliasing; same-binary only — not durable in any useful sense |
-
-**Correction to the original draft:** an earlier version of this argument said
-host-side capture "re-opens the unsafe class D56 evicted." That is inaccurate. **D56**
-removed a *built-in M:N green-thread executor*, whose highest-risk unsafe was *fiber
-migration across OS threads in the runtime TCB* — not a per-arch stack-unwind unsafe
-class. Moreover **D57 deliberately re-adopted** migratable-fiber unsafe ("with eyes
-open") as a primitive. So host-side capture is rejected on its *own* merits —
-**per-arch unsafe, outside the differential oracle** — not because D56 forbade it.
-
-Why the transform is *small here specifically*: Binaryen's asyncify is hairy because
-of wasm's structured control flow + locals model + interprocedural liveness. This IR
-is a flat CFG of block-local SSA with explicit block params, so resume-point liveness
-is free, splitting is mechanical, and dispatch reuses `br_table`. The pass is the only
-transform-specific work; everything else in §9 is needed by *any* snapshot design.
+| **Canonical `FrameSnap` + cold `TRAP_FREEZE` + `ExecState`/OSR (shipped, `#3316`)** | Bytecode direct read; Cranelift cold spill stub | Verified `FrameSnap` → `ExecState` + scalar/`v128` `Step::TierUp` + lazy OSR | Zero guest IR bloat, zero per-arch stack walking, 100% inside verifier/oracle |
+| Freeze/thaw IR transform (`temen-durable`, retired `#3335`) | Guest unwinds into `ShadowArena` | Guest `br_table` rewinds | Large IR bloat, in-window control words, incompatible with uninstrumented guests |
+| Raw native stack capture / CRIU-lite | memcpy | memcpy | Same-binary/ASLR-fragile — not durable across backends or upgrades |
 
 ---
 
 ## 9. Implementation plan & status
 
-New non-TCB crate (tooling tier, like `temen-text`) for the pass; thin plumbing
-elsewhere. Net ~1.5–3k lines.
-
-- **TCB impact:** the **pass itself is +0 TCB** (tooling tier; an embedder running
-  pre-instrumented modules links none of it). **But phase 2 adds a small escape-TCB
-  surface** — page+prot *restore* lives in `temen-mem`, which is escape-TCB. Honest
-  accounting: +0 TCB for the codec, +small escape-TCB for the restore path (covered
-  by the oracle).
-
-**Sizing:** ~4–8 weeks to a v1 (call.cap-boundary snapshots, MVP-powerbox handles,
-restore-on-either-backend). Variance concentrates almost entirely in **phase 3**
-(concurrency/quiesce vs. the D57 migratable-fiber ownership protocol) and in fuzz
-findings; the transform itself is the *most* predictable piece. Phase 1's
-predictability should not be read as overall low risk.
-
-**Before phase 1:** write the one-page snapshot-format + handle-durability spec so the
-fuzz property has a stable target. The format **must** include the instrumented-module
-hash (see §1 / R5). Scope v1 handle durability to re-grantable handles only.
-
 ### Phase tracker
 
-Legend: `[ ]` not started · `[~]` in progress · `[x]` done
+Legend: `[x]` done · `[~]` historical pre-`#3316`
 
-- **[x] Phase 0 — Spec.** Snapshot-format + handle-durability spec **complete in
-  §12** (D-scope/D-hash/D-region resolved). Format carries instrumented-module
-  digest; v1 = re-grantable handles only.
-- **[~] Phase 1 — Transform + interp round-trip. Go/no-go: PASSED.** The
-  freeze→serialize→restore→thaw round-trip works on the real interpreter
-  (`crates/temen-durable`, `tests/roundtrip.rs`): an in-window shadow stack + state
-  word + `br_table` rewind reconstructs a frozen single-vCPU domain bytewise, and the
-  thawed run reloads the saved `call.cap` result rather than re-issuing it.
-  - **Landed:** the `temen-durable` tooling-tier crate (+0 TCB, depends only on
-    `temen-ir`); the IR→IR transform — now covering **arbitrary single-/multi-block CFGs**
-    (branches, loops, joins) with **any number of resume points** across **call chains**
-    (leaf `call.cap` reload vs. propagated `Call` re-issue, R8); the §12.7 frame layout;
-    round-trip + inert-instrumentation + verifier tests (`tests/roundtrip.rs`,
-    `chain.rs`, `multipoint.rs`, `multiblock.rs`), plus the interp (`durable_fuzz`) and
-    cross-backend interp-vs-JIT (`durable_jit`) generative properties over a generator
-    that emits multi-frame, multi-point, multi-block modules.
-  - **Phase-1 transform complete.** The structural extensions (call-chain propagation,
-    multiple resume points, multi-block CFGs) plus the **minimal live-set** spill
-    (block-local liveness; ~28–40% smaller instrumented IR and up to ~57% less JIT
-    compile time on spill-heavy guests, `tests/durable_bench.rs`) are **done**. Out of
-    scope and rejected/ignored: `call.dyn` (and indirect tail calls) to may-suspend
-    targets; direct tail calls into may-suspend callees; guest linear-memory use (R9).
-  - **Hazards introduced by the as-built transform: R8–R11 (§11).** R9 is **placement,
-    not isolation**: the module-**declared** shadow arena, control words included
-    (`Memory::shadow`, #1503 / INVARIANTS.md #16, #2518), is budget-accounted bytes of the domain's own
-    window (guest memory around them, wasm `__heap_base`-style: a toolchain points the arena at a
-    BSS array). Memory-using guests work via `transform_module_assume_confined`
-    on a cooperating-toolchain contract; corruption is self-contained and fails safe.
-    Hard isolation against adversarial guests (guard-paged §12.7) is optional
-    defense-in-depth.
-  - **Snapshot artifact codec + handle durability landed.** The `temen-interp` handle-table
-    durability primitives (§12.5) and the `temen-snapshot` §12 container — header w/ R5
-    digest, sparse zero-eliding window image, Section-3 handle table — now give a real
-    `freeze → bytes → restore → thaw` on the interpreter (`crates/temen-snapshot`), with the
-    §12.6 canonical + identity-gated invariants tested.
-- **[x] Phase 2 — JIT parity + real memory snapshot.** Same instrumented IR on JIT (the
-  `durable_jit` cross-backend property holds); **artifact codec done**; **per-page protection
-  capture + re-establish landed on both backends, both directions** (§12.6 / `durable_prot_capture.rs`).
-  The page-protection story is complete; a `Backed` (§13 shared-region) page stays out of scope
-  (D-region). *(escape-TCB touch — restore.)*
-- **[x] Phase 3 — STW + multi-vCPU + fiber freeze/thaw.** Cooperative quiesce, drain
-  residue, freeze/thaw choreography against the D57 migratable-fiber ownership protocol.
-  **Highest risk** — concurrency seam (loom-check, like the futex glue). **Design in §12.8**;
-  **D-fiber-cont RESOLVED (option A).** **Sub-phase 3.1 (one interp fiber) is complete** —
-  per-fiber shadow regions + shadow-SP swap, both thaw arms, the freeze driver, and the
-  Section-2 residue codec give an end-to-end single-fiber `freeze → serialize → restore → thaw`
-  on the interpreter (§12.8, `temen-durable/tests/fiber.rs` + `temen-snapshot/tests/roundtrip.rs`).
-  **3.2–3.4 have since landed too:** multi-vCPU + per-context layout on the interp
-  (`temen-durable/tests/multivcpu.rs`), JIT parity for fibers and spawned vCPUs
-  (`durable_fibers_jit.rs`, `durable_multivcpu_jit.rs`), and the 3.4 closers — nested spawns +
-  child-owned fibers, both backends (§12.8 "Slice 3.4", staging A–D all DONE). (Dispatch table
-  is a no-op — §12.4.) The *concurrent* STW continued under Phase 4 Slice A below.
-- **[~] Phase 4 — Back-edge polls, handle hardening, CoW clone.** Latency +
-  durability quality + cheap clone. Off critical path. **Slice A (async STW) landed:** 4A.1–4A.4
-  (back-edge polls, JIT parity, async `request_freeze`, the loom quiesce model) and **4A.5
-  per-context shadow-SP → genuinely-concurrent multi-vCPU STW freeze** (`FORMAT_VERSION` 4→5→6;
-  the shared shadow-SP word + its lock retired), plus follow-ups **A** (a `thread.join` result
-  survives a concurrent freeze), **B.1** (a concurrent child flattens its own fibers), the
-  **blocked-in-`thread.join` freeze** (`thread.join` is now a may-suspend re-issue safepoint; a vCPU
-  parked in a join unwinds and the thaw re-issues the join), and **B.2** (full nested concurrent
-  spawns — a concurrent child can `thread.spawn` a grandchild; the per-OS-thread spawning-task source
-  attributes the grandchild's `parent_task` correctly and the thaw rebuilds the nested topology).
-  the **blocked-in-`thread.wait`** freeze (futex `atomic.wait` is now a may-suspend re-issue safepoint —
-  bounded + fail-closed), and **B.1′** (a concurrent child-fiber caught *mid-resume-chain*, verified
-  deterministically), the **`atomic.wait` thaw fail-closed lift** (concurrent-thaw rework: frozen waiters
-  re-run as real OS threads), **4A.6** (recycled-context async freeze — sparse-residue payoff, through the
-  snapshot codec), and **4A.7** (parked-vCPU / `Blocking.work` latency — a durable vCPU fails closed rather
-  than enter a new blocking host call once a freeze has landed, narrowing R6), and **handle hardening**
-  (`Host::drain_non_durable` closes the live non-durable handles so a domain that held out-of-line authority
-  becomes snapshottable — the actionable form of "freeze refuses unless drained"; §12.5). **Remaining:** the
-  rest of the non-STW Phase-4 items — CoW clone, full `Blocking.work`
-  offload cancellation (R2), and in-flight `Blocking` residue draining (idle handles drain today).
 - **[x] Stage 3 — Single-runtime convergence (`#3187` / `#3191` / `#3236`).** All per-engine
-  freeze/thaw drivers (`temen-interp` and `temen-jit`'s `os_thread_rt`/`fiber_rt`/`instantiator_rt`/
-  `jit_proc`) are deleted; durable freeze/thaw, shadow-slot management (`Domain::try_alloc_durable_slot`),
-  `SharedRegion` consistent-cut co-snapshotting (`#2025`), `TAG_JIT` durability, and `Moment` now
-  live on **one** path in `temen-runtime` (`src/durable.rs`, `src/moment.rs`) shared across
-  `Engine::Bytecode` and `Engine::Cranelift`, and `temen-snapshot` carries zero dependency on
-  `temen-interp`.
+  freeze/thaw drivers in `temen-interp` and legacy `temen-jit` were deleted; durability,
+  `SharedRegion` consistent-cut co-snapshotting (`#2025`), `TAG_JIT`, and `Moment` converged onto
+  `temen-runtime` (`src/durable.rs`, `src/moment.rs`).
+- **[x] Post-`#3316` Canonical `FrameSnap` Architecture (`#3321`, `#3323`, `#3328`, `#3334`, `#3335`, `#3336`):**
+  - Unified 4 KiB page-deduped `PageImage` + `BytecodeMem` dirty-page tracking (`#3321`).
+  - `FrameLayout` + canonical `FORMAT_VERSION = 61` `TAG_FRAMES` codec + uninstrumented Bytecode
+    freeze/thaw across all 5 drivers (`#3323`, `#3328`).
+  - Native Cranelift cold-path `TRAP_FREEZE` capture, uninstrumented `fork()`/`self.clone_caller`,
+    and `run_cranelift_resumed_exec` (`#3334`).
+  - Complete retirement of `temen-durable`, `ShadowArena`, `Memory::shadow`,
+    `Inst::DurableShadowBase`, and `durgen` (`#3335`).
+  - `RuntimeDebugSession` collapsed onto `driver.rs` via zero-cost `StepObserver` /
+    `CoopQueueObserver` + `CapTape` park-to-wake replay (`#3336`).
+- **[x] Follow-on Consolidation, Performance & Completeness (`#3314`, `#3337`–`#3346`):**
+  - Native Cranelift `WpTracker` write-protect dirty-page tracking + `TAG_DELTA_BASE = 12`
+    bounded-chain `DeltaArchive` (`#3314`, PR `#3348`).
+  - Retired `UndoJournal`, added dirty-aware `restore_bytecode_mem_tracked`, unified
+    `CheckpointLadder<T>`, shared `drain_coop_queues`, single-seek `step_back_source_line`
+    (`#3337`, `#3338`, PR `#3349`).
+  - Structure-aware `FrameSnap` thaw fuzzer (`#3342`) + `RuntimeDebugSession::from_artifact_bytes`
+    / DAP `attach` / `temen/freezeArtifact` live-attach workflow (`#3344`, PR `#3350`).
+  - `CraneliftBridge` resumed-exec consolidation (`#3339`), `v128` native tier-up & lazy
+    loop-header OSR (`#3346`), and `resume_inline_bytecode` deduplication (`#3340`, PR `#3351`).
+  - Stage 4 PIC shared-library handle durability (`HANDLE_COMPILED_LIBRARY`/`HANDLE_LINKED_PROGRAM`,
+    GOT `PicLayout::OFF_UNIT_ID`, `#3345`) and browser `CoopPump`/`ParallelRun` wasm-JIT freeze
+    preemption (`#3343`).
 
 ---
 
 ## 10. Clone
 
-Falls out of the same machinery at a quiescent point: window copy (CoW via
-`memfd` + `MAP_PRIVATE` for cheap) + dispatch-table rebuild + handle re-grant. No
-extra mechanism beyond snapshot/restore.
+Falls out of the same `FrameSnap` + `PageImage` machinery at a quiescent point (including native
+uninstrumented Cranelift `fork()` and `self.clone_caller` / `self.reap`, `#3334`). No extra
+mechanism beyond snapshot/restore.
 
 ---
 
@@ -1416,13 +1286,50 @@ than miscompiling, so these are latent/extension hazards, not silent-miscompile 
 
 ---
 
-## 12. v1 snapshot format & handle durability (Phase 0 spec)
+## 12. Snapshot format & handle durability (`FORMAT_VERSION = 61`)
 
-> **Status: spec'd (Phase 0 complete).** This is the stable target the §7 fuzz
-> property is written against. All three open decisions are **RESOLVED** (D-scope,
-> D-hash, D-region), flagged inline.
+> **Current wire specification (`crates/temen-snapshot/src/runtime.rs`, `FORMAT_VERSION = 61`).**
+> Container = unified TEMEN wire header (`WIRE.md`, `kind` = snapshot) + version `61` + strictly
+> ascending canonical TLV sections (`tag: uleb`, `len: uleb`, body). Unknown, repeated, or
+> out-of-order tags fail closed with `RuntimeSnapshotError::Malformed`. Subsections §12.1–§12.8
+> below retain the historical v1–v46 design evolution for reference.
 
-### 12.0 What is and isn't guest state
+### 12.0 Current `FORMAT_VERSION = 61` sections, handles & durability boundaries
+
+**TLV sections (strictly ascending):**
+
+| Tag | Name | Contents |
+| --- | --- | --- |
+| `0` | `TAG_HEADER` | `module_digest: [u8; 32]`, window geometry (`reserved_log2`, `mapped_bytes`, `page_size`), `root_tls`, `fuel_used`, `attestation`, optional `jit_table_log2` |
+| `1` | `TAG_PAGES` | Canonical sparse 4 KiB pages (`page_index` ascending, `prot ∈ {Rw, Ro, Unmapped, Backed}`, `0x80` flag + 4096 bytes when non-zero; `Backed` carries `(region_id, region_off, writable)`) |
+| `2` | `TAG_CONTEXTS` | Live/completed threads (`handle`, `task`, `joinable`, `tls`, `completed_exit`), live fibers (`handle`, `parent`, `state`), and active `ServeHandler` metadata (no `ShadowArena`/`root_sp`/`durable_slot`) |
+| `3` | `TAG_BUDGETS` | Canonical serialized `BudgetTree` nodes (`id`, `parent`, ceilings for `mem`/`fuel`/`tasks`/`lanes`); `used_*` is re-derived and reconciled on thaw |
+| `4` | `TAG_REGIONS` | Depth-0 only: co-snapshotted §13 `SharedRegion` byte payloads + `sealed_write` flags |
+| `5` | `TAG_PIPES` | Depth-0 only: co-snapshotted in-cut pipe ring buffers, capacities, and closed-end flags |
+| `6` | `TAG_DETACHED` | Nested §14 detached children, each embedded as its own root-shaped `v61` artifact |
+| `7` | `TAG_TWINS` | Live `fork()` / `self.clone_caller` twins, each embedded as its own root-shaped `v61` artifact |
+| `8` | `TAG_HANDLES` | Durable live capability handles (`handle: i32`, optional `name`, `DurableHandleKind` `0..=9`): `0 = AddressSpace`, `1 = SharedRegion`, `2 = RegionPost`, `3 = FreezeAuthority`, `4 = Budget`, `5 = PipeEnd`, `6 = Jit`, `7 = JitCode`, `8 = CompiledLibrary { digest }` (`#3345`), `9 = LinkedProgram { digest }` (`#3345`) |
+| `9` | `TAG_JIT` | §22 guest-JIT tables, canonical runnable unit IR blobs (including materialized linked PIC units, `#3345`), dispatch-table installs, and `ref.func` slots |
+| `10` | `TAG_HOST_CAPS` | Named host capability handles + optional serialized host-cap state |
+| `11` | `TAG_FRAMES` | Canonical host-captured IR call stacks (`ContextFramesSnap`: `Root=0`, `Thread=1`, `Fiber=2`, `Serve=3`; each `FrameSnap` holds `(unit_id, func, block, inst, invoke_flags, sparse typed FrameVals)`) |
+| `12` | `TAG_DELTA_BASE` | Optional incremental delta header (`parent_digest: [u8; 32]`, `chain_depth: u32 <= MAX_DELTA_CHAIN_DEPTH = 1024`, removed/changed pages; `#3314`). `decode_runtime_artifact` fails closed with `DeltaRequiresParent` unless resolved via `DeltaArchive` / `apply_delta` |
+
+**Current durability boundaries (`validate_durable_cut` in `crates/temen-runtime/src/durable.rs`):**
+- **Durable (supported across Bytecode ↔ Cranelift and Coop ↔ Parallel):** uninstrumented modules,
+  multi-threading (`thread.spawn`, `thread.join`, futex), fibers (`cont.*`), §14 detached children,
+  `fork()` / `self.clone_caller` twins, in-cut §13 `SharedRegion`s & `RegionPost`s (no outside
+  writers), in-cut pipes (all ends inside the cut), `BudgetTree` handles, `AddressSpace`,
+  `FreezeAuthority`, §22 `Jit` / `JitCode` (when `JitDurableMode::Strict`), Stage 4
+  `CompiledLibrary` / `LinkedProgram` handles (`#3345`, verified fail-closed by digest on thaw),
+  and named host capabilities.
+- **Refused fail-closed (`RuntimeSnapshotError::NonDurable`):** live `svc_notify` hooks, live
+  `ModuleLoader` or `Attester` handles, un-attested `NonDurableModule` handles, live
+  `PureOffer`/`AnimatedOffer`/`LiveOffer` handles, unnamed non-builtin host capability handles,
+  `HostObj` handles, and any `SharedRegion` or pipe with holders/writers outside the cut.
+
+*(Historical v1–v46 protocol design notes follow below.)*
+
+### 12.0a Historical v1 note: what was guest state before `#3316`
 
 The transform (§2) keeps the **state word and the shadow stacks in the window**.
 So a quiesced durable domain is described almost entirely by its **window image** —
@@ -3460,14 +3367,16 @@ refusing the freeze, exactly as `has_blocked_parks` does today.
 
 ---
 
-## Proposed decision record
+## Decision record
 
-> **D60 (Proposed). Durability via an IR-level freeze/thaw transform, not native-stack
-> capture.** Durable domains compile through an opt-in IR→IR pass that flattens fibers
-> into guest-resident, verifier-checked control state; snapshots are
-> `(window, shadow state, handles)`, backend-portable and surviving a backend
-> recompile / Cranelift bump (but coupled to the instrumented-module identity — R5).
-> Rejected: host-side frame capture (per-arch unsafe, outside the differential
-> oracle) and CRIU-lite (same-binary only). The confinement-masking lowering stays the
-> escape hinge (D38); the codec pass adds +0 TCB, the page+prot restore path adds a
-> small escape-TCB surface in `temen-mem`; non-durable modules pay nothing.
+> **D60 (Settled — superseded in `#3316` / `#3335` by canonical host-captured `FrameSnap`).**
+> Durable domains capture canonical host-side IR frames (`FrameSnap` / `TAG_FRAMES`, snapshot
+> `FORMAT_VERSION = 61`) directly from `Engine::Bytecode` and via cold out-of-line Cranelift
+> `TRAP_FREEZE` capture blocks on `Engine::Cranelift` — with **zero** guest IR instrumentation,
+> **zero** per-arch stack walking, and **zero** runtime-private words in guest linear memory
+> (`INVARIANTS.md` #16). Snapshots are canonical, backend-portable (`Bytecode <-> Cranelift`,
+> `Cooperative <-> Parallel`, `RuntimeDebugSession`/`temen-dap` live-attach `#3344`), support
+> bounded-chain `WpTracker` dirty-page deltas (`TAG_DELTA_BASE = 12`, `#3314`), and fail closed
+> on untrusted input (`restore_cut_from_artifact`, fuzzed in `#3342`). The confinement lowering
+> remains the sole escape hinge (D38/D63). *(The original `temen-durable` IR transform and
+> in-window `ShadowArena` were retired in `#3335`.)*

@@ -1365,14 +1365,11 @@ window seeds it as a root's does, and a spawned thread shares its domain's, so a
 storing at NULL traps identically on the interpreter and the emitted tier. A window
 smaller than the guard skips the seed on every tier (it would unmap the whole window).
 
-**A durable module's runtime pages are fenced the same way (#2426).** A module that
-declares a shadow arena (DURABILITY.md, INVARIANTS #16) keeps runtime words in it that
-the host reads and writes outside the guest's guarded code: the control words in its
-first region's header (#2518), which a freeze request rings, and the regions, into
-which a freeze flattens each parked fiber. A protection the guest gave one of the
-arena's pages would fault in the host, so every engine refuses a page op over any page
-it touches, as over the guard (`ShadowArena::fences`): `-EINVAL`, nothing changed. A
-module that declares no arena is not freezable and fences nothing past the guard.
+**No runtime-private shadow arena in guest memory (`#3316`, `INVARIANTS.md` #16).** The retired
+`temen-durable` transform (`#2426` / `#2518`) previously kept a `ShadowArena` inside guest memory
+and fenced its pages (`ShadowArena::fences`). Post-`#3316`, durable freeze/thaw captures canonical
+host-side IR frames (`FrameSnap` / `TAG_FRAMES`, snapshot `v61`) with **zero** runtime-private words
+in the guest window, so only `[0, POWERBOX_NULL_GUARD)` is fenced.
 
 ### Deferred
 `File`/`Directory`/`openAt`, `Connector`/networking (§7), async submit/complete
@@ -3392,7 +3389,7 @@ browser — good enough here.
 
 ---
 
-## 19. Debugging & observability  [PARTIALLY BUILT — interpreter stepping + DAP + memory-access hooks shipped; DWARF & call.cap record/replay staged]
+## 19. Debugging & observability  [BUILT — `RuntimeDebugSession` + `StepObserver` + `CapTape` + `CheckpointLadder` + `temen-dap` live-attach + JIT DWARF]
 
 > **Work-breakdown & detailed designs:** `DEBUGGING.md` (workstreams W1–W8, sequencing,
 > open decisions). This section stays the canonical *rationale*; that doc is the *plan*.
@@ -3401,49 +3398,55 @@ Good debugging is a **first-class ergonomics goal**, not an afterthought. The ar
 yields three debugging pillars cheaply, plus one that is real work — pursue all three cheap
 ones as pillars and stage the expensive one.
 
-**Status (updated 2026-12, `#3187` / `#3191`).** The *architectural premises* these pillars rest on
-are built and cross-platform-validated — the out-of-band control stack + per-fiber two-stack split
-(§5/§3d, `temen-fiber`), deterministic `RunMode::Cooperative` execution (`temen-runtime`),
-capabilities (§3c/§7), and SSA promotion (§3d). **Two of the four debug surfaces have shipped:**
-the **bytecode stepping engine** (`temen-runtime::RuntimeDebugSession` over `Engine::Bytecode`,
-replacing the deleted legacy `temen-interp::Inspector` — breakpoints, single-step, backtrace,
-watchpoints, and `fork`/pipe debug sessions over the confined window) and an **IR debug-info
-side-table** (W4) that carries source locations + named locals, consumed by the **Debug Adapter
-Protocol server** (`temen-dap`, W5; `DEBUGGING.md`) — so a client (VS Code) sets a source-line
-breakpoint, it binds, and hitting it shows the source frame with inspectable locals, with no DWARF
-and no JIT in the loop. **Still staged:** the `call.cap` record/replay log (pillar 1) and
-source-level **DWARF for JIT-compiled code** (pillar 4's full form). So pillars 2–4 are realized in
-their interpreter-tier form; the DWARF/record-replay work remains.
+**Status (updated 2026-12, `#3316` / `#3336`–`#3344`).** All four pillars have shipped on the
+single `temen-runtime` architecture:
+- **One debug driver (`RuntimeDebugSession`) sharing `driver.rs` via zero-cost observers:**
+  `temen-runtime::RuntimeDebugSession` drives `Engine::Bytecode` directly through `driver.rs`'s
+  cooperative stepper (`step_carrier_once_with_observer`, `drain_coop_queues`) parameterized by
+  zero-cost generic `StepObserver` / `CoopQueueObserver` traits (`NoopObserver` compiles to zero
+  overhead on production runs; `DebugObserver` provides breakpoints, conditions, watchpoints,
+  single-step, multithread/fiber selection, and `fork`/pipe inspection).
+- **Time-travel & deterministic replay (`CheckpointLadder<T>` + `CapTape`):** reverse debugging
+  (`seek`, `step_back`, single-seek `step_back_source_line`) runs over unified 4 KiB page-deduped
+  `PageImage` checkpoints (`CheckpointLadder<T>`, `#3338`) with dirty-aware
+  `restore_bytecode_mem_tracked` (`#3337`, retiring the separate `UndoJournal`) and `CapTape`
+  park-to-wake replay (`#2558`).
+- **Live-attach DAP over frozen Cranelift/Bytecode artifacts (`#3344`):** `temen-dap` consumes the
+  frontend-neutral IR `DebugInfo` side-table (`debug.loc` / `debug.var` / structured `TypeDef`,
+  produced by chibicc, `temen-wasm`, `temen-llvm`, and `temen-text::parse_module_debug`), supports
+  both `launch` and `attach` (`RuntimeDebugSession::from_artifact_bytes`), and exports live
+  canonical `v61` artifacts via `temen/freezeArtifact` — enabling freeze on native Cranelift →
+  time-travel debug/inspect/mutate in DAP → resume on Cranelift.
+- **Cranelift DWARF + always-on trap backtraces:** `temen-jit` emits DWARF `.debug_frame`/`.debug_line`/
+  variable-location DIEs for gdb/lldb plus always-on symbolized trap-time and fiber-rooted backtraces.
 
-1. **Record/replay & time-travel — nearly free *in deterministic mode*, a genuine
-   differentiator.** With no ambient authority (§7), guest nondeterminism enters through
-   capabilities; logging `call.cap` inputs/outputs and running under `RunMode::Cooperative` (§12)
-   yields a fully **replayable** trace — the capability boundary *is* the recording boundary.
-   Time-travel (step backward) follows from deterministic replay to any prior point.
-   **Caveat (inherited from §12):** "all nondeterminism via capabilities" holds *only in
-   single-vCPU/deterministic mode*. Under parallel concurrency (threads, relaxed atomics,
-   work-stealing fibers — §12/§23) shared-memory **race outcomes** are a nondeterminism source
-   that bypasses the capability boundary, so faithful replay there must also record schedule +
-   memory-order choices. The `call.cap` I/O log itself is not yet built.
-2. **Trustworthy backtraces even after corruption — integrity free, materialization cheap.**
-   The out-of-band control stack (D5/§5, now built) holds return addresses the guest cannot
-   forge or smash, so a corrupted in-window data stack cannot destroy the trace — the inverse
-   of native debugging, where a smashed stack destroys the backtrace. The *integrity* is free;
-   *materializing* a backtrace still needs frame/unwind metadata from Cranelift to walk the
-   machine stack, and with migratable fibers (D57/§23) the walk is **per-fiber**, not
+1. **Record/replay & time-travel — shipped in deterministic mode.** With no ambient authority (§7),
+   guest nondeterminism enters through capabilities; logging `call.cap` inputs/outputs (`CapTape`,
+   including park-to-wake async cap completions `#2558`) and running under `RunMode::Cooperative`
+   (§12) yields a fully **replayable** trace — the capability boundary *is* the recording boundary.
+   Time-travel (`seek(t)`, `step_back`, `reverseContinue`) restores the nearest 4 KiB page-deduped
+   `CheckpointLadder<T>` rung via dirty-aware `restore_bytecode_mem_tracked` and replays the short
+   tail deterministically. **Caveat (inherited from §12):** "all nondeterminism via capabilities"
+   holds *only in single-vCPU/deterministic mode*. Under parallel concurrency (threads, relaxed
+   atomics, work-stealing fibers — §12/§23) shared-memory **race outcomes** bypass the capability
+   boundary, so production parallel domains freeze at any point (`FrameSnap` v61) and attach into
+   deterministic `RuntimeDebugSession` for interactive debugging.
+2. **Trustworthy backtraces even after corruption — shipped.**
+   The out-of-band control stack (D5/§5) holds return addresses the guest cannot forge or smash, so
+   a corrupted in-window data stack cannot destroy the trace — the inverse of native debugging, where
+   a smashed stack destroys the backtrace. `temen-jit` emits DWARF CFI and always-on symbolized
+   trap/fiber backtraces; with migratable fibers (D57/§23) the walk is **per-fiber**, not
    per-thread (each fiber owns its control+data pair).
-3. **Bytecode interpreter as a debug engine — cheap and shipped.**
-   Single-step / breakpoint / watchpoint over a confined, contiguous window is straightforward
-   and deterministic with no JIT plumbing; address watchpoints are trivial (the window is one
-   buffer). `temen-runtime::RuntimeDebugSession` exposes breakpoints, stepping, backtraces, and
-   watchpoints over `Engine::Bytecode` for `temen-dap` and programmatic embedders.
-4. **Source-level debugging (the real work, staged).** Preserve source-location +
-   variable-location info **frontend → an IR debug-info side-table (§3a) → Cranelift →
-   DWARF**, so gdb/lldb and VS Code (via **DAP**) set breakpoints and inspect variables in
-   the *source* language. Cranelift already emits DWARF for JIT code (Wasmtime precedent);
-   the new piece is threading debug info through *our* IR. The source↔IR-position side-table
-   consumed by `RuntimeDebugSession` / `temen-dap` (pillar 3) is already shipped; full Cranelift
-   DWARF emission remains staged.
+3. **Bytecode interpreter as the unified debug engine — shipped.**
+   `temen-runtime::RuntimeDebugSession` shares `driver.rs`'s cooperative execution path via
+   `StepObserver` / `CoopQueueObserver` with breakpoints, conditions, watchpoints, backtraces,
+   multithreaded/fiber inspection, `CheckpointLadder<T>` reverse execution, and `from_artifact_bytes`
+   / `freeze_artifact` live-attach for `temen-dap` (native + browser wasm32) and programmatic
+   embedders.
+4. **Source-level debugging — shipped across all frontends and engines.** Source-location +
+   variable-location + structured type metadata flows **frontend → IR `DebugInfo` narrow waist
+   (§3a) → `RuntimeDebugSession`/`temen-dap` and Cranelift → DWARF**, so both VS Code / browser
+   DAP and gdb/lldb set source breakpoints and inspect typed variables.
 
 **Debugger = a host-side capability** (`RuntimeDebugSession`, shaped like the §15 `Monitor`): it
 *observes* a guest from outside, so it never widens the guest's authority and fits the ocap model.
@@ -3681,47 +3684,54 @@ nesting bites.
 
 ---
 
-## 21. Durable domains, snapshots & embedding  [DURABILITY built (single+multi-vCPU); browser built]
+## 21. Durable domains, snapshots & embedding  [DURABILITY built (canonical v61 `FrameSnap` across Bytecode & Cranelift); browser built]
 
-> **Detailed designs & status:** `DURABILITY.md` (durable domains — the freeze/thaw transform,
-> the snapshot container, phase tracker) and `BROWSER.md` (the interpreter-as-wasm build). This
-> section is the canonical *rationale*; those docs are the *plans*.
+> **Detailed designs & status:** `DURABILITY.md` (durable domains — canonical `FrameSnap` capture,
+> `PageImage` + `WpTracker` dirty-page deltas, `FORMAT_VERSION = 61` wire container) and
+> `BROWSER.md` (the interpreter-as-wasm build). This section is the canonical *rationale*; those
+> docs are the *plans*.
 
 Three capabilities the architecture makes cheap and wasm makes hard: **freeze a running domain to
 bytes, restore it elsewhere, and run the whole VM inside a browser.** Each falls out of decisions
-already settled — total IR (D34), out-of-band control stack (D5), block-local SSA with no phi (D1),
-and the masked-window memory model (D38) — rather than needing new escape-TCB.
+already settled — total IR (D34), out-of-band control stack (D5), flat block-local SSA (D1), and
+the trap-confined linear window (D38/D63) — without guest-memory shadow state or IR
+instrumentation.
 
-### Durable domains (freeze / thaw / restore)  [D60]
-A **durable** domain can be quiesced, serialized to `(window pages + per-page prots, shadow control
-state, handle table)`, and later restored to **bytewise-equivalent** execution — possibly on the
-other backend, possibly on a different host, surviving a recompile, a Cranelift version bump, and
-ASLR (the precise meaning of "survive a recompile" is narrower than it sounds — see `DURABILITY.md`
-§1). Two crates, both **tooling-tier / +0-TCB** (they depend only on `temen-ir` and move bytes; an
-embedder running pre-instrumented modules links neither into the escape-TCB):
+### Durable domains (freeze / thaw / restore)  [D60 — superseded by `#3316` canonical `FrameSnap`]
+Any verified domain (and any §22 guest-JIT unit or Stage 4 PIC shared library) can be quiesced,
+serialized to `(sparse 4 KiB window pages + prots, canonical IR frames, budgets, regions/pipes,
+handle table, detached children/twins)`, and later restored to **bytewise-equivalent** execution —
+on either `Engine::Bytecode` or `Engine::Cranelift`, under `RunMode::Cooperative` or
+`RunMode::Parallel`, or attached directly into `RuntimeDebugSession` / `temen-dap` (`#3344`),
+surviving recompiles, Cranelift upgrades, and ASLR:
 
-- **`temen-durable` — the IR→IR freeze/thaw transform.** It instruments a function so an in-flight
-  may-suspend op (a `call.cap`, or a `Call` into a suspended chain) can be **unwound** into
-  guest-resident shadow state and later **rewound** back into execution, byte-for-byte. The codec is
-  pure IR — *no new instruction*: a state word (`NORMAL | UNWINDING | REWINDING`) + a per-fiber
-  **shadow stack**, both in the window; unwind spills the live set + a resume id and returns out to
-  the host; rewind `br_table`s on the saved resume id in the prologue, reloads the live values, and
-  continues. The IR shape pays off here — a continuation block's `params` *are* the resume-point live
-  set, so liveness is free and the verifier still does one linear pass. Handles arbitrary single-vCPU
-  CFGs (branches, loops, joins), leaf `call.cap`s, and propagated call chains (re-issue vs. continue).
-- **`temen-snapshot` — the snapshot artifact codec.** (De)serializes a quiesced durable domain into a
-  backend-independent, recompile-survivable artifact and back. A frozen domain is described almost
-  entirely by its **window image** (shadow stack, spilled live values, state word are all
-  guest-resident bytes, so they ride along for free); what is captured host-side is the **handle
-  table** (authority, not the resources it names). The artifact binds the **instrumented-module
-  digest** — restore refuses on a mismatch (the durability boundary: the shadow schema is a function
-  of the instrumented module's structure). Container is the unified TEMEN wire header (`WIRE.md`, `kind` = snapshot) + versioned ascending-tag TLV,
-  **canonical** encoding (so "re-serialize a freshly-restored domain at the same safepoint is
-  byte-identical" is a plain `==`), with sparse window pages + zero-page elision + per-page
-  protection, and parked **fibers** flattened into the image. **Status:** single- and multi-vCPU
-  freeze + thaw (detached children, fibers, `SharedRegion` consistent-cut co-snapshotting) run
-  through **one** shared freeze/thaw path in `temen-runtime` across `Engine::Bytecode` and
-  `Engine::Cranelift` (`#3187` / `#3191`).
+- **Uninstrumented canonical host-captured IR frames (`FrameSnap` / `TAG_FRAMES`, `#3316`):**
+  The earlier IR→IR shadow-stack transform (`temen-durable`, `ShadowArena`, `Memory::shadow`,
+  `Inst::DurableShadowBase`, `durgen`) was **retired in `#3335`**. Guest IR is never rewritten and
+  zero runtime-private words live in guest linear memory (`INVARIANTS.md` #16). On `Engine::Bytecode`,
+  `ExecState::capture_frames` directly snapshots each live frame's canonical `(unit_id, func, block,
+  inst, sparse typed SSA values)`. On `Engine::Cranelift`, cold out-of-line `TRAP_FREEZE` capture
+  blocks at safepoints/call boundaries spill live SSA values into a host-side capture buffer and
+  unwind cleanly with zero fast-path codegen tax — also powering native uninstrumented `fork()` and
+  `self.clone_caller` / `self.reap`. On thaw, `Engine::Cranelift` resumes frozen frames via
+  `ExecState` over live `KernelMemory` and immediately re-enters native Cranelift on both scalar
+  and `v128` calls (`Step::TierUp`) plus lazy loop-header OSR (`#3346`).
+- **Unified 4 KiB `PageImage`, write-protect dirty pages, and delta chains (`#3314`, `#3337`, `#3338`):**
+  `temen-runtime::moment::PageImage` deduplicates 4 KiB pages across `moment.rs`, `debug.rs`, and
+  `temen-snapshot`, backed by dirty-page bitsets in `BytecodeMem` and native OS write-protect
+  (`WpTracker` / `WpHandle`) in `KernelMemory`. `temen-snapshot` supports bounded-chain incremental
+  delta artifacts (`TAG_DELTA_BASE = 12`, `DeltaArchive`, max depth 1024) on top of canonical v61.
+- **`temen-snapshot` — the canonical `FORMAT_VERSION = 61` artifact codec:**
+  Unified TEMEN wire header (`WIRE.md`, `kind` = snapshot) + 13 strictly ascending TLV tags
+  (`TAG_HEADER = 0` .. `TAG_DELTA_BASE = 12`). Artifacts are **untrusted input**: `restore_cut_from_artifact`
+  enforces canonical order, module-digest binding, cut-wide multi-dimension `BudgetTree` accounting,
+  `FrameSnap` structural & type verification (continuously fuzzed by the structure-aware `FrameSnap`
+  fuzzer `#3342`), fail-closed Stage 4 PIC library/program digest matching (`HANDLE_COMPILED_LIBRARY`
+  / `HANDLE_LINKED_PROGRAM`, `#3345`), and `validate_durable_cut` before allocating memory or
+  spawning carriers. All five runtime drivers (`run_entry` Coop/Parallel, `CoopPump`, `ParallelRun`,
+  `RuntimeDebugSession`) share **one** `quiesce_and_capture_with_frames` / `restore_cut_from_artifact`
+  path, and `CoopPump`/`ParallelRun` decline un-preemptible browser wasm-JIT tier-up while freeze is
+  authorized or active (`#3343`).
 
 ### Browser embedding (the bytecode runtime as a wasm guest)  [built]
 `temen-runtime` + **`temen-bytecode`** (`Engine::Bytecode`, `#![forbid(unsafe_code)]`, driving
@@ -4710,7 +4720,7 @@ as open-ended, not a byproduct of the build.
 | D58 | **SIMD = first-class fixed-128 `v128` with real hardware codegen (Cranelift→SSE2/NEON), not scalar expansion; wasm-parity is not a goal.** 128-bit is the guaranteed floor (SSE2/NEON universal), so a `v128` op = one real vector instruction. Op set designed for real hardware SIMD on its own terms and grown **evidence-driven** (an op is added only when a real kernel emits it). Escape-TCB delta is small/isolated: vector arith/lane/shuffle ops add **zero** escape surface (verifier gains total lane-typing only); the lone confinement change is the 16-byte masked `v128.load`/`store` on the final effective address (`temen-mask`+`fuzz/mask` gain 16-byte width, D38). Float lanes are NaN-insensitive in the interp↔JIT differential (NaN bits unpinned across backends → vector-float modules excluded from the byte-exact window oracle, as scalar floats are today). **Wider widths (`v256`/`v512`) feature-detected and DEFERRED — blocked by the backend, not the design.** The design skeleton is right (wider type = total lane-typing only; mask widens to 32/64 B on the width-parametric guard; the differential survives because lane semantics are width-agnostic — interp's exact lanes == JIT's 1×-wide-or-split, and the feature-detect query is per-machine not per-backend). What's missing is in **Cranelift: no YMM/ZMM register class** (`RegClass::Float` = XMM/128-bit; the `avx2`/`avx512` predicates only pick better 128-bit encodings), so a native `vpaddd ymm` needs a new register class + lowering *in the shared backend* = owning codegen, which D36/D49 refuse. The "native" arm is thus empty until Cranelift adds wide vectors upstream; the "split-to-`v128`" arm equals a hand-written `v128` loop. **ROI of guest-emitted wide SIMD is low**: can't capture throughput without forking the backend; **x86-only** (ARM's wide path is scalable SVE, rejected — no NEON-256); AVX-512 fragmented; many kernels memory-bound. **Higher-ROI homes:** a host-provided vectorized capability (host owns tuned AVX-512 behind `call.cap` + zero-copy borrow, §7/§13 — portable guest, zero backend cost) and the GPU broker. **Revisit trigger = Cranelift gaining upstream wide-vector support**, not "a kernel wants it." **Scalable vectors (SVE/RVV) rejected** (runtime-variable width makes the masked-access bounds proof runtime-variable; no backend support; fragmented benefit). | Settled (fixed-128); wider widths deferred | Real hardware SIMD is the goal; wasm was just the lens. Fixed-128 is the portable floor that always lowers to a real instruction with no scalar fallback. Wider widths are deferred not on evidence-discipline grounds but on a hard backend blocker (no Cranelift YMM/ZMM regclass) — owning that codegen contradicts the "as fast/secure as wasm via shared Cranelift" thesis (D36/D49); and width-hungry workloads are better served by a host SIMD capability or the GPU broker. Vector ops are value-only so the security story barely moves — only the masked access widens |
 | D57 | **Two concurrency primitives are the floor; "stackless tasks" add none.** vCPU (`thread.spawn`, 1:1) gives parallelism; fiber (`cont.*`) gives suspension of *native* execution. A **stackless task** (a guest-compiled state machine — struct + resume fn + a `switch` on a state field) is a *guest pattern* needing **zero** primitives: its suspend point is the state-machine transition, built from ordinary loads/stores/branches. So guest-built M:N comes in two flavors **today, with no VM change**: *sharded* M:N over **thread-affine** fibers (tasks pinned to their worker), and **work-stealing** M:N over **stackless** tasks (freely movable — moving a struct is a pointer hand-off, safe by construction; over `thread.spawn`+futex+atomics). Stackless is strictly *less expressive* (function-coloring: it can only suspend at points in a transformed body, not across arbitrary/unmodified frames), so fibers stay — they're the only way to cooperatively suspend **unmodified real code** and they underpin the §14 fault-driven yield (suspend at an arbitrary hardware-fault PC is inherently stackful). **Stackful migration over *migratable* fibers is ADOPTED and landed (slices 3a–3c):** it re-accepts D56's deliberately-removed cross-thread-fiber-migration unsafe, but as a **primitive** (the VM enforces a single-owner *resume-from-any-thread* — the loom-verified `Ownership` claim; the guest owns any stealing policy) rather than a VM scheduler — resolving D56's policy-lock-in / double-scheduler objections while accepting its TCB-risk one *with eyes open*: no expert reviewer is available for the asm/signal seam, so safety rests on the **empirical net** (§23 "verification story" — the randomized-migration interp↔JIT differential, ASan with real fiber-switch annotations in `temen-fiber`, a runtime single-owner assert at the resume seam, guard-paged stacks, concurrent-steal stress). Both backends migrate: the interp's run-shared registry (pure-data hand-off, the oracle) and the JIT's domain-shared table over the *unchanged* `temen-fiber` switch (no thread-bound state in any of the three ABIs; MS-x64 swaps the TEB stack fields per switch). Fault-suspended fibers stay pinned (`pin`, staged); slot recycling is staged behind generation-carrying handles on both backends. | Adopted (extends D56; 3a–3c landed) | Pins the primitive count at two and the "no VM scheduler" rule; records the migratable-fiber path honestly as a re-acceptance of a known high-risk unsafe, not a free win — to be earned, not assumed. Full design + verification story + demo evidence in **§23** |
 | D59 | **Guest-driven JIT = the `Jit` capability (§22): a guest submits verified IR and gets native code in its *own* domain.** Verification, not isolation, is the trust boundary — a JIT'd unit is exactly as powerful as its submitter (same window/handles), with one new authority-TCB precondition (declared memory ≡ parent window, which a link unit's must fit; a runnable unit carries no data and a link unit's is placed in a room the guest names, #2167; concurrency ops gated) keeping "no escape-TCB change" true. Model A (call.cap trampoline, default) sidesteps the baked function-table mask; Model B2 (`install` into a pre-reserved table) neutralizes it by pre-sizing — both ship, all four cross-call directions differentially pinned. Type identity is an append-only intern (id-equality ≡ structural equality), never read at runtime. Code reclaim is whole-module recompaction (no per-function free in cranelift-jit), driven by `recompact_jit`/`JitSession` on a byte watermark. Threaded `install` + threaded `compile` work with full platform parity (atomic `DomainTable` slots and the JIT's slots of immutable `FnRecord`s; `cap_thunk_locked` serializes compiles while execution stays parallel; no aarch64 `isb` needed). | Settled (built, differentially tested) | The "JIT inside the sandbox" wasm handles poorly; the submit-a-blob boundary + verifier-as-hinge already existed, so it was authority-TCB-mostly. Model A's worst case is perf/ergonomics (announced by a benchmark), B2's is a host-writes-into-live-table primitive — both earned their place; the sharded-module throughput optimization stays deferred until measured. Full design + security argument + reclaim/concurrency in §22 |
-| D60 | **Durable domains via an IR→IR freeze/thaw transform + a backend-independent snapshot codec (§21).** A domain is quiesced and serialized to `(window image + per-page prots, in-window shadow control state, host-side handle table)` and restored to bytewise-equivalent execution across recompiles/backends/hosts. The freeze/thaw transform (`temen-durable`) is pure IR — *no new instruction* (state word + per-fiber shadow stack in the window; unwind spills the live set, rewind `br_table`s on a resume id); the snapshot codec (`temen-snapshot`) is a canonical versioned-TLV container bound to the instrumented-module digest (restore refuses on mismatch). Both are tooling-tier, **+0 escape-TCB**. | Settled (built — single + multi-vCPU freeze/thaw on both backends, snapshot v4) | Durability falls out of total IR (D34), the out-of-band control stack (D5), and block-local-SSA liveness (D1) with no escape-TCB cost; the artifact's recompile-survival is the durability boundary. Full design + phase tracker in `DURABILITY.md` |
+| D60 | **Durable domains via canonical host-captured IR frames (`FrameSnap` / `TAG_FRAMES`) + a backend-independent snapshot codec (§21; superseded original `temen-durable` IR transform in `#3316`/`#3335`).** Any verified domain (plus §22 guest-JIT units and Stage 4 PIC libraries) is quiesced through one shared path (`quiesce_and_capture_with_frames`) and serialized to `(4 KiB sparse PageImage + prots, canonical TAG_FRAMES FrameSnap per live context, budgets, regions/pipes, durable handles, detached children/twins)` in `FORMAT_VERSION = 61` (with optional `TAG_DELTA_BASE = 12` incremental delta chains via `WpTracker` / dirty-page bitsets, `#3314`). Zero guest IR instrumentation and zero runtime-private words in guest memory (`INVARIANTS.md` #16); Cranelift captures via cold `TRAP_FREEZE` blocks and resumes via `ExecState` with scalar/`v128` `Step::TierUp` + lazy loop OSR (`#3346`). Untrusted artifacts are structurally verified fail-closed on thaw (`restore_cut_from_artifact`, fuzzed in `#3342`). | Settled (built — Bytecode ↔ Cranelift, Coop ↔ Parallel, DAP live-attach `#3344`, PIC `#3345`, browser wasm-JIT guard `#3343`, snapshot v61) | Retires `temen-durable`/`ShadowArena` while achieving zero guest IR bloat, zero guest-memory control words, native uninstrumented `fork()`/`clone_caller`, and seamless cross-engine freeze/thaw + live-attach debugging. Full design + wire spec in `DURABILITY.md` |
 | D61 | **Guard-relying base-hoist elision to claw back trap-confinement's load-dense-loop cost (§4).** Hoist one check+clamp of a loop-invariant unbounded base into the preheader, then elide the per-access check+clamp for accesses of proven reach `B`. Architecturally sound with the existing guard; the risk is the **speculative overshoot** `base_clamped + off_i ∈ [0, reserved + B)`, which binds the JIT elision analysis to the allocator by the invariant **`trusted_reach ≤ guard_size`** (a wrong bound = *speculative* escape). Blocker found: `mem.rs` reserves only **one** trailing guard page, capping safe reach at 4 KiB (Scope A, zero allocator change — captures the C stack-locals case) unless the guard is enlarged (Scope B — captures `dot`/`matmult`/`cache`, changes escape-TCB allocation). | **Proposed — design only; no escape-TCB code until the invariant is signed off.** Its straight-line Scope A slice is built as D67 (#2147): one-page reach, no allocator change, the guard and the reach one definition. The loop-hoisting form remains design only. | The one measured trap-confinement regression is load-dense loops over an unbounded base (§1a `matmult +5%`, `cache +6.7%`); this is the staged wasm32-style guard-relying win (§4), deferred not on value but because its speculative-overshoot correctness turns on a coupled security-hinge invariant with no expert reviewer (§18). Verification: escape oracle (architectural) + a new `trusted_reach ≤ guard_size` fuzz probe (speculative) |
 | D62 | **Bulk-memory IR ops (`mem.copy`/`mem.move`/`mem.fill`) confined once per span, not per byte (§4).** New no-result ops lower `llvm.memcpy`/`memmove`/`memset` to a *single* whole-span range check (`[ptr, ptr+len) ⊆ [0, reserved)`, computed overflow-free via the `len > reserved` sub-check that guards the `reserved − len` subtraction, gated by `len != 0`), then one `memmove`/`memset`. **In the Cranelift JIT the op is a host helper** (`temen.mem_copy`/`temen.mem_fill`, #2534): it takes the context, the window offsets and the length, bounds each span against the context's window through temen-mask's `span_checked` (the span-OOB reference the interpreters use), checks a demand-paged child's pages, probes, then copies or fills. The code hands it no pointer, and the machine-code validator refuses a call to the C runtime's `memcpy`/`memmove`/`memset`/`memcmp`, so no code computes one. (Before #2534 the code did the range check, a base Spectre clamp and the platform libcall itself.) Replaces temen-llvm's old lowering — a per-8-byte-chunk *masked* load/store unroll (≤ 4 KiB) or a byte-at-a-time `__temen_memcpy`/`memset`/`memmove` helper (larger/variable) — which paid one confinement check per chunk/byte. The tree-walk interpreter (the differential oracle) mirrors it with a scalar checked span copy/fill (overlap-safe snapshot); the **bytecode interpreter** takes a fast path — the same whole-span confinement + prot scan, then a single bulk `Region::copy_within`/`fill` (`memmove`/`memset` on the backing) instead of the scalar loop, under the same single-threaded-cooperative contract as its `read_word`/`write_word` — leaving the tree-walker as the independent scalar reference. **The wasm on-ramp also lowers `memory.copy`→`MemMove`/`memory.fill`→`MemFill`** (previously a per-chunk masked unroll ≤ 64 KiB / a scalar byte loop), so wasm-sourced bulk ops now take the same fast path as the LLVM on-ramp. **`table.copy` also lowers to `MemMove`** (`count*4` bytes — the table is window memory, so it is a guest span like `memory.copy`); only `memory.init`/`table.init` keep their const-store unroll, because their source is compile-time **host data** (data-segment bytes / element indices), not a guest span a `memmove` could copy. **A per-span guard-read probe (ISSUES.md I21) closes the `mapped` vs `reserved` gap:** the range check bounds against `reserved`, but the interpreter faults on any byte past the *backed* `mapped` extent — so before the copy the helper reads each span's first and last byte, which faults through the guard up front, honoring guest `grow`, and independent of libc's `dst == src` short-circuit, making the JIT byte-identical to the interpreters on faulting bulk ops too (no partial write, no lost trap). | **Settled (built — temen-ir/verify/interp/bytecode/encode/text/peval/jit/llvm/wasm; bytecode interp + wasm on-ramp on the fast path, tree-walker the scalar oracle; `temen-mem` `Region::fill`/`copy_within` bulk primitives; `memcpy` helper retained only for realloc/snprintf/`__vm_fmt`; JIT host helper with the I21 probe, #2534)** | Isolated as the dominant array-copy gap to Wasmtime-w64 (`confine` harness: the faithful `matmul_eb` kernel's memcpy was the whole difference from parity `matmul`); the bulk primitive is the `memory.copy`-class lowering Wasmtime uses — same confinement guarantee (whole span proven in-bounds before any access), checked once. Same "as secure as wasm" posture as Wasmtime's `memory.copy` builtin (§1a): the host bounds both spans before it touches a byte, and the copy runs in the host — so no per-byte clamp. Measured: `matmul_eb` temen÷wt64 **1.264→1.202** (control `matmul` flat), all 19 embench kernels `verify=1`. Verification: a JIT↔both-interpreters differential (`temen-jit/tests/bulk_mem.rs` — fill/copy, overlapping move, zero-length-wild-pointer no-op, OOB + oversized-length fault) + the span-OOB-formula fuzz probe in `fuzz/mask` (JIT formula vs a `u128` oracle) |
 | D64 | **On-ramp SIMD target: compile guest C for a rich-128-bit profile (`-march=x86-64-v3 -mprefer-vector-width=128` on x86; NEON on ARM), not the `x86-64` baseline.** The LLVM on-ramp consumes **host** LP64 bitcode, so — unlike wasm, which is capped at the portable `simd128` op set for portability — temen-jit can target the *actual* CPU's richer 128-bit SIMD. The `x86-64` baseline (SSE2) is **poorer** than `simd128` (no `i32x4.mul`/`pmulld`, no wide widening muls), which under-vectorized guest code and made temen-jit look behind on array kernels; `x86-64-v3` (AVX2 — universal on x86 since ~2013) gives LLVM the ops `simd128` has, and `-mprefer-vector-width=128` keeps LLVM at 128-bit so **Cranelift never has to split a 256/512-bit vector** (it has no YMM/ZMM register class — D58). This is the axis where the host on-ramp *should* beat wasm (§1a's 64-bit/host-native advantage); the two frontend flags realize it. **+0 escape-TCB:** richer auto-vectorization only emits more **value-only** `v128` ops (verifier re-checks; D58); the confinement path is untouched. Cranelift still feature-detects the running CPU, so `x86-64-v3` bitcode **runs and verifies on any x64 host** (a rarer non-AVX2 host lowers the 128-bit ops via baseline encodings — correct, just slower). Also landed alongside: **fuse `sext(narrow load)` → a signed load** (`movsx (mem)` instead of `movzx`+register `movsx`) in temen-llvm's §3b load discipline — a correct scalar-signed-`short`/`char` win, +0 escape-TCB. | Settled (built — `bench/confine` temen lane + `embench` temen build on the target; signed-load fusion in temen-llvm) | The `confine` "parity/faster" reads (D63) were partly an artifact of the harness building the **wasm lanes without `-msimd128`** — comparing temen-jit-vectorized against Wasmtime-*scalar*. With SIMD on both sides the honest gap appeared (matmul 1.42×, edn 1.37×). Root-caused via A/B: the temen lane was under-targeting (SSE2), not a backend-codegen deficit — retargeting to `x86-64-v3` (128-wide) flips the vectorizable kernels to **parity-or-faster** (matmul 1.42→**0.91×**, matmul_eb 1.15→**1.04×**, fir 0.56→0.38×) and pulls the **embench geomean ahead of Wasmtime-w64 for the first time: temen-jit 1.96× vs wt64 2.00×** (was 2.12× vs 2.04×), all 19 kernels still `verify=1`. **Residual — `edn` stays ~1.43× at every frontend target** (not vectorization-availability): its codegen is **534 lane insert/extract ops (`vpinsr`/`vpextr`) vs 40 real `vpmulld`** — temen-jit lowers vector **integer width-conversions** (`<8×i16>`→`<8×i32>`→i64, edn's short→int→long DSP) by exploding to scalar lanes + repacking (`vec_explode`/`vec_implode`) instead of native SIMD widen/narrow (`vpmovsxwd`/`vpackssdw`). **Native widen/narrow landed (D65a) — but it revised this diagnosis.** Wiring the on-ramp's full-128 `sext`/`zext`→`swiden`/`uwiden` and 256→128 wrapping `trunc`→byte-`shuffle` cut edn's lane insert/extract ops **93% (563→39)** yet moved wall-clock only **~1.8% (temen÷wt64 1.478→1.452, clean same-machine A/B)** — so the scalarized width-conversions were **not** edn's dominant cost. **Per-kernel profiling (D65b) then root-caused the residual:** edn's gap is concentrated in the **dot-product MAC kernels** (`fir` 14.3×, `fir_no_red_ld` 8.0×, `mac` 8.0× temen÷native — ~75% of temen's edn time; the scalar/recursive kernels `latsynth`/`iir1`/`jpegdct` are 2–4×, i.e. fine). Their `long sum += (short)a*(short)b` vectorizes at **VF=2** (a `<2×i64>` accumulator — forced by the 128-bit cap on the `i64` accumulate), and temen **scalarizes the whole 2-lane sub-128 chain**: per-element `movswq` widening loads + `vpinsr` lane packs + shuffles (fir: 18 scalar-widen + 14 `vpinsr` + 14 shuffle + 48 `movq`) where native uses 4 `vpmovsxwq` + 2 `vpmuldq`. **The widening multiply is *not* the lever** (A/B-validated: replacing the `vpmullq` `mul <2×i64>` with a cheap `add` moved `fir` only ~6%, 5275→4938 ns — so `VExtMul` recognition was not built). The real cost is the pervasive **2-lane widening-load/pack scalarization**; closing it needs native sub-128 2-lane widen loads (`<2×i16>`→`<2×i64>` via one `pmovsxwq`), the fiddly packed-representation case D65a deliberately skipped, for an uncertain partial win — deferred. Native widen/narrow is kept as the **correct** lowering (matches wasm's `i32x4.extend_*`, +0 escape-TCB, smaller codegen) with a modest win, not the parity-closer this row implied. Caveat: baking a target into bitcode trades that artifact's portability (AVX2-compiled bitcode assumes AVX2) — wasm's portability/perf tradeoff, inverted in our favor for a JIT-per-host system (compile for the deployment baseline, or per-host). |
