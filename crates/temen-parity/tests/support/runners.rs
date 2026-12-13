@@ -356,11 +356,13 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
         Executor::Parallel => unreachable!("executor 2 has no durable runner (#2541)"),
     };
 
+    let dur_res_log2 = temen_ir::default_reserved_log2().max(DURABLE_RESERVED_LOG2);
+
     // 1. Uninterrupted durable run.
     let e = Embedder::durable();
     let continued = g.outside == Outside::Continue;
     let (mut pb, args) = unheld(&inst, g, &e, continued);
-    pb.reserved_size_log2 = Some(DURABLE_RESERVED_LOG2);
+    pb.reserved_size_log2 = Some(dur_res_log2);
     pb.init_mem = Some(fresh.clone());
     pb.module_digest = Some(digest);
     let (cfg, _std_pb, _keep) = pb.into_run_config(mode);
@@ -378,7 +380,7 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
     let mut cut = fresh;
     write_state(&mut cut, ARENA, STATE_UNWINDING);
     let (mut pb, args) = unheld(&inst, g, &e, false);
-    pb.reserved_size_log2 = Some(DURABLE_RESERVED_LOG2);
+    pb.reserved_size_log2 = Some(dur_res_log2);
     pb.init_mem = Some(cut);
     pb.module_digest = Some(digest);
     let (cfg, _std_pb, _keep) = pb.into_run_config(mode);
@@ -400,7 +402,7 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
                 return End::Declined;
             };
             let (mut tpb, targs) = unheld(&inst, g, &e, armed);
-            tpb.reserved_size_log2 = Some(DURABLE_RESERVED_LOG2);
+            tpb.reserved_size_log2 = Some(dur_res_log2);
             let (tcfg, _tstd, _tkeep) = tpb.into_run_config(mode);
             match thaw_with_args(thaw_eng, digest, 0, &targs, &snap_bytes, tcfg) {
                 Ok(tout) => end_of_exit(tout.exit),

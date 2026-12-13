@@ -1828,6 +1828,18 @@ impl ExecState {
         !self.0.frames.is_empty()
     }
 
+    /// Whether this context has a pending yield/suspend result slot waiting for delivery.
+    #[inline]
+    pub fn has_pending_result(&self) -> bool {
+        self.0.pending.is_some()
+    }
+
+    /// Whether this context has any active `setjmp` checkpoints on its stack.
+    #[inline]
+    pub fn has_setjmps(&self) -> bool {
+        !self.0.setjmps.is_empty()
+    }
+
     /// Capture this context's live call stack, typed SSA registers, `setjmp` checkpoints, and
     /// async upcall markers into a canonical [`ContextFramesSnap`] (`#3318`).
     ///
@@ -2085,31 +2097,14 @@ impl ExecState {
                         }
                     } else {
                         match *caller_op {
-                            BcOp::Call {
-                                dst,
-                                func,
-                                nresults,
-                                ..
-                            } => {
-                                if frames[i + 1].unit_id != frames[i].unit_id
-                                    || frames[i + 1].func != func
-                                {
-                                    return Err("direct Call callee mismatch");
-                                }
-                                (dst, nresults)
-                            }
-                            BcOp::CallIndirect {
-                                dst,
-                                expected_type,
-                                nresults,
-                                ..
-                            } => {
-                                if f_callee.type_id != expected_type {
-                                    return Err("CallIndirect callee TypeId mismatch");
-                                }
-                                (dst, nresults)
-                            }
-                            BcOp::PicCallSym { dst, nresults, .. } => (dst, nresults),
+                            // Note: `ReturnCall` / `ReturnCallIndirect` replaces the callee frame
+                            // with any verified function carrying identical `result_types` (which
+                            // we strictly validate immediately below against `caller_reg_types`),
+                            // so `frames[i + 1]` need not match the original direct call target
+                            // or parameter `TypeId`.
+                            BcOp::Call { dst, nresults, .. }
+                            | BcOp::CallIndirect { dst, nresults, .. }
+                            | BcOp::PicCallSym { dst, nresults, .. } => (dst, nresults),
                             _ => return Err("non-top caller op is not a call instruction"),
                         }
                     };

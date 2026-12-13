@@ -14,7 +14,8 @@ use std::process::Command;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use temen_jit::kernel_engine::{
-    compile_kernel_module, BoundMode, BridgeCapOutcome, KernelBridge, KernelMemory,
+    compile_kernel_module, BoundMode, BridgeCapOutcome, BridgeErr, KernelBridge, KernelMemory,
+    PollOutcome,
 };
 use temen_kernel::{FuelCell, Trap};
 use temen_text::parse_module;
@@ -26,14 +27,21 @@ struct FaultyBridge {
 }
 
 impl KernelBridge for FaultyBridge {
-    fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<Option<(u32, i64, u64)>, Trap> {
-        Ok(None)
+    fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<PollOutcome, Trap> {
+        Ok(PollOutcome::Continue)
     }
     fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
         Err(Trap::OutOfFuel)
     }
-    fn futex_wait(&self, _: u64, _: i64, _: bool, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
-        Err(Trap::ThreadFault)
+    fn futex_wait(
+        &self,
+        _: u64,
+        _: i64,
+        _: bool,
+        _: i64,
+        _: &mut FuelCell,
+    ) -> Result<i32, BridgeErr> {
+        Err(Trap::ThreadFault.into())
     }
     fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
@@ -41,8 +49,8 @@ impl KernelBridge for FaultyBridge {
     fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
-    fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
-        Err(Trap::ThreadFault)
+    fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), BridgeErr> {
+        Err(Trap::ThreadFault.into())
     }
     fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
         Err(Trap::FiberFault)
@@ -54,11 +62,11 @@ impl KernelBridge for FaultyBridge {
         _: bool,
         _: &mut FuelCell,
         _: &mut i64,
-    ) -> Result<(i32, i64), Trap> {
-        Err(Trap::FiberFault)
+    ) -> Result<(i32, i64), BridgeErr> {
+        Err(Trap::FiberFault.into())
     }
-    fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
-        Err(Trap::FiberFault)
+    fn fiber_suspend(&self, _: i64) -> Result<i64, BridgeErr> {
+        Err(Trap::FiberFault.into())
     }
     fn cap_call(
         &self,

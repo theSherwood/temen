@@ -641,6 +641,10 @@ pub(crate) struct DomainImage {
     pub(crate) never_park_mask: u64,
     /// Sorted list of export handlers (`func_idx >= 64`) proven never to park.
     pub(crate) never_park_overflow: Vec<u32>,
+    /// Lazily-compiled bytecode representation of `Engine::Cranelift`'s verified `source_module`
+    /// for canonical `FrameSnap` thaw/resume (`#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) thaw_bytecode: std::sync::OnceLock<Arc<temen_bytecode::Code>>,
 }
 
 impl DomainImage {
@@ -665,6 +669,26 @@ impl DomainImage {
             override_types,
             never_park_mask,
             never_park_overflow,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            thaw_bytecode: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Return the bytecode `Code` for this image: directly for `Engine::Bytecode`, or lazily
+    /// compiled once from `Engine::Cranelift`'s verified `source_module` (`#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn thaw_bytecode_code(&self) -> Option<&Arc<temen_bytecode::Code>> {
+        match &self.engine {
+            Engine::Bytecode(c) => Some(c),
+            Engine::Cranelift(compiled) => {
+                if let Some(c) = self.thaw_bytecode.get() {
+                    return Some(c);
+                }
+                let m = compiled.source_module.as_ref()?;
+                let c = Arc::new(temen_bytecode::compile_module(m).ok()?);
+                let _ = self.thaw_bytecode.set(c);
+                self.thaw_bytecode.get()
+            }
         }
     }
 
@@ -854,6 +878,15 @@ impl std::hash::Hasher for FastIdHasher {
 
 pub(crate) type FastIdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastIdHasher>>;
 
+/// Staged `self.clone_caller` plan on `Engine::Cranelift` while the caller unwinds (`#2855`, `#3319`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) struct PendingCloneCaller {
+    pub(crate) server: temen_kernel::DomainId,
+    pub(crate) twin_domain: temen_kernel::DomainId,
+    pub(crate) reply_orig: Option<i64>,
+    pub(crate) reply_twin: i64,
+}
+
 /// Child end-post doorbell plus optional write lease held until the child finishes (`#1936`, `#3272`).
 pub(crate) type EndPost = (
     Arc<crate::region::RuntimeSharedRegion>,
@@ -882,10 +915,12 @@ pub struct DomainWorld {
     /// `run_cranelift_entry` loops directly into the new image after `HOST_UNWIND`.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) pending_exec_entry: Mutex<Option<(u32, Vec<i64>)>>,
-    /// Staged durable `fork()` plan on `Engine::Cranelift` while the parent unwinds its shadow
-    /// stack out of `run_entry_ex` (`#3203`).
+    /// Staged durable `fork()` plan on `Engine::Cranelift` while the parent unwinds (`#3203`, `#3319`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) pending_fork: Mutex<Option<crate::CloneDomainPlan>>,
+    /// Staged `self.clone_caller` plan on `Engine::Cranelift` while the caller unwinds (`#2855`, `#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) pending_clone_caller: Mutex<Option<PendingCloneCaller>>,
     /// Cached `Arc<dyn KernelBridge>` shared by all `KernelFiber`s and inline/handoff calls in
     /// this domain (cleared in `finish_domain` to break the `Arc` cycle), avoiding per-call heap
     /// allocation (`#2486`, `#2490`).
@@ -1918,6 +1953,8 @@ impl DomainWorld {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             pending_fork: Mutex::new(None),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            pending_clone_caller: Mutex::new(None),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             cached_kernel_bridge: Mutex::new(None),
             mem_space,
             caps,
@@ -2048,6 +2085,8 @@ impl DomainWorld {
             pending_exec_entry: Mutex::new(None),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             pending_fork: Mutex::new(None),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            pending_clone_caller: Mutex::new(None),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             cached_kernel_bridge: Mutex::new(None),
             mem_space,
@@ -2519,9 +2558,18 @@ impl DomainWorld {
         self.domain.durable_shadow_base(slot)
     }
 
-    /// True if root slot 0 has pushed at least one unwound frame into its durable shadow arena
-    /// (distinguishing an unwound child from one that returned normally under a freeze, `#2001`).
+    /// True if root slot 0 has captured at least one unwound frame (either in `captured_frames`
+    /// under `FrameSnap` or in its durable shadow arena, distinguishing an unwound child from one
+    /// that returned normally under a freeze, `#2001`, `#3319`).
     pub(crate) fn has_unwound_root(&self) -> bool {
+        if self.domain.shadow_arena().is_none() {
+            return self
+                .captured_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|cf| cf.kind == temen_snapshot::runtime::ContextFramesKind::Root);
+        }
         let Some(sh) = self.domain.shadow_arena() else {
             return false;
         };
@@ -2588,17 +2636,19 @@ impl DomainWorld {
         }
     }
 
-    /// Activate a host-captured `FrameSnap` freeze on an un-instrumented `Engine::Bytecode`
-    /// domain (`shadow_arena().is_none()`). Keeps `PollFlags::FREEZE` set so sibling carriers
-    /// stop at their very next safepoint, wakes all parked waiters, and propagates recursively
-    /// to live children and fork twins (`#3318`).
+    /// Activate a host-captured `FrameSnap` freeze on an un-instrumented `Engine::Bytecode` or
+    /// `Engine::Cranelift` domain (`shadow_arena().is_none()`). Keeps `PollFlags::FREEZE` set so
+    /// sibling carriers stop at their very next safepoint, wakes all parked waiters, and
+    /// propagates recursively to live children and fork twins (`#3318`, `#3319`).
     pub(crate) fn trigger_frame_freeze(&self) -> bool {
         if self.domain.shadow_arena().is_some() {
             return false;
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if matches!(self.image().engine, Engine::Cranelift(_)) {
-            return false;
+        if let Engine::Cranelift(ref compiled) = self.image().engine {
+            if compiled.source_module.is_none() {
+                return false;
+            }
         }
         let first = !self.frame_freezing.swap(true, Ordering::AcqRel);
         self.latch_freeze_triggered();
@@ -2609,6 +2659,89 @@ impl DomainWorld {
             self.propagate_freeze_to_children();
         }
         true
+    }
+
+    /// Return `(base_code, optional_fn_table)` for thawing or resuming a Cranelift `FrameSnap`
+    /// continuation (`#3319`), lazily compiling `source_module` and any §22 guest-JIT units once.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn thaw_bytecode_code_and_table(
+        &self,
+    ) -> Option<(Arc<temen_bytecode::Code>, Option<Arc<BytecodeFnTable>>)> {
+        let base_code = Arc::clone(self.image().thaw_bytecode_code()?);
+        let fn_table = if self.has_kernel_fn_table.load(Ordering::Acquire) {
+            self.jit
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .ensure_thaw_bytecode_fn_table(&base_code)
+        } else {
+            None
+        };
+        Some((base_code, fn_table))
+    }
+
+    /// Resolve a §22 `Jit.invoke` unit's compiled Cranelift module from `(jit_handle, args)` for
+    /// resumed hybrid-bytecode execution (`#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn resolve_jit_code_unit(
+        &self,
+        _jit_handle: i32,
+        args: &[i64],
+    ) -> Option<Arc<temen_jit::kernel_engine::CompiledKernelModule>> {
+        let code_h = (*args.first()?) as i32;
+        let (table_idx, unit_idx) = {
+            let pb = self.powerbox.lock_read();
+            match pb.caps.get_live(code_h) {
+                Some((
+                    _,
+                    crate::powerbox::CapEntry {
+                        kind:
+                            crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::JitUnit {
+                                table_idx,
+                                unit_idx,
+                            }),
+                        ..
+                    },
+                )) => (*table_idx as usize, *unit_idx),
+                _ => return None,
+            }
+        };
+        let jit = self.jit.read().unwrap_or_else(|e| e.into_inner());
+        let unit = jit
+            .tables
+            .get(table_idx)
+            .and_then(|t| t.units.get(unit_idx as usize))
+            .and_then(|u| u.as_ref())?;
+        unit.code.as_cranelift().cloned()
+    }
+
+    /// Finalize host-captured Cranelift `TRAP_FREEZE` frames into a canonical
+    /// [`temen_snapshot::runtime::ContextFramesSnap`] (`#3319`), resolving `unit_id` modules for
+    /// completed `CapCall` / `fork` / `clone_caller` result injection.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn finalize_cranelift_frames(
+        &self,
+        captured: temen_jit::kernel_engine::KernelCapturedFrames,
+        kind: temen_snapshot::runtime::ContextFramesKind,
+        is_fiber: bool,
+        cap_result_override: Option<&[i64]>,
+    ) -> Result<temen_snapshot::runtime::ContextFramesSnap, &'static str> {
+        let img = self.image();
+        let compiled = match img.engine {
+            Engine::Cranelift(ref c) => c,
+            Engine::Bytecode(_) => return Err("not a Cranelift domain"),
+        };
+        let jit = self.jit.read().unwrap_or_else(|e| e.into_inner());
+        captured.into_context_frames_snap(kind, is_fiber, cap_result_override, |uid| {
+            if uid == 0 {
+                compiled.source_module.as_deref()
+            } else {
+                let idx = uid.checked_sub(jit.base_unit_count)? as usize;
+                let unit = jit.unit_registry.get(idx)?.as_ref()?;
+                unit.code
+                    .as_cranelift()
+                    .and_then(|c| c.source_module.as_deref())
+            }
+        })
     }
 
     /// Write `STATE_UNWINDING` to the durable freeze word and clear `PollFlags::FREEZE` so guest
@@ -4969,6 +5102,24 @@ impl DomainWorld {
     }
 
     fn has_unwound_thread(&self, ctx: ContextId) -> bool {
+        if self.domain.shadow_arena().is_none() {
+            let handle = {
+                let live = self
+                    .durable_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                live.iter().find(|t| t.ctx == ctx).map(|t| t.handle as u32)
+            };
+            let Some(h) = handle else {
+                return false;
+            };
+            return self
+                .captured_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|cf| cf.kind == temen_snapshot::runtime::ContextFramesKind::Thread(h));
+        }
         let Some(sh) = self.domain.shadow_arena() else {
             return false;
         };
@@ -4990,7 +5141,7 @@ impl DomainWorld {
     }
 
     pub(crate) fn finish_thread(&self, ctx: ContextId, slot: u16, exit: ContextExit) {
-        if crate::durable::is_window_unwinding(self)
+        if (crate::durable::is_window_unwinding(self) || self.is_frame_freezing())
             && !exit.is_domain_terminal()
             && self.has_unwound_thread(ctx)
         {
@@ -11954,6 +12105,7 @@ struct PendingClifThread {
     arg1: i64,
     tls: i64,
     shadow_base: u64,
+    resumed_exec: Option<ExecState>,
 }
 
 struct ThawCutContext {
@@ -11991,6 +12143,7 @@ fn resolve_nested_engine(
     parent_digest: [u8; 32],
     child_digest: [u8; 32],
     module_ir: Option<&[u8]>,
+    use_frames: bool,
 ) -> Result<Engine, temen_snapshot::runtime::RuntimeSnapshotError> {
     use temen_snapshot::runtime::RuntimeSnapshotError;
     if let Some(ir_bytes) = module_ir {
@@ -12002,6 +12155,13 @@ fn resolve_nested_engine(
         if child_digest != [0u8; 32] && crate::durable::module_digest(&m) != child_digest {
             return Err(RuntimeSnapshotError::DigestMismatch);
         }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if use_frames && matches!(parent_engine, Engine::Cranelift(_)) {
+            return crate::compile_cranelift(&m).map_err(|_| {
+                RuntimeSnapshotError::Malformed("failed to compile nested Cranelift module_ir")
+            });
+        }
+        let _ = use_frames;
         crate::compile_bytecode(&m)
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to compile nested module_ir"))
     } else {
@@ -12124,15 +12284,6 @@ fn restore_domain_from_artifact(
     let use_frames = art.has_frames();
     let use_shadow = !use_frames && art.shadow.is_some();
 
-    if use_frames {
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if matches!(engine, Engine::Cranelift(_)) {
-            return Err(RuntimeSnapshotError::Malformed(
-                "FrameSnap thaw onto Cranelift requires Phase 3 (#3319)",
-            ));
-        }
-    }
-
     let shadow_opt = if use_shadow {
         let shadow = engine
             .shadow()
@@ -12229,7 +12380,11 @@ fn restore_domain_from_artifact(
                     | temen_snapshot::runtime::DurableHandleKind::JitCode { .. }
             )
         });
-    let restored_jit = if art_has_jit {
+    #[cfg_attr(
+        not(all(feature = "cranelift", not(target_family = "wasm"))),
+        allow(unused_mut)
+    )]
+    let mut restored_jit = if art_has_jit {
         let grant = cut
             .host_jit_grant
             .ok_or(RuntimeSnapshotError::BudgetRefused(
@@ -12245,6 +12400,44 @@ fn restore_domain_from_artifact(
         )?)
     } else {
         None
+    };
+
+    // For `use_frames`, obtain the bytecode `Code` + optional §22 `BytecodeFnTable` used to
+    // pre-validate and restore every `ContextFramesSnap` (directly for `Engine::Bytecode`, or
+    // compiled once from `source_module` + mirrored JIT units for `Engine::Cranelift`, `#3319`).
+    let (thaw_frame_code, thaw_frame_table): (
+        Option<Arc<temen_bytecode::Code>>,
+        Option<Arc<BytecodeFnTable>>,
+    ) = if use_frames {
+        match &engine {
+            Engine::Bytecode(c) => (
+                Some(Arc::clone(c)),
+                restored_jit
+                    .as_ref()
+                    .and_then(|j| j.bytecode_fn_table.as_ref().map(Arc::clone)),
+            ),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(compiled) => {
+                let src =
+                    compiled
+                        .source_module
+                        .as_ref()
+                        .ok_or(RuntimeSnapshotError::Malformed(
+                            "Cranelift module lacks verified source IR for FrameSnap thaw",
+                        ))?;
+                let bc = Arc::new(temen_bytecode::compile_module(src).map_err(|_| {
+                    RuntimeSnapshotError::Malformed(
+                        "failed to compile Cranelift source IR to bytecode for FrameSnap thaw",
+                    )
+                })?);
+                let tbl = restored_jit
+                    .as_mut()
+                    .and_then(|j| j.ensure_thaw_bytecode_fn_table(&bc));
+                (Some(bc), tbl)
+            }
+        }
+    } else {
+        (None, None)
     };
 
     // Index `TAG_FRAMES` by context kind and pre-validate EVERY context, shadow slot, `sp` extent,
@@ -12319,19 +12512,12 @@ fn restore_domain_from_artifact(
         };
         let restore_one_frame =
             |cf: &temen_snapshot::runtime::ContextFramesSnap| -> Result<ExecState, RuntimeSnapshotError> {
-                #[allow(irrefutable_let_patterns)]
-                let Engine::Bytecode(ref code) = engine
-                else {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "FrameSnap thaw requires Engine::Bytecode",
-                    ));
-                };
-                let fn_table = restored_jit
-                    .as_ref()
-                    .and_then(|j| j.bytecode_fn_table.as_deref());
+                let code = thaw_frame_code.as_deref().ok_or(RuntimeSnapshotError::Malformed(
+                    "FrameSnap thaw missing bytecode code",
+                ))?;
                 ExecState::restore_frames(
                     code,
-                    fn_table,
+                    thaw_frame_table.as_deref(),
                     cf,
                     temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
                 )
@@ -13267,10 +13453,29 @@ fn restore_domain_from_artifact(
             let texec = prevalidated_thread_execs.remove(&t.ctx_id).ok_or(
                 RuntimeSnapshotError::Malformed("missing prevalidated thread ExecState"),
             )?;
-            let task = CarrierTask::new_thread(tctx, tslot, None, texec, t.tls);
-            match cut.mode {
-                RunMode::Cooperative => coop_extra_tasks.push((Arc::clone(&world), task)),
-                RunMode::Parallel => pending_bc_threads.push((Arc::clone(&world), task)),
+            match &engine {
+                Engine::Bytecode(_) => {
+                    let task = CarrierTask::new_thread(tctx, tslot, None, texec, t.tls);
+                    match cut.mode {
+                        RunMode::Cooperative => coop_extra_tasks.push((Arc::clone(&world), task)),
+                        RunMode::Parallel => pending_bc_threads.push((Arc::clone(&world), task)),
+                    }
+                }
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => {
+                    pending_clif_threads.push(PendingClifThread {
+                        world: Arc::clone(&world),
+                        tctx,
+                        tslot,
+                        unit_id: 0,
+                        func_idx: t.entry_func,
+                        arg0: t.arg,
+                        arg1: t.arg1,
+                        tls: t.tls,
+                        shadow_base: 0,
+                        resumed_exec: Some(texec),
+                    });
+                }
             }
             continue;
         }
@@ -13358,6 +13563,7 @@ fn restore_domain_from_artifact(
                     arg1: t.arg1,
                     tls: t.tls,
                     shadow_base,
+                    resumed_exec: None,
                 });
             }
         }
@@ -13389,11 +13595,13 @@ fn restore_domain_from_artifact(
             parent_digest,
             ch_art.module_digest,
             ch.module_ir.as_deref(),
+            ch_art.has_frames(),
         )?;
+        let ch_entry_args = vec![0i64; child_engine.func_num_params(ch.entry_func)];
         let child_restored = restore_domain_from_artifact(
             child_engine,
             ch.entry_func,
-            &[],
+            &ch_entry_args,
             ch_art,
             BudgetId(ch.budget_id),
             depth + 1,
@@ -13429,14 +13637,20 @@ fn restore_domain_from_artifact(
                 .push(Arc::clone(&child_restored.world));
         }
         if let Some(child_root_task) = child_restored.root_task {
-            match cut.mode {
-                RunMode::Cooperative => {
-                    coop_extra_tasks.push((Arc::clone(&child_restored.world), child_root_task));
+            let is_clif = {
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                {
+                    matches!(child_restored.world.image().engine, Engine::Cranelift(_))
                 }
-                RunMode::Parallel => {
-                    pending_live_children
-                        .push((Arc::clone(&child_restored.world), child_root_task));
+                #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+                {
+                    false
                 }
+            };
+            if is_clif || cut.mode == RunMode::Parallel {
+                pending_live_children.push((Arc::clone(&child_restored.world), child_root_task));
+            } else {
+                coop_extra_tasks.push((Arc::clone(&child_restored.world), child_root_task));
             }
         }
         coop_extra_tasks.extend(child_restored.coop_extra_tasks);
@@ -13454,11 +13668,13 @@ fn restore_domain_from_artifact(
             parent_digest,
             tw.artifact.module_digest,
             tw.module_ir.as_deref(),
+            tw.artifact.has_frames(),
         )?;
+        let tw_entry_args = vec![0i64; twin_engine.func_num_params(tw.entry_func)];
         let twin_restored = restore_domain_from_artifact(
             twin_engine,
             tw.entry_func,
-            &[],
+            &tw_entry_args,
             &tw.artifact,
             budget_id,
             depth + 1,
@@ -13468,13 +13684,20 @@ fn restore_domain_from_artifact(
         )?;
         world.record_fork_twin(tw.pid, Arc::clone(&twin_restored.world));
         if let Some(twin_root_task) = twin_restored.root_task {
-            match cut.mode {
-                RunMode::Cooperative => {
-                    coop_extra_tasks.push((Arc::clone(&twin_restored.world), twin_root_task));
+            let is_clif = {
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                {
+                    matches!(twin_restored.world.image().engine, Engine::Cranelift(_))
                 }
-                RunMode::Parallel => {
-                    pending_live_twins.push((Arc::clone(&twin_restored.world), twin_root_task));
+                #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+                {
+                    false
                 }
+            };
+            if is_clif || cut.mode == RunMode::Parallel {
+                pending_live_twins.push((Arc::clone(&twin_restored.world), twin_root_task));
+            } else {
+                coop_extra_tasks.push((Arc::clone(&twin_restored.world), twin_root_task));
             }
         }
         coop_extra_tasks.extend(twin_restored.coop_extra_tasks);
@@ -13485,7 +13708,13 @@ fn restore_domain_from_artifact(
         pending_live_twins.extend(twin_restored.pending_live_twins);
     }
 
-    // 8. Build root `CarrierTask` (for Bytecode).
+    // 8. Build root `CarrierTask` (for Bytecode, and for Cranelift `TAG_FRAMES` thaw `#3319`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    if let Some(bc) = thaw_frame_code {
+        if matches!(engine, Engine::Cranelift(_)) {
+            let _ = world.image().thaw_bytecode.set(bc);
+        }
+    }
     let root_task = match &engine {
         Engine::Bytecode(code) => {
             if use_frames {
@@ -13505,7 +13734,17 @@ fn restore_domain_from_artifact(
             }
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        Engine::Cranelift(_) => None,
+        Engine::Cranelift(_) => {
+            if use_frames {
+                prevalidated_root_exec.map(|rexec| {
+                    let mut t = CarrierTask::new_root_with_tls(&world, rexec, art.root_tls);
+                    t.parked_serves = restored_bc_serves;
+                    t
+                })
+            } else {
+                None
+            }
+        }
     };
 
     Ok(RestoredCut {
@@ -13522,7 +13761,7 @@ fn restore_domain_from_artifact(
 
 /// Thaw a decoded canonical `FORMAT_VERSION = 60` [`temen_snapshot::runtime::RuntimeArtifact`]
 /// onto `engine` (`Engine::Bytecode` or `Engine::Cranelift`) and resume execution from either
-/// canonical host-captured `TAG_FRAMES` (`#3318`) or `ShadowArena` (`#3203`, `#2628`, `#2533`).
+/// canonical host-captured `TAG_FRAMES` (`#3318`, `#3319`) or `ShadowArena` (`#3203`, `#2628`, `#2533`).
 pub(crate) fn run_thawed_entry(
     engine: Engine,
     entry_func: u32,
@@ -13583,20 +13822,26 @@ pub(crate) fn run_thawed_entry(
         let cid = CarrierId(pt.world.next_carrier.fetch_add(1, Ordering::Relaxed));
         let jh = std::thread::spawn(move || {
             let _carrier = carrier_guard;
-            crate::cranelift::run_cranelift_thread_ex(
-                w,
-                cid,
-                pt.tctx,
-                pt.tslot,
-                pt.unit_id,
-                pt.func_idx,
-                pt.arg0,
-                pt.arg1,
-                pt.tls,
-                pt.shadow_base,
-                None,
-                None,
-            );
+            if let Some(exec) = pt.resumed_exec {
+                crate::cranelift::run_cranelift_resumed_thread(
+                    w, cid, pt.tctx, pt.tslot, exec, pt.tls, None,
+                );
+            } else {
+                crate::cranelift::run_cranelift_thread_ex(
+                    w,
+                    cid,
+                    pt.tctx,
+                    pt.tslot,
+                    pt.unit_id,
+                    pt.func_idx,
+                    pt.arg0,
+                    pt.arg1,
+                    pt.tls,
+                    pt.shadow_base,
+                    None,
+                    None,
+                );
+            }
         });
         os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
     }
@@ -13614,6 +13859,16 @@ pub(crate) fn run_thawed_entry(
             .runtime
             .spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                if matches!(ch_run.image().engine, Engine::Cranelift(_)) {
+                    let _ = crate::cranelift::run_cranelift_resumed_child_entry(
+                        &ch_run,
+                        task.exec,
+                        task.tls,
+                        Some(child_lane),
+                    );
+                    return;
+                }
                 let (exit, _, held_lane) = drive_parallel_task_keep_lane(
                     &ch_run,
                     CarrierId(0),
@@ -13665,6 +13920,16 @@ pub(crate) fn run_thawed_entry(
             .runtime
             .spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                if matches!(tw_run.image().engine, Engine::Cranelift(_)) {
+                    let _ = crate::cranelift::run_cranelift_resumed_entry(
+                        &tw_run,
+                        task.exec,
+                        task.tls,
+                        Some(twin_lane),
+                    );
+                    return;
+                }
                 let (exit, _) = drive_parallel_task(&tw_run, CarrierId(0), task, Some(twin_lane));
                 if tw_run.is_frame_freezing() {
                     tw_run.propagate_freeze_to_children();
@@ -13713,13 +13978,22 @@ pub(crate) fn run_thawed_entry(
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
-            let root_exit = crate::cranelift::run_cranelift_entry_with_tls(
-                &world,
-                entry_func,
-                entry_args,
-                art.root_tls,
-                Some(root_lane),
-            );
+            let root_exit = if let Some(rt) = root_task {
+                crate::cranelift::run_cranelift_resumed_entry(
+                    &world,
+                    rt.exec,
+                    rt.tls,
+                    Some(root_lane),
+                )
+            } else {
+                crate::cranelift::run_cranelift_entry_with_tls(
+                    &world,
+                    entry_func,
+                    entry_args,
+                    art.root_tls,
+                    Some(root_lane),
+                )
+            };
             world.runtime.shutdown_all_domains();
             world.runtime.join_process_threads();
             root_exit

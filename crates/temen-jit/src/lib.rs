@@ -389,21 +389,12 @@ fn ensure_supported(f: &Func, type_section: &[TypeEntry]) -> Result<(), JitError
             }
             if let Inst::CapCall(c) = inst {
                 if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                    && matches!(
-                        c.op,
-                        temen_ir::self_op::CLONE_CALLER
-                            | temen_ir::self_op::REAP
-                            | temen_ir::self_op::EXEC_MODULE
-                    )
+                    && c.op == temen_ir::self_op::EXEC_MODULE
                     && temen_ir::served_shape_ok(c.type_id, c.op, sig_of(type_section, c.sig))
                 {
-                    return Err(JitError::Unsupported(match c.op {
-                        temen_ir::self_op::CLONE_CALLER => {
-                            "clone_caller: the JIT does not fork (op 10)"
-                        }
-                        temen_ir::self_op::REAP => "reap: the JIT does not fork (op 11)",
-                        _ => "exec_module: eval-loop-only image-replace (op 13)",
-                    }));
+                    return Err(JitError::Unsupported(
+                        "exec_module: eval-loop-only image-replace (op 13)",
+                    ));
                 }
             }
             match inst {
@@ -939,11 +930,11 @@ mod leaf {
             flags: u64,
             _upcall_depth: u32,
             _fuel: &mut FuelCell,
-        ) -> Result<Option<(u32, i64, u64)>, Trap> {
+        ) -> Result<crate::kernel_engine::PollOutcome, Trap> {
             if flags != 0 {
                 return Err(Trap::OutOfFuel);
             }
-            Ok(None)
+            Ok(crate::kernel_engine::PollOutcome::Continue)
         }
 
         fn record_trap_backtrace(&self, frames: Vec<JitFrameLoc>) {
@@ -961,12 +952,12 @@ mod leaf {
             width64: bool,
             timeout_ns: i64,
             _fuel: &mut FuelCell,
-        ) -> Result<i32, Trap> {
+        ) -> Result<i32, crate::kernel_engine::BridgeErr> {
             let Some(mem) = &self.mem else {
-                return Err(Trap::MemoryFault);
+                return Err(Trap::MemoryFault.into());
             };
             let Some(cur) = mem.atomic_load(addr, width64) else {
-                return Err(Trap::MemoryFault);
+                return Err(Trap::MemoryFault.into());
             };
             let matches = if width64 {
                 cur == expected as u64
@@ -980,7 +971,7 @@ mod leaf {
                 return Ok(2); // timed out immediately
             }
             // Single-threaded leaf run with no other vCPU to wake it -> deadlock fault.
-            Err(Trap::ThreadFault)
+            Err(Trap::ThreadFault.into())
         }
 
         fn futex_notify(&self, addr: u64, _count: u32) -> Result<i32, Trap> {
@@ -1005,8 +996,12 @@ mod leaf {
             Err(Trap::ThreadFault)
         }
 
-        fn thread_join(&self, _handle: i32, _fuel: &mut FuelCell) -> Result<(i64, i64), Trap> {
-            Err(Trap::ThreadFault)
+        fn thread_join(
+            &self,
+            _handle: i32,
+            _fuel: &mut FuelCell,
+        ) -> Result<(i64, i64), crate::kernel_engine::BridgeErr> {
+            Err(Trap::ThreadFault.into())
         }
 
         fn fiber_new(&self, func_idx: u32, arg0: i64) -> Result<i64, Trap> {
@@ -1056,21 +1051,21 @@ mod leaf {
             _block: bool,
             fuel: &mut FuelCell,
             carrier_tls: &mut i64,
-        ) -> Result<(i32, i64), Trap> {
+        ) -> Result<(i32, i64), crate::kernel_engine::BridgeErr> {
             let raw = handle as u64;
             let idx = (raw & LEAF_FIBER_SLOT_MASK) as usize;
             let req_gen = (raw >> LEAF_FIBER_GEN_SHIFT) & LEAF_FIBER_GEN_MASK;
             let kfiber = {
                 let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = fibers.entries.get_mut(idx) else {
-                    return Err(Trap::FiberFault);
+                    return Err(Trap::FiberFault.into());
                 };
                 let cur_gen = entry.gen & LEAF_FIBER_GEN_MASK;
                 if req_gen != cur_gen {
                     if req_gen < entry.gen {
                         return Ok((temen_kernel::ERRNO_EBADF, 0));
                     }
-                    return Err(Trap::FiberFault);
+                    return Err(Trap::FiberFault.into());
                 }
                 match std::mem::replace(&mut entry.state, LeafFiberSlot::Running) {
                     LeafFiberSlot::Ready(Some(f)) => f,
@@ -1078,11 +1073,11 @@ mod leaf {
                         entry.state = LeafFiberSlot::Finished;
                         entry.gen += 1;
                         fibers.free_slots.push(idx);
-                        return Err(Trap::FiberFault);
+                        return Err(Trap::FiberFault.into());
                     }
                     other => {
                         entry.state = other;
-                        return Err(Trap::FiberFault);
+                        return Err(Trap::FiberFault.into());
                     }
                 }
             };
@@ -1130,13 +1125,19 @@ mod leaf {
                     if tf.is_none() {
                         *tf = Some(handle);
                     }
-                    Err(t)
+                    Err(t.into())
+                }
+                KernelFiberStep::Frozen(_) => {
+                    entry.state = LeafFiberSlot::Finished;
+                    entry.gen += 1;
+                    free_slots.push(idx);
+                    Err(crate::kernel_engine::BridgeErr::Freeze)
                 }
             }
         }
 
-        fn fiber_suspend(&self, val: i64) -> Result<i64, Trap> {
-            crate::kernel_engine::suspend_current_fiber(val).ok_or(Trap::FiberFault)
+        fn fiber_suspend(&self, val: i64) -> Result<i64, crate::kernel_engine::BridgeErr> {
+            crate::kernel_engine::suspend_current_fiber(val).ok_or_else(|| Trap::FiberFault.into())
         }
 
         fn cap_call(

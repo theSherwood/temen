@@ -1401,8 +1401,8 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         _bits: u64,
         _upcall_depth: u32,
         _fuel: &mut temen_kernel::FuelCell,
-    ) -> Result<Option<(u32, i64, u64)>, temen_kernel::Trap> {
-        Ok(None)
+    ) -> Result<temen_jit::kernel_engine::PollOutcome, temen_kernel::Trap> {
+        Ok(temen_jit::kernel_engine::PollOutcome::Continue)
     }
 
     fn on_fuel_refill(&self, _fuel: &mut temen_kernel::FuelCell) -> Result<(), temen_kernel::Trap> {
@@ -1416,8 +1416,8 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         _is64: bool,
         _timeout_ns: i64,
         _fuel: &mut temen_kernel::FuelCell,
-    ) -> Result<i32, temen_kernel::Trap> {
-        Err(temen_kernel::Trap::CapFault)
+    ) -> Result<i32, temen_jit::kernel_engine::BridgeErr> {
+        Err(temen_kernel::Trap::CapFault.into())
     }
 
     fn futex_notify(&self, _addr: u64, _count: u32) -> Result<i32, temen_kernel::Trap> {
@@ -1439,8 +1439,8 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         &self,
         _handle: i32,
         _fuel: &mut temen_kernel::FuelCell,
-    ) -> Result<(i64, i64), temen_kernel::Trap> {
-        Err(temen_kernel::Trap::CapFault)
+    ) -> Result<(i64, i64), temen_jit::kernel_engine::BridgeErr> {
+        Err(temen_kernel::Trap::CapFault.into())
     }
 
     fn fiber_new(&self, _func_idx: u32, _arg0: i64) -> Result<i64, temen_kernel::Trap> {
@@ -1454,12 +1454,12 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         _block: bool,
         _fuel: &mut temen_kernel::FuelCell,
         _carrier_tls: &mut i64,
-    ) -> Result<(i32, i64), temen_kernel::Trap> {
-        Err(temen_kernel::Trap::FiberFault)
+    ) -> Result<(i32, i64), temen_jit::kernel_engine::BridgeErr> {
+        Err(temen_kernel::Trap::FiberFault.into())
     }
 
-    fn fiber_suspend(&self, _val: i64) -> Result<i64, temen_kernel::Trap> {
-        Err(temen_kernel::Trap::FiberFault)
+    fn fiber_suspend(&self, _val: i64) -> Result<i64, temen_jit::kernel_engine::BridgeErr> {
+        Err(temen_kernel::Trap::FiberFault.into())
     }
 
     fn cap_call(

@@ -63,6 +63,9 @@ const KINDS: [Reloc; 7] = [
 ];
 
 impl EmittedCode {
+    pub(crate) fn func_lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.funcs.iter().map(|f| f.bytes.len())
+    }
     /// Keep the function `module` defined from `bytes` (aligned to `align`) and `relocs`, whose
     /// module declared its functions as `ids`. `false` when the code names something a later
     /// process could not bind by name: then the compile's code is not kept.
@@ -655,7 +658,8 @@ mod tests {
         )
         .expect("parse");
         let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
-        let key = kernel_key(&digest, 0, false, crate::mem::page_size() as u64, None);
+        // `compile_kernel_module_cached` compiles with `freezable = true` (`mode_tag = 0 | 2`).
+        let key = kernel_key(&digest, 2, false, crate::mem::page_size() as u64, None);
 
         let compile =
             || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, None, Some(&dir));

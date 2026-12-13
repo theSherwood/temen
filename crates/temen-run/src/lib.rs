@@ -2740,14 +2740,19 @@ block 0 (va: i64, vb: i64) {
 
     /// #2553 — a module the Cranelift JIT declines folds: the routing asks the JIT's own check
     /// (`temen_jit::admits`), so the run takes the ladder rather than ending in the compile's error.
-    /// Each self op the JIT can't run as the oracle does is enough on its own (`clone_caller`,
-    /// `reap`, `exec_module`), in a module that spawns a child, which the serve clause lets through.
+    /// `exec_module` (13) is still declined by Cranelift (whereas `clone_caller` 10 and `reap` 11
+    /// are admitted natively as of `#2855` / `#3319`).
     #[test]
     fn a_module_the_jit_declines_folds() {
-        for (op, sig, args) in [
-            (10, "(i64, i64) -> (i64)", "100, 200"),
-            (11, "(i64) -> (i64)", "3"),
-            (13, "(i64, i64, i64, i64, i64) -> (i64)", "0, 0, 0, 0, 16"),
+        for (op, sig, args, declined) in [
+            (10, "(i64, i64) -> (i64)", "100, 200", false),
+            (11, "(i64) -> (i64)", "3", false),
+            (
+                13,
+                "(i64, i64, i64, i64, i64) -> (i64)",
+                "0, 0, 0, 0, 16",
+                true,
+            ),
         ] {
             let (consts, regs): (String, Vec<String>) = args
                 .split(", ")
@@ -2763,8 +2768,12 @@ block 0 (va: i64, vb: i64) {
             );
             let m = temen_text::parse_module(&src).expect("parse");
             temen_verify::verify_module(&m).expect("verify");
-            assert!(!temen_jit::admits(&m), "self-op {op}: the JIT declines it");
-            assert!(folds_to_oracle(&m), "self-op {op}: so a JIT run folds");
+            assert_eq!(
+                !temen_jit::admits(&m),
+                declined,
+                "self-op {op}: admits mismatch"
+            );
+            assert_eq!(folds_to_oracle(&m), declined, "self-op {op}: fold mismatch");
         }
     }
 

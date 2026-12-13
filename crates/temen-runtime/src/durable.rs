@@ -876,10 +876,12 @@ fn check_thaw_engine_compat(
 ) -> Result<(), RuntimeSnapshotError> {
     if art.has_frames() {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if matches!(engine, Engine::Cranelift(_)) {
-            return Err(RuntimeSnapshotError::Malformed(
-                "FrameSnap thaw onto Cranelift requires Phase 3 (#3319)",
-            ));
+        if let Engine::Cranelift(ref compiled) = engine {
+            if compiled.source_module.is_none() {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "Cranelift module lacks verified source IR for FrameSnap thaw",
+                ));
+            }
         }
         return Ok(());
     }

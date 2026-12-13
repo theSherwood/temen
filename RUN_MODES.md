@@ -76,7 +76,7 @@ The property rows are the columns' properties again.
 | spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| forks itself (clone_caller) | ✅ | ✅ | 🚧 | ✅ | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| forks itself (clone_caller) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 | execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ❔ | 🚧 | ❔ | ❔ |
 | makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 | makes a call a pool thread answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
@@ -113,11 +113,6 @@ The property rows are the columns' properties again.
 - *Cranelift JIT* 🔶 — on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 - *frozen and thawed* 🔶 — Cranelift JIT: on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 
-**forks itself (clone_caller)**
-- *Cranelift JIT* 🚧 — declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
-- *frozen and thawed* 🚧 — bytecode, one thread: durable fork on the bytecode pump is still tracked under #2533
-- *frozen and thawed* 🚧 — Cranelift JIT: declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
-
 **execs another image (exec_module)**
 - *frozen and thawed* 🚧 — bytecode, one thread; Cranelift JIT: a durable domain refuses exec_module with -EINVAL (#1696)
 - *re-entered per frame* 🚧 — bytecode, one thread: the frame that execs drops the reactor's window, so the next frame traps Malformed (#2660)
@@ -132,11 +127,9 @@ The property rows are the columns' properties again.
 - *frozen and thawed* 🚧 — bytecode, one thread: a debugger runs no durable run: its checkpoints refuse a durable host, and nothing freezes a run under it (#2658)
 
 **frozen and thawed**
-- *bytecode, one thread* 🚧 — forks itself (clone_caller): durable fork on the bytecode pump is still tracked under #2533
 - *bytecode, one thread* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
 - *bytecode, thread per task* 🚧 — executor 2 has no freeze across its threads yet; a durable run asked to run on it runs on the pump (#2541)
 - *Cranelift JIT* 🔶 — spawns threads; runs fibers; spawns a child domain (§14): on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
-- *Cranelift JIT* 🚧 — forks itself (clone_caller): declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
 - *Cranelift JIT* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
 - *Cranelift JIT* 🔶 — maps a shared region (§13): for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), which the JIT maps by its descriptor; a software-only one has none, so its map answers -EINVAL there
 - *held by the embedder* 🚧 — bytecode, one thread: a held run cannot be frozen: CoopPump takes no freeze (#2659)

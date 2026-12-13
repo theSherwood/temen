@@ -498,8 +498,8 @@ fn without_a_shadow_arena_the_jit_refuses_fork_probeably() {
     );
     assert_eq!(
         run_on(FORK_NO_ARENA, false, Backend::Jit, &RunConfig::default()),
-        Outcome::Exited(100 + 38),
-        "the JIT answers -ENOSYS"
+        Outcome::Exited(2),
+        "Phase 3a (#3319): un-instrumented Cranelift forks without a shadow arena"
     );
 }
 

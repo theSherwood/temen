@@ -267,9 +267,10 @@ fn a_forking_server_answers_as_the_oracle_on_all_three_backends() {
     );
     let m = parse_module(&src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
+    #[cfg(unix)]
     assert!(
-        !temen_jit::admits(&m),
-        "the Cranelift JIT declines a module that forks"
+        temen_jit::admits(&m),
+        "the Cranelift JIT now admits self.clone_caller + self.reap (#2855, #3319)"
     );
     let image = |f| std::sync::Arc::new(temen_ir::child_image_at(&m, f).expect("child image"));
     let (server, caller) = (image(1), image(4));

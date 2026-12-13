@@ -9478,3 +9478,207 @@ pub(crate) fn execute_fork_cranelift(
         .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
     i64::from(pid)
 }
+
+/// Shared Cranelift domain-cloning helper for un-instrumented `FrameSnap` `fork()` and
+/// `self.clone_caller` (`#2855`, `#3319`). Clones `KernelMemory` (`PageImage` + shared-region
+/// aliases), powerbox, and §22 JIT state onto a fresh child `DomainWorld` with budgets/lane
+/// charged up front.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn clone_cranelift_domain_frames_inner(
+    parent: &Arc<DomainWorld>,
+    child_id: DomainId,
+    pid: i32,
+    fork_factory: crate::TwinFactory,
+) -> Result<(Arc<DomainWorld>, LaneGuard), i64> {
+    use temen_kernel::GuestMem;
+
+    let parent_img = parent.image();
+    let compiled = match &parent_img.engine {
+        Engine::Cranelift(c) => Arc::clone(c),
+        Engine::Bytecode(_) => return Err(errno::ENOSYS),
+    };
+    let Some(ref parent_kmem) = parent_img.kernel_mem else {
+        return Err(errno::ENOSYS);
+    };
+    let budget = parent.domain.budget;
+    let mem_bytes = parent_kmem.window_size();
+
+    if !parent.budgets.charge_tasks(budget, 1) {
+        return Err(errno::EAGAIN);
+    }
+    if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
+        parent.budgets.refund_tasks(budget, 1);
+        return Err(errno::ENOMEM);
+    }
+    let Some(lane_guard) = LaneGuard::acquire(&parent.budgets, budget) else {
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return Err(errno::EAGAIN);
+    };
+
+    let (mapped, pages) = crate::durable::snapshot_guest_mem(parent_kmem.as_ref(), &[]);
+    let res_log2 = parent_kmem.reserved_size().trailing_zeros() as u8;
+    let init_log2 = compiled
+        .memory_size_log2
+        .unwrap_or_else(|| mapped.max(4096).next_power_of_two().trailing_zeros() as u8)
+        .min(res_log2);
+    let Some(child_kmem) =
+        temen_jit::kernel_engine::KernelMemory::try_new_growable(init_log2, res_log2, &[])
+    else {
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return Err(errno::ENOMEM);
+    };
+    if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err()
+        || parent_kmem.clone_aliases_into(&child_kmem).is_err()
+    {
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return Err(errno::ENOMEM);
+    }
+    let child_pb = parent.powerbox.lock_read().clone_for_fork();
+    let cached_bc = parent_img.thaw_bytecode.get().cloned();
+    drop(parent_img);
+
+    let late_hooks = LateHooks::new();
+    let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
+    let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    child_dom.set_attestation(parent.domain.attestation());
+    parent.runtime.register_domain(&child_dom);
+    let child_ctl =
+        temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
+
+    let Some(twin) = fork_factory(pid, child_id, child_ctl.clone(), Arc::clone(&parent.waits))
+    else {
+        parent.runtime.unregister_domain(child_id);
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return Err(errno::EAGAIN);
+    };
+    late_hooks.set(twin.hooks);
+
+    let child_image = DomainImage::new(
+        Engine::Cranelift(compiled),
+        None,
+        Some(child_kmem),
+        mem_bytes,
+        None,
+        None,
+    );
+    if let Some(bc) = cached_bc {
+        let _ = child_image.thaw_bytecode.set(bc);
+    }
+    let child_world = DomainWorld::from_prepared(
+        Arc::clone(&parent.runtime),
+        child_dom,
+        child_ctl,
+        child_image,
+        child_pb,
+        parent.fuel_chunk,
+        parent.quantum,
+        parent.reserved_size_log2,
+        twin.caps,
+    );
+    {
+        let child_eng = child_world.engine();
+        let cloned_jit = parent
+            .jit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_for_fork(&child_eng);
+        child_world.replace_jit_state(cloned_jit);
+    }
+    let _ = twin.abandon;
+    Ok((child_world, lane_guard))
+}
+
+/// Execute canonical un-instrumented `fork()` on `Engine::Cranelift` via `FrameSnap` (`#3319`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) fn execute_fork_cranelift_frames(
+    parent: &Arc<DomainWorld>,
+    child_exec: ExecState,
+    parent_tls: i64,
+    plan: CloneDomainPlan,
+) -> i64 {
+    let CloneDomainPlan {
+        fork_factory,
+        child_pid,
+    } = plan;
+    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+    let child_id = parent.runtime.alloc_domain_id();
+    let (child_world, lane_guard) =
+        match clone_cranelift_domain_frames_inner(parent, child_id, pid, fork_factory) {
+            Ok(pair) => pair,
+            Err(e) => return e,
+        };
+    parent.record_fork_twin(pid, Arc::clone(&child_world));
+    let carrier_guard = parent.enter_spawned_carrier();
+    let jh = std::thread::spawn(move || {
+        let _carrier = carrier_guard;
+        let _ = crate::cranelift::run_cranelift_resumed_entry(
+            &child_world,
+            child_exec,
+            parent_tls,
+            Some(lane_guard),
+        );
+    });
+    parent
+        .runtime
+        .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
+    i64::from(pid)
+}
+
+/// Execute server-initiated `self.clone_caller` on `Engine::Cranelift` via `FrameSnap`
+/// (`#2855`, `#3319`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) fn execute_clone_caller_cranelift(
+    caller: &Arc<DomainWorld>,
+    twin_exec: ExecState,
+    caller_tls: i64,
+    server: DomainId,
+    twin_domain: DomainId,
+    reply_orig: Option<i64>,
+) -> i64 {
+    let pid = twin_domain.0 as i32;
+    let hooks = Arc::clone(caller.domain.hooks());
+    let caps = Arc::clone(&caller.caps);
+    let factory: crate::TwinFactory = Box::new(move |_pid, _did, _ctl, _waits| {
+        Some(crate::ForkedTwin {
+            hooks,
+            caps,
+            abandon: None,
+        })
+    });
+    match clone_cranelift_domain_frames_inner(caller, twin_domain, pid, factory) {
+        Ok((twin_world, lane_guard)) => {
+            let join_waitable = caller.runtime.alloc_waitable();
+            twin_world.set_join_waitable(join_waitable);
+            if let Some(srv) = caller.runtime.world_of(server) {
+                srv.register_serve_twin(pid, Arc::clone(&twin_world), join_waitable);
+            }
+            let carrier_guard = caller.enter_spawned_carrier();
+            let jh = std::thread::spawn(move || {
+                let _carrier = carrier_guard;
+                let _ = crate::cranelift::run_cranelift_resumed_entry(
+                    &twin_world,
+                    twin_exec,
+                    caller_tls,
+                    Some(lane_guard),
+                );
+            });
+            caller
+                .runtime
+                .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
+            reply_orig.unwrap_or(i64::from(pid))
+        }
+        Err(e) => {
+            if let Some(srv) = caller.runtime.world_of(server) {
+                srv.abandon_serve_twin(pid);
+            }
+            reply_orig.unwrap_or(e)
+        }
+    }
+}

@@ -64,6 +64,10 @@ temen-fiber.workspace = true
 # for `kernel_engine` (`Engine::Cranelift` in `temen-runtime`). Acyclic: `temen-kernel` depends
 # only on `temen-ir`.
 temen-kernel.workspace = true
+# Phase 3 (#3319): zero-copy borrowed `Region::shared` view over `KernelMemory` for thawed
+# `FrameSnap` resumption and canonical `FrameSnap` capture types.
+temen-mem.workspace = true
+temen-snapshot.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Guard-paged window + the SIGSEGV/SIGBUS detect-and-kill handler (§4/§5) — unix only;
