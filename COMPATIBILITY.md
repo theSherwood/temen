@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**311 of 356 cells audited** (224 ✅ Full · 50 🔶 Conditional · 25 ⛔ Declines · 12 🚧 Not-yet · 45 ❔ Unaudited — browser/wasm-JIT columns wired in `#3357`). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (278 ✅ Full · 39 🔶 Conditional · 27 ⛔ Declines · 12 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -19,38 +19,38 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - **Coop** — Engine::Bytecode on RunMode::Cooperative — the canonical reference executor *(conformance-tested)*
 - **Parallel** — Engine::Bytecode on RunMode::Parallel (OS threads natively, Web Workers in browser) *(conformance-tested)*
 - **Cranelift** — Engine::Cranelift native JIT on RunMode::Parallel *(conformance-tested)*
-- **Browser** — wasm32 browser build (CoopPump + Worker Parallel; audited in #3357) *(planned: `#3357`)*
-- **wasm-JIT** — temen-wasm-jit emitted leaf tier (cap/concurrency ops fold to Bytecode; runtime audited in #3357) *(conformance-tested)*
+- **Browser** — wasm32 browser build (CoopPump + DomainSession in Node & Chromium) *(conformance-tested)*
+- **wasm-JIT** — temen-wasm-jit emitted leaf tier (compute/mem/SIMD emitted; cap/concurrency ops fold to Bytecode) *(conformance-tested)*
 - **Held** — embedder-held stepping via CoopPump (Cooperative and Parallel) *(conformance-tested)*
-- **Freeze/Thaw** — canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, and Reactor *(conformance-tested)*
+- **Freeze/Thaw** — canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, Reactor, and Browser *(conformance-tested)*
 - **Debugger** — RuntimeDebugSession forward + reverse stepping and live-attach from frozen artifacts *(conformance-tested)*
 - **Reactor** — DomainSession multi-frame re-entry (one-shot call_func and held begin_pump) *(conformance-tested)*
 - **Nesting** — re-grantable into a §14 child domain via Instantiator op 0 *(conformance-tested)*
 - **Code Origin** — identical answers from a §22 guest-JIT unit (install + invoke) and base module *(conformance-tested)*
-- **Targets** — native CI parity across Linux x86-64, macOS aarch64, Windows x86-64 (+ wasm32 in #3357) *(conformance-tested)*
+- **Targets** — CI parity across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 (Node + Chromium) *(conformance-tested)*
 
 ## 1. Capabilities (exhaustive over `temen_ir::cap_id` + powerbox kinds)
 
 | capability | Coop | Parallel | Cranelift | Browser | wasm-JIT | Held | Freeze/Thaw | Debugger | Reactor | Nesting | Code Origin | Targets |
 |----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| `Stream` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `PipeEnd` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `Exit` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `Clock` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `AddressSpace` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 |
-| `SharedRegion` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `Post` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `Instantiator` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 |
-| `Budget` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 |
-| `Code` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | 🔶 |
-| `ModuleLoader` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ⛔ | ✅ | 🔶 |
-| `Jit` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `FreezeAuthority` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `Attester` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
+| `Stream` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `PipeEnd` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Exit` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Clock` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `AddressSpace` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ |
+| `SharedRegion` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Post` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Instantiator` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ |
+| `Budget` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ |
+| `Code` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | ✅ |
+| `ModuleLoader` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ⛔ | ✅ | ✅ |
+| `Jit` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `FreezeAuthority` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Attester` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `WebGPU` | 🚧 | 🚧 | 🚧 | 🔶 | ⛔ | 🚧 | ⛔ | 🚧 | 🚧 | 🚧 | 🚧 | 🔶 |
-| `HostIface` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | 🔶 |
-| `Offer` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| `LiveImpl` | ✅ | ✅ | ✅ | ❔ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | 🔶 |
+| `HostIface` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | ✅ |
+| `Offer` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `LiveImpl` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ### Capability notes
 
@@ -108,20 +108,20 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 
 | a guest that… | Coop | Parallel | Cranelift | Browser | wasm-JIT | Held | Freeze/Thaw | Debugger | Reactor | Targets |
 |----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| spawns threads | ✅ | ✅ | 🔶 | ❔ | ❔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| runs fibers | ✅ | ✅ | 🔶 | ❔ | ❔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| spawns a child domain (§14) | ✅ | ✅ | 🔶 | ❔ | ❔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ❔ | ❔ | ✅ | 🚧 | ✅ | ✅ | 🔶 |
-| execs another image (exec_module) | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | 🔶 | ✅ | ⛔ | 🔶 |
-| makes a call the embedder answers | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| makes a call a pool thread answers | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| reads input that arrives later | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| is stopped and continued (job control) | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| grows its window | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| maps a shared region (§13) | ✅ | ✅ | 🔶 | ❔ | ❔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| compiles code at runtime (§22) | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| links a Stage 4 PIC library | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
-| serves calls on its offer | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ✅ | ✅ | ✅ | 🔶 |
+| spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🚧 | ✅ | ✅ | 🔶 |
+| execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ⛔ | ✅ |
+| makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| makes a call a pool thread answers | ✅ | ✅ | ✅ | ⛔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| reads input that arrives later | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| is stopped and continued (job control) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| grows its window | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| maps a shared region (§13) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
+| compiles code at runtime (§22) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| links a Stage 4 PIC library | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| serves calls on its offer | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ### Mechanic notes
 
@@ -145,6 +145,9 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Reactor DomainSession): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
 - *Reactor* ⛔ — Reactor (DomainSession::call_func): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; Reactor (DomainSession::begin_pump): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
 
+**makes a call a pool thread answers**
+- *Freeze/Thaw* 🔶 — Freeze/Thaw (Browser + wasm-JIT): single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers
+
 **maps a shared region (§13)**
 - *Cranelift* 🔶 — Cranelift JIT: Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift
@@ -157,22 +160,24 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 |----|:----:|:----:|-------|
 | Freeze → Thaw · Bytecode Coop | ✅ | 14/14 |  |
 | Freeze → Thaw · Bytecode Parallel | ✅ | 14/14 |  |
-| Freeze → Thaw · Cranelift | 🔶 | 14/14 | spawns threads: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; runs fibers: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; spawns a child domain (§14): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
-| Freeze → Thaw · Cross-Engine (Bytecode ↔ Cranelift) | 🔶 | 14/14 | spawns threads: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; runs fibers: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; spawns a child domain (§14): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
+| Freeze → Thaw · Cranelift | 🔶 | 14/14 | spawns threads, runs fibers, spawns a child domain (§14), forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
+| Freeze → Thaw · Cross-Engine (Bytecode ↔ Cranelift) | 🔶 | 14/14 | spawns threads, runs fibers, spawns a child domain (§14), forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
 | Freeze → Thaw · Held (CoopPump) | ✅ | 14/14 |  |
 | Freeze → Thaw · Debugger (RuntimeDebugSession) | ✅ | 14/14 |  |
 | Freeze → Thaw · Reactor (DomainSession) | 🚧 | 12/14 | forks itself (clone_caller): fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681); execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
-| Freeze → Thaw · Browser + wasm-JIT | ❔ | — | browser/wasm-JIT portable probe runner wired in #3357 |
+| Freeze → Thaw · Browser + wasm-JIT | 🔶 | 13/14 | makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
 | Debugger (Forward + Reverse) · Bytecode Coop | ✅ | 14/14 |  |
 | Debugger (Live-Attach) · Frozen Cranelift → Bytecode | ✅ | 1/1 | Cranelift freezes mid-run → RuntimeDebugSession::from_artifact_bytes attaches, steps backward, and resumes (#3344) |
 | Held (CoopPump) · Bytecode Coop & Parallel | ✅ | 28/28 |  |
 | Held · Cranelift | 🚧 | — | embedder-held stepping is currently Bytecode-only; holding Cranelift is tracked in #2561 |
-| Held (CoopPump) · Browser & wasm-JIT | ❔ | — | browser/wasm-JIT portable probe runner wired in #3357 |
+| Held (CoopPump) · Browser & wasm-JIT | 🔶 | 26/28 | makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers; runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3) (13 mechanics) |
 | Reactor (DomainSession) · One-shot & Held | 🔶 | 26/28 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
 | Reactor · Bytecode Parallel & Cranelift | 🚧 | — | DomainSession general-powerbox reactor currently runs on Bytecode Coop; Parallel & Cranelift reactors tracked in #2662 |
-| Warm Snapshot · Browser & wasm-JIT | ❔ | — | browser/wasm-JIT portable probe runner wired in #3357 |
+| Warm Snapshot · Browser & wasm-JIT | 🚧 | 11/14 | forks itself (clone_caller): fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681); execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
 
-## Native conformance runners
+## Conformance runners
+
+### Native (`crates/temen-parity/tests/compat_conformance.rs` · Linux / macOS / Windows)
 
 - **Coop (Bytecode)**
 - **Parallel (Bytecode)**
@@ -189,4 +194,11 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 - **Debugger (RuntimeDebugSession)**
 - **Reactor (DomainSession::call_func)**
 - **Reactor (DomainSession::begin_pump)**
+
+### Browser (`browser/src/compat_runner.rs` · wasm32 Node / Chromium / wasmi)
+
+- **Browser (wasm32 CoopPump)**
+- **Browser + wasm-JIT (TierUpConfig)**
+- **Freeze/Thaw (Browser + wasm-JIT)**
+- **Warm Snapshot (Browser DomainSession)**
 

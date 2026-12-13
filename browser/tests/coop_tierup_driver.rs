@@ -7866,3 +7866,16 @@ export 1 func "eval_run" 1
         temen_warm_close();
     }
 }
+
+/// `#3357`: runs the exact portable `temen_parity::probes` matrix across `BrowserCoop`,
+/// `BrowserWasmJit`, `BrowserFreezeWasmJit`, and `BrowserWarm` and enforces
+/// `temen_parity::compat::browser_mechanic_exception` bidirectionally. The identical function also
+/// runs compiled to `wasm32-unknown-unknown` inside Node (`wasm32 differential`) and Chromium
+/// (`real-browser`) via `temen_compat_run_all`.
+#[test]
+fn browser_compat_suite_matches_manifest_3357() {
+    match temen_browser::compat_runner::run_browser_compat_suite() {
+        Ok(summary) => eprintln!("{summary}"),
+        Err(msg) => panic!("{msg}"),
+    }
+}

@@ -8,8 +8,8 @@
 //!    (`#3356`).
 
 use crate::compat::{
-    capability_axes, composition_row, mechanic_axis_cell, summary_counts, Axis, Capability,
-    Composition, Runner,
+    capability_axes, composition_row, mechanic_axis_cell, summary_counts, Axis, BrowserRunner,
+    Capability, Composition, Runner,
 };
 use crate::probes::Mechanic;
 use crate::{catalog, Backend, Status};
@@ -189,7 +189,7 @@ pub fn render_compat_markdown() -> String {
          lives in [`OPS_PARITY.md`](OPS_PARITY.md).\n\n",
     );
     s.push_str(&format!(
-        "**{audited} of {total} cells audited** ({full} {} Full · {cond} {} Conditional · {decl} {} Declines · {notyet} {} Not-yet · {unau} {} Unaudited — browser/wasm-JIT columns wired in `#3357`). Every 🚧 cell cites its open issue.\n\n",
+        "**{audited} of {total} cells audited** ({full} {} Full · {cond} {} Conditional · {decl} {} Declines · {notyet} {} Not-yet · {unau} {} Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.\n\n",
         Status::Full.glyph(),
         Status::Conditional.glyph(),
         Status::Declines.glyph(),
@@ -345,10 +345,17 @@ pub fn render_compat_markdown() -> String {
     }
     s.push('\n');
 
-    // Active native runners list.
-    s.push_str("## Native conformance runners\n\n");
+    // Active native & browser conformance runners.
+    s.push_str("## Conformance runners\n\n");
+    s.push_str("### Native (`crates/temen-parity/tests/compat_conformance.rs` · Linux / macOS / Windows)\n\n");
     for r in Runner::NATIVE_ALL {
         s.push_str(&format!("- **{}**\n", r.label()));
+    }
+    s.push_str(
+        "\n### Browser (`browser/src/compat_runner.rs` · wasm32 Node / Chromium / wasmi)\n\n",
+    );
+    for br in BrowserRunner::ALL {
+        s.push_str(&format!("- **{}**\n", br.label()));
     }
     s.push('\n');
 

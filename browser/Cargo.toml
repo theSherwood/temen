@@ -93,6 +93,9 @@ temen-wasm-jit = { path = "../crates/temen-wasm-jit" }
 # entry (`onramp_posix_exec`) compiles into the wasm cdylib. This is what lets the real
 # `temen-posix` shell run in the playground (STAGE1.md).
 temen-posix = { path = "../crates/temen-posix" }
+# Portable compatibility probes & unified COMPATIBILITY.md exception manifest (#3357).
+# Pure over `temen-ir`/`temen-text`/`temen-encode` — wasm32-clean.
+temen-parity = { path = "../crates/temen-parity" }
 
 [profile.release]
 panic = "abort"

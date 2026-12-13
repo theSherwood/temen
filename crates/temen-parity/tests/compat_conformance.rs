@@ -1174,6 +1174,21 @@ fn every_known_gap_names_its_issue() {
             }
         }
     }
+    for &m in &Mechanic::ALL {
+        for &br in &temen_parity::compat::BrowserRunner::ALL {
+            if let Some(cell) = temen_parity::compat::browser_mechanic_exception(m, br) {
+                if cell.status == Status::NotYet {
+                    assert!(
+                        cites_an_issue(cell.note),
+                        "Browser Mechanic {} × {}: NotYet must cite `#<issue>`, got {:?}",
+                        m.label(),
+                        br.label(),
+                        cell.note,
+                    );
+                }
+            }
+        }
+    }
     for &comp in &Composition::ALL {
         let row = composition_row(comp);
         if row.status == Status::NotYet {
@@ -1191,10 +1206,12 @@ fn every_known_gap_names_its_issue() {
 fn audited_coverage_does_not_regress() {
     let (full, cond, decl, notyet, unau) = summary_counts();
     let audited = full + cond + decl + notyet;
-    // Capabilities: 18 × 11 audited (only Browser is Unaudited on non-WebGPU caps);
-    // Mechanics: 14 × 8 audited (Browser + WasmJit Unaudited until #3357).
+    assert_eq!(
+        unau, 0,
+        "zero Unaudited cells allowed once browser & target runners are wired (#3357); got {unau}"
+    );
     assert!(
-        audited >= 300,
+        audited >= 356,
         "audited cell count fell to {audited} (unaudited={unau})"
     );
 }
