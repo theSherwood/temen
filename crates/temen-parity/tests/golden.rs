@@ -14,12 +14,15 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Compare line-ending-insensitively: Windows checkouts (`core.autocrlf`) rewrite text files to
+/// CRLF while the generator emits LF.
 fn check_fresh(path: PathBuf, generated: String, what: &str) {
     let checked_in = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!("could not read {what} at {}: {e}", path.display());
     });
+    let norm = |s: &str| s.replace("\r\n", "\n");
     assert!(
-        checked_in == generated,
+        norm(&checked_in) == norm(&generated),
         "{what} is stale — regenerate with `cargo run -p temen-parity`",
     );
 }
