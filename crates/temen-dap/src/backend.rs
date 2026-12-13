@@ -719,7 +719,15 @@ impl Debuggee for BytecodeBackend {
                 c < now && t == task && if live { d <= now_depth } else { sourced }
             })
             .map_or(0, |&(c, ..)| c);
-        self.rewind_to(target)
+        let stop = self.rewind_to(target);
+        // `rewind_to(target)` replays through `target - 1`, leaving `sess.selected` on whichever
+        // thread ran at `target - 1`. Re-focus `task` (the thread whose op at `target` was just
+        // undone) so callers like `step_back_source_line` inspect `task`'s position at `target`
+        // across context-switch boundaries.
+        if live && self.select_task(task) {
+            return self.step_stop();
+        }
+        stop
     }
 
     fn seek(&mut self, t: u64) -> Stop {

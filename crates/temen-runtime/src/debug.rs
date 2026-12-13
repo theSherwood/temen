@@ -20,27 +20,22 @@ pub use temen_bytecode::debug::{
     poll_value_watch, read_var, resolve_value_watch, source_loc, var_addr, write_var, IrPc,
     MemAccess, MemEvent, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
-use temen_bytecode::vm::{step_one_with_table, DEFAULT_MAX_CALL_DEPTH};
-use temen_bytecode::{Code, ExecState, MemView, StepConfig};
+use temen_bytecode::ExecState;
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
-    CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, DomainControl, DomainId,
-    DomainTableSnapshot, FiberResumeClaim, FuelCell, GuestMem, PageRun, ParkDecision, PollAction,
-    PollFlags, Step, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason, YieldReason,
-    ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_TIMED_OUT,
+    CarrierId, ContextExit, ContextId, ContextKind, DomainControl, DomainId, DomainTableSnapshot,
+    GuestMem, PageRun, Trap, WaitKey, WaiterSpec, WakeReason,
 };
 
 use crate::driver::{
-    restore_cut_from_artifact, wake_to_futex_status, Deadline, DomainWorld, ExtraDomainFrames,
-    FiberParkInfo, FiberRecord, RestoredCut, ThreadTable,
+    drain_coop_queues, restore_cut_from_artifact, step_carrier_once_with_observer, CapPreAction,
+    CarrierPause, CarrierTask, CoopEntry, CoopQueueObserver, Deadline, DomainWorld,
+    ExtraDomainFrames, FiberRecord, ParkKind, ParkedCoop, RestoredCut, StepObserver, ThreadTable,
 };
 use crate::mem::BytecodeMem;
 use crate::page_image::PageImage;
-use crate::powerbox::{
-    classify_cap_for_replay, dispatch_cap_call, execute_fork_bytecode, execute_replace_image,
-    execute_spawn_process, DispatchOutcome, Powerbox, SlowDispatchOutcome,
-};
-use crate::{CapResult, Engine, RunConfig, RunMode};
+use crate::powerbox::{classify_cap_for_replay, Powerbox};
+use crate::{Engine, RunConfig, RunMode};
 
 /// Checkpoint interval (in single-step turns) for deterministic time-travel rollback.
 pub const CHECKPOINT_STRIDE: u64 = 1024;
@@ -297,97 +292,21 @@ impl SchedTape {
     }
 }
 
-#[derive(Clone)]
-struct DebugActiveFiber {
-    handle: i64,
-    ctx: ContextId,
-    resumer_ctx: ContextId,
-    resumer_kind: ContextKind,
-    resumer_exec: ExecState,
-    block: bool,
-}
-
-#[derive(Clone)]
-struct DebugTask {
-    world: Arc<DomainWorld>,
-    ctx: ContextId,
-    kind: ContextKind,
-    exec: ExecState,
-    fiber_stack: Vec<DebugActiveFiber>,
-    tls: i64,
-    thread_slot: Option<u16>,
-    fuel: FuelCell,
-}
-
-impl DebugTask {
-    fn new_root(world: Arc<DomainWorld>, exec: ExecState) -> DebugTask {
-        let fuel = world.make_fuel_cell();
-        DebugTask {
-            world,
-            ctx: ContextId(0),
-            kind: ContextKind::Root,
-            exec,
-            fiber_stack: Vec::new(),
-            tls: 0,
-            thread_slot: None,
-            fuel,
-        }
-    }
-
-    fn new_thread(
-        world: Arc<DomainWorld>,
-        ctx: ContextId,
-        slot: u16,
-        exec: ExecState,
-        tls: i64,
-    ) -> DebugTask {
-        let fuel = world.make_fuel_cell();
-        DebugTask {
-            world,
-            ctx,
-            kind: ContextKind::Thread,
-            exec,
-            fiber_stack: Vec::new(),
-            tls,
-            thread_slot: Some(slot),
-            fuel,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum DebugParkKind {
-    Futex,
-    CapFutex,
-    Reexec,
-    CapCall {
-        /// `Some(park_turn)` for non-reexec host-answered calls recorded in `CapTape` (`#2558`).
-        replay_park_turn: Option<u64>,
-    },
-    /// Replayed host-answered cap park that wakes deterministically at `wake_turn` (`#2558`).
-    ReplayCapWake {
-        wake_turn: u64,
-    },
-}
-
-struct ParkedDebugTask {
-    task: DebugTask,
-    key: WaitKey,
-    slot: Option<Arc<WaitSlot>>,
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    deadline: Option<Deadline>,
-    kind: DebugParkKind,
+/// Debugger-only metadata tracked alongside [`ParkedCoop`] without bloating production queues.
+#[derive(Clone, Copy, Default)]
+struct ParkMeta {
     blocked: Option<BlockedOn>,
+    /// `Some(park_turn)` for non-reexec host-answered calls recorded in `CapTape` (`#2558`).
+    replay_park_turn: Option<u64>,
     interruptible: bool,
 }
 
 struct SavedParkedTask {
-    task: DebugTask,
+    entry: CoopEntry,
     key: WaitKey,
     deadline: Option<Deadline>,
-    kind: DebugParkKind,
-    blocked: Option<BlockedOn>,
-    interruptible: bool,
+    kind: ParkKind,
+    meta: ParkMeta,
 }
 
 struct DomainCheckpoint {
@@ -408,9 +327,10 @@ type ExtraRestoreFn = Box<dyn Fn(&dyn std::any::Any) + Send>;
 
 struct Checkpoint {
     turn: u64,
-    runnable: Vec<DebugTask>,
-    paused: Vec<DebugTask>,
+    runnable: Vec<CoopEntry>,
+    paused: Vec<CoopEntry>,
     parked: Vec<SavedParkedTask>,
+    replay_cap_wakes: Vec<(u64, CoopEntry)>,
     domains: Vec<DomainCheckpoint>,
     domain_modules: Vec<(DomainId, Arc<DomainWorld>)>,
     selected: (DomainId, ContextId),
@@ -432,7 +352,7 @@ struct UndoWrite {
 
 struct UndoSegment {
     turn: u64,
-    tasks: Vec<DebugTask>,
+    tasks: Vec<CoopEntry>,
     selected: (DomainId, ContextId),
     sched_rng: u64,
     extra_states: Vec<ExtraStateBox>,
@@ -516,9 +436,13 @@ impl UndoJournal {
 /// Interactive debugger & time-travel session over a Bytecode [`DomainWorld`].
 pub struct RuntimeDebugSession {
     root_world: Arc<DomainWorld>,
-    runnable: VecDeque<DebugTask>,
-    parked: Vec<ParkedDebugTask>,
-    paused: Vec<DebugTask>,
+    runnable: VecDeque<CoopEntry>,
+    parked: Vec<ParkedCoop>,
+    paused: Vec<CoopEntry>,
+    /// Debugger-only metadata for entries in `parked`.
+    park_meta: HashMap<(DomainId, ContextId), ParkMeta>,
+    /// Replayed host-answered cap parks waking deterministically at `wake_turn` (`#2558`).
+    replay_cap_wakes: Vec<(u64, CoopEntry)>,
     selected: (DomainId, ContextId),
     breakpoints: HashSet<IrPc>,
     mem_watches: Vec<MemWatch>,
@@ -534,7 +458,7 @@ pub struct RuntimeDebugSession {
     exited: Option<ContextExit>,
     /// Retained root task after trap/exit so post-mortem `stackTrace`, `variables`, and `evaluate`
     /// can inspect the faulting/exiting frame until rewound.
-    finished_root: Option<DebugTask>,
+    finished_root: Option<CoopEntry>,
     replaying: bool,
     /// Suppress re-triggering the exact same breakpoint twice at the same turn.
     last_bp_turn: Option<u64>,
@@ -620,17 +544,21 @@ impl RuntimeDebugSession {
             }
         }
         let root_exec = ExecState::new_entry(&code, entry_func, args)?;
-        let root_task = DebugTask::new_root(Arc::clone(&root_world), root_exec);
+        let root_fuel = root_world.make_fuel_cell();
+        let root_task = CarrierTask::new_root(&root_world, root_exec);
+        let root_entry = CoopEntry::new(Arc::clone(&root_world), root_task, root_fuel);
         let selected = (root_world.domain.id, ContextId(0));
         let domain_modules = vec![(root_world.domain.id, Arc::clone(&root_world))];
         let mut runnable = VecDeque::new();
-        runnable.push_back(root_task);
+        runnable.push_back(root_entry);
 
         let mut sess = RuntimeDebugSession {
             root_world,
             runnable,
             parked: Vec::new(),
             paused: Vec::new(),
+            park_meta: HashMap::new(),
+            replay_cap_wakes: Vec::new(),
             selected,
             breakpoints: HashSet::new(),
             mem_watches: Vec::new(),
@@ -730,32 +658,14 @@ impl RuntimeDebugSession {
         let mut domain_modules = vec![(root_world.domain.id, Arc::clone(&root_world))];
         let mut runnable = VecDeque::new();
         let root_fuel = root_world.make_fuel_cell();
-        runnable.push_back(DebugTask {
-            world: Arc::clone(&root_world),
-            ctx: root_ct.ctx,
-            kind: root_ct.kind,
-            exec: root_ct.exec,
-            fiber_stack: Vec::new(),
-            tls: root_ct.tls,
-            thread_slot: root_ct.thread_slot,
-            fuel: root_fuel,
-        });
+        runnable.push_back(CoopEntry::new(Arc::clone(&root_world), root_ct, root_fuel));
         for (w, t) in coop_extra_tasks {
             arm_dirty(&w);
             if !domain_modules.iter().any(|(id, _)| *id == w.domain.id) {
                 domain_modules.push((w.domain.id, Arc::clone(&w)));
             }
             let fuel = w.make_fuel_cell();
-            runnable.push_back(DebugTask {
-                world: w,
-                ctx: t.ctx,
-                kind: t.kind,
-                exec: t.exec,
-                fiber_stack: Vec::new(),
-                tls: t.tls,
-                thread_slot: t.thread_slot,
-                fuel,
-            });
+            runnable.push_back(CoopEntry::new(w, t, fuel));
         }
         let selected = (root_world.domain.id, ContextId(0));
         let mut sess = RuntimeDebugSession {
@@ -763,6 +673,8 @@ impl RuntimeDebugSession {
             runnable,
             parked: Vec::new(),
             paused: Vec::new(),
+            park_meta: HashMap::new(),
+            replay_cap_wakes: Vec::new(),
             selected,
             breakpoints: HashSet::new(),
             mem_watches: Vec::new(),
@@ -824,24 +736,24 @@ impl RuntimeDebugSession {
             ));
         }
         let mut extra: HashMap<DomainId, ExtraDomainFrames> = HashMap::new();
-        let mut capture_task = |task: &DebugTask, rewind: bool| {
-            let img = task.world.image();
+        let mut capture_task = |entry: &CoopEntry, rewind: bool| {
+            let img = entry.world.image();
             #[allow(irrefutable_let_patterns)]
             let Engine::Bytecode(ref code) = img.engine
             else {
                 return;
             };
-            let mut exec = task.exec.clone();
+            let mut exec = entry.task.exec.clone();
             if rewind {
                 exec.rewind_for_reexec();
             }
-            let mut fstack = task.fiber_stack.clone();
+            let mut fstack = entry.task.fiber_stack.clone();
             while let Some(active) = fstack.pop() {
                 let fiber_exec = std::mem::replace(&mut exec, active.resumer_exec);
                 let (fslot, _) = temen_kernel::unpack_fiber_handle(active.handle);
                 if let Ok(cf) = fiber_exec.capture_frames(code, ContextFramesKind::Fiber(fslot)) {
                     extra
-                        .entry(task.world.domain.id)
+                        .entry(entry.world.domain.id)
                         .or_default()
                         .frames
                         .push(cf);
@@ -851,22 +763,22 @@ impl RuntimeDebugSession {
             if !exec.has_frames() {
                 return;
             }
-            let ed = extra.entry(task.world.domain.id).or_default();
-            if let Some(slot) = task.thread_slot {
-                let handle = task
+            let ed = extra.entry(entry.world.domain.id).or_default();
+            if let Some(slot) = entry.task.thread_slot {
+                let handle = entry
                     .world
                     .threads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .handle_of_slot(slot);
                 if let Some(h) = handle {
-                    ed.thread_tls.insert(h, task.tls);
+                    ed.thread_tls.insert(h, entry.task.tls);
                     if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Thread(h as u32)) {
                         ed.frames.push(cf);
                     }
                 }
             } else {
-                ed.root_tls = Some(task.tls);
+                ed.root_tls = Some(entry.task.tls);
                 if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Root) {
                     ed.frames.push(cf);
                 }
@@ -881,11 +793,12 @@ impl RuntimeDebugSession {
         for p in &self.parked {
             let rewind = matches!(
                 p.kind,
-                DebugParkKind::Futex
-                    | DebugParkKind::CapCall { .. }
-                    | DebugParkKind::ReplayCapWake { .. }
+                ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
             );
-            capture_task(&p.task, rewind);
+            capture_task(&p.entry, rewind);
+        }
+        for (_, e) in &self.replay_cap_wakes {
+            capture_task(e, false);
         }
         self.root_world.quiesce_and_capture_with_frames(0, &extra)
     }
@@ -1105,7 +1018,10 @@ impl RuntimeDebugSession {
 
     /// Context IDs currently in the runnable queue (in scheduling order).
     pub fn runnable_ctxs(&self) -> Vec<u64> {
-        self.runnable.iter().map(|t| u64::from(t.ctx.0)).collect()
+        self.runnable
+            .iter()
+            .map(|t| u64::from(t.task.ctx.0))
+            .collect()
     }
 
     /// Bind a source `(file, line)` to the first matching [`IrPc`] in the selected domain's
@@ -1138,15 +1054,15 @@ impl RuntimeDebugSession {
     pub fn add_value_watch(&mut self, func: u32, site: ValueSite) -> u32 {
         let id = self.next_watch_id;
         self.next_watch_id += 1;
-        let last = self.selected_task().and_then(|task| {
-            let img = task.world.image();
+        let last = self.selected_task().and_then(|entry| {
+            let img = entry.world.image();
             let mut probe = ValueWatch {
                 id,
                 func,
                 site: site.clone(),
                 last: None,
             };
-            poll_value_watch(img.code(), &task.exec, &mut probe)
+            poll_value_watch(img.code(), &entry.task.exec, &mut probe)
         });
         self.value_watches.push(ValueWatch {
             id,
@@ -1163,45 +1079,52 @@ impl RuntimeDebugSession {
 
     // ---- Inspection ----------------------------------------------------------------------------
 
-    fn selected_task(&self) -> Option<&DebugTask> {
+    fn selected_task(&self) -> Option<&CoopEntry> {
         self.runnable
             .iter()
-            .find(|t| (t.world.domain.id, t.ctx) == self.selected)
+            .find(|t| (t.world.domain.id, t.task.ctx) == self.selected)
             .or_else(|| {
                 self.paused
                     .iter()
-                    .find(|t| (t.world.domain.id, t.ctx) == self.selected)
+                    .find(|t| (t.world.domain.id, t.task.ctx) == self.selected)
             })
             .or_else(|| {
                 self.parked
                     .iter()
-                    .find(|p| (p.task.world.domain.id, p.task.ctx) == self.selected)
-                    .map(|p| &p.task)
+                    .find(|p| (p.entry.world.domain.id, p.entry.task.ctx) == self.selected)
+                    .map(|p| &p.entry)
+            })
+            .or_else(|| {
+                self.replay_cap_wakes
+                    .iter()
+                    .find(|(_, e)| (e.world.domain.id, e.task.ctx) == self.selected)
+                    .map(|(_, e)| e)
             })
             .or_else(|| self.runnable.front())
             .or_else(|| self.paused.first())
-            .or_else(|| self.parked.first().map(|p| &p.task))
+            .or_else(|| self.parked.first().map(|p| &p.entry))
+            .or_else(|| self.replay_cap_wakes.first().map(|(_, e)| e))
             .or(self.finished_root.as_ref())
     }
 
     pub fn current_ir_pc(&self) -> Option<IrPc> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
-        task.exec.current_ir_pc(img.code())
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
+        entry.task.exec.current_ir_pc(img.code())
     }
 
     pub fn frames(&self) -> Vec<IrPc> {
-        let Some(task) = self.selected_task() else {
+        let Some(entry) = self.selected_task() else {
             return Vec::new();
         };
-        let img = task.world.image();
-        task.exec.frames_ir(img.code())
+        let img = entry.world.image();
+        entry.task.exec.frames_ir(img.code())
     }
 
     pub fn source_loc(&self) -> Option<(String, u32, u32)> {
         let pc = self.current_ir_pc()?;
-        let task = self.selected_task()?;
-        let img = task.world.image();
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
         let di = img.code().debug_info.as_deref()?;
         let (file, line, col) = source_loc(di, pc)?;
         Some((file.to_string(), line, col))
@@ -1210,27 +1133,27 @@ impl RuntimeDebugSession {
     /// Read a source-level variable by name at `frame_depth` (`0` = innermost frame) across ALL 6
     /// `VarLoc` forms (`Window`, `Ssa`, `SsaList`, `WindowVia`, `Fixed`, `Tls`).
     pub fn read_var(&self, frame_depth: usize, name: &str, width: usize) -> Option<VarValue> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
         let code = img.code();
         if let Some(ref bmem) = img.bytecode_mem {
             let dbg_mem = DebugMemReader(bmem);
             return read_var(
                 code,
-                &task.exec,
+                &entry.task.exec,
                 Some(&dbg_mem),
-                task.tls,
+                entry.task.tls,
                 frame_depth,
                 name,
                 width,
             );
         }
-        let mem_arc = task.world.guest_mem_arc();
+        let mem_arc = entry.world.guest_mem_arc();
         read_var(
             code,
-            &task.exec,
+            &entry.task.exec,
             mem_arc.as_deref(),
-            task.tls,
+            entry.task.tls,
             frame_depth,
             name,
             width,
@@ -1244,12 +1167,12 @@ impl RuntimeDebugSession {
         frame_depth: usize,
         val_idx: usize,
     ) -> Option<(u32, u32, temen_bytecode::Reg)> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
         let code = img.code();
-        let pcs = task.exec.frames_ir(code);
+        let pcs = entry.task.exec.frames_ir(code);
         let pc = *pcs.get(frame_depth)?;
-        let reg = task.exec.read_ssa_at(
+        let reg = entry.task.exec.read_ssa_at(
             code,
             frame_depth,
             pc.block,
@@ -1261,10 +1184,10 @@ impl RuntimeDebugSession {
 
     /// Resolve a variable's guest window address (if memory-resident) at `frame_depth`.
     pub fn var_addr(&self, frame_depth: usize, name: &str) -> Option<u64> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
         let code = img.code();
-        var_addr(code, &task.exec, task.tls, frame_depth, name)
+        var_addr(code, &entry.task.exec, entry.task.tls, frame_depth, name)
     }
 
     pub fn read_window(&self, offset: u64, len: usize) -> Result<Vec<u8>, Trap> {
@@ -1286,42 +1209,57 @@ impl RuntimeDebugSession {
     }
 
     pub fn write_window(&self, offset: u64, bytes: &[u8]) -> Result<(), Trap> {
-        let task = self.selected_task().ok_or(Trap::MemoryFault)?;
-        let mem = task.world.guest_mem_arc().ok_or(Trap::MemoryFault)?;
+        let entry = self.selected_task().ok_or(Trap::MemoryFault)?;
+        let mem = entry.world.guest_mem_arc().ok_or(Trap::MemoryFault)?;
         mem.write_bytes(offset, bytes)
     }
 
     pub fn threads(&self) -> Vec<DebugThreadInfo> {
         let mut out = Vec::new();
         for t in &self.runnable {
-            let pc = t.exec.current_ir_pc(t.world.image().code());
+            let pc = t.task.exec.current_ir_pc(t.world.image().code());
             out.push(DebugThreadInfo {
                 domain: t.world.domain.id,
-                ctx: t.ctx,
-                kind: t.kind,
+                ctx: t.task.ctx,
+                kind: t.task.kind,
                 paused: t.world.domain.is_paused(),
                 parked: false,
                 pc,
             });
         }
         for t in &self.paused {
-            let pc = t.exec.current_ir_pc(t.world.image().code());
+            let pc = t.task.exec.current_ir_pc(t.world.image().code());
             out.push(DebugThreadInfo {
                 domain: t.world.domain.id,
-                ctx: t.ctx,
-                kind: t.kind,
+                ctx: t.task.ctx,
+                kind: t.task.kind,
                 paused: true,
                 parked: false,
                 pc,
             });
         }
         for p in &self.parked {
-            let pc = p.task.exec.current_ir_pc(p.task.world.image().code());
+            let pc = p
+                .entry
+                .task
+                .exec
+                .current_ir_pc(p.entry.world.image().code());
             out.push(DebugThreadInfo {
-                domain: p.task.world.domain.id,
-                ctx: p.task.ctx,
-                kind: p.task.kind,
-                paused: p.task.world.domain.is_paused(),
+                domain: p.entry.world.domain.id,
+                ctx: p.entry.task.ctx,
+                kind: p.entry.task.kind,
+                paused: p.entry.world.domain.is_paused(),
+                parked: true,
+                pc,
+            });
+        }
+        for (_, e) in &self.replay_cap_wakes {
+            let pc = e.task.exec.current_ir_pc(e.world.image().code());
+            out.push(DebugThreadInfo {
+                domain: e.world.domain.id,
+                ctx: e.task.ctx,
+                kind: e.task.kind,
+                paused: e.world.domain.is_paused(),
                 parked: true,
                 pc,
             });
@@ -1333,15 +1271,19 @@ impl RuntimeDebugSession {
         let exists = self
             .runnable
             .iter()
-            .any(|t| t.world.domain.id == domain && t.ctx == ctx)
+            .any(|t| t.world.domain.id == domain && t.task.ctx == ctx)
             || self
                 .paused
                 .iter()
-                .any(|t| t.world.domain.id == domain && t.ctx == ctx)
+                .any(|t| t.world.domain.id == domain && t.task.ctx == ctx)
             || self
                 .parked
                 .iter()
-                .any(|p| p.task.world.domain.id == domain && p.task.ctx == ctx);
+                .any(|p| p.entry.world.domain.id == domain && p.entry.task.ctx == ctx)
+            || self
+                .replay_cap_wakes
+                .iter()
+                .any(|(_, e)| e.world.domain.id == domain && e.task.ctx == ctx);
         if exists {
             self.selected = (domain, ctx);
         }
@@ -1422,9 +1364,9 @@ impl RuntimeDebugSession {
             Some(id) => self
                 .runnable
                 .iter()
-                .find(|t| u64::from(t.ctx.0) == id)
-                .map(|t| u64::from(t.ctx.0))?,
-            None => self.runnable.get(1).map(|t| u64::from(t.ctx.0))?,
+                .find(|t| u64::from(t.task.ctx.0) == id)
+                .map(|t| u64::from(t.task.ctx.0))?,
+            None => self.runnable.get(1).map(|t| u64::from(t.task.ctx.0))?,
         };
         self.forced_switches.push((self.turn, chosen));
         Some(chosen)
@@ -1434,7 +1376,12 @@ impl RuntimeDebugSession {
     pub fn blocked_on(&self) -> Vec<(u64, BlockedOn)> {
         self.parked
             .iter()
-            .filter_map(|p| p.blocked.map(|b| (u64::from(p.task.ctx.0), b)))
+            .filter_map(|p| {
+                self.park_meta
+                    .get(&(p.entry.world.domain.id, p.entry.task.ctx))
+                    .and_then(|m| m.blocked)
+                    .map(|b| (u64::from(p.entry.task.ctx.0), b))
+            })
             .collect()
     }
 
@@ -1450,23 +1397,23 @@ impl RuntimeDebugSession {
 
     /// Return the selected domain's `-g` [`DebugInfo`], if present.
     pub fn debug_info(&self) -> Option<Arc<temen_ir::DebugInfo>> {
-        let task = self.selected_task()?;
-        task.world.image().code().debug_info.clone()
+        let entry = self.selected_task()?;
+        entry.world.image().code().debug_info.clone()
     }
 
     /// Bind a source `(file, line)` returning both the bound line and [`IrPc`].
     pub fn bind_line_with_line(&self, file: &str, line: u32) -> Option<(u32, IrPc)> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
         let di = img.code().debug_info.as_deref()?;
         bind_line_with_line(di, file, line)
     }
 
     /// Resolve an SSA-resident variable in `frame_depth` for [`Self::add_value_watch`].
     pub fn resolve_value_watch(&self, frame_depth: usize, name: &str) -> Option<(u32, ValueSite)> {
-        let task = self.selected_task()?;
-        let img = task.world.image();
-        resolve_value_watch(img.code(), &task.exec, frame_depth, name)
+        let entry = self.selected_task()?;
+        let img = entry.world.image();
+        resolve_value_watch(img.code(), &entry.task.exec, frame_depth, name)
     }
 
     /// Guest linear-memory layout snapshot for DAP `memoryMap`.
@@ -1554,42 +1501,48 @@ impl RuntimeDebugSession {
         width: usize,
         record_journal: bool,
     ) -> bool {
-        let task = self
+        let entry = self
             .runnable
             .iter_mut()
-            .find(|t| t.world.domain.id == domain && t.ctx == ctx)
+            .find(|t| t.world.domain.id == domain && t.task.ctx == ctx)
             .or_else(|| {
                 self.paused
                     .iter_mut()
-                    .find(|t| t.world.domain.id == domain && t.ctx == ctx)
+                    .find(|t| t.world.domain.id == domain && t.task.ctx == ctx)
             })
             .or_else(|| {
                 self.parked
                     .iter_mut()
-                    .find(|p| p.task.world.domain.id == domain && p.task.ctx == ctx)
-                    .map(|p| &mut p.task)
+                    .find(|p| p.entry.world.domain.id == domain && p.entry.task.ctx == ctx)
+                    .map(|p| &mut p.entry)
+            })
+            .or_else(|| {
+                self.replay_cap_wakes
+                    .iter_mut()
+                    .find(|(_, e)| e.world.domain.id == domain && e.task.ctx == ctx)
+                    .map(|(_, e)| e)
             });
-        let Some(task) = task else {
+        let Some(entry) = entry else {
             return false;
         };
-        let img = task.world.image();
+        let img = entry.world.image();
         let code = img.code();
-        let mem_arc = task.world.guest_mem_arc();
+        let mem_arc = entry.world.guest_mem_arc();
         let pre_image = if record_journal && self.journal.armed {
-            var_addr(code, &task.exec, task.tls, frame_depth, name).and_then(|addr| {
+            var_addr(code, &entry.task.exec, entry.task.tls, frame_depth, name).and_then(|addr| {
                 let n = width.min(8);
                 let mut old = vec![0u8; n];
                 mem_arc.as_deref()?.read_bytes(addr, &mut old).ok()?;
-                Some((Arc::clone(&task.world), addr, old))
+                Some((Arc::clone(&entry.world), addr, old))
             })
         } else {
             None
         };
         let ok = write_var(
             code,
-            &mut task.exec,
+            &mut entry.task.exec,
             mem_arc.as_deref(),
-            task.tls,
+            entry.task.tls,
             frame_depth,
             name,
             value,
@@ -1707,6 +1660,7 @@ impl RuntimeDebugSession {
     pub fn can_undo_to(&self, target_turn: u64) -> bool {
         self.parked.is_empty()
             && self.paused.is_empty()
+            && self.replay_cap_wakes.is_empty()
             && self.journal.can_undo_to(target_turn, self.turn)
     }
 
@@ -1725,7 +1679,11 @@ impl RuntimeDebugSession {
             return false;
         };
         let seg_turn = self.journal.segments[seg_idx].turn;
-        let seg_tasks = self.journal.segments[seg_idx].tasks.clone();
+        let seg_tasks: Vec<CoopEntry> = self.journal.segments[seg_idx]
+            .tasks
+            .iter()
+            .map(CoopEntry::clone_for_checkpoint)
+            .collect();
         let seg_selected = self.journal.segments[seg_idx].selected;
         let seg_rng = self.journal.segments[seg_idx].sched_rng;
         let seg_extra = self.journal.segments[seg_idx].extra_states.clone();
@@ -1758,6 +1716,8 @@ impl RuntimeDebugSession {
         self.runnable.clear();
         self.paused.clear();
         self.parked.clear();
+        self.park_meta.clear();
+        self.replay_cap_wakes.clear();
         for t in seg_tasks {
             t.world.domain.clear_terminal_for_rewind();
             self.runnable.push_back(t);
@@ -1810,7 +1770,11 @@ impl RuntimeDebugSession {
     }
 
     fn save_undo_segment(&mut self) {
-        if !self.journal.armed || !self.parked.is_empty() || !self.paused.is_empty() {
+        if !self.journal.armed
+            || !self.parked.is_empty()
+            || !self.paused.is_empty()
+            || !self.replay_cap_wakes.is_empty()
+        {
             return;
         }
         if self
@@ -1821,7 +1785,11 @@ impl RuntimeDebugSession {
         {
             return;
         }
-        let tasks: Vec<DebugTask> = self.runnable.iter().cloned().collect();
+        let tasks: Vec<CoopEntry> = self
+            .runnable
+            .iter()
+            .map(CoopEntry::clone_for_checkpoint)
+            .collect();
         let extra_states = self.capture_extra_states();
         self.journal.segments.push_back(UndoSegment {
             turn: self.turn,
@@ -1859,7 +1827,7 @@ impl RuntimeDebugSession {
     pub fn step_over(&mut self) -> DebugStop {
         let start_depth = self
             .selected_task()
-            .map(|t| t.exec.frame_depth())
+            .map(|t| t.task.exec.frame_depth())
             .unwrap_or(0);
         let target = self.selected;
         let prev_rr = self.stepping_round_robin;
@@ -1874,8 +1842,8 @@ impl RuntimeDebugSession {
                     if self.last_ran == Some(target) {
                         target_stepped = true;
                         if let Some(t) = self.selected_task() {
-                            if (t.world.domain.id, t.ctx) == target
-                                && t.exec.frame_depth() <= start_depth
+                            if (t.world.domain.id, t.task.ctx) == target
+                                && t.task.exec.frame_depth() <= start_depth
                             {
                                 break DebugStop::Step;
                             }
@@ -1897,7 +1865,7 @@ impl RuntimeDebugSession {
     pub fn step_out(&mut self) -> DebugStop {
         let start_depth = self
             .selected_task()
-            .map(|t| t.exec.frame_depth())
+            .map(|t| t.task.exec.frame_depth())
             .unwrap_or(0);
         if start_depth <= 1 {
             return self.run_until_stop();
@@ -1915,8 +1883,8 @@ impl RuntimeDebugSession {
                     if self.last_ran == Some(target) {
                         target_stepped = true;
                         if let Some(t) = self.selected_task() {
-                            if (t.world.domain.id, t.ctx) == target
-                                && t.exec.frame_depth() < start_depth
+                            if (t.world.domain.id, t.task.ctx) == target
+                                && t.task.exec.frame_depth() < start_depth
                             {
                                 break DebugStop::Step;
                             }
@@ -2031,35 +1999,47 @@ impl RuntimeDebugSession {
                 seen_worlds.push(Arc::clone(w));
             }
         };
-        let runnable: Vec<DebugTask> = self
+        let runnable: Vec<CoopEntry> = self
             .runnable
             .iter()
             .map(|t| {
                 record_world(&t.world);
-                t.clone()
+                t.clone_for_checkpoint()
             })
             .collect();
-        let paused: Vec<DebugTask> = self
+        let paused: Vec<CoopEntry> = self
             .paused
             .iter()
             .map(|t| {
                 record_world(&t.world);
-                t.clone()
+                t.clone_for_checkpoint()
             })
             .collect();
         let parked: Vec<SavedParkedTask> = self
             .parked
             .iter()
             .map(|p| {
-                record_world(&p.task.world);
+                record_world(&p.entry.world);
+                let meta = self
+                    .park_meta
+                    .get(&(p.entry.world.domain.id, p.entry.task.ctx))
+                    .copied()
+                    .unwrap_or_default();
                 SavedParkedTask {
-                    task: p.task.clone(),
+                    entry: p.entry.clone_for_checkpoint(),
                     key: p.key,
                     deadline: p.deadline,
-                    kind: p.kind,
-                    blocked: p.blocked,
-                    interruptible: p.interruptible,
+                    kind: p.kind.clone(),
+                    meta,
                 }
+            })
+            .collect();
+        let replay_cap_wakes: Vec<(u64, CoopEntry)> = self
+            .replay_cap_wakes
+            .iter()
+            .map(|(wake_turn, e)| {
+                record_world(&e.world);
+                (*wake_turn, e.clone_for_checkpoint())
             })
             .collect();
         let mut domains = Vec::with_capacity(seen_worlds.len());
@@ -2109,6 +2089,7 @@ impl RuntimeDebugSession {
             runnable,
             paused,
             parked,
+            replay_cap_wakes,
             domains,
             domain_modules: self.domain_modules.clone(),
             selected: self.selected,
@@ -2193,80 +2174,69 @@ impl RuntimeDebugSession {
         self.runnable.clear();
         self.paused.clear();
         self.parked.clear();
+        self.park_meta.clear();
+        self.replay_cap_wakes.clear();
         for t in &cp.runnable {
             t.world.ctl.clear_terminal_for_rewind();
-            self.runnable.push_back(t.clone());
+            self.runnable.push_back(t.clone_for_checkpoint());
         }
         for t in &cp.paused {
             t.world.ctl.clear_terminal_for_rewind();
-            self.paused.push(t.clone());
+            self.paused.push(t.clone_for_checkpoint());
+        }
+        for (wake_turn, e) in &cp.replay_cap_wakes {
+            e.world.ctl.clear_terminal_for_rewind();
+            self.replay_cap_wakes
+                .push((*wake_turn, e.clone_for_checkpoint()));
         }
         for sp in &cp.parked {
-            sp.task.world.ctl.clear_terminal_for_rewind();
-            if let DebugParkKind::ReplayCapWake { wake_turn } = sp.kind {
-                self.parked.push(ParkedDebugTask {
-                    task: sp.task.clone(),
-                    key: sp.key,
-                    slot: None,
-                    deadline: None,
-                    kind: DebugParkKind::ReplayCapWake { wake_turn },
-                    blocked: sp.blocked,
-                    interruptible: sp.interruptible,
-                });
-                continue;
-            }
-            if let DebugParkKind::CapCall {
-                replay_park_turn: Some(park_turn),
-            } = sp.kind
-            {
-                if let Some(wake_turn) =
-                    self.cap_tape
-                        .lookup_park_wake(park_turn, sp.task.world.domain.id, sp.task.ctx)
-                {
-                    self.parked.push(ParkedDebugTask {
-                        task: sp.task.clone(),
-                        key: sp.key,
-                        slot: None,
-                        deadline: None,
-                        kind: DebugParkKind::ReplayCapWake { wake_turn },
-                        blocked: sp.blocked,
-                        interruptible: sp.interruptible,
-                    });
-                    continue;
+            sp.entry.world.ctl.clear_terminal_for_rewind();
+            if matches!(sp.kind, ParkKind::CapCall) {
+                if let Some(park_turn) = sp.meta.replay_park_turn {
+                    if let Some(wake_turn) = self.cap_tape.lookup_park_wake(
+                        park_turn,
+                        sp.entry.world.domain.id,
+                        sp.entry.task.ctx,
+                    ) {
+                        let mut rewound = sp.entry.clone_for_checkpoint();
+                        rewound.task.exec.rewind_for_reexec();
+                        self.replay_cap_wakes.push((wake_turn, rewound));
+                        continue;
+                    }
                 }
             }
             let spec = WaiterSpec {
-                domain: sp.task.world.domain.id,
-                ctx: sp.task.ctx,
-                kind: sp.task.kind,
-                interruptible: sp.interruptible,
+                domain: sp.entry.world.domain.id,
+                ctx: sp.entry.task.ctx,
+                kind: sp.entry.task.kind,
+                interruptible: sp.meta.interruptible,
             };
             let reg = match sp.key {
                 WaitKey::Futex { .. } => {
-                    sp.task
+                    sp.entry
                         .world
                         .waits
                         .register_futex_checked(sp.key, spec, || true, || false)
                 }
                 WaitKey::Object(_) => {
-                    sp.task
+                    sp.entry
                         .world
                         .waits
                         .register_object_checked(sp.key, spec, || true, || false)
                 }
             };
             if let RegisteredPark::Parked { slot, .. } = reg {
-                self.parked.push(ParkedDebugTask {
-                    task: sp.task.clone(),
+                self.park_meta
+                    .insert((sp.entry.world.domain.id, sp.entry.task.ctx), sp.meta);
+                self.parked.push(ParkedCoop {
+                    entry: sp.entry.clone_for_checkpoint(),
                     key: sp.key,
-                    slot: Some(slot),
+                    slot,
                     deadline: sp.deadline,
-                    kind: sp.kind,
-                    blocked: sp.blocked,
-                    interruptible: sp.interruptible,
+                    kind: sp.kind.clone(),
                 });
             } else {
-                self.runnable.push_back(sp.task.clone());
+                self.runnable.push_back(sp.entry.clone_for_checkpoint());
             }
         }
         self.turn = cp.turn;
@@ -2289,175 +2259,52 @@ impl RuntimeDebugSession {
     // ---- Internal Single-Step Engine -----------------------------------------------------------
 
     fn drain_queues(&mut self) {
-        // 0. Drain newly spawned child/forked/pspawned Bytecode domains from `coop_inbox`.
-        let spawns: Vec<_> = {
-            let mut inbox = self
-                .root_world
-                .runtime
-                .coop_inbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            inbox.drain(..).collect()
-        };
-        for sp in spawns {
-            self.register_domain_module(&sp.world);
-            let mut task = DebugTask::new_root(sp.world, sp.exec);
-            task.tls = sp.tls;
-            self.runnable.push_back(task);
-        }
-
-        // 0b. Re-admit any paused tasks whose domain was unpaused (`#2615`) or ended.
-        let mut pi = 0;
-        while pi < self.paused.len() {
-            let dom = &self.paused[pi].world.domain;
-            let pf = dom.poll_flags();
-            if !dom.is_paused() || pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
-                let task = self.paused.remove(pi);
-                self.runnable.push_back(task);
+        // 0. Wake any replayed host-answered cap parks whose recorded wake turn arrived (`#2558`).
+        let mut wi = 0;
+        while wi < self.replay_cap_wakes.len() {
+            if self.turn >= self.replay_cap_wakes[wi].0 {
+                let (_, entry) = self.replay_cap_wakes.remove(wi);
+                self.runnable.push_back(entry);
             } else {
-                pi += 1;
+                wi += 1;
             }
         }
 
-        // 0c. Move any newly paused tasks out of `runnable` (`DomainControl::set_paused(true)`, `#2615`).
-        let mut ri = 0;
-        while ri < self.runnable.len() {
-            let dom = &self.runnable[ri].world.domain;
-            let pf = dom.poll_flags();
-            if dom.is_paused() && !pf.contains(PollFlags::ENDED) && !pf.contains(PollFlags::KILL) {
-                let task = self.runnable.remove(ri).unwrap();
-                self.paused.push(task);
-            } else {
-                ri += 1;
-            }
+        let runtime = Arc::clone(&self.root_world.runtime);
+        let root_id = self.root_world.domain.id;
+        let mut spawned_worlds: Vec<Arc<DomainWorld>> = Vec::new();
+        {
+            let mut q_obs = DebugQueueObserver {
+                cur_turn: self.turn,
+                replaying: self.replaying,
+                forward_only: self.forward_only,
+                cap_tape: &mut self.cap_tape,
+                park_meta: &mut self.park_meta,
+                sched_trace: &mut self.sched_trace,
+                sched_sink: &mut self.sched_sink,
+                spawned_worlds: &mut spawned_worlds,
+            };
+            drain_coop_queues(
+                &runtime,
+                root_id,
+                &mut self.runnable,
+                &mut self.paused,
+                &mut self.parked,
+                &mut q_obs,
+            );
         }
-
-        // 1. Poll any parked tasks whose `WaitSlot` is ready, deadline elapsed, or replay cap wake
-        // turn reached (`#2558`).
-        let mut i = 0;
-        while i < self.parked.len() {
-            if let DebugParkKind::ReplayCapWake { wake_turn } = self.parked[i].kind {
-                if self.turn >= wake_turn {
-                    let p = self.parked.remove(i);
-                    self.runnable.push_back(p.task);
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            #[allow(unused_mut)]
-            let mut ready_reason = self.parked[i].slot.as_ref().and_then(|s| s.poll());
-            if ready_reason.is_none() {
-                if let Some(dl) = self.parked[i].deadline {
-                    if self.root_world.runtime.deadline_expired(dl) {
-                        let p = &self.parked[i];
-                        if self
-                            .root_world
-                            .waits
-                            .cancel(p.key, p.task.ctx, WakeReason::Timeout)
-                        {
-                            ready_reason = Some(WakeReason::Timeout);
-                        } else {
-                            ready_reason = p
-                                .slot
-                                .as_ref()
-                                .and_then(|s| s.poll())
-                                .or(Some(WakeReason::Timeout));
-                        }
-                    }
-                }
-            }
-            if let Some(reason) = ready_reason {
-                let mut p = self.parked.remove(i);
-                if matches!(reason, WakeReason::Timeout) {
-                    let turn = self.turn;
-                    self.emit_sched(SchedTraceEvent::WakeTimeout {
-                        turn,
-                        task: p.task.ctx.0 as usize,
-                    });
-                }
-                if matches!(reason, WakeReason::Paused) {
-                    if matches!(p.kind, DebugParkKind::Futex) {
-                        p.task.exec.rewind_for_reexec();
-                    } else if matches!(p.kind, DebugParkKind::CapFutex) {
-                        p.task
-                            .exec
-                            .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
-                    }
-                    self.paused.push(p.task);
-                    continue;
-                }
-                match p.kind {
-                    DebugParkKind::Futex => match wake_to_futex_status(reason) {
-                        Ok(st) => {
-                            p.task.exec.deliver_i32(st);
-                            self.runnable.push_back(p.task);
-                        }
-                        Err(t) => {
-                            let exit = p
-                                .task
-                                .world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(t));
-                            p.task.world.finish_domain(exit);
-                        }
-                    },
-                    DebugParkKind::CapFutex => match wake_to_futex_status(reason) {
-                        Ok(st) => {
-                            p.task.exec.deliver_results(&[i64::from(st)]);
-                            self.runnable.push_back(p.task);
-                        }
-                        Err(t) => {
-                            let exit = p
-                                .task
-                                .world
-                                .domain
-                                .terminal_exit()
-                                .unwrap_or(ContextExit::Trapped(t));
-                            p.task.world.finish_domain(exit);
-                        }
-                    },
-                    DebugParkKind::Reexec => {
-                        p.task.exec.rewind_for_reexec();
-                        self.runnable.push_back(p.task);
-                    }
-                    DebugParkKind::CapCall { replay_park_turn } => {
-                        if let Some(park_turn) = replay_park_turn {
-                            if !self.replaying && !self.forward_only {
-                                self.cap_tape.record_park_wake(
-                                    park_turn,
-                                    p.task.world.domain.id,
-                                    p.task.ctx,
-                                    self.turn,
-                                );
-                            }
-                        }
-                        // Already rewound before parking so `current_ir_pc()` points at the call
-                        // while parked. If `svc.wait(timeout_ns)` timed out, emit a one-shot wake
-                        // token so the re-executed `svc.wait` returns `0` instead of re-parking.
-                        if matches!(reason, WakeReason::Timeout)
-                            && p.key == WaitKey::Object(p.task.world.serve.inbox_waitable())
-                        {
-                            p.task.world.serve.notify_client_gone(&p.task.world.waits);
-                        }
-                        self.runnable.push_back(p.task);
-                    }
-                    DebugParkKind::ReplayCapWake { .. } => unreachable!("handled above"),
-                }
-            } else {
-                i += 1;
-            }
+        for w in spawned_worlds {
+            self.register_domain_module(&w);
         }
     }
 
-    fn pick_next_task(&mut self) -> Option<DebugTask> {
+    fn pick_next_task(&mut self) -> Option<CoopEntry> {
         if self.replaying {
             if let Some((dom_id, ctx_id)) = self.sched_tape.scheduled_at(self.turn) {
                 if let Some(pos) = self
                     .runnable
                     .iter()
-                    .position(|t| t.world.domain.id == dom_id && t.ctx == ctx_id)
+                    .position(|t| t.world.domain.id == dom_id && t.task.ctx == ctx_id)
                 {
                     return self.runnable.remove(pos);
                 }
@@ -2473,7 +2320,7 @@ impl RuntimeDebugSession {
             if let Some(pos) = self
                 .runnable
                 .iter()
-                .position(|t| u64::from(t.ctx.0) == ctx_id)
+                .position(|t| u64::from(t.task.ctx.0) == ctx_id)
             {
                 return self.runnable.remove(pos);
             }
@@ -2483,7 +2330,7 @@ impl RuntimeDebugSession {
             if let Some(pos) = self
                 .runnable
                 .iter()
-                .position(|t| (t.world.domain.id, t.ctx) == self.selected)
+                .position(|t| (t.world.domain.id, t.task.ctx) == self.selected)
             {
                 return self.runnable.remove(pos);
             }
@@ -2494,7 +2341,7 @@ impl RuntimeDebugSession {
             let mut order: Vec<usize> = (0..self.runnable.len()).collect();
             order.sort_by_key(|&i| {
                 let t = &self.runnable[i];
-                (t.world.domain.id.0, t.ctx.0)
+                (t.world.domain.id.0, t.task.ctx.0)
             });
             let idx = order[(self.turn as usize) % order.len()];
             return self.runnable.remove(idx);
@@ -2505,7 +2352,7 @@ impl RuntimeDebugSession {
                 if let Some(pos) = self
                     .runnable
                     .iter()
-                    .position(|t| u64::from(t.ctx.0) == target_ctx)
+                    .position(|t| u64::from(t.task.ctx.0) == target_ctx)
                 {
                     return self.runnable.remove(pos);
                 }
@@ -2530,7 +2377,7 @@ impl RuntimeDebugSession {
             let mut order: Vec<usize> = (0..self.runnable.len()).collect();
             order.sort_by_key(|&i| {
                 let t = &self.runnable[i];
-                (t.world.domain.id.0, t.ctx.0)
+                (t.world.domain.id.0, t.task.ctx.0)
             });
             let idx = order[((self.turn / DEBUG_QUANTUM) as usize) % order.len()];
             return self.runnable.remove(idx);
@@ -2573,10 +2420,13 @@ impl RuntimeDebugSession {
             return DebugStop::Exited(exit);
         }
 
-        let Some(mut task) = self.pick_next_task() else {
+        let Some(mut entry) = self.pick_next_task() else {
             // #2615: all live tasks are paused or parked -> report `DebugStop::Idle` so the
             // debugger frontend can inspect or call `set_paused(false)`!
-            if !self.paused.is_empty() || !self.parked.is_empty() {
+            if !self.paused.is_empty()
+                || !self.parked.is_empty()
+                || !self.replay_cap_wakes.is_empty()
+            {
                 return DebugStop::Idle;
             }
             let exit = ContextExit::Trapped(Trap::ThreadFault);
@@ -2584,17 +2434,17 @@ impl RuntimeDebugSession {
             return DebugStop::Exited(exit);
         };
 
-        self.selected = (task.world.domain.id, task.ctx);
+        self.selected = (entry.world.domain.id, entry.task.ctx);
         let cur_turn = self.turn;
-        let task_idx = task.ctx.0 as usize;
-        let mod_id = self.module_id_for_domain(task.world.domain.id);
-        let img = task.world.image();
+        let task_idx = entry.task.ctx.0 as usize;
+        let mod_id = self.module_id_for_domain(entry.world.domain.id);
+        let img = entry.world.image();
         let code = img.code();
-        let cur_pc = task.exec.current_ir_pc(code);
+        let cur_pc = entry.task.exec.current_ir_pc(code);
 
         // Single-decode memory inspection shared by watchpoints, access_sink, fault_addr, and
         // undo-journal pre-image capture (Invariant 15).
-        let mem_ev = inspect_mem_event(code, &task.exec);
+        let mem_ev = inspect_mem_event(code, &entry.task.exec);
 
         // Pre-instruction breakpoint & memory watchpoint checks.
         if check_pre_traps {
@@ -2604,7 +2454,7 @@ impl RuntimeDebugSession {
                 if bp_hit && self.last_bp_turn != Some(cur_turn) {
                     self.last_bp_turn = Some(cur_turn);
                     drop(img);
-                    self.runnable.push_front(task);
+                    self.runnable.push_front(entry);
                     return DebugStop::Breakpoint(pc);
                 }
             }
@@ -2615,7 +2465,7 @@ impl RuntimeDebugSession {
                             let id = w.id;
                             self.last_mem_watch_turn = Some(cur_turn);
                             drop(img);
-                            self.runnable.push_front(task);
+                            self.runnable.push_front(entry);
                             return DebugStop::MemWatch { id, access: acc };
                         }
                     }
@@ -2649,7 +2499,7 @@ impl RuntimeDebugSession {
                             if bmem.read_bytes(addr, &mut old).is_ok() {
                                 self.journal.record_write(
                                     cur_turn,
-                                    Arc::clone(&task.world),
+                                    Arc::clone(&entry.world),
                                     addr,
                                     old,
                                 );
@@ -2661,9 +2511,10 @@ impl RuntimeDebugSession {
         }
         let pending_fault_addr = mem_ev.map(|ev| ev.fault_addr());
 
-        self.last_ran = Some((task.world.domain.id, task.ctx));
+        self.last_ran = Some((entry.world.domain.id, entry.task.ctx));
         if !self.replaying && !self.forward_only {
-            self.sched_tape.record(task.world.domain.id, task.ctx);
+            self.sched_tape
+                .record(entry.world.domain.id, entry.task.ctx);
             if let Some(pc) = cur_pc {
                 let sourced = code
                     .debug_info
@@ -2672,83 +2523,94 @@ impl RuntimeDebugSession {
                     .is_some();
                 self.stoppable_history.push((
                     cur_turn,
-                    u64::from(task.ctx.0),
-                    task.exec.frame_depth(),
+                    u64::from(entry.task.ctx.0),
+                    entry.task.exec.frame_depth(),
                     sourced,
                 ));
             }
         }
+        drop(img);
+
         self.emit_sched(SchedTraceEvent::Turn {
             turn: cur_turn,
             task: task_idx,
         });
 
-        let depth_before = task.exec.frame_depth();
-        let cfg = StepConfig {
-            quantum: 1,
-            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
-        };
-        let fn_table = task.world.bytecode_fn_table();
-        let step = if let Some(ref bmem) = img.bytecode_mem {
-            bmem.with_mem_view(|mem| {
-                step_one_with_table(
-                    code,
-                    fn_table.as_deref(),
-                    &mut task.exec,
-                    mem,
-                    &mut task.fuel,
-                    task.world.domain.poll_word(),
-                    &mut task.tls,
-                    cfg,
-                )
-            })
-        } else {
-            step_one_with_table(
-                code,
-                fn_table.as_deref(),
-                &mut task.exec,
-                &MemView::NONE,
-                &mut task.fuel,
-                task.world.domain.poll_word(),
-                &mut task.tls,
-                cfg,
+        let depth_before = entry.task.exec.frame_depth();
+        let root_id = self.root_world.domain.id;
+
+        let (
+            pause,
+            saw_mem_fault,
+            value_op_done,
+            fuel_refilled,
+            replay_park_wake,
+            park_meta,
+            park_interruptible_set,
+        ) = {
+            let mut obs = DebugStepObserver {
+                cur_turn,
+                task_idx,
+                depth_before,
+                replaying: self.replaying,
+                forward_only: self.forward_only,
+                cap_tape: &mut self.cap_tape,
+                journal: &mut self.journal,
+                sched_trace: &mut self.sched_trace,
+                sched_sink: &mut self.sched_sink,
+                parked: &self.parked,
+                saw_mem_fault: false,
+                value_op_done: false,
+                fuel_refilled: false,
+                cur_cap_reexec: false,
+                replay_park_wake: None,
+                park_meta: ParkMeta::default(),
+                park_interruptible_set: false,
+            };
+            let pause = step_carrier_once_with_observer(
+                &entry.world,
+                CarrierId(0),
+                &mut entry.task,
+                &mut entry.fuel,
+                false,
+                false,
+                None,
+                &mut obs,
+            );
+            (
+                pause,
+                obs.saw_mem_fault,
+                obs.value_op_done,
+                obs.fuel_refilled,
+                obs.replay_park_wake,
+                obs.park_meta,
+                obs.park_interruptible_set,
             )
         };
-        drop(img);
 
         self.turn += 1;
-
-        if matches!(
-            step,
-            Step::Finished(ContextExit::Trapped(Trap::MemoryFault))
-        ) {
+        if saw_mem_fault {
             self.last_fault_addr = pending_fault_addr;
         }
-        let depth_after = task.exec.frame_depth();
-        if depth_after > depth_before {
-            if let Some(func) = task.exec.top_func() {
-                self.emit_sched(SchedTraceEvent::Call {
-                    turn: cur_turn,
-                    task: task_idx,
-                    module: 0,
-                    func,
-                });
-            }
-        } else if depth_after < depth_before && depth_after > 0 {
-            self.emit_sched(SchedTraceEvent::Return {
-                turn: cur_turn,
-                task: task_idx,
-            });
-        }
 
-        let root_id = self.root_world.domain.id;
-        let carrier_id = CarrierId(0);
-
-        match step {
-            Step::Yield(YieldReason::Quantum) => {
-                // Normal single-instruction advance completed!
-                let hit_val = self.poll_value_watches(&task);
-                self.runnable.push_back(task);
+        match pause {
+            CarrierPause::Yielded => {
+                if let Some(wake_turn) = replay_park_wake {
+                    self.replay_cap_wakes.push((wake_turn, entry));
+                    self.maybe_checkpoint();
+                    return DebugStop::Step;
+                }
+                if fuel_refilled {
+                    self.runnable.push_front(entry);
+                    self.maybe_checkpoint();
+                    return DebugStop::Step;
+                }
+                let hit_val = if value_op_done {
+                    self.poll_value_watches(&entry)
+                } else {
+                    None
+                };
+                self.runnable.push_back(entry);
                 self.maybe_checkpoint();
                 if check_post_watches {
                     if let Some((id, value)) = hit_val {
@@ -2758,1204 +2620,97 @@ impl RuntimeDebugSession {
                 DebugStop::Step
             }
 
-            Step::Yield(YieldReason::FuelRefill) => {
-                if task.world.draw_fuel(&mut task.fuel) {
-                    self.runnable.push_front(task);
-                    self.maybe_checkpoint();
-                    DebugStop::Step
+            CarrierPause::Paused => {
+                let hit_val = if value_op_done {
+                    self.poll_value_watches(&entry)
                 } else {
-                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                    self.handle_task_finished(task, exit, root_id)
-                }
-            }
-
-            Step::Yield(YieldReason::Poll(flags)) => {
-                match task
-                    .world
-                    .domain
-                    .evaluate_poll(flags, task.exec.upcall_depth())
-                {
-                    PollAction::Continue => {
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        DebugStop::Step
-                    }
-                    PollAction::Pause => {
-                        self.paused.push(task);
-                        DebugStop::Step
-                    }
-                    PollAction::Freeze => {
-                        let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                        self.handle_task_finished(task, exit, root_id)
-                    }
-                    PollAction::Terminate(trap) => {
-                        let exit = task
-                            .world
-                            .domain
-                            .terminal_exit()
-                            .unwrap_or(ContextExit::Trapped(trap));
-                        self.handle_task_finished(task, exit, root_id)
-                    }
-                    PollAction::Upcall {
-                        func_idx,
-                        arg,
-                        alt_data_sp,
-                    } => {
-                        let img = task.world.image();
-                        match task.exec.inject_upcall(
-                            img.code(),
-                            func_idx,
-                            arg,
-                            alt_data_sp,
-                            DEFAULT_MAX_CALL_DEPTH,
-                        ) {
-                            Ok(true) => {
-                                drop(img);
-                                self.runnable.push_back(task);
-                                self.maybe_checkpoint();
-                                DebugStop::Step
-                            }
-                            Ok(false) => {
-                                drop(img);
-                                task.world
-                                    .domain
-                                    .hooks()
-                                    .upcall_finished(task.world.domain.id);
-                                self.runnable.push_back(task);
-                                self.maybe_checkpoint();
-                                DebugStop::Step
-                            }
-                            Err(t) => {
-                                drop(img);
-                                let exit = ContextExit::Trapped(t);
-                                self.handle_task_finished(task, exit, root_id)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Step::UpcallFinished(count) => {
-                for _ in 0..count {
-                    task.world
-                        .domain
-                        .hooks()
-                        .upcall_finished(task.world.domain.id);
-                }
-                self.runnable.push_back(task);
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::FiberReturn { val } => {
-                if let Some(active) = task.fiber_stack.pop() {
-                    task.world
-                        .fibers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&active.ctx);
-                    task.world.domain.finish_fiber(active.handle);
-                    task.ctx = active.resumer_ctx;
-                    task.kind = active.resumer_kind;
-                    task.exec = active.resumer_exec;
-                    task.exec.deliver_fiber_resume(FIBER_RETURNED, val);
-                    self.runnable.push_back(task);
-                    self.maybe_checkpoint();
-                    return DebugStop::Step;
-                }
-                self.handle_task_finished(task, ContextExit::Returned(vec![val]), root_id)
-            }
-
-            Step::Finished(exit) => {
-                if let Some(active) = task.fiber_stack.pop() {
-                    if exit.is_domain_terminal() {
-                        return self.handle_task_finished(task, exit, root_id);
-                    }
-                    let ret_val = match exit {
-                        ContextExit::Returned(ref v) => v.first().copied().unwrap_or(0),
-                        _ => 0,
-                    };
-                    task.world
-                        .fibers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&active.ctx);
-                    task.world.domain.finish_fiber(active.handle);
-                    task.ctx = active.resumer_ctx;
-                    task.kind = active.resumer_kind;
-                    task.exec = active.resumer_exec;
-                    task.exec.deliver_fiber_resume(FIBER_RETURNED, ret_val);
-                    self.runnable.push_back(task);
-                    self.maybe_checkpoint();
-                    return DebugStop::Step;
-                }
-                self.handle_task_finished(task, exit, root_id)
-            }
-
-            Step::FutexNotify { addr, count } => {
-                let key = task.world.futex_key(addr);
-                let woken_waiters: Vec<usize> = self
-                    .parked
-                    .iter()
-                    .filter(|p| p.key == key)
-                    .take(count as usize)
-                    .map(|p| p.task.ctx.0 as usize)
-                    .collect();
-                let woken = task.world.waits.notify(key, count, WakeReason::Ready);
-                for wakee in woken_waiters.into_iter().take(woken as usize) {
-                    self.emit_sched(SchedTraceEvent::WakeNotify {
-                        turn: cur_turn,
-                        waker: task_idx,
-                        wakee,
-                    });
-                }
-                task.exec.deliver_i32(woken as i32);
-                self.runnable.push_back(task);
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::FutexWait {
-                addr,
-                expected,
-                width64,
-                timeout_ns,
-            } => {
-                let key = task.world.futex_key(addr);
-                if timeout_ns == 0 {
-                    let eq = task.world.check_futex_eq(addr, expected, width64);
-                    task.exec
-                        .deliver_i32(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
-                    self.runnable.push_back(task);
-                    self.maybe_checkpoint();
-                    return DebugStop::Step;
-                }
-                let deadline =
-                    (timeout_ns > 0).then(|| task.world.runtime.deadline_after(timeout_ns as u64));
-
-                let spec = WaiterSpec {
-                    domain: task.world.domain.id,
-                    ctx: task.ctx,
-                    kind: task.kind,
-                    interruptible: true,
-                };
-                match task.world.waits.register_futex_checked(
-                    key,
-                    spec,
-                    || task.world.check_futex_eq(addr, expected, width64),
-                    || task.world.domain.is_interrupt_pending(),
-                ) {
-                    RegisteredPark::Immediate(_) => {
-                        if task.kind == ContextKind::GuestFiber {
-                            let active = task.fiber_stack.pop().expect("GuestFiber has resumer");
-                            if active.block {
-                                task.fiber_stack.push(active);
-                                task.exec.deliver_i32(WAIT_NOT_EQUAL);
-                                self.runnable.push_back(task);
-                            } else {
-                                let slot = temen_kernel::WaitSlot::new();
-                                slot.wake(WakeReason::NotEqual);
-                                let fiber_exec =
-                                    std::mem::replace(&mut task.exec, active.resumer_exec);
-                                {
-                                    let mut fibers =
-                                        task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(rec) = fibers.get_mut(&active.ctx) {
-                                        rec.exec = Some(fiber_exec);
-                                        task.world.set_fiber_parked(
-                                            rec,
-                                            FiberParkInfo {
-                                                key,
-                                                slot,
-                                                deadline: None,
-                                                ctx: active.ctx,
-                                                reexec_on_wake: false,
-                                            },
-                                        );
-                                    }
-                                }
-                                let _ = task.world.domain.mark_fiber_parked(active.handle, key);
-                                let _ = task
-                                    .world
-                                    .domain
-                                    .wake_fiber_by_ctx(active.ctx, WakeReason::NotEqual);
-                                task.ctx = active.resumer_ctx;
-                                task.kind = active.resumer_kind;
-                                task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
-                                self.runnable.push_back(task);
-                            }
-                        } else {
-                            task.exec.deliver_i32(WAIT_NOT_EQUAL);
-                            self.runnable.push_back(task);
-                        }
-                    }
-                    RegisteredPark::Paused => {
-                        task.exec.rewind_for_reexec();
-                        self.paused.push(task);
-                    }
-                    RegisteredPark::Interrupted | RegisteredPark::Revoked => {
-                        task.exec.rewind_for_reexec();
-                        self.runnable.push_back(task);
-                    }
-                    RegisteredPark::Parked { slot, decision } => {
-                        if decision == ParkDecision::YieldFiber {
-                            let active = task.fiber_stack.pop().expect("GuestFiber has resumer");
-                            let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-                            {
-                                let mut fibers =
-                                    task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rec) = fibers.get_mut(&active.ctx) {
-                                    rec.exec = Some(fiber_exec);
-                                    task.world.set_fiber_parked(
-                                        rec,
-                                        FiberParkInfo {
-                                            key,
-                                            slot: Arc::clone(&slot),
-                                            deadline,
-                                            ctx: active.ctx,
-                                            reexec_on_wake: false,
-                                        },
-                                    );
-                                }
-                            }
-                            let parked = task.world.domain.mark_fiber_parked(active.handle, key);
-                            task.ctx = active.resumer_ctx;
-                            task.kind = active.resumer_kind;
-                            if !parked {
-                                task.exec.rewind_for_reexec();
-                                self.runnable.push_back(task);
-                            } else if active.block {
-                                task.exec.rewind_for_reexec();
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key,
-                                    slot: Some(slot),
-                                    deadline,
-                                    kind: DebugParkKind::Reexec,
-                                    blocked: Some(BlockedOn::Futex(addr)),
-                                    interruptible: true,
-                                });
-                            } else {
-                                task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
-                                self.runnable.push_back(task);
-                            }
-                        } else {
-                            self.emit_sched(SchedTraceEvent::ParkWait {
-                                turn: cur_turn,
-                                task: task_idx,
-                                key: addr,
-                            });
-                            self.parked.push(ParkedDebugTask {
-                                task,
-                                key,
-                                slot: Some(slot),
-                                deadline,
-                                kind: DebugParkKind::Futex,
-                                blocked: Some(BlockedOn::Futex(addr)),
-                                interruptible: true,
-                            });
-                        }
-                    }
-                }
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::FiberNew { func_idx, arg0 } => {
-                let img = task.world.image();
-                let code = img.code();
-                let fn_table = task.world.bytecode_fn_table();
-                let (slot_idx, fexec) = if let Some(ref tbl) = fn_table {
-                    let mask = (tbl.len() - 1) as u32;
-                    let slot_idx = func_idx & mask;
-                    let fe = tbl.resolve_slot(slot_idx).and_then(|(uc, uid, fidx)| {
-                        if uid == 0 && !tbl.is_linked() {
-                            ExecState::new_fiber_entry(code, fidx, arg0).ok()
-                        } else {
-                            ExecState::new_unit_fiber_entry(uc, uid, fidx, arg0).ok()
-                        }
-                    });
-                    (slot_idx, fe)
-                } else {
-                    let slot_idx = func_idx & code.fn_table_mask;
-                    (
-                        slot_idx,
-                        ExecState::new_fiber_entry(code, slot_idx, arg0).ok(),
-                    )
-                };
-                let Some(mem_charge) = crate::driver::FiberMemCharge::charge(
-                    &task.world.budgets,
-                    task.world.domain.budget,
-                ) else {
-                    drop(img);
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::FiberFault),
-                        root_id,
-                    );
-                };
-                let (ctx, handle) = task.world.domain.create_fiber();
-                task.world
-                    .fibers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        ctx,
-                        FiberRecord {
-                            handle,
-                            func_idx: slot_idx,
-                            arg0,
-                            exec: fexec,
-                            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                            kfiber: None,
-                            started: false,
-                            parked: None,
-                            mem_charge: Some(mem_charge),
-                            consumed: false,
-                        },
-                    );
-                drop(img);
-                task.exec.deliver_results(&[handle]);
-                self.runnable.push_back(task);
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::FiberResume { handle, val, block } => {
-                task.world.expire_fiber_if_timed_out(handle);
-                match task.world.domain.claim_fiber_resume(handle, carrier_id) {
-                    FiberResumeClaim::Claimed { ctx, wake } => {
-                        let (mut fiber_exec, started, reexec_on_wake) = {
-                            let mut fibers =
-                                task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                            let Some(rec) = fibers.get_mut(&ctx) else {
-                                drop(fibers);
-                                return self.handle_task_finished(
-                                    task,
-                                    ContextExit::Trapped(Trap::FiberFault),
-                                    root_id,
-                                );
-                            };
-                            let reexec = task
-                                .world
-                                .take_fiber_parked(rec)
-                                .is_some_and(|p| p.reexec_on_wake);
-                            let Some(exec) = rec.exec.take() else {
-                                drop(fibers);
-                                return self.handle_task_finished(
-                                    task,
-                                    ContextExit::Trapped(Trap::IndirectCallType),
-                                    root_id,
-                                );
-                            };
-                            let was_started = rec.started;
-                            rec.started = true;
-                            (exec, was_started, reexec)
-                        };
-                        if !started {
-                            fiber_exec.set_entry_arg1(val);
-                        } else if let Some(reason) = wake {
-                            if !reexec_on_wake {
-                                if let Ok(st) = wake_to_futex_status(reason) {
-                                    fiber_exec.deliver_i32(st);
-                                }
-                            }
-                        } else {
-                            fiber_exec.deliver_results(&[val]);
-                        }
-                        let resumer_exec = std::mem::replace(&mut task.exec, fiber_exec);
-                        task.fiber_stack.push(DebugActiveFiber {
-                            handle,
-                            ctx,
-                            resumer_ctx: task.ctx,
-                            resumer_kind: task.kind,
-                            resumer_exec,
-                            block,
-                        });
-                        task.ctx = ctx;
-                        task.kind = ContextKind::GuestFiber;
-                        self.runnable.push_back(task);
-                    }
-                    FiberResumeClaim::StillParked => {
-                        if block {
-                            if let Some((key, slot, deadline, _)) =
-                                task.world.fiber_park_slot(handle)
-                            {
-                                task.exec.rewind_for_reexec();
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key,
-                                    slot: Some(slot),
-                                    deadline,
-                                    kind: DebugParkKind::Reexec,
-                                    blocked: None,
-                                    interruptible: true,
-                                });
-                                self.maybe_checkpoint();
-                                return DebugStop::Step;
-                            }
-                        }
-                        task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
-                        self.runnable.push_back(task);
-                    }
-                    FiberResumeClaim::Spent => {
-                        task.exec.deliver_fiber_resume(ERRNO_EBADF, 0);
-                        self.runnable.push_back(task);
-                    }
-                    FiberResumeClaim::Fault => {
-                        return self.handle_task_finished(
-                            task,
-                            ContextExit::Trapped(Trap::FiberFault),
-                            root_id,
-                        );
-                    }
-                }
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::FiberSuspend { val } => {
-                let Some(active) = task.fiber_stack.pop() else {
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::FiberFault),
-                        root_id,
-                    );
-                };
-                let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-                {
-                    let mut fibers = task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(rec) = fibers.get_mut(&active.ctx) {
-                        rec.exec = Some(fiber_exec);
-                    }
-                }
-                task.world.domain.suspend_fiber(active.handle);
-                task.ctx = active.resumer_ctx;
-                task.kind = active.resumer_kind;
-                task.exec.deliver_fiber_resume(FIBER_SUSPENDED, val);
-                self.runnable.push_back(task);
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::ThreadSpawn {
-                unit_id,
-                func_idx,
-                arg0,
-                arg1,
-            } => {
-                let img = task.world.image();
-                let code = img.code();
-                let unit_code = if unit_id == 0 {
                     None
-                } else {
-                    match task.world.bytecode_jit_unit(unit_id) {
-                        Some(uc) => Some(uc),
-                        None => {
-                            drop(img);
-                            return self.handle_task_finished(
-                                task,
-                                ContextExit::Trapped(Trap::ThreadFault),
-                                root_id,
-                            );
-                        }
+                };
+                self.paused.push(entry);
+                if check_post_watches {
+                    if let Some((id, value)) = hit_val {
+                        return DebugStop::ValueWatch { id, value };
                     }
-                };
-                let target_code: &Code = unit_code.as_deref().unwrap_or(code);
-                let Some(f) = target_code.funcs.get(func_idx as usize) else {
-                    drop(img);
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::ThreadFault),
-                        root_id,
-                    );
-                };
-                if f.type_id != TypeId::fiber_entry() {
-                    drop(img);
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::IndirectCallType),
-                        root_id,
-                    );
                 }
-                if !task.world.budgets.charge_tasks(task.world.domain.budget, 1) {
-                    drop(img);
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::ThreadFault),
-                        root_id,
-                    );
-                }
-                let exec_res = match unit_code {
-                    Some(uc) => ExecState::new_unit_entry(uc, unit_id, func_idx, &[arg0, arg1]),
-                    None => ExecState::new_entry(code, func_idx, &[arg0, arg1]),
-                };
-                let texec = match exec_res {
-                    Ok(e) => e,
-                    Err(t) => {
-                        drop(img);
-                        task.world.budgets.refund_tasks(task.world.domain.budget, 1);
-                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
-                    }
-                };
-                drop(img);
-                let waitable = task.world.alloc_waitable();
-                let alloc_res = task
-                    .world
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .alloc(waitable);
-                let (handle, slot) = match alloc_res {
-                    Ok(pair) => pair,
-                    Err(t) => {
-                        task.world.budgets.refund_tasks(task.world.domain.budget, 1);
-                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
-                    }
-                };
-                let tctx = task.world.domain.register_context(ContextKind::Thread);
-                task.world
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .set_ctx(slot, tctx);
-                let dense_tls = task.world.next_carrier.fetch_add(1, Ordering::Relaxed) as i64;
-                task.exec.deliver_i32(handle);
-                let child_task =
-                    DebugTask::new_thread(Arc::clone(&task.world), tctx, slot, texec, dense_tls);
+                DebugStop::Step
+            }
+
+            CarrierPause::Finished(exit) => self.handle_task_finished(entry, exit, root_id),
+
+            CarrierPause::Frozen => {
+                self.handle_task_finished(entry, ContextExit::Trapped(Trap::OutOfFuel), root_id)
+            }
+
+            CarrierPause::SpawnCoop {
+                ctx,
+                slot,
+                exec,
+                tls,
+                ..
+            } => {
+                // `thread.spawn` mutates `DomainWorld` (`domain` context table, `threads`,
+                // `budgets`, `next_carrier`) which `UndoSegment` does not snapshot. Advance the
+                // journal floor past this turn so `undo_to` never replays across a spawn without
+                // restoring the domain checkpoint, then anchor a fresh post-spawn segment.
+                self.journal.clear(cur_turn.saturating_add(1));
                 self.emit_sched(SchedTraceEvent::Spawn {
                     turn: cur_turn,
                     parent: task_idx,
-                    task: tctx.0 as usize,
+                    task: ctx.0 as usize,
                 });
-                self.runnable.push_back(task);
-                self.runnable.push_back(child_task);
+                let child_fuel = entry.world.make_fuel_cell();
+                let child_task = CarrierTask::new_thread(ctx, slot, exec, tls);
+                let child_entry = CoopEntry::new(Arc::clone(&entry.world), child_task, child_fuel);
+                self.runnable.push_back(entry);
+                self.runnable.push_back(child_entry);
+                self.save_undo_segment();
                 self.maybe_checkpoint();
                 DebugStop::Step
             }
 
-            Step::ThreadJoin { handle } => {
-                let child_ctx = task
-                    .world
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .ctx_of(handle)
-                    .map_or(handle as usize, |c| c.0 as usize);
-                match task.world.lookup_thread_join(handle) {
-                    crate::driver::ThreadJoinLookup::FinishedThread(exit) => match exit {
-                        ContextExit::Returned(v) => {
-                            self.emit_sched(SchedTraceEvent::Join {
-                                turn: cur_turn,
-                                task: task_idx,
-                                child: child_ctx,
-                            });
-                            task.exec
-                                .deliver_results(&[0, v.first().copied().unwrap_or(0)]);
-                            self.runnable.push_back(task);
-                            self.maybe_checkpoint();
-                            DebugStop::Step
-                        }
-                        other => self.handle_task_finished(task, other, root_id),
-                    },
-                    crate::driver::ThreadJoinLookup::FinishedChild(exit) => {
-                        let (status, val) = match exit {
-                            ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                            ContextExit::Trapped(t) => (t.code(), 0),
-                            ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                        };
-                        self.emit_sched(SchedTraceEvent::Join {
-                            turn: cur_turn,
-                            task: task_idx,
-                            child: child_ctx,
-                        });
-                        task.exec.deliver_results(&[status, val]);
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        DebugStop::Step
-                    }
-                    crate::driver::ThreadJoinLookup::Spent => {
-                        task.exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        DebugStop::Step
-                    }
-                    crate::driver::ThreadJoinLookup::Fault => self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::ThreadFault),
-                        root_id,
-                    ),
-                    crate::driver::ThreadJoinLookup::Running(waitable, _opt_child) => {
-                        let key = WaitKey::Object(waitable);
-                        let spec = WaiterSpec {
-                            domain: task.world.domain.id,
-                            ctx: task.ctx,
-                            kind: task.kind,
-                            interruptible: false,
-                        };
-                        match task.world.waits.register_object_checked(
-                            key,
-                            spec,
-                            || task.world.is_thread_running(handle),
-                            || false,
-                        ) {
-                            RegisteredPark::Parked { slot, .. } => {
-                                self.emit_sched(SchedTraceEvent::ParkJoin {
-                                    turn: cur_turn,
-                                    task: task_idx,
-                                    child: child_ctx,
-                                });
-                                task.exec.rewind_for_reexec();
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key,
-                                    slot: Some(slot),
-                                    deadline: None,
-                                    kind: DebugParkKind::Reexec,
-                                    blocked: Some(BlockedOn::Join(child_ctx as u64)),
-                                    interruptible: false,
-                                });
-                            }
-                            RegisteredPark::Paused => {
-                                task.exec.rewind_for_reexec();
-                                self.paused.push(task);
-                            }
-                            RegisteredPark::Immediate(_)
-                            | RegisteredPark::Interrupted
-                            | RegisteredPark::Revoked => {
-                                task.exec.rewind_for_reexec();
-                                self.runnable.push_back(task);
-                            }
-                        }
-                        self.maybe_checkpoint();
-                        DebugStop::Step
-                    }
-                }
-            }
-
-            Step::CallCap {
-                handle,
-                type_id,
-                op,
-                nargs,
-                nresults,
-            } => {
-                let (reexec, inv_journal) =
-                    classify_cap_for_replay(&task.world, handle, type_id, op);
-                if inv_journal {
-                    self.journal.clear(cur_turn.saturating_add(1));
-                }
-                // In deterministic replay mode, replay recorded `CapTape` scalar results and
-                // park-to-wake spans (`#2558`) when the capability does not need to re-execute
-                // against rewound host/memory state.
-                if self.replaying && !reexec {
-                    if let Some(vals) =
-                        self.cap_tape
-                            .lookup(cur_turn, task.world.domain.id, task.ctx)
-                    {
-                        task.exec.deliver_results(vals);
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        return DebugStop::Step;
-                    }
-                    if let Some(wake_turn) =
-                        self.cap_tape
-                            .lookup_park_wake(cur_turn, task.world.domain.id, task.ctx)
-                    {
-                        task.exec.rewind_for_reexec();
-                        self.parked.push(ParkedDebugTask {
-                            task,
-                            key: WaitKey::Object(temen_kernel::WaitableId(0)),
-                            slot: None,
-                            deadline: None,
-                            kind: DebugParkKind::ReplayCapWake { wake_turn },
-                            blocked: None,
-                            interruptible: true,
-                        });
-                        self.maybe_checkpoint();
-                        return DebugStop::Step;
-                    }
-                }
-                let mem_arc = task.world.guest_mem_arc();
-                let mut fast_out = [0i64; 8];
-                let nres_usize = usize::from(nresults);
-                let out_slice = if nres_usize <= fast_out.len() {
-                    &mut fast_out[..nres_usize]
-                } else {
-                    &mut []
-                };
-                let cap_res = match dispatch_cap_call(
-                    &task.world,
-                    carrier_id,
-                    task.ctx,
-                    task.kind,
-                    handle,
-                    type_id,
-                    op,
-                    task.exec.cap_args(nargs),
-                    nresults,
-                    out_slice,
-                    &mut task.fuel,
-                    &mut task.tls,
-                    false,
-                    mem_arc.as_deref(),
-                ) {
-                    DispatchOutcome::Ready => CapResult::ready_slice(
-                        &fast_out[..usize::from(nresults).min(fast_out.len())],
-                    ),
-                    DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
-                    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                    DispatchOutcome::InvokeJitFast { .. } => {
-                        unreachable!("Engine::Bytecode never caches Cranelift trampolines")
-                    }
-                    DispatchOutcome::Slow(slow) => match *slow {
-                        SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
-                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                                return self.handle_task_finished(
-                                    task,
-                                    ContextExit::Trapped(Trap::CapFault),
-                                    root_id,
-                                );
-                            };
-                            let args_copy = task.exec.cap_args_copy();
-                            if let Err(t) = task.exec.push_invoke_frame(
-                                unit_code,
-                                unit.unit_id,
-                                &args_copy[1..nargs as usize],
-                                DEFAULT_MAX_CALL_DEPTH,
-                            ) {
-                                return self.handle_task_finished(
-                                    task,
-                                    ContextExit::Trapped(t),
-                                    root_id,
-                                );
-                            }
-                            self.runnable.push_back(task);
-                            self.maybe_checkpoint();
-                            return DebugStop::Step;
-                        }
-                        SlowDispatchOutcome::CloneCaller {
-                            server,
-                            twin_domain,
-                            reply_orig,
-                            reply_twin,
-                        } => {
-                            let reply = crate::powerbox::execute_clone_caller_bytecode(
-                                &task.world,
-                                &task.exec,
-                                task.tls,
-                                server,
-                                twin_domain,
-                                reply_orig,
-                                reply_twin,
-                            );
-                            CapResult::Kernel(CapOutcome::Ready(vec![reply]))
-                        }
-                        SlowDispatchOutcome::Result(res) => res,
-                    },
-                };
-                match cap_res {
-                    CapResult::ReplaceImage(plan) => {
-                        self.journal.clear(cur_turn.saturating_add(1));
-                        match execute_replace_image(&task.world, *plan) {
-                            Ok((entry_func, entry_args)) => {
-                                let img = task.world.image();
-                                match ExecState::new_entry(img.code(), entry_func, &entry_args) {
-                                    Ok(new_exec) => {
-                                        drop(img);
-                                        task.exec = new_exec;
-                                        task.fiber_stack.clear();
-                                        task.ctx = ContextId(0);
-                                        task.kind = ContextKind::Root;
-                                        self.runnable.push_back(task);
-                                    }
-                                    Err(t) => {
-                                        drop(img);
-                                        return self.handle_task_finished(
-                                            task,
-                                            ContextExit::Trapped(t),
-                                            root_id,
-                                        );
-                                    }
-                                }
-                            }
-                            Err(err_code) => {
-                                task.exec.deliver_results(&[err_code]);
-                                self.runnable.push_back(task);
-                            }
-                        }
-                    }
-                    CapResult::CloneDomain(plan) => {
-                        self.journal.clear(cur_turn.saturating_add(1));
-                        // #2554: live `fork()` through `DomainWorld` — never `Declined`!
-                        let pid_or_err =
-                            execute_fork_bytecode(&task.world, &task.exec, task.tls, *plan);
-                        if !self.replaying && !self.forward_only {
-                            self.cap_tape.record(CapTapeRecord {
-                                turn: cur_turn,
-                                domain: task.world.domain.id,
-                                ctx: task.ctx,
-                                handle,
-                                type_id,
-                                op,
-                                results: vec![pid_or_err],
-                            });
-                        }
-                        task.exec.deliver_results(&[pid_or_err]);
-                        self.runnable.push_back(task);
-                    }
-                    CapResult::SpawnProcess(plan) => {
-                        self.journal.clear(cur_turn.saturating_add(1));
-                        let pid_or_err = execute_spawn_process(&task.world, *plan);
-                        if !self.replaying && !self.forward_only {
-                            self.cap_tape.record(CapTapeRecord {
-                                turn: cur_turn,
-                                domain: task.world.domain.id,
-                                ctx: task.ctx,
-                                handle,
-                                type_id,
-                                op,
-                                results: vec![pid_or_err],
-                            });
-                        }
-                        task.exec.deliver_results(&[pid_or_err]);
-                        self.runnable.push_back(task);
-                    }
-                    CapResult::MintSharedRegion { .. }
-                    | CapResult::MintHostCap(_)
-                    | CapResult::CloseHandleAndReturn { .. } => {
-                        unreachable!("powerbox-resolved CapResult escaped dispatch")
-                    }
-                    CapResult::FusedFutexWait(plan) => {
-                        if plan.timeout_ns == 0 {
-                            if plan.notify_count > 0 {
-                                let _ = task.world.waits.notify(
-                                    plan.notify_key,
-                                    plan.notify_count,
-                                    WakeReason::Ready,
-                                );
-                            }
-                            let eq = task
-                                .world
-                                .check_fused_wait_eq(&plan.wait_source, plan.expected);
-                            let st = i64::from(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
-                            task.exec.deliver_results(&[st]);
-                            self.runnable.push_back(task);
-                            self.maybe_checkpoint();
-                            return DebugStop::Step;
-                        }
-                        let deadline = (plan.timeout_ns > 0)
-                            .then(|| task.world.runtime.deadline_after(plan.timeout_ns as u64));
-                        let spec = WaiterSpec {
-                            domain: task.world.domain.id,
-                            ctx: task.ctx,
-                            kind: task.kind,
-                            interruptible: true,
-                        };
-                        let out = task.world.waits.notify_and_register_futex_checked(
-                            plan.notify_key,
-                            plan.notify_count,
-                            WakeReason::Ready,
-                            plan.wait_key,
-                            spec,
-                            || {
-                                task.world
-                                    .check_fused_wait_eq(&plan.wait_source, plan.expected)
-                            },
-                            || task.world.domain.is_interrupt_pending(),
-                        );
-                        match out.park {
-                            RegisteredPark::Immediate(_) => {
-                                task.exec.deliver_results(&[i64::from(WAIT_NOT_EQUAL)]);
-                                self.runnable.push_back(task);
-                            }
-                            RegisteredPark::Paused => {
-                                task.exec
-                                    .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
-                                self.paused.push(task);
-                            }
-                            RegisteredPark::Revoked => {
-                                let exit = task
-                                    .world
-                                    .domain
-                                    .terminal_exit()
-                                    .unwrap_or(ContextExit::Trapped(Trap::Killed));
-                                let finished_dom = task.world.domain.id;
-                                task.world.finish_domain(exit.clone());
-                                if finished_dom == root_id && task.kind == ContextKind::Root {
-                                    self.exited = Some(exit.clone());
-                                    return DebugStop::Exited(exit);
-                                }
-                            }
-                            RegisteredPark::Interrupted => {
-                                task.exec
-                                    .deliver_results(&[i64::from(temen_kernel::WAIT_OK)]);
-                                self.runnable.push_back(task);
-                            }
-                            RegisteredPark::Parked { slot, .. } => {
-                                let key_off = match plan.wait_key {
-                                    WaitKey::Futex { offset, .. } => offset,
-                                    WaitKey::Object(id) => id.0,
-                                };
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key: plan.wait_key,
-                                    slot: Some(slot),
-                                    deadline,
-                                    kind: DebugParkKind::CapFutex,
-                                    blocked: Some(BlockedOn::Futex(key_off)),
-                                    interruptible: true,
-                                });
-                            }
-                        }
-                    }
-                    CapResult::Ready0 | CapResult::Ready1(_) | CapResult::Ready2(_, _) => {
-                        let tmp;
-                        let slice: &[i64] = match cap_res {
-                            CapResult::Ready0 => &[],
-                            CapResult::Ready1(v) => {
-                                tmp = [v, 0];
-                                &tmp[..1]
-                            }
-                            CapResult::Ready2(a, b) => {
-                                tmp = [a, b];
-                                &tmp[..2]
-                            }
-                            _ => unreachable!(),
-                        };
-                        if !self.replaying && !self.forward_only {
-                            self.cap_tape.record(CapTapeRecord {
-                                turn: cur_turn,
-                                domain: task.world.domain.id,
-                                ctx: task.ctx,
-                                handle,
-                                type_id,
-                                op,
-                                results: slice.to_vec(),
-                            });
-                        }
-                        task.exec.deliver_results(slice);
-                        let hit_val = self.poll_value_watches(&task);
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        if check_post_watches {
-                            if let Some((id, value)) = hit_val {
-                                return DebugStop::ValueWatch { id, value };
-                            }
-                        }
-                    }
-                    CapResult::Kernel(CapOutcome::Ready(vals)) => {
-                        if !self.replaying && !self.forward_only {
-                            self.cap_tape.record(CapTapeRecord {
-                                turn: cur_turn,
-                                domain: task.world.domain.id,
-                                ctx: task.ctx,
-                                handle,
-                                type_id,
-                                op,
-                                results: vals.clone(),
-                            });
-                        }
-                        task.exec.deliver_results(&vals);
-                        let hit_val = self.poll_value_watches(&task);
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        if check_post_watches {
-                            if let Some((id, value)) = hit_val {
-                                return DebugStop::ValueWatch { id, value };
-                            }
-                        }
-                        return DebugStop::Step;
-                    }
-                    CapResult::Kernel(CapOutcome::Trap(t)) => {
-                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
-                    }
-                    CapResult::Kernel(CapOutcome::Park {
-                        key,
-                        deadline: dl_ns,
-                        interruptible,
-                    }) => {
-                        let spec = WaiterSpec {
-                            domain: task.world.domain.id,
-                            ctx: task.ctx,
-                            kind: task.kind,
-                            interruptible,
-                        };
-                        let deadline = dl_ns.map(|ns| task.world.runtime.deadline_after(ns));
-                        match task.world.waits.register_object_checked(
-                            key,
-                            spec,
-                            || task.world.still_waiting(key),
-                            || task.world.domain.is_interrupt_pending(),
-                        ) {
-                            RegisteredPark::Parked { slot, .. } => {
-                                let replay_park_turn =
-                                    if !reexec && !self.replaying && !self.forward_only {
-                                        self.cap_tape.record_park(
-                                            cur_turn,
-                                            task.world.domain.id,
-                                            task.ctx,
-                                        );
-                                        Some(cur_turn)
-                                    } else {
-                                        None
-                                    };
-                                task.exec.rewind_for_reexec();
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key,
-                                    slot: Some(slot),
-                                    deadline,
-                                    kind: DebugParkKind::CapCall { replay_park_turn },
-                                    blocked: None,
-                                    interruptible,
-                                });
-                            }
-                            RegisteredPark::Paused => {
-                                task.exec.rewind_for_reexec();
-                                self.paused.push(task);
-                            }
-                            RegisteredPark::Immediate(_)
-                            | RegisteredPark::Interrupted
-                            | RegisteredPark::Revoked => {
-                                task.exec.rewind_for_reexec();
-                                self.runnable.push_back(task);
-                            }
-                        }
-                    }
-                }
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::Park {
+            CarrierPause::BlockOn {
                 key,
-                deadline: dl_ns,
-                interruptible,
+                slot,
+                deadline,
+                kind,
+                ..
             } => {
-                let spec = WaiterSpec {
-                    domain: task.world.domain.id,
-                    ctx: task.ctx,
-                    kind: task.kind,
-                    interruptible,
-                };
-                let deadline = dl_ns.map(|ns| task.world.runtime.deadline_after(ns));
-                match task.world.waits.register_object_checked(
+                let mut meta = park_meta;
+                if !park_interruptible_set {
+                    meta.interruptible = matches!(
+                        kind,
+                        ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
+                    );
+                }
+                self.park_meta
+                    .insert((entry.world.domain.id, entry.task.ctx), meta);
+                self.parked.push(ParkedCoop {
+                    entry,
                     key,
-                    spec,
-                    || true,
-                    || task.world.domain.is_interrupt_pending(),
-                ) {
-                    RegisteredPark::Parked { slot, .. } => {
-                        self.parked.push(ParkedDebugTask {
-                            task,
-                            key,
-                            slot: Some(slot),
-                            deadline,
-                            kind: DebugParkKind::Reexec,
-                            blocked: None,
-                            interruptible,
-                        });
-                    }
-                    RegisteredPark::Paused => self.paused.push(task),
-                    RegisteredPark::Immediate(_)
-                    | RegisteredPark::Interrupted
-                    | RegisteredPark::Revoked => {
-                        self.runnable.push_back(task);
-                    }
-                }
+                    slot,
+                    deadline,
+                    kind,
+                });
                 self.maybe_checkpoint();
                 DebugStop::Step
             }
 
-            Step::PageFault { addr } => {
-                match crate::powerbox::enqueue_page_fault(&task.world, addr, None) {
-                    Err(t) => {
-                        task.world.record_fault_addr(addr);
-                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
-                    }
-                    Ok(crate::powerbox::PageFaultEnqueue::Supplied)
-                    | Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
-                        self.runnable.push_back(task);
-                    }
-                    Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
-                        let waiter_kind = if task.kind == ContextKind::GuestFiber {
-                            ContextKind::Thread
-                        } else {
-                            task.kind
-                        };
-                        let spec = WaiterSpec {
-                            domain: task.world.domain.id,
-                            ctx: task.ctx,
-                            kind: waiter_kind,
-                            interruptible: false,
-                        };
-                        match task.world.waits.register_object_checked(
-                            key,
-                            spec,
-                            || task.world.domain.poll_flags().is_empty() && reply.is_pending(),
-                            || false,
-                        ) {
-                            RegisteredPark::Parked { slot, .. } => {
-                                self.parked.push(ParkedDebugTask {
-                                    task,
-                                    key,
-                                    slot: Some(slot),
-                                    deadline: None,
-                                    kind: DebugParkKind::Reexec,
-                                    blocked: None,
-                                    interruptible: false,
-                                });
-                            }
-                            RegisteredPark::Paused => self.paused.push(task),
-                            RegisteredPark::Immediate(_)
-                            | RegisteredPark::Interrupted
-                            | RegisteredPark::Revoked => {
-                                if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
-                                    task.world.record_fault_addr(addr);
-                                    return self.handle_task_finished(
-                                        task,
-                                        ContextExit::Trapped(Trap::MemoryFault),
-                                        root_id,
-                                    );
-                                }
-                                self.runnable.push_back(task);
-                            }
-                        }
-                    }
-                }
-                self.maybe_checkpoint();
-                DebugStop::Step
-            }
-
-            Step::TierUp { func, args, .. } => {
-                let img = task.world.image();
-                let res = task.exec.decline_tierup(
-                    img.code(),
-                    func,
-                    &args,
-                    temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                );
-                drop(img);
-                match res {
-                    Ok(()) => {
-                        self.runnable.push_back(task);
-                        DebugStop::Step
-                    }
-                    Err(t) => self.handle_task_finished(task, ContextExit::Trapped(t), root_id),
-                }
+            CarrierPause::TierUp { .. }
+            | CarrierPause::JitInvoke { .. }
+            | CarrierPause::ExecCommitted { .. } => {
+                unreachable!("allow_coop_yields is false in RuntimeDebugSession")
             }
         }
     }
 
-    fn poll_value_watches(&mut self, task: &DebugTask) -> Option<(u32, i64)> {
+    fn poll_value_watches(&mut self, entry: &CoopEntry) -> Option<(u32, i64)> {
         if self.value_watches.is_empty() {
             return None;
         }
-        let img = task.world.image();
+        let img = entry.world.image();
         let code = img.code();
         for w in &mut self.value_watches {
-            if let Some(new_val) = poll_value_watch(code, &task.exec, w) {
+            if let Some(new_val) = poll_value_watch(code, &entry.task.exec, w) {
                 return Some((w.id, new_val.i64()));
             }
         }
@@ -3978,40 +2733,331 @@ impl RuntimeDebugSession {
 
     fn handle_task_finished(
         &mut self,
-        mut task: DebugTask,
+        mut entry: CoopEntry,
         exit: ContextExit,
         root_id: DomainId,
     ) -> DebugStop {
-        task.world.refund_fuel(&mut task.fuel);
-        let exit = task.world.domain.terminal_exit().unwrap_or(exit);
-        if let Some(slot) = task.thread_slot {
-            let waker = task.ctx.0 as usize;
+        entry.world.refund_fuel(&mut entry.fuel);
+        let exit = entry.world.domain.terminal_exit().unwrap_or(exit);
+        if let Some(slot) = entry.task.thread_slot {
+            let waker = entry.task.ctx.0 as usize;
             let turn = self.turn.saturating_sub(1);
-            task.world.finish_thread(task.ctx, slot, exit);
+            entry.world.finish_thread(entry.task.ctx, slot, exit);
             let woken_joiners: Vec<usize> = self
                 .parked
                 .iter()
                 .filter(|p| {
-                    matches!(p.blocked, Some(BlockedOn::Join(_)))
-                        && p.slot.as_ref().is_some_and(|s| s.poll().is_some())
+                    matches!(
+                        self.park_meta
+                            .get(&(p.entry.world.domain.id, p.entry.task.ctx))
+                            .and_then(|m| m.blocked),
+                        Some(BlockedOn::Join(_))
+                    ) && p.slot.poll().is_some()
                 })
-                .map(|p| p.task.ctx.0 as usize)
+                .map(|p| p.entry.task.ctx.0 as usize)
                 .collect();
             for wakee in woken_joiners {
                 self.emit_sched(SchedTraceEvent::WakeJoin { turn, waker, wakee });
             }
             DebugStop::Step
         } else {
-            task.world.finish_domain(exit.clone());
-            if task.world.domain.id == root_id {
+            entry.world.finish_domain(exit.clone());
+            if entry.world.domain.id == root_id {
                 self.root_world.runtime.shutdown_all_domains();
                 self.exited = Some(exit.clone());
-                self.finished_root = Some(task);
+                self.finished_root = Some(entry);
                 DebugStop::Exited(exit)
             } else {
                 DebugStop::Step
             }
         }
+    }
+}
+
+fn emit_sched_event(
+    trace: &mut Option<Vec<SchedTraceEvent>>,
+    sink: &mut Option<SchedSinkFn>,
+    ev: SchedTraceEvent,
+) {
+    if let Some(t) = trace {
+        t.push(ev);
+    }
+    if let Some(s) = sink {
+        s(&ev);
+    }
+}
+
+/// Debugger observer for [`drain_coop_queues`] (`#3320`, `INVARIANTS.md` #15).
+struct DebugQueueObserver<'a> {
+    cur_turn: u64,
+    replaying: bool,
+    forward_only: bool,
+    cap_tape: &'a mut CapTape,
+    park_meta: &'a mut HashMap<(DomainId, ContextId), ParkMeta>,
+    sched_trace: &'a mut Option<Vec<SchedTraceEvent>>,
+    sched_sink: &'a mut Option<SchedSinkFn>,
+    spawned_worlds: &'a mut Vec<Arc<DomainWorld>>,
+}
+
+impl CoopQueueObserver for DebugQueueObserver<'_> {
+    const CHECK_RUNNABLE_PAUSED: bool = true;
+
+    fn on_domain_spawned(&mut self, world: &Arc<DomainWorld>) {
+        self.spawned_worlds.push(Arc::clone(world));
+    }
+
+    fn on_wake_timeout(&mut self, _dom: DomainId, ctx: ContextId) {
+        emit_sched_event(
+            self.sched_trace,
+            self.sched_sink,
+            SchedTraceEvent::WakeTimeout {
+                turn: self.cur_turn,
+                task: ctx.0 as usize,
+            },
+        );
+    }
+
+    fn on_unparked(&mut self, dom: DomainId, ctx: ContextId, kind: &ParkKind, reason: WakeReason) {
+        let meta = self.park_meta.remove(&(dom, ctx));
+        if matches!(kind, ParkKind::CapCall)
+            && !matches!(reason, WakeReason::Paused)
+            && !self.replaying
+            && !self.forward_only
+        {
+            if let Some(park_turn) = meta.and_then(|m| m.replay_park_turn) {
+                self.cap_tape
+                    .record_park_wake(park_turn, dom, ctx, self.cur_turn);
+            }
+        }
+    }
+}
+
+/// Debugger observer for [`step_carrier_once_with_observer`] (`#3320`, `INVARIANTS.md` #15).
+struct DebugStepObserver<'a> {
+    cur_turn: u64,
+    task_idx: usize,
+    depth_before: usize,
+    replaying: bool,
+    forward_only: bool,
+    cap_tape: &'a mut CapTape,
+    journal: &'a mut UndoJournal,
+    sched_trace: &'a mut Option<Vec<SchedTraceEvent>>,
+    sched_sink: &'a mut Option<SchedSinkFn>,
+    parked: &'a [ParkedCoop],
+    saw_mem_fault: bool,
+    value_op_done: bool,
+    fuel_refilled: bool,
+    cur_cap_reexec: bool,
+    replay_park_wake: Option<u64>,
+    park_meta: ParkMeta,
+    park_interruptible_set: bool,
+}
+
+impl StepObserver for DebugStepObserver<'_> {
+    const SINGLE_STEP: bool = true;
+
+    fn on_post_bc_step(&mut self, task: &CarrierTask, is_mem_fault: bool) {
+        if is_mem_fault {
+            self.saw_mem_fault = true;
+        }
+        let depth_after = task.exec.frame_depth();
+        if depth_after > self.depth_before {
+            if let Some(func) = task.exec.top_func() {
+                emit_sched_event(
+                    self.sched_trace,
+                    self.sched_sink,
+                    SchedTraceEvent::Call {
+                        turn: self.cur_turn,
+                        task: self.task_idx,
+                        module: 0,
+                        func,
+                    },
+                );
+            }
+        } else if depth_after < self.depth_before && depth_after > 0 {
+            emit_sched_event(
+                self.sched_trace,
+                self.sched_sink,
+                SchedTraceEvent::Return {
+                    turn: self.cur_turn,
+                    task: self.task_idx,
+                },
+            );
+        }
+    }
+
+    fn on_value_op_done(&mut self) {
+        self.value_op_done = true;
+    }
+
+    fn on_fuel_refilled(&mut self) {
+        self.fuel_refilled = true;
+    }
+
+    fn on_futex_notify(
+        &mut self,
+        _world: &Arc<DomainWorld>,
+        key: WaitKey,
+        _count: u32,
+        woken: u32,
+    ) {
+        let wakees: Vec<usize> = self
+            .parked
+            .iter()
+            .filter(|p| p.key == key && p.slot.poll().is_some())
+            .take(woken as usize)
+            .map(|p| p.entry.task.ctx.0 as usize)
+            .collect();
+        for wakee in wakees {
+            emit_sched_event(
+                self.sched_trace,
+                self.sched_sink,
+                SchedTraceEvent::WakeNotify {
+                    turn: self.cur_turn,
+                    waker: self.task_idx,
+                    wakee,
+                },
+            );
+        }
+    }
+
+    fn on_park_wait(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, addr: u64) {
+        self.park_meta.blocked = Some(BlockedOn::Futex(addr));
+        self.park_meta.interruptible = true;
+        self.park_interruptible_set = true;
+        emit_sched_event(
+            self.sched_trace,
+            self.sched_sink,
+            SchedTraceEvent::ParkWait {
+                turn: self.cur_turn,
+                task: self.task_idx,
+                key: addr,
+            },
+        );
+    }
+
+    fn on_park_cap_futex(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, key: WaitKey) {
+        let key_off = match key {
+            WaitKey::Futex { offset, .. } => offset,
+            WaitKey::Object(id) => id.0,
+        };
+        self.park_meta.blocked = Some(BlockedOn::Futex(key_off));
+        self.park_meta.interruptible = true;
+        self.park_interruptible_set = true;
+    }
+
+    fn before_thread_join(&mut self, world: &Arc<DomainWorld>, handle: i32) -> usize {
+        world
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ctx_of(handle)
+            .map_or(handle as usize, |c| c.0 as usize)
+    }
+
+    fn on_join(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, child_ctx: usize) {
+        emit_sched_event(
+            self.sched_trace,
+            self.sched_sink,
+            SchedTraceEvent::Join {
+                turn: self.cur_turn,
+                task: self.task_idx,
+                child: child_ctx,
+            },
+        );
+    }
+
+    fn on_park_join(&mut self, _world: &Arc<DomainWorld>, _ctx: ContextId, child_ctx: usize) {
+        self.park_meta.blocked = Some(BlockedOn::Join(child_ctx as u64));
+        self.park_meta.interruptible = false;
+        self.park_interruptible_set = true;
+        emit_sched_event(
+            self.sched_trace,
+            self.sched_sink,
+            SchedTraceEvent::ParkJoin {
+                turn: self.cur_turn,
+                task: self.task_idx,
+                child: child_ctx,
+            },
+        );
+    }
+
+    fn on_cap_pre(
+        &mut self,
+        world: &Arc<DomainWorld>,
+        task: &mut CarrierTask,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+    ) -> CapPreAction {
+        let (reexec, inv_journal) = classify_cap_for_replay(world, handle, type_id, op);
+        self.cur_cap_reexec = reexec;
+        if inv_journal {
+            self.journal.clear(self.cur_turn.saturating_add(1));
+        }
+        if self.replaying && !reexec {
+            if let Some(vals) = self
+                .cap_tape
+                .lookup(self.cur_turn, world.domain.id, task.ctx)
+            {
+                return CapPreAction::Replayed(vals.to_vec());
+            }
+            if let Some(wake_turn) =
+                self.cap_tape
+                    .lookup_park_wake(self.cur_turn, world.domain.id, task.ctx)
+            {
+                return CapPreAction::ReplayPark { wake_turn };
+            }
+        }
+        CapPreAction::Continue
+    }
+
+    fn on_cap_ready(
+        &mut self,
+        world: &Arc<DomainWorld>,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        results: &[i64],
+    ) {
+        if !self.replaying && !self.forward_only {
+            self.cap_tape.record(CapTapeRecord {
+                turn: self.cur_turn,
+                domain: world.domain.id,
+                ctx,
+                handle,
+                type_id,
+                op,
+                results: results.to_vec(),
+            });
+        }
+    }
+
+    fn on_cap_parked(
+        &mut self,
+        world: &Arc<DomainWorld>,
+        ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        interruptible: bool,
+    ) {
+        self.park_meta.interruptible = interruptible;
+        self.park_interruptible_set = true;
+        if !self.cur_cap_reexec && !self.replaying && !self.forward_only {
+            self.cap_tape
+                .record_park(self.cur_turn, world.domain.id, ctx);
+            self.park_meta.replay_park_turn = Some(self.cur_turn);
+        }
+    }
+
+    fn on_journal_invalidate(&mut self) {
+        self.journal.clear(self.cur_turn.saturating_add(1));
+    }
+
+    fn on_replay_park(&mut self, wake_turn: u64) {
+        self.replay_park_wake = Some(wake_turn);
     }
 }
 
