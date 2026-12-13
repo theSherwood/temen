@@ -1779,6 +1779,235 @@ impl ExecState {
         }
     }
 
+    /// Write packed raw-slot results (`1` `i64` per scalar, `2` little-endian `i64`s per `v128`)
+    /// into the waiting register(s) according to `result_types` (`#3346`).
+    #[cold]
+    #[inline(never)]
+    pub fn deliver_typed_results(&mut self, result_types: &[ValType], raw_slots: &[i64]) {
+        let s = &mut *self.0;
+        if let Some(p) = s.pending.take() {
+            let count = p.count as usize;
+            let dst = p.base_reg + p.dst_reg as usize;
+            unpack_typed_slots(result_types, raw_slots, &mut s.regs[dst..dst + count]);
+        }
+    }
+
+    /// If the top frame is a base-module frame with no pending op, active `setjmp`, async upcall,
+    /// or fiber stack, and is either at `(block, 0)` or poised at a back-edge `Br`/`BrIf` whose
+    /// taken target is `(header_block, 0)`, return `Some((func, header_block))` without mutating
+    /// `self` (`#3346`).
+    #[cold]
+    #[inline(never)]
+    pub fn peek_osr_header(&self, base_code: &Code) -> Option<(u32, u32)> {
+        let s = &*self.0;
+        if s.is_fiber || s.pending.is_some() || !s.setjmps.is_empty() || !s.upcall_frames.is_empty()
+        {
+            return None;
+        }
+        let fr = s.frames.last()?;
+        if fr.unit_id != 0 {
+            return None;
+        }
+        let cf = base_code.funcs.get(fr.func as usize)?;
+        let &(block, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
+        if inst == 0 {
+            return Some((fr.func, block));
+        }
+        let edge_idx = match *cf.ops.get(fr.pc as usize)? {
+            BcOp::Br { edge } => edge,
+            BcOp::BrIf {
+                cond,
+                then_edge,
+                else_edge,
+            } => {
+                if s.regs[fr.base_reg + cond as usize].i32() != 0 {
+                    then_edge
+                } else {
+                    else_edge
+                }
+            }
+            _ => return None,
+        };
+        let edge = cf.edges.get(edge_idx as usize)?;
+        if !edge.is_back_edge {
+            return None;
+        }
+        let &(target_block, target_inst) = cf.pc_to_ir.get(edge.target_pc as usize)?;
+        (target_inst == 0).then_some((fr.func, target_block))
+    }
+
+    /// Commit a back-edge `Br`/`BrIf` transition into `(header_block, 0)` right before entering
+    /// compiled OSR code (`#3346`). Returns `Ok(already_at_header)`:
+    /// - `true`: `self` was already at `(header_block, 0)` (caller should credit +1 fuel to match
+    ///   `F_osr`'s entry safepoint),
+    /// - `false`: `self` just stepped across the uncharged back-edge `Br`/`BrIf` into
+    ///   `(header_block, 0)` (`F_osr`'s entry safepoint charges that exact back-edge).
+    #[cold]
+    #[inline(never)]
+    pub fn commit_osr_header(&mut self, base_code: &Code) -> Option<bool> {
+        let s = &mut *self.0;
+        let fr = s.frames.last_mut()?;
+        if fr.unit_id != 0 {
+            return None;
+        }
+        let cf = base_code.funcs.get(fr.func as usize)?;
+        let &(_, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
+        if inst == 0 {
+            return Some(true);
+        }
+        let base = fr.base_reg;
+        let edge_idx = match *cf.ops.get(fr.pc as usize)? {
+            BcOp::Br { edge } => edge,
+            BcOp::BrIf {
+                cond,
+                then_edge,
+                else_edge,
+            } => {
+                if s.regs[base + cond as usize].i32() != 0 {
+                    then_edge
+                } else {
+                    else_edge
+                }
+            }
+            _ => return None,
+        };
+        let edge = cf.edges.get(edge_idx as usize)?;
+        if !edge.is_back_edge {
+            return None;
+        }
+        let ms = edge.moves_start as usize;
+        let ml = edge.moves_len as usize;
+        let slice = &cf.moves[ms..ms + ml];
+        if edge.aliasing {
+            let tmp: Vec<Reg> = slice
+                .iter()
+                .map(|mv| s.regs[base + mv.src as usize])
+                .collect();
+            for (mv, val) in slice.iter().zip(tmp) {
+                s.regs[base + mv.dst as usize] = val;
+            }
+        } else {
+            for mv in slice {
+                s.regs[base + mv.dst as usize] = s.regs[base + mv.src as usize];
+            }
+        }
+        fr.pc = edge.target_pc;
+        Some(false)
+    }
+
+    /// Read the requested `(reg_idx, ty)` values from the top frame and pack them into raw `i64`
+    /// slots (`1` slot per scalar, `2` little-endian `i64`s per `v128`) for OSR entry (`#3346`).
+    #[cold]
+    #[inline(never)]
+    pub fn pack_top_frame_regs(&self, regs: &[(u32, ValType)]) -> Option<Vec<i64>> {
+        let s = &*self.0;
+        let fr = s.frames.last()?;
+        let mut out = Vec::with_capacity(regs.len());
+        for &(ridx, ty) in regs {
+            if ridx >= fr.num_regs {
+                return None;
+            }
+            let reg = *s.regs.get(fr.base_reg + ridx as usize)?;
+            if ty == ValType::V128 {
+                let bytes = reg.v128();
+                out.push(i64::from_le_bytes(bytes[0..8].try_into().ok()?));
+                out.push(i64::from_le_bytes(bytes[8..16].try_into().ok()?));
+            } else {
+                out.push(reg.i64());
+            }
+        }
+        Some(out)
+    }
+
+    /// Complete the top frame after a native OSR loop finishes via `Return`, either finishing the
+    /// whole context (`Some(ContextExit::Returned(..))`) or delivering typed results into the
+    /// caller frame (`None`) (`#3346`).
+    #[cold]
+    #[inline(never)]
+    pub fn finish_top_frame_osr(
+        &mut self,
+        result_types: &[ValType],
+        raw_slots: &[i64],
+    ) -> Option<ContextExit> {
+        let s = &mut *self.0;
+        let fr = s.frames.pop()?;
+        s.truncate_frame_units(s.frames.len());
+        if s.frames.is_empty() {
+            return Some(ContextExit::Returned(raw_slots.to_vec()));
+        }
+        let count = result_types.len();
+        if fr.ret_dst != usize::MAX && count > 0 {
+            unpack_typed_slots(
+                result_types,
+                raw_slots,
+                &mut s.regs[fr.ret_dst..fr.ret_dst + count],
+            );
+        }
+        None
+    }
+
+    /// Update the top frame's PC and live SSA registers in place from a remapped OSR `TRAP_FREEZE`
+    /// capture so a subsequent `capture_frames` produces a canonical multi-frame snapshot
+    /// (`#3346`). Registers in `zero_regs` (defined inside the OSR region) are cleared first to
+    /// honour sparse zero-elision; outer-block registers stay intact.
+    #[cold]
+    #[inline(never)]
+    pub fn update_top_frame_from_osr_freeze(
+        &mut self,
+        base_code: &Code,
+        orig_block: u32,
+        orig_inst: u32,
+        zero_regs: &[u32],
+        mapped_values: &[(u32, FrameVal)],
+    ) -> Result<(), &'static str> {
+        let s = &mut *self.0;
+        let fr = s
+            .frames
+            .last_mut()
+            .ok_or("no active frame for OSR freeze")?;
+        if fr.unit_id != 0 {
+            return Err("OSR freeze top frame must be base module");
+        }
+        let cf = base_code
+            .funcs
+            .get(fr.func as usize)
+            .ok_or("OSR freeze func out of range")?;
+        let reg_types = base_code
+            .func_reg_types
+            .get(fr.func as usize)
+            .ok_or("OSR freeze reg_types out of range")?;
+        let op_pc = cf
+            .pc_to_ir
+            .iter()
+            .position(|&loc| loc == (orig_block, orig_inst))
+            .ok_or("OSR freeze (block, inst) not found")? as u32;
+        fr.pc = op_pc;
+        let dst = s
+            .regs
+            .get_mut(fr.base_reg..fr.base_reg + fr.num_regs as usize)
+            .ok_or("OSR freeze register window out of range")?;
+        for &ridx in zero_regs {
+            if let Some(slot) = dst.get_mut(ridx as usize) {
+                *slot = Reg::default();
+            }
+        }
+        for &(reg_idx, val) in mapped_values {
+            let &expected_ty = reg_types
+                .get(reg_idx as usize)
+                .ok_or("OSR freeze register index out of range")?;
+            let reg = match (expected_ty, val) {
+                (ValType::I32 | ValType::Cap, FrameVal::I32(x)) => Reg::from_i32(x),
+                (ValType::I64 | ValType::Ref, FrameVal::I64(x)) => Reg::from_i64(x),
+                (ValType::F32, FrameVal::F32(bits)) => Reg::from_f32_bits(bits),
+                (ValType::F64, FrameVal::F64(bits)) => Reg::from_f64_bits(bits),
+                (ValType::V128, FrameVal::V128(bytes)) => Reg::from_v128(bytes),
+                _ => return Err("OSR freeze register ValType mismatch"),
+            };
+            dst[reg_idx as usize] = reg;
+        }
+        Ok(())
+    }
+
     /// Convenience helper for delivering a single `i32` result (e.g. `memory.wait` status).
     #[inline]
     pub fn deliver_i32(&mut self, val: i32) {
@@ -2270,6 +2499,56 @@ fn decode_typed_regs(
         dst[reg_idx as usize] = reg;
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_typed_slots(result_types: &[ValType], raw_slots: &[i64], dst: &mut [Reg]) {
+    let mut slot_i = 0usize;
+    for (i, reg_out) in dst.iter_mut().enumerate() {
+        let ty = result_types.get(i).copied().unwrap_or(ValType::I64);
+        if ty == ValType::V128 {
+            if let (Some(&lo), Some(&hi)) = (raw_slots.get(slot_i), raw_slots.get(slot_i + 1)) {
+                let mut bytes = [0u8; 16];
+                bytes[0..8].copy_from_slice(&lo.to_le_bytes());
+                bytes[8..16].copy_from_slice(&hi.to_le_bytes());
+                *reg_out = Reg::from_v128(bytes);
+            } else {
+                *reg_out = Reg::default();
+            }
+            slot_i += 2;
+        } else {
+            *reg_out = raw_slots
+                .get(slot_i)
+                .copied()
+                .map_or(Reg::default(), Reg::from_i64);
+            slot_i += 1;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pack_tierup_args(
+    callee_reg_types: &[ValType],
+    regs: &[Reg],
+    base: usize,
+    arg_regs: &[u32],
+    a_start: usize,
+    a_len: usize,
+) -> Box<[i64]> {
+    let mut args = Vec::with_capacity(a_len);
+    for i in 0..a_len {
+        let reg = regs[base + arg_regs[a_start + i] as usize];
+        if callee_reg_types.get(i).copied() == Some(ValType::V128) {
+            let bytes = reg.v128();
+            args.push(i64::from_le_bytes(bytes[0..8].try_into().unwrap()));
+            args.push(i64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+        } else {
+            args.push(reg.i64());
+        }
+    }
+    args.into_boxed_slice()
 }
 
 #[inline]
@@ -3863,11 +4142,19 @@ fn step_cold_op(
             if is_base_unlinked {
                 if let Some(ref tu) = state.tierup {
                     if tu.should_tierup(func) {
-                        let mut args = Vec::with_capacity(a_len);
-                        for i in 0..a_len {
-                            let src_reg = f.arg_regs[a_start + i] as usize;
-                            args.push(state.regs[base + src_reg].i64());
-                        }
+                        let callee_rt = code
+                            .func_reg_types
+                            .get(func as usize)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let args = pack_tierup_args(
+                            callee_rt,
+                            &state.regs,
+                            base,
+                            &f.arg_regs,
+                            a_start,
+                            a_len,
+                        );
                         state.pending = Some(PendingResult {
                             base_reg: base,
                             dst_reg: dst,
@@ -3877,7 +4164,7 @@ fn step_cold_op(
                         return Some(Step::TierUp {
                             module: tu.module,
                             func,
-                            args: args.into_boxed_slice(),
+                            args,
                         });
                     }
                 }
@@ -3939,11 +4226,19 @@ fn step_cold_op(
             if is_base_unlinked {
                 if let Some(ref tu) = state.tierup {
                     if tu.should_tierup(func) {
-                        let mut args = Vec::with_capacity(a_len);
-                        for i in 0..a_len {
-                            let src_reg = f.arg_regs[a_start + i] as usize;
-                            args.push(state.regs[base + src_reg].i64());
-                        }
+                        let callee_rt = code
+                            .func_reg_types
+                            .get(func as usize)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let args = pack_tierup_args(
+                            callee_rt,
+                            &state.regs,
+                            base,
+                            &f.arg_regs,
+                            a_start,
+                            a_len,
+                        );
                         state.pending = Some(PendingResult {
                             base_reg: base,
                             dst_reg: dst,
@@ -3953,7 +4248,7 @@ fn step_cold_op(
                         return Some(Step::TierUp {
                             module: tu.module,
                             func,
-                            args: args.into_boxed_slice(),
+                            args,
                         });
                     }
                 }

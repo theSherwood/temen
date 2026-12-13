@@ -38,6 +38,8 @@ use temen_kernel::{
 };
 use temen_verify::{verify_module, VerifyError};
 
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub use cranelift::{cranelift_osr_compiles, cranelift_v128_tierups};
 pub use debug::{
     AccessSinkFn, BlockedOn, CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, MemEvent,
     MemMapInfo, RewindEvent, RewindSinkFn, RuntimeDebugSession, SchedSinkFn, SchedTape,
