@@ -2541,6 +2541,11 @@ pub struct CompiledKernelModule {
     pub replayed_from_disk: bool,
     /// Total emitted machine-code bytes (guest functions + trampolines) owned by this module.
     pub code_bytes: usize,
+    /// Tight `[lo, hi)` virtual address span covering all finalized executable code (guest
+    /// functions, trampolines, and PIC cap thunks) in this module — bounded to actual emitted
+    /// code rather than the full 256 MiB arena reservation so conservative stack pinning
+    /// (`#3325`) cannot false-positive on unrelated 4 GiB-aligned stack words.
+    pub emitted_code_range: (usize, usize),
     /// Stage 4 PIC shared-library metadata (`Some` iff compiled via [`compile_kernel_library`]).
     pub pic_meta: Option<Box<KernelPicMeta>>,
 }
@@ -2557,9 +2562,9 @@ impl CompiledKernelModule {
         self.code_bytes
     }
 
-    /// Virtual address `[lo, hi)` range reserved for this compiled module's code arena.
+    /// Tight `[lo, hi)` virtual address span covering all finalized executable code in this module.
     pub fn code_range(&self) -> (usize, usize) {
-        self._jit.range()
+        self.emitted_code_range
     }
     /// Source-location ranges collected when compiled with `DebugInfo`.
     pub fn src_ranges(&self) -> &[crate::SrcRange] {
@@ -5956,12 +5961,13 @@ fn compile_kernel_unit_inner(
             .and_then(|f| uses_sret(&f.results).then_some(f.results.len() as u32))
     };
     let resolve_krt = |name: &str| kernel_thunk_sig(name, c_cc);
+    let mut defined_spans: Vec<(FuncId, usize)> = Vec::with_capacity(func_ids.len() * 2);
     let replayed = if let Some((dir, key)) = kept_slot {
         if let Some(emitted) = dir
             .load(&key)
             .filter(|code| code.fits_with(&func_ids, &resolve_krt))
         {
-            emitted
+            let ok = emitted
                 .replay_with(
                     &mut jit,
                     &func_ids,
@@ -5971,7 +5977,13 @@ fn compile_kernel_unit_inner(
                     &sret_for,
                 )
                 .map_err(map_jit_err)?
-                .is_some()
+                .is_some();
+            if ok {
+                for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
+                    defined_spans.push((fid, len));
+                }
+            }
+            ok
         } else {
             false
         }
@@ -6104,6 +6116,7 @@ fn compile_kernel_unit_inner(
                 sret_results: sret_for(idx),
             });
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
+            defined_spans.push((func_ids[idx], checked.bytes().len()));
             if let Some(ref mut emitted) = keep_code {
                 if !emitted.push(
                     &jit,
@@ -6291,6 +6304,7 @@ fn compile_kernel_unit_inner(
         for (wi, checked) in compiled_tramps.into_iter().enumerate() {
             let (_, tid) = tramp_work[wi];
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
+            defined_spans.push((tid, checked.bytes().len()));
             crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
         }
     }
@@ -6327,12 +6341,33 @@ fn compile_kernel_unit_inner(
             )
             .map_err(map_jit_err)?;
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
+            defined_spans.push((thunk_id, checked.bytes().len()));
             crate::validate::define_checked(&mut jit, thunk_id, &checked).map_err(map_jit_err)?;
         }
     }
 
     jit.finalize_definitions()
         .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+
+    let mut code_lo = usize::MAX;
+    let mut code_hi = 0usize;
+    for (fid, len) in defined_spans {
+        let start = jit.get_finalized_function(fid) as usize;
+        // `+ 1` so a return address immediately after a tail-end `call` still satisfies the
+        // strict `w < range_his[i]` bound in `temen_scan_stack_words`.
+        let end = start.saturating_add(len).saturating_add(1);
+        if start < code_lo {
+            code_lo = start;
+        }
+        if end > code_hi {
+            code_hi = end;
+        }
+    }
+    let emitted_code_range = if code_lo < code_hi {
+        (code_lo, code_hi)
+    } else {
+        jit.range()
+    };
 
     let (src_ranges, src_files, func_names, debug_types) = match m.debug_info.as_ref() {
         Some(di) => {
@@ -6503,6 +6538,7 @@ fn compile_kernel_unit_inner(
             source_module: pic_unit.is_none().then(|| Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
+            emitted_code_range,
             pic_meta,
         },
         replayed,
