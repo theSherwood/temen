@@ -2688,6 +2688,12 @@ pub struct KernelPicMeta {
     pub entry_results: Box<[temen_ir::ValType]>,
     /// Pre-scanned [`temen_ir::pic_flag`] summary bits (`#3273`).
     pub unit_flags: u8,
+    /// Canonical 32-byte `link_unit_digest` populated by `temen-runtime::compile_library_cranelift`
+    /// (`#3345`).
+    pub unit_digest: [u8; 32],
+    /// Canonical encoded `LinkUnit` IR bytes shared via `Arc<[u8]>` so `Jit.link_library` units
+    /// can materialize runnable `TAG_JIT` IR on freeze (`#3345`).
+    pub raw_unit_ir: std::sync::Arc<[u8]>,
 }
 
 // SAFETY: `call_sym_cap_thunks` point into immutable finalized JIT memory owned by the enclosing
@@ -5704,7 +5710,7 @@ pub fn compile_kernel_library(
         false,
         None,
         Some(unit),
-        false,
+        true,
     )?;
     crate::record_module_compile();
     Ok(compiled)
@@ -6775,6 +6781,8 @@ fn compile_kernel_unit_inner(
                 .map(|f| f.results.clone().into_boxed_slice())
                 .unwrap_or_default(),
             unit_flags: temen_ir::pic_unit_flags(m),
+            unit_digest: [0u8; 32],
+            raw_unit_ir: std::sync::Arc::from([]),
         })),
         _ => None,
     };
@@ -6803,7 +6811,7 @@ fn compile_kernel_unit_inner(
             var_locs,
             child_entry_ok,
             demand_paged,
-            source_module: pic_unit.is_none().then(|| Arc::new(m.clone())),
+            source_module: Some(Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
             emitted_code_range,
@@ -7519,7 +7527,7 @@ fn lower_func(
         b.def_var(mem_guard_var, page_v);
     }
 
-    let freeze = if freezable && pic.is_none() {
+    let freeze = if freezable {
         FreezeCtx::new(m, func_idx, f)
     } else {
         None
@@ -7942,8 +7950,21 @@ fn emit_freeze_stub(
     site: FreezeSite<'_>,
 ) {
     let vm = b.use_var(lctx.vmctx);
-    let unit_func = (u64::from(lctx.unit_id) << 32) | u64::from(fctx.func_idx);
-    let unit_func_v = b.ins().iconst(I64, unit_func as i64);
+    let unit_func_v = if let Some(got_var) = lctx.got_var {
+        let got = b.use_var(got_var);
+        let uid = b.ins().load(
+            I64,
+            MemFlags::trusted(),
+            got,
+            temen_ir::PicLayout::OFF_UNIT_ID,
+        );
+        let hi = b.ins().ishl_imm(uid, 32);
+        let lo = b.ins().iconst(I64, i64::from(fctx.func_idx));
+        b.ins().bor(hi, lo)
+    } else {
+        let unit_func = (u64::from(lctx.unit_id) << 32) | u64::from(fctx.func_idx);
+        b.ins().iconst(I64, unit_func as i64)
+    };
 
     let (block, inst, live): (u32, u32, std::collections::BTreeMap<u32, Value>) = match site {
         FreezeSite::Entry { params } => {

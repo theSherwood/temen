@@ -7115,7 +7115,8 @@ impl PicLayout {
     pub const OFF_DATA_TOP: i32 = 16;
     pub const OFF_REF_FUNC_BASE: i32 = 24;
     pub const OFF_TYPE_BASE: i32 = 32;
-    pub const HEADER_WORDS: usize = 5;
+    pub const OFF_UNIT_ID: i32 = 40;
+    pub const HEADER_WORDS: usize = 6;
     pub const HEADER_BYTES: usize = Self::HEADER_WORDS * 8;
 
     /// Build the canonical deterministic GOT layout for `m`.

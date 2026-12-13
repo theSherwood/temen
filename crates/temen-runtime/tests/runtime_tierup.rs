@@ -2494,3 +2494,97 @@ block 2 (vinst2: i32, vrec2: i64) {
         }
     }
 }
+
+#[test]
+fn coop_pump_freeze_preempts_infinite_loop_and_declines_tierup_3343() {
+    use temen_snapshot::runtime::decode_runtime_artifact;
+
+    // A module with an infinite call-free loop inside a callee function (`func 1`).
+    // Without `#3343`'s freeze/durability tier-up guards, a `CoopPump` with `TierUpConfig` would
+    // hand `func 1` (or the whole leaf) off to wasm-JIT where `PollFlags::FREEZE` cannot preempt
+    // mid-loop.
+    let src = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  r = call 1 ()
+  return r
+}
+}
+func () -> (i64) {
+block 0 () {
+  z = i64.const 0
+  br 1 (z)
+}
+block 1 (i: i64) {
+  one = i64.const 1
+  next = i64.add i one
+  br 1 (next)
+}
+}
+"#;
+    let m = parse(src);
+    let eng = compile_bytecode(&m).expect("compile_bytecode");
+
+    let make_tierup = || TierUpConfig {
+        root: ProgramEmit {
+            eligible: Arc::from([true, true]),
+            page_checked: false,
+            hot: Hotness {
+                per_call: 0,
+                window: 0,
+            },
+        },
+        root_fallback: None,
+        leaf: Some(Arc::new(|_| true)),
+        modules: None,
+    };
+
+    // Part A: Durable domain (`FreezeAuthority`) must never enter wasm-JIT (`TierUp`), so
+    // `pump_for` yields at backedges and `trigger_freeze()` preempts the infinite loop cleanly!
+    let mut dur_cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "freeze".into(),
+            kind: GrantKind::FreezeAuthority,
+        }],
+        ..RunConfig::default()
+    };
+    dur_cfg.limits.fuel = u64::MAX;
+    let mut dur_pump =
+        CoopPump::new_with_tierup(eng.clone(), 0, &[], dur_cfg, make_tierup()).expect("open");
+    match dur_pump.pump_for(32) {
+        PumpStep::Paused => {}
+        _ => panic!("durable CoopPump must pause on Bytecode without TierUp"),
+    }
+    dur_pump.domain_ctl().trigger_freeze();
+    match dur_pump.pump() {
+        PumpStep::Done(out) => {
+            let snap = out
+                .snapshot
+                .expect("durable CoopPump infinite loop must freeze cleanly");
+            let art = decode_runtime_artifact(&snap).expect("decode frozen snapshot");
+            assert!(art.has_frames());
+            assert_eq!(art.context_frames[0].frames.len(), 2);
+        }
+        _ => panic!("expected PumpStep::Done with snapshot after freeze"),
+    }
+
+    // Part B: Even on a non-`FreezeAuthority` domain with `leaf` + `root` tier-up armed, calling
+    // `domain_ctl().trigger_freeze()` before `pump()` must decline `pending_leaf` and `Step::TierUp`
+    // fail-closed and capture canonical `FrameSnap` immediately!
+    let mut host_cfg = RunConfig::default();
+    host_cfg.limits.fuel = u64::MAX;
+    let mut host_pump =
+        CoopPump::new_with_tierup(eng, 0, &[], host_cfg, make_tierup()).expect("open host");
+    host_pump.domain_ctl().trigger_freeze();
+    match host_pump.pump() {
+        PumpStep::Done(out) => {
+            let snap = out
+                .snapshot
+                .expect("host-triggered freeze must decline pending_leaf/TierUp and snapshot");
+            let art = decode_runtime_artifact(&snap).expect("decode host frozen snapshot");
+            assert!(art.has_frames());
+        }
+        _ => panic!("expected immediate freeze without TierUp"),
+    }
+}

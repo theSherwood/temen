@@ -2680,3 +2680,440 @@ block 0 () {
         "backend mismatch must refuse with SpawnRefusal::Module"
     );
 }
+
+#[test]
+fn pic_compiled_library_and_linked_program_durability_3345() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use temen_kernel::{CapOutcome, ContextId, DomainControl, DomainId, GuestMem};
+    use temen_runtime::{
+        compile_bytecode, module_digest, thaw, CapHandler, DurableHandleKind, GrantKind,
+        InitialGrant, JitDurableMode, JitGrantConfig, RuntimeSnapshotError,
+    };
+    use temen_snapshot::runtime::decode_runtime_artifact;
+
+    // A PIC library whose entry function reads its own relocated data (`data.self`), calls a
+    // host cap (where freeze triggers MID-LIBRARY-CALL!), and returns `arg + own_data + cap_res`.
+    let lib_src = r#"
+memory 16
+data 0 "\x2a\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "run_pic" 0
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  p = data.self 0
+  own = i64.load p
+  vh = i32.const 99
+  vc = call.cap 100 0 (i64) -> (i64) vh (x)
+  s1 = i64.add x own
+  s2 = i64.add s1 vc
+  return s2
+}
+}
+"#;
+    let alt_lib_src = r#"
+memory 16
+export 0 func "run_pic" 0
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  return x
+}
+}
+"#;
+    let prog_src = r#"
+memory 16
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  v = i64.const 7
+  return v
+}
+}
+func () -> (i64) {
+block 0 () {
+  v = i64.const 8
+  return v
+}
+}
+"#;
+    let alt_prog_src = r#"
+memory 16
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  v = i64.const 9
+  return v
+}
+}
+"#;
+
+    let sym1 = temen_encode::encode_symbol_table(&temen_ir::SymbolTable {
+        place: Some(20480),
+        ..Default::default()
+    });
+    let sym2 = temen_encode::encode_symbol_table(&temen_ir::SymbolTable {
+        place: Some(20544),
+        ..Default::default()
+    });
+
+    // Host module resolves `jit`, `mylib` (`CompiledLibrary`), and `myprog` (`LinkedProgram`),
+    // links `mylib` via `Jit.link_library`, invokes it (freezing MID-PIC-LIBRARY-CALL!), then
+    // AFTER THAW links `mylib` a second time using the persisted `CompiledLibrary` handle and
+    // queries `Code.min_window_bytes` on the persisted `LinkedProgram` handle!
+    let host_src = format!(
+        r#"
+memory 16
+data 32768 "jit"
+data 32784 "mylib"
+data 32800 "myprog"
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  pj = i64.const 32768
+  lj = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (pj, lj)
+  pl = i64.const 32784
+  ll = i64.const 5
+  vlib = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (pl, ll)
+  pp = i64.const 32800
+  lp = i64.const 6
+  vprog = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (pp, lp)
+
+  ; Link PIC library via `Jit.link_library` (type_id=9, op=7) with own-data placement at 4096.
+  sp1 = i64.const 36864
+  sl1 = i64.const {sym1_len}
+  vlib64 = i64.extend_i32_s vlib
+  vu1 = call.cap 9 7 (i64, i64, i64) -> (i64) vjit (vlib64, sp1, sl1)
+
+  ; Invoke linked PIC library: triggers freeze MID-CALL on first invocation!
+  arg1 = i64.const 10
+  r1 = call.cap 9 1 (i64, i64) -> (i64) vjit (vu1, arg1)
+
+  ; AFTER THAW: re-use persisted `vlib` handle to link a second instance (placed at 4160) and
+  ; invoke it, and query `Code.min_window_bytes` (type_id=8, op=0) on persisted `vprog` (65536).
+  sp2 = i64.const 36928
+  sl2 = i64.const {sym2_len}
+  vu2 = call.cap 9 7 (i64, i64, i64) -> (i64) vjit (vlib64, sp2, sl2)
+  arg2 = i64.const 20
+  r2 = call.cap 9 1 (i64, i64) -> (i64) vjit (vu2, arg2)
+  nf = call.cap 8 0 () -> (i64) vprog ()
+
+  s1 = i64.add r1 r2
+  s2 = i64.add s1 nf
+  return s2
+}}
+}}
+"#,
+        sym1_len = sym1.len(),
+        sym2_len = sym2.len(),
+    );
+
+    let lib_u = unit(lib_src);
+    let alt_lib_u = unit(alt_lib_src);
+    let prog_u = unit(prog_src);
+    let alt_prog_u = unit(alt_prog_src);
+    let mut host_m = parse_module(&host_src).expect("parse host_src");
+    host_m.data.push(temen_ir::Data {
+        offset: 36864,
+        bytes: sym1,
+        readonly: false,
+    });
+    host_m.data.push(temen_ir::Data {
+        offset: 36928,
+        bytes: sym2,
+        readonly: false,
+    });
+    temen_verify::verify_module(&host_m).expect("verify host_m");
+    let host_digest = module_digest(&host_m);
+
+    let lib_bc = compile_library_bytecode(&lib_u).expect("lib_bc");
+    let alt_lib_bc = compile_library_bytecode(&alt_lib_u).expect("alt_lib_bc");
+    let prog_bc = Arc::new(
+        link_libraries(&[compile_library_bytecode(&prog_u).unwrap()], Some("main")).unwrap(),
+    );
+    let alt_prog_bc = Arc::new(
+        link_libraries(
+            &[compile_library_bytecode(&alt_prog_u).unwrap()],
+            Some("main"),
+        )
+        .unwrap(),
+    );
+    let host_bc = compile_bytecode(&host_m).expect("host_bc");
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    let (lib_clif, prog_clif, host_clif) = {
+        let l = compile_library_cranelift(&lib_u).expect("lib_clif");
+        let p = Arc::new(
+            link_libraries(&[compile_library_cranelift(&prog_u).unwrap()], Some("main")).unwrap(),
+        );
+        let h = temen_runtime::compile_cranelift(&host_m).expect("host_clif");
+        assert_eq!(
+            lib_bc.digest(),
+            l.digest(),
+            "CompiledLibrary digest must be engine-independent"
+        );
+        assert_eq!(
+            prog_bc.digest(),
+            p.digest(),
+            "LinkedProgram digest must be engine-independent"
+        );
+        (l, p, h)
+    };
+
+    struct FreezeOnceCap {
+        ctl: Mutex<Option<DomainControl>>,
+        armed: AtomicBool,
+    }
+    impl FreezeOnceCap {
+        fn new(armed: bool) -> Arc<Self> {
+            Arc::new(Self {
+                ctl: Mutex::new(None),
+                armed: AtomicBool::new(armed),
+            })
+        }
+    }
+    impl CapHandler for FreezeOnceCap {
+        fn bind_control(&self, _domain: DomainId, ctl: DomainControl) {
+            *self.ctl.lock().unwrap() = Some(ctl);
+        }
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                    ctl.trigger_freeze();
+                }
+            }
+            CapOutcome::Ready(vec![args.first().copied().unwrap_or(0) + 100])
+        }
+    }
+
+    let make_cfg = |lib: Option<temen_runtime::CompiledLibrary>,
+                    prog: Option<Arc<temen_runtime::LinkedProgram>>,
+                    armed: bool,
+                    mode: RunMode| {
+        let mut grants = vec![
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(
+                    JitGrantConfig::new(8).with_durable_mode(JitDurableMode::Strict),
+                ),
+            },
+            InitialGrant {
+                name: "freeze".into(),
+                kind: GrantKind::FreezeAuthority,
+            },
+        ];
+        if let Some(l) = lib {
+            grants.push(InitialGrant {
+                name: "mylib".into(),
+                kind: GrantKind::CompiledLibrary(l),
+            });
+        }
+        if let Some(p) = prog {
+            grants.push(InitialGrant {
+                name: "myprog".into(),
+                kind: GrantKind::LinkedProgram(p),
+            });
+        }
+        RunConfig {
+            mode,
+            module_digest: Some(host_digest),
+            caps: FreezeOnceCap::new(armed),
+            initial_grants: grants,
+            ..RunConfig::default()
+        }
+    };
+
+    // Expected: r1 = 10 + 42 + 110 = 162, r2 = 20 + 42 + 120 = 182, nf = 2 => 346.
+    let oracle = temen_runtime::run(
+        host_bc.clone(),
+        0,
+        &[],
+        make_cfg(
+            Some(lib_bc.clone()),
+            Some(Arc::clone(&prog_bc)),
+            false,
+            RunMode::Cooperative,
+        ),
+    );
+    assert_eq!(oracle.exit, ContextExit::Returned(vec![360]));
+
+    // 1. Freeze MID-PIC-LIBRARY-CALL on Bytecode.
+    let frozen_bc = temen_runtime::run(
+        host_bc.clone(),
+        0,
+        &[],
+        make_cfg(
+            Some(lib_bc.clone()),
+            Some(Arc::clone(&prog_bc)),
+            true,
+            RunMode::Cooperative,
+        ),
+    );
+    let snap_bc = frozen_bc
+        .snapshot
+        .expect("Bytecode freeze with CompiledLibrary + LinkedProgram handles");
+    let art_bc = decode_runtime_artifact(&snap_bc).expect("decode snap_bc");
+    assert!(art_bc.has_frames());
+    assert!(art_bc.handles.iter().any(|h| matches!(
+        h.kind,
+        DurableHandleKind::CompiledLibrary { digest } if digest == lib_bc.digest()
+    )));
+    assert!(art_bc.handles.iter().any(|h| matches!(
+        h.kind,
+        DurableHandleKind::LinkedProgram { digest } if digest == prog_bc.digest()
+    )));
+
+    // 2. Fail-closed on thaw: missing or digest-mismatched CompiledLibrary / LinkedProgram MUST fail!
+    assert!(matches!(
+        thaw(
+            host_bc.clone(),
+            host_digest,
+            0,
+            &snap_bc,
+            make_cfg(
+                None,
+                Some(Arc::clone(&prog_bc)),
+                false,
+                RunMode::Cooperative
+            ),
+        ),
+        Err(RuntimeSnapshotError::DigestMismatch)
+    ));
+    assert!(matches!(
+        thaw(
+            host_bc.clone(),
+            host_digest,
+            0,
+            &snap_bc,
+            make_cfg(
+                Some(alt_lib_bc.clone()),
+                Some(Arc::clone(&prog_bc)),
+                false,
+                RunMode::Cooperative,
+            ),
+        ),
+        Err(RuntimeSnapshotError::DigestMismatch)
+    ));
+    assert!(matches!(
+        thaw(
+            host_bc.clone(),
+            host_digest,
+            0,
+            &snap_bc,
+            make_cfg(Some(lib_bc.clone()), None, false, RunMode::Cooperative),
+        ),
+        Err(RuntimeSnapshotError::DigestMismatch)
+    ));
+    assert!(matches!(
+        thaw(
+            host_bc.clone(),
+            host_digest,
+            0,
+            &snap_bc,
+            make_cfg(
+                Some(lib_bc.clone()),
+                Some(Arc::clone(&alt_prog_bc)),
+                false,
+                RunMode::Cooperative,
+            ),
+        ),
+        Err(RuntimeSnapshotError::DigestMismatch)
+    ));
+
+    // 3. Thaw Bytecode snapshot onto Bytecode -> exact 346!
+    let bc_to_bc = thaw(
+        host_bc.clone(),
+        host_digest,
+        0,
+        &snap_bc,
+        make_cfg(
+            Some(lib_bc.clone()),
+            Some(Arc::clone(&prog_bc)),
+            false,
+            RunMode::Cooperative,
+        ),
+    )
+    .expect("Bytecode -> Bytecode PIC thaw");
+    assert_eq!(bc_to_bc.exit, ContextExit::Returned(vec![360]));
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        // 4. Cross-engine thaw: Bytecode snapshot -> Cranelift!
+        let bc_to_clif = thaw(
+            host_clif.clone(),
+            host_digest,
+            0,
+            &snap_bc,
+            make_cfg(
+                Some(lib_clif.clone()),
+                Some(Arc::clone(&prog_clif)),
+                false,
+                RunMode::Parallel,
+            ),
+        )
+        .expect("Bytecode -> Cranelift PIC thaw");
+        assert_eq!(bc_to_clif.exit, ContextExit::Returned(vec![360]));
+
+        // 5. Freeze MID-PIC-LIBRARY-CALL on native Cranelift (reads dynamic `unit_id` from GOT)!
+        let frozen_clif = temen_runtime::run(
+            host_clif.clone(),
+            0,
+            &[],
+            make_cfg(
+                Some(lib_clif.clone()),
+                Some(Arc::clone(&prog_clif)),
+                true,
+                RunMode::Parallel,
+            ),
+        );
+        let snap_clif = frozen_clif.snapshot.unwrap_or_else(|| {
+            panic!(
+                "Cranelift mid-PIC-library freeze snapshot missing: exit={:?} bt={:?}",
+                frozen_clif.exit, frozen_clif.trap_backtrace
+            )
+        });
+        let art_clif = decode_runtime_artifact(&snap_clif).expect("decode snap_clif");
+        assert!(art_clif.has_frames());
+        assert!(
+            art_clif.context_frames[0]
+                .frames
+                .iter()
+                .any(|f| f.unit_id >= 1),
+            "Cranelift mid-PIC freeze must capture dynamic PIC unit_id >= 1 in FrameSnap"
+        );
+
+        // 6. Thaw Cranelift PIC snapshot onto BOTH Cranelift AND Bytecode!
+        let clif_to_clif = thaw(
+            host_clif,
+            host_digest,
+            0,
+            &snap_clif,
+            make_cfg(
+                Some(lib_clif),
+                Some(Arc::clone(&prog_clif)),
+                false,
+                RunMode::Parallel,
+            ),
+        )
+        .expect("Cranelift -> Cranelift PIC thaw");
+        assert_eq!(clif_to_clif.exit, ContextExit::Returned(vec![360]));
+
+        let clif_to_bc = thaw(
+            host_bc,
+            host_digest,
+            0,
+            &snap_clif,
+            make_cfg(Some(lib_bc), Some(prog_bc), false, RunMode::Cooperative),
+        )
+        .expect("Cranelift -> Bytecode PIC thaw");
+        assert_eq!(clif_to_bc.exit, ContextExit::Returned(vec![360]));
+    }
+}

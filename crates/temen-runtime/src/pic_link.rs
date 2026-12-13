@@ -166,13 +166,40 @@ impl CompiledLibrary {
     pub(crate) fn pic_view(&self) -> Option<PicLibView<'_>> {
         PicLibView::from_lib(0, self).ok()
     }
+
+    /// Canonical 32-byte [`link_unit_digest`] of the underlying [`LinkUnit`], identical across
+    /// Bytecode and Cranelift compilations (`#3345`).
+    pub fn digest(&self) -> [u8; 32] {
+        match self {
+            CompiledLibrary::Bytecode(c) => {
+                c.pic_meta.as_deref().map_or([0u8; 32], |p| p.unit_digest)
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => {
+                c.pic_meta.as_deref().map_or([0u8; 32], |p| p.unit_digest)
+            }
+        }
+    }
+
+    /// Canonical encoded object-dialect `LinkUnit` IR bytes shared across all domains (`#3345`).
+    pub(crate) fn raw_unit_ir(&self) -> &[u8] {
+        match self {
+            CompiledLibrary::Bytecode(c) => c.pic_meta.as_deref().map_or(&[], |p| &p.raw_unit_ir),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.pic_meta.as_deref().map_or(&[], |p| &p.raw_unit_ir),
+        }
+    }
 }
 
 /// Verify `unit` as an object-dialect link unit and compile it once to a PIC `Engine::Bytecode`
 /// [`CompiledLibrary`].
 pub fn compile_library_bytecode(unit: &LinkUnit) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
-    let code = temen_bytecode::compile_library(unit).map_err(BuildError::Compile)?;
+    let mut code = temen_bytecode::compile_library(unit).map_err(BuildError::Compile)?;
+    if let Some(ref mut pm) = code.pic_meta {
+        pm.unit_digest = link_unit_digest(unit);
+        pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));
+    }
     Ok(CompiledLibrary::Bytecode(Arc::new(code)))
 }
 
@@ -181,8 +208,12 @@ pub fn compile_library_bytecode(unit: &LinkUnit) -> Result<CompiledLibrary, Buil
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_library_cranelift(unit: &LinkUnit) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
-    let compiled =
+    let mut compiled =
         temen_jit::kernel_engine::compile_kernel_library(unit).map_err(BuildError::Cranelift)?;
+    if let Some(ref mut pm) = compiled.pic_meta {
+        pm.unit_digest = link_unit_digest(unit);
+        pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));
+    }
     Ok(CompiledLibrary::Cranelift(Arc::new(compiled)))
 }
 
@@ -411,9 +442,16 @@ pub struct LinkedProgram {
     dbases: Vec<u64>,
     tls_bases: Vec<u64>,
     entry_sp: u64,
+    program_digest: [u8; 32],
 }
 
 impl LinkedProgram {
+    /// Canonical 32-byte digest of this linked program (`entry_lib`, `entry_func`, and ordered
+    /// library `link_unit_digest`s), identical across Bytecode and Cranelift (`#3345`).
+    pub fn digest(&self) -> [u8; 32] {
+        self.program_digest
+    }
+
     /// Default entry `(lib_idx, func_idx)` resolved at link time.
     pub fn entry(&self) -> (usize, u32) {
         (self.entry_lib, self.entry_func)
@@ -971,6 +1009,7 @@ fn link_libraries_impl(
                 words[2] = entry_sp;
                 words[3] = u64::from(fbases[lib_idx]);
                 words[4] = u64::from(tbases[lib_idx]);
+                words[5] = lib_idx as u64;
                 for (i, (name, is_tls)) in v.layout.data_syms.iter().enumerate() {
                     words[v.layout.data_sym_word(i)] =
                         lookup_data_sym(name, *is_tls, &data_tab, &tls_tab)?;
@@ -1033,6 +1072,16 @@ fn link_libraries_impl(
             })
         });
 
+    let mut digest_buf = Vec::with_capacity(32 + views.len() * 32);
+    digest_buf.extend_from_slice(b"temen-pic-prog-v1");
+    digest_buf.extend_from_slice(&(entry_lib as u32).to_le_bytes());
+    digest_buf.extend_from_slice(&entry_func.to_le_bytes());
+    digest_buf.extend_from_slice(&(views.len() as u32).to_le_bytes());
+    for v in &views {
+        digest_buf.extend_from_slice(&v.lib.digest());
+    }
+    let program_digest = digest256(&digest_buf);
+
     Ok(LinkedProgram {
         backend,
         entry_lib,
@@ -1047,5 +1096,6 @@ fn link_libraries_impl(
         dbases,
         tls_bases,
         entry_sp,
+        program_digest,
     })
 }
