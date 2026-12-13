@@ -808,11 +808,9 @@ block 0 () {
         bytes: b"CHILD\n".to_vec(),
     });
 
-    // Parent declares a shadow arena (`[32768, 49152)`), keeping static data at `65536` and
-    // private scratch at `81920` cleanly outside the shadow arena!
     let mut parent = parse(
         r#"
-memory 17 shadow 32768 49152
+memory 17
 type 0 () -> (i64)
 type 1 (i64, i64, i64) -> (i64)
 type 2 (i64) -> ()
@@ -886,9 +884,7 @@ block 4 (vpid: i64) {
         readonly: true,
         bytes: b"PARENT\n".to_vec(),
     });
-    let durable_parent =
-        temen_durable::transform_module_assume_confined(&parent).expect("durable transform");
-    temen_verify::verify_module(&durable_parent).expect("verify durable parent");
+    temen_verify::verify_module(&parent).expect("verify parent");
 
     let posix = Posix::new_runtime(98304, 131072, Vec::new());
     posix.register_runtime_executable("/bin/child", compile_engine(&child_bin, true));
@@ -897,7 +893,7 @@ block 4 (vpid: i64) {
         ..RunConfig::default()
     };
     posix.configure_run(&mut cfg);
-    let out = run(compile_engine(&durable_parent, true), 0, &[], cfg);
+    let out = run(compile_engine(&parent, true), 0, &[], cfg);
     // 123 + (7 << 8) = 1915
     assert_eq!(out.exit, ContextExit::Returned(vec![1915]));
     assert_eq!(

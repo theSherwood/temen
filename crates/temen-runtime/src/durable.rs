@@ -1,19 +1,18 @@
-//! Uniform `temen-durable` freeze/thaw & `PageMap` snapshot/restore on `temen-runtime`
-//! (`#3203`, closing `#2804`, `#2628`, `#2533`).
+//! Uniform freeze/thaw & `PageMap` snapshot/restore on `temen-runtime`
+//! (`#3203`, `#3319`).
 //!
 //! Pure `#![forbid(unsafe_code)]`, wasm32-clean, zero `temen-interp` dependency.
 //! Operates uniformly over `&dyn GuestMem` so `Engine::Bytecode` (Cooperative & Parallel) and
 //! `Engine::Cranelift` produce and consume the exact same canonical `temen-snapshot`
-//! `FORMAT_VERSION = 56` artifact — including cross-engine freeze-on-Bytecode → thaw-on-Cranelift
+//! `FORMAT_VERSION = 61` artifact — including cross-engine freeze-on-Bytecode → thaw-on-Cranelift
 //! and vice versa.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use temen_encode::{digest256, encode_module};
-use temen_ir::durable_abi::{ShadowArena, REISSUE_IN_REGION_OFF, STATE_NORMAL, STATE_UNWINDING};
 use temen_ir::Module;
-use temen_kernel::{BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, SharedBacking, Trap};
+use temen_kernel::{BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, SharedBacking};
 use temen_snapshot::runtime::{
     decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesSnap,
     DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap, PageSnap, RegionSnap,
@@ -27,8 +26,8 @@ use crate::powerbox::CapKind;
 use crate::region::RuntimeSharedRegion;
 use crate::{Engine, RunConfig};
 
-/// Canonical 32-byte digest of a verified/instrumented [`Module`], bound into durable snapshot
-/// artifacts so thaw fails closed on any module mismatch.
+/// Canonical 32-byte digest of a verified [`Module`], bound into durable snapshot artifacts so
+/// thaw fails closed on any module mismatch.
 pub fn module_digest(m: &Module) -> [u8; 32] {
     digest256(&encode_module(m))
 }
@@ -45,192 +44,6 @@ pub struct BackedMapping {
     /// Byte offset inside the backing `SharedRegion`.
     pub region_offset: u64,
     pub writable: bool,
-}
-
-// ---- Uniform in-window shadow-arena helpers over `&dyn GuestMem` -------------------------------
-
-/// Initialize shadow context slot `slot` (`sp = frame_base(slot)`, `thaw_state = NORMAL`,
-/// `reissue = 0`).
-pub fn init_shadow_slot_mem(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    slot: usize,
-) -> Result<(), Trap> {
-    let base = shadow.region_base(slot);
-    let sp = shadow.frame_base(slot);
-    mem.write_bytes(base, &sp.to_le_bytes())?;
-    mem.write_bytes(shadow.thaw_state_off(slot), &STATE_NORMAL.to_le_bytes())?;
-    mem.write_bytes(base + REISSUE_IN_REGION_OFF, &0i32.to_le_bytes())?;
-    Ok(())
-}
-
-/// Initialize the root durable shadow arena header (slot 0 + global control words in ctx 0).
-pub fn init_durable_window_mem(mem: &dyn GuestMem, shadow: ShadowArena) -> Result<(), Trap> {
-    init_shadow_slot_mem(mem, shadow, 0)?;
-    if let Some(off) = shadow.freeze_word() {
-        mem.write_bytes(off, &STATE_NORMAL.to_le_bytes())?;
-    }
-    if let Some(off) = shadow.quiesce_flag() {
-        mem.write_bytes(off, &[0u8])?;
-    }
-    if let Some(off) = shadow.fiber_countdown() {
-        mem.write_bytes(off, &0i64.to_le_bytes())?;
-    }
-    if let Some(off) = shadow.backedge_countdown() {
-        mem.write_bytes(off, &0i64.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-/// Write the arena-wide freeze control word (`STATE_NORMAL` / `STATE_UNWINDING`).
-pub fn write_freeze_state(mem: &dyn GuestMem, shadow: ShadowArena, state: i32) -> Result<(), Trap> {
-    if let Some(off) = shadow.freeze_word() {
-        mem.write_bytes(off, &state.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-/// Read the arena-wide freeze control word (`STATE_NORMAL` if absent/unreadable).
-pub fn read_freeze_state(mem: &dyn GuestMem, shadow: ShadowArena) -> i32 {
-    let Some(off) = shadow.freeze_word() else {
-        return STATE_NORMAL;
-    };
-    let mut buf = [0u8; 4];
-    if mem.read_bytes(off, &mut buf).is_ok() {
-        i32::from_le_bytes(buf)
-    } else {
-        STATE_NORMAL
-    }
-}
-
-/// True if `world`'s durable shadow arena has the one-shot `quiesce_flag` armed (`!= 0`) under a
-/// host-authorized freeze (`#2940`).
-pub(crate) fn is_quiesce_armed(world: &DomainWorld) -> bool {
-    if !world.is_freeze_authorized() {
-        return false;
-    }
-    let Some(shadow) = world.domain.shadow_arena() else {
-        return false;
-    };
-    let Some(off) = shadow.quiesce_flag() else {
-        return false;
-    };
-    let Some(mem) = world.guest_mem_arc() else {
-        return false;
-    };
-    let mut b = [0u8; 1];
-    mem.read_bytes(off, &mut b).is_ok() && b[0] != 0
-}
-
-/// Write per-context thaw state (`STATE_NORMAL` / `STATE_REWINDING`) for shadow slot `slot`.
-pub fn write_thaw_state(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    slot: usize,
-    state: i32,
-) -> Result<(), Trap> {
-    mem.write_bytes(shadow.thaw_state_off(slot), &state.to_le_bytes())
-}
-
-/// Read per-context thaw state (`STATE_NORMAL` / `STATE_REWINDING`) for shadow slot `slot`.
-pub fn read_thaw_state(mem: &dyn GuestMem, shadow: ShadowArena, slot: usize) -> i32 {
-    let mut buf = [0u8; 4];
-    match mem.read_bytes(shadow.thaw_state_off(slot), &mut buf) {
-        Ok(()) => i32::from_le_bytes(buf),
-        Err(_) => temen_ir::durable_abi::STATE_NORMAL,
-    }
-}
-
-/// Mark per-context `REISSUE = 1` when a parked context wakes for freeze so thaw re-issues the
-/// abandoned wait (Invariant 7).
-pub fn write_reissue_flag(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    slot: usize,
-) -> Result<(), Trap> {
-    let off = shadow.region_base(slot) + REISSUE_IN_REGION_OFF;
-    mem.write_bytes(off, &1i32.to_le_bytes())
-}
-
-/// Read the current shadow stack pointer for slot `slot`.
-pub fn read_shadow_sp(mem: &dyn GuestMem, shadow: ShadowArena, slot: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    if mem.read_bytes(shadow.region_base(slot), &mut buf).is_ok() {
-        u64::from_le_bytes(buf)
-    } else {
-        shadow.frame_base(slot)
-    }
-}
-
-/// Write an `i64` reply directly into slot `slot`'s deepest leaf shadow frame (used by Cranelift
-/// durable `fork()` to deliver `child_pid` in parent and `0` in child).
-pub fn inject_leaf_reply_mem(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    slot: usize,
-    reply: i64,
-) -> Result<(), Trap> {
-    mem.write_bytes(shadow.leaf_reply(slot), &reply.to_le_bytes())
-}
-
-/// Arm a freeze after `count` loop back-edges in a durable window.
-pub fn arm_freeze_after_backedges_mem(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    count: i64,
-) -> Result<(), Trap> {
-    if let Some(off) = shadow.backedge_countdown() {
-        mem.write_bytes(off, &count.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-/// Arm a freeze after `count` fiber safepoints in a durable window.
-pub fn arm_freeze_after_mem(
-    mem: &dyn GuestMem,
-    shadow: ShadowArena,
-    count: i64,
-) -> Result<(), Trap> {
-    if let Some(off) = shadow.fiber_countdown() {
-        mem.write_bytes(off, &count.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-/// Tick the mid-run fiber-safepoint freeze countdown (`cont.resume` / `suspend`), mirroring
-/// `temen_interp::Mem::durable_tick_arm`. No-op unless the durable state word is `STATE_ARMED`.
-#[cold]
-#[inline(never)]
-pub(crate) fn tick_fiber_countdown(world: &DomainWorld) {
-    if !world.is_freeze_authorized() {
-        return;
-    }
-    let Some(shadow) = world.domain.shadow_arena() else {
-        return;
-    };
-    let (Some(state_off), Some(cd_off)) = (shadow.freeze_word(), shadow.fiber_countdown()) else {
-        return;
-    };
-    let Some(mem) = world.guest_mem_arc() else {
-        return;
-    };
-    let mut sbuf = [0u8; 4];
-    if mem.read_bytes(state_off, &mut sbuf).is_err() {
-        return;
-    }
-    if i32::from_le_bytes(sbuf) != temen_ir::durable_abi::STATE_ARMED {
-        return;
-    }
-    let mut cbuf = [0u8; 8];
-    if mem.read_bytes(cd_off, &mut cbuf).is_err() {
-        return;
-    }
-    let n = i64::from_le_bytes(cbuf);
-    let next = n - 1;
-    let _ = mem.write_bytes(cd_off, &next.to_le_bytes());
-    if next <= 0 {
-        let _ = world.trigger_window_freeze();
-    }
 }
 
 // ---- Uniform sparse `PageMap` snapshot & restore (`#2628`, `#3317`) ----------------------------
@@ -506,7 +319,6 @@ pub(crate) fn capture_domain_artifact(
     region_id_to_idx: &mut BTreeMap<u64, u32>,
     is_root: bool,
 ) -> RuntimeArtifact {
-    let shadow = world.domain.shadow_arena();
     collect_world_regions(world, cut_regions, region_id_to_idx);
     let (_, mut pipes) = world.snapshot_cut_resources();
     let mut pipe_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
@@ -628,14 +440,13 @@ pub(crate) fn capture_domain_artifact(
         }
     }
 
-    let (mapped_bytes, pages, reserved_log2, root_sp) = match world.guest_mem_arc() {
+    let (mapped_bytes, pages, reserved_log2) = match world.guest_mem_arc() {
         Some(mem) => {
             let (m, p) = snapshot_guest_mem(mem.as_ref(), &backed);
             let res_log2 = mem.reserved_size().trailing_zeros() as u8;
-            let sp = shadow.map_or(0, |sh| read_shadow_sp(mem.as_ref(), sh, 0));
-            (m, p, res_log2, sp)
+            (m, p, res_log2)
         }
-        None => (0, Vec::new(), 0, 0),
+        None => (0, Vec::new(), 0),
     };
     let budgets = if is_root {
         snapshot_budget_tree(&world.budgets)
@@ -657,8 +468,6 @@ pub(crate) fn capture_domain_artifact(
         module_digest: world.module_digest.unwrap_or([0u8; 32]),
         reserved_log2,
         mapped_bytes,
-        shadow,
-        root_sp,
         root_tls,
         attestation: world.domain.attestation().packed(),
         pages,
@@ -678,59 +487,9 @@ pub(crate) fn capture_domain_artifact(
     }
 }
 
-/// Encode a captured [`RuntimeArtifact`] into canonical `FORMAT_VERSION = 56` bytes.
+/// Encode a captured [`RuntimeArtifact`] into canonical `FORMAT_VERSION = 61` bytes.
 pub(crate) fn encode_captured(art: &RuntimeArtifact) -> Vec<u8> {
     encode_runtime_artifact(art)
-}
-
-/// True if `world` is durable AND a host-authorized freeze has transitioned its freeze control
-/// word to `STATE_UNWINDING` (`#2940`). Once triggered, the host latches the verdict so a guest
-/// store cannot flip it back to `STATE_NORMAL` mid-teardown.
-#[inline]
-pub(crate) fn is_window_unwinding(world: &DomainWorld) -> bool {
-    if !world.is_freeze_authorized() {
-        return false;
-    }
-    if world.is_freeze_triggered() {
-        return true;
-    }
-    let Some(shadow) = world.domain.shadow_arena() else {
-        return false;
-    };
-    let Some(mem) = world.guest_mem_arc() else {
-        return false;
-    };
-    if read_freeze_state(mem.as_ref(), shadow) == STATE_UNWINDING {
-        world.latch_freeze_triggered();
-        true
-    } else {
-        false
-    }
-}
-
-/// True if `world` is durable AND a host-authorized freeze is active (`STATE_UNWINDING` or
-/// `STATE_ARMED`, both of which defer `thread.spawn` until a join/freeze drain, `#1655`, `#2940`).
-#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-pub(crate) fn is_window_unwinding_or_armed(world: &DomainWorld) -> bool {
-    if !world.is_freeze_authorized() {
-        return false;
-    }
-    if world.is_freeze_triggered() {
-        return true;
-    }
-    let Some(shadow) = world.domain.shadow_arena() else {
-        return false;
-    };
-    let Some(mem) = world.guest_mem_arc() else {
-        return false;
-    };
-    let state = read_freeze_state(mem.as_ref(), shadow);
-    if state == STATE_UNWINDING {
-        world.latch_freeze_triggered();
-        true
-    } else {
-        state == temen_ir::durable_abi::STATE_ARMED
-    }
 }
 
 /// Cut-wide resource totals derived purely from an untrusted [`RuntimeArtifact`]'s contents,
@@ -883,13 +642,9 @@ fn check_thaw_engine_compat(
                 ));
             }
         }
-        return Ok(());
     }
-    if engine.shadow().is_none() {
-        return Err(RuntimeSnapshotError::Malformed(
-            "cannot thaw durable artifact onto non-durable engine",
-        ));
-    }
+    #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+    let _ = (engine, art);
     Ok(())
 }
 

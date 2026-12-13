@@ -69,10 +69,7 @@ fn tvalue_copy_module() -> Module {
     };
     Module {
         funcs: vec![entry],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         data: vec![],
         imports: vec![],
         exports: vec![],

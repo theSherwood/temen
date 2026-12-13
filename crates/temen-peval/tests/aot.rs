@@ -128,10 +128,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             results: vec![i64t()],
             blocks: vec![entry, header, halt, seti, addi, addin, muli],
         }],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard
             readonly: true,

@@ -762,7 +762,6 @@ name = "temen"
 version = "0.0.0"
 dependencies = [
  "libc",
- "temen-durable",
  "temen-encode",
  "temen-interp",
  "temen-ir",
@@ -817,18 +816,6 @@ dependencies = [
  "temen-kernel",
  "temen-runtime",
  "temen-text",
-]
-
-[[package]]
-name = "temen-durable"
-version = "0.0.0"
-dependencies = [
- "temen-ir",
- "temen-kernel",
- "temen-runtime",
- "temen-snapshot",
- "temen-text",
- "temen-verify",
 ]
 
 [[package]]
@@ -967,7 +954,6 @@ dependencies = [
 name = "temen-parity"
 version = "0.0.0"
 dependencies = [
- "temen-durable",
  "temen-encode",
  "temen-ir",
  "temen-jit",
@@ -998,7 +984,6 @@ dependencies = [
 name = "temen-posix"
 version = "0.0.0"
 dependencies = [
- "temen-durable",
  "temen-encode",
  "temen-ir",
  "temen-kernel",
@@ -1021,7 +1006,6 @@ version = "0.0.0"
 dependencies = [
  "cap-std",
  "libc",
- "temen-durable",
  "temen-encode",
  "temen-exec",
  "temen-fiber",
@@ -1047,7 +1031,6 @@ name = "temen-runtime"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
- "temen-durable",
  "temen-encode",
  "temen-interp",
  "temen-ir",

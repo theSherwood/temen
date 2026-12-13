@@ -172,7 +172,7 @@ fn loom_guest_fiber_exclusive_claim_on_migration() {
             BudgetId::ROOT,
             std::sync::Arc::new(NoopLifecycleHooks),
         );
-        let (ctx, handle) = domain.create_fiber(None);
+        let (ctx, handle) = domain.create_fiber();
         let key = WaitKey::Futex {
             space: MemSpaceId(1),
             offset: 256,

@@ -377,10 +377,7 @@ mod tests {
                     term: Terminator::Return(vec![4]),
                 }],
             }],
-            memory: Some(Memory {
-                size_log2: 16,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 16 }),
             data: vec![],
             imports: vec![],
             exports: vec![],

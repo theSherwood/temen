@@ -659,10 +659,6 @@ pub enum BcOp {
         op: VFloatUnOp,
         a: u32,
     },
-    /// Read the active context's durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
-    DurableShadowBase {
-        dst: u32,
-    },
     // ---- Stage 4 PIC shared-library ops (`#3192`, all <= 16 bytes — zero `BcOp` size growth) ----
     PicDataSelf {
         dst: u32,
@@ -762,10 +758,6 @@ pub struct Code {
     pub func_type_ids: Vec<TypeId>,
     pub fn_table_mask: u32,
     pub memory_size_log2: Option<u8>,
-    /// Declared durable shadow arena (`Memory.shadow`), if any.
-    pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
-    /// True if the module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
-    pub durable_instrumented: bool,
     /// Optional module debug info (`Module.debug_info`) for `IrPc` / `debug.var` inspection.
     pub debug_info: Option<std::sync::Arc<temen_ir::DebugInfo>>,
     pub initial_data: Vec<InitialData>,
@@ -773,8 +765,6 @@ pub struct Code {
     pub types: Vec<TypeEntry>,
     pub imports: Vec<Import>,
     pub impl_exports: Vec<ImplExport>,
-    /// Durable tainted function signatures populated by `temen-runtime` for durable modules.
-    pub tainted_sigs: Vec<FuncType>,
     /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
     pub child_entry_ok: bool,
     /// Original verified IR module for base modules (`ref_func_slots.is_none()`), matching
@@ -921,7 +911,6 @@ fn compile_module_inner(
         .first()
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = temen_ir::module_is_durable(m);
     let pic_meta = match (pic_unit, pic_index) {
         (Some(u), Some(pi)) => Some(Box::new(BcPicMeta {
             layout: pi.layout,
@@ -954,15 +943,12 @@ fn compile_module_inner(
         func_type_ids,
         fn_table_mask,
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
-        shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
-        durable_instrumented,
         debug_info: m.debug_info.clone().map(std::sync::Arc::new),
         initial_data,
         exports,
         types: m.types.clone(),
         imports: m.imports.clone(),
         impl_exports: m.impl_exports.clone(),
-        tainted_sigs: Vec::new(),
         child_entry_ok,
         source_module: (ref_func_slots.is_none() && pic_unit.is_none())
             .then(|| std::sync::Arc::new(m.clone())),
@@ -1953,20 +1939,9 @@ fn compile_func(
                         .ok_or(CompileError::Unsupported("ref.sym"))?;
                     BcOp::PicRefSym { dst, sym_idx }
                 }
-                Inst::DurableShadowBase => BcOp::DurableShadowBase { dst },
             };
             ops.push(bc);
             pc_to_ir.push((bi as u32, ii as u32));
-        }
-
-        if m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
-            && matches!(
-                &b.term,
-                Terminator::Br { .. } | Terminator::BrIf { .. } | Terminator::BrTable { .. }
-            )
-        {
-            ops.push(BcOp::DurableShadowBase { dst: u32::MAX });
-            pc_to_ir.push((bi as u32, b.insts.len() as u32));
         }
 
         let term = match &b.term {

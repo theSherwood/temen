@@ -17,7 +17,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use temen_ir::{cap_id, durable_abi, handles, FuncType, ValType};
+use temen_ir::{cap_id, handles, self_op, FuncType, ValType};
 use temen_kernel::{ContextExit, Limits};
 use temen_runtime::{
     compile_bytecode, compile_cranelift, run, CapHandler, CapRouter, Engine, GrantKind,
@@ -335,7 +335,7 @@ impl Prog {
         };
         // `svc.wait` sleeps as long as the guest asks: its arguments stay short, so a run ends
         // promptly.
-        let svc = type_id == temen_ir::CAP_SELF_TYPE_ID && op == durable_abi::SVC_WAIT_OP;
+        let svc = type_id == temen_ir::CAP_SELF_TYPE_ID && op == self_op::SVC_WAIT;
         let args: Vec<String> = params
             .iter()
             .map(|&wide| match svc {

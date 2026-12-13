@@ -19,7 +19,6 @@ mod thaw_fuzz;
 
 use std::sync::{Arc, Mutex};
 
-use temen_durable::transform_module_assume_confined;
 use temen_encode::wire;
 use temen_ir::{Data, Module};
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits};
@@ -40,10 +39,8 @@ use temen_snapshot::{FORMAT_VERSION, PAGE};
 fn parse_durable(src: &str) -> (Module, [u8; 32]) {
     let raw = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&raw).expect("verify");
-    let inst = transform_module_assume_confined(&raw).expect("transform");
-    temen_verify::verify_module(&inst).expect("verify transformed");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let digest = module_digest(&raw);
+    (raw, digest)
 }
 
 fn compile_for(m: &Module, cranelift: bool) -> Engine {
@@ -133,11 +130,6 @@ fn minimal_valid_wire_prefix() -> Vec<u8> {
     hdr.extend_from_slice(&[0x11; 32]); // module_digest
     hdr.push(18); // reserved_log2
     put_uleb(&mut hdr, 1 << 16); // mapped_bytes
-    hdr.push(1); // has_shadow
-    put_uleb(&mut hdr, 32768);
-    put_uleb(&mut hdr, 49152);
-    put_uleb(&mut hdr, 4096);
-    hdr.extend_from_slice(&32800u64.to_le_bytes()); // root_sp
     hdr.extend_from_slice(&0i64.to_le_bytes()); // root_tls
     hdr.extend_from_slice(&1i32.to_le_bytes()); // attestation
     put_section(&mut out, 0, &hdr);
@@ -147,7 +139,7 @@ fn minimal_valid_wire_prefix() -> Vec<u8> {
 fn base_fiber_module_and_snap() -> (Module, [u8; 32], RuntimeArtifact, Vec<u8>) {
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vf = ref.func 1
@@ -295,29 +287,20 @@ fn decoder_rejects_non_canonical_and_unbounded_3145() {
         ));
     }
 
-    // 7. Duplicate durable_slot, durable_slot == 0 on live fiber, duplicate handle, OOB backed
-    //    region, and page_idx overflow all fail closed.
+    // 7. Missing ContextFramesSnap for live fiber, duplicate handle, OOB backed region, and
+    //    page_idx overflow all fail closed.
     {
-        let mut dup_dslot = base_art.clone();
-        dup_dslot.fibers.push(FiberSnap {
+        let mut missing_frame = base_art.clone();
+        missing_frame.fibers.push(FiberSnap {
             slot: 9,
             gen: 0,
-            entry_func: dup_dslot.fibers[0].entry_func,
+            entry_func: missing_frame.fibers[0].entry_func,
             arg0: 0,
-            durable_slot: dup_dslot.fibers[0].durable_slot,
-            sp: dup_dslot.fibers[0].sp,
             tls: 0,
             consumed: false,
         });
         assert!(matches!(
-            decode_runtime_artifact(&encode_runtime_artifact(&dup_dslot)),
-            Err(RuntimeSnapshotError::Malformed(_))
-        ));
-
-        let mut zero_dslot = base_art.clone();
-        zero_dslot.fibers[0].durable_slot = 0;
-        assert!(matches!(
-            decode_runtime_artifact(&encode_runtime_artifact(&zero_dslot)),
+            decode_runtime_artifact(&encode_runtime_artifact(&missing_frame)),
             Err(RuntimeSnapshotError::Malformed(_))
         ));
 
@@ -451,15 +434,12 @@ fn budget_forged_used_and_multidim_ceilings_3149_3160_3159() {
     // 4. `#3160`: live thread count exceeding host `tasks` ceiling -> refused!
     {
         let mut art = base_art.clone();
-        let sh = art.shadow.unwrap();
         for i in 0..4u32 {
             art.threads.push(ThreadSnap {
                 ctx_id: ((1u32 << 10) | (i + 1)),
                 entry_func: 1,
                 arg: 0,
                 arg1: 0,
-                durable_slot: i + 2,
-                sp: sh.frame_base((i + 2) as usize),
                 tls: 0,
                 completed: None,
             });
@@ -497,7 +477,7 @@ fn budget_forged_used_and_multidim_ceilings_3149_3160_3159() {
 }
 
 #[test]
-fn sp_entry_and_in_window_validation_3034() {
+fn frame_entry_and_trust_validation_3034() {
     let (m, digest, base_art, _) = base_fiber_module_and_snap();
 
     for (label, mode, clif) in all_modes() {
@@ -522,15 +502,15 @@ fn sp_entry_and_in_window_validation_3034() {
             );
         };
 
-        // Missing shadow arena.
-        let mut no_sh = base_art.clone();
-        no_sh.shadow = None;
-        thaw_expect_malformed(&no_sh, "missing shadow");
+        // Missing canonical `TAG_FRAMES`.
+        let mut no_frames = base_art.clone();
+        no_frames.context_frames.clear();
+        thaw_expect_malformed(&no_frames, "missing TAG_FRAMES");
 
-        // Out-of-bounds `root_sp`.
-        let mut bad_root_sp = base_art.clone();
-        bad_root_sp.root_sp = 0xDEAD_BEEF;
-        thaw_expect_malformed(&bad_root_sp, "OOB root_sp");
+        // Tampered root frame `func` index out of bounds.
+        let mut bad_root_fn = base_art.clone();
+        bad_root_fn.context_frames[0].frames[0].func = 99;
+        thaw_expect_malformed(&bad_root_fn, "OOB root frame func");
 
         // Invalid fiber `entry_func` (func 0 has wrong sig `() -> (i64)`, func 99 is OOB).
         let mut bad_f_sig = base_art.clone();
@@ -543,12 +523,9 @@ fn sp_entry_and_in_window_validation_3034() {
 
         // Invalid `ServeHandlerSnap.func_idx`.
         let mut bad_srv = base_art.clone();
-        let sh = bad_srv.shadow.unwrap();
         bad_srv.serve_handlers.push(ServeHandlerSnap {
             ticket: 7,
             func_idx: 99,
-            durable_slot: 3,
-            sp: sh.frame_base(3),
             tls: 0,
         });
         thaw_expect_malformed(&bad_srv, "OOB serve_handler func_idx");
@@ -560,28 +537,15 @@ fn sp_entry_and_in_window_validation_3034() {
             entry_func: 99,
             arg: 0,
             arg1: 0,
-            durable_slot: 4,
-            sp: sh.frame_base(4),
             tls: 0,
             completed: None,
         });
         thaw_expect_malformed(&bad_thr, "OOB thread entry_func");
 
-        // Tampered in-window `sp` word at `shadow.region_base(0)` while header `root_sp` looks fine!
-        let mut bad_win_sp = base_art.clone();
-        let root_page = sh.region_base(0) / (PAGE as u64);
-        let root_off = (sh.region_base(0) % (PAGE as u64)) as usize;
-        let mut patched = false;
-        for p in &mut bad_win_sp.pages {
-            if p.page_idx == root_page {
-                if let PageSnapState::ReadWrite(Some(ref mut bytes)) = p.state {
-                    bytes[root_off..root_off + 8].copy_from_slice(&0xBAD0_0000u64.to_le_bytes());
-                    patched = true;
-                }
-            }
-        }
-        assert!(patched, "root shadow page must be present in snapshot");
-        thaw_expect_malformed(&bad_win_sp, "tampered in-window root shadow sp");
+        // Tampered root frame `block` index out of bounds.
+        let mut bad_blk = base_art.clone();
+        bad_blk.context_frames[0].frames[0].block = 999;
+        thaw_expect_malformed(&bad_blk, "OOB root frame block");
     }
     let _ = digest;
 }
@@ -610,7 +574,7 @@ block 0 (x: i64) {
     // returns `compile2_status` (should be -ENOSPC when host attenuates quota to 1!).
     let (mut dur_m, _) = parse_durable(&format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 func () -> (i64) {{
 block 0 () {{
   vh0 = i32.const 0
@@ -807,7 +771,7 @@ fn unresumed_thaw_seeded_fiber_refreeze_3114() {
     // uninterrupted answer `11 + 22 + 11 + 11 = 55` across EVERY engine!
     let (m, digest) = parse_durable(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vf = ref.func 1
@@ -905,7 +869,7 @@ fn guest_jit_unit_thread_freeze_thaw_3108() {
     // Cranelift, writes `1` to `[32004]`, wakes `f1`, joins `f1`, and returns `777`!
     let unit_mod = temen_text::parse_module(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 func (i64) -> (i64) {
 block 0 (trig64: i64) {
   vcap = i32.wrap_i64 trig64
@@ -964,7 +928,7 @@ block 3 (a: i64, b: i64) {
 
     let (mut dur_m, _) = parse_durable(&format!(
         r#"
-memory 17 shadow 65536 98304
+memory 17
 func () -> (i64) {{
 block 0 () {{
   vtaint1 = ref.func 1

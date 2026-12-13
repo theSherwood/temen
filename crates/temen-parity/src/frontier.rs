@@ -370,13 +370,6 @@ const fn conditional(note: &'static str) -> Cell {
     }
 }
 
-const fn not_yet(note: &'static str) -> Cell {
-    Cell {
-        status: Status::NotYet,
-        note,
-    }
-}
-
 /// **The classifier.** Exhaustive over [`Capability`], no wildcard arm — a new capability fails to
 /// compile until it is classified on all seven axes.
 ///
@@ -446,14 +439,11 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             F,
             F,
         ],
-        // Identical to `AddressSpace` on nesting, and deliberately its own arm because the
-        // **durability** axis splits them: the memory half of the §14 pair runs on the bytecode
-        // tier's durable entry, the spawn half does not yet.
+        // Identical to `AddressSpace` on every axis now that canonical `FrameSnap` (#3319, #2533)
+        // makes durable spawn/exec freeze and thaw cleanly on both bytecode and Cranelift.
         Capability::Instantiator => [
             declines("the child is minted its own over its own window; the parent's names coordinates the child cannot use"),
-            not_yet(
-                "op 0 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)",
-            ),
+            F,
             F,
             U,
             F,

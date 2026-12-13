@@ -673,10 +673,7 @@ fn keeps_dead_load_but_drops_dead_arithmetic() {
                 term: Terminator::Return(vec![5]),
             }],
         }],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     };
 
@@ -732,10 +729,7 @@ fn keeps_store_effect_across_renumbering() {
                 term: Terminator::Return(vec![5]),
             }],
         }],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     };
 

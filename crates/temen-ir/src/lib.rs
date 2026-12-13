@@ -446,303 +446,6 @@ pub mod trap_code {
     }
 }
 
-/// The **durable (freeze/thaw) ABI layout** (DURABILITY.md §12) — the byte offsets and state-word
-/// values the transform emits and every backend (temen-durable, temen-interp, temen-jit) plus the durable
-/// runtime must agree on. Hoisted here (temen-ir is the common dependency of all three) so the layout
-/// has **one definition** instead of three hand-synced copies gated by a partial pin test (#915).
-pub mod durable_abi {
-    /// Byte length of the in-region shadow-SP word (before the per-context thaw state word).
-    pub const SHADOW_SP_WORD_LEN: u64 = 8;
-    /// §12.8 concurrent-thaw: byte offset of a context's **per-context thaw state** word
-    /// (`REWINDING`/`NORMAL`) within its region — just past the [`SHADOW_SP_WORD_LEN`]-byte in-region
-    /// SP word. Each frozen vCPU rewinds against its own word, so thaw can run them as concurrent
-    /// threads; the stop-the-world freeze state stays in the arena's one freeze word
-    /// ([`ShadowArena::freeze_word`]).
-    pub const STATE_IN_REGION_OFF: u64 = SHADOW_SP_WORD_LEN;
-    /// #1672: byte offset of a context's `i32` **re-issue** word within its region, just past the thaw
-    /// word. The runtime sets it to `1` when it abandons a host call that would have parked while a
-    /// freeze is landing: the call took no effect, so the thaw must re-issue it rather than reload a
-    /// result. The call's unwind spills the word into its shadow frame and clears it.
-    pub const REISSUE_IN_REGION_OFF: u64 = STATE_IN_REGION_OFF + 4;
-    /// #2518: the arena's own control words, in context 0's region header past that context's words
-    /// (see [`ShadowArena::freeze_word`] and its siblings, which are how every engine reaches them).
-    const FREEZE_IN_REGION_OFF: u64 = REISSUE_IN_REGION_OFF + 4;
-    const QUIESCE_IN_REGION_OFF: u64 = FREEZE_IN_REGION_OFF + 4;
-    const FIBER_ARM_IN_REGION_OFF: u64 = FREEZE_IN_REGION_OFF + 8;
-    const BACKEDGE_ARM_IN_REGION_OFF: u64 = FIBER_ARM_IN_REGION_OFF + 8;
-    /// §12.8: bytes reserved at a context region's base before its shadow frames: the SP word, the
-    /// thaw state word at [`STATE_IN_REGION_OFF`], the re-issue word at [`REISSUE_IN_REGION_OFF`], and
-    /// the arena's control words (#2518). Context 0's region holds those; every other context's
-    /// leaves the bytes unused, so that every region's frames start at the same offset.
-    pub const REGION_HEADER_LEN: u64 = 48;
-    const _: () = assert!(BACKEDGE_ARM_IN_REGION_OFF + 8 <= REGION_HEADER_LEN);
-    /// The shadow-region stride an arena declares unless it names its own
-    /// ([`ShadowArena::stride`]): 4 KiB. A deep call chain needs a wider one (#1872).
-    pub const DEFAULT_SHADOW_STRIDE: u64 = 1 << 12;
-    /// The most shadow contexts a declared arena may hold (`(end - base) / stride`): one
-    /// machine word of allocator occupancy bits, and far above any fiber count a test makes. The
-    /// verifier holds a declared arena to it; a producer that *places* an arena (the LLVM on-ramp's
-    /// `--shadow-arena`, #1534) sizes against the same number rather than a copy of it.
-    pub const MAX_SHADOW_CONTEXTS: usize = 64;
-    /// Freeze/thaw **state-word values** ([`ShadowArena::freeze_word`] / [`STATE_IN_REGION_OFF`]).
-    pub const STATE_NORMAL: i32 = 0;
-    /// A stop-the-world freeze is in progress (unwinding shadow frames).
-    pub const STATE_UNWINDING: i32 = 1;
-    /// A thaw is in progress (rewinding into shadow frames).
-    pub const STATE_REWINDING: i32 = 2;
-    /// The run is armed to begin a freeze once a countdown / quiesce trigger fires.
-    pub const STATE_ARMED: i32 = 3;
-
-    /// The status a `memory.wait` returns when a **freeze**, not the wait's own event, ended it
-    /// (#1769). Distinct from every status a guest can observe (`0` woken, `1` not-equal, `2` timed
-    /// out), and never observed itself: the wait's trailing poll unwinds first. The durable
-    /// transform spills the status, and its thaw re-issues only a wait that ended so; any other
-    /// status completed before the cut and is delivered as it was.
-    pub const WAIT_FROZEN: i32 = -1;
-
-    /// The status a `cont.resume` returns when its fiber **unwound for a freeze** rather than
-    /// suspending or returning (#1835). Like [`WAIT_FROZEN`] it is never observed: the resume's
-    /// trailing poll unwinds first. The durable transform spills a resume's `(status, value)`; its
-    /// thaw reloads them when the fiber returned (1), whose slot is free, and re-issues the resume
-    /// otherwise, so a suspended or frozen fiber rewinds.
-    pub const FIBER_FROZEN: i32 = -1;
-
-    /// `svc.wait([timeout_ns])` op index on [`CAP_SELF_TYPE_ID`] (§13.4, `#3263`) — the service
-    /// op that quiesce-freeze arming ([`ShadowArena::quiesce_flag`]) keys on (`timeout_ns = 0` is
-    /// the non-blocking poll form).
-    pub const SVC_WAIT_OP: u32 = crate::self_op::SVC_WAIT;
-
-    /// Whether a host call `(type_id, op)` is a **serve op** (`svc.wait`): the one host call the
-    /// durable transform re-issues unconditionally on thaw (§13.4 slice 4b) rather than modelling
-    /// as a leaf whose result reloads.
-    pub const fn is_serve_op(type_id: u32, op: u32) -> bool {
-        type_id == crate::CAP_SELF_TYPE_ID && op == SVC_WAIT_OP
-    }
-
-    /// The **shadow arena**: the window byte range `[base, end)` holding every word a durable domain's
-    /// runtime keeps in its window — its per-context shadow regions (context `i` owns
-    /// `[base + i*stride, +stride)`) and, in context 0's region header, the arena's control words: the
-    /// freeze word every poll reads, the quiesce flag and the two arm countdowns (#2518). Its
-    /// *placement* is the module's, not the substrate's — the instrumented IR addresses the regions
-    /// through `durable.shadow_base` and the freeze word at the constant the transform reads off the
-    /// declaration (INVARIANTS.md #16). So is the region size ([`Self::stride`], #1872); the layout of a
-    /// region header ([`REGION_HEADER_LEN`]) stays ABI.
-    ///
-    /// **One definition of placement.** Every consumer — the transform's polls, overflow guard and
-    /// window seed, both interpreter tiers, the Cranelift runtime, the snapshot codec — computes a
-    /// word or a region through these methods, replacing the hand-synced copies that used to have to
-    /// "MUST match" each other.
-    #[repr(C)]
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct ShadowArena {
-        /// First byte of the arena (context 0's region base). 8-aligned, and clear of the NULL guard
-        /// of a window large enough to hold one (the verifier's rule).
-        pub base: u64,
-        /// One past the last byte.
-        pub end: u64,
-        /// Bytes per context region, a power of two `>=` [`DEFAULT_SHADOW_STRIDE`]. A context's
-        /// unwound call chain must fit its region: a push past it traps the freeze.
-        pub stride: u64,
-    }
-
-    impl ShadowArena {
-        /// An arena of [`DEFAULT_SHADOW_STRIDE`] regions.
-        pub const fn new(base: u64, end: u64) -> Self {
-            ShadowArena {
-                base,
-                end,
-                stride: DEFAULT_SHADOW_STRIDE,
-            }
-        }
-
-        /// Bytes in the arena (mirrors [`Memory::size`]).
-        pub const fn size(self) -> u64 {
-            self.end - self.base
-        }
-
-        /// The shadow-region base (window offset) of context `ctx` (root = 0; a fiber in registry
-        /// slot `s` is context `s + 1`).
-        pub const fn region_base(self, ctx: usize) -> u64 {
-            self.base + ctx as u64 * self.stride
-        }
-
-        /// Whether context `ctx`'s whole region lies inside the arena — the capacity bound a fiber
-        /// or vCPU allocator checks before handing the context out.
-        pub const fn region_fits(self, ctx: usize) -> bool {
-            self.region_base(ctx) + self.stride <= self.end
-        }
-
-        /// The empty shadow-SP / frame base of context `ctx`: just past its in-region SP + thaw
-        /// words. Frames grow upward from here.
-        pub const fn frame_base(self, ctx: usize) -> u64 {
-            self.region_base(ctx) + REGION_HEADER_LEN
-        }
-
-        /// Window offset of context `ctx`'s per-context **thaw** state word.
-        pub const fn thaw_state_off(self, ctx: usize) -> u64 {
-            self.region_base(ctx) + STATE_IN_REGION_OFF
-        }
-
-        /// Window offset of the **reply slot** of context `ctx`'s deepest frozen frame — where a
-        /// host **injects** the reply a thaw resumes with, in place of what the call returned
-        /// (FORK.md §3: fork is reply-injection, never re-issue; #1768).
-        ///
-        /// An unwind pushes the innermost frame first, so the deepest frame sits at the empty
-        /// frame base; and a **leaf** frame (a capability call's) lays its call's results out
-        /// first, in declaration order, each naturally aligned — the transform's one leaf layout.
-        /// So result 0 is here. Meaningful only for a context frozen at a leaf.
-        pub const fn leaf_reply(self, ctx: usize) -> u64 {
-            self.frame_base(ctx)
-        }
-
-        /// A module that declared **no** arena: zero regions, so no context ([`Self::region_fits`] is
-        /// false for every one) and no control words ([`Self::freeze_word`] is `None`). Nothing in such a
-        /// module polls a freeze, so nothing can freeze it mid-run, and no engine reads or writes its
-        /// window for one (#2518). The transform refuses to instrument it rather than default a
-        /// placement (INVARIANTS.md #16).
-        pub const EMPTY: ShadowArena = ShadowArena::new(0, 0);
-
-        /// How many whole regions the arena holds (context indices `0..contexts()`).
-        pub const fn contexts(self) -> usize {
-            (self.size() / self.stride) as usize
-        }
-
-        /// The highest context index an allocator may hand out — the top of the spawned-vCPU
-        /// pool, which grows down from here while fibers grow up from 1. `contexts() - 1`, so
-        /// every index up to it fits ([`Self::region_fits`]); 0 (root only) for [`Self::EMPTY`].
-        pub const fn ctx_ceiling(self) -> usize {
-            self.contexts().saturating_sub(1)
-        }
-
-        /// #2518 — window offset of the arena's `i32` **freeze** word (`NORMAL`/`UNWINDING`/`ARMED`):
-        /// the stop-the-world broadcast every poll reads and a freeze request rings. A thaw's
-        /// `REWINDING` is per-context ([`Self::thaw_state_off`]). `None` for an arena with no regions
-        /// ([`Self::EMPTY`]): such a module has no control words, so nothing may read or write one.
-        pub const fn freeze_word(self) -> Option<u64> {
-            self.control_word(FREEZE_IN_REGION_OFF)
-        }
-
-        /// The `i8` **freeze-on-quiesce** flag: non-zero arms the runtime to freeze when the run would
-        /// otherwise block only on scheduler-owned parks (an idle server no countdown can reach).
-        /// `None` as for [`Self::freeze_word`].
-        pub const fn quiesce_flag(self) -> Option<u64> {
-            self.control_word(QUIESCE_IN_REGION_OFF)
-        }
-
-        /// The `i64` **fiber-safepoint arm countdown**: safepoints (`cont.resume`/`suspend`) still to
-        /// pass before an `ARMED` run promotes to `UNWINDING`. Inert unless armed, so an unarmed run is
-        /// byte-identical. `None` as for [`Self::freeze_word`].
-        pub const fn fiber_countdown(self) -> Option<u64> {
-            self.control_word(FIBER_ARM_IN_REGION_OFF)
-        }
-
-        /// The `i64` **back-edge arm countdown**: loop back-edges still to pass before an `ARMED` run
-        /// promotes to `UNWINDING` (the Phase-4 Slice A back-edge-poll trigger, separate from
-        /// [`Self::fiber_countdown`]). `None` as for [`Self::freeze_word`].
-        pub const fn backedge_countdown(self) -> Option<u64> {
-            self.control_word(BACKEDGE_ARM_IN_REGION_OFF)
-        }
-
-        /// The control word at `off` in context 0's region header, when the arena has a context 0.
-        const fn control_word(self, off: u64) -> Option<u64> {
-            if self.region_fits(0) {
-                Some(self.region_base(0) + off)
-            } else {
-                None
-            }
-        }
-
-        /// #2426 — whether a page op over the host pages `first..=last` (of `page` bytes) would
-        /// change the protection of a page of the arena, which holds every word a durable run's host
-        /// reads and writes outside the guest's guarded code (a freeze request rings the freeze word,
-        /// and a freeze flattens each parked fiber into its region). A page the guest made read-only or
-        /// inaccessible there would fault in the host, so every engine refuses such an op, as it
-        /// refuses the NULL guard. A module that declared no arena is not freezable, and fences nothing.
-        pub fn fences(self, first: u64, last: u64, page: u64) -> bool {
-            self.size() > 0 && self.base / page <= last && first <= (self.end - 1) / page
-        }
-    }
-
-    /// The **shadow contexts** a durable domain's spawned vCPUs hold (bit `c` set ⇒ context `c`), and
-    /// the one rule every engine hands contexts out by (#2878; INVARIANTS.md #15). The root is
-    /// context 0. Fibers grow **up** from context 1 (registry slot `s` is context `s + 1`); a spawned
-    /// vCPU takes the **highest free** context above every fiber slot, so the two pools only meet when
-    /// the arena is full. Nothing is handed out past the arena or into the other pool: a refusal is a
-    /// clean `FiberFault` / `ThreadFault`, never a region another context owns or one outside the
-    /// arena (the host writes a context's words with raw stores). A freed context is reused, so the
-    /// bound is *peak concurrent* vCPUs, not the lifetime total.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-    pub struct ShadowContexts(u64);
-
-    impl ShadowContexts {
-        /// The highest context the vCPU pool may use: the arena's ceiling, held to the 64 bits of the
-        /// mask (the verifier already holds a declared arena to [`MAX_SHADOW_CONTEXTS`]).
-        fn ceiling(arena: ShadowArena) -> usize {
-            arena.ctx_ceiling().min(MAX_SHADOW_CONTEXTS - 1)
-        }
-
-        /// The bits a vCPU may hold: contexts `1..=ceiling`.
-        fn pool(arena: ShadowArena) -> u64 {
-            let top = Self::ceiling(arena);
-            if top == 0 {
-                0
-            } else {
-                (u64::MAX >> (63 - top)) & !1
-            }
-        }
-
-        /// Reserve the highest free context above `fiber_slots` fiber slots (they hold contexts
-        /// `1..=fiber_slots`, live or freed). `None` when the vCPU pool growing down would meet them.
-        pub fn reserve(&mut self, arena: ShadowArena, fiber_slots: usize) -> Option<usize> {
-            let mut c = Self::ceiling(arena);
-            while c > fiber_slots {
-                if self.0 & (1 << c) == 0 {
-                    self.0 |= 1 << c;
-                    return Some(c);
-                }
-                c -= 1;
-            }
-            None
-        }
-
-        /// Free a vCPU's context when it genuinely finishes (a freeze-unwound vCPU keeps its region
-        /// for the thaw). A no-op for the root and for a context no vCPU can hold.
-        pub fn free(&mut self, ctx: usize) {
-            if (1..64).contains(&ctx) {
-                self.0 &= !(1 << ctx);
-            }
-        }
-
-        /// Add the contexts a thaw re-establishes: the re-spawned vCPUs reclaim exactly the contexts
-        /// they held at the freeze (with recycling, a sparse set). Bits outside the pool are ignored.
-        pub fn seed(&mut self, arena: ShadowArena, mask: u64) {
-            self.0 |= mask & Self::pool(arena);
-        }
-
-        /// #2878 — the context a thawed vCPU's restored shadow-SP `sp` lies in, when it is one a vCPU
-        /// may hold ([`Self::pool`]): the checked inverse of [`ShadowArena::region_base`]. `None`
-        /// below the arena, past the pool, or for an arena with no regions. A thaw residue is
-        /// untrusted (DURABILITY.md §4), and the context names the region a runtime writes.
-        ///
-        /// An extent lies in `(region_base, region_base + stride]`: never at a region's base (its SP
-        /// word sits there), and exactly at its end when the unwound chain fills the region, which
-        /// the transform's push check (`newsp > region_end` traps) admits. So the inverse floors
-        /// `sp - 1`, not `sp` (#3034).
-        pub fn vcpu_of_sp(arena: ShadowArena, sp: u64) -> Option<usize> {
-            let off = sp.checked_sub(arena.base)?.checked_sub(1)?;
-            let ctx = usize::try_from(off.checked_div(arena.stride)?).ok()?;
-            (1..=Self::ceiling(arena)).contains(&ctx).then_some(ctx)
-        }
-
-        /// Whether a durable fiber in registry slot `slot` may take its context `slot + 1`: the
-        /// region lies inside the arena and below every live vCPU's.
-        pub fn fiber_fits(self, arena: ShadowArena, slot: usize) -> bool {
-            let ctx = slot.saturating_add(1);
-            ctx <= Self::ceiling(arena) && (self.0.trailing_zeros() as usize) > ctx
-        }
-    }
-}
-
 /// Sentinel handle in a §14 spawn grant record (`VM_EMPTY`, #2219) that intentionally leaves an
 /// import (or trailing-`*` prefix) unbound: satisfies strict manifest binding while leaving the
 /// slot empty so calling it traps `CapFault`.
@@ -2741,15 +2444,6 @@ pub enum Inst {
     VcpuTlsSet {
         val: ValIdx,
     },
-    /// **Durable-runtime-internal** (DURABILITY.md §12.8, Phase 4 Slice A.5): read the **current
-    /// durable context's shadow region base** — a window byte offset. Emitted only by the durable
-    /// transform (`temen-durable`) to address that context's *own* per-context shadow-SP word, so
-    /// concurrent vCPUs each spill against their own region with no shared word. Like
-    /// [`Inst::VcpuTlsGet`] it is a per-OS-thread runtime register read (no window/trap context, cannot
-    /// fault), but **runtime-private**: the runtime seeds it per dispatch / per child and there is no
-    /// guest write op, so a guest cannot clobber it (unlike the guest-overwritable `vcpu.tls`). Result
-    /// is `i64`.
-    DurableShadowBase,
     /// §12 fiber create (`cont.new`): allocate a new suspended fiber, with the out-of-band control
     /// stack the runtime owns, that will run the function referenced by `func`. `func` is an `i32`
     /// funcref, resolved through the function table with the fixed entry signature
@@ -3258,7 +2952,6 @@ macro_rules! inst_operands {
             | Inst::CapSelfTypeId { .. }
             | Inst::ExportHandle { .. }
             | Inst::VcpuTlsGet
-            | Inst::DurableShadowBase
             | Inst::AtomicFence { .. } => {}
 
             // Exactly one operand, named `a`.
@@ -3663,14 +3356,12 @@ impl Inst {
             Inst::ThreadSpawn { .. } => fx(false, true, true, true), // shares memory with the new vCPU
             Inst::ThreadJoin { .. } => fx(true, true, true, true), // blocks; joined writes + trap propagate
 
-            // ---- Ambient runtime-state intrinsics (`vcpu.tls`, durable shadow base). Authority-neutral
+            // ---- Ambient runtime-state intrinsics (`vcpu.tls`). Authority-neutral
             // and read-only over guest memory, but they touch mutable runtime state (the per-vCPU TLS
             // word), so they carry `side_effect` — never CSE'd across a clobber, never removed. The
             // `self.count`/`get`/`resolve`/`label`/`attest` reflection ops are now `call.cap
             // CAP_SELF` and take the generic `CapCall` effects. ----
-            Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } | Inst::DurableShadowBase => {
-                fx(false, false, false, true)
-            }
+            Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => fx(false, false, false, true),
             // §3.5 reflection: `type_id` interns into the host table (mutable runtime state);
             // `covers` probes a handle (dead handle → -errno, no trap).
             Inst::CapSelfTypeId { .. } | Inst::CapSelfCovers { .. } => fx(false, false, false, true),
@@ -3719,8 +3410,8 @@ impl Inst {
             | Inst::VcpuTlsSet { .. }
             | Inst::LongJmp { .. }
             | Inst::V128Store { .. } => 0,
-            // `vcpu.tls.get` appends one `i64`; `durable.shadow_base` likewise (a window byte offset).
-            Inst::VcpuTlsGet | Inst::DurableShadowBase => 1,
+            // `vcpu.tls.get` appends one `i64`.
+            Inst::VcpuTlsGet => 1,
             // The multi-result non-call ops, each `(status, value)`: `cont.resume` (in both its
             // blocking and non-blocking forms) and `thread.join`.
             Inst::ContResume { .. } | Inst::ThreadJoin { .. } => 2,
@@ -4339,12 +4030,6 @@ impl Func {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Memory {
     pub size_log2: u8,
-    /// The durable **shadow arena** (`durable_abi::ShadowArena`): where a freeze/thaw run keeps
-    /// its per-context shadow regions inside this window. Declared by the module — placement is
-    /// the guest's (INVARIANTS.md #16) — and verified (`temen-verify`): above the always-live
-    /// control words, 8-aligned, at least one region, inside the window, overlapping no data
-    /// segment. `None` means the module is **not freezable**: the durable transform fails closed.
-    pub shadow: Option<durable_abi::ShadowArena>,
 }
 
 impl Memory {
@@ -4521,46 +4206,6 @@ pub fn child_entry_ok(params: &[ValType], results: &[ValType]) -> bool {
 /// trampoline stores an `i32` result the same way).
 pub fn child_entry_handles(arity: usize, inst: i32, space: i32) -> impl Iterator<Item = i64> {
     [inst, space].into_iter().take(arity).map(i64::from)
-}
-
-/// Operations that can suspend a frame to the host or another stack (`DURABILITY.md`). Shared by
-/// `temen-durable` and [`module_is_durable`] (INVARIANTS.md #15).
-pub fn is_suspendable_op(x: &Inst) -> bool {
-    matches!(
-        x,
-        Inst::CapCall(_)
-            | Inst::CallImport(_)
-            | Inst::CallImportDyn(_)
-            | Inst::CallSym(_)
-            | Inst::ContResume { .. }
-            | Inst::Suspend { .. }
-            | Inst::ThreadJoin { .. }
-            | Inst::MemoryWait { .. }
-    )
-}
-
-/// True if `m` is a freezable/durable module: it declares a shadow arena (`Memory::shadow`), and
-/// either carries durable instrumentation (`Inst::DurableShadowBase`) or contains no suspendable
-/// operations at all (`temen_durable::transform_module` returns pure leaf modules unchanged because
-/// they can never suspend).
-pub fn module_is_durable(m: &Module) -> bool {
-    if m.memory.as_ref().and_then(|mem| mem.shadow).is_none() {
-        return false;
-    }
-    let mut has_shadow_base = false;
-    let mut has_suspendable = false;
-    for f in &m.funcs {
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if matches!(inst, Inst::DurableShadowBase) {
-                    has_shadow_base = true;
-                } else if is_suspendable_op(inst) {
-                    has_suspendable = true;
-                }
-            }
-        }
-    }
-    has_shadow_base || !has_suspendable
 }
 
 /// #2864 — why the Instantiator refused a spawn record (op 17). Each cause answers its own code, the
@@ -5054,10 +4699,7 @@ fn synth_start(
     let size_log2 = module
         .memory
         .map_or(need_log2, |m| m.size_log2.max(need_log2));
-    module.memory = Some(Memory {
-        size_log2,
-        shadow: None,
-    });
+    module.memory = Some(Memory { size_log2 });
     // The guest heap (when the program allocates) begins at the window's mapped boundary and grows
     // up into the reserved tail via `Memory.map`.
     let heap_base = seed_heap.then(|| 1u64 << size_log2);
@@ -6477,7 +6119,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
             };
             Memory {
                 size_log2: declared.max(need),
-                shadow: None,
             }
         });
     let heap_base = merged_memory.map_or(entry_sp, |m| 1u64 << m.size_log2);
@@ -7291,8 +6932,7 @@ pub fn load_unit(
     if m.memory.map(|mc| mc.size_log2) > mem_log2 {
         return Err(LoadError::Memory);
     }
-    let shadow = m.memory.and_then(|mc| mc.shadow);
-    m.memory = mem_log2.map(|size_log2| Memory { size_log2, shadow });
+    m.memory = mem_log2.map(|size_log2| Memory { size_log2 });
     let span = unit_data_span(&m);
     let own_data = span > 0
         || !m.data_exports.is_empty()
@@ -8406,7 +8046,6 @@ pub mod handles;
 pub mod immediates;
 pub mod par;
 pub mod seams;
-pub mod thaw;
 pub use dominance::{Captured, Moves};
 
 /// **Compile-time confinement bound analysis** (§1a "guard-when-bounded", D36–D38/D63) — the shared,
@@ -8582,7 +8221,6 @@ mod window_runs_tests {
 
 #[cfg(test)]
 mod page0_tests {
-    use super::durable_abi as d;
     use super::*;
 
     /// #1851: page 0's scratch (one guard up) holds the powerbox's heap words, empty argv/envp and
@@ -8606,114 +8244,6 @@ mod page0_tests {
                 assert!(ao + al <= bo || bo + bl <= ao, "{a} overlaps {b}");
             }
         }
-    }
-
-    /// #2518: a region header holds its context's own words and, in context 0's, the arena's control
-    /// words, each naturally aligned, clear of the others and below the frames; an arena with no
-    /// regions has no control words.
-    #[test]
-    fn a_region_header_holds_its_words_apart() {
-        let a = d::ShadowArena::new(1 << 13, 1 << 14);
-        let words: [(&str, Option<u64>, u64); 7] = [
-            ("shadow SP", Some(a.region_base(0)), d::SHADOW_SP_WORD_LEN),
-            ("thaw state", Some(a.thaw_state_off(0)), 4),
-            (
-                "re-issue",
-                Some(a.region_base(0) + d::REISSUE_IN_REGION_OFF),
-                4,
-            ),
-            ("freeze", a.freeze_word(), 4),
-            ("quiesce", a.quiesce_flag(), 1),
-            ("fiber countdown", a.fiber_countdown(), 8),
-            ("back-edge countdown", a.backedge_countdown(), 8),
-        ];
-        let words = words.map(|(n, o, l)| (n, o.expect("a one-region arena has every word"), l));
-        for (i, &(n, o, l)) in words.iter().enumerate() {
-            assert_eq!(o % l, 0, "{n} is aligned");
-            assert!(o + l <= a.frame_base(0), "{n} runs into the frames");
-            for &(m, p, k) in &words[i + 1..] {
-                assert!(o + l <= p || p + k <= o, "{n} overlaps {m}");
-            }
-        }
-        let e = d::ShadowArena::EMPTY;
-        assert_eq!(
-            (
-                e.freeze_word(),
-                e.quiesce_flag(),
-                e.fiber_countdown(),
-                e.backedge_countdown()
-            ),
-            (None, None, None, None),
-            "no arena, no control words"
-        );
-    }
-
-    /// #2426: a declared arena fences the pages it lies on, at any host page size, and nothing else
-    /// (#2518: the control words are in it); an undeclared one fences nothing.
-    #[test]
-    fn an_arena_fences_its_runtimes_pages() {
-        let arena = d::ShadowArena::new(1 << 17, 1 << 18);
-        let fenced =
-            |page: u64, at: u64, len: u64| arena.fences(at / page, (at + len - 1) / page, page);
-        let g = POWERBOX_NULL_GUARD;
-        for page in [1 << 12, 1 << 14] {
-            assert!(fenced(page, 1 << 17, page) && fenced(page, (1 << 18) - page, page));
-            assert!(
-                fenced(page, (1 << 17) - page, 2 * page),
-                "a span straddling into the arena"
-            );
-            assert!(!fenced(page, (1 << 17) - page, page) && !fenced(page, 1 << 18, page));
-            assert!(
-                !fenced(page, g, page),
-                "the page above the NULL guard is the guest's"
-            );
-            assert!(!d::ShadowArena::EMPTY.fences(0, u64::MAX / page, page));
-        }
-        assert!(fenced(1 << 16, 1 << 17, 1 << 16) && !fenced(1 << 16, 1 << 16, 1 << 16));
-    }
-
-    /// #2878: fibers take contexts up from 1, vCPUs the highest free one above every fiber slot, and
-    /// neither pool is handed a region past the arena or one the other pool holds.
-    #[test]
-    fn shadow_contexts_keep_the_pools_apart_and_inside_the_arena() {
-        // Eight regions: the root's (0) and contexts 1..=7.
-        let arena = d::ShadowArena::new(1 << 16, (1 << 16) + 8 * d::DEFAULT_SHADOW_STRIDE);
-        assert_eq!(arena.ctx_ceiling(), 7);
-        let mut c = d::ShadowContexts::default();
-        // With no vCPU live, fiber slots 0..=6 (contexts 1..=7) fit and slot 7 (context 8) is past
-        // the arena.
-        assert!((0..7).all(|s| c.fiber_fits(arena, s)));
-        assert!(!c.fiber_fits(arena, 7) && !c.fiber_fits(arena, usize::MAX));
-        // vCPUs grow down, above the fiber slots already handed out.
-        assert_eq!(c.reserve(arena, 2), Some(7));
-        assert_eq!(c.reserve(arena, 2), Some(6));
-        // A fiber must stay below the lowest live vCPU context (6): slots 0..=4 fit, slot 5 does not.
-        assert!(c.fiber_fits(arena, 4) && !c.fiber_fits(arena, 5));
-        // The pools meet: contexts 3..=5 are left above two fiber slots, then none.
-        assert_eq!(c.reserve(arena, 2), Some(5));
-        assert_eq!(c.reserve(arena, 2), Some(4));
-        assert_eq!(c.reserve(arena, 2), Some(3));
-        assert_eq!(c.reserve(arena, 2), None);
-        // Freeing recycles; the root and out-of-pool contexts are no-ops.
-        c.free(6);
-        c.free(0);
-        c.free(63);
-        c.free(usize::MAX);
-        assert_eq!(c.reserve(arena, 2), Some(6));
-        // A seed adds (a thaw's re-attached set) and ignores bits no vCPU can hold.
-        let mut t = d::ShadowContexts::default();
-        t.seed(arena, (1 << 7) | (1 << 3) | 1 | (1 << 9));
-        assert_eq!(t, {
-            let mut want = d::ShadowContexts::default();
-            want.seed(arena, (1 << 7) | (1 << 3));
-            want
-        });
-        assert_eq!(t.reserve(arena, 0), Some(6));
-        assert!(t.fiber_fits(arena, 1) && !t.fiber_fits(arena, 2));
-        // An arena with no regions hands nothing out.
-        let mut e = d::ShadowContexts::default();
-        assert_eq!(e.reserve(d::ShadowArena::EMPTY, 0), None);
-        assert!(!e.fiber_fits(d::ShadowArena::EMPTY, 0));
     }
 }
 
@@ -8862,10 +8392,7 @@ mod link_layout_tests {
                 tls: Vec::new(),
                 types: vec![],
                 funcs: vec![],
-                memory: Some(Memory {
-                    size_log2: 16,
-                    shadow: None,
-                }),
+                memory: Some(Memory { size_log2: 16 }),
                 data: vec![Data {
                     offset: seg_offset,
                     readonly,
@@ -8977,10 +8504,7 @@ mod link_layout_tests {
                         term: Terminator::Return(vec![]),
                     }],
                 }],
-                memory: Some(Memory {
-                    size_log2: 16,
-                    shadow: None,
-                }), // small declared window (64 KiB)
+                memory: Some(Memory { size_log2: 16 }), // small declared window (64 KiB)
                 data: vec![Data {
                     offset: 0,
                     readonly: false,
@@ -9038,10 +8562,7 @@ mod load_unit_tests {
     /// and the guest's `ext + 4`.
     fn unit() -> Module {
         Module {
-            memory: Some(Memory {
-                size_log2: 17,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 17 }),
             data: vec![
                 Data {
                     offset: 16,
@@ -9358,14 +8879,12 @@ mod effects_tests {
 
     #[test]
     fn ambient_intrinsics_carry_a_side_effect_but_no_guest_memory() {
-        // `vcpu.tls`/durable-shadow read or write *runtime* state, not guest memory. (The `self.*`
+        // `vcpu.tls` reads or writes *runtime* state, not guest memory. (The `self.*`
         // reflection ops are now `call.cap CAP_SELF` and take the generic full-clobber `CapCall`
         // effects.)
         let tls = Inst::VcpuTlsGet.effects();
         assert!(tls.side_effect && !tls.reads_mem && !tls.writes_mem && !tls.can_trap);
         assert!(!tls.removable_if_dead());
-        let shadow = Inst::DurableShadowBase.effects();
-        assert!(shadow.side_effect && !shadow.can_trap);
     }
 
     #[test]

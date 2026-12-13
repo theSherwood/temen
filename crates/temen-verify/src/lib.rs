@@ -89,13 +89,6 @@ pub enum VerifyError {
     DataWithoutMemory { seg: u32 },
     /// A `data` segment's `[offset, offset+len)` does not fit within the declared window.
     DataOutOfWindow { seg: u32 },
-    /// The declared durable shadow arena `[base, end)` is ill-formed: it must clear the NULL guard
-    /// of a window large enough to hold one, be 8-aligned, have a power-of-two region `stride` of at
-    /// least `DEFAULT_SHADOW_STRIDE`, hold at least one region and at most [`MAX_SHADOW_CONTEXTS`],
-    /// and end inside the window.
-    ShadowArenaInvalid { base: u64, end: u64, stride: u64 },
-    /// A `data` segment overlaps the declared shadow arena (R9: guest bytes must never alias it).
-    DataInShadowArena { seg: u32 },
     /// A `data.ptr` relocation survived into a would-be-runnable module. Unlike the code→data
     /// link forms (which trap at execution), a data-image pointer has no execution site, so its
     /// placeholder bytes would be read unpatched — fail-closed here. `link` clears these; a
@@ -205,11 +198,6 @@ pub enum VerifyError {
     ExportHandleOutOfRange { func: u32, block: u32, export: u32 },
 }
 
-/// The most shadow contexts a declared arena may hold — re-exported from `temen-ir`, where the rest
-/// of the arena geometry lives, so a producer that places an arena and the verifier that checks it
-/// read the same number (#1534).
-pub use temen_ir::durable_abi::MAX_SHADOW_CONTEXTS;
-
 /// Verify an entire module. `Ok(())` is the only "accept".
 pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
     verify_module_on(m, threads_for(m))
@@ -241,31 +229,6 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
                 size_log2: mem.size_log2,
             });
         }
-        // The durable shadow arena (INVARIANTS.md #16): the module places it, the verifier holds
-        // it to the geometry every backend assumes. Context `i` owns `[base + i*stride, +stride)`,
-        // so the arena must hold a whole region, and a power-of-two stride keeps every region base
-        // as aligned as the arena's; the context count is capped so an allocator's occupancy mask
-        // stays one machine word. It holds every word the durable runtime keeps in the window, the
-        // control words a freeze polls included (#2518), so it must not lie on a NULL guard, which a
-        // window at least the guard's size has on every host whose page divides it.
-        if let Some(a) = mem.shadow {
-            use temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE;
-            let guard = temen_ir::module_null_guard();
-            let ok = (mem.size() < guard || a.base >= guard)
-                && a.base % 8 == 0
-                && a.stride.is_power_of_two()
-                && a.stride >= DEFAULT_SHADOW_STRIDE
-                && a.end > a.base
-                && a.end <= mem.size()
-                && (1..=MAX_SHADOW_CONTEXTS as u64).contains(&((a.end - a.base) / a.stride));
-            if !ok {
-                return Err(VerifyError::ShadowArenaInvalid {
-                    base: a.base,
-                    end: a.end,
-                    stride: a.stride,
-                });
-            }
-        }
     }
     // Data segments must fit within the declared window `[0, size)` (§3a / D40). The runtime
     // copies them in (and protects `readonly` ones) at instantiation, so an out-of-window or
@@ -285,13 +248,6 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
         };
         if out_of_window {
             return Err(VerifyError::DataOutOfWindow { seg });
-        }
-        if let Some(a) = mem.shadow {
-            // `end` is `Some` here (the overflow case returned above).
-            let e = end.unwrap_or(u64::MAX);
-            if d.offset < a.end && e > a.base {
-                return Err(VerifyError::DataInShadowArena { seg });
-            }
         }
     }
     if !object_unit {
@@ -1160,8 +1116,8 @@ fn type_inst<'a>(
         // §12 per-vCPU TLS register: ambient, no memory/module dependency. `get` yields an i64;
         // `set` consumes an i64 and yields nothing (handled like `store`).
         Inst::VcpuTlsGet => ValType::I64,
-        // Durable-runtime-internal: the current context's shadow region base (a window byte offset).
-        Inst::DurableShadowBase => ValType::I64,
+        // Durable-runtime-internal op retired (#3319).
+        // §12 per-vCPU TLS register.
         Inst::VcpuTlsSet { val } => {
             cx.expect(*val, ValType::I64)?;
             return Ok(InstResults::None);
@@ -1958,158 +1914,5 @@ impl Cx<'_> {
             });
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod shadow_arena_tests {
-    use super::*;
-    use temen_ir::durable_abi::{ShadowArena, DEFAULT_SHADOW_STRIDE};
-    use temen_ir::{Data, Memory};
-
-    /// The NULL guard a window at least its size holds: an arena starts at or above it.
-    const G: u64 = temen_ir::POWERBOX_NULL_GUARD;
-
-    fn module(size_log2: u8, shadow: Option<ShadowArena>, data: Vec<Data>) -> Module {
-        Module {
-            data_ptrs: Vec::new(),
-            data_funcrefs: Vec::new(),
-            data_funcref_slots: Vec::new(),
-            tls: Vec::new(),
-            types: vec![],
-            funcs: vec![],
-            memory: Some(Memory { size_log2, shadow }),
-            data,
-            imports: vec![],
-            exports: vec![],
-            data_exports: vec![],
-            impl_exports: vec![],
-            debug_info: None,
-        }
-    }
-
-    const ARENA: ShadowArena = ShadowArena::new(16448, 65536);
-
-    #[test]
-    fn a_well_formed_arena_is_accepted() {
-        assert_eq!(verify_module(&module(17, Some(ARENA), vec![])), Ok(()));
-        // Data ending exactly at its base, or starting exactly at its end, is fine (half-open).
-        let data = vec![
-            Data {
-                offset: ARENA.base - 16,
-                readonly: false,
-                bytes: vec![1; 16],
-            },
-            Data {
-                offset: ARENA.end,
-                readonly: true,
-                bytes: vec![2; 16],
-            },
-        ];
-        assert_eq!(verify_module(&module(17, Some(ARENA), data)), Ok(()));
-    }
-
-    #[test]
-    fn a_data_segment_inside_the_arena_is_rejected() {
-        // R9, statically: guest bytes may never alias the arena — any overlap, at either edge.
-        for off in [ARENA.base, ARENA.base + 100, ARENA.end - 8, ARENA.base - 8] {
-            let data = vec![Data {
-                offset: off,
-                readonly: false,
-                bytes: vec![0; 16],
-            }];
-            assert_eq!(
-                verify_module(&module(17, Some(ARENA), data)),
-                Err(VerifyError::DataInShadowArena { seg: 0 }),
-                "segment at {off:#x} overlaps [{:#x}, {:#x})",
-                ARENA.base,
-                ARENA.end
-            );
-        }
-    }
-
-    #[test]
-    fn an_ill_formed_arena_is_rejected() {
-        let bad = |base: u64, end: u64| {
-            assert_eq!(
-                verify_module(&module(17, Some(ShadowArena::new(base, end)), vec![])),
-                Err(VerifyError::ShadowArenaInvalid {
-                    base,
-                    end,
-                    stride: DEFAULT_SHADOW_STRIDE
-                }),
-                "[{base:#x}, {end:#x}) must be rejected"
-            );
-        };
-        bad(G - 8, 65536); // on the NULL guard
-        bad(G + 4, 65536); // not 8-aligned
-        bad(G, G); // zero regions
-        bad(G, G + DEFAULT_SHADOW_STRIDE - 8); // less than one region
-        bad(G, (1 << 17) + 8); // past the window
-        bad(
-            G,
-            G + (MAX_SHADOW_CONTEXTS as u64 + 1) * DEFAULT_SHADOW_STRIDE,
-        ); // too many contexts (in a big window below)
-        let bad_stride = |stride: u64| {
-            let a = ShadowArena {
-                stride,
-                ..ShadowArena::new(G, G + 4 * stride)
-            };
-            assert_eq!(
-                verify_module(&module(20, Some(a), vec![])),
-                Err(VerifyError::ShadowArenaInvalid {
-                    base: a.base,
-                    end: a.end,
-                    stride
-                }),
-                "stride {stride:#x} must be rejected"
-            );
-        };
-        bad_stride(DEFAULT_SHADOW_STRIDE / 2); // below the default
-        bad_stride(DEFAULT_SHADOW_STRIDE + 8); // not a power of two
-        bad_stride(0);
-        let wide = ShadowArena {
-            stride: 4 * DEFAULT_SHADOW_STRIDE,
-            ..ShadowArena::new(G, G + 8 * DEFAULT_SHADOW_STRIDE)
-        };
-        assert_eq!(verify_module(&module(20, Some(wide), vec![])), Ok(()));
-    }
-
-    #[test]
-    fn the_context_cap_is_the_occupancy_word() {
-        let exact = ShadowArena::new(G, G + MAX_SHADOW_CONTEXTS as u64 * DEFAULT_SHADOW_STRIDE);
-        assert_eq!(verify_module(&module(20, Some(exact), vec![])), Ok(()));
-        let over = ShadowArena {
-            end: exact.end + DEFAULT_SHADOW_STRIDE,
-            ..exact
-        };
-        assert!(matches!(
-            verify_module(&module(20, Some(over), vec![])),
-            Err(VerifyError::ShadowArenaInvalid { .. })
-        ));
-    }
-
-    /// #2518: a window smaller than the NULL guard has none, so its arena may sit anywhere in it,
-    /// down to its first byte; a window the guard's size or larger keeps its arena off the guard.
-    #[test]
-    fn an_arena_clears_the_null_guard_of_a_window_that_has_one() {
-        for a in [ShadowArena::new(4096, 8192), ShadowArena::new(0, 4096)] {
-            assert_eq!(verify_module(&module(13, Some(a), vec![])), Ok(()), "{a:?}");
-        }
-        for (log2, a) in [
-            (14, ShadowArena::new(8192, 16384)),
-            (16, ShadowArena::new(G - DEFAULT_SHADOW_STRIDE, G)),
-            (16, ShadowArena::new(G - 8, G + DEFAULT_SHADOW_STRIDE - 8)),
-        ] {
-            assert!(
-                matches!(
-                    verify_module(&module(log2, Some(a), vec![])),
-                    Err(VerifyError::ShadowArenaInvalid { .. })
-                ),
-                "{a:?} in a 2^{log2} window"
-            );
-        }
-        let above = ShadowArena::new(G, G + DEFAULT_SHADOW_STRIDE);
-        assert_eq!(verify_module(&module(15, Some(above), vec![])), Ok(()));
     }
 }

@@ -175,11 +175,9 @@ fn an_eval_leaves_nothing_above_the_brk_for_the_next() {
 #[test]
 fn durable_freeze_thaw_replays_clock_and_grown_page() {
     let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let arena_base: u64 = 16448;
-    let src = format!(
-        r#"memory 17 shadow {arena_base} 65536
-func (i32, i32) -> (i64) {{
-block 0 (v0: i32, v1: i32) {{
+    let src = r#"memory 17
+func (i32, i32) -> (i64) {
+block 0 (v0: i32, v1: i32) {
   voff = i64.const 131072
   vlen = i64.const 65536
   vprot = i32.const 3
@@ -192,11 +190,10 @@ block 0 (v0: i32, v1: i32) {{
   vld = i64.load vaddr
   vsum = i64.add vc vld
   return vsum
-  }}
-}}
-"#
-    );
-    let m = temen_text::parse_module(&src).expect("parse durable guest");
+  }
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse durable guest");
     let bytes = temen_encode::encode_module(&m);
     let st = temen_browser::temen_durable_freeze(bytes.as_ptr(), bytes.len(), 42, 20);
     assert_eq!(st, STATUS_OK, "durable freeze must succeed");

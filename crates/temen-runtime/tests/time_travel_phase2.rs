@@ -193,9 +193,8 @@ block 2 (n2: i64, tot2: i64) {
         let snap1 = out1
             .snapshot
             .expect("first un-instrumented freeze must emit snapshot");
-        let art1 = decode_runtime_artifact(&snap1).expect("decode v60 FrameSnap artifact");
+        let art1 = decode_runtime_artifact(&snap1).expect("decode v61 FrameSnap artifact");
         assert!(art1.has_frames(), "{mode:?}: must carry TAG_FRAMES");
-        assert!(art1.shadow.is_none(), "{mode:?}: must have no ShadowArena");
         assert_eq!(art1.root_tls, 777);
 
         // Cross-engine Bytecode -> Cranelift FrameSnap thaw (#3319).

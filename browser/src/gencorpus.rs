@@ -15,10 +15,6 @@ use temen_browser::{
     capture_exec, durable_run, dynlink_exec, instantiate_exec, jit_exec, powerbox_exec,
     reflect_exec, region_exec, run_exec, STATUS_OK, STATUS_TRAP,
 };
-use temen_durable::{
-    init_durable_window, transform_module, write_state, STATE_NORMAL, STATE_REWINDING,
-    STATE_UNWINDING,
-};
 
 // Three op-family kernels lifted verbatim from `crates/temen/tests/bytecode_diff.rs` (known parseable
 // and engine-supported), plus a divide-by-zero trap kernel.
@@ -1805,7 +1801,7 @@ block 0 (vsp: i64, vh: i64) {
 // the first value is live across the second, so a freeze after the first spills it to the shadow
 // stack and a thaw reloads it. base = clock_v + (clock_v + 1). The `temen-durable` transform
 // instruments it; gencorpus bakes the *instrumented* module into the corpus.
-const DURABLE_SRC: &str = r#"memory 17 shadow 16448 65536
+const DURABLE_SRC: &str = r#"memory 17
 func (i32) -> (i64) {
 block 0 (v0: i32) {
   v1 = call.cap 2 0 () -> (i64) v0 ()
@@ -2496,37 +2492,18 @@ fn main() {
             if i + 1 == region.len() { "\n" } else { ",\n" },
         ));
     }
-    // Durability corpus — instrument the source, then NORMAL run, UNWINDING freeze, and REWINDING
-    // thaw (fed the freeze snapshot back). Each case bakes its window + clock + (status, value,
-    // snapshot) ground truth; the wasm side runs the *same* instrumented module over the *same* window.
+    // Durability corpus — un-instrumented module run over a fresh window.
     {
         let src = temen_text::parse_module(DURABLE_SRC).expect("parse durable src");
-        let inst = transform_module(&src).expect("durable transform scope");
-        let arena = src
-            .memory
-            .and_then(|x| x.shadow)
-            .expect("the durable corpus module declares its arena");
-        let bytes = temen_encode::encode_module(&inst);
+        let bytes = temen_encode::encode_module(&src);
         let file = "corpus/durable.temenc".to_string();
         std::fs::File::create(&file)
             .and_then(|mut f| f.write_all(&bytes))
             .expect("write durable module");
         let clock_v = 1000i64;
-        let mut normal = init_durable_window(1 << 17, arena);
-        write_state(&mut normal, arena, STATE_NORMAL);
-        let mut unwind = init_durable_window(1 << 17, arena);
-        write_state(&mut unwind, arena, STATE_UNWINDING);
-        let (sn, vn, snap_n, _) = durable_run(&inst, &normal, clock_v);
-        let (su, vu, snap_frozen, clk_after) = durable_run(&inst, &unwind, clock_v);
-        // Thaw: feed the freeze snapshot back as the window, flipped to REWINDING; clock continues.
-        let mut rewind = snap_frozen.clone();
-        write_state(&mut rewind, arena, STATE_REWINDING);
-        let (sr, vr, snap_r, _) = durable_run(&inst, &rewind, clk_after);
-        let cases = [
-            ("dur_normal", &normal, clock_v, sn, vn, &snap_n),
-            ("dur_freeze", &unwind, clock_v, su, vu, &snap_frozen),
-            ("dur_thaw", &rewind, clk_after, sr, vr, &snap_r),
-        ];
+        let normal = vec![0u8; 1 << 17];
+        let (sn, vn, snap_n, _) = durable_run(&src, &normal, clock_v);
+        let cases = [("dur_normal", &normal, clock_v, sn, vn, &snap_n)];
         json.push_str("],\n\"durable\":[\n");
         for (k, (name, win, clk, status, value, snap)) in cases.iter().enumerate() {
             json.push_str(&format!(

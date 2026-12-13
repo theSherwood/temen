@@ -1,31 +1,23 @@
-//! #1894 — a **POSIX guest freezes**. The personality captures its guest-visible state (memfs,
-//! root process fd table and file offsets, allocator, cwd and environment) via
-//! [`temen_posix::Posix::capture_state`] / [`temen_posix::Posix::from_state`], while the guest
-//! execution freezes and thaws through native `temen-runtime` v56 snapshots across Bytecode and
-//! Cranelift.
-//!
-//! The guest `malloc`s, opens `/f` for writing, `chdir`s, then writes one byte per loop iteration;
-//! the freeze lands mid-loop. After the loop it `malloc`s again, closes, re-opens `/f` and reads it
-//! back. Uninterrupted and thawed alike it answers `20·1000 + 1`, and the thawed personality's cwd
-//! is `/d`.
+//! #1894 & #3319 — a **POSIX guest freezes**. The personality captures its guest-visible state
+//! (memfs, root process fd table and file offsets, allocator, cwd and environment) via
+//! [`temen_posix::Posix::capture_state`] / [`temen_posix::Posix::from_state`], while the
+//! un-instrumented guest freezes and thaws natively via canonical `FrameSnap` snapshots across
+//! Bytecode and Cranelift.
 
-use temen_durable::{
-    arm_freeze_after_backedges, init_durable_window, transform_module_assume_confined,
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, Mutex,
 };
-use temen_ir::durable_abi::ShadowArena;
-use temen_ir::{handles, Memory, Module};
-use temen_kernel::ContextExit;
+use temen_ir::{handles, Module};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem};
 use temen_posix::Posix;
-use temen_runtime::module_digest;
-use temen_runtime::{compile_bytecode, compile_cranelift, run, thaw, RunConfig, RunMode};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, module_digest, run, thaw, CapHandler, CapResult,
+    RunConfig, RunMode,
+};
 
-const ARENA: ShadowArena = ShadowArena::new(16448, 65536);
-const SIZE_LOG2: u8 = 17;
-const WINDOW: usize = 1 << SIZE_LOG2;
 const HEAP: (u64, u64) = (100_000, 120_000);
 
-/// `op(args)` on the personality: `call.cap HOST_PROC op`, every argument and result an `i64`.
-/// Host-armed back-edge freeze lands mid-loop with `/f` open and half-written.
 const SRC: &str = r#"
 memory 17
 data 66000 "/f"
@@ -77,60 +69,115 @@ block 2 (vl2: i32, vfd2: i64, vp12: i64) {
 }
 "#;
 
-fn instrumented() -> (Module, [u8; 32]) {
-    let src = SRC.replace("POSIX_H", &handles::pack(0, 1).to_string());
-    let mut m = temen_text::parse_module(&src).expect("parse");
-    m.memory = Some(Memory {
-        size_log2: SIZE_LOG2,
-        shadow: Some(ARENA),
-    });
-    let inst = transform_module_assume_confined(&m).expect("transform");
-    temen_verify::verify_module(&inst).expect("verify");
-    let digest = module_digest(&inst);
-    (inst, digest)
+struct FreezeOnNthWrite {
+    inner: Arc<dyn CapHandler>,
+    ctl: Mutex<Option<DomainControl>>,
+    writes: AtomicU32,
+    freeze_at: Option<u32>,
 }
 
-fn seed_with_data(inst: &Module, mut win: Vec<u8>) -> Vec<u8> {
-    for seg in &inst.data {
-        let start = seg.offset as usize;
-        let end = start + seg.bytes.len();
-        if end > win.len() {
-            win.resize(end, 0);
+impl CapHandler for FreezeOnNthWrite {
+    fn call(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let out = self.inner.call(domain, ctx, handle, type_id, op, args, mem);
+        if op == 0 {
+            let n = self.writes.fetch_add(1, Ordering::AcqRel);
+            if self.freeze_at == Some(n) {
+                if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                    ctl.trigger_freeze();
+                }
+            }
         }
-        win[start..end].copy_from_slice(&seg.bytes);
+        out
     }
-    win
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        let out = self
+            .inner
+            .call_ex(domain, ctx, handle, type_id, op, args, mem);
+        if op == 0 {
+            let n = self.writes.fetch_add(1, Ordering::AcqRel);
+            if self.freeze_at == Some(n) {
+                if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                    ctl.trigger_freeze();
+                }
+            }
+        }
+        out
+    }
+}
+
+fn guest_module() -> (Module, [u8; 32]) {
+    let src = SRC.replace("POSIX_H", &handles::pack(0, 1).to_string());
+    let m = temen_text::parse_module(&src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 fn posix_cfg(
     posix: &Posix,
     mode: RunMode,
     digest: [u8; 32],
-    init_mem: Option<Vec<u8>>,
+    freeze_at_write: Option<u32>,
 ) -> RunConfig {
     let mut cfg = RunConfig {
         mode,
-        init_mem,
         module_digest: Some(digest),
         ..RunConfig::default()
     };
     cfg.limits.fuel = 10_000_000;
     posix.configure_run(&mut cfg);
+    if freeze_at_write.is_some() {
+        let wrapper = Arc::new(FreezeOnNthWrite {
+            inner: cfg.caps,
+            ctl: Mutex::new(None),
+            writes: AtomicU32::new(0),
+            freeze_at: freeze_at_write,
+        });
+        let w_cb = Arc::clone(&wrapper);
+        let prev = cfg.on_domain_created.take();
+        cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+            if let Some(ref p) = prev {
+                p(id, ctl.clone());
+            }
+            if id == DomainId(0) {
+                *w_cb.ctl.lock().unwrap() = Some(ctl);
+            }
+        }));
+        cfg.caps = wrapper;
+    }
     cfg
 }
 
 #[test]
 fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
-    let (inst, digest) = instrumented();
+    let (m, digest) = guest_module();
 
     // Uninterrupted run on Cooperative Bytecode.
     let posix = Posix::new_runtime(HEAP.0, HEAP.1, Vec::new());
-    let win = seed_with_data(&inst, init_durable_window(WINDOW, ARENA));
     let out = run(
-        compile_bytecode(&inst).expect("compile"),
+        compile_bytecode(&m).expect("compile"),
         0,
         &[],
-        posix_cfg(&posix, RunMode::Cooperative, digest, Some(win)),
+        posix_cfg(&posix, RunMode::Cooperative, digest, None),
     );
     assert_eq!(
         out.exit,
@@ -139,16 +186,13 @@ fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
     );
     assert_eq!(posix.read_file("/f"), Some(vec![b'x'; 20]));
 
-    // Freeze mid-loop on Cooperative Bytecode (host-armed after 10 back-edges), with `/f` open
-    // and part-written.
+    // Freeze mid-loop after 10 writes on Cooperative Bytecode, with `/f` open and part-written.
     let posix_f = Posix::new_runtime(HEAP.0, HEAP.1, Vec::new());
-    let mut fwin = seed_with_data(&inst, init_durable_window(WINDOW, ARENA));
-    arm_freeze_after_backedges(&mut fwin, ARENA, 10);
     let frozen = run(
-        compile_bytecode(&inst).expect("compile"),
+        compile_bytecode(&m).expect("compile"),
         0,
         &[],
-        posix_cfg(&posix_f, RunMode::Cooperative, digest, Some(fwin)),
+        posix_cfg(&posix_f, RunMode::Cooperative, digest, Some(9)),
     );
     let snap = frozen.snapshot.expect("expected mid-loop freeze snapshot");
     let state = posix_f.capture_state();
@@ -167,9 +211,9 @@ fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
             partial.len()
         );
         let eng = if cl {
-            compile_cranelift(&inst).expect("compile cranelift")
+            compile_cranelift(&m).expect("compile cranelift")
         } else {
-            compile_bytecode(&inst).expect("compile bytecode")
+            compile_bytecode(&m).expect("compile bytecode")
         };
         let thawed = thaw(
             eng,
@@ -186,7 +230,6 @@ fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
         );
         assert_eq!(restored.read_file("/f"), Some(vec![b'x'; 20]));
 
-        // §12.6: the thawed personality's state re-captures to the bytes it was restored from.
         let again = Posix::from_state(&restored.capture_state()).expect("re-restore");
         assert_eq!(again.capture_state(), restored.capture_state());
     }

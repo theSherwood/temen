@@ -245,14 +245,10 @@ block 0 (x: i64) {
     let snap1 = out1
         .snapshot
         .expect("Cranelift un-instrumented freeze #1 must emit snapshot");
-    let art1 = decode_runtime_artifact(&snap1).expect("decode Cranelift v60 FrameSnap artifact");
+    let art1 = decode_runtime_artifact(&snap1).expect("decode Cranelift v61 FrameSnap artifact");
     assert!(
         art1.has_frames(),
         "Cranelift snapshot must carry TAG_FRAMES"
-    );
-    assert!(
-        art1.shadow.is_none(),
-        "Cranelift snapshot must have no ShadowArena"
     );
     assert_eq!(art1.root_tls, 777);
 
@@ -1505,20 +1501,6 @@ block 3 (i: i64, acc: i64) {
         }
     }
 
-    let make_durable = |m: &Module| -> Engine {
-        let mut dm = m.clone();
-        if let Some(mc) = dm.memory.as_mut() {
-            mc.shadow = Some(temen_ir::durable_abi::ShadowArena {
-                base: 49152,
-                end: 65536,
-                stride: 8192,
-            });
-        }
-        let transformed =
-            temen_durable::transform(&dm, &temen_durable::TransformOpts::DURABLE).unwrap();
-        compile_cranelift(&transformed.module).unwrap()
-    };
-
     let cases: &[(&str, &Module)] = &[
         ("tight_loop_50M", &loop_m),
         ("fib_32", &fib_m),
@@ -1527,15 +1509,14 @@ block 3 (i: i64, acc: i64) {
     ];
 
     eprintln!(
-        "\n{:<16} {:>12} {:>12} {:>12} {:>10} {:>10}",
-        "benchmark", "no-freeze", "freezable", "durable", "frz/nof", "dur/frz"
+        "\n{:<16} {:>12} {:>12} {:>10}",
+        "benchmark", "no-freeze", "freezable", "frz/nof"
     );
     for &(name, m) in cases {
         let eng_nof = Engine::Cranelift(Arc::new(
             compile_kernel_module_freezable(m, BoundMode::DynamicVmCtx, false).unwrap(),
         ));
         let eng_frz = compile_cranelift(m).unwrap();
-        let eng_dur = make_durable(m);
 
         let measure = |eng: &Engine| -> f64 {
             let mut best = f64::INFINITY;
@@ -1558,15 +1539,12 @@ block 3 (i: i64, acc: i64) {
 
         let ms_nof = measure(&eng_nof);
         let ms_frz = measure(&eng_frz);
-        let ms_dur = measure(&eng_dur);
         eprintln!(
-            "{:<16} {:>10.2}ms {:>10.2}ms {:>10.2}ms {:>9.2}x {:>9.2}x",
+            "{:<16} {:>10.2}ms {:>10.2}ms {:>9.2}x",
             name,
             ms_nof,
             ms_frz,
-            ms_dur,
-            ms_frz / ms_nof,
-            ms_dur / ms_frz
+            ms_frz / ms_nof
         );
     }
 }

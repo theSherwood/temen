@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use temen_durable::transform_module_assume_confined;
 use temen_ir::{cap_id, errno, Data, Module};
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, Trap, TrustSet,
@@ -728,9 +727,9 @@ impl CapHandler for FreezeOnCallCap {
 ///    attestation (never the forged value from the untrusted snapshot bytes).
 #[test]
 fn attester_refuses_snapshot_and_thaw_rejects_forged_attestation() {
-    let mut raw = parse(
+    let mut inst = parse(
         r#"
-memory 17 shadow 32768 65536
+memory 17
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -745,8 +744,7 @@ block 0 () {
 }
 "#,
     );
-    push_bytes(&mut raw, 28672, b"trig");
-    let inst = transform_module_assume_confined(&raw).expect("durable transform");
+    push_bytes(&mut inst, 28672, b"trig");
     temen_verify::verify_module(&inst).expect("verify durable");
     let digest = module_digest(&inst);
 

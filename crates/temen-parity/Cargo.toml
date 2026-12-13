@@ -26,8 +26,6 @@ temen-runtime.workspace = true
 temen-jit.workspace = true
 temen-wasm-jit.workspace = true
 temen-run = { path = "../temen-run" }
-# #2545: the `frozen and thawed` runners instrument a probe and round-trip it through the v56 codec.
-temen-durable.workspace = true
 temen-snapshot.workspace = true
 
 [[bin]]

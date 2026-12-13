@@ -3,9 +3,6 @@
 //! the interpreter-vs-JIT differential (`jit_fuzz.rs`). A failure here is a backend
 //! divergence in the durable transform's emitted IR.
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 #[path = "support/durjit.rs"]
 mod durjit;
 
@@ -20,7 +17,7 @@ fn freeze_thaw_cross_backend_over_generated_modules() {
     }
 }
 
-// R8, deterministic: a `call.dyn` to a may-suspend target must freeze byte-identically and thaw
+// R8, deterministic: a `call.dyn` to a may-suspend target must freeze and thaw
 // across the interp/JIT boundary, exactly like a direct propagated `call` — not left to fuzz-seed
 // luck. `A →(call.dyn slot 1)→ B(leaf call.cap)`; the natural table maps slot 1 → func 1.
 #[test]
@@ -46,11 +43,8 @@ block 0 (v0: i32) {
 }
 "#;
     let mut m = temen_text::parse_module(src).expect("parse indirect module");
-    m.memory = Some(temen_ir::Memory {
-        size_log2: 18,
-        shadow: Some(TEST_ARENA),
-    });
-    durjit::check_xbackend(&m, 42);
+    m.memory = Some(temen_ir::Memory { size_log2: 18 });
+    durjit::check_xbackend(&m, 42, false);
 }
 
 #[test]

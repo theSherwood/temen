@@ -1,7 +1,6 @@
 //! Native integration tests for the canonical v56 `temen_snapshot::runtime` codec (zero
 //! `temen-interp` dependency).
 
-use temen_ir::durable_abi::ShadowArena;
 use temen_snapshot::runtime::{
     decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesKind,
     ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap,
@@ -16,8 +15,6 @@ fn minimal_artifact() -> RuntimeArtifact {
         module_digest: [0x11; 32],
         reserved_log2: 18,
         mapped_bytes: 1 << 16,
-        shadow: Some(ShadowArena::new(32768, 49152)),
-        root_sp: 65536,
         root_tls: 0,
         attestation: 0,
         pages: vec![],
@@ -58,7 +55,6 @@ fn minimal_child_artifact() -> RuntimeArtifact {
 #[test]
 fn full_runtime_artifact_roundtrips_canonically() {
     let mut art = minimal_artifact();
-    art.root_sp = 61440;
     art.root_tls = 0x2000;
     art.pages = vec![
         PageSnap {
@@ -95,8 +91,6 @@ fn full_runtime_artifact_roundtrips_canonically() {
         entry_func: 1,
         arg: 77,
         arg1: 11,
-        durable_slot: 1,
-        sp: 40960,
         tls: 0x3000,
         completed: None,
     });
@@ -105,8 +99,6 @@ fn full_runtime_artifact_roundtrips_canonically() {
         entry_func: 0,
         arg: 0,
         arg1: 0,
-        durable_slot: 0,
-        sp: 0,
         tls: 0,
         completed: Some(temen_snapshot::runtime::CompletedExitSnap::Returned(105)),
     });
@@ -115,16 +107,12 @@ fn full_runtime_artifact_roundtrips_canonically() {
         gen: 5,
         entry_func: 2,
         arg0: -9,
-        durable_slot: 2,
-        sp: 45056,
         tls: 0,
         consumed: true,
     });
     art.serve_handlers.push(ServeHandlerSnap {
         ticket: 99,
         func_idx: 3,
-        durable_slot: 3,
-        sp: 49152,
         tls: 0x4000,
     });
     art.budgets.push(BudgetNodeSnap {
@@ -259,6 +247,56 @@ fn full_runtime_artifact_roundtrips_canonically() {
         live_ref_slots: vec![(3, 0), (4, 0)],
     });
     art.host_caps = vec![("posix".into(), vec![1, 2, 3]), ("fs".into(), vec![])];
+    let frame = FrameSnap {
+        unit_id: 0,
+        func: 0,
+        block: 0,
+        inst: 0,
+        invoke_flags: 0,
+        values: vec![],
+    };
+    art.context_frames = vec![
+        ContextFramesSnap {
+            kind: ContextFramesKind::Root,
+            frames: vec![frame.clone()],
+            setjmps: vec![],
+            next_setjmp_token: 0,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        },
+        ContextFramesSnap {
+            kind: ContextFramesKind::Thread(2),
+            frames: vec![frame.clone()],
+            setjmps: vec![],
+            next_setjmp_token: 0,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        },
+        ContextFramesSnap {
+            kind: ContextFramesKind::Fiber(3),
+            frames: vec![frame.clone()],
+            setjmps: vec![],
+            next_setjmp_token: 0,
+            upcall_depths: vec![],
+            pending_resume: true,
+            entry_pending_safepoint: false,
+            is_fiber: true,
+        },
+        ContextFramesSnap {
+            kind: ContextFramesKind::ServeHandler(99),
+            frames: vec![frame],
+            setjmps: vec![],
+            next_setjmp_token: 0,
+            upcall_depths: vec![],
+            pending_resume: false,
+            entry_pending_safepoint: false,
+            is_fiber: false,
+        },
+    ];
 
     let bytes = encode_runtime_artifact(&art);
     let decoded = decode_runtime_artifact(&bytes).expect("decode canonical runtime artifact");
@@ -451,14 +489,11 @@ fn decode_rejects_writable_page_or_post_on_sealed_region() {
 #[test]
 fn context_frames_roundtrip_and_fail_closed() {
     let mut art = minimal_artifact();
-    art.shadow = None;
     art.threads.push(ThreadSnap {
         ctx_id: 1,
         entry_func: 2,
         arg: 10,
         arg1: 20,
-        durable_slot: 0,
-        sp: 0,
         tls: 99,
         completed: None,
     });
@@ -467,8 +502,6 @@ fn context_frames_roundtrip_and_fail_closed() {
         gen: 1,
         entry_func: 3,
         arg0: 42,
-        durable_slot: 0,
-        sp: 0,
         tls: 0,
         consumed: true,
     });

@@ -16,10 +16,7 @@ fn module(f: Func) -> Module {
         tls: Vec::new(),
         types: vec![],
         funcs: vec![f],
-        memory: Some(Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(Memory { size_log2: 16 }),
         data: vec![],
         imports: vec![],
         exports: vec![],

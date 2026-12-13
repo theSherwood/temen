@@ -8,10 +8,8 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crate::probes::{self, Embedder, Outside, Stopper, ARENA};
+use crate::probes::{self, Embedder, Outside, Stopper};
 use crate::support::capability_probe::ProbeBox;
-use temen_durable::{init_durable_window, write_state};
-use temen_ir::durable_abi::STATE_UNWINDING;
 use temen_ir::Module;
 use temen_kernel::ContextExit;
 use temen_parity::run_modes::{Config, Executor, Property, Props};
@@ -337,8 +335,8 @@ fn reactor(g: &Guest, held: bool, armed: bool) -> End {
 /// The reservation a durable run's window sits in: room for a probe that grows its window.
 const DURABLE_RESERVED_LOG2: u8 = 18;
 
-/// Run `g` durably on `x`: uninterrupted, then frozen at its first safepoint (`STATE_UNWINDING`),
-/// serialized by the v56 codec, and thawed via `temen_runtime::thaw_with_args`.
+/// Run `g` durably on `x`: uninterrupted, then frozen at its first safepoint (`ctl.trigger_freeze()`),
+/// serialized by the snapshot codec, and thawed via `temen_runtime::thaw_with_args`.
 fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
     let inst = match probes::instrumented(g.module) {
         Ok(inst) => inst,
@@ -348,8 +346,6 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
     let Some(whole_eng) = compile_for(x, &inst) else {
         return End::Declined;
     };
-    let size = 1usize << inst.memory.expect("instrumented declares it").size_log2;
-    let fresh = init_durable_window(size, ARENA);
     let mode = match x {
         Executor::Pump => RunMode::Cooperative,
         Executor::Cranelift => RunMode::Parallel,
@@ -363,7 +359,7 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
     let continued = g.outside == Outside::Continue;
     let (mut pb, args) = unheld(&inst, g, &e, continued);
     pb.reserved_size_log2 = Some(dur_res_log2);
-    pb.init_mem = Some(fresh.clone());
+    pb.durable_run = Some(true);
     pb.module_digest = Some(digest);
     let (cfg, _std_pb, _keep) = pb.into_run_config(mode);
     let whole = end_of_exit(run(whole_eng, 0, &args, cfg).exit);
@@ -372,19 +368,27 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
         return whole;
     }
 
-    // 2. Frozen run (`STATE_UNWINDING` set from start).
+    // 2. Frozen run (`ctl.trigger_freeze()` armed on domain creation).
     let Some(freeze_eng) = compile_for(x, &inst) else {
         return End::Declined;
     };
     let e = Embedder::durable();
-    let mut cut = fresh;
-    write_state(&mut cut, ARENA, STATE_UNWINDING);
     let (mut pb, args) = unheld(&inst, g, &e, false);
     pb.reserved_size_log2 = Some(dur_res_log2);
-    pb.init_mem = Some(cut);
+    pb.durable_run = Some(true);
     pb.module_digest = Some(digest);
-    let (cfg, _std_pb, _keep) = pb.into_run_config(mode);
+    let (mut cfg, _std_pb, _keep) = pb.into_run_config(mode);
+    let prev_cb = cfg.on_domain_created.take();
+    cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+        if let Some(ref prev) = prev_cb {
+            prev(id, ctl.clone());
+        }
+        if id == temen_kernel::DomainId(0) {
+            ctl.trigger_freeze();
+        }
+    }));
     let out = run(freeze_eng, 0, &args, cfg);
+    let frozen_clean = matches!(out.exit, ContextExit::Returned(ref v) if v.is_empty());
     let froze = end_of_exit(out.exit);
     let snap = out.snapshot;
     let refused_note = out
@@ -395,25 +399,26 @@ fn durable(x: Executor, g: &Guest, armed: bool, want: &End) -> End {
     // Drop `_keep` only after `run` finished (so `validate_durable_cut` saw any external holders!).
     drop(_keep);
 
-    let thawed = match (froze, snap, refused_note) {
-        (End::Value(0), Some(snap_bytes), _) => {
+    let thawed = match (frozen_clean, froze, snap, refused_note) {
+        (true, _, Some(snap_bytes), _) => {
             let Some(thaw_eng) = compile_for(x, &inst) else {
                 e.stopper.close();
                 return End::Declined;
             };
             let (mut tpb, targs) = unheld(&inst, g, &e, armed);
             tpb.reserved_size_log2 = Some(dur_res_log2);
+            tpb.durable_run = Some(true);
             let (tcfg, _tstd, _tkeep) = tpb.into_run_config(mode);
             match thaw_with_args(thaw_eng, digest, 0, &targs, &snap_bytes, tcfg) {
                 Ok(tout) => end_of_exit(tout.exit),
                 Err(why) => End::Stuck(format!("thaw failed: {why}")),
             }
         }
-        (End::Value(0), None, Some(note)) if note.contains("non-durable") => End::Declined,
-        (End::Value(0), None, Some(note)) => End::Stuck(note),
-        (End::Value(0), None, None) => End::Stuck("the run ended before its freeze landed".into()),
-        (End::Declined, _, _) => End::Declined,
-        (other, _, _) => End::Stuck(format!("the freeze did not unwind the root: {other:?}")),
+        (true, _, None, Some(note)) if note.contains("non-durable") => End::Declined,
+        (true, _, None, Some(note)) => End::Stuck(note),
+        (true, _, None, None) => End::Stuck("the run ended before its freeze landed".into()),
+        (_, End::Declined, _, _) => End::Declined,
+        (_, other, _, _) => End::Stuck(format!("the freeze did not unwind the root: {other:?}")),
     };
     e.stopper.close();
     match thawed {

@@ -377,7 +377,7 @@ import 4 \"argc\" () -> (i64)\n";
 /// form. Either way `fork`, `wait4` and `exit` go through the form.
 fn pipe_guest(form: Form, minted: bool) -> String {
     let head = format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}\
+        "memory 17\n\n{IMPORTS}\
          import 5 \"pipe_read\" (i64, i64) -> (i64)\n\
          import 6 \"pipe_write\" (i64, i64) -> (i64)\n\
          import 7 \"pipe_close\" () -> (i64)\n\n\
@@ -490,7 +490,7 @@ fn pipe_guest(form: Form, minted: bool) -> String {
 /// step held. The child exits 7 once all of it is written, 8 if a write failed.
 fn backpressure_guest(form: Form) -> String {
     let head = format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}\n\
+        "memory 17\n\n{IMPORTS}\n\
          data 41000 \"\\xab\\xcd\\x00\\x00\"\n\n"
     );
     format!(
@@ -613,7 +613,7 @@ fn guest(form: Form, body: Body) -> String {
     // placement is the module's (INVARIANTS.md #16), clear of the data below. The interpreters
     // fork without one, so it changes nothing there.
     let head = format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}\n\
+        "memory 17\n\n{IMPORTS}\n\
          data 40000 \"/bin/c\\x00\"\n\
          data 41000 \"\\xab\\xcd\\x00\\x00\"\n\n"
     );
@@ -806,7 +806,7 @@ import 6 \"pipe_adopt\" (i64, i64, i64) -> (i64)\n";
 fn spawn_guest(form: Form, argv: bool) -> String {
     let argv_ptr = if argv { "\\xf8\\xa7" } else { "\\x00\\x00" };
     format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
+        "memory 17\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
          data 40000 \"/bin/c\\x00\"\n\
          data 41000 \"\\xab\\xcd\\x00\\x00\"\n\
          data 42000 \"x\\x00\"\n\
@@ -878,7 +878,7 @@ fn spawn_stdin_guest(form: Form) -> String {
     ]
     .concat();
     format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
+        "memory 17\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
          data 40000 \"/bin/c\\x00\"\n\
          data 41000 \"\\xab\\xcd\\x00\\x00\"\n\
          data 46000 \"x\"\n\
@@ -943,7 +943,7 @@ fn spawn_output_guest(form: Form, threaded: bool) -> String {
         "vr = call 1 (vz, vz)"
     };
     format!(
-        "memory 17 shadow 65536 69632\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
+        "memory 17\n\n{IMPORTS}{SPAWN_IMPORTS}\n\
          data 40000 \"/bin/c\\x00\"\n\
          data 41000 \"\\xab\\xcd\\x00\\x00\"\n\
          data 47000 \"\\x40\\x9c\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\xbb\\x00\\x00\\x00\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\"\n\n\

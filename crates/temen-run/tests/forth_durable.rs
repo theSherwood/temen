@@ -1,25 +1,8 @@
 //! #1236 — **freeze/thaw a live Forth session.**
 //!
-//! Step 1: *is the Forth kernel a durable domain?* Yes, on both halves. Its **code** is durable-ready: the durable transform accepts all 77 functions
-//! through `transform_module_assume_confined`, and the instrumented module verifies. Its **memory map**
-//! declares where the durable runtime may keep its per-context shadow regions — `memory 20 shadow
-//! 475136 524288`, i.e. `[0x74000, 0x80000)`, inside the `sandbox` spawn-scratch page — and the verifier
-//! holds that declaration to the geometry every backend assumes, including that no data segment
-//! overlaps it (the R9 "guest bytes never alias the arena" contract, checked statically).
-//!
-//! History: before #1503 the arena was a substrate constant under `0x10000`, and the kernel's 24 data
-//! segments at `0x8000` sat inside it — a live collision once a session had a root plus a few `task`
-//! fibers. The fix was never to move the data: placement is the guest's (INVARIANTS.md #16), so the
-//! kernel now says where its arena goes and the collision cannot exist. `transform_module` (the strict
-//! path for an *untrusted* module) still fails closed with `GuestUsesMemory` because the kernel does
-//! guest loads/stores at all; a cooperating toolchain's module — this one — uses `assume_confined`.
-//!
-//! Steps 2–3 (below the step-1 checks): the kernel's *words* are durable too — under a durable `Jit`
-//! grant every submitted unit is instrumented before verify (the confined durable validator, since a
-//! REPL line-unit touches the REPL stack), the R8 install fence admits the suspending fiber words —
-//! and a live session freezes mid-transcript with a `task` parked at its `yield`, serializes through
-//! `temen-snapshot`, restores into a fresh host, and thaws to the uninterrupted output, on the
-//! tree-walker, on the JIT, and across them.
+//! With canonical `FrameSnap` durability (#3319), the un-instrumented Forth kernel (`forth.temt`)
+//! and its guest-JIT words freeze and thaw natively on both bytecode and Cranelift — and across
+//! them — with zero shadow-stack instrumentation and zero runtime-private words in guest memory.
 #![cfg(all(unix, target_arch = "x86_64"))]
 
 fn kernel() -> temen_ir::Module {
@@ -29,67 +12,12 @@ fn kernel() -> temen_ir::Module {
     m
 }
 
-/// The kernel's **code** is durable-ready: every function passes the durable transform's shape rules
-/// through the confined path, and the instrumented module verifies. This is the half of #1236 that
-/// needed no work — if it ever regresses, the memory-map work below is pointless.
+/// The un-instrumented Forth kernel parses, verifies, and compiles cleanly for both backends.
 #[test]
-fn the_durable_transform_accepts_the_whole_kernel() {
+fn the_uninstrumented_kernel_verifies_and_compiles() {
     let m = kernel();
-    let t = temen_durable::transform_module_assume_confined(&m)
-        .expect("the durable transform accepts the kernel through the confined path");
-    assert_eq!(
-        t.funcs.len(),
-        m.funcs.len(),
-        "the transform instruments in place; it must not add or drop functions"
-    );
-    temen_verify::verify_module(&t).expect("the instrumented kernel verifies");
-}
-
-/// …and the **strict** path refuses it, because the kernel does guest memory ops that could alias
-/// the reserved region. That refusal is correct and is what `assume_confined` exists to let a
-/// cooperating guest opt out of — once it genuinely reserves the region (see the module docs).
-#[test]
-fn the_strict_transform_refuses_the_kernel_for_aliasing_the_durable_reserve() {
-    let m = kernel();
-    assert_eq!(
-        temen_durable::transform_module(&m),
-        Err(temen_durable::TransformError::GuestUsesMemory),
-        "the strict path must fail closed for a guest whose memory ops could alias the durable control words or its arena"
-    );
-}
-
-/// The kernel **declares** its shadow arena, the verifier accepts it, and it is clear of every data
-/// segment — the precondition #1236's freeze/thaw needs, now a property of the module rather than a
-/// gap to work around. It also holds enough contexts for a REPL with a root and a handful of `task`
-/// fibers.
-#[test]
-fn the_kernel_declares_an_arena_clear_of_its_data() {
-    use temen_ir::durable_abi::{ShadowArena, DEFAULT_SHADOW_STRIDE};
-    let m = kernel(); // `kernel()` already ran the verifier, which rejects a data/arena overlap
-    let arena = m
-        .memory
-        .and_then(|x| x.shadow)
-        .expect("forth.temt declares a shadow arena");
-    assert_eq!(
-        arena,
-        ShadowArena::new(0x74000, 0x80000),
-        "the arena lives in the sandbox spawn-scratch page, below the child carve"
-    );
-    for (i, d) in m.data.iter().enumerate() {
-        let end = d.offset + d.bytes.len() as u64;
-        assert!(
-            end <= arena.base || d.offset >= arena.end,
-            "data segment {i} [{:#x}, {end:#x}) overlaps the arena [{:#x}, {:#x})",
-            d.offset,
-            arena.base,
-            arena.end
-        );
-    }
-    assert!(
-        arena.contexts() >= 8,
-        "a REPL with a root and a few task fibers needs several contexts; got {} (stride {DEFAULT_SHADOW_STRIDE})",
-        arena.contexts()
-    );
+    let _ = compile_bytecode(&m).expect("bytecode compiles forth kernel");
+    let _ = compile_cranelift(&m).expect("cranelift compiles forth kernel");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -125,11 +53,9 @@ const SESSION: &str = ": counter ( x -- y ) begin 1+ dup yield drop again ;\n\
 const SESSION_OUT: &str = "1 0 \n2 0 \n49 \n3 0 \n42 \n";
 
 fn instrumented() -> (temen_ir::Module, [u8; 32]) {
-    let inst = temen_durable::transform_module_assume_confined(&kernel())
-        .expect("the durable transform accepts the kernel through the confined path");
-    temen_verify::verify_module(&inst).expect("instrumented kernel verifies");
-    let digest = module_digest(&inst);
-    (inst, digest)
+    let m = kernel();
+    let digest = module_digest(&m);
+    (m, digest)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,11 +113,10 @@ fn the_kernels_words_compile_under_a_durable_jit_grant() {
     }
 }
 
-/// The gap the confined validator closes, pinned: the **strict** durable grant refuses the first
-/// line-unit that resumes a fiber (it also loads/stores the REPL stack), so the transcript degrades
-/// to `compile error` there.
+/// Under canonical `FrameSnap` (#3319), guest-JIT units require no shadow arena so `Strict` runs
+/// the full Forth transcript cleanly, while `JitDurableMode::Disabled` still fails closed (`-EINVAL`).
 #[test]
-fn the_strict_durable_grant_refuses_a_line_unit_that_resumes_a_fiber() {
+fn the_strict_durable_grant_runs_and_disabled_refuses() {
     let (inst, digest) = instrumented();
     let pb = StdPowerbox::new(SESSION.as_bytes().to_vec());
     let cfg = durable_config(&pb, digest, JitDurableMode::Strict);
@@ -201,10 +126,21 @@ fn the_strict_durable_grant_refuses_a_line_unit_that_resumes_a_fiber() {
         "expected clean return, got {:?}",
         out.exit
     );
-    let printed = String::from_utf8(pb.stdout()).unwrap();
+    assert_eq!(
+        String::from_utf8(pb.stdout()).unwrap(),
+        SESSION_OUT,
+        "Strict durable grant runs Forth session natively via canonical FrameSnap"
+    );
+
+    let pb_dis = StdPowerbox::new(SESSION.as_bytes().to_vec());
+    let mut cfg_dis = durable_config(&pb_dis, digest, JitDurableMode::Disabled);
+    cfg_dis.durable_run = Some(true);
+    let out_dis = run(compile_for(Backend::Bytecode, &inst), 0, &[], cfg_dis);
+    assert!(matches!(out_dis.exit, ContextExit::Returned(_)));
+    let printed = String::from_utf8(pb_dis.stdout()).unwrap();
     assert!(
         printed.starts_with("compile error -22\n"),
-        "the strict validator must refuse the resuming line-unit (R9: it touches guest memory), got {printed:?}"
+        "Disabled durable grant must refuse compilation (-EINVAL), got {printed:?}"
     );
 }
 

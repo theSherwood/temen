@@ -2389,10 +2389,7 @@ impl Instance {
     fn window_override(&self, config: &RunConfig) -> Option<Module> {
         config.memory_size_log2.map(|size_log2| {
             let mut m = Module::clone(&self.module);
-            m.memory = Some(temen_ir::Memory {
-                size_log2,
-                shadow: None,
-            });
+            m.memory = Some(temen_ir::Memory { size_log2 });
             m
         })
     }

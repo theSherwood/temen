@@ -1687,7 +1687,7 @@ fn starts_or_joins(f: &Func) -> bool {
 fn serves_or_calls_a_server(f: &Func, include_ifaces: bool) -> bool {
     f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
         Inst::CapCall(c) => {
-            temen_ir::durable_abi::is_serve_op(c.type_id, c.op)
+            (c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == temen_ir::self_op::SVC_WAIT)
                 || (include_ifaces && temen_ir::is_non_builtin_iface(c.type_id))
         }
         _ => false,

@@ -610,3 +610,11 @@ durable, and no engine can address a word its window does not hold.) The substra
 guest's guarded code, so every engine refuses a page op over them, as over the NULL guard (owner
 decision 2026-10-15, #2426). The placement stays the guest's; only the protection of what it
 declared to the runtime is fixed.
+
+**Update (2026-12, `#3316` / `#3319`):** the in-window durable `ShadowArena` and `temen-durable`
+IR→IR shadow-stack transform are **retired**. Canonical host-captured IR frames (`TAG_FRAMES` /
+`FrameSnap`) live strictly in host memory and snapshot artifacts — **zero** runtime-private words
+now live inside any guest window, on any engine. Invariant #16 remains in force for any future
+runtime-private structure: if one ever must live inside a guest window, the guest module must
+declare and verify its placement, never a substrate constant.
+

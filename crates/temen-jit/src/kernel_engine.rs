@@ -34,7 +34,6 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{
     errno, AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, ImplExport,
     Import, Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator,
@@ -725,8 +724,6 @@ pub struct KernelVmCtx {
     pub setjmp_table: *mut c_void,
     /// Offset 112: per-Context async upcall nesting depth (capped at `MAX_SIG_HANDLER_NEST = 16`).
     pub upcall_depth: core::sync::atomic::AtomicU32,
-    /// Offset 120: per-Context durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
-    pub durable_shadow_base: u64,
     /// Host-only C-ABI entry trampoline table (`CompiledKernelModule::trampolines`), used by
     /// `invoke_upcall` to cross from `extern "C"` into `CallConv::Tail` guest signal handlers.
     pub trampolines: *const *const u8,
@@ -753,8 +750,8 @@ pub struct FastBridgeDispatch {
 
 impl FastBridgeDispatch {
     /// Direct slow-path dispatch (`krt_cap_call_r_slow`): lets a bridge opt out of
-    /// `cap_call_fast` once at activation setup (e.g. durable domains with a shadow arena or
-    /// external powerboxes) with zero per-call branch overhead (`#3297`).
+    /// `cap_call_fast` once at activation setup (e.g. external powerboxes) with zero per-call
+    /// branch overhead (`#3297`).
     #[inline]
     pub fn slow() -> Self {
         Self {
@@ -787,7 +784,6 @@ pub(crate) const OFF_GOT: i32 = 72;
 pub(crate) const OFF_TRAP_CODE: i32 = 80;
 pub(crate) const OFF_CARRIER_TLS: i32 = 88;
 pub(crate) const OFF_STACK_LIMIT: i32 = 96;
-pub(crate) const OFF_DURABLE_SHADOW_BASE: i32 = 120;
 
 const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, domain_poll) == OFF_DOMAIN_POLL as usize);
@@ -801,9 +797,6 @@ const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, trap_code) == OFF_TRAP_CODE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, carrier_tls) == OFF_CARRIER_TLS as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, stack_limit) == OFF_STACK_LIMIT as usize);
-    assert!(
-        core::mem::offset_of!(KernelVmCtx, durable_shadow_base) == OFF_DURABLE_SHADOW_BASE as usize
-    );
     assert!(core::mem::size_of::<KernelFnRecord>() == 24);
     assert!(core::mem::offset_of!(KernelFnRecord, type_id) == 0);
     assert!(core::mem::offset_of!(KernelFnRecord, code_ptr) == 8);
@@ -1376,7 +1369,6 @@ impl Drop for KernelBackedPage {
 struct KernelMemState {
     prots: Vec<PageProt>,
     backed: BTreeMap<u64, KernelBackedPage>,
-    shadow: Option<ShadowArena>,
 }
 
 fn validate_kernel_page_range(
@@ -1385,7 +1377,6 @@ fn validate_kernel_page_range(
     reserved: u64,
     null_guard: u64,
     page: u64,
-    shadow: Option<ShadowArena>,
 ) -> Result<(u64, u64, u64), i64> {
     if len == 0 || !off.is_multiple_of(page) || off < null_guard {
         return Err(errno::EINVAL);
@@ -1400,11 +1391,6 @@ fn validate_kernel_page_range(
     }
     let first = off / page;
     let last = (rounded_end / page) - 1;
-    if let Some(sh) = shadow {
-        if sh.fences(first, last, page) {
-            return Err(errno::EINVAL);
-        }
-    }
     Ok((first, last, rounded_end))
 }
 
@@ -1503,7 +1489,6 @@ impl KernelMemory {
             state: Mutex::new(KernelMemState {
                 prots,
                 backed: BTreeMap::new(),
-                shadow: None,
             }),
         }))
     }
@@ -1520,65 +1505,28 @@ impl KernelMemory {
             state: Mutex::new(KernelMemState {
                 prots: Vec::new(),
                 backed: BTreeMap::new(),
-                shadow: None,
             }),
         })
     }
 
     /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
-    /// child. Marks every page in `[0, mapped)` as `PageProt::None` and `PROT_NONE`, except pages
-    /// fenced by the declared shadow arena (`ShadowArena::fences`), which keep their existing
-    /// protection and hardware mapping so the runtime's control words and shadow arena are never
-    /// demand-paged. Installs the `declared_pages + 1`-byte access table (sentinel =
-    /// `PAGE_READ | PAGE_WRITE`).
+    /// child. Marks every page in `[0, mapped)` as `PageProt::None` and `PROT_NONE`, and installs
+    /// the `declared_pages + 1`-byte access table (sentinel = `PAGE_READ | PAGE_WRITE`).
     pub fn enable_demand_paging(&self) -> bool {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
-        let shadow = st.shadow;
-        // Apply hardware `Prot::None` to every contiguous non-fenced run in `[0, initial_bytes)`
-        // (coalesced to avoid splitting VMAs per page, #2268) while leaving shadow-arena pages
-        // mapped (#2164 / #2438).
-        let mut run_start: Option<u64> = None;
-        for pg in 0..npages {
-            let p = pg as u64;
-            if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
-                if let Some(start) = run_start.take() {
-                    let end = (p * page).min(initial_bytes);
-                    if end > start && !self.window.protect(start, end - start, Prot::None) {
-                        return false;
-                    }
-                }
-            } else if run_start.is_none() {
-                run_start = Some(p * page);
-            }
-        }
-        if let Some(start) = run_start {
-            if initial_bytes > start
-                && !self
-                    .window
-                    .protect(start, initial_bytes - start, Prot::None)
-            {
-                return false;
-            }
+        if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
+            return false;
         }
         st.prots.resize(npages, PageProt::None);
+        for p in &mut st.prots {
+            *p = PageProt::None;
+        }
         let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
-        for pg in 0..npages {
-            let p = pg as u64;
-            let prot = if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
-                st.prots[pg]
-            } else {
-                st.prots[pg] = PageProt::None;
-                PageProt::None
-            };
-            let bits = match prot {
-                PageProt::None => 0,
-                PageProt::Ro => temen_ir::PAGE_READ,
-                PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
-            };
-            tbl.push(AtomicU8::new(bits));
+        for _ in 0..npages {
+            tbl.push(AtomicU8::new(0));
         }
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
@@ -2076,14 +2024,8 @@ impl GuestMem for KernelMemory {
     fn map_anon(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) = validate_kernel_page_range(
-            offset,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        )?;
+        let (first, last, rounded_end) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
         for pg in first..=last {
             if st.backed.contains_key(&pg) {
                 return Err(errno::EEXIST);
@@ -2127,14 +2069,8 @@ impl GuestMem for KernelMemory {
     fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, _rounded_end) = validate_kernel_page_range(
-            offset,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        )?;
+        let (first, last, _rounded_end) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
         let span_len = (last - first + 1) * page;
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
@@ -2169,14 +2105,9 @@ impl GuestMem for KernelMemory {
         }
         let page = self.page_size();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok((first, last, _)) = validate_kernel_page_range(
-            offset,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        ) else {
+        let Ok((first, last, _)) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)
+        else {
             return 0;
         };
         let first_tail = declared.div_ceil(page);
@@ -2200,14 +2131,8 @@ impl GuestMem for KernelMemory {
     fn protect_range(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) = validate_kernel_page_range(
-            offset,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        )?;
+        let (first, last, rounded_end) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
         let span_len = (last - first + 1) * page;
         if prot == PageProt::Rw {
             for pg in first..=last {
@@ -2281,14 +2206,8 @@ impl GuestMem for KernelMemory {
         let page = self.page_size();
         let gran = self.region_page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) = validate_kernel_page_range(
-            win_off,
-            len,
-            self.reserved,
-            self.null_guard,
-            page,
-            st.shadow,
-        )?;
+        let (first, last, rounded_end) =
+            validate_kernel_page_range(win_off, len, self.reserved, self.null_guard, page)?;
         if !region_off.is_multiple_of(page) {
             return Err(errno::EINVAL);
         }
@@ -2380,11 +2299,6 @@ impl GuestMem for KernelMemory {
             });
         }
         runs
-    }
-
-    fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.shadow = shadow;
     }
 
     fn snapshot_prefix(&self, len: usize) -> Option<Vec<u8>> {
@@ -2509,18 +2423,12 @@ pub struct CompiledKernelModule {
     /// Guaranteed minimum runtime window reservation (`1 << size_log2` for non-PIC base modules,
     /// `0` for PIC libraries and guest-JIT units). Enforced fail-closed on every entry (#3285).
     pub min_reserved: u64,
-    /// Declared durable shadow arena (`Memory.shadow`), if any.
-    pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
-    /// True if the module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
-    pub durable_instrumented: bool,
     pub initial_data: Vec<KernelInitialData>,
     pub exports: Vec<(String, u32)>,
     pub types: Vec<TypeEntry>,
     pub imports: Vec<Import>,
     pub impl_exports: Vec<ImplExport>,
     pub bound_mode: BoundMode,
-    /// Durable tainted function signatures populated by `temen-runtime` for durable modules.
-    pub tainted_sigs: Vec<temen_ir::FuncType>,
     /// Machine-code source ranges for DWARF/GDB registration (`#3203`), empty without `-g`.
     src_ranges: Vec<crate::SrcRange>,
     src_files: Vec<String>,
@@ -2531,8 +2439,6 @@ pub struct CompiledKernelModule {
     pub child_entry_ok: bool,
     /// True if this compiled artifact carries §2.2 inline demand-page access-table checks.
     pub demand_paged: bool,
-    /// Remapped entry function index when auto-instrumented via `TransformOpts::fork` (`t.body[0]`).
-    pub fork_entry: Option<u32>,
     /// Original verified IR module for base modules (`unit_id == 0`) so a §14 demand-paged spawn
     /// can lazily compile its `demand_paged = true` variant without re-plumbing every embedder.
     pub source_module: Option<Arc<IrModule>>,
@@ -2747,7 +2653,6 @@ impl CompiledKernelModule {
             domain_poll,
             fuel,
             carrier_tls,
-            0,
             None,
             KernelGotHandle::NULL,
             bridge,
@@ -2768,7 +2673,6 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
-        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> KernelRunOutcome {
         self.run_entry_with_table(
@@ -2778,7 +2682,6 @@ impl CompiledKernelModule {
             domain_poll,
             fuel,
             carrier_tls,
-            durable_shadow_base,
             None,
             KernelGotHandle::NULL,
             bridge,
@@ -2798,7 +2701,6 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
-        durable_shadow_base: u64,
         fn_table: Option<&KernelFnTable>,
         initial_got: KernelGotHandle,
         bridge: Arc<dyn KernelBridge>,
@@ -2857,7 +2759,6 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
-            durable_shadow_base,
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
             cap_fast_tramp,
@@ -2933,7 +2834,6 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
-        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
         self.run_animated_entry_with_table(
@@ -2943,7 +2843,6 @@ impl CompiledKernelModule {
             domain_poll,
             fuel,
             carrier_tls,
-            durable_shadow_base,
             None,
             bridge,
         )
@@ -2959,7 +2858,6 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
-        durable_shadow_base: u64,
         fn_table: Option<&KernelFnTable>,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
@@ -2971,7 +2869,6 @@ impl CompiledKernelModule {
                 domain_poll,
                 fuel,
                 carrier_tls,
-                durable_shadow_base,
                 fn_table,
                 KernelGotHandle::NULL,
                 bridge,
@@ -3029,7 +2926,6 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
-            durable_shadow_base,
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
             cap_fast_tramp,
@@ -3561,7 +3457,6 @@ impl KernelFiberInner {
                 stack_limit: 0,
                 setjmp_table: core::ptr::null_mut(),
                 upcall_depth: core::sync::atomic::AtomicU32::new(0),
-                durable_shadow_base: 0,
                 trampolines: core::ptr::null(),
                 trampolines_len: 0,
                 cap_fast_tramp: krt_cap_call_r_dyn,
@@ -3640,7 +3535,6 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw).vmctx.stack_limit = 0;
     (*raw).vmctx.setjmp_table = core::ptr::null_mut();
     (*raw).vmctx.upcall_depth.store(0, Ordering::Relaxed);
-    (*raw).vmctx.durable_shadow_base = 0;
     (*raw).vmctx.trampolines = core::ptr::null();
     (*raw).vmctx.trampolines_len = 0;
     (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
@@ -3696,7 +3590,6 @@ impl KernelFiber {
         arg0: i64,
         memory: Arc<KernelMemory>,
         domain_poll: &AtomicU64,
-        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         Self::try_new_with_table(
@@ -3705,7 +3598,6 @@ impl KernelFiber {
             arg0,
             memory,
             domain_poll,
-            durable_shadow_base,
             None,
             KernelGotHandle::NULL,
             bridge,
@@ -3723,7 +3615,6 @@ impl KernelFiber {
         arg0: i64,
         memory: Arc<KernelMemory>,
         domain_poll: &AtomicU64,
-        durable_shadow_base: u64,
         fn_table: Option<Arc<KernelFnTable>>,
         initial_got: KernelGotHandle,
         bridge: Arc<dyn KernelBridge>,
@@ -3782,7 +3673,6 @@ impl KernelFiber {
                 stack_limit: 0,
                 setjmp_table: setjmp_ptr,
                 upcall_depth: core::sync::atomic::AtomicU32::new(0),
-                durable_shadow_base,
                 trampolines: tramp_ptr,
                 trampolines_len: tramp_len,
                 cap_fast_tramp,
@@ -3849,7 +3739,6 @@ impl KernelFiber {
         args: Vec<i64>,
         memory: Arc<KernelMemory>,
         domain_poll: &AtomicU64,
-        durable_shadow_base: u64,
         fn_table: Option<Arc<KernelFnTable>>,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
@@ -3909,7 +3798,6 @@ impl KernelFiber {
                 stack_limit: 0,
                 setjmp_table: setjmp_ptr,
                 upcall_depth: core::sync::atomic::AtomicU32::new(0),
-                durable_shadow_base,
                 trampolines: tramp_ptr,
                 trampolines_len: tramp_len,
                 cap_fast_tramp,
@@ -4161,7 +4049,6 @@ impl KernelFiber {
         _arg0: i64,
         _memory: Arc<KernelMemory>,
         _domain_poll: &AtomicU64,
-        _durable_shadow_base: u64,
         _bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         Err(Trap::FiberFault)
@@ -4174,7 +4061,6 @@ impl KernelFiber {
         _arg0: i64,
         _memory: Arc<KernelMemory>,
         _domain_poll: &AtomicU64,
-        _durable_shadow_base: u64,
         _fn_table: Option<Arc<KernelFnTable>>,
         _initial_got: KernelGotHandle,
         _bridge: Arc<dyn KernelBridge>,
@@ -4189,7 +4075,6 @@ impl KernelFiber {
         _args: Vec<i64>,
         _memory: Arc<KernelMemory>,
         _domain_poll: &AtomicU64,
-        _durable_shadow_base: u64,
         _fn_table: Option<Arc<KernelFnTable>>,
         _bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
@@ -5391,7 +5276,7 @@ pub fn compile_kernel_module(
     m: &IrModule,
     bound_mode: BoundMode,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_module_opts(m, bound_mode, false, None)
+    compile_kernel_module_opts(m, bound_mode, false)
 }
 
 /// Compile a verified [`IrModule`] with explicit `freezable` toggle (used by benchmarks to compare
@@ -5402,20 +5287,19 @@ pub fn compile_kernel_module_freezable(
     freezable: bool,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
     let (compiled, _) =
-        compile_kernel_unit_inner(m, bound_mode, 0, None, false, None, None, None, freezable)?;
+        compile_kernel_unit_inner(m, bound_mode, 0, None, false, None, None, freezable)?;
     crate::record_module_compile();
     Ok(compiled)
 }
 
 /// Compile a verified [`IrModule`] with optional §2.2 `demand_paged` inline access-table checks
-/// and optional `TransformOpts::fork` remapped `fork_entry` (Invariant 15: single codegen path).
+/// (Invariant 15: single codegen path).
 pub fn compile_kernel_module_opts(
     m: &IrModule,
     bound_mode: BoundMode,
     demand_paged: bool,
-    fork_entry: Option<u32>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_module_cached(m, bound_mode, demand_paged, fork_entry, None)
+    compile_kernel_module_cached(m, bound_mode, demand_paged, None)
 }
 
 /// Like [`compile_kernel_module_opts`], additionally reading/writing validated machine code from
@@ -5426,20 +5310,10 @@ pub fn compile_kernel_module_cached(
     m: &IrModule,
     bound_mode: BoundMode,
     demand_paged: bool,
-    fork_entry: Option<u32>,
     code_dir: Option<&crate::CodeDir>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, replayed) = compile_kernel_unit_inner(
-        m,
-        bound_mode,
-        0,
-        None,
-        demand_paged,
-        fork_entry,
-        code_dir,
-        None,
-        true,
-    )?;
+    let (compiled, replayed) =
+        compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, code_dir, None, true)?;
     if !replayed {
         crate::record_module_compile();
     }
@@ -5460,7 +5334,6 @@ pub fn compile_kernel_library(
         0,
         None,
         false,
-        None,
         None,
         Some(unit),
         false,
@@ -5486,7 +5359,6 @@ pub fn compile_kernel_unit(
         unit_id,
         ref_func_slots,
         false,
-        None,
         None,
         None,
         true,
@@ -5697,7 +5569,6 @@ fn compile_kernel_unit_inner(
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
     demand_paged: bool,
-    fork_entry: Option<u32>,
     code_dir: Option<&crate::CodeDir>,
     pic_unit: Option<&temen_ir::LinkUnit>,
     freezable: bool,
@@ -5945,13 +5816,8 @@ fn compile_kernel_unit_inner(
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
         } | if freezable { 2 } else { 0 };
-        let key = crate::code_dir::kernel_key(
-            &digest,
-            mode_tag,
-            demand_paged,
-            mem::page_size() as u64,
-            fork_entry,
-        );
+        let key =
+            crate::code_dir::kernel_key(&digest, mode_tag, demand_paged, mem::page_size() as u64);
         Some((dir, key))
     });
 
@@ -6472,14 +6338,13 @@ fn compile_kernel_unit_inner(
         })
         .collect();
     let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
-    // #2219: §14 child images always enter at function 0 (or `fork_entry` when fork-instrumented),
+    // #2219: §14 child images always enter at function 0,
     // matching `temen_ir::check_spawn_record`, even when other functions export `"main"` / `"_start"`.
     let child_entry_ok = m
         .funcs
-        .get(fork_entry.unwrap_or(0) as usize)
+        .first()
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = temen_ir::module_is_durable(m);
     let pic_meta = match (pic_unit, pic_info) {
         (Some(u), Some(pi)) => Some(Box::new(KernelPicMeta {
             layout: pi.layout,
@@ -6518,15 +6383,12 @@ fn compile_kernel_unit_inner(
             func_arities,
             memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
             min_reserved,
-            shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
-            durable_instrumented,
             initial_data,
             exports,
             types: m.types.clone(),
             imports: m.imports.clone(),
             impl_exports: m.impl_exports.clone(),
             bound_mode,
-            tainted_sigs: Vec::new(),
             src_ranges,
             src_files,
             func_names,
@@ -6534,7 +6396,6 @@ fn compile_kernel_unit_inner(
             var_locs,
             child_entry_ok,
             demand_paged,
-            fork_entry,
             source_module: pic_unit.is_none().then(|| Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
@@ -6965,7 +6826,6 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::DataSym(_)
                 | Inst::DataTop
                 | Inst::RefSym { .. }
-                | Inst::DurableShadowBase
                 | Inst::VcpuTlsGet
                 | Inst::VcpuTlsSet { .. }
                 | Inst::IntBin { .. }
@@ -9947,12 +9807,6 @@ fn lower_inst(
             vec![b.ins().shuffle(v(*a), v(*rb), imm)]
         }
         Inst::Swizzle { a, b: rb } => vec![b.ins().swizzle(v(*a), v(*rb))],
-        Inst::DurableShadowBase => {
-            let vm = b.use_var(lctx.vmctx);
-            vec![b
-                .ins()
-                .load(I64, MemFlags::trusted(), vm, OFF_DURABLE_SHADOW_BASE)]
-        }
 
         _ => return Err(KernelCompileError::Unsupported("stage2-op")),
     };
@@ -10922,7 +10776,7 @@ block 0 (v0: i64) {
 ";
         let m = temen_text::parse_module(src).expect("parse");
         temen_verify::verify_module(&m).expect("verify");
-        let compiled = compile_kernel_module_opts(&m, BoundMode::DynamicVmCtx, true, None)
+        let compiled = compile_kernel_module_opts(&m, BoundMode::DynamicVmCtx, true)
             .expect("demand-paged DynamicVmCtx compile must pass validator");
         assert!(compiled.demand_paged);
     }
@@ -10965,7 +10819,6 @@ block 0 (va: i64) {
             0,
             None,
             false,
-            None,
             Some(&dir),
             None,
             true,
@@ -10979,7 +10832,6 @@ block 0 (va: i64) {
             0,
             None,
             false,
-            None,
             Some(&dir),
             None,
             true,
@@ -11056,7 +10908,6 @@ block 0 (va: i64) {
             0,
             None,
             false,
-            None,
             Some(&dir),
             None,
             true,
@@ -11070,7 +10921,6 @@ block 0 (va: i64) {
             0,
             None,
             false,
-            None,
             Some(&dir),
             None,
             true,
@@ -12282,7 +12132,6 @@ block 2 (n: i64, f: f64, vv: v128) {
             &poll,
             &mut fuel,
             &mut tls,
-            0,
             None,
             KernelGotHandle::NULL,
             Arc::new(FreezeOnceBridge),

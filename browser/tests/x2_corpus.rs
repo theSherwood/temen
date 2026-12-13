@@ -14,10 +14,9 @@ use std::time::Instant;
 
 use temen_kernel::{ContextExit, Limits, Trap};
 use temen_runtime::{
-    compile_bytecode, GrantKind, InitialGrant, JitDurableMode, JitGrantConfig, ParallelPlatform,
-    ParallelRun, ParallelStep, ParallelTier, ProgramEmit, RunConfig, RunDoor, RunOutput,
-    StdPowerbox, TierUpConfig, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
-    STD_HANDLE_STDOUT,
+    compile_bytecode, GrantKind, InitialGrant, JitGrantConfig, ParallelPlatform, ParallelRun,
+    ParallelStep, ParallelTier, ProgramEmit, RunConfig, RunDoor, RunOutput, StdPowerbox,
+    TierUpConfig, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 
 const DEFAULT_FUEL: u64 = 1 << 40;
@@ -217,15 +216,8 @@ fn jit_service_cfg(service_src: &str, codegen: bool) -> (RunConfig, Vec<i64>) {
     let service_m = temen_text::parse_module(service_src).expect("parse service");
     let service = temen_encode::encode_module(&service_m);
     let empty_symtab = temen_encode::encode_symbol_table(&temen_ir::SymbolTable::default());
-    temen_runtime::validate_and_link_unit(
-        &service,
-        Some(16),
-        &empty_symtab,
-        false,
-        JitDurableMode::Strict,
-        &[],
-    )
-    .expect("validate service");
+    temen_runtime::validate_and_link_unit(&service, Some(16), &empty_symtab)
+        .expect("validate service");
     let mut cfg = base_cfg();
     cfg.initial_grants = vec![
         InitialGrant {

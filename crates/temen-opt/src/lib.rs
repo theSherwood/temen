@@ -2831,10 +2831,7 @@ mod pic_reloc_tests {
     #[test]
     fn optimize_linked_preserves_pic_relocations_and_tls() {
         let mut m = Module {
-            memory: Some(Memory {
-                size_log2: 18,
-                shadow: None,
-            }),
+            memory: Some(Memory { size_log2: 18 }),
             data: vec![
                 Data {
                     offset: 65536,

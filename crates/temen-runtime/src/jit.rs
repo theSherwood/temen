@@ -12,8 +12,8 @@ use temen_bytecode::{
     compile_module_with_ref_slots, BytecodeFnTable, BytecodeGot, BytecodeGotCall, Code,
 };
 use temen_ir::{
-    errno, DataImage, DataPtrTarget, Func, FuncType, ImportShape, Inst, LinkUnit, LoadError,
-    Module, PicLayout, Resolved, TypeEntry, MAX_TABLE_LOG2,
+    errno, DataImage, DataPtrTarget, Func, ImportShape, Inst, LinkUnit, LoadError, Module,
+    PicLayout, Resolved, TypeEntry, MAX_TABLE_LOG2,
 };
 use temen_kernel::{GuestMem, TypeId};
 use temen_snapshot::runtime::{JitTableSnap, JitUnitSnap, RuntimeSnapshotError};
@@ -26,19 +26,15 @@ pub const DEFAULT_JIT_MAX_UNITS: u32 = 4096;
 /// Default cumulative IR byte budget per `Jit` grant (64 MiB).
 pub const DEFAULT_JIT_MAX_BLOB_BYTES: u64 = 1 << 26;
 
-/// Durability instrumentation policy for a §22 `Jit` grant on a durable domain (§4 × §22,
-/// DURABILITY.md §12.5).
+/// Durability policy for a §22 `Jit` grant on a freeze-authorized or thawed domain (`#3319`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum JitDurableMode {
-    /// Durable domains fail closed (`-EINVAL`) on `compile` / `compile_linked`.
+    /// Freeze-authorized domains and snapshot thaw fail closed on guest-JIT compilation/units.
     #[default]
     Disabled = 0,
-    /// Transform every submitted unit via `temen_durable::transform_module` before `verify_module`
-    /// and enforce the durable install fence (`unit_suspends_untainted`).
+    /// Allow verified guest-JIT units to freeze and thaw natively via canonical `FrameSnap`.
     Strict = 1,
-    /// Transform every submitted unit via `temen_durable::transform_module_assume_confined` before
-    /// `verify_module` (cooperating toolchains using linear memory outside the shadow arena) and
-    /// enforce the durable install fence.
+    /// Alias of [`Self::Strict`] preserved for snapshot/config wire compatibility.
     AssumeConfined = 2,
 }
 
@@ -80,7 +76,10 @@ pub struct JitGrantConfig {
 }
 
 impl JitGrantConfig {
-    /// Standard non-durable `Jit` grant with `table_log2` dispatch-table reservation (`<= MAX_TABLE_LOG2`).
+    /// Standard `Jit` grant with `table_log2` dispatch-table reservation (`<= MAX_TABLE_LOG2`).
+    ///
+    /// Verified §22 units freeze and thaw natively via canonical `FrameSnap` (`JitDurableMode::Strict`);
+    /// pass `.with_durable_mode(JitDurableMode::Disabled)` to forbid durable JIT units.
     pub fn new(table_log2: u8) -> Self {
         assert!(
             table_log2 <= MAX_TABLE_LOG2,
@@ -90,7 +89,7 @@ impl JitGrantConfig {
             table_log2,
             max_units: DEFAULT_JIT_MAX_UNITS,
             max_blob_bytes: DEFAULT_JIT_MAX_BLOB_BYTES,
-            durable_mode: JitDurableMode::Disabled,
+            durable_mode: JitDurableMode::Strict,
             hosts_threads: true,
         }
     }
@@ -471,13 +470,19 @@ impl DomainJitState {
             };
             let uid = bft.register_unit(bc_code);
             debug_assert_eq!(uid, unit.unit_id);
-            if let Some(ref rslots) = unit.ref_slots {
-                if bft.reserve_exact_slots(rslots) {
-                    bft.publish_reserved_slots(rslots, unit.unit_id);
-                }
-            }
         }
         for tbl in &self.tables {
+            for (&slot, &unit_idx) in &tbl.ref_slots {
+                if let Some(Some(unit)) = tbl.units.get(unit_idx as usize) {
+                    if let Some(func_idx) = unit
+                        .ref_slots
+                        .as_ref()
+                        .and_then(|rs| rs.iter().position(|&s| s == slot))
+                    {
+                        let _ = bft.install_at(slot, unit.unit_id, func_idx as u32);
+                    }
+                }
+            }
             for (&slot, &unit_idx) in &tbl.installed {
                 if let Some(Some(unit)) = tbl.units.get(unit_idx as usize) {
                     let _ = bft.install_at(slot, unit.unit_id, 0);
@@ -1042,8 +1047,6 @@ impl DomainJitState {
     /// thaw), and re-applies persisted still-live `live_ref_slots` and `installed` slots (`#2327`).
     pub fn restore_from_snapshot(
         engine: &Engine,
-        domain_is_durable: bool,
-        tainted_sigs: &[FuncType],
         jit_table_log2: u8,
         snaps: &[JitTableSnap],
         host_grant: Option<JitGrantConfig>,
@@ -1087,10 +1090,7 @@ impl DomainJitState {
                     "jit table mem_log2 mismatches restoring domain",
                 ));
             }
-            if domain_is_durable
-                && durable_mode == JitDurableMode::Disabled
-                && !tsnap.units.is_empty()
-            {
+            if durable_mode == JitDurableMode::Disabled && !tsnap.units.is_empty() {
                 return Err(RuntimeSnapshotError::Malformed(
                     "durable snapshot carries non-durable jit units",
                 ));
@@ -1133,13 +1133,6 @@ impl DomainJitState {
                 if !hosts_threads && unit_uses_threads(&m.funcs) {
                     return Err(RuntimeSnapshotError::BudgetRefused(
                         "jit unit spawns threads without host threads grant",
-                    ));
-                }
-                if domain_is_durable
-                    && temen_durable::unit_suspends_untainted(&m.funcs, &m.types, tainted_sigs)
-                {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "jit unit violates durable install fence on thaw",
                     ));
                 }
                 let uses_ref = unit_uses_ref_func(&m.funcs);
@@ -1667,20 +1660,13 @@ pub fn write_data_image(mem: &dyn GuestMem, image: &DataImage) -> Result<(), i64
 }
 
 /// §22 validation security hinge: decode unit (runnable module or `KIND_OBJECT` link unit), link
-/// against guest symbol table (`temen_ir::load_unit`), optionally run durable instrumentation,
-/// verify (`temen_verify::verify_module`), check memory-match precondition, and enforce the
-/// durable install fence (`unit_suspends_untainted`).
+/// against guest symbol table (`temen_ir::load_unit`), verify (`temen_verify::verify_module`),
+/// and check the memory-match precondition.
 pub fn validate_and_link_unit(
     bytes: &[u8],
     mem_log2: Option<u8>,
     symtab: &[u8],
-    domain_is_durable: bool,
-    durable_mode: JitDurableMode,
-    tainted_sigs: &[FuncType],
 ) -> Result<(Module, Option<DataImage>), i64> {
-    if domain_is_durable && durable_mode == JitDurableMode::Disabled {
-        return Err(errno::EINVAL);
-    }
     let Some(table) = temen_encode::decode_symbol_table(symtab) else {
         return Err(errno::EINVAL);
     };
@@ -1693,25 +1679,6 @@ pub fn validate_and_link_unit(
         Err(LoadError::OutOfWindow) => return Err(errno::EFAULT),
         Err(_) => return Err(errno::EINVAL),
     };
-    let m = if domain_is_durable {
-        let enforce_r9 = match durable_mode {
-            JitDurableMode::Disabled => return Err(errno::EINVAL),
-            JitDurableMode::Strict => true,
-            JitDurableMode::AssumeConfined => false,
-        };
-        temen_durable::transform(
-            &m,
-            &temen_durable::TransformOpts {
-                enforce_r9,
-                external_tainted: tainted_sigs,
-                ..temen_durable::TransformOpts::DURABLE
-            },
-        )
-        .map(|t| t.module)
-        .map_err(|_| errno::EINVAL)?
-    } else {
-        m
-    };
     if temen_verify::verify_module(&m).is_err() {
         return Err(errno::EINVAL);
     }
@@ -1719,10 +1686,6 @@ pub fn validate_and_link_unit(
         return Err(errno::EINVAL);
     }
     if m.funcs.is_empty() {
-        return Err(errno::EINVAL);
-    }
-    if domain_is_durable && temen_durable::unit_suspends_untainted(&m.funcs, &m.types, tainted_sigs)
-    {
         return Err(errno::EINVAL);
     }
     Ok((m, data))
@@ -1859,7 +1822,7 @@ block 0 (x: i64) {
         assert_eq!(snaps[0].live_ref_slots, vec![(rs1[0], 0)]);
 
         // Round-trip restore must succeed cleanly.
-        let restored = DomainJitState::restore_from_snapshot(&eng, false, &[], log2, &snaps, None)
+        let restored = DomainJitState::restore_from_snapshot(&eng, log2, &snaps, None)
             .expect("restore compacted snapshot");
         assert_eq!(restored.tables[0].units.len(), 1);
         assert_eq!(restored.tables[0].installed.get(&inst1), Some(&0));

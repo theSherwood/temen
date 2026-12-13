@@ -879,20 +879,12 @@ fn nim_powerbox_seeds_heap_words_to_window_top() {
     let top = read_word(scratch + temen_ir::POWERBOX_HEAP_TOP);
     let entry_sp = temen_ir::powerbox_entry_sp(&m);
 
-    // The heap starts above the durable shadow arena the link declares on top of the data stack
-    // (INVARIANTS.md #16; where the JIT unwinds a forking program, FORK.md §9.5).
-    let arena = m
-        .memory
-        .and_then(|mc| mc.shadow)
-        .expect("a powerbox link declares a shadow arena");
+    // Without the retired in-window shadow arena (#3319), the heap starts directly above the data
+    // stack reserve (`entry_sp + POWERBOX_STACK_RESERVE`).
     assert_eq!(
-        arena.base,
+        brk,
         entry_sp + temen_ir::POWERBOX_STACK_RESERVE,
-        "the shadow arena sits just above the data stack"
-    );
-    assert_eq!(
-        brk, arena.end,
-        "heap break seeded just above the shadow arena"
+        "heap break seeded just above the data stack"
     );
     assert_eq!(top, win, "heap ceiling seeded to the mapped window top");
     assert!(
@@ -3555,10 +3547,7 @@ fn nifler2_run_vs_native(m: &temen_ir::Module, native_bin: &std::path::Path) {
         .ok()
         .and_then(|v| v.parse().ok())
     {
-        m.memory = Some(temen_ir::Memory {
-            size_log2,
-            shadow: None,
-        });
+        m.memory = Some(temen_ir::Memory { size_log2 });
     }
     let args = std::env::var("NIM_NIFLER2_ARGS")
         .unwrap_or_else(|_| "nifler2 parse /in.nim /out.nif".into());

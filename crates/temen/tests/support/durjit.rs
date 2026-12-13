@@ -1,111 +1,67 @@
-//! Cross-backend arm of the freeze/thaw equivalence property (DURABILITY.md §7/§12.6).
+//! Cross-backend arm of the canonical `FrameSnap` freeze/thaw equivalence property (#3319).
 //!
-//! The instrumented IR the durable transform emits is ordinary control flow + window
-//! loads/stores — nothing VM-specific — so the *same* artifact must drive identically on
-//! `temen-runtime` Bytecode and Cranelift. This module reuses the in-scope generator (`durgen`,
-//! shared with `temen-durable`'s `durable_fuzz` smoke) and asserts the two backends agree on
-//! three claims:
+//! Un-instrumented IR freezes and thaws natively on both `temen-runtime` Bytecode and Cranelift.
+//! This module reuses the in-scope generator (`durgen`) and asserts the two backends agree on:
 //!
-//!   1. **NORMAL** — instrumented run returns the same value on both backends;
-//!   2. **freeze** — both leave a byte-identical shadow region *and* serialize through the v56
-//!      `temen-snapshot::runtime` codec to an equivalent canonical artifact (header digest +
-//!      window pages + fibers), plus the §12.6 **canonical** invariant (decode → re-encode
-//!      reproduces the artifact byte-for-byte);
-//!   3. **thaw portability** — the artifact frozen by **Bytecode** is decoded/thawed on
-//!      **Cranelift** under a continued host clock, still reproducing the uninterrupted result
-//!      (so Cranelift reloads the saved `call.cap` value, it does not re-issue the call) and
-//!      flipping the state word back to `NORMAL`.
+//!   1. **Uninterrupted** — Bytecode and Cranelift return the same value;
+//!   2. **Freeze** — both serialize through the `temen-snapshot::runtime` codec to canonical
+//!      `FrameSnap` artifacts with identical digest, pages, and fiber metadata, and pass the
+//!      canonical decode -> re-encode byte-identity invariant;
+//!   3. **Cross-engine thaw portability** — the artifact frozen by **Bytecode** thaws on
+//!      **Cranelift** (and vice versa) under a continued host clock, reproducing the uninterrupted
+//!      result.
 //!
-//! Shared by the stable `cargo test` driver (`crates/temen/tests/durable_jit.rs`) and the
-//! libFuzzer targets (`fuzz/fuzz_targets/durable*_jit.rs`).
+//! Shared by `crates/temen/tests/durable_jit.rs` and `fuzz/fuzz_targets/durable*_jit.rs`.
 
 #![allow(dead_code)] // each includer uses a subset
 
-#[path = "../../../temen-durable/tests/support/durgen.rs"]
+#[path = "durgen.rs"]
 pub mod durgen;
 
 use std::sync::Arc;
 
-use durgen::{gen_loop_module, gen_module, gen_recycle_fiber_module, Gen, RecycleModule, WINDOW};
-use temen_durable::{
-    arm_freeze_after, init_durable_window, read_state, transform_module, write_state, STATE_NORMAL,
-    STATE_UNWINDING,
+use durgen::{
+    gen_loop_module, gen_module, gen_recycle_fiber_module, FreezeClockCap, Gen, RecycleModule,
 };
 use temen_ir::{cap_id, handles, Module};
-use temen_kernel::{ContextExit, Limits};
+use temen_kernel::{ContextExit, DomainId, Limits};
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, module_digest, run, thaw_with_args, Engine, GrantKind,
-    InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_CLOCK,
+    compile_bytecode, compile_cranelift, module_digest, run, thaw_with_args, CapHandler, Engine,
+    GrantKind, InitialGrant, RunConfig, RunMode,
 };
-use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, PageSnapState, RuntimeArtifact,
-};
+use temen_snapshot::runtime::{decode_runtime_artifact, encode_runtime_artifact};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
-const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
-
-/// The root context's shadow-SP word — the first 8 bytes of its region (§12.8 4A.5).
-fn read_sp(w: &[u8]) -> usize {
-    let b = TEST_ARENA.region_base(0) as usize;
-    u64::from_le_bytes(w[b..b + 8].try_into().unwrap()) as usize
-}
-
-fn window_with(state: i32) -> Vec<u8> {
-    let mut w = init_durable_window(WINDOW, TEST_ARENA);
-    write_state(&mut w, TEST_ARENA, state);
-    w
-}
-
-/// Reconstruct a dense `WINDOW`-sized byte slice from a v56 `RuntimeArtifact`'s sparse pages.
-fn artifact_window(art: &RuntimeArtifact) -> Vec<u8> {
-    let mut buf = vec![0u8; WINDOW];
-    for p in &art.pages {
-        let bytes = match &p.state {
-            PageSnapState::ReadWrite(Some(b)) | PageSnapState::ReadOnly(Some(b)) => b.as_slice(),
-            _ => continue,
-        };
-        let start = (p.page_idx as usize) * 4096;
-        let end = (start + bytes.len()).min(buf.len());
-        if start < end {
-            buf[start..end].copy_from_slice(&bytes[..end - start]);
-        }
-    }
-    buf
-}
-
-fn compile_engine(inst: &Module, cranelift: bool) -> Option<Engine> {
+fn compile_engine(m: &Module, cranelift: bool) -> Option<Engine> {
     if cranelift {
-        match compile_cranelift(inst) {
+        match compile_cranelift(m) {
             Ok(e) => Some(e),
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("Allocation error") || msg.contains("Unsupported") {
                     None
                 } else {
-                    panic!(
-                        "Cranelift failed to compile a verified instrumented module: {msg}\n{inst:#?}"
-                    );
+                    panic!("Cranelift failed to compile a verified module: {msg}\n{m:#?}");
                 }
             }
         }
     } else {
-        Some(compile_bytecode(inst).expect("bytecode compile verified instrumented module"))
+        Some(compile_bytecode(m).expect("bytecode compile verified module"))
     }
 }
 
-type ClockRunResult = (ContextExit, Vec<u8>, Option<Vec<u8>>, i64);
+type ClockRunResult = (ContextExit, Option<Vec<u8>>, i64);
 
 fn run_clock_engine(
-    inst: &Module,
+    m: &Module,
     digest: [u8; 32],
     cranelift: bool,
     clock_v: i64,
-    initial_window: Vec<u8>,
+    freeze_on_call: Option<u32>,
+    freeze_from_start: bool,
 ) -> Option<ClockRunResult> {
-    let eng = compile_engine(inst, cranelift)?;
-    let std_pb = StdPowerbox::new(Vec::new());
-    std_pb.set_stepping_clock_ns(clock_v, 1);
+    let eng = compile_engine(m, cranelift)?;
+    let cap = FreezeClockCap::new(clock_v, freeze_on_call);
+    let cap_cb = Arc::clone(&cap);
     let clk = handles::pack(0, 1);
     let cfg = RunConfig {
         mode: if cranelift {
@@ -117,301 +73,226 @@ fn run_clock_engine(
             fuel: 1_000_000,
             ..Limits::default()
         },
-        caps: Arc::clone(&std_pb) as _,
+        caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
         initial_grants: vec![InitialGrant {
             name: "clock".into(),
             kind: GrantKind::Host {
                 type_id: cap_id::CLOCK,
-                inner_handle: STD_HANDLE_CLOCK,
+                inner_handle: 0,
             },
         }],
-        init_mem: Some(initial_window),
         module_digest: Some(digest),
+        on_domain_created: Some(Arc::new(move |id, ctl| {
+            if id == DomainId(0) {
+                *cap_cb.ctl.lock().unwrap() = Some(ctl.clone());
+                if freeze_from_start {
+                    ctl.trigger_freeze();
+                }
+            }
+        })),
         ..RunConfig::default()
     };
     let mut out = run(eng, 0, &[i64::from(clk)], cfg);
-    let win = if let Some(ref snap) = out.snapshot {
-        let art = decode_runtime_artifact(snap).expect("decode snapshot");
-        artifact_window(&art)
-    } else {
-        let mut buf = vec![0u8; WINDOW];
-        if let Some(ref mem) = out.memory {
-            for page in 0..(WINDOW / 4096) {
-                let off = page * 4096;
-                let _ = mem.read_bytes(off as u64, &mut buf[off..off + 4096]);
-            }
-        }
-        buf
-    };
     let snap = out.snapshot.take();
-    let clock_after = std_pb.current_clock_ns();
-    Some((out.exit, win, snap, clock_after))
+    let clock_after = cap.current_clock_ns();
+    Some((out.exit, snap, clock_after))
+}
+
+fn thaw_clock_engine(
+    m: &Module,
+    digest: [u8; 32],
+    cranelift: bool,
+    clock_v: i64,
+    snap: &[u8],
+) -> Option<ContextExit> {
+    let eng = compile_engine(m, cranelift)?;
+    let cap = FreezeClockCap::new(clock_v, None);
+    let clk = handles::pack(0, 1);
+    let cfg = RunConfig {
+        mode: if cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        limits: Limits {
+            fuel: 1_000_000,
+            ..Limits::default()
+        },
+        caps: cap as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let thawed = thaw_with_args(eng, digest, 0, &[i64::from(clk)], snap, cfg)
+        .expect("cross-engine thaw failed");
+    Some(thawed.exit)
 }
 
 /// Check the cross-backend property on one generated in-scope **call-chain** module.
 pub fn fuzz_one_xbackend(g: &mut Gen) {
     let m = gen_module(g);
     let clock_v = g.u64v() as i64;
-    check_xbackend(&m, clock_v);
+    check_xbackend(&m, clock_v, false);
 }
 
-/// Check the cross-backend property on one generated **poll-free-loop** module (Phase-4 Slice A):
-/// the loop-header back-edge poll must freeze byte-identically on both backends and thaw across the
-/// backend boundary, like any other resume point.
+/// Check the cross-backend property on one generated **poll-free-loop** module:
+/// freeze-from-start lands on the loop backedge poll on both backends and thaws across them.
 pub fn fuzz_loop_one_xbackend(g: &mut Gen) {
     let m = gen_loop_module(g);
     let clock_v = g.u64v() as i64;
-    check_xbackend(&m, clock_v);
+    check_xbackend(&m, clock_v, true);
 }
 
-pub fn check_xbackend(m: &Module, clock_v: i64) {
-    let inst = transform_module(m).expect("an in-scope module must transform");
-    temen_verify::verify_module(&inst).expect("instrumented IR must verify");
-    let digest = module_digest(&inst);
+pub fn check_xbackend(m: &Module, clock_v: i64, freeze_from_start: bool) {
+    temen_verify::verify_module(m).expect("generated IR must verify");
+    let digest = module_digest(m);
+    let freeze_call = if freeze_from_start { None } else { Some(0) };
 
-    // Bytecode reference: uninterrupted result and frozen artifact. `clock_after` is how far the
-    // clock advanced during freeze — the thaw host continues from there (D-scope: the host clock
-    // is not in the artifact), so any suspend points re-performed after the resume match the
-    // baseline while the frozen point's result is reloaded.
-    let (base_exit, _, _, _) =
-        run_clock_engine(&inst, digest, false, clock_v, window_with(STATE_NORMAL)).unwrap();
+    // Bytecode reference: uninterrupted result and frozen artifact.
+    let (base_exit, _, _) = run_clock_engine(m, digest, false, clock_v, None, false).unwrap();
     let ContextExit::Returned(base) = base_exit else {
-        panic!("generated programs are trap-free, got {base_exit:?}\n{inst:#?}");
+        panic!("generated programs are trap-free, got {base_exit:?}\n{m:#?}");
     };
-    let (fr_bc_exit, snap_bc_win, snap_bc_bytes, clock_after) =
-        run_clock_engine(&inst, digest, false, clock_v, window_with(STATE_UNWINDING)).unwrap();
+    let (fr_bc_exit, snap_bc_bytes, clock_after_bc) =
+        run_clock_engine(m, digest, false, clock_v, freeze_call, freeze_from_start).unwrap();
     assert!(
         matches!(fr_bc_exit, ContextExit::Returned(_)),
-        "bytecode freeze returns a placeholder, got {fr_bc_exit:?}"
+        "bytecode freeze returns cleanly, got {fr_bc_exit:?}"
     );
-    let snap_bc = snap_bc_bytes.expect("bytecode freeze captures v56 snapshot");
-    assert_eq!(read_state(&snap_bc_win, TEST_ARENA), STATE_UNWINDING);
+    let snap_bc = snap_bc_bytes.expect("bytecode freeze captures canonical snapshot");
 
-    // (1) NORMAL: Cranelift agrees with Bytecode's value.
-    let Some((j_base, _, _, _)) =
-        run_clock_engine(&inst, digest, true, clock_v, window_with(STATE_NORMAL))
-    else {
+    // (1) Uninterrupted: Cranelift agrees with Bytecode's value.
+    let Some((j_base, _, _)) = run_clock_engine(m, digest, true, clock_v, None, false) else {
         return;
     };
     assert_eq!(
         j_base,
         ContextExit::Returned(base.clone()),
-        "Bytecode/Cranelift disagree in NORMAL phase\n{inst:#?}"
+        "Bytecode/Cranelift disagree in uninterrupted run\n{m:#?}"
     );
 
-    // (2) freeze: the persisted shadow region & artifact are backend-independent.
-    let Some((j_fr, snap_j_win, snap_j_bytes, _)) =
-        run_clock_engine(&inst, digest, true, clock_v, window_with(STATE_UNWINDING))
+    // (2) Freeze: Cranelift captures a canonical FrameSnap artifact with matching digest/pages.
+    let Some((j_fr, snap_j_bytes, clock_after_j)) =
+        run_clock_engine(m, digest, true, clock_v, freeze_call, freeze_from_start)
     else {
         return;
     };
     assert!(
         matches!(j_fr, ContextExit::Returned(_)),
-        "Cranelift freeze returns a placeholder, not a trap: {j_fr:?}\n{inst:#?}"
+        "Cranelift freeze returns cleanly, not a trap: {j_fr:?}\n{m:#?}"
     );
-    let snap_j = snap_j_bytes.expect("Cranelift freeze captures v56 snapshot");
-    assert_eq!(
-        read_state(&snap_j_win, TEST_ARENA),
-        STATE_UNWINDING,
-        "Cranelift leaves the artifact UNWINDING\n{inst:#?}"
-    );
-    let sp = read_sp(&snap_bc_win).max(read_sp(&snap_j_win));
-    assert_eq!(
-        &snap_bc_win[..sp],
-        &snap_j_win[..sp],
-        "Bytecode/Cranelift freeze artifacts diverge over the live shadow region [0,{sp})\n{inst:#?}"
-    );
+    let snap_j = snap_j_bytes.expect("Cranelift freeze captures canonical snapshot");
 
-    // (2b) Both backends' v56 artifacts decode cleanly with matching digest, shadow arena, and
-    // sparse window pages (canonical content equality across backends).
-    let art_bc = decode_runtime_artifact(&snap_bc).expect("decode bytecode v56 artifact");
-    let art_j = decode_runtime_artifact(&snap_j).expect("decode Cranelift v56 artifact");
+    let art_bc = decode_runtime_artifact(&snap_bc).expect("decode bytecode artifact");
+    let art_j = decode_runtime_artifact(&snap_j).expect("decode Cranelift artifact");
     assert_eq!(art_bc.module_digest, digest);
     assert_eq!(art_j.module_digest, digest);
+    assert!(art_bc.has_frames());
+    assert!(art_j.has_frames());
     assert_eq!(
         art_bc.pages, art_j.pages,
-        "Bytecode/Cranelift produce identical v56 window pages\n{inst:#?}"
+        "Bytecode/Cranelift produce identical window pages\n{m:#?}"
     );
     assert_eq!(
         art_bc.fibers, art_j.fibers,
-        "Bytecode/Cranelift produce identical v56 fiber state\n{inst:#?}"
+        "Bytecode/Cranelift produce identical fiber state\n{m:#?}"
     );
 
-    // (2c) §12.6 canonical invariant: decode → re-encode reproduces the artifact byte-for-byte.
-    let reencoded = encode_runtime_artifact(&art_bc);
+    // Canonical decode -> re-encode byte-identity.
     assert_eq!(
-        reencoded, snap_bc,
-        "re-encoding a decoded v56 artifact is byte-identical\n{inst:#?}"
+        encode_runtime_artifact(&art_bc),
+        snap_bc,
+        "re-encoding a decoded bytecode artifact is byte-identical\n{m:#?}"
+    );
+    assert_eq!(
+        encode_runtime_artifact(&art_j),
+        snap_j,
+        "re-encoding a decoded Cranelift artifact is byte-identical\n{m:#?}"
     );
 
-    // (3) thaw portability through the codec: resume the **Bytecode-frozen** v56 artifact on
-    // **Cranelift**, on a host whose clock *continues* from the freeze. Must reproduce `base`
-    // (the frozen point's result reloaded, not re-issued — a re-issue would consume the next tick)
-    // and end NORMAL.
-    let Some(clif_eng) = compile_engine(&inst, true) else {
-        return;
-    };
-    let thaw_pb = StdPowerbox::new(Vec::new());
-    thaw_pb.set_stepping_clock_ns(clock_after, 1);
-    let clk = handles::pack(0, 1);
-    let thaw_cfg = RunConfig {
-        mode: RunMode::Parallel,
-        limits: Limits {
-            fuel: 1_000_000,
-            ..Limits::default()
-        },
-        caps: Arc::clone(&thaw_pb) as _,
-        initial_grants: vec![InitialGrant {
-            name: "clock".into(),
-            kind: GrantKind::Host {
-                type_id: cap_id::CLOCK,
-                inner_handle: STD_HANDLE_CLOCK,
-            },
-        }],
-        ..RunConfig::default()
-    };
-    let thawed = thaw_with_args(clif_eng, digest, 0, &[i64::from(clk)], &snap_bc, thaw_cfg)
-        .expect("Cranelift thaw of Bytecode artifact");
-    assert_eq!(
-        thawed.exit,
-        ContextExit::Returned(base),
-        "Bytecode/Cranelift disagree in thaw phase\n{inst:#?}"
-    );
-    let mut final_j = vec![0u8; WINDOW];
-    if let Some(ref mem) = thawed.memory {
-        for page in 0..(WINDOW / 4096) {
-            let off = page * 4096;
-            let _ = mem.read_bytes(off as u64, &mut final_j[off..off + 4096]);
-        }
+    // (3) Cross-engine thaw portability: Bytecode -> Cranelift AND Cranelift -> Bytecode.
+    if let Some(exit) = thaw_clock_engine(m, digest, true, clock_after_bc, &snap_bc) {
+        assert_eq!(
+            exit,
+            ContextExit::Returned(base.clone()),
+            "Bytecode -> Cranelift thaw disagrees\n{m:#?}"
+        );
     }
+    let exit_j_to_bc = thaw_clock_engine(m, digest, false, clock_after_j, &snap_j).unwrap();
     assert_eq!(
-        read_state(&final_j, TEST_ARENA),
-        STATE_NORMAL,
-        "Cranelift thaw must flip the state word back to NORMAL\n{inst:#?}"
+        exit_j_to_bc,
+        ContextExit::Returned(base),
+        "Cranelift -> Bytecode thaw disagrees\n{m:#?}"
     );
 }
 
-/// Cross-backend recycling freeze/thaw property (recycling step 4): a churn module recycles a slot
-/// to generation > 0, parks the real fiber there, and is frozen **mid-run** via `arm_freeze_after`.
-/// Bytecode and Cranelift must flatten the recycled fiber to a **byte-identical** durable reserve
-/// and v56 fiber metadata (residue generation included), and the Bytecode-frozen artifact must
-/// **thaw on Cranelift** to the uninterrupted result — the recycled durable round-trip, both backends.
+/// Cross-backend recycling freeze/thaw property: slot 0 is recycled to generation > 0, fiber B
+/// parks there, and both Bytecode and Cranelift capture matching `FiberSnap` + canonical frames
+/// and thaw across backends to the uninterrupted result.
 pub fn fuzz_recycle_fiber_one_xbackend(g: &mut Gen) {
     let RecycleModule {
         module: m,
-        arm,
         generation,
     } = gen_recycle_fiber_module(g);
-    let inst = transform_module(&m).expect("an in-scope recycling fiber module must transform");
-    temen_verify::verify_module(&inst).expect("instrumented recycling IR must verify");
-    let digest = module_digest(&inst);
+    temen_verify::verify_module(&m).expect("generated recycling IR must verify");
+    let digest = module_digest(&m);
+    let clock_v = g.u64v() as i64;
 
-    let run_recycle = |cranelift: bool,
-                       arm_after: Option<i64>|
-     -> Option<(ContextExit, Vec<u8>, Option<Vec<u8>>)> {
-        let eng = compile_engine(&inst, cranelift)?;
-        let mut win = init_durable_window(WINDOW, TEST_ARENA);
-        if let Some(n) = arm_after {
-            arm_freeze_after(&mut win, TEST_ARENA, n);
-        }
-        let cfg = RunConfig {
-            mode: if cranelift {
-                RunMode::Parallel
-            } else {
-                RunMode::Cooperative
-            },
-            limits: Limits {
-                fuel: 1_000_000,
-                ..Limits::default()
-            },
-            init_mem: Some(win),
-            module_digest: Some(digest),
-            ..RunConfig::default()
-        };
-        let mut out = run(eng, 0, &[], cfg);
-        let snap = out.snapshot.take();
-        let win_out = if let Some(ref bytes) = snap {
-            artifact_window(&decode_runtime_artifact(bytes).expect("decode recycle snap"))
-        } else {
-            Vec::new()
-        };
-        Some((out.exit, win_out, snap))
-    };
-
-    // Bytecode reference: uninterrupted baseline, then mid-run armed freeze.
-    let (base_exit, _, _) = run_recycle(false, None).unwrap();
+    let (base_exit, _, _) = run_clock_engine(&m, digest, false, clock_v, None, false).unwrap();
     let ContextExit::Returned(base) = base_exit else {
-        panic!("generated recycling programs are trap-free, got {base_exit:?}\n{inst:#?}");
+        panic!("generated recycling programs are trap-free, got {base_exit:?}\n{m:#?}");
     };
-    let (bc_exit, bc_win, bc_snap_opt) = run_recycle(false, Some(arm)).unwrap();
+    let (bc_exit, bc_snap_opt, clock_after_bc) =
+        run_clock_engine(&m, digest, false, clock_v, Some(0), false).unwrap();
     assert!(
         matches!(bc_exit, ContextExit::Returned(_)),
-        "bytecode armed freeze returns a placeholder, got {bc_exit:?}\n{inst:#?}"
+        "bytecode freeze returns cleanly, got {bc_exit:?}\n{m:#?}"
     );
-    let bc_snap = bc_snap_opt.expect("bytecode armed freeze produces v56 artifact");
+    let bc_snap = bc_snap_opt.expect("bytecode freeze produces canonical artifact");
     let bc_art = decode_runtime_artifact(&bc_snap).expect("decode bytecode recycle artifact");
     assert_eq!(
         (bc_art.fibers[0].slot, bc_art.fibers[0].gen),
         (0, generation as u32),
-        "bytecode froze the recycled slot 0 at the bumped generation\n{inst:#?}"
+        "bytecode froze the recycled slot 0 at the bumped generation\n{m:#?}"
     );
 
-    // Cranelift armed freeze.
-    let Some((j_exit, j_win, j_snap_opt)) = run_recycle(true, Some(arm)) else {
+    let Some((j_exit, j_snap_opt, clock_after_j)) =
+        run_clock_engine(&m, digest, true, clock_v, Some(0), false)
+    else {
         return;
     };
     assert!(
         matches!(j_exit, ContextExit::Returned(_)),
-        "Cranelift armed freeze returns a placeholder, got {j_exit:?}\n{inst:#?}"
+        "Cranelift freeze returns cleanly, got {j_exit:?}\n{m:#?}"
     );
-    let j_snap = j_snap_opt.expect("Cranelift armed freeze produces v56 artifact");
+    let j_snap = j_snap_opt.expect("Cranelift freeze produces canonical artifact");
     let j_art = decode_runtime_artifact(&j_snap).expect("decode Cranelift recycle artifact");
     assert_eq!(
         (j_art.fibers[0].slot, j_art.fibers[0].gen),
         (0, generation as u32),
-        "Cranelift froze the recycled slot 0 at the bumped generation\n{inst:#?}"
+        "Cranelift froze the recycled slot 0 at the bumped generation\n{m:#?}"
     );
+    assert_eq!(bc_art.pages, j_art.pages);
+    assert_eq!(bc_art.fibers, j_art.fibers);
+    assert_eq!(encode_runtime_artifact(&bc_art), bc_snap);
+    assert_eq!(encode_runtime_artifact(&j_art), j_snap);
 
-    // (2) The two backends armed-freeze the recycled fiber into a byte-identical durable reserve
-    // and matching v56 window pages + fiber metadata (residue generation included).
-    let reserve = TEST_ARENA.end as usize;
+    if let Some(exit) = thaw_clock_engine(&m, digest, true, clock_after_bc, &bc_snap) {
+        assert_eq!(
+            exit,
+            ContextExit::Returned(base.clone()),
+            "Bytecode -> Cranelift recycle thaw disagrees\n{m:#?}"
+        );
+    }
+    let exit_j_to_bc = thaw_clock_engine(&m, digest, false, clock_after_j, &j_snap).unwrap();
     assert_eq!(
-        &bc_win[..reserve],
-        &j_win[..reserve],
-        "Bytecode/Cranelift armed-freeze the recycled fiber into a byte-identical durable reserve\n{inst:#?}"
-    );
-    assert_eq!(
-        bc_art.pages, j_art.pages,
-        "Bytecode/Cranelift produce identical v56 window pages for the recycled fiber\n{inst:#?}"
-    );
-    assert_eq!(
-        bc_art.fibers, j_art.fibers,
-        "Bytecode/Cranelift produce identical v56 fiber metadata for the recycled fiber\n{inst:#?}"
-    );
-    assert_eq!(
-        encode_runtime_artifact(&bc_art),
-        bc_snap,
-        "recycled v56 artifact canonical round-trip\n{inst:#?}"
-    );
-
-    // (3) Thaw portability: thaw the Bytecode artifact on Cranelift — the gen-bearing handle
-    // resolves to the re-seeded fiber, which re-parks; forward execution reproduces `base`.
-    let Some(clif_eng) = compile_engine(&inst, true) else {
-        return;
-    };
-    let thaw_cfg = RunConfig {
-        mode: RunMode::Parallel,
-        limits: Limits {
-            fuel: 1_000_000,
-            ..Limits::default()
-        },
-        ..RunConfig::default()
-    };
-    let thawed = thaw_with_args(clif_eng, digest, 0, &[], &bc_snap, thaw_cfg)
-        .expect("Cranelift failed to thaw recycled Bytecode artifact");
-    assert_eq!(
-        thawed.exit,
+        exit_j_to_bc,
         ContextExit::Returned(base),
-        "Bytecode/Cranelift disagree in recycle-thaw phase\n{inst:#?}"
+        "Cranelift -> Bytecode recycle thaw disagrees\n{m:#?}"
     );
 }

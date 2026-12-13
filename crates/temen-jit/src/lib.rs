@@ -30,7 +30,6 @@ pub use mem::walk_trap_frame_chain;
 pub use mem::{try_load_in, Window};
 #[cfg(windows)]
 pub use mem::{win_commit_rw, win_protect};
-pub use temen_ir::thaw::{FrozenFiber, FrozenVCpu};
 #[cfg(all(feature = "validator-mutants", target_arch = "x86_64", not(loom)))]
 #[doc(hidden)]
 pub use validate::x86::mutants::Report as ValidatorMutants;
@@ -1021,7 +1020,6 @@ mod leaf {
                 arg0,
                 Arc::clone(mem),
                 &self.poll,
-                0,
                 bridge,
             )
             .ok();
@@ -1195,7 +1193,7 @@ mod leaf {
             };
             let n_params = entry_fn.params.len();
             let compiled = Arc::new(
-                compile_kernel_module_opts(m, BoundMode::DynamicVmCtx, false, None)
+                compile_kernel_module_opts(m, BoundMode::DynamicVmCtx, false)
                     .map_err(map_compile_err)?,
             );
             let mem_size_log2 = m.memory.map(|mc| mc.size_log2);

@@ -320,9 +320,7 @@ struct DebugTask {
 }
 
 impl DebugTask {
-    fn new_root(world: Arc<DomainWorld>, mut exec: ExecState) -> DebugTask {
-        let slot = world.domain.shadow_arena().map(|_| 0u32);
-        exec.set_durable_shadow_base(world.durable_shadow_base(slot));
+    fn new_root(world: Arc<DomainWorld>, exec: ExecState) -> DebugTask {
         let fuel = world.make_fuel_cell();
         DebugTask {
             world,
@@ -2787,13 +2785,8 @@ impl RuntimeDebugSession {
                         DebugStop::Step
                     }
                     PollAction::Freeze => {
-                        if task.world.trigger_window_freeze() {
-                            self.runnable.push_back(task);
-                            DebugStop::Step
-                        } else {
-                            let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                            self.handle_task_finished(task, exit, root_id)
-                        }
+                        let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                        self.handle_task_finished(task, exit, root_id)
                     }
                     PollAction::Terminate(trap) => {
                         let exit = task
@@ -3072,7 +3065,7 @@ impl RuntimeDebugSession {
                 let img = task.world.image();
                 let code = img.code();
                 let fn_table = task.world.bytecode_fn_table();
-                let (slot_idx, mut fexec) = if let Some(ref tbl) = fn_table {
+                let (slot_idx, fexec) = if let Some(ref tbl) = fn_table {
                     let mask = (tbl.len() - 1) as u32;
                     let slot_idx = func_idx & mask;
                     let fe = tbl.resolve_slot(slot_idx).and_then(|(uc, uid, fidx)| {
@@ -3101,11 +3094,7 @@ impl RuntimeDebugSession {
                         root_id,
                     );
                 };
-                let durable_slot = task.world.alloc_and_init_shadow_slot().ok().flatten();
-                if let Some(ref mut fe) = fexec {
-                    fe.set_durable_shadow_base(task.world.durable_shadow_base(durable_slot));
-                }
-                let (ctx, handle) = task.world.domain.create_fiber(durable_slot);
+                let (ctx, handle) = task.world.domain.create_fiber();
                 task.world
                     .fibers
                     .lock()
@@ -3116,7 +3105,6 @@ impl RuntimeDebugSession {
                             handle,
                             func_idx: slot_idx,
                             arg0,
-                            durable_slot,
                             exec: fexec,
                             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                             kfiber: None,
@@ -3124,7 +3112,6 @@ impl RuntimeDebugSession {
                             parked: None,
                             mem_charge: Some(mem_charge),
                             consumed: false,
-                            pending_resume_arg: None,
                         },
                     );
                 drop(img);
@@ -3299,12 +3286,11 @@ impl RuntimeDebugSession {
                         root_id,
                     );
                 }
-                let durable_slot = task.world.alloc_and_init_shadow_slot().ok().flatten();
                 let exec_res = match unit_code {
                     Some(uc) => ExecState::new_unit_entry(uc, unit_id, func_idx, &[arg0, arg1]),
                     None => ExecState::new_entry(code, func_idx, &[arg0, arg1]),
                 };
-                let mut texec = match exec_res {
+                let texec = match exec_res {
                     Ok(e) => e,
                     Err(t) => {
                         drop(img);
@@ -3312,7 +3298,6 @@ impl RuntimeDebugSession {
                         return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
                     }
                 };
-                texec.set_durable_shadow_base(task.world.durable_shadow_base(durable_slot));
                 drop(img);
                 let waitable = task.world.alloc_waitable();
                 let alloc_res = task
@@ -3324,17 +3309,11 @@ impl RuntimeDebugSession {
                 let (handle, slot) = match alloc_res {
                     Ok(pair) => pair,
                     Err(t) => {
-                        if let Some(s) = durable_slot {
-                            task.world.domain.free_durable_slot(s);
-                        }
                         task.world.budgets.refund_tasks(task.world.domain.budget, 1);
                         return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
                     }
                 };
-                let tctx = task
-                    .world
-                    .domain
-                    .register_context(ContextKind::Thread, durable_slot);
+                let tctx = task.world.domain.register_context(ContextKind::Thread);
                 task.world
                     .threads
                     .lock()
@@ -3582,11 +3561,7 @@ impl RuntimeDebugSession {
                             Ok((entry_func, entry_args)) => {
                                 let img = task.world.image();
                                 match ExecState::new_entry(img.code(), entry_func, &entry_args) {
-                                    Ok(mut new_exec) => {
-                                        let slot = task.world.domain.shadow_arena().map(|_| 0u32);
-                                        new_exec.set_durable_shadow_base(
-                                            task.world.durable_shadow_base(slot),
-                                        );
+                                    Ok(new_exec) => {
                                         drop(img);
                                         task.exec = new_exec;
                                         task.fiber_stack.clear();

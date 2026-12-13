@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use temen_bytecode::BackedPage;
-use temen_ir::durable_abi::ShadowArena;
 use temen_kernel::{GuestMem, PageProt, PageRun, SharedBacking};
 use temen_snapshot::runtime::{PageSnap, PageSnapState, RegionSnap, RuntimeSnapshotError};
 use temen_snapshot::PAGE;
@@ -71,9 +70,6 @@ pub struct PageImage {
     mapped_bytes: u64,
     pages: BTreeMap<u64, PageEntry>,
     live_backed: Vec<LiveBackedPage>,
-    /// Captured `ShadowArena` metadata when snapshotting a live `BytecodeMem` (`Some(shadow)`
-    /// restores `st.shadow`; `None` leaves the target window's `shadow` untouched).
-    shadow: Option<Option<ShadowArena>>,
     /// `(map_version, dirty_epoch)` cursor when captured via [`Self::capture_bytecode_mem_tracked`].
     source_state: Option<(u64, u64)>,
 }
@@ -294,8 +290,8 @@ impl PageImage {
     /// safe to interleave with any dirty-tracked observer). Deduplicates unchanged pages against
     /// `prev` when supplied.
     pub fn capture_bytecode_mem(bmem: &BytecodeMem, prev: Option<&PageImage>) -> PageImage {
-        let (mapped, _map_ver, prots, backed, shadow) = bmem.snapshot_state_meta();
-        Self::capture_bytecode_mem_full(bmem, mapped, &prots, &backed, shadow, prev, None)
+        let (mapped, _map_ver, prots, backed) = bmem.snapshot_state_meta();
+        Self::capture_bytecode_mem_full(bmem, mapped, &prots, &backed, prev, None)
     }
 
     /// Capture a [`BytecodeMem`] using its lock-free 4 KiB dirty-page bitmap when armed and
@@ -307,7 +303,7 @@ impl PageImage {
     /// writes/growth overflowed the bitmap.
     pub fn capture_bytecode_mem_tracked(bmem: &BytecodeMem, prev: Option<&PageImage>) -> PageImage {
         let cur_epoch = bmem.dirty_epoch();
-        let (mapped, map_ver, prots, backed, shadow) = bmem.snapshot_state_meta();
+        let (mapped, map_ver, prots, backed) = bmem.snapshot_state_meta();
         let can_incremental = prev.is_some_and(|p| {
             p.mapped_bytes == mapped && p.source_state == Some((map_ver, cur_epoch))
         });
@@ -355,13 +351,12 @@ impl PageImage {
                     mapped_bytes: mapped,
                     pages,
                     live_backed,
-                    shadow: Some(shadow),
                     source_state: next_state,
                 };
             }
         }
 
-        Self::capture_bytecode_mem_full(bmem, mapped, &prots, &backed, shadow, prev, next_state)
+        Self::capture_bytecode_mem_full(bmem, mapped, &prots, &backed, prev, next_state)
     }
 
     fn capture_bytecode_mem_full(
@@ -369,7 +364,6 @@ impl PageImage {
         mapped: u64,
         prots: &[PageProt],
         backed: &BTreeMap<u64, BackedPage>,
-        shadow: Option<ShadowArena>,
         prev: Option<&PageImage>,
         source_state: Option<(u64, u64)>,
     ) -> PageImage {
@@ -398,13 +392,12 @@ impl PageImage {
             mapped_bytes: mapped,
             pages,
             live_backed,
-            shadow: Some(shadow),
             source_state,
         }
     }
 
-    /// Restore this image (anonymous pages, protections, mapped extent, live §13 `SharedRegion`
-    /// aliases + bytes, and optional `ShadowArena`) into `bmem` in-place.
+    /// Restore this image (anonymous pages, protections, mapped extent, and live §13 `SharedRegion`
+    /// aliases + bytes) into `bmem` in-place.
     ///
     /// Returns `false` if `self.mapped_bytes` exceeds `bmem`'s reservation or cannot be backed.
     pub fn restore_bytecode_mem(&self, bmem: &BytecodeMem) -> bool {
@@ -517,7 +510,7 @@ impl PageImage {
             };
         }
 
-        bmem.apply_restored_layout(self.mapped_bytes, prots, backed_map, self.shadow);
+        bmem.apply_restored_layout(self.mapped_bytes, prots, backed_map);
         bmem.clear_dirty_pages();
         true
     }
@@ -578,7 +571,6 @@ impl PageImage {
             mapped_bytes: mapped,
             pages,
             live_backed: Vec::new(),
-            shadow: None,
             source_state: None,
         }
     }
@@ -691,7 +683,6 @@ impl PageImage {
             mapped_bytes,
             pages,
             live_backed: Vec::new(),
-            shadow: None,
             source_state: None,
         })
     }

@@ -10,20 +10,12 @@ use support::kernel_unit::KernelDomain;
 use temen_encode::{decode_module, encode_module, encode_symbol_table};
 use temen_ir::{Inst, Module, Resolved, ResolvedCap, SymbolTable, DEFAULT_RESERVED_LOG2};
 use temen_jit::JitOutcome;
-use temen_runtime::{jit::validate_and_link_unit, JitDurableMode};
+use temen_runtime::jit::validate_and_link_unit;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
 fn link_unit(bytes: &[u8], mem_log2: Option<u8>, symtab: &[u8]) -> Result<Module, i64> {
-    validate_and_link_unit(
-        bytes,
-        mem_log2,
-        symtab,
-        false,
-        JitDurableMode::Disabled,
-        &[],
-    )
-    .map(|(m, _)| m)
+    validate_and_link_unit(bytes, mem_log2, symtab).map(|(m, _)| m)
 }
 
 fn compile_host(src: &str) -> KernelDomain {

@@ -50,10 +50,7 @@ impl Op {
 
 // ---- minimal-module builders --------------------------------------------------------------------
 
-const MEM: Memory = Memory {
-    size_log2: 16,
-    shadow: None,
-};
+const MEM: Memory = Memory { size_log2: 16 };
 
 fn func(params: Vec<ValType>, results: Vec<ValType>, insts: Vec<Inst>, term: Terminator) -> Func {
     Func {
@@ -1131,7 +1128,6 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
                 args: vec![].into(),
             })),
         ),
-        ("durable.shadow_base", Inst::DurableShadowBase),
     ] {
         // Listed for the matrix; module is a placeholder (never compiled — conf_skip).
         push_skip(ops, name.into(), FAM, inst, Module::default(), skip);

@@ -172,7 +172,6 @@ impl Setup {
             &poll,
             &mut fuel,
             &mut tls,
-            0,
             Some(&self.table),
             temen_jit::kernel_engine::KernelGotHandle::NULL,
             Arc::clone(&self.bridge) as Arc<dyn KernelBridge>,

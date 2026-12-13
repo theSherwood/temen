@@ -349,10 +349,7 @@ fn keeps_functions_when_the_data_image_holds_an_index() {
     };
     let m = Module {
         funcs: vec![entry, add_const(999), add_const(1)],
-        memory: Some(temen_ir::Memory {
-            size_log2: 16,
-            shadow: None,
-        }),
+        memory: Some(temen_ir::Memory { size_log2: 16 }),
         data: vec![temen_ir::Data {
             offset: 32768,
             readonly: true,

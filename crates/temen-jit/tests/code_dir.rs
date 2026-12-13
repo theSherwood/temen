@@ -120,9 +120,8 @@ fn compile_and_run_here() {
     temen_verify::verify_module(&m).expect("verify");
     let demand_paged = std::env::var(PAGED).ok().is_some_and(|v| v == "1");
     let before = temen_jit::module_compiles();
-    let km =
-        compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, demand_paged, None, Some(&dir))
-            .expect("compile");
+    let km = compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, demand_paged, Some(&dir))
+        .expect("compile");
     let compiled = temen_jit::module_compiles() - before;
     let mem =
         KernelMemory::try_new_growable(16, temen_ir::DEFAULT_RESERVED_LOG2, &[]).expect("mem");

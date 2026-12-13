@@ -820,10 +820,7 @@ pub fn transpile(wasm: &[u8]) -> Result<Transpiled, Error> {
         if size_log2 > 56 {
             return Err(overflow());
         }
-        Some(temen_ir::Memory {
-            size_log2,
-            shadow: None,
-        })
+        Some(temen_ir::Memory { size_log2 })
     } else {
         None
     };

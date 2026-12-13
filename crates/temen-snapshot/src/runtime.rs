@@ -1,11 +1,11 @@
-//! Canonical engine-neutral snapshot codec for `temen-runtime` (`FORMAT_VERSION = 56`, `#3203`).
+//! Canonical engine-neutral snapshot codec for `temen-runtime` (`FORMAT_VERSION = 61`, `#3319`).
 //!
 //! Pure `#![forbid(unsafe_code)]`, wasm32-clean, zero `temen-interp` dependency.
 //! Uses the unified `WIRE.md` `KIND_SNAPSHOT` container with `FORMAT_VERSION` and ascending
 //! canonical TLV sections:
-//! - `0`: Header (module digest, window geometry, declared `ShadowArena`, root SP/TLS)
+//! - `0`: Header (module digest, window geometry, root TLS, informational attestation)
 //! - `1`: Sparse `PageMap` (`ReadWrite` with zero-page elision, `ReadOnly`, `Unmapped`, `Backed` — `#2628`)
-//! - `2`: Active contexts (threads, fibers with exact `(slot, gen)`, `ServeHandler`s — `#2804`, `#2533`)
+//! - `2`: Active contexts (threads, fibers with exact `(slot, gen)`, `ServeHandler`s — `#2533`)
 //! - `3`: 3-dim + fuel/lanes `BudgetTree` (`#2533`, untrusted ceilings validated on thaw per Invariant 3 `#3100`)
 //! - `4`: Cut-internal `SharedRegion`s (`#2533`)
 //! - `5`: Cut-internal `Pipe`s with buffered bytes & closure flags (`#2533`)
@@ -13,10 +13,11 @@
 //! - `7`: Live fork twins (`#2533`)
 //! - `8`: Durable capability handles (`#3191`)
 //! - `9`: §22 Guest-JIT tables, compiled unit IR, and installed dispatch slots (`#3191`)
+//! - `10`: Named host-capability state blobs
+//! - `11`: Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`)
 
 use crate::{FORMAT_VERSION, PAGE};
 use temen_encode::wire;
-use temen_ir::durable_abi::ShadowArena;
 
 /// Wire header flag bit distinguishing the Stage 2d `temen-runtime` TLV layout from the legacy
 /// `temen-interp` layout during the Stage 2 transition (deleted in Stage 3 `#3191`).
@@ -153,8 +154,6 @@ pub struct ThreadSnap {
     pub entry_func: u32,
     pub arg: i64,
     pub arg1: i64,
-    pub durable_slot: u32,
-    pub sp: u64,
     pub tls: i64,
     pub completed: Option<CompletedExitSnap>,
 }
@@ -166,22 +165,18 @@ pub struct FiberSnap {
     pub gen: u32,
     pub entry_func: u32,
     pub arg0: i64,
-    pub durable_slot: u32,
-    pub sp: u64,
     pub tls: i64,
     /// `#1538`: whether the fiber's park was already consumed by its resumer before the freeze
-    /// (`true` ⇒ pre-rewind to `suspend` on thaw so the next `cont.resume` delivers the next arg;
-    /// `false` ⇒ leave unstarted so the resumer's re-issued `cont.resume` rewinds and gets the yield).
+    /// (`true` ⇒ fiber was suspended at `suspend` waiting for the next `cont.resume` arg;
+    /// `false` ⇒ fiber was unstarted or yielding to a re-issued `cont.resume`).
     pub consumed: bool,
 }
 
-/// Captured live `ServeHandler` context with its uniform durable shadow slot (`#2804`).
+/// Captured live `ServeHandler` context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeHandlerSnap {
     pub ticket: u64,
     pub func_idx: u32,
-    pub durable_slot: u32,
-    pub sp: u64,
     pub tls: i64,
 }
 
@@ -398,8 +393,6 @@ pub struct RuntimeArtifact {
     pub module_digest: [u8; 32],
     pub reserved_log2: u8,
     pub mapped_bytes: u64,
-    pub shadow: Option<ShadowArena>,
-    pub root_sp: u64,
     pub root_tls: i64,
     /// Informational self-exposure snapshot at freeze time. **Never trusted on thaw** (`#3263`,
     /// Invariant #3): the restoring host always recomputes the domain's attestation from its own
@@ -711,16 +704,6 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         b.extend_from_slice(&art.module_digest);
         b.push(art.reserved_log2);
         put_uleb(b, art.mapped_bytes);
-        match art.shadow {
-            Some(sh) => {
-                b.push(1);
-                put_uleb(b, sh.base);
-                put_uleb(b, sh.end);
-                put_uleb(b, sh.stride);
-            }
-            None => b.push(0),
-        }
-        put_u64(b, art.root_sp);
         put_i64(b, art.root_tls);
         b.extend_from_slice(&art.attestation.to_le_bytes());
     });
@@ -768,7 +751,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         }
     });
 
-    // Section 2 — Active contexts (threads, fibers, ServeHandlers `#2804`).
+    // Section 2 — Active contexts (threads, fibers, ServeHandlers).
     if !art.threads.is_empty() || !art.fibers.is_empty() || !art.serve_handlers.is_empty() {
         put_section(&mut out, TAG_CONTEXTS, |b| {
             put_uleb(b, art.threads.len() as u64);
@@ -777,8 +760,6 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, u64::from(t.entry_func));
                 put_i64(b, t.arg);
                 put_i64(b, t.arg1);
-                put_uleb(b, u64::from(t.durable_slot));
-                put_u64(b, t.sp);
                 put_i64(b, t.tls);
                 put_completed_exit(b, t.completed.as_ref());
             }
@@ -788,8 +769,6 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, u64::from(f.gen));
                 put_uleb(b, u64::from(f.entry_func));
                 put_i64(b, f.arg0);
-                put_uleb(b, u64::from(f.durable_slot));
-                put_u64(b, f.sp);
                 put_i64(b, f.tls);
                 b.push(u8::from(f.consumed));
             }
@@ -797,8 +776,6 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
             for h in &art.serve_handlers {
                 put_uleb(b, h.ticket);
                 put_uleb(b, u64::from(h.func_idx));
-                put_uleb(b, u64::from(h.durable_slot));
-                put_u64(b, h.sp);
                 put_i64(b, h.tls);
             }
         });
@@ -1117,8 +1094,6 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut module_digest = [0u8; 32];
     let mut reserved_log2 = 0u8;
     let mut mapped_bytes = 0u64;
-    let mut shadow = None;
-    let mut root_sp = 0u64;
     let mut root_tls = 0i64;
     let mut attestation = 1i32;
     let mut pages = Vec::new();
@@ -1160,21 +1135,6 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         "mapped_bytes exceeds 1 << reserved_log2",
                     ));
                 }
-                let has_shadow = sr.u8()?;
-                shadow = match has_shadow {
-                    0 => None,
-                    1 => {
-                        let base = sr.uleb()?;
-                        let end = sr.uleb()?;
-                        let stride = sr.uleb()?;
-                        if stride == 0 || end < base {
-                            return Err(RuntimeSnapshotError::Malformed("invalid shadow arena"));
-                        }
-                        Some(ShadowArena { base, end, stride })
-                    }
-                    _ => return Err(RuntimeSnapshotError::Malformed("bad shadow flag")),
-                };
-                root_sp = sr.u64_le()?;
                 root_tls = sr.i64_le()?;
                 let att_bytes = sr.take(4)?;
                 attestation =
@@ -1263,54 +1223,36 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_CONTEXTS => {
-                let mut seen_dslots: BTreeSet<u32> = BTreeSet::new();
                 let mut seen_thread_ids: BTreeSet<u32> = BTreeSet::new();
                 let mut seen_fiber_slots: BTreeSet<u32> = BTreeSet::new();
                 let mut seen_tickets: BTreeSet<u64> = BTreeSet::new();
 
-                let nthreads = sr.count(28)?;
+                let nthreads = sr.count(27)?;
                 for _ in 0..nthreads {
                     let ctx_id = sr.u32_uleb()?;
                     let entry_func = sr.u32_uleb()?;
                     let arg = sr.i64_le()?;
                     let arg1 = sr.i64_le()?;
-                    let durable_slot = sr.u32_uleb()?;
-                    let sp = sr.u64_le()?;
                     let tls = sr.i64_le()?;
                     let completed = sr.completed_exit()?;
                     if !seen_thread_ids.insert(ctx_id) {
                         return Err(RuntimeSnapshotError::Malformed("duplicate thread ctx_id"));
-                    }
-                    if completed.is_none() {
-                        if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
-                            return Err(RuntimeSnapshotError::Malformed(
-                                "duplicate thread durable_slot",
-                            ));
-                        }
-                    } else if durable_slot != 0 {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "completed thread carries non-zero durable_slot",
-                        ));
                     }
                     threads.push(ThreadSnap {
                         ctx_id,
                         entry_func,
                         arg,
                         arg1,
-                        durable_slot,
-                        sp,
                         tls,
                         completed,
                     });
                 }
-                let nfibers = sr.count(21)?;
+                let nfibers = sr.count(20)?;
                 for _ in 0..nfibers {
                     let slot = sr.u32_uleb()?;
                     let gen = sr.u32_uleb()?;
                     let entry_func = sr.u32_uleb()?;
                     let arg0 = sr.i64_le()?;
-                    let durable_slot = sr.u32_uleb()?;
-                    let sp = sr.u64_le()?;
                     let tls = sr.i64_le()?;
                     let c = sr.u8()?;
                     if c > 1 {
@@ -1324,44 +1266,28 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     if !seen_fiber_slots.insert(slot) {
                         return Err(RuntimeSnapshotError::Malformed("duplicate fiber slot"));
                     }
-                    if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "duplicate fiber durable_slot",
-                        ));
-                    }
                     fibers.push(FiberSnap {
                         slot,
                         gen,
                         entry_func,
                         arg0,
-                        durable_slot,
-                        sp,
                         tls,
                         consumed: c != 0,
                     });
                 }
-                let nhandlers = sr.count(19)?;
+                let nhandlers = sr.count(10)?;
                 for _ in 0..nhandlers {
                     let ticket = sr.uleb()?;
                     let func_idx = sr.u32_uleb()?;
-                    let durable_slot = sr.u32_uleb()?;
-                    let sp = sr.u64_le()?;
                     let tls = sr.i64_le()?;
                     if !seen_tickets.insert(ticket) {
                         return Err(RuntimeSnapshotError::Malformed(
                             "duplicate serve_handler ticket",
                         ));
                     }
-                    if durable_slot != 0 && !seen_dslots.insert(durable_slot) {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "duplicate serve_handler durable_slot",
-                        ));
-                    }
                     serve_handlers.push(ServeHandlerSnap {
                         ticket,
                         func_idx,
-                        durable_slot,
-                        sp,
                         tls,
                     });
                 }
@@ -1890,89 +1816,58 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     }
 
     // Cross-check `TAG_CONTEXTS` against `TAG_FRAMES`:
-    // - ShadowArena-only artifacts (`context_frames.is_empty()`) require non-zero unique
-    //   `durable_slot` on every live thread, fiber, and serve_handler.
-    // - `TAG_FRAMES` artifacts allow `durable_slot == 0` for any context that carries a
-    //   matching `ContextFramesSnap`, and fail closed on any dangling `ContextFramesKind`.
-    if context_frames.is_empty() {
-        for t in &threads {
-            if t.completed.is_none() && t.durable_slot == 0 {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "invalid or duplicate thread durable_slot",
-                ));
-            }
-        }
-        for f in &fibers {
-            if f.durable_slot == 0 {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "invalid or duplicate fiber durable_slot",
-                ));
-            }
-        }
-        for h in &serve_handlers {
-            if h.durable_slot == 0 {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "invalid or duplicate serve_handler durable_slot",
-                ));
-            }
-        }
-    } else {
-        let mut frame_kinds: BTreeSet<ContextFramesKind> = BTreeSet::new();
-        for cf in &context_frames {
-            frame_kinds.insert(cf.kind);
-            match cf.kind {
-                ContextFramesKind::Root => {}
-                ContextFramesKind::Thread(id) => {
-                    if !threads
-                        .iter()
-                        .any(|t| t.ctx_id == id && t.completed.is_none())
-                    {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "context_frames thread does not match a live thread",
-                        ));
-                    }
+    // Every `ContextFramesSnap` must name a live context, and every live thread, fiber, and
+    // serve_handler must carry a matching `ContextFramesSnap` (`#3319`).
+    let mut frame_kinds: BTreeSet<ContextFramesKind> = BTreeSet::new();
+    for cf in &context_frames {
+        frame_kinds.insert(cf.kind);
+        match cf.kind {
+            ContextFramesKind::Root => {}
+            ContextFramesKind::Thread(id) => {
+                if !threads
+                    .iter()
+                    .any(|t| t.ctx_id == id && t.completed.is_none())
+                {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "context_frames thread does not match a live thread",
+                    ));
                 }
-                ContextFramesKind::Fiber(slot) => {
-                    if !fibers.iter().any(|f| f.slot == slot) {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "context_frames fiber does not match a live fiber",
-                        ));
-                    }
+            }
+            ContextFramesKind::Fiber(slot) => {
+                if !fibers.iter().any(|f| f.slot == slot) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "context_frames fiber does not match a live fiber",
+                    ));
                 }
-                ContextFramesKind::ServeHandler(ticket) => {
-                    if !serve_handlers.iter().any(|h| h.ticket == ticket) {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "context_frames serve_handler does not match a live handler",
-                        ));
-                    }
+            }
+            ContextFramesKind::ServeHandler(ticket) => {
+                if !serve_handlers.iter().any(|h| h.ticket == ticket) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "context_frames serve_handler does not match a live handler",
+                    ));
                 }
             }
         }
-        for t in &threads {
-            if t.completed.is_none()
-                && t.durable_slot == 0
-                && !frame_kinds.contains(&ContextFramesKind::Thread(t.ctx_id))
-            {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "live thread missing both durable_slot and context_frames",
-                ));
-            }
+    }
+    for t in &threads {
+        if t.completed.is_none() && !frame_kinds.contains(&ContextFramesKind::Thread(t.ctx_id)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "live thread missing context_frames",
+            ));
         }
-        for f in &fibers {
-            if f.durable_slot == 0 && !frame_kinds.contains(&ContextFramesKind::Fiber(f.slot)) {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "live fiber missing both durable_slot and context_frames",
-                ));
-            }
+    }
+    for f in &fibers {
+        if !frame_kinds.contains(&ContextFramesKind::Fiber(f.slot)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "live fiber missing context_frames",
+            ));
         }
-        for h in &serve_handlers {
-            if h.durable_slot == 0
-                && !frame_kinds.contains(&ContextFramesKind::ServeHandler(h.ticket))
-            {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "live serve_handler missing both durable_slot and context_frames",
-                ));
-            }
+    }
+    for h in &serve_handlers {
+        if !frame_kinds.contains(&ContextFramesKind::ServeHandler(h.ticket)) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "live serve_handler missing context_frames",
+            ));
         }
     }
 
@@ -2016,8 +1911,6 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         module_digest,
         reserved_log2,
         mapped_bytes,
-        shadow,
-        root_sp,
         root_tls,
         attestation,
         pages,
@@ -2139,8 +2032,6 @@ mod tests {
             module_digest: [0xAB; 32],
             reserved_log2: 18,
             mapped_bytes: 131_072,
-            shadow: Some(ShadowArena::new(16384, 32768)),
-            root_sp: 16480,
             root_tls: 77,
             attestation: 1 | (1 << 9),
             pages: vec![
@@ -2170,8 +2061,6 @@ mod tests {
                 entry_func: 2,
                 arg: 99,
                 arg1: 7,
-                durable_slot: 1,
-                sp: 20528,
                 tls: 123,
                 completed: None,
             }],
@@ -2180,16 +2069,12 @@ mod tests {
                 gen: 3,
                 entry_func: 4,
                 arg0: 55,
-                durable_slot: 2,
-                sp: 24624,
                 tls: 0,
                 consumed: true,
             }],
             serve_handlers: vec![ServeHandlerSnap {
                 ticket: 7,
                 func_idx: 5,
-                durable_slot: 3,
-                sp: 28720,
                 tls: 0,
             }],
             budgets: vec![BudgetNodeSnap {
@@ -2278,7 +2163,58 @@ mod tests {
                 live_ref_slots: vec![(8, 0), (9, 0)],
             }],
             host_caps: vec![("keyboard".into(), vec![1, 2, 3, 4])],
-            context_frames: vec![],
+            context_frames: {
+                let frame = FrameSnap {
+                    unit_id: 0,
+                    func: 0,
+                    block: 0,
+                    inst: 0,
+                    invoke_flags: 0,
+                    values: vec![],
+                };
+                vec![
+                    ContextFramesSnap {
+                        kind: ContextFramesKind::Root,
+                        frames: vec![frame.clone()],
+                        setjmps: vec![],
+                        next_setjmp_token: 0,
+                        upcall_depths: vec![],
+                        pending_resume: false,
+                        entry_pending_safepoint: false,
+                        is_fiber: false,
+                    },
+                    ContextFramesSnap {
+                        kind: ContextFramesKind::Thread(1),
+                        frames: vec![frame.clone()],
+                        setjmps: vec![],
+                        next_setjmp_token: 0,
+                        upcall_depths: vec![],
+                        pending_resume: false,
+                        entry_pending_safepoint: false,
+                        is_fiber: false,
+                    },
+                    ContextFramesSnap {
+                        kind: ContextFramesKind::Fiber(0),
+                        frames: vec![frame.clone()],
+                        setjmps: vec![],
+                        next_setjmp_token: 0,
+                        upcall_depths: vec![],
+                        pending_resume: true,
+                        entry_pending_safepoint: false,
+                        is_fiber: true,
+                    },
+                    ContextFramesSnap {
+                        kind: ContextFramesKind::ServeHandler(7),
+                        frames: vec![frame],
+                        setjmps: vec![],
+                        next_setjmp_token: 0,
+                        upcall_depths: vec![],
+                        pending_resume: false,
+                        entry_pending_safepoint: false,
+                        is_fiber: false,
+                    },
+                ]
+            },
         };
 
         let bytes = encode_runtime_artifact(&art);

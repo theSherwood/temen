@@ -1,17 +1,17 @@
 # Durable Domains — Snapshot / Restore / Clone
 
-> **Status (2026-12, `#3187` / `#3191`): unified on `temen-runtime` across `Engine::Bytecode` and
-> `Engine::Cranelift`.** This file is the single source of truth for the *design and implementation
-> status* of durable domains. Built: the `temen-durable` IR→IR transform (arbitrary multi-vCPU CFGs
-> + §12 fiber control ops + guest-JIT `TAG_JIT`), the unified freeze/thaw driver and handle-table
-> durability in **`temen-runtime`** (`src/durable.rs` / `src/moment.rs`, replacing the deleted
-> legacy per-engine drivers in `temen-interp` and `temen-jit`'s `os_thread_rt`/`fiber_rt`/
-> `instantiator_rt`/`jit_proc`), the pure-codec **`temen-snapshot`** crate (depending only on
-> `temen-ir`/`temen-encode`, with no `temen-interp` dependency or `interp` feature), per-page
-> protection capture + re-establish, detached child subtrees, and `SharedRegion` consistent-cut
-> co-snapshotting. Historical references below to `temen-interp` / `os_thread_rt` / `fiber_rt` /
-> `instantiator_rt` record how the protocol evolved before Stage 3 unified all engines on
-> `temen-runtime`. The master design is `DESIGN.md` (D-notes, §-sections).
+> **Status (2026-12, `#3316` / `#3319`): canonical host-captured IR frames (`FrameSnap` / `TAG_FRAMES`),
+> unified `PageImage`, and one quiesce path across `Engine::Bytecode` and `Engine::Cranelift` —
+> `temen-durable` and the in-window `ShadowArena` are retired.** This file is the single source of
+> truth for the *design and implementation status* of durable domains. Every verified module (and
+> every §22 guest-JIT unit) freezes and thaws natively without IR instrumentation, without any
+> runtime-private words in guest memory (`INVARIANTS.md` #16), and with seamless cross-engine
+> portability (`Bytecode <-> Cranelift`, `Cooperative <-> Parallel`, plus native un-instrumented
+> Cranelift `fork()` / `self.clone_caller` / `self.reap`). Snapshot format v61 removes `ShadowArena`,
+> `root_sp`, and `durable_slot`/`sp` and requires canonical `TAG_FRAMES` entries for every live
+> thread, fiber, and `ServeHandler`. Historical sections below describing the retired `temen-durable`
+> shadow-stack transform and `ShadowArena` record how the protocol evolved before `#3316`. The
+> master design is `DESIGN.md` (D-notes, §-sections).
 >
 > Proposed decision: **D60** (D59 is currently the last). See bottom of file.
 

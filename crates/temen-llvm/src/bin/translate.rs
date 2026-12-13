@@ -50,13 +50,6 @@ fn try_main() -> Result<(), String> {
              \n  --null-guard (#964) is a redundant no-op: the powerbox low scratch is always laid out\n\
              \n  one 16 KiB guard above zero so a host seeds [0, 16384) unmapped and NULL dereferences\n\
              \n  trap (#1094 — the one canonical layout). The flag is kept only for compatibility.\n\
-             \n  --shadow-arena <contexts> reserves a durable shadow arena of that many per-context\n\
-             \n  regions and declares it in the memory descriptor, making the guest freezable\n\
-             \n  (one region for the root plus one per concurrent fiber/vCPU; 1..=64). Omit it for\n\
-             \n  a non-durable guest, which reserves nothing.\n\
-             \n  --shadow-region <bytes> sizes each of those regions (a power of two, default and\n\
-             \n  minimum 4096). A context's call chain must fit its region to freeze, so a guest\n\
-             \n  that recurses deep needs a wider one.\n\
              \n  --keep <name,...> (#2790) packages a runnable image: only the named exports (plus\n\
              \n  `_start` and `_child`) stay exports, the rest become diagnostic names, and every\n\
              \n  function nothing kept reaches is emptied to a trap (function 0 is kept). Name every\n\
@@ -72,8 +65,6 @@ fn try_main() -> Result<(), String> {
     let mut stub_externs = false;
     let mut link_unit = false;
     let mut child_entry = false;
-    let mut shadow_contexts: Option<u32> = None;
-    let mut shadow_stride = temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE;
     let mut keep: Option<Vec<String>> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -99,25 +90,6 @@ fn try_main() -> Result<(), String> {
             // §14 child-entry mode (#1011 slice 3c): synthesize the powerbox entry with the
             // `instantiate_module` child ABI, so a guest driver can spawn this module as a phase child.
             "--child-entry" => child_entry = true,
-            // #1534: reserve + declare the durable shadow arena, so the durable transform accepts
-            // this guest (it fails closed on a module that declares none — INVARIANTS.md #16).
-            "--shadow-arena" => {
-                shadow_contexts = Some(
-                    it.next()
-                        .ok_or("--shadow-arena needs a context-count argument")?
-                        .parse()
-                        .map_err(|e| format!("--shadow-arena: {e}"))?,
-                )
-            }
-            // #1872: the bytes per shadow region, for a guest whose call chains run deeper than the
-            // default region holds.
-            "--shadow-region" => {
-                shadow_stride = it
-                    .next()
-                    .ok_or("--shadow-region needs a byte-count argument")?
-                    .parse()
-                    .map_err(|e| format!("--shadow-region: {e}"))?
-            }
             // #2790: ship only the named entry points and the code they reach.
             "--keep" => {
                 let names = it
@@ -161,8 +133,6 @@ fn try_main() -> Result<(), String> {
         stub_unresolved_externs: stub_externs,
         stack_page: host_page,
         child_entry,
-        shadow_contexts,
-        shadow_stride,
         link_unit,
     };
     let is_ll = Path::new(&input).extension().is_some_and(|e| e == "ll");

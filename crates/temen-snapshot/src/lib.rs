@@ -24,7 +24,9 @@
 /// un-instrumented freeze/thaw validated against verified SSA register types (`#3034`), and carry
 /// optional `module_ir` on `DetachedChildSnap` / `TwinSnap` so live child domains running distinct
 /// modules thaw faithfully (`#3098`).
-pub const FORMAT_VERSION: u16 = 60;
+/// v61 (`#3319`): retire in-window `ShadowArena`, `root_sp`, and per-context `durable_slot` / `sp`;
+/// all live execution contexts carry canonical host-captured IR frames in `TAG_FRAMES`.
+pub const FORMAT_VERSION: u16 = 61;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

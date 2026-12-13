@@ -275,26 +275,6 @@ pub struct TranslateOptions {
     /// program keeps its paramless entry. Only meaningful when a `_start` is synthesized at all (a
     /// program that uses the powerbox); an argv-taking `main` under this mode is not yet supported.
     pub child_entry: bool,
-    /// Reserve a **durable shadow arena** of this many per-context regions and declare it in the
-    /// memory descriptor (`memory N shadow BASE END`), making the guest freezable (#1534).
-    ///
-    /// #1503 made arena placement the module's (INVARIANTS.md #16): the durable transform fails
-    /// closed with `NoShadowArena` on a module that declares none, so without this a C guest cannot
-    /// be a durable domain. The arena is reserved as BSS on top of whatever the window already holds
-    /// (data-stack reserve, float scratch, EH region) and below the heap — allocator-neutral by
-    /// construction (`malloc` never manages it), page-aligned so a shadow push never lands in a
-    /// read-only global's D40-protected page, and clear of every data segment, which is R9's "guest
-    /// bytes never alias the arena" as a static check.
-    ///
-    /// `None` (the default) declares no arena, which is correct for a non-durable guest: it reserves
-    /// nothing and its window is byte-identical to before. `Some(n)` is verified `1..=`
-    /// [`temen_ir::durable_abi::MAX_SHADOW_CONTEXTS`]; a durable run needs one region for the root
-    /// plus one per concurrent fiber or vCPU.
-    pub shadow_contexts: Option<u32>,
-    /// Bytes per shadow region when [`Self::shadow_contexts`] declares an arena: a power of two
-    /// `>=` [`temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE`] (the default). A context's call chain
-    /// must fit its region to freeze, so a guest that recurses deep declares a wider one (#1872).
-    pub shadow_stride: u64,
     /// Translate a **link unit** (#1746): a library [`temen_ir::link`] can place anywhere among other
     /// units, from any frontend, rather than a module that only runs whole or as the first unit.
     ///
@@ -308,7 +288,7 @@ pub struct TranslateOptions {
     /// A link unit is not runnable until linked. It may not define `main` (a program unit is a
     /// follow-up), and translation fails closed on the features that still bake fixed window
     /// addresses (thread-locals, the float-formatting scratch, the synthesized ctype and locale
-    /// tables, a durable shadow arena, a §14 child entry) and on a pointer to a `static` function
+    /// tables, a §14 child entry) and on a pointer to a `static` function
     /// stored in static data, which no link-form relocation can name. **Off by default.**
     pub link_unit: bool,
 }
@@ -321,8 +301,6 @@ impl Default for TranslateOptions {
             stub_unresolved_externs: false,
             stack_page: DEFAULT_STACK_PAGE,
             child_entry: false,
-            shadow_contexts: None,
-            shadow_stride: temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE,
             link_unit: false,
         }
     }
@@ -837,9 +815,6 @@ fn translate_impl(
         if opts.child_entry {
             return refuse("take a §14 child entry");
         }
-        if opts.shadow_contexts.is_some() {
-            return refuse("declare a durable shadow arena");
-        }
         if m.global_vars.iter().any(|g| g.thread_local) {
             return refuse("have thread-locals: their block sits at a fixed window address");
         }
@@ -1189,53 +1164,15 @@ fn translate_impl(
     }
     // The durable **shadow arena** (#1534): where a freeze/thaw run of this guest keeps its
     // per-context shadow regions. Reserved only when the caller asks for one — placement is the
-    // module's to declare (INVARIANTS.md #16), and a non-durable guest reserves nothing, keeping its
-    // window byte-identical. It goes on top of everything else the window holds and below the heap,
-    // so it is BSS the allocator never manages and no data segment can alias it (R9, which the
-    // verifier then checks statically). Sitting on `top` rather than on a fixed offset keeps a guest
-    // that reserves no data stack from paying for one.
-    let shadow_arena = match opts.shadow_contexts {
-        None => None,
-        Some(n) => {
-            if !(1..=temen_ir::durable_abi::MAX_SHADOW_CONTEXTS as u32).contains(&n) {
-                return Err(Error::Unsupported(format!(
-                    "shadow arena of {n} contexts: must be 1..={}",
-                    temen_ir::durable_abi::MAX_SHADOW_CONTEXTS
-                )));
-            }
-            // Page-align it, for the reason `entry_sp` is page-aligned: the arena is *written*
-            // during freeze/thaw, D40 protects read-only segments page-granularly, and `top` can
-            // land inside the last read-only global's page — a shadow push there faults. `stack_page`
-            // is the target host's page, so the isolation holds on whatever host runs the artifact.
-            let stride = opts.shadow_stride;
-            if !stride.is_power_of_two() || stride < temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE {
-                return Err(Error::Unsupported(format!(
-                    "shadow region of {stride} bytes: must be a power of two >= {}",
-                    temen_ir::durable_abi::DEFAULT_SHADOW_STRIDE
-                )));
-            }
-            let base = top.next_multiple_of(stack_page);
-            Some(temen_ir::durable_abi::ShadowArena {
-                base,
-                end: base + n as u64 * stride,
-                stride,
-            })
-        }
-    };
     let need_window = any_frame
         || !globals.is_empty()
         || synth
         || ctype.any()
         || eh_base.is_some()
-        || shadow_arena.is_some()
         || locale_addr.is_some();
     let memory = need_window.then(|| {
-        let top = shadow_arena.map_or(top, |a| a.end);
         let log2 = (64 - (top - 1).leading_zeros()) as u8;
-        temen_ir::Memory {
-            size_log2: log2,
-            shadow: shadow_arena,
-        }
+        temen_ir::Memory { size_log2: log2 }
     });
     // The guest heap begins at the window's mapped boundary (the first reserved page) and grows up
     // into the reserved tail as the allocator `vm_map`-commits it (§1a sparse address space).
@@ -25717,7 +25654,6 @@ mod bigint_tests {
             funcs: vec![func],
             memory: Some(temen_ir::Memory {
                 size_log2: WIN_LOG2,
-                shadow: None,
             }),
             ..Default::default()
         };
@@ -25738,7 +25674,6 @@ mod bigint_tests {
             funcs,
             memory: Some(temen_ir::Memory {
                 size_log2: WIN_LOG2,
-                shadow: None,
             }),
             ..Default::default()
         };

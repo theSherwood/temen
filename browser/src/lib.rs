@@ -1056,9 +1056,6 @@ fn par_publish_jit_service(
         &service,
         m.memory.map(|mc| mc.size_log2),
         &empty_symtab,
-        false,
-        temen_runtime::JitDurableMode::Strict,
-        &[],
     )
     .is_err()
     {
@@ -3923,12 +3920,10 @@ fn grant_onramp_caps_runtime(
                     }),
                 });
             }
-            if m.memory.and_then(|mc| mc.shadow).is_some() {
-                grants.push(temen_runtime::InitialGrant {
-                    name: "freeze_authority".to_string(),
-                    kind: temen_runtime::GrantKind::FreezeAuthority,
-                });
-            }
+            grants.push(temen_runtime::InitialGrant {
+                name: "freeze_authority".to_string(),
+                kind: temen_runtime::GrantKind::FreezeAuthority,
+            });
             if let Some(Ok(child_mod)) = temen_ir::child_image(m) {
                 if let Ok(child_eng) = temen_runtime::compile_bytecode(&child_mod) {
                     grants.push(temen_runtime::InitialGrant {
@@ -5723,8 +5718,6 @@ impl OnrampReactor {
             module_digest: temen_runtime::module_digest(module),
             reserved_log2: self.session.reserved_log2(),
             mapped_bytes,
-            shadow: None,
-            root_sp: 0,
             root_tls: 0,
             attestation: 1,
             pages,
@@ -10127,18 +10120,11 @@ pub extern "C" fn temen_durable_freeze(
     let set = |s: i32| unsafe { LAST_STATUS = s };
     // SAFETY: the host guarantees the range is a live `temen_alloc`ation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
-    let raw = match temen_encode::decode_module(bytes) {
+    let m = match temen_encode::decode_module(bytes) {
         Ok(m) => m,
         Err(_) => {
             set(STATUS_DECODE_ERR);
             return STATUS_DECODE_ERR;
-        }
-    };
-    let m = match temen_durable::transform_module_assume_confined(&raw) {
-        Ok(m) => m,
-        Err(_) => {
-            set(STATUS_UNSUPPORTED);
-            return STATUS_UNSUPPORTED;
         }
     };
     if temen_verify::verify_module(&m).is_err() {
@@ -10146,8 +10132,8 @@ pub extern "C" fn temen_durable_freeze(
         return STATUS_VERIFY_ERR;
     }
     let size_log2 = match m.memory.as_ref() {
-        Some(mc) if mc.shadow.is_some() => mc.size_log2,
-        _ => {
+        Some(mc) => mc.size_log2,
+        None => {
             set(STATUS_UNSUPPORTED);
             return STATUS_UNSUPPORTED;
         }
@@ -10296,19 +10282,10 @@ pub extern "C" fn temen_durable_thaw_resume(
     // SAFETY: the host guarantees both ranges are live `temen_alloc`ations it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
     let art = unsafe { core::slice::from_raw_parts(art_ptr, art_len) };
-    let raw = match temen_encode::decode_module(bytes) {
+    let m = match temen_encode::decode_module(bytes) {
         Ok(m) => m,
         Err(_) => {
             set(STATUS_DECODE_ERR);
-            return 0;
-        }
-    };
-    // The snapshot artifact binds the instrumented module's digest, so the thaw must instrument the same
-    // raw module the same way (`transform_module_assume_confined` is deterministic — matching digest).
-    let m = match temen_durable::transform_module_assume_confined(&raw) {
-        Ok(m) => m,
-        Err(_) => {
-            set(STATUS_UNSUPPORTED);
             return 0;
         }
     };
@@ -10574,7 +10551,7 @@ block 0 (v0: i64) {
 /// emitted IR runs on this target. Returns `-1` on any mismatch.
 #[no_mangle]
 pub extern "C" fn run_durable() -> i64 {
-    const SRC: &str = r#"memory 17 shadow 16448 65536
+    const SRC: &str = r#"memory 17
 func (i32) -> (i64) {
 block 0 (v0: i32) {
   v1 = call.cap 2 0 () -> (i64) v0 ()
@@ -10587,15 +10564,8 @@ block 0 (v0: i32) {
     let Ok(m) = temen_text::parse_module(SRC) else {
         return -1;
     };
-    let Ok(inst) = temen_durable::transform_module(&m) else {
-        return -1;
-    };
-    let Some(arena) = inst.memory.and_then(|mc| mc.shadow) else {
-        return -1;
-    };
-    let mut win = temen_durable::init_durable_window(1 << 17, arena);
-    temen_durable::write_state(&mut win, arena, temen_durable::STATE_NORMAL);
-    match durable_run(&inst, &win, 1000) {
+    let win = vec![0u8; 1 << 17];
+    match durable_run(&m, &win, 1000) {
         (STATUS_OK, v, _, _) => v,
         _ => -1,
     }
@@ -12113,7 +12083,6 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                     result_types: Vec::new(),
                     jit_tables: Box::new([]),
                     powerbox: Box::new(temen_runtime::PowerboxSummary::default()),
-                    freeze_harvest: None,
                 },
                 COOP_RUN_TRAP,
             )
