@@ -5734,6 +5734,7 @@ impl OnrampReactor {
             jit_tables: Vec::new(),
             host_caps: self.capture_host_caps(),
             context_frames: Vec::new(),
+            delta_base: None,
         };
         Ok(temen_snapshot::runtime::encode_runtime_artifact(&art))
     }

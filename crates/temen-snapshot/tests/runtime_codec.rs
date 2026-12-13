@@ -43,6 +43,7 @@ fn minimal_artifact() -> RuntimeArtifact {
         jit_tables: vec![],
         host_caps: vec![],
         context_frames: vec![],
+        delta_base: None,
     }
 }
 

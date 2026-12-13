@@ -575,30 +575,232 @@ impl PageImage {
         }
     }
 
+    /// Capture a Cranelift [`temen_jit::kernel_engine::KernelMemory`] using its opt-in native
+    /// write-protect `DirtyBitmap` when armed and synchronized with `prev` (`#3314`).
+    ///
+    /// Reads only the 4 KiB pages dirtied since `prev`, sharing unchanged `Arc<[u8]>` payloads
+    /// (and deduplicating untouched 4 KiB sub-pages on 16 KiB Apple Silicon host pages). Falls
+    /// back transparently to a full compare-by-page scan (still sharing `Arc<[u8]>` against
+    /// `prev`) whenever dirty tracking is unarmed, `prev` is `None`, `map_version` changed,
+    /// `backed` is non-empty, or the bitmap overflowed.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn capture_kernel_mem_tracked(
+        kmem: &temen_jit::kernel_engine::KernelMemory,
+        backed: &[BackedMapping],
+        prev: Option<&PageImage>,
+    ) -> PageImage {
+        let cur_epoch = kmem.dirty_epoch();
+        let (mapped, map_ver, prots) = kmem.snapshot_state_meta();
+        let can_incremental = backed.is_empty()
+            && prev.is_some_and(|p| {
+                p.mapped_bytes == mapped && p.source_state == Some((map_ver, cur_epoch))
+            });
+        let tracked = kmem.is_dirty_tracking_enabled();
+        let dirty = if tracked {
+            kmem.take_dirty_pages_and_rearm()
+        } else {
+            None
+        };
+        let next_state = tracked.then(|| (kmem.map_version(), kmem.dirty_epoch()));
+        let host_page = kmem.page_size();
+
+        let capture_one = |pg_4k: u64,
+                           prot: PageProt,
+                           prev_entry: Option<&PageEntry>,
+                           buf: &mut [u8; PAGE]|
+         -> Option<PageEntry> {
+            let off = pg_4k * PAGE_SIZE;
+            let span = (mapped - off).min(PAGE_SIZE) as usize;
+            buf[span..].fill(0);
+            match prot {
+                PageProt::None => Some(PageEntry::Unmapped),
+                PageProt::Ro => {
+                    if kmem.read_bytes(off, &mut buf[..span]).is_ok() {
+                        if is_all_zero(buf) {
+                            Some(PageEntry::ReadOnly(None))
+                        } else {
+                            let prev_arc = match prev_entry {
+                                Some(PageEntry::ReadOnly(Some(a))) => Some(a),
+                                _ => None,
+                            };
+                            Some(PageEntry::ReadOnly(Some(reuse_or_alloc(buf, prev_arc))))
+                        }
+                    } else {
+                        Some(PageEntry::Unmapped)
+                    }
+                }
+                PageProt::Rw => {
+                    if kmem.read_bytes(off, &mut buf[..span]).is_ok() && !is_all_zero(buf) {
+                        let prev_arc = match prev_entry {
+                            Some(PageEntry::ReadWrite(a)) => Some(a),
+                            _ => None,
+                        };
+                        Some(PageEntry::ReadWrite(reuse_or_alloc(buf, prev_arc)))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
+        if can_incremental {
+            if let (Some(prev_img), Some(dirty_pages)) = (prev, dirty) {
+                let mut pages = prev_img.pages.clone();
+                let mut buf = [0u8; PAGE];
+                for pg_4k in dirty_pages {
+                    let off = pg_4k * PAGE_SIZE;
+                    if off >= mapped {
+                        continue;
+                    }
+                    let hp = (off / host_page) as usize;
+                    let prot = prots.get(hp).copied().unwrap_or(PageProt::None);
+                    match capture_one(pg_4k, prot, prev_img.pages.get(&pg_4k), &mut buf) {
+                        Some(entry) => {
+                            pages.insert(pg_4k, entry);
+                        }
+                        None => {
+                            pages.remove(&pg_4k);
+                        }
+                    }
+                }
+                return PageImage {
+                    mapped_bytes: mapped,
+                    pages,
+                    live_backed: Vec::new(),
+                    source_state: next_state,
+                };
+            }
+        }
+
+        // Full compare-by-page fallback (still deduplicating unchanged pages against `prev`).
+        let npages = mapped.div_ceil(PAGE_SIZE);
+        let mut pages = BTreeMap::new();
+        let mut buf = [0u8; PAGE];
+        for idx in 0..npages {
+            let off = idx * PAGE_SIZE;
+            if let Some(bm) = backed
+                .iter()
+                .find(|b| idx >= b.start_page && idx < b.start_page + b.num_pages)
+            {
+                let delta = (idx - bm.start_page) * PAGE_SIZE;
+                pages.insert(
+                    idx,
+                    PageEntry::Backed {
+                        region_idx: bm.region_idx,
+                        offset: bm.region_offset + delta,
+                        writable: bm.writable,
+                    },
+                );
+                continue;
+            }
+            let hp = (off / host_page) as usize;
+            let prot = prots.get(hp).copied().unwrap_or(PageProt::None);
+            let prev_entry = prev.and_then(|p| p.pages.get(&idx));
+            if let Some(entry) = capture_one(idx, prot, prev_entry, &mut buf) {
+                pages.insert(idx, entry);
+            }
+        }
+
+        PageImage {
+            mapped_bytes: mapped,
+            pages,
+            live_backed: Vec::new(),
+            source_state: next_state,
+        }
+    }
+
+    fn entry_eq_fast(a: &PageEntry, b: &PageEntry) -> bool {
+        match (a, b) {
+            (PageEntry::ReadWrite(x), PageEntry::ReadWrite(y)) => Arc::ptr_eq(x, y) || **x == **y,
+            (PageEntry::ReadOnly(Some(x)), PageEntry::ReadOnly(Some(y))) => {
+                Arc::ptr_eq(x, y) || **x == **y
+            }
+            (PageEntry::ReadOnly(None), PageEntry::ReadOnly(None))
+            | (PageEntry::Unmapped, PageEntry::Unmapped) => true,
+            (
+                PageEntry::Backed {
+                    region_idx: r1,
+                    offset: o1,
+                    writable: w1,
+                },
+                PageEntry::Backed {
+                    region_idx: r2,
+                    offset: o2,
+                    writable: w2,
+                },
+            ) => r1 == r2 && o1 == o2 && w1 == w2,
+            _ => false,
+        }
+    }
+
+    fn entry_to_snap_state(entry: &PageEntry) -> PageSnapState {
+        match entry {
+            PageEntry::ReadWrite(bytes) => PageSnapState::ReadWrite(Some(bytes.to_vec())),
+            PageEntry::ReadOnly(opt) => PageSnapState::ReadOnly(opt.as_ref().map(|b| b.to_vec())),
+            PageEntry::Unmapped => PageSnapState::Unmapped,
+            PageEntry::Backed {
+                region_idx,
+                offset,
+                writable,
+            } => PageSnapState::Backed {
+                region_idx: *region_idx,
+                offset: *offset,
+                writable: *writable,
+            },
+        }
+    }
+
     /// Encode this image's sparse 4 KiB page table into canonical wire [`PageSnap`]s (already
     /// sorted by `page_idx` and zero-elided).
     pub fn to_page_snaps(&self) -> Vec<PageSnap> {
         let mut out = Vec::with_capacity(self.pages.len());
         for (&page_idx, entry) in &self.pages {
-            let state = match entry {
-                PageEntry::ReadWrite(bytes) => PageSnapState::ReadWrite(Some(bytes.to_vec())),
-                PageEntry::ReadOnly(opt) => {
-                    PageSnapState::ReadOnly(opt.as_ref().map(|b| b.to_vec()))
-                }
-                PageEntry::Unmapped => PageSnapState::Unmapped,
-                PageEntry::Backed {
-                    region_idx,
-                    offset,
-                    writable,
-                } => PageSnapState::Backed {
-                    region_idx: *region_idx,
-                    offset: *offset,
-                    writable: *writable,
-                },
-            };
-            out.push(PageSnap { page_idx, state });
+            out.push(PageSnap {
+                page_idx,
+                state: Self::entry_to_snap_state(entry),
+            });
         }
         out
+    }
+
+    /// Compute the minimal canonical wire [`PageSnap`] delta transforming `base` into `self`,
+    /// using `Arc::ptr_eq` to skip pointer-shared clean pages in O(1) without touching their
+    /// 4 KiB payloads (`#3314`).
+    pub fn diff_against(&self, base: &PageImage) -> Vec<PageSnap> {
+        let base_max = base.mapped_bytes.div_ceil(PAGE_SIZE);
+        let self_max = self.mapped_bytes.div_ceil(PAGE_SIZE);
+        let mut delta = Vec::new();
+
+        for (&pg, entry) in &self.pages {
+            if pg >= self_max {
+                continue;
+            }
+            let same = pg < base_max
+                && base
+                    .pages
+                    .get(&pg)
+                    .is_some_and(|prev| Self::entry_eq_fast(entry, prev));
+            if !same {
+                delta.push(PageSnap {
+                    page_idx: pg,
+                    state: Self::entry_to_snap_state(entry),
+                });
+            }
+        }
+
+        // Pages present in `base` (< `self_max`) that became all-zero `ReadWrite` (absent) in
+        // `self` require an explicit `ReadWrite(None)` tombstone.
+        for &pg in base.pages.keys() {
+            if pg < base_max && pg < self_max && !self.pages.contains_key(&pg) {
+                delta.push(PageSnap {
+                    page_idx: pg,
+                    state: PageSnapState::ReadWrite(None),
+                });
+            }
+        }
+
+        delta.sort_by_key(|p| p.page_idx);
+        delta
     }
 
     /// Decode and validate wire [`PageSnap`]s into a [`PageImage`] (fail-closed on out-of-bounds

@@ -129,6 +129,48 @@ static void temen_capture_frame(void *uc) {
     temen_store_trap_frame(pc, fp); /* walk + stash in the shared (trap_capture.c) thread-local */
 }
 
+/* #3314 — opt-in write-protect dirty-page tracking for Cranelift `KernelMemory`.
+ * Lock-free and async-signal-safe (implemented in `mem.rs`); returns 1 if `addr` hit a
+ * host write-protect overlay page (which it upgrades back to RW and records in `DirtyBitmap`),
+ * or 0 for every other fault (fast-path single relaxed atomic load of 0 when unarmed). */
+extern int temen_try_handle_wp_fault(uintptr_t addr, int is_write);
+
+/* Whether the signal ucontext indicates a data write fault: 1 = write, 0 = read/exec, -1 = unknown. */
+static int temen_fault_is_write(void *uc) {
+#if defined(__linux__) && defined(__x86_64__)
+    ucontext_t *c = (ucontext_t *)uc;
+    return (c->uc_mcontext.gregs[REG_ERR] & 0x2) ? 1 : 0;
+#elif defined(__linux__) && defined(__aarch64__)
+    ucontext_t *c = (ucontext_t *)uc;
+    const unsigned char *p = (const unsigned char *)c->uc_mcontext.__reserved;
+    size_t len = sizeof(c->uc_mcontext.__reserved);
+    size_t off = 0;
+    while (off + 8 <= len) {
+        uint32_t magic = 0, size = 0;
+        memcpy(&magic, p + off, 4);
+        memcpy(&size, p + off + 4, 4);
+        if (magic == 0 || size < 8 || off + size > len)
+            break;
+        if (magic == 0x45535201u && size >= 16) { /* ESR_MAGIC */
+            uint64_t esr = 0;
+            memcpy(&esr, p + off + 8, 8);
+            return (esr & (1ULL << 6)) ? 1 : 0; /* WnR */
+        }
+        off += size;
+    }
+    return -1;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    ucontext_t *c = (ucontext_t *)uc;
+    return (c->uc_mcontext->__es.__err & 0x2) ? 1 : 0;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    ucontext_t *c = (ucontext_t *)uc;
+    return (c->uc_mcontext->__es.__esr & (1ULL << 6)) ? 1 : 0;
+#else
+    (void)uc;
+    return -1;
+#endif
+}
+
 /* #2996 — which code faulted. A guarded fault is the guest's only when its pc is JIT-emitted code
  * (`code_ranges.rs`, loads only). `temen_fault_strict` says whether a guarded fault anywhere else is
  * fatal, which it is in a build with debug assertions; in a release build it is unwound as before. */
@@ -237,6 +279,11 @@ static void temen_handler(int sig, siginfo_t *info, void *uc) {
      * the way out, with whatever frames the walk had published. */
     if (temen_walk_in_progress())
         temen_walk_abort(); /* does not return */
+    /* #3314 — opt-in write-protect dirty-page tracking: runs before `g_trying` and `g_scope` so
+     * writes to logically-RW overlay pages upgrade transparently without tripping `MemoryFault` or
+     * strict host-fault checks; real guest Ro/None faults decline and fall through unchanged. */
+    if (sig != SIGILL && temen_try_handle_wp_fault(addr, temen_fault_is_write(uc)))
+        return;
     /* A host access to the window that may fault (#2996): back to its own recovery point. First, for
      * the walk's reason: it is not a guest fault, and the guarded call's state is not its to unwind. */
     if (g_trying && addr >= g_try_lo && addr < g_try_hi) {

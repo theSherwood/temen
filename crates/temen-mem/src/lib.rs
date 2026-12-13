@@ -69,13 +69,20 @@ const DIRTY_PAGE_SHIFT: u32 = 12;
 /// this span set `overflow = true` so callers fall back cleanly to compare-by-page.
 const MAX_DIRTY_BITMAP_PAGES: usize = 1 << 20;
 
-struct DirtyBitmap {
+/// Lock-free, async-signal-safe 4 KiB dirty-page bitmap shared by [`Region`] (software writes)
+/// and Cranelift `KernelMemory` (native write-protect faults, `#3314`, Invariant #15).
+///
+/// [`DirtyBitmap::mark_range`] performs only atomic loads/stores/`fetch_or` with zero locks and
+/// zero allocations, so it is safe to call directly from a Unix `SIGSEGV`/`SIGBUS` signal handler
+/// or Windows Vectored Exception Handler.
+pub struct DirtyBitmap {
     words: Vec<AtomicU64>,
     overflow: AtomicBool,
 }
 
 impl DirtyBitmap {
-    fn new(len_bytes: u64) -> Self {
+    /// Allocate a cleared bitmap covering at least `len_bytes` (capped at 4 GiB = 128 KiB bitmap).
+    pub fn new(len_bytes: u64) -> Self {
         let pages =
             (len_bytes.div_ceil(DIRTY_PAGE_SIZE) as usize).clamp(64, MAX_DIRTY_BITMAP_PAGES);
         let nwords = pages.div_ceil(64);
@@ -89,7 +96,14 @@ impl DirtyBitmap {
         }
     }
 
-    fn mark_range(&self, off: u64, len: u64) {
+    /// Maximum byte extent tracked before setting the overflow fallback bit.
+    #[inline]
+    pub fn capacity_bytes(&self) -> u64 {
+        (self.words.len() as u64).saturating_mul(64 * DIRTY_PAGE_SIZE)
+    }
+
+    /// Mark all 4 KiB pages intersecting `[off, off + len)` dirty (lock-free, async-signal-safe).
+    pub fn mark_range(&self, off: u64, len: u64) {
         if len == 0 {
             return;
         }
@@ -134,7 +148,8 @@ impl DirtyBitmap {
         }
     }
 
-    fn clear(&self) {
+    /// Clear all recorded dirty bits and reset the overflow flag.
+    pub fn clear(&self) {
         for w in &self.words {
             if w.load(Ordering::Relaxed) != 0 {
                 w.store(0, Ordering::Release);
@@ -143,8 +158,16 @@ impl DirtyBitmap {
         self.overflow.store(false, Ordering::Release);
     }
 
-    fn take_pages(&self, max_bytes: u64) -> Option<Vec<u64>> {
-        if self.overflow.swap(false, Ordering::AcqRel) {
+    /// Force the next [`Self::take_pages`] to return `None` (full compare-by-page resync).
+    #[inline]
+    pub fn mark_all_dirty(&self) {
+        self.overflow.store(true, Ordering::Release);
+    }
+
+    /// Atomically drain and return the sorted list of dirtied 4 KiB page indices in
+    /// `[0, max_bytes)`. Returns `None` if overflowed or `max_bytes > capacity_bytes()`.
+    pub fn take_pages(&self, max_bytes: u64) -> Option<Vec<u64>> {
+        if self.overflow.swap(false, Ordering::AcqRel) || max_bytes > self.capacity_bytes() {
             self.clear();
             return None;
         }

@@ -41,6 +41,9 @@ pub const MAX_SETJMPS: usize = 1024;
 /// Maximum host-captured contexts accepted in `TAG_FRAMES` (DoS guard).
 pub const MAX_CONTEXT_FRAMES: usize = 4096;
 
+/// Maximum incremental delta chain depth accepted by the decoder (DoS guard, `#3314`).
+pub const MAX_DELTA_CHAIN_DEPTH: u32 = 1024;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -53,6 +56,7 @@ const TAG_HANDLES: u64 = 8;
 const TAG_JIT: u64 = 9;
 const TAG_HOST_CAPS: u64 = 10;
 const TAG_FRAMES: u64 = 11;
+const TAG_DELTA_BASE: u64 = 12;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -80,7 +84,7 @@ const PAGE_UNMAPPED: u8 = 2;
 const PAGE_BACKED: u8 = 3;
 const PAGE_HAS_BYTES: u8 = 0x80;
 
-/// Errors returned by [`decode_runtime_artifact`].
+/// Errors returned by [`decode_runtime_artifact`] and delta-chain materialization (`#3314`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeSnapshotError {
     BadMagic,
@@ -91,6 +95,10 @@ pub enum RuntimeSnapshotError {
     DigestMismatch,
     BudgetRefused(&'static str),
     NonDurable(&'static str),
+    /// A delta artifact was passed to [`decode_runtime_artifact`] without resolving its parent chain.
+    DeltaRequiresParent(Box<[u8; 32]>),
+    /// A delta artifact's `parent_digest` does not match the preceding artifact's wire digest.
+    ParentDigestMismatch,
 }
 
 impl core::fmt::Display for RuntimeSnapshotError {
@@ -109,6 +117,15 @@ impl core::fmt::Display for RuntimeSnapshotError {
             Self::DigestMismatch => write!(f, "snapshot module digest mismatch"),
             Self::BudgetRefused(msg) => write!(f, "snapshot budget ceiling refused: {msg}"),
             Self::NonDurable(msg) => write!(f, "non-durable resource blocks snapshot: {msg}"),
+            Self::DeltaRequiresParent(_) => {
+                write!(
+                    f,
+                    "incremental delta artifact requires its parent snapshot chain"
+                )
+            }
+            Self::ParentDigestMismatch => {
+                write!(f, "incremental delta artifact parent digest mismatch")
+            }
         }
     }
 }
@@ -387,6 +404,15 @@ pub struct TwinSnap {
     pub module_ir: Option<Vec<u8>>,
 }
 
+/// Parent reference carried in `TAG_DELTA_BASE` on an incremental delta snapshot artifact (`#3314`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaBaseSnap {
+    /// `temen_encode::digest256` of the parent snapshot artifact's wire bytes.
+    pub parent_digest: [u8; 32],
+    /// Number of delta hops from the root self-contained base snapshot (`>= 1`).
+    pub chain_depth: u32,
+}
+
 /// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeArtifact {
@@ -414,6 +440,9 @@ pub struct RuntimeArtifact {
     pub host_caps: Vec<(String, Vec<u8>)>,
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,
+    /// Optional parent reference for incremental delta artifacts (`TAG_DELTA_BASE`, `#3314`).
+    /// `None` on every self-contained full `FORMAT_VERSION = 61` snapshot.
+    pub delta_base: Option<DeltaBaseSnap>,
 }
 
 impl RuntimeArtifact {
@@ -421,6 +450,12 @@ impl RuntimeArtifact {
     #[inline]
     pub fn has_frames(&self) -> bool {
         !self.context_frames.is_empty()
+    }
+
+    /// True if this artifact is an incremental delta referencing a parent snapshot (`#3314`).
+    #[inline]
+    pub fn is_delta(&self) -> bool {
+        self.delta_base.is_some()
     }
 }
 
@@ -1057,11 +1092,37 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 12 — Optional incremental delta parent reference (root depth only, `#3314`).
+    if depth == 0 {
+        if let Some(db) = art.delta_base {
+            put_section(&mut out, TAG_DELTA_BASE, |b| {
+                b.extend_from_slice(&db.parent_digest);
+                put_uleb(b, u64::from(db.chain_depth));
+            });
+        }
+    }
+
     out
 }
 
-/// Strictly decode and validate an untrusted `FORMAT_VERSION = 56` [`RuntimeArtifact`].
+/// Strictly decode and validate an untrusted self-contained `FORMAT_VERSION = 61`
+/// [`RuntimeArtifact`]. Fails closed with [`RuntimeSnapshotError::DeltaRequiresParent`] if passed
+/// an incremental delta artifact without resolving its parent chain (`#3314`).
 pub fn decode_runtime_artifact(bytes: &[u8]) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+    let art = decode_runtime_artifact_or_delta(bytes)?;
+    if let Some(db) = art.delta_base {
+        return Err(RuntimeSnapshotError::DeltaRequiresParent(Box::new(
+            db.parent_digest,
+        )));
+    }
+    Ok(art)
+}
+
+/// Strictly decode and validate either a self-contained [`RuntimeArtifact`] or an incremental
+/// delta artifact carrying `TAG_DELTA_BASE` (`#3314`).
+pub fn decode_runtime_artifact_or_delta(
+    bytes: &[u8],
+) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
     let art = decode_at(bytes, 0)?;
     validate_cut_refs(&art, &art.regions, &art.budgets)?;
     Ok(art)
@@ -1110,10 +1171,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut jit_tables = Vec::new();
     let mut host_caps = Vec::new();
     let mut context_frames = Vec::new();
+    let mut delta_base: Option<DeltaBaseSnap> = None;
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_FRAMES || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_DELTA_BASE || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -1807,6 +1869,27 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 sr.expect_end()?;
             }
+            TAG_DELTA_BASE => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed("delta_base before header"));
+                }
+                if depth > 0 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "delta_base in nested child",
+                    ));
+                }
+                let mut parent_digest = [0u8; 32];
+                parent_digest.copy_from_slice(sr.take(32)?);
+                let chain_depth = sr.u32_uleb()?;
+                if chain_depth == 0 || chain_depth > MAX_DELTA_CHAIN_DEPTH {
+                    return Err(RuntimeSnapshotError::Malformed("invalid delta chain_depth"));
+                }
+                sr.expect_end()?;
+                delta_base = Some(DeltaBaseSnap {
+                    parent_digest,
+                    chain_depth,
+                });
+            }
             _ => unreachable!(),
         }
     }
@@ -1927,6 +2010,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         jit_tables,
         host_caps,
         context_frames,
+        delta_base,
     })
 }
 
@@ -2017,6 +2101,741 @@ fn validate_cut_refs(
         validate_cut_refs(&tw.artifact, root_regions, root_budgets)?;
     }
     Ok(())
+}
+
+// ---- Incremental PageImage delta artifacts & bounded run folding (`#3314`) ---------------------
+
+/// Canonical 32-byte digest of an encoded snapshot or delta artifact's wire bytes.
+#[inline]
+pub fn artifact_digest(bytes: &[u8]) -> [u8; 32] {
+    temen_encode::digest256(bytes)
+}
+
+fn canonicalize_page_state(state: &PageSnapState) -> Option<PageSnapState> {
+    match state {
+        PageSnapState::ReadWrite(None) => None,
+        PageSnapState::ReadWrite(Some(b)) if b.iter().all(|&x| x == 0) => None,
+        PageSnapState::ReadOnly(Some(b)) if b.iter().all(|&x| x == 0) => {
+            Some(PageSnapState::ReadOnly(None))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Compute the minimal canonical 4 KiB [`PageSnap`] delta transforming `(base_mapped, base_pages)`
+/// into `(next_mapped, next_pages)` (`#3314`).
+///
+/// - Unchanged pages are omitted (`O(|dirty|)` encoded size).
+/// - Pages that were non-default in `base` and became all-zero `ReadWrite` in `next` (within
+///   `next_mapped`) are emitted as `PageSnapState::ReadWrite(None)` tombstones so applying the
+///   delta clears them back to canonical zero-elided `ReadWrite`.
+/// - Pages at or beyond `next_mapped.div_ceil(PAGE)` are implicitly dropped by `next_mapped`.
+pub fn diff_page_snaps(
+    base_mapped: u64,
+    base_pages: &[PageSnap],
+    next_mapped: u64,
+    next_pages: &[PageSnap],
+) -> Vec<PageSnap> {
+    use std::collections::BTreeMap;
+
+    let base_max = base_mapped.div_ceil(PAGE as u64);
+    let next_max = next_mapped.div_ceil(PAGE as u64);
+
+    let mut base_map: BTreeMap<u64, PageSnapState> = BTreeMap::new();
+    for p in base_pages {
+        if p.page_idx < base_max {
+            if let Some(st) = canonicalize_page_state(&p.state) {
+                base_map.insert(p.page_idx, st);
+            }
+        }
+    }
+
+    let mut next_map: BTreeMap<u64, PageSnapState> = BTreeMap::new();
+    for p in next_pages {
+        if p.page_idx < next_max {
+            if let Some(st) = canonicalize_page_state(&p.state) {
+                next_map.insert(p.page_idx, st);
+            }
+        }
+    }
+
+    let mut delta = Vec::new();
+    // 1. Emit every page present in `next` whose state differs from `base`.
+    for (&pg, next_st) in &next_map {
+        if base_map.get(&pg) != Some(next_st) {
+            delta.push(PageSnap {
+                page_idx: pg,
+                state: next_st.clone(),
+            });
+        }
+    }
+    // 2. Emit `ReadWrite(None)` tombstones for pages present in `base` (< `next_max`) that
+    //    became all-zero `ReadWrite` (absent) in `next`.
+    for &pg in base_map.keys() {
+        if pg < next_max && !next_map.contains_key(&pg) {
+            delta.push(PageSnap {
+                page_idx: pg,
+                state: PageSnapState::ReadWrite(None),
+            });
+        }
+    }
+    delta.sort_by_key(|p| p.page_idx);
+    delta
+}
+
+/// Apply a canonical [`PageSnap`] delta onto `(base_mapped, base_pages)`, producing the sorted,
+/// zero-elided [`PageSnap`] table for `delta_mapped` (`#3314`).
+///
+/// Fails closed on any out-of-bounds `page_idx` or malformed page payload length.
+pub fn apply_page_delta(
+    base_mapped: u64,
+    base_pages: &[PageSnap],
+    delta_mapped: u64,
+    delta_pages: &[PageSnap],
+) -> Result<Vec<PageSnap>, RuntimeSnapshotError> {
+    use std::collections::BTreeMap;
+
+    let base_max = base_mapped.div_ceil(PAGE as u64);
+    let next_max = delta_mapped.div_ceil(PAGE as u64);
+
+    let mut map: BTreeMap<u64, PageSnapState> = BTreeMap::new();
+    for p in base_pages {
+        if p.page_idx < base_max && p.page_idx < next_max {
+            if let Some(st) = canonicalize_page_state(&p.state) {
+                map.insert(p.page_idx, st);
+            }
+        }
+    }
+
+    for p in delta_pages {
+        let off = p
+            .page_idx
+            .checked_mul(PAGE as u64)
+            .ok_or(RuntimeSnapshotError::Malformed("delta page_idx overflow"))?;
+        if p.page_idx >= next_max || off >= delta_mapped {
+            return Err(RuntimeSnapshotError::Malformed(
+                "delta page_idx past mapped_bytes",
+            ));
+        }
+        match &p.state {
+            PageSnapState::ReadWrite(None) => {
+                map.remove(&p.page_idx);
+            }
+            PageSnapState::ReadWrite(Some(b)) => {
+                if b.len() != PAGE {
+                    return Err(RuntimeSnapshotError::Malformed("bad RW delta page len"));
+                }
+                if b.iter().all(|&x| x == 0) {
+                    map.remove(&p.page_idx);
+                } else {
+                    map.insert(p.page_idx, PageSnapState::ReadWrite(Some(b.clone())));
+                }
+            }
+            PageSnapState::ReadOnly(opt) => {
+                if let Some(b) = opt {
+                    if b.len() != PAGE {
+                        return Err(RuntimeSnapshotError::Malformed("bad RO delta page len"));
+                    }
+                    if b.iter().all(|&x| x == 0) {
+                        map.insert(p.page_idx, PageSnapState::ReadOnly(None));
+                    } else {
+                        map.insert(p.page_idx, PageSnapState::ReadOnly(Some(b.clone())));
+                    }
+                } else {
+                    map.insert(p.page_idx, PageSnapState::ReadOnly(None));
+                }
+            }
+            PageSnapState::Unmapped => {
+                map.insert(p.page_idx, PageSnapState::Unmapped);
+            }
+            PageSnapState::Backed {
+                region_idx,
+                offset,
+                writable,
+            } => {
+                if off
+                    .checked_add(PAGE as u64)
+                    .is_none_or(|e| e > delta_mapped)
+                {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "backed delta page past mapped_bytes",
+                    ));
+                }
+                map.insert(
+                    p.page_idx,
+                    PageSnapState::Backed {
+                        region_idx: *region_idx,
+                        offset: *offset,
+                        writable: *writable,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(map
+        .into_iter()
+        .map(|(page_idx, state)| PageSnap { page_idx, state })
+        .collect())
+}
+
+/// Encode `next_art` as an incremental delta artifact against `parent_bytes` / `parent_art`
+/// (`#3314`), writing only the 4 KiB pages that changed relative to `parent_art`.
+pub fn encode_delta_artifact(
+    parent_bytes: &[u8],
+    parent_art: &RuntimeArtifact,
+    next_art: &RuntimeArtifact,
+) -> Result<Vec<u8>, RuntimeSnapshotError> {
+    let parent_depth = parent_art.delta_base.map_or(0, |d| d.chain_depth);
+    let delta_pages = diff_page_snaps(
+        parent_art.mapped_bytes,
+        &parent_art.pages,
+        next_art.mapped_bytes,
+        &next_art.pages,
+    );
+    encode_delta_artifact_with_pages(parent_bytes, parent_depth, next_art, delta_pages)
+}
+
+/// Encode `next_art` as an incremental delta artifact using a caller-precomputed canonical
+/// `delta_pages` diff (for example from `PageImage::diff_against` using `Arc::ptr_eq`, `#3314`).
+pub fn encode_delta_artifact_with_pages(
+    parent_bytes: &[u8],
+    parent_chain_depth: u32,
+    next_art: &RuntimeArtifact,
+    delta_pages: Vec<PageSnap>,
+) -> Result<Vec<u8>, RuntimeSnapshotError> {
+    let next_depth = parent_chain_depth
+        .checked_add(1)
+        .filter(|&d| d <= MAX_DELTA_CHAIN_DEPTH)
+        .ok_or(RuntimeSnapshotError::DepthExceeded)?;
+    let mut delta_art = next_art.clone();
+    delta_art.pages = delta_pages;
+    delta_art.delta_base = Some(DeltaBaseSnap {
+        parent_digest: artifact_digest(parent_bytes),
+        chain_depth: next_depth,
+    });
+    Ok(encode_runtime_artifact(&delta_art))
+}
+
+/// Materialize an ordered chain `[base, delta_1, ..., delta_k]` (oldest to newest) into one
+/// canonical self-contained [`RuntimeArtifact`] (`delta_base = None`, `#3314`).
+///
+/// Fails closed if `chain` is empty, `chain[0]` is itself a delta, any `delta_i`'s `parent_digest`
+/// fails to match `artifact_digest(chain[i - 1])`, `chain_depth` is non-contiguous, or any delta
+/// page or cut-wide cross-reference is invalid.
+pub fn materialize_artifact_chain(
+    chain: &[&[u8]],
+) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+    let Some((&first, rest)) = chain.split_first() else {
+        return Err(RuntimeSnapshotError::Malformed("empty delta chain"));
+    };
+    if rest.len() > MAX_DELTA_CHAIN_DEPTH as usize {
+        return Err(RuntimeSnapshotError::DepthExceeded);
+    }
+    let mut acc = decode_runtime_artifact(first)?;
+    let mut prev_digest = artifact_digest(first);
+    let mut prev_depth = 0u32;
+
+    for &delta_bytes in rest {
+        let delta = decode_runtime_artifact_or_delta(delta_bytes)?;
+        let Some(db) = delta.delta_base else {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-delta artifact in delta chain tail",
+            ));
+        };
+        if db.parent_digest != prev_digest {
+            return Err(RuntimeSnapshotError::ParentDigestMismatch);
+        }
+        if db.chain_depth != prev_depth + 1 {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-contiguous delta chain_depth",
+            ));
+        }
+        let merged_pages = apply_page_delta(
+            acc.mapped_bytes,
+            &acc.pages,
+            delta.mapped_bytes,
+            &delta.pages,
+        )?;
+        let mut next = delta;
+        next.pages = merged_pages;
+        next.delta_base = None;
+        acc = next;
+        prev_digest = artifact_digest(delta_bytes);
+        prev_depth = db.chain_depth;
+    }
+
+    validate_cut_refs(&acc, &acc.regions, &acc.budgets)?;
+    Ok(acc)
+}
+
+/// Bounded run-folding policy for [`DeltaArchive`] (`#3314`, Garden K5/K6 bounded read amplification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaFoldPolicy {
+    /// Maximum consecutive delta hops before folding (`>= 1`; default `8`).
+    /// Every checkpoint resolves in at most `max_chain_len + 1` artifact reads.
+    pub max_chain_len: u32,
+    /// When folding a chain that hit `max_chain_len`, emit a single depth-1 folded delta directly
+    /// against the root base whenever the folded delta's page count is `<= max_delta_ratio_pct%`
+    /// of the full checkpoint's page count (and strictly smaller); otherwise promote to a fresh
+    /// self-contained full base (`chain_depth = 0`). Set `0` to always fold into a full base.
+    pub max_delta_ratio_pct: u8,
+}
+
+impl Default for DeltaFoldPolicy {
+    fn default() -> Self {
+        Self {
+            max_chain_len: 8,
+            max_delta_ratio_pct: 50,
+        }
+    }
+}
+
+/// How [`DeltaArchive::append`] encoded a checkpoint under its [`DeltaFoldPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaEmitKind {
+    /// Initial self-contained full snapshot (`chain_depth = 0`).
+    Base,
+    /// Incremental delta against the immediately preceding checkpoint (`1 <= chain_depth <= max_chain_len`).
+    Delta,
+    /// Folded delta directly against the current root base (`chain_depth = 1`), collapsing prior runs.
+    FoldedDelta,
+    /// Fresh self-contained full base emitted when a folded delta exceeded `max_delta_ratio_pct`
+    /// (`chain_depth = 0`).
+    FoldedBase,
+}
+
+/// One content-addressed checkpoint record produced by [`DeltaArchive`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaRecord {
+    pub digest: [u8; 32],
+    pub parent_digest: Option<[u8; 32]>,
+    pub chain_depth: u32,
+    pub kind: DeltaEmitKind,
+    pub bytes: Vec<u8>,
+}
+
+type PageSnapMap = std::collections::BTreeMap<u64, PageSnapState>;
+
+struct DeltaState {
+    digest: [u8; 32],
+    mapped_bytes: u64,
+    pages: PageSnapMap,
+    chain_depth: u32,
+}
+
+/// Content-addressed incremental checkpoint archive with bounded run folding (`#3314`).
+///
+/// Guarantees:
+/// - Incremental checkpoints write `O(|dirty|)` bytes instead of re-emitting all non-zero pages.
+/// - [`Self::append_with_tip_delta`] updates the archive in `O(|dirty|)` time and memory without
+///   requiring the caller to serialize or clone unchanged pages.
+/// - Read amplification on [`Self::resolve`] is strictly bounded to `<= policy.max_chain_len + 1`
+///   artifacts regardless of total checkpoint count (50, 500, or 50,000 checkpoints).
+/// - Every resolved artifact is byte-equivalent to the corresponding full `FORMAT_VERSION = 61`
+///   snapshot.
+pub struct DeltaArchive {
+    policy: DeltaFoldPolicy,
+    blobs: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    /// Current root self-contained base (`chain_depth == 0`).
+    base: Option<DeltaState>,
+    /// Most recently appended checkpoint.
+    tip: Option<DeltaState>,
+}
+
+fn page_map_from_snaps(
+    mapped_bytes: u64,
+    pages: &[PageSnap],
+) -> std::collections::BTreeMap<u64, PageSnapState> {
+    let max_pg = mapped_bytes.div_ceil(PAGE as u64);
+    let mut map = std::collections::BTreeMap::new();
+    for p in pages {
+        if p.page_idx < max_pg {
+            if let Some(st) = canonicalize_page_state(&p.state) {
+                map.insert(p.page_idx, st);
+            }
+        }
+    }
+    map
+}
+
+fn diff_page_maps(
+    base_mapped: u64,
+    base_map: &std::collections::BTreeMap<u64, PageSnapState>,
+    next_mapped: u64,
+    next_map: &std::collections::BTreeMap<u64, PageSnapState>,
+) -> Vec<PageSnap> {
+    let base_max = base_mapped.div_ceil(PAGE as u64);
+    let next_max = next_mapped.div_ceil(PAGE as u64);
+    let mut delta = Vec::new();
+    for (&pg, next_st) in next_map {
+        if pg < next_max && base_map.get(&pg) != Some(next_st) {
+            delta.push(PageSnap {
+                page_idx: pg,
+                state: next_st.clone(),
+            });
+        }
+    }
+    for &pg in base_map.keys() {
+        if pg < base_max && pg < next_max && !next_map.contains_key(&pg) {
+            delta.push(PageSnap {
+                page_idx: pg,
+                state: PageSnapState::ReadWrite(None),
+            });
+        }
+    }
+    delta.sort_by_key(|p| p.page_idx);
+    delta
+}
+
+fn apply_delta_to_map(
+    map: &mut std::collections::BTreeMap<u64, PageSnapState>,
+    next_mapped: u64,
+    delta_pages: &[PageSnap],
+) -> Result<(), RuntimeSnapshotError> {
+    let next_max = next_mapped.div_ceil(PAGE as u64);
+    for p in delta_pages {
+        let off = p
+            .page_idx
+            .checked_mul(PAGE as u64)
+            .ok_or(RuntimeSnapshotError::Malformed("delta page_idx overflow"))?;
+        if p.page_idx >= next_max || off >= next_mapped {
+            return Err(RuntimeSnapshotError::Malformed(
+                "delta page_idx past mapped_bytes",
+            ));
+        }
+        match &p.state {
+            PageSnapState::ReadWrite(Some(b)) if b.len() != PAGE => {
+                return Err(RuntimeSnapshotError::Malformed("bad RW delta page len"));
+            }
+            PageSnapState::ReadOnly(Some(b)) if b.len() != PAGE => {
+                return Err(RuntimeSnapshotError::Malformed("bad RO delta page len"));
+            }
+            PageSnapState::Backed { .. }
+                if off.checked_add(PAGE as u64).is_none_or(|e| e > next_mapped) =>
+            {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "backed delta page past mapped_bytes",
+                ));
+            }
+            _ => {}
+        }
+    }
+    map.retain(|&pg, _| pg < next_max);
+    for p in delta_pages {
+        match canonicalize_page_state(&p.state) {
+            None => {
+                map.remove(&p.page_idx);
+            }
+            Some(st) => {
+                map.insert(p.page_idx, st);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_with_pages(
+    template: &RuntimeArtifact,
+    pages: Vec<PageSnap>,
+    delta_base: Option<DeltaBaseSnap>,
+) -> Vec<u8> {
+    let art = RuntimeArtifact {
+        module_digest: template.module_digest,
+        reserved_log2: template.reserved_log2,
+        mapped_bytes: template.mapped_bytes,
+        root_tls: template.root_tls,
+        attestation: template.attestation,
+        pages,
+        threads: template.threads.clone(),
+        fibers: template.fibers.clone(),
+        serve_handlers: template.serve_handlers.clone(),
+        budgets: template.budgets.clone(),
+        regions: template.regions.clone(),
+        pipes: template.pipes.clone(),
+        detached_children: template.detached_children.clone(),
+        twins: template.twins.clone(),
+        handles: template.handles.clone(),
+        jit_table_log2: template.jit_table_log2,
+        jit_tables: template.jit_tables.clone(),
+        host_caps: template.host_caps.clone(),
+        context_frames: template.context_frames.clone(),
+        delta_base,
+    };
+    encode_runtime_artifact(&art)
+}
+
+impl DeltaArchive {
+    pub fn new(policy: DeltaFoldPolicy) -> Self {
+        Self {
+            policy: DeltaFoldPolicy {
+                max_chain_len: policy.max_chain_len.clamp(1, MAX_DELTA_CHAIN_DEPTH),
+                max_delta_ratio_pct: policy.max_delta_ratio_pct.min(100),
+            },
+            blobs: std::collections::BTreeMap::new(),
+            base: None,
+            tip: None,
+        }
+    }
+
+    #[inline]
+    pub fn policy(&self) -> DeltaFoldPolicy {
+        self.policy
+    }
+
+    /// Look up raw wire bytes of a stored base or delta artifact by its digest.
+    #[inline]
+    pub fn get(&self, digest: &[u8; 32]) -> Option<&[u8]> {
+        self.blobs.get(digest).map(Vec::as_slice)
+    }
+
+    /// Total wire bytes stored across all base and delta records in this archive.
+    pub fn total_bytes(&self) -> usize {
+        self.blobs.values().map(Vec::len).sum()
+    }
+
+    /// Number of stored records.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.blobs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.blobs.is_empty()
+    }
+
+    /// Append a canonical full checkpoint `next_art`, emitting a `Base`, incremental `Delta`,
+    /// `FoldedDelta`, or `FoldedBase` according to [`DeltaFoldPolicy`].
+    pub fn append(
+        &mut self,
+        next_art: &RuntimeArtifact,
+    ) -> Result<DeltaRecord, RuntimeSnapshotError> {
+        self.append_inner(next_art, None)
+    }
+
+    /// Append an incremental checkpoint using a caller-precomputed canonical `tip_delta_pages`
+    /// diff relative to the previous tip (e.g. from `PageImage::diff_against` using `Arc::ptr_eq`,
+    /// `#3314`).
+    ///
+    /// Once a `Base` has been appended, `next_meta.pages` may be empty — `DeltaArchive` updates
+    /// its internal sparse page table in-place in `O(|dirty|)` without allocating or cloning
+    /// unchanged pages!
+    pub fn append_with_tip_delta(
+        &mut self,
+        next_meta: &RuntimeArtifact,
+        tip_delta_pages: Vec<PageSnap>,
+    ) -> Result<DeltaRecord, RuntimeSnapshotError> {
+        self.append_inner(next_meta, Some(tip_delta_pages))
+    }
+
+    fn append_inner(
+        &mut self,
+        next_art: &RuntimeArtifact,
+        precomputed_tip_delta: Option<Vec<PageSnap>>,
+    ) -> Result<DeltaRecord, RuntimeSnapshotError> {
+        if next_art.is_delta() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "DeltaArchive::append requires a non-delta RuntimeArtifact",
+            ));
+        }
+
+        // First checkpoint: always a full self-contained Base.
+        if self.tip.is_none() {
+            let bytes = encode_runtime_artifact(next_art);
+            let digest = artifact_digest(&bytes);
+            let pages = page_map_from_snaps(next_art.mapped_bytes, &next_art.pages);
+            self.blobs.insert(digest, bytes.clone());
+            self.base = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages: pages.clone(),
+                chain_depth: 0,
+            });
+            self.tip = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages,
+                chain_depth: 0,
+            });
+            return Ok(DeltaRecord {
+                digest,
+                parent_digest: None,
+                chain_depth: 0,
+                kind: DeltaEmitKind::Base,
+                bytes,
+            });
+        }
+
+        let mut tip = self.tip.take().unwrap();
+        let tip_delta = match precomputed_tip_delta {
+            Some(delta) => {
+                if let Err(e) = apply_delta_to_map(&mut tip.pages, next_art.mapped_bytes, &delta) {
+                    self.tip = Some(tip);
+                    return Err(e);
+                }
+                delta
+            }
+            None => {
+                let next_map = page_map_from_snaps(next_art.mapped_bytes, &next_art.pages);
+                let delta = diff_page_maps(
+                    tip.mapped_bytes,
+                    &tip.pages,
+                    next_art.mapped_bytes,
+                    &next_map,
+                );
+                tip.pages = next_map;
+                delta
+            }
+        };
+
+        // Fast incremental path: chain still under `max_chain_len`.
+        if tip.chain_depth < self.policy.max_chain_len {
+            let parent_bytes = self
+                .blobs
+                .get(&tip.digest)
+                .ok_or(RuntimeSnapshotError::Malformed("missing tip blob"))?;
+            let next_depth = tip.chain_depth + 1;
+            let bytes = encode_with_pages(
+                next_art,
+                tip_delta,
+                Some(DeltaBaseSnap {
+                    parent_digest: artifact_digest(parent_bytes),
+                    chain_depth: next_depth,
+                }),
+            );
+            let digest = artifact_digest(&bytes);
+            let parent_digest = tip.digest;
+            self.blobs.insert(digest, bytes.clone());
+            self.tip = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages: tip.pages,
+                chain_depth: next_depth,
+            });
+            return Ok(DeltaRecord {
+                digest,
+                parent_digest: Some(parent_digest),
+                chain_depth: next_depth,
+                kind: DeltaEmitKind::Delta,
+                bytes,
+            });
+        }
+
+        // Bounded run folding: chain reached `max_chain_len`.
+        // Compute a single depth-1 folded delta directly against the root `base`.
+        let base = self
+            .base
+            .as_ref()
+            .ok_or(RuntimeSnapshotError::Malformed("missing base artifact"))?;
+        let base_digest = base.digest;
+        let folded_pages = diff_page_maps(
+            base.mapped_bytes,
+            &base.pages,
+            next_art.mapped_bytes,
+            &tip.pages,
+        );
+        let full_count = tip.pages.len();
+        let can_fold_delta = self.policy.max_delta_ratio_pct > 0
+            && folded_pages.len() < full_count
+            && folded_pages.len().saturating_mul(100)
+                <= full_count.saturating_mul(usize::from(self.policy.max_delta_ratio_pct));
+
+        if can_fold_delta {
+            let base_bytes = self
+                .blobs
+                .get(&base_digest)
+                .ok_or(RuntimeSnapshotError::Malformed("missing base blob"))?;
+            let bytes = encode_with_pages(
+                next_art,
+                folded_pages,
+                Some(DeltaBaseSnap {
+                    parent_digest: artifact_digest(base_bytes),
+                    chain_depth: 1,
+                }),
+            );
+            let digest = artifact_digest(&bytes);
+            self.blobs.insert(digest, bytes.clone());
+            self.tip = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages: tip.pages,
+                chain_depth: 1,
+            });
+            Ok(DeltaRecord {
+                digest,
+                parent_digest: Some(base_digest),
+                chain_depth: 1,
+                kind: DeltaEmitKind::FoldedDelta,
+                bytes,
+            })
+        } else {
+            let full_pages: Vec<PageSnap> = tip
+                .pages
+                .iter()
+                .map(|(&page_idx, state)| PageSnap {
+                    page_idx,
+                    state: state.clone(),
+                })
+                .collect();
+            let bytes = encode_with_pages(next_art, full_pages, None);
+            let digest = artifact_digest(&bytes);
+            self.blobs.insert(digest, bytes.clone());
+            self.base = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages: tip.pages.clone(),
+                chain_depth: 0,
+            });
+            self.tip = Some(DeltaState {
+                digest,
+                mapped_bytes: next_art.mapped_bytes,
+                pages: tip.pages,
+                chain_depth: 0,
+            });
+            Ok(DeltaRecord {
+                digest,
+                parent_digest: None,
+                chain_depth: 0,
+                kind: DeltaEmitKind::FoldedBase,
+                bytes,
+            })
+        }
+    }
+
+    /// Return the ordered list of artifact digests `[base, ..., tip_digest]` required to
+    /// materialize `tip_digest` (guaranteed length `<= policy.max_chain_len + 1`).
+    pub fn chain_for(&self, tip_digest: [u8; 32]) -> Result<Vec<[u8; 32]>, RuntimeSnapshotError> {
+        let mut rev = Vec::new();
+        let mut cur = tip_digest;
+        let limit = (MAX_DELTA_CHAIN_DEPTH as usize) + 1;
+        for _ in 0..limit {
+            let bytes = self
+                .blobs
+                .get(&cur)
+                .ok_or(RuntimeSnapshotError::Malformed("missing delta chain blob"))?;
+            let art = decode_runtime_artifact_or_delta(bytes)?;
+            rev.push(cur);
+            match art.delta_base {
+                None => {
+                    rev.reverse();
+                    return Ok(rev);
+                }
+                Some(db) => {
+                    cur = db.parent_digest;
+                }
+            }
+        }
+        Err(RuntimeSnapshotError::DepthExceeded)
+    }
+
+    /// Resolve any stored checkpoint `tip_digest` back into a canonical self-contained
+    /// [`RuntimeArtifact`] ready for `thaw` (`#3314`).
+    pub fn resolve(&self, tip_digest: [u8; 32]) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+        let digests = self.chain_for(tip_digest)?;
+        let slices: Vec<&[u8]> = digests.iter().map(|d| self.blobs[d].as_slice()).collect();
+        materialize_artifact_chain(&slices)
+    }
 }
 
 #[cfg(test)]
@@ -2215,6 +3034,7 @@ mod tests {
                     },
                 ]
             },
+            delta_base: None,
         };
 
         let bytes = encode_runtime_artifact(&art);

@@ -1396,9 +1396,20 @@ fn validate_kernel_page_range(
 
 /// Hardware guard-paged linear memory window for `Engine::Cranelift` (reuses `mem::GuestWindow`).
 pub struct KernelMemory {
+    /// Opt-in write-protect dirty-page tracker (`#3314`).
+    ///
+    /// **Drop order invariant:** MUST be declared BEFORE `window` so `WpHandle::drop` unregisters
+    /// from the global fault registry and drains in-flight handlers BEFORE `GuestWindow::drop`
+    /// releases the virtual address range.
+    wp: std::sync::OnceLock<mem::WpHandle>,
     window: GuestWindow,
     reserved: u64,
     mapped: AtomicU64,
+    /// Monotonic version counter bumped on any page-map mutation (`protect`/`grow`/`map_anon`/
+    /// `unmap_range`/`protect_range`/`map_region`/`supply_page`), matching `BytecodeMem`.
+    map_version: AtomicU64,
+    /// Monotonic cursor bumped whenever dirty pages are drained, cleared, or re-armed (`#3314`).
+    dirty_epoch: AtomicU64,
     null_guard: u64,
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
     demand_limit: AtomicU64,
@@ -1480,9 +1491,12 @@ impl KernelMemory {
         // `write_bytes` don't repeat `Once::call_once` on every host buffer access (`#3297`).
         mem::install_guard();
         Some(Arc::new(KernelMemory {
+            wp: std::sync::OnceLock::new(),
             window,
             reserved: reserved_bytes as u64,
             mapped: AtomicU64::new(initial_bytes as u64),
+            map_version: AtomicU64::new(0),
+            dirty_epoch: AtomicU64::new(0),
             null_guard,
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
@@ -1496,9 +1510,12 @@ impl KernelMemory {
     /// Empty placeholder window for memoryless modules.
     pub fn empty() -> Arc<KernelMemory> {
         Arc::new(KernelMemory {
+            wp: std::sync::OnceLock::new(),
             window: GuestWindow::try_new(0, 0).expect("empty GuestWindow"),
             reserved: 0,
             mapped: AtomicU64::new(0),
+            map_version: AtomicU64::new(0),
+            dirty_epoch: AtomicU64::new(0),
             null_guard: 0,
             demand_limit: AtomicU64::new(0),
             access_table: std::sync::OnceLock::new(),
@@ -1509,12 +1526,213 @@ impl KernelMemory {
         })
     }
 
+    /// Coalesce and apply OS `prot` to every contiguous run of `PageProt::Rw` non-backed host
+    /// pages in `[null_guard, limit)`. Returns `true` if all OS `protect` calls succeeded.
+    fn protect_all_anon_rw_runs(
+        &self,
+        st: &KernelMemState,
+        limit_bytes: u64,
+        prot: Prot,
+        arm_wp: Option<&mem::WpHandle>,
+    ) -> bool {
+        let page = self.page_size();
+        let first_pg = (self.null_guard / page) as usize;
+        let max_pg = (limit_bytes.div_ceil(page) as usize).min(st.prots.len());
+        let mut ok = true;
+        let mut pg = first_pg;
+        while pg < max_pg {
+            if st.prots[pg] != PageProt::Rw || st.backed.contains_key(&(pg as u64)) {
+                pg += 1;
+                continue;
+            }
+            let run_start = pg;
+            while pg < max_pg
+                && st.prots[pg] == PageProt::Rw
+                && !st.backed.contains_key(&(pg as u64))
+            {
+                pg += 1;
+            }
+            if let Some(wp) = arm_wp {
+                wp.set_wp_range(run_start, pg);
+            }
+            let off = (run_start as u64) * page;
+            let len = ((pg - run_start) as u64) * page;
+            if !self.window.protect(off, len, prot) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Arm opt-in native write-protect dirty-page tracking (`#3314`), feeding directly into
+    /// `temen_mem::DirtyBitmap` (Invariant #15).
+    ///
+    /// Completely inert to guest observation (`INVARIANTS.md` #9b): `page_runs()`, `page_prot()`,
+    /// `read_bytes()`, `write_bytes()`, and guest `PageProt::Ro`/`None` faults behave identically
+    /// whether armed or unarmed. Returns `false` if this window is empty or the process-wide
+    /// tracker table is full (caller falls back transparently to compare-by-page).
+    pub fn enable_dirty_tracking(&self) -> bool {
+        if self.window.base().is_null() || self.reserved == 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let wp = if let Some(existing) = self.wp.get() {
+            existing
+        } else {
+            let Some(handle) = mem::WpHandle::try_register(self.window.base(), self.reserved)
+            else {
+                return false;
+            };
+            let _ = self.wp.set(handle);
+            self.wp.get().expect("just set WpHandle")
+        };
+        let mapped = self.mapped();
+        let tracked_lim = mapped.min(wp.tracked_bytes());
+        wp.clear_all_and_drain();
+        wp.set_active(true);
+        let ok = self.protect_all_anon_rw_runs(&st, tracked_lim, Prot::Ro, Some(wp));
+        wp.dirty().clear();
+        if !ok || mapped > wp.tracked_bytes() {
+            wp.dirty().mark_all_dirty();
+        }
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Disarm native write-protect dirty-page tracking and restore OS `Prot::Rw` on all logical
+    /// `PageProt::Rw` non-backed pages.
+    pub fn disable_dirty_tracking(&self) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wp) = self.wp.get() else {
+            return;
+        };
+        if !wp.is_active() {
+            return;
+        }
+        wp.set_active(false);
+        wp.clear_all_and_drain();
+        let mapped = self.mapped();
+        let _ = self.protect_all_anon_rw_runs(&st, mapped, Prot::Rw, None);
+        wp.dirty().mark_all_dirty();
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether opt-in native write-protect dirty-page tracking is currently armed on this window.
+    #[inline]
+    pub fn is_dirty_tracking_enabled(&self) -> bool {
+        self.wp.get().is_some_and(mem::WpHandle::is_active)
+    }
+
+    /// Monotonic page-map version counter (bumped on every `protect`/`grow`/`map_*`/`unmap_*`).
+    #[inline]
+    pub fn map_version(&self) -> u64 {
+        self.map_version.load(Ordering::Acquire)
+    }
+
+    /// Monotonic dirty-tracking cursor (bumped whenever dirty pages are drained/cleared/armed).
+    #[inline]
+    pub fn dirty_epoch(&self) -> u64 {
+        self.dirty_epoch.load(Ordering::Acquire)
+    }
+
+    /// Atomic snapshot of `(mapped_bytes, map_version, per_host_page_prots)` for `PageImage`.
+    pub fn snapshot_state_meta(&self) -> (u64, u64, Vec<PageProt>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (self.mapped(), self.map_version(), st.prots.clone())
+    }
+
+    /// Clear pending dirty bits without changing OS page protections.
+    pub fn clear_dirty_pages(&self) {
+        if let Some(wp) = self.wp.get() {
+            wp.dirty().clear();
+            self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Force the next [`Self::take_dirty_pages_and_rearm`] to return `None` (full compare-by-page).
+    pub fn mark_all_dirty(&self) {
+        if let Some(wp) = self.wp.get() {
+            wp.dirty().mark_all_dirty();
+            self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically drain the sorted list of canonical 4 KiB pages dirtied since the previous
+    /// capture and re-arm write-protection **only** on the host pages that were dirtied
+    /// (`O(|dirty|)` re-arm cost on sparse windows, `#3314`).
+    ///
+    /// Returns `None` if dirty tracking is unarmed or overflowed (in which case all logical RW
+    /// pages are re-armed in coalesced runs so the *next* capture can run incrementally).
+    pub fn take_dirty_pages_and_rearm(&self) -> Option<Vec<u64>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let wp = self.wp.get()?;
+        if !wp.is_active() {
+            return None;
+        }
+        let mapped = self.mapped();
+        let page = self.page_size();
+        let tracked_lim = mapped.min(wp.tracked_bytes());
+        let dirty = wp.dirty().take_pages(mapped);
+        if let Some(ref dirty_4k) = dirty {
+            // Re-protect only the unique logical-RW non-backed host pages covered by `dirty_4k`,
+            // coalesced into contiguous runs.
+            let mut dirty_hps: Vec<usize> = Vec::with_capacity(dirty_4k.len());
+            for &pg_4k in dirty_4k {
+                let off = pg_4k.saturating_mul(temen_mem::DIRTY_PAGE_SIZE);
+                if off < self.null_guard || off >= tracked_lim {
+                    continue;
+                }
+                let hp = (off / page) as usize;
+                if hp < st.prots.len()
+                    && st.prots[hp] == PageProt::Rw
+                    && !st.backed.contains_key(&(hp as u64))
+                    && dirty_hps.last().copied() != Some(hp)
+                {
+                    dirty_hps.push(hp);
+                }
+            }
+            let mut rearm_ok = true;
+            let mut i = 0usize;
+            while i < dirty_hps.len() {
+                let start = dirty_hps[i];
+                let mut end = start + 1;
+                i += 1;
+                while i < dirty_hps.len() && dirty_hps[i] == end {
+                    end += 1;
+                    i += 1;
+                }
+                wp.set_wp_range(start, end);
+                let off = (start as u64) * page;
+                let len = ((end - start) as u64) * page;
+                if !self.window.protect(off, len, Prot::Ro) {
+                    rearm_ok = false;
+                }
+            }
+            if !rearm_ok {
+                wp.dirty().mark_all_dirty();
+            }
+        } else {
+            // Overflow / first resync: re-protect all logical-RW non-backed runs coalesced.
+            wp.clear_all_and_drain();
+            let ok = self.protect_all_anon_rw_runs(&st, tracked_lim, Prot::Ro, Some(wp));
+            if !ok || mapped > wp.tracked_bytes() {
+                wp.dirty().mark_all_dirty();
+            }
+        }
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        dirty
+    }
+
     /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
     /// child. Marks every page in `[0, mapped)` as `PageProt::None` and `PROT_NONE`, and installs
     /// the `declared_pages + 1`-byte access table (sentinel = `PAGE_READ | PAGE_WRITE`).
     pub fn enable_demand_paging(&self) -> bool {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wp) = self.wp.get().filter(|w| w.is_active()) {
+            wp.clear_all_and_drain();
+            wp.dirty().mark_all_dirty();
+        }
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
         if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
@@ -1531,6 +1749,7 @@ impl KernelMemory {
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
         let _ = self.access_table.set(tbl.into());
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         true
     }
 
@@ -1624,7 +1843,35 @@ impl KernelMemory {
         }
         st.prots[pg] = PageProt::Rw;
         self.sync_access_table(pg as u64, pg as u64, PageProt::Rw);
+        self.wp_note_rw_range(&st, pg, pg + 1, page_base, expected_len as u64);
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         true
+    }
+
+    #[inline]
+    fn wp_clear_range(&self, first: usize, last: usize) {
+        if let Some(wp) = self.wp.get().filter(|w| w.is_active()) {
+            wp.clear_wp_range_and_drain(first, last);
+        }
+    }
+
+    #[inline]
+    fn wp_note_rw_range(&self, st: &KernelMemState, first: usize, last: usize, off: u64, len: u64) {
+        let Some(wp) = self.wp.get().filter(|w| w.is_active()) else {
+            return;
+        };
+        let page = self.page_size();
+        let tracked_pages = (wp.tracked_bytes() / page) as usize;
+        let guard_pages = (self.null_guard / page) as usize;
+        for pg in first.max(guard_pages)..last.min(tracked_pages) {
+            if !st.backed.contains_key(&(pg as u64)) {
+                wp.set_wp_range(pg, pg + 1);
+            }
+        }
+        wp.dirty().mark_range(off, len);
+        if off.saturating_add(len) > wp.tracked_bytes() {
+            wp.dirty().mark_all_dirty();
+        }
     }
 
     /// Release all `SharedBacking` references held by aliased pages on domain teardown.
@@ -1700,6 +1947,7 @@ impl KernelMemory {
 
     /// Restore read-write access on the prefix and read the low `mapped` bytes for post-run capture.
     pub(crate) fn snapshot_low(&self) -> Option<Vec<u8>> {
+        self.disable_dirty_tracking();
         let len = self.mapped() as usize;
         if len == 0 {
             return Some(Vec::new());
@@ -1927,6 +2175,9 @@ impl GuestMem for KernelMemory {
             PageProt::Ro => Prot::Ro,
             PageProt::Rw => Prot::Rw,
         };
+        if prot != PageProt::Rw {
+            self.wp_clear_range(first, last);
+        }
         if prot == PageProt::None {
             if self.window.unmap_to_none(offset, len).is_err() {
                 return Err(Trap::MemoryFault);
@@ -1955,9 +2206,13 @@ impl GuestMem for KernelMemory {
                 }
             }
         }
+        if prot == PageProt::Rw {
+            self.wp_note_rw_range(&st, first, last, offset, len);
+        }
         if first < last {
             self.sync_access_table(first as u64, (last - 1) as u64, prot);
         }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1982,11 +2237,20 @@ impl GuestMem for KernelMemory {
         if rounded > commit_off && !self.window.commit_range(commit_off, rounded - commit_off) {
             return Err(Trap::MemoryFault);
         }
+        let old_pages = st.prots.len();
         let target_pages = (rounded / page) as usize;
-        if target_pages > st.prots.len() {
+        if target_pages > old_pages {
             st.prots.resize(target_pages, PageProt::Rw);
+            self.wp_note_rw_range(
+                &st,
+                old_pages,
+                target_pages,
+                (old_pages as u64) * page,
+                ((target_pages - old_pages) as u64) * page,
+            );
         }
         self.mapped.store(rounded, Ordering::Release);
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(old)
     }
 
@@ -2033,6 +2297,7 @@ impl GuestMem for KernelMemory {
         }
         let span_len = (last - first + 1) * page;
         if prot == PageProt::None {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
             let cur_mapped = self.mapped();
             let unmap_end = rounded_end.min(cur_mapped);
             if unmap_end > offset {
@@ -2043,6 +2308,7 @@ impl GuestMem for KernelMemory {
                 st.prots[pg as usize] = PageProt::None;
             }
             self.sync_access_table(first, last, PageProt::None);
+            self.map_version.fetch_add(1, Ordering::AcqRel);
             return Ok(());
         }
         let hw = match prot {
@@ -2050,6 +2316,9 @@ impl GuestMem for KernelMemory {
             PageProt::Ro => Prot::Ro,
             PageProt::None => Prot::None,
         };
+        if prot != PageProt::Rw {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
+        }
         self.window.map_anon_zeroed(offset, span_len, hw)?;
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
@@ -2058,11 +2327,15 @@ impl GuestMem for KernelMemory {
         for pg in first..=last {
             st.prots[pg as usize] = prot;
         }
+        if prot == PageProt::Rw {
+            self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
+        }
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2072,6 +2345,7 @@ impl GuestMem for KernelMemory {
         let (first, last, _rounded_end) =
             validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
         let span_len = (last - first + 1) * page;
+        self.wp_clear_range(first as usize, (last + 1) as usize);
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
             st.backed.remove(&pg);
@@ -2080,6 +2354,7 @@ impl GuestMem for KernelMemory {
             }
         }
         self.sync_access_table(first, last, PageProt::None);
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2142,6 +2417,7 @@ impl GuestMem for KernelMemory {
             }
         }
         if prot == PageProt::None {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
             let cur_mapped = self.mapped();
             for pg in first..=last {
                 let pg_off = pg * page;
@@ -2155,6 +2431,7 @@ impl GuestMem for KernelMemory {
                 }
             }
             self.sync_access_table(first, last, PageProt::None);
+            self.map_version.fetch_add(1, Ordering::AcqRel);
             return Ok(());
         }
         let hw = match prot {
@@ -2162,6 +2439,9 @@ impl GuestMem for KernelMemory {
             PageProt::Ro => Prot::Ro,
             PageProt::None => Prot::None,
         };
+        if prot != PageProt::Rw {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
+        }
         // Commit any unbacked/tail pages in `[first..=last]` without zeroing already-committed or
         // backed pages, then apply the requested protection.
         let old = self.mapped();
@@ -2188,10 +2468,14 @@ impl GuestMem for KernelMemory {
                 bp.writable = prot == PageProt::Rw;
             }
         }
+        if prot == PageProt::Rw {
+            self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
+        }
         self.sync_access_table(first, last, prot);
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2227,6 +2511,8 @@ impl GuestMem for KernelMemory {
         if writable {
             backing.retain_write_mapping_pages(npages)?;
         }
+        // Backed pages are never write-protect tracked; clear + drain before aliasing.
+        self.wp_clear_range(first as usize, (last + 1) as usize);
         if let Err(e) = self.window.map_shared(
             win_off,
             span_len,
@@ -2263,6 +2549,7 @@ impl GuestMem for KernelMemory {
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
