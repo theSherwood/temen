@@ -2540,9 +2540,11 @@ block 1 (i: i64) {
         modules: None,
     };
 
-    // Part A: Durable domain (`FreezeAuthority`) must never enter wasm-JIT (`TierUp`), so
-    // `pump_for` yields at backedges and `trigger_freeze()` preempts the infinite loop cleanly!
+    // Part A: Explicitly durable domain (`durable_run: Some(true)`) must never enter wasm-JIT
+    // (`TierUp`), so `pump_for` yields at backedges and `trigger_freeze()` preempts the infinite
+    // loop cleanly!
     let mut dur_cfg = RunConfig {
+        durable_run: Some(true),
         initial_grants: vec![InitialGrant {
             name: "freeze".into(),
             kind: GrantKind::FreezeAuthority,
@@ -2569,13 +2571,13 @@ block 1 (i: i64) {
         _ => panic!("expected PumpStep::Done with snapshot after freeze"),
     }
 
-    // Part B: Even on a non-`FreezeAuthority` domain with `leaf` + `root` tier-up armed, calling
+    // Part B: Even on a non-`durable_run` domain with `leaf` + `root` tier-up armed, calling
     // `domain_ctl().trigger_freeze()` before `pump()` must decline `pending_leaf` and `Step::TierUp`
     // fail-closed and capture canonical `FrameSnap` immediately!
     let mut host_cfg = RunConfig::default();
     host_cfg.limits.fuel = u64::MAX;
     let mut host_pump =
-        CoopPump::new_with_tierup(eng, 0, &[], host_cfg, make_tierup()).expect("open host");
+        CoopPump::new_with_tierup(eng.clone(), 0, &[], host_cfg, make_tierup()).expect("open host");
     host_pump.domain_ctl().trigger_freeze();
     match host_pump.pump() {
         PumpStep::Done(out) => {
@@ -2586,5 +2588,23 @@ block 1 (i: i64) {
             assert!(art.has_frames());
         }
         _ => panic!("expected immediate freeze without TierUp"),
+    }
+
+    // Part C: A domain granted `FreezeAuthority` with `durable_run: None` (such as browser
+    // `spawns_detached` playground guests) still gets normal wasm-JIT tier-up when no freeze has
+    // been triggered.
+    let mut normal_cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "freeze".into(),
+            kind: GrantKind::FreezeAuthority,
+        }],
+        ..RunConfig::default()
+    };
+    normal_cfg.limits.fuel = u64::MAX;
+    let mut normal_pump =
+        CoopPump::new_with_tierup(eng, 0, &[], normal_cfg, make_tierup()).expect("open normal");
+    match normal_pump.pump() {
+        PumpStep::TierUp { .. } => {}
+        _ => panic!("non-durable_run FreezeAuthority domain must preserve wasm-JIT TierUp"),
     }
 }

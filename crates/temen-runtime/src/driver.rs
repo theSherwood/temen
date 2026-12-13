@@ -1750,7 +1750,6 @@ impl DomainWorld {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         let has_kernel_fn_table = jit_state.kernel_fn_table.is_some();
         let never_park_mask = image.never_park_mask;
-        let holds_freeze_auth = powerbox.holds_freeze_authority();
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1796,7 +1795,7 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
-            freeze_authorized: AtomicBool::new(holds_freeze_auth),
+            freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
             fibers: Mutex::new(FastIdMap::default()),
@@ -1879,7 +1878,6 @@ impl DomainWorld {
                 .source_module()
                 .map(crate::durable::module_digest)
         });
-        let holds_freeze_auth = powerbox.holds_freeze_authority();
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1925,7 +1923,7 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
-            freeze_authorized: AtomicBool::new(holds_freeze_auth),
+            freeze_authorized: AtomicBool::new(false),
             frame_freezing: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
             fibers: Mutex::new(FastIdMap::default()),
