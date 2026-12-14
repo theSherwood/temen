@@ -1488,6 +1488,30 @@ fn capabilities_durability_matches_runtime() {
         Err(RuntimeSnapshotError::NonDurable(_))
     ));
 
+    // Conditional `Offer`: named `PureOffer` and exclusive `AnimatedOffer` freeze cleanly (#3373).
+    let offer_mod = verified_module(
+        "memory 16
+type 0 (i64) -> (i64)
+type 1 interface { inc: 0 }
+export 0 interface \"svc\" 1 { 0 }
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v1 = i64.const 1
+  r = i64.add x v1
+  return r
+  }
+}
+",
+    );
+    assert!(try_freeze_holding(|pb| {
+        pb.grant_pure_offer("pure_svc", compile_bytecode(&offer_mod).unwrap(), 0);
+    })
+    .is_ok());
+    assert!(try_freeze_holding(|pb| {
+        pb.grant_animated_offer("anim_svc", compile_bytecode(&offer_mod).unwrap(), 0);
+    })
+    .is_ok());
+
     // Non-durable caps (`ModuleLoader`, `Attester`).
     assert!(matches!(
         try_freeze_holding(|pb| {

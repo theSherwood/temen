@@ -14058,13 +14058,13 @@ fn lower_vm_builtin(
         // (0 running, 1 returned, 2 trapped; never parks), `__vm_detach` → op 3 (drop the join
         // claim), `__vm_kill` → op 4 (end the child and its subtree, running or parked: #2074).
         // #3270: `long __vm_child_offer(int inst, long child, long export_idx)` → op 5.
-        // #2220: `long __vm_grant(int inst, long child, long handle)` → op 6.
+        // #2220 / #3372: `long __vm_grant(int inst, long child, long handle, const char* name, long name_len)` → op 6.
         "__vm_poll" | "__vm_detach" | "__vm_kill" | "__vm_child_offer" | "__vm_grant" => {
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the Instantiator handle
-            let n = if matches!(name, "__vm_child_offer" | "__vm_grant") {
-                2
-            } else {
-                1
+            let n = match name {
+                "__vm_grant" => 4,
+                "__vm_child_offer" => 2,
+                _ => 1,
             };
             let args = (1..=n)
                 .map(|i| ctx.operand_i64(vm_arg(c, i)?))

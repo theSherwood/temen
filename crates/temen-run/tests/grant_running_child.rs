@@ -179,11 +179,13 @@ fn spawn(p: &str, rec_at: u64, module: &str, mailbox: Option<&str>, dst: &str) -
     )
 }
 
-/// `grant(child, handle)` (op 19) into register `dst`.
+/// `grant(child, handle, name_ptr, name_len)` (op 6) into register `dst`.
 fn grant(p: &str, child: &str, handle: &str, dst: &str) -> String {
     format!(
         "  {p}h = i64.extend_i32_s {handle}\n\
-         \x20 {dst} = call.cap 6 6 (i32, i64) -> (i32) vinst ({child}, {p}h)\n"
+         \x20 {p}np = i64.const {NAMES}\n\
+         \x20 {p}nl = i64.const 1\n\
+         \x20 {dst} = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst ({child}, {p}h, {p}np, {p}nl)\n"
     )
 }
 
@@ -602,7 +604,9 @@ fn a_grant_into_a_full_table_fails_emfile() {
         "{}{}{}{}  vn0 = i64.const 0\n  br 1(vinst, vch, vreg, vn0)\n}}
 block 1 (vi: i32, vc: i32, vh: i32, vn: i64) {{
   vh64 = i64.extend_i32_s vh
-  vg = call.cap 6 6 (i32, i64) -> (i32) vi (vc, vh64)
+  vnp = i64.const {NAMES}
+  vnl = i64.const 1
+  vg = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vi (vc, vh64, vnp, vnl)
   vz = i32.const 0
   vneg = i32.lt_s vg vz
   br_if vneg 3(vi, vc, vg, vn) 2(vi, vc, vh, vn)
@@ -653,4 +657,172 @@ block 0 (v0: i64) {{
         &m,
         &ok(-24 * 1_000_000_000 + 1020 * 1000 + 7),
     );
+}
+
+/// #3372 — `Instantiator::grant(child, handle, name_ptr, name_len)` rejects an empty name
+/// (`-EINVAL`), invalid UTF-8 (`-EINVAL`), and an out-of-bounds name pointer (`-EFAULT`) without
+/// trapping the caller.
+#[test]
+fn grant_validates_name_ptr_len_and_utf8() {
+    // Write 0xFF 0xFE (invalid UTF-8) at SAVED + 64, then test all three invalid cases in order.
+    let bad_utf8_at = SAVED + 64;
+    let body = format!(
+        "{}{}{}{}\
+         \x20 vba = i64.const {bad_utf8_at}\n\
+         \x20 vbad = i32.const 65279\n\
+         \x20 i32.store vba vbad\n\
+         \x20 vh = i64.extend_i32_s vreg\n\
+         \x20 vnp = i64.const {NAMES}\n\
+         \x20 vzero = i64.const 0\n\
+         \x20 ve1 = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vch, vh, vnp, vzero)\n\
+         \x20 vtwo = i64.const 2\n\
+         \x20 ve2 = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vch, vh, vba, vtwo)\n\
+         \x20 voob = i64.const 536870912\n\
+         \x20 vone = i64.const 1\n\
+         \x20 ve3 = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vch, vh, voob, vone)\n\
+         \x20 vgo = i32.const 1\n{}\
+         \x20 vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)\n\
+         \x20 ve1_64 = i64.extend_i32_s ve1\n\
+         \x20 ve2_64 = i64.extend_i32_s ve2\n\
+         \x20 ve3_64 = i64.extend_i32_s ve3\n\
+         \x20 vmul = i64.const 1000000\n\
+         \x20 vk = i64.const 1000\n\
+         \x20 vt1 = i64.mul ve1_64 vmul\n\
+         \x20 vt2 = i64.mul ve2_64 vk\n\
+         \x20 vt12 = i64.add vt1 vt2\n\
+         \x20 vr = i64.add vt12 ve3_64\n",
+        mint_and_map("m", "vm", MAILBOX),
+        mint_and_map("g", "vreg", GRANTED),
+        image("i", 0, "child", "vmod"),
+        spawn("s", REC_A, "vmod", Some("vm"), "vch"),
+        post("p", MAILBOX + 16, "vgo"),
+    );
+    let child = format!(
+        "func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  wn = i64.const 100
+  br 1(wn)
+}}
+{wait}block 5 (vgo: i32) {{
+  v7 = i64.const 7
+  return v7
+  }}
+}}
+",
+        wait = await_word("w", MAILBOX + 16, 1, 5),
+    );
+    let m = module(&parent(
+        &[(REC_A, mailbox_rec())],
+        &body,
+        &[("child", &child)],
+    ));
+    // -EINVAL (-22) for empty name, -EINVAL (-22) for invalid UTF-8, -EFAULT (-14) for OOB ptr.
+    agree_everywhere(
+        "grant name validation",
+        &m,
+        &ok(-22 * 1_000_000 + -22 * 1000 + -14),
+    );
+}
+
+/// #3372 — a dynamically granted capability is registered in the child's name map so the child can
+/// locate it via `self.resolve(name)` (and receives the exact handle returned to the parent), AND
+/// non-builtin `CapKind::Host` capabilities can be dynamically re-granted into a running child.
+#[test]
+fn grant_registers_name_for_resolve_and_allows_custom_host_cap() {
+    use temen_kernel::{CapOutcome, ContextId, DomainId};
+    use temen_runtime::{CapHandler, CapRouter, GuestMem};
+
+    struct DoubleCap;
+    impl CapHandler for DoubleCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            if op == 0 && args.len() == 1 {
+                CapOutcome::Ready(vec![args[0].wrapping_mul(2)])
+            } else {
+                CapOutcome::Ready(vec![-22])
+            }
+        }
+    }
+
+    const CUSTOM_CAP_TYPE: u32 = 0x1000_0042;
+    const CUSTOM_NAME_AT: u64 = 17800; // "dyn_dbl" (7 bytes)
+
+    let child_src = format!(
+        "func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  wn = i64.const 100
+  br 1(wn)
+}}
+{wait}block 5 (vgranted_h: i32) {{
+  vnp = i64.const {CUSTOM_NAME_AT}
+  vnl = i64.const 7
+  vresolved = self.resolve vnp vnl
+  vsame = i32.eq vresolved vgranted_h
+  br_if vsame 6(vresolved) 7()
+}}
+block 6 (vh: i32) {{
+  v21 = i64.const 21
+  vans = call.cap {CUSTOM_CAP_TYPE} 0 (i64) -> (i64) vh (v21)
+  return vans
+}}
+block 7 () {{
+  vbad = i64.const -999
+  return vbad
+}}
+}}
+",
+        wait = await_word("w", MAILBOX + 16, 1, 5),
+    );
+
+    let body = format!(
+        "{}{}{}\
+         \x20 vnp = i64.const {CUSTOM_NAME_AT}\n\
+         \x20 vnl = i64.const 7\n\
+         \x20 vhost = self.resolve vnp vnl\n\
+         \x20 vhost64 = i64.extend_i32_s vhost\n\
+         \x20 vgh = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vch, vhost64, vnp, vnl)\n{}\
+         \x20 vj_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)\n",
+        mint_and_map("m", "vm", MAILBOX),
+        image("i", 0, "child", "vmod"),
+        spawn("s", REC_A, "vmod", Some("vm"), "vch"),
+        post("p", MAILBOX + 16, "vgh"),
+    );
+
+    // Put `"dyn_dbl"` in the module's data section so both parent and child see it at CUSTOM_NAME_AT.
+    let base_src = parent(&[(REC_A, mailbox_rec())], &body, &[("child", &child_src)]);
+    let full_src = base_src.replacen(
+        "memory 18\n",
+        &format!("memory 18\ndata {CUSTOM_NAME_AT} \"dyn_dbl\"\n"),
+        1,
+    );
+    let m = module(&full_src);
+
+    for (label, jit, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift-jit", true, RunMode::Parallel),
+    ] {
+        let eng = compile_for(&m, jit);
+        let (mut cfg, args) = setup_config(&m, jit, mode);
+        let mut router = CapRouter::new();
+        router.route_handle(CUSTOM_CAP_TYPE, 1, Arc::new(DoubleCap));
+        cfg.caps = Arc::new(router);
+        cfg.initial_grants.push(InitialGrant {
+            name: "dyn_dbl".into(),
+            kind: GrantKind::Host {
+                type_id: CUSTOM_CAP_TYPE,
+                inner_handle: 1,
+            },
+        });
+        let out = run(eng, 0, &args, cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![42]), "{label}");
+    }
 }

@@ -213,7 +213,8 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | Instantiator | 0 | `spawn` | record pointer ([`SpawnRec`]) | child or `-errno` |
 /// | Instantiator | 1 | `join` | child | status, value: `(0, first result)`, `(trap_code, 0)`, or `(-EBADF, 0)` |
 /// | Instantiator | 2, 3, 4 | `poll`, `detach`, `kill` | child | i32, or `-EBADF` for a spent child |
-/// | Instantiator | 5, 6 | `child_offer`, `grant` | child, export or handle | handle or `-errno` |
+/// | Instantiator | 5 | `child_offer` | child, export | handle or `-errno` |
+/// | Instantiator | 6 | `grant` | child, handle, name_ptr, name_len | handle or `-errno` |
 /// | Jit | 3, 4 | `install`, `uninstall` | code handle, or slot | slot or `-errno`, or `0` or `-EINVAL` |
 /// | Jit | 8 | `compact` | | reclaimed unit count |
 /// | Code | 1 | `unbound` | grants ptr and count, buf, cap | name length, `0`, or `-EFAULT` |
@@ -227,7 +228,8 @@ pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'s
         (cap_id::INSTANTIATOR, 0) => Some((&[I64], &[I32])),
         (cap_id::INSTANTIATOR, 1) => Some((&[I32], &[I64, I64])),
         (cap_id::INSTANTIATOR, 2..=4) => Some((&[I32], &[I32])),
-        (cap_id::INSTANTIATOR, 5 | 6) => Some((&[I32, I64], &[I32])),
+        (cap_id::INSTANTIATOR, 5) => Some((&[I32, I64], &[I32])),
+        (cap_id::INSTANTIATOR, 6) => Some((&[I32, I64, I64, I64], &[I32])),
         (cap_id::JIT, 3 | 4) => Some((&[I64], &[I64])),
         (cap_id::JIT, 8) => Some((&[], &[I64])),
         (cap_id::CODE, 1) => Some((&[I64; 4], &[I64])),

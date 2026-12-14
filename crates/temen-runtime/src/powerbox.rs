@@ -215,6 +215,17 @@ pub enum GrantKind {
     /// Pre-constructed [`PipeEndHandle`] (e.g. an embedder-fed pipe whose other end lives outside
     /// the domain, marking the snapshot cut boundary).
     SharedPipeEnd(PipeEndHandle),
+    /// Live-callee offer pointing at an already-running server domain's `impl_export` (`#3373`).
+    LiveOffer(LiveOfferHandle),
+}
+
+/// Cloneable host-side handle referencing a running server domain's `impl_exports[export_idx]`
+/// for granting via [`GrantKind::LiveOffer`] (including across separate runtimes / thawed cuts,
+/// `#3373`).
+#[derive(Clone)]
+pub struct LiveOfferHandle {
+    pub(crate) target: Arc<DomainWorld>,
+    pub(crate) export_idx: u32,
 }
 
 /// Pure stateless guest offer (`OfferEntry.state = None` in `OFFER_TRANSPORT.md`).
@@ -473,6 +484,7 @@ pub(crate) fn flush_carrier_deferred_handoffs(waits: &WaitIndex) {
 /// In-flight cross-domain live-offer call awaiting reply across a `CapOutcome::Park` re-execution.
 pub(crate) enum PendingLiveCall {
     AwaitingReply {
+        target_world: Arc<DomainWorld>,
         reply_waitable: WaitableId,
         reply_slot: Arc<SvcReplySlot>,
     },
@@ -726,6 +738,9 @@ pub struct Runtime {
     pub(crate) has_deadline: AtomicBool,
     /// §10.2 direct handoff toggle shared across root and all §14 children (`#2490`).
     handoff: AtomicBool,
+    /// Bounded timeout (milliseconds) for draining already-in-flight external `LiveOffer` RPCs
+    /// during a `DrainingExternal` freeze barrier (`#3373`).
+    freeze_drain_timeout_ms: AtomicU64,
     #[cfg(target_family = "wasm")]
     pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
@@ -850,6 +865,7 @@ impl Runtime {
             carrier_wake_seq,
             has_deadline: AtomicBool::new(false),
             handoff: AtomicBool::new(true),
+            freeze_drain_timeout_ms: AtomicU64::new(500),
             #[cfg(target_family = "wasm")]
             wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
@@ -863,6 +879,16 @@ impl Runtime {
     #[inline]
     pub(crate) fn handoff(&self) -> bool {
         self.handoff.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn set_freeze_drain_timeout_ms(&self, ms: u64) {
+        self.freeze_drain_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn freeze_drain_timeout_ms(&self) -> u64 {
+        self.freeze_drain_timeout_ms.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_parallel_platform(&self, p: crate::ParallelPlatform) {
@@ -1754,6 +1780,48 @@ impl Powerbox {
         Ok(handle)
     }
 
+    /// Issue a capability into the lowest free slot not in `reserved` (used on thaw so host
+    /// `initial_grants` never squat on slots pinned by `TAG_HANDLES`, `#3373`).
+    pub(crate) fn insert_avoiding(
+        &mut self,
+        entry: CapEntry,
+        name: Option<&str>,
+        reserved: &std::collections::HashSet<usize>,
+    ) -> Result<i32, i64> {
+        for slot in 0..temen_ir::handles::SLOTS {
+            if !reserved.contains(&slot) && self.caps.get(slot).is_none() {
+                return self.pin_at(slot, entry, name);
+            }
+        }
+        Err(errno::EMFILE)
+    }
+
+    /// Pin `entry` at the exact `(slot, generation)` of `handle` if free, otherwise allocate a
+    /// fresh slot, and register `name` if present (`#3373`).
+    pub(crate) fn pin_exact(
+        &mut self,
+        handle: i32,
+        entry: CapEntry,
+        name: Option<&str>,
+    ) -> Result<i32, i64> {
+        let slot = temen_ir::handles::slot_of(handle);
+        let gen = temen_ir::handles::generation_of(handle).max(1);
+        let pinned_h =
+            if handle >= 0 && slot < temen_ir::handles::SLOTS && self.caps.get(slot).is_none() {
+                let s = self.caps.slot_mut(slot);
+                s.generation = s.generation.max(gen);
+                s.entry = Some(entry);
+                self.active = true;
+                self.caps.handle(slot)
+            } else {
+                self.insert(entry, None)?
+            };
+        if let Some(n) = name {
+            self.names.insert(n.to_string(), pinned_h);
+        }
+        Ok(pinned_h)
+    }
+
     /// Register `(alias, target)` name aliases pointing at the same capability handle if `target`
     /// is registered and `alias` is not already taken (first registration wins).
     pub fn apply_aliases(&mut self, aliases: &[(String, String)]) {
@@ -2080,7 +2148,10 @@ fn entry_offer_ops(entry: &CapEntry) -> Option<&[(String, FuncType)]> {
 }
 
 /// Check if `entry` structurally covers `req_ops`, returning the consumer->provider op remap.
-fn entry_covers_ops(entry: &CapEntry, req_ops: &[(String, FuncType)]) -> Option<Vec<u32>> {
+pub(crate) fn entry_covers_ops(
+    entry: &CapEntry,
+    req_ops: &[(String, FuncType)],
+) -> Option<Vec<u32>> {
     if let Some(prov_ops) = entry_offer_ops(entry) {
         return coverage_remap(req_ops, prov_ops);
     }
@@ -2661,6 +2732,12 @@ fn materialize_grant_kind(
             kind: CapKind::PipeEnd(end.clone()),
             trust,
         }),
+        GrantKind::LiveOffer(h) => {
+            let mut entry = make_live_offer_entry(runtime, &h.target, h.export_idx, label)
+                .map_err(|_| Trap::CapFault)?;
+            entry.trust = trust;
+            Ok(entry)
+        }
     }
 }
 
@@ -2674,7 +2751,7 @@ fn make_live_offer_entry(
     make_live_offer_entry_inner(runtime, target, export_idx, label, false)
 }
 
-fn make_live_offer_entry_inner(
+pub(crate) fn make_live_offer_entry_inner(
     runtime: &Arc<Runtime>,
     target: &Arc<DomainWorld>,
     export_idx: u32,
@@ -4048,6 +4125,7 @@ fn dispatch_self(
                 op: 0,
                 args: Vec::new(),
                 reply_waitable,
+                reply_waits: None,
                 reply: reply_slot,
                 page_sink_id: None,
                 caller_domain,
@@ -4147,6 +4225,7 @@ fn dispatch_self(
                             op: 0,
                             args: Vec::new(),
                             reply_waitable,
+                            reply_waits: None,
                             reply: reply_slot,
                             page_sink_id: None,
                             caller_domain,
@@ -6951,12 +7030,15 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             }
         }
 
-        // op 6: `grant(child, handle) -> child_handle | -errno` (Invariant 3 subset attenuation)
+        // op 6: `grant(child, handle, name_ptr, name_len) -> child_handle | -errno`
+        // (Invariant 3 subset attenuation, #3372: every cross-domain grant carries a name)
         6 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
             let cap_h = *args.get(1).unwrap_or(&0) as i32;
-            // #2220: validate the granted handle BEFORE inspecting the child, so a forged or
-            // non-regrantable handle traps `CapFault` regardless of child state.
+            let name_ptr = *args.get(2).unwrap_or(&0) as u64;
+            let name_len_i64 = *args.get(3).unwrap_or(&0);
+            // #2220: validate the granted handle BEFORE inspecting the child or name, so a forged
+            // or non-regrantable handle traps `CapFault` regardless of child state.
             let mut cap_entry = if (cap_h as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG {
                 let export_idx = (cap_h as u32) & 0x3FFF_FFFF;
                 match make_live_offer_entry(&world.runtime, world, export_idx, None) {
@@ -6976,23 +7058,34 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
                     }
                 }
             };
+            if name_len_i64 <= 0 || (name_len_i64 as u64) > MAX_GRANT_NAME as u64 {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let name = {
+                let Some(mem) = world.guest_mem_arc() else {
+                    return CapOutcome::Ready(vec![errno::EFAULT]);
+                };
+                let mut buf = vec![0u8; name_len_i64 as usize];
+                if mem.read_bytes(name_ptr, &mut buf).is_err() {
+                    return CapOutcome::Ready(vec![errno::EFAULT]);
+                }
+                match String::from_utf8(buf) {
+                    Ok(s) => s,
+                    Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
+                }
+            };
             let Ok(child_world) = world.lookup_child_domain(child_h) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             if child_world.child_join_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            if matches!(cap_entry.kind, CapKind::Jit { .. })
-                || matches!(
-                    cap_entry.kind,
-                    CapKind::Host { type_id, .. } if temen_ir::is_non_builtin_iface(type_id)
-                )
-            {
+            if matches!(cap_entry.kind, CapKind::Jit { .. }) {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            cap_entry.label = None;
+            cap_entry.label = Some(name.clone());
             let mut child_pb = child_world.powerbox.lock_mut();
-            match child_pb.insert(cap_entry, None) {
+            match child_pb.insert(cap_entry, Some(&name)) {
                 Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
@@ -7984,6 +8077,7 @@ fn invoke_live_offer(
                 Some(PendingLiveCall::AwaitingReply {
                     reply_waitable,
                     reply_slot,
+                    ..
                 }) => Some((*reply_waitable, Arc::clone(reply_slot))),
                 _ => None,
             }
@@ -8083,6 +8177,7 @@ fn invoke_live_offer(
                 .insert(
                     ctx,
                     PendingLiveCall::AwaitingReply {
+                        target_world: Arc::clone(&live.target),
                         reply_waitable: reply_w,
                         reply_slot: Arc::clone(&reply_slot),
                     },
@@ -8177,7 +8272,7 @@ fn invoke_live_offer(
     // inline. Explicit `child_offer` / `GRANT_SERVE_LIVE_TAG` offers (`inline_self == false`)
     // route through `live.target.serve.enqueue` so a single-vCPU self-call deadlocks and a
     // handler calling its own domain is served by its serve loop (#2742).
-    if live.inline_self && live.target.domain.id == caller_world.domain.id {
+    if live.inline_self && Arc::ptr_eq(&live.target, caller_world) {
         let self_kind = ContextKind::ServeHandler(temen_kernel::CallId(0));
         let handler_ctx = caller_world.domain.register_context(self_kind);
         let outcome = run_inline_func(
@@ -8212,9 +8307,11 @@ fn invoke_live_offer(
             .unwrap_or_else(|e| e.into_inner());
         pending.get(&ctx).map(|p| match p {
             PendingLiveCall::AwaitingReply {
+                target_world,
                 reply_waitable,
                 reply_slot,
             } => PendingLiveCall::AwaitingReply {
+                target_world: Arc::clone(target_world),
                 reply_waitable: *reply_waitable,
                 reply_slot: Arc::clone(reply_slot),
             },
@@ -8244,10 +8341,29 @@ fn invoke_live_offer(
         Some(PendingLiveCall::AwaitingReply {
             reply_waitable,
             reply_slot,
+            ..
         }) => (reply_waitable, reply_slot),
         _ => {
+            // Two-phase freeze barrier (#3373): if the caller's cut is freezing, block NEW
+            // live-offer dispatches (both external and cut-internal) BEFORE handoff/enqueue so
+            // the caller rewinds PC before the call and freezes cleanly (the call executes once
+            // after thaw instead of racing into `target.serve.queue`).
+            let caller_freezing = caller_world.is_frame_freezing()
+                || caller_world
+                    .domain
+                    .poll_flags()
+                    .contains(temen_kernel::PollFlags::FREEZE);
+            if caller_freezing {
+                return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
+                    key: WaitKey::Object(caller_world.serve.inbox_waitable()),
+                    deadline: None,
+                    interruptible: true,
+                }));
+            }
+
+            let same_runtime = Arc::ptr_eq(&caller_world.waits, &live.target.waits);
             let has_cap_params = op_sig.is_some_and(|ft| ft.params.contains(&ValType::Cap));
-            let allow_handoff = !matches!(kind, ContextKind::GuestFiber);
+            let allow_handoff = same_runtime && !matches!(kind, ContextKind::GuestFiber);
             let res_tys = op_sig.map(|ft| ft.results.as_slice());
 
             let finish_handoff = |res: Result<Vec<i64>, Trap>| -> SlowDispatchOutcome {
@@ -8334,8 +8450,10 @@ fn invoke_live_offer(
             }
 
             let reply_w = caller_world.runtime.alloc_waitable();
-            match live.target.serve.enqueue_from_domain(
-                &caller_world.waits,
+            let reply_waits = (!same_runtime).then(|| Arc::clone(&caller_world.waits));
+            match live.target.serve.enqueue_from_domain_with_waits(
+                &live.target.waits,
+                reply_waits,
                 caller_world.domain.id,
                 live.export_idx,
                 mapped_op,
@@ -8350,6 +8468,7 @@ fn invoke_live_offer(
                         .insert(
                             ctx,
                             PendingLiveCall::AwaitingReply {
+                                target_world: Arc::clone(&live.target),
                                 reply_waitable: reply_w,
                                 reply_slot: Arc::clone(&slot),
                             },

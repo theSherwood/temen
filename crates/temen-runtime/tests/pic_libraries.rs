@@ -2192,7 +2192,11 @@ block 0 () {
   vc1 = call.cap 6 0 (i64) -> (i32) vinst (vr)
   ; Verify live `Instantiator.grant` (op 6) accepts a `CompiledLibrary` handle while `vc1` waits.
   vlib1_64 = i64.extend_i32_s vlib1
-  vg_live = call.cap 6 6 (i32, i64) -> (i32) vinst (vc1, vlib1_64)
+  vg_nptr = i64.const 35200
+  vg_nch = i32.const 108
+  i32.store vg_nptr vg_nch
+  vg_nlen = i64.const 1
+  vg_live = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vc1, vlib1_64, vg_nptr, vg_nlen)
   vok_grant = i32.ge_s vg_live vz32
   br_if vok_grant 1 (vinst, vr, vc1, vw_end, vg_live) 2 ()
 }

@@ -70,7 +70,9 @@ pub use pic_link::{
     alloc_library_unit, compile_library_bytecode, link_libraries, link_libraries_closed,
     link_unit_digest, CompiledLibrary, LibraryLinkError, LinkedProgram, LIBTEMEN_ALLOC_BYTES,
 };
-pub use powerbox::{CodeCap, GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
+pub use powerbox::{
+    CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
+};
 pub use region::{PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{
     CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot,
@@ -664,6 +666,11 @@ pub struct RunConfig {
     /// the server thread, deferring the `svc.wait` wake until `HANDOFF_WAKE_BOUND` or caller
     /// park/exit. Set `false` to force the queued transport for differential testing.
     pub handoff: bool,
+    /// Bounded timeout for draining already-in-flight external `LiveOffer` RPCs during a
+    /// `DrainingExternal` freeze barrier (`#3373`). Defaults to `Some(500ms)`; `Some(Duration::ZERO)`
+    /// fails closed immediately if any external RPC is still open.
+    #[cfg(not(target_family = "wasm"))]
+    pub freeze_drain_timeout: Option<std::time::Duration>,
 }
 
 /// Optional factory for guest-minted §13 `SharedRegion` backings (`AddressSpace.create_region`).
@@ -750,6 +757,8 @@ impl Default for RunConfig {
             region_factory: None,
             strict_powerbox: false,
             handoff: true,
+            #[cfg(not(target_family = "wasm"))]
+            freeze_drain_timeout: Some(std::time::Duration::from_millis(500)),
         }
     }
 }

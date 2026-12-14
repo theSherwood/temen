@@ -44,6 +44,18 @@ pub const MAX_CONTEXT_FRAMES: usize = 4096;
 /// Maximum incremental delta chain depth accepted by the decoder (DoS guard, `#3314`).
 pub const MAX_DELTA_CHAIN_DEPTH: u32 = 1024;
 
+/// Maximum ops accepted in a single `DurableHandleKind::ExternalOffer` interface (DoS guard).
+pub const MAX_OFFER_OPS: usize = 4096;
+
+/// Maximum UTF-8 byte length of a single `ExternalOffer` op name (DoS guard).
+pub const MAX_OP_NAME_LEN: usize = 256;
+
+/// Maximum parameter or result count on a single `ExternalOffer` op signature (DoS guard).
+pub const MAX_OP_SIG_LEN: usize = 256;
+
+/// Maximum cut-internal `AnimatedProvider` entries in `TAG_ANIMATED_PROVIDERS` (DoS guard).
+pub const MAX_ANIMATED_PROVIDERS: usize = 4096;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -57,6 +69,7 @@ const TAG_JIT: u64 = 9;
 const TAG_HOST_CAPS: u64 = 10;
 const TAG_FRAMES: u64 = 11;
 const TAG_DELTA_BASE: u64 = 12;
+const TAG_ANIMATED_PROVIDERS: u64 = 13;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -79,6 +92,14 @@ const HANDLE_JIT: u8 = 6;
 const HANDLE_JIT_CODE: u8 = 7;
 const HANDLE_COMPILED_LIBRARY: u8 = 8;
 const HANDLE_LINKED_PROGRAM: u8 = 9;
+const HANDLE_EXTERNAL_OFFER: u8 = 10;
+const HANDLE_LIVE_OFFER: u8 = 11;
+const HANDLE_ANIMATED_OFFER: u8 = 12;
+
+/// Canonical `OfferPolicy::Single` wire tag for `AnimatedOffer` / `AnimatedProviderSnap`.
+pub const OFFER_POLICY_SINGLE: u8 = 0;
+/// Canonical `OfferPolicy::Threaded` wire tag for `AnimatedOffer` / `AnimatedProviderSnap`.
+pub const OFFER_POLICY_THREADED: u8 = 1;
 
 const PAGE_RW: u8 = 0;
 const PAGE_RO: u8 = 1;
@@ -276,6 +297,26 @@ pub enum DurableHandleKind {
     LinkedProgram {
         digest: [u8; 32],
     },
+    /// Cut-external offer (`LiveOffer` to a domain outside `Cut`, `PureOffer`, or externally
+    /// shared `AnimatedOffer`, `#3373`). Re-bound by non-empty `name` on thaw via structural
+    /// superset matching (`entry_covers_ops`) against the restoring host's `initial_grants`.
+    ExternalOffer {
+        ops: Vec<(String, temen_ir::FuncType)>,
+    },
+    /// Cut-internal `LiveOffer` pointing at domain `target_domain_idx` (deterministic DFS
+    /// pre-order index within `Cut`, root = `0`, `#3373`).
+    LiveOffer {
+        target_domain_idx: u32,
+        export_idx: u32,
+        inline_self: bool,
+    },
+    /// Cut-internal exclusive `AnimatedOffer` pointing at `animated_providers[provider_idx]`
+    /// (`#3373`).
+    AnimatedOffer {
+        provider_idx: u32,
+        export_idx: u32,
+        policy: u8,
+    },
 }
 
 /// Captured live durable capability handle in a domain's powerbox (`#3191`).
@@ -425,6 +466,20 @@ pub struct DeltaBaseSnap {
     pub chain_depth: u32,
 }
 
+/// Captured cut-internal exclusive `AnimatedProvider` state (`TAG_ANIMATED_PROVIDERS`, `#3373`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimatedProviderSnap {
+    pub export_idx: u32,
+    /// [`OFFER_POLICY_SINGLE`] (`0`) or [`OFFER_POLICY_THREADED`] (`1`).
+    pub policy: u8,
+    pub poisoned: bool,
+    /// Idle `DomainWorld` snapshot of the provider (its mutated window, handles, etc.).
+    pub artifact: Box<RuntimeArtifact>,
+    /// Optional encoded canonical IR module bytes when the provider runs a different module than
+    /// the cut's root (`artifact.module_digest != root.module_digest`); re-verified on thaw.
+    pub module_ir: Option<Vec<u8>>,
+}
+
 /// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeArtifact {
@@ -453,8 +508,11 @@ pub struct RuntimeArtifact {
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,
     /// Optional parent reference for incremental delta artifacts (`TAG_DELTA_BASE`, `#3314`).
-    /// `None` on every self-contained full `FORMAT_VERSION = 61` snapshot.
+    /// `None` on every self-contained full `FORMAT_VERSION = 62` snapshot.
     pub delta_base: Option<DeltaBaseSnap>,
+    /// Cut-internal exclusive `AnimatedProvider` worlds (`TAG_ANIMATED_PROVIDERS`, root depth only,
+    /// `#3373`).
+    pub animated_providers: Vec<AnimatedProviderSnap>,
 }
 
 impl RuntimeArtifact {
@@ -996,6 +1054,41 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         b.push(HANDLE_LINKED_PROGRAM);
                         b.extend_from_slice(digest);
                     }
+                    DurableHandleKind::ExternalOffer { ops } => {
+                        b.push(HANDLE_EXTERNAL_OFFER);
+                        put_uleb(b, ops.len() as u64);
+                        for (op_name, ft) in ops {
+                            put_bytes(b, op_name.as_bytes());
+                            put_uleb(b, ft.params.len() as u64);
+                            for &t in &ft.params {
+                                b.push(valtype_to_u8(t));
+                            }
+                            put_uleb(b, ft.results.len() as u64);
+                            for &t in &ft.results {
+                                b.push(valtype_to_u8(t));
+                            }
+                        }
+                    }
+                    DurableHandleKind::LiveOffer {
+                        target_domain_idx,
+                        export_idx,
+                        inline_self,
+                    } => {
+                        b.push(HANDLE_LIVE_OFFER);
+                        put_uleb(b, u64::from(*target_domain_idx));
+                        put_uleb(b, u64::from(*export_idx));
+                        b.push(u8::from(*inline_self));
+                    }
+                    DurableHandleKind::AnimatedOffer {
+                        provider_idx,
+                        export_idx,
+                        policy,
+                    } => {
+                        b.push(HANDLE_ANIMATED_OFFER);
+                        put_uleb(b, u64::from(*provider_idx));
+                        put_uleb(b, u64::from(*export_idx));
+                        b.push(*policy);
+                    }
                 }
             }
         });
@@ -1122,7 +1215,57 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         }
     }
 
+    // Section 13 — Cut-internal exclusive `AnimatedProvider` worlds (root depth only, `#3373`).
+    if depth == 0 && !art.animated_providers.is_empty() {
+        put_section(&mut out, TAG_ANIMATED_PROVIDERS, |b| {
+            put_uleb(b, art.animated_providers.len() as u64);
+            for ap in &art.animated_providers {
+                put_uleb(b, u64::from(ap.export_idx));
+                b.push(ap.policy);
+                b.push(u8::from(ap.poisoned));
+                let inner = encode_at(&ap.artifact, depth + 1);
+                put_bytes(b, &inner);
+                match &ap.module_ir {
+                    Some(ir) => {
+                        b.push(1);
+                        put_bytes(b, ir);
+                    }
+                    None => b.push(0),
+                }
+            }
+        });
+    }
+
     out
+}
+
+#[inline]
+fn valtype_to_u8(t: temen_ir::ValType) -> u8 {
+    use temen_ir::ValType;
+    match t {
+        ValType::I32 => 0,
+        ValType::I64 => 1,
+        ValType::F32 => 2,
+        ValType::F64 => 3,
+        ValType::V128 => 4,
+        ValType::Ref => 5,
+        ValType::Cap => 6,
+    }
+}
+
+#[inline]
+fn u8_to_valtype(b: u8) -> Result<temen_ir::ValType, RuntimeSnapshotError> {
+    use temen_ir::ValType;
+    match b {
+        0 => Ok(ValType::I32),
+        1 => Ok(ValType::I64),
+        2 => Ok(ValType::F32),
+        3 => Ok(ValType::F64),
+        4 => Ok(ValType::V128),
+        5 => Ok(ValType::Ref),
+        6 => Ok(ValType::Cap),
+        _ => Err(RuntimeSnapshotError::Malformed("unknown offer ValType")),
+    }
 }
 
 /// Strictly decode and validate an untrusted self-contained `FORMAT_VERSION = 61`
@@ -1144,8 +1287,43 @@ pub fn decode_runtime_artifact_or_delta(
     bytes: &[u8],
 ) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
     let art = decode_at(bytes, 0)?;
-    validate_cut_refs(&art, &art.regions, &art.budgets)?;
+    validate_root_artifact(&art)?;
     Ok(art)
+}
+
+fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotError> {
+    let cut_domain_count = count_cut_domains(art)?;
+    let mut cursor = 0u32;
+    validate_cut_refs(
+        art,
+        &art.regions,
+        &art.budgets,
+        &art.animated_providers,
+        cut_domain_count,
+        Some(&mut cursor),
+    )?;
+    for ap in &art.animated_providers {
+        if ap.artifact.has_frames()
+            || !ap.artifact.threads.is_empty()
+            || !ap.artifact.fibers.is_empty()
+            || !ap.artifact.serve_handlers.is_empty()
+            || !ap.artifact.detached_children.is_empty()
+            || !ap.artifact.twins.is_empty()
+        {
+            return Err(RuntimeSnapshotError::Malformed(
+                "animated provider artifact is not idle",
+            ));
+        }
+        validate_cut_refs(
+            &ap.artifact,
+            &art.regions,
+            &art.budgets,
+            &art.animated_providers,
+            cut_domain_count,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
@@ -1192,10 +1370,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut host_caps = Vec::new();
     let mut context_frames = Vec::new();
     let mut delta_base: Option<DeltaBaseSnap> = None;
+    let mut animated_providers = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_DELTA_BASE || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_ANIMATED_PROVIDERS || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -1656,6 +1835,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             digest.copy_from_slice(sr.take(32)?);
                             DurableHandleKind::LinkedProgram { digest }
                         }
+                        HANDLE_EXTERNAL_OFFER | HANDLE_LIVE_OFFER | HANDLE_ANIMATED_OFFER => {
+                            decode_offer_handle_kind(kind_tag, &mut sr)?
+                        }
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
                     handles.push(DurableHandleSnap { handle, name, kind });
@@ -1920,6 +2102,19 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     chain_depth,
                 });
             }
+            TAG_ANIMATED_PROVIDERS => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "animated_providers before header",
+                    ));
+                }
+                if depth > 0 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "animated_providers in nested child",
+                    ));
+                }
+                animated_providers = decode_animated_providers_section(&mut sr, depth)?;
+            }
             _ => unreachable!(),
         }
     }
@@ -2041,17 +2236,192 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         host_caps,
         context_frames,
         delta_base,
+        animated_providers,
     })
 }
 
-/// Cut-wide cross-reference validation run once at depth 0 after decoding (`#3034`, `#3145`):
-/// verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle, and live
-/// `DetachedChildSnap` budget reference points within the root cut's tables.
+#[inline(never)]
+fn decode_offer_handle_kind(
+    kind_tag: u8,
+    sr: &mut Reader<'_>,
+) -> Result<DurableHandleKind, RuntimeSnapshotError> {
+    match kind_tag {
+        HANDLE_EXTERNAL_OFFER => {
+            let nops = sr.count(3)?;
+            if nops > MAX_OFFER_OPS {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "external offer op count exceeds MAX_OFFER_OPS",
+                ));
+            }
+            let mut ops = Vec::with_capacity(nops);
+            for _ in 0..nops {
+                let raw_name = sr.bytes()?;
+                if raw_name.is_empty() || raw_name.len() > MAX_OP_NAME_LEN {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "invalid external offer op name length",
+                    ));
+                }
+                let op_name = core::str::from_utf8(raw_name)
+                    .map_err(|_| {
+                        RuntimeSnapshotError::Malformed("non-utf8 external offer op name")
+                    })?
+                    .to_string();
+                let nparams = sr.count(1)?;
+                if nparams > MAX_OP_SIG_LEN {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "external offer op params exceed MAX_OP_SIG_LEN",
+                    ));
+                }
+                let mut params = Vec::with_capacity(nparams);
+                for _ in 0..nparams {
+                    params.push(u8_to_valtype(sr.u8()?)?);
+                }
+                let nresults = sr.count(1)?;
+                if nresults > MAX_OP_SIG_LEN {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "external offer op results exceed MAX_OP_SIG_LEN",
+                    ));
+                }
+                let mut results = Vec::with_capacity(nresults);
+                for _ in 0..nresults {
+                    results.push(u8_to_valtype(sr.u8()?)?);
+                }
+                ops.push((op_name, temen_ir::FuncType { params, results }));
+            }
+            Ok(DurableHandleKind::ExternalOffer { ops })
+        }
+        HANDLE_LIVE_OFFER => {
+            let target_domain_idx = sr.u32_uleb()?;
+            let export_idx = sr.u32_uleb()?;
+            let inline_self = match sr.u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "bad live offer inline_self flag",
+                    ));
+                }
+            };
+            Ok(DurableHandleKind::LiveOffer {
+                target_domain_idx,
+                export_idx,
+                inline_self,
+            })
+        }
+        HANDLE_ANIMATED_OFFER => {
+            let provider_idx = sr.u32_uleb()?;
+            let export_idx = sr.u32_uleb()?;
+            let policy = sr.u8()?;
+            if policy != OFFER_POLICY_SINGLE && policy != OFFER_POLICY_THREADED {
+                return Err(RuntimeSnapshotError::Malformed("bad animated offer policy"));
+            }
+            Ok(DurableHandleKind::AnimatedOffer {
+                provider_idx,
+                export_idx,
+                policy,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn decode_animated_providers_section(
+    sr: &mut Reader<'_>,
+    depth: usize,
+) -> Result<Vec<AnimatedProviderSnap>, RuntimeSnapshotError> {
+    let n = sr.count(5)?;
+    if n == 0 {
+        return Err(RuntimeSnapshotError::Malformed(
+            "empty animated_providers section",
+        ));
+    }
+    if n > MAX_ANIMATED_PROVIDERS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "animated_providers count exceeds MAX_ANIMATED_PROVIDERS",
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let export_idx = sr.u32_uleb()?;
+        let policy = sr.u8()?;
+        if policy != OFFER_POLICY_SINGLE && policy != OFFER_POLICY_THREADED {
+            return Err(RuntimeSnapshotError::Malformed(
+                "bad animated provider policy",
+            ));
+        }
+        let poisoned = match sr.u8()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "bad animated provider poisoned flag",
+                ));
+            }
+        };
+        let inner_bytes = sr.bytes()?;
+        let artifact = Box::new(decode_at(inner_bytes, depth + 1)?);
+        let has_ir = sr.u8()?;
+        let module_ir = match has_ir {
+            0 => None,
+            1 => Some(sr.bytes()?.to_vec()),
+            _ => {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "bad animated provider module_ir flag",
+                ));
+            }
+        };
+        out.push(AnimatedProviderSnap {
+            export_idx,
+            policy,
+            poisoned,
+            artifact,
+            module_ir,
+        });
+    }
+    sr.expect_end()?;
+    Ok(out)
+}
+
+fn count_cut_domains(art: &RuntimeArtifact) -> Result<u32, RuntimeSnapshotError> {
+    let mut n = 1u32;
+    for ch in &art.detached_children {
+        if let Some(ref child_art) = ch.artifact {
+            n = n
+                .checked_add(count_cut_domains(child_art)?)
+                .ok_or(RuntimeSnapshotError::Malformed("cut domain count overflow"))?;
+        }
+    }
+    for tw in &art.twins {
+        n = n
+            .checked_add(count_cut_domains(&tw.artifact)?)
+            .ok_or(RuntimeSnapshotError::Malformed("cut domain count overflow"))?;
+    }
+    Ok(n)
+}
+
+/// Cut-wide cross-reference validation run once at depth 0 after decoding (`#3034`, `#3145`,
+/// `#3373`): verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle,
+/// `ExternalOffer`/`LiveOffer`/`AnimatedOffer` handle, and live `DetachedChildSnap` budget
+/// reference points within the root cut's tables.
 fn validate_cut_refs(
     art: &RuntimeArtifact,
     root_regions: &[RegionSnap],
     root_budgets: &[BudgetNodeSnap],
+    root_animated: &[AnimatedProviderSnap],
+    cut_domain_count: u32,
+    mut domain_cursor: Option<&mut u32>,
 ) -> Result<(), RuntimeSnapshotError> {
+    let self_domain_idx = if let Some(ref mut cur) = domain_cursor {
+        let idx = **cur;
+        **cur = idx
+            .checked_add(1)
+            .ok_or(RuntimeSnapshotError::Malformed("cut domain index overflow"))?;
+        Some(idx)
+    } else {
+        None
+    };
+
     for p in &art.pages {
         if let PageSnapState::Backed {
             region_idx,
@@ -2078,16 +2448,16 @@ fn validate_cut_refs(
         }
     }
     for h in &art.handles {
-        match h.kind {
+        match &h.kind {
             DurableHandleKind::SharedRegion { region_idx, .. } => {
-                if (region_idx as usize) >= root_regions.len() {
+                if (*region_idx as usize) >= root_regions.len() {
                     return Err(RuntimeSnapshotError::Malformed("handle region_idx OOB"));
                 }
             }
             DurableHandleKind::RegionPost {
                 region_idx, off, ..
             } => {
-                let Some(reg) = root_regions.get(region_idx as usize) else {
+                let Some(reg) = root_regions.get(*region_idx as usize) else {
                     return Err(RuntimeSnapshotError::Malformed("post region_idx OOB"));
                 };
                 if reg.sealed_write {
@@ -2095,7 +2465,7 @@ fn validate_cut_refs(
                         "region post on sealed region",
                     ));
                 }
-                let end = u64::from(off)
+                let end = u64::from(*off)
                     .checked_add(8)
                     .ok_or(RuntimeSnapshotError::Malformed("post offset overflow"))?;
                 if end > reg.bytes.len() as u64 {
@@ -2104,11 +2474,50 @@ fn validate_cut_refs(
             }
             DurableHandleKind::Budget { budget_id } => {
                 if root_budgets.is_empty() {
-                    if budget_id != 0 {
+                    if *budget_id != 0 {
                         return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
                     }
-                } else if (budget_id as usize) >= root_budgets.len() {
+                } else if (*budget_id as usize) >= root_budgets.len() {
                     return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
+                }
+            }
+            DurableHandleKind::ExternalOffer { .. } => {
+                if h.name.as_deref().is_none_or(str::is_empty) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "unnamed external offer handle",
+                    ));
+                }
+            }
+            DurableHandleKind::LiveOffer {
+                target_domain_idx,
+                inline_self,
+                ..
+            } => {
+                if *target_domain_idx >= cut_domain_count {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "live offer target_domain_idx OOB",
+                    ));
+                }
+                if *inline_self && self_domain_idx != Some(*target_domain_idx) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "inline_self live offer targets different domain",
+                    ));
+                }
+            }
+            DurableHandleKind::AnimatedOffer {
+                provider_idx,
+                export_idx,
+                policy,
+            } => {
+                let Some(prov) = root_animated.get(*provider_idx as usize) else {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "animated offer provider_idx OOB",
+                    ));
+                };
+                if prov.export_idx != *export_idx || prov.policy != *policy {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "animated offer metadata mismatch",
+                    ));
                 }
             }
             _ => {}
@@ -2124,11 +2533,25 @@ fn validate_cut_refs(
             ));
         }
         if let Some(ref child_art) = ch.artifact {
-            validate_cut_refs(child_art, root_regions, root_budgets)?;
+            validate_cut_refs(
+                child_art,
+                root_regions,
+                root_budgets,
+                root_animated,
+                cut_domain_count,
+                domain_cursor.as_deref_mut(),
+            )?;
         }
     }
     for tw in &art.twins {
-        validate_cut_refs(&tw.artifact, root_regions, root_budgets)?;
+        validate_cut_refs(
+            &tw.artifact,
+            root_regions,
+            root_budgets,
+            root_animated,
+            cut_domain_count,
+            domain_cursor.as_deref_mut(),
+        )?;
     }
     Ok(())
 }
@@ -2395,7 +2818,7 @@ pub fn materialize_artifact_chain(
         prev_depth = db.chain_depth;
     }
 
-    validate_cut_refs(&acc, &acc.regions, &acc.budgets)?;
+    validate_root_artifact(&acc)?;
     Ok(acc)
 }
 
@@ -2591,6 +3014,7 @@ fn encode_with_pages(
         host_caps: template.host_caps.clone(),
         context_frames: template.context_frames.clone(),
         delta_base,
+        animated_providers: template.animated_providers.clone(),
     };
     encode_runtime_artifact(&art)
 }
@@ -3075,6 +3499,7 @@ mod tests {
                 ]
             },
             delta_base: None,
+            animated_providers: vec![],
         };
 
         let bytes = encode_runtime_artifact(&art);

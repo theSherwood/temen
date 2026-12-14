@@ -736,6 +736,20 @@ impl ParallelRun {
         }
     }
 
+    /// Mint a [`crate::LiveOfferHandle`] referencing this running domain's
+    /// `impl_exports[export_idx]` so another domain (or thawed cut) can invoke it via
+    /// [`crate::GrantKind::LiveOffer`] (`#3373`).
+    pub fn live_offer(&self, export_idx: u32) -> Result<crate::LiveOfferHandle, Trap> {
+        let eng = self.root_world.engine();
+        if (export_idx as usize) >= eng.impl_exports().len() {
+            return Err(Trap::CapFault);
+        }
+        Ok(crate::LiveOfferHandle {
+            target: Arc::clone(&self.root_world),
+            export_idx,
+        })
+    }
+
     /// §22 dispatch table `table_log2` of the root domain (`0` if no `Jit` grant reserved slots).
     pub fn jit_table_log2(&self) -> u8 {
         self.root_world

@@ -7,24 +7,65 @@
 //! `FORMAT_VERSION = 61` artifact — including cross-engine freeze-on-Bytecode → thaw-on-Cranelift
 //! and vice versa.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use temen_encode::{digest256, encode_module};
 use temen_ir::Module;
-use temen_kernel::{BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, SharedBacking};
+use temen_kernel::{
+    BudgetId, BudgetSnapshot, BudgetTree, DomainId, GuestMem, Limits, SharedBacking,
+};
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesSnap,
-    DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap, PageSnap, RegionSnap,
-    RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap, TwinSnap,
+    decode_runtime_artifact, encode_runtime_artifact, AnimatedProviderSnap, BudgetNodeSnap,
+    ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap,
+    PageSnap, RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap,
+    TwinSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
 };
 use temen_snapshot::PAGE;
 
 use crate::driver::{run_thawed_entry, DomainWorld, RunOutput};
 use crate::page_image::PageImage;
-use crate::powerbox::CapKind;
+use crate::powerbox::{AnimatedProvider, CapKind, OfferPolicy, PendingLiveCall};
 use crate::region::RuntimeSharedRegion;
 use crate::{Engine, RunConfig};
+
+#[inline]
+pub(crate) fn offer_policy_to_u8(p: OfferPolicy) -> u8 {
+    match p {
+        OfferPolicy::Single => OFFER_POLICY_SINGLE,
+        OfferPolicy::Threaded => OFFER_POLICY_THREADED,
+    }
+}
+
+#[inline]
+pub(crate) fn offer_policy_from_u8(b: u8) -> Result<OfferPolicy, RuntimeSnapshotError> {
+    match b {
+        OFFER_POLICY_SINGLE => Ok(OfferPolicy::Single),
+        OFFER_POLICY_THREADED => Ok(OfferPolicy::Threaded),
+        _ => Err(RuntimeSnapshotError::Malformed("bad animated offer policy")),
+    }
+}
+
+/// Globally unique domain identity across distinct `Runtime` instances (`#3373`): two separate
+/// `Runtime`s both allocate `DomainId(0)` for their roots, so `(runtime_ptr, domain_id)` prevents
+/// an external `LiveOffer` targeting another runtime's root from colliding with `Cut` index 0.
+pub(crate) type WorldKey = (usize, DomainId);
+
+#[inline]
+pub(crate) fn world_key(w: &DomainWorld) -> WorldKey {
+    (Arc::as_ptr(&w.runtime) as usize, w.domain.id)
+}
+
+/// Deterministic cut-wide index map produced by [`validate_durable_cut_with_internal_powerboxes`]
+/// and consumed by [`capture_domain_artifact`] (`#3373`).
+pub(crate) struct CutPlan {
+    /// Deterministic DFS pre-order domain index within `Cut` (root = `0`).
+    pub domain_indices: HashMap<WorldKey, u32>,
+    /// Exclusive cut-internal `AnimatedProvider`s in deterministic first-encounter order.
+    pub animated_providers: Vec<Arc<AnimatedProvider>>,
+    /// Map from `Arc::as_ptr(&ap) as usize` to index in `animated_providers`.
+    pub animated_indices: HashMap<usize, u32>,
+}
 
 /// Canonical 32-byte digest of a verified [`Module`], bound into durable snapshot artifacts so
 /// thaw fails closed on any module mismatch.
@@ -133,37 +174,128 @@ pub fn restore_budget_tree(
 }
 
 /// Validate R4 cut-closure and durability preconditions before encoding a durable snapshot:
-/// - refuses if any domain in the cut holds a live non-durable `cap_id::BLOCKING` handle;
+/// - refuses non-durable handles (`ModuleLoader`, `Attester`, un-attested `Code`, `HostObj`,
+///   unnamed external offers, live `svc_notify`);
+/// - refuses un-drained external or in-flight cut-internal offer RPCs;
 /// - refuses if any `SharedRegion` in the cut has `outside_writers()` (`OutsideWriters`);
-/// - refuses if any `SharedRegion` in the cut has an external `Arc` holder outside the cut
-///   (`HolderOutsideCut`, Invariant 14 R4).
+/// - refuses if any `SharedRegion` or `Pipe` in the cut has an external `Arc` holder outside the
+///   cut (`HolderOutsideCut`, Invariant 14 R4).
 pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotError> {
-    validate_durable_cut_with_internal_powerboxes(world, &[])
+    let _ = validate_durable_cut_with_internal_powerboxes(world, &[])?;
+    Ok(())
 }
 
 /// Like [`validate_durable_cut`], additionally crediting read-only internal [`Powerbox`] copies
 /// (such as [`crate::debug::RuntimeDebugSession`]'s internal checkpoint ladder) that hold cloned
-/// `Arc` references to cut-local `SharedRegion`/`PipeEnd` handles without exposing them outside
-/// the session.
+/// `Arc` references to cut-local `SharedRegion`/`PipeEnd`/`AnimatedProvider` handles without
+/// exposing them outside the session, and returning the deterministic [`CutPlan`].
 pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     world: &DomainWorld,
     extra_pbs: &[&crate::powerbox::Powerbox],
-) -> Result<(), RuntimeSnapshotError> {
+) -> Result<CutPlan, RuntimeSnapshotError> {
+    // Pass 1: enumerate the exact DFS pre-order of live domains in `Cut` (root = 0), matching
+    // `DomainWorld::capture_world_artifact_with_frames` 1-to-1.
+    let mut domain_indices: HashMap<WorldKey, u32> = HashMap::new();
+    let mut child_worlds: Vec<Arc<DomainWorld>> = Vec::new();
+    let mut visited: HashSet<WorldKey> = HashSet::new();
+
+    fn collect_dfs(
+        w: &DomainWorld,
+        visited: &mut HashSet<WorldKey>,
+        domain_indices: &mut HashMap<WorldKey, u32>,
+        out: &mut Vec<Arc<DomainWorld>>,
+    ) {
+        let idx = domain_indices.len() as u32;
+        domain_indices.insert(world_key(w), idx);
+        for ch in w.ordered_live_cut_children() {
+            if visited.insert(world_key(&ch)) {
+                out.push(Arc::clone(&ch));
+                collect_dfs(&ch, visited, domain_indices, out);
+            }
+        }
+    }
+
+    visited.insert(world_key(world));
+    collect_dfs(world, &mut visited, &mut domain_indices, &mut child_worlds);
+
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
     let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
-    let mut visited: std::collections::HashSet<temen_kernel::DomainId> =
-        std::collections::HashSet::new();
-    let mut stack: Vec<Arc<DomainWorld>> = Vec::new();
+    // Keyed by `Arc::as_ptr(ap) as usize`: `(ap, cut_ref_count, all_handles_named)`.
+    let mut animated_refs: HashMap<usize, (Arc<AnimatedProvider>, usize, bool)> = HashMap::new();
+    let mut animated_order: Vec<usize> = Vec::new();
 
     #[allow(clippy::type_complexity)]
-    let inspect_one = |w: &DomainWorld,
-                       regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
-                       pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
-                       children_out: &mut Vec<Arc<DomainWorld>>|
+    let inspect_world = |w: &DomainWorld,
+                         is_animated_inner: bool,
+                         regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
+                         pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
+                         anim_refs: &mut HashMap<usize, (Arc<AnimatedProvider>, usize, bool)>,
+                         anim_order: &mut Vec<usize>|
      -> Result<(), RuntimeSnapshotError> {
         if w.serve.has_notifier() {
             return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
         }
+        // Check for un-drained external or in-flight cut-internal offer RPCs.
+        {
+            let pending = w
+                .pending_live_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(plc) = pending.values().next() {
+                match plc {
+                    PendingLiveCall::AwaitingReply { target_world, .. } => {
+                        if domain_indices.contains_key(&world_key(target_world)) {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "in-flight cut-internal Offer call (tracked in #3374)",
+                            ));
+                        }
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "in-flight external Offer call did not drain",
+                        ));
+                    }
+                    PendingLiveCall::WaitingTwin { .. } => {
+                        return Err(RuntimeSnapshotError::NonDurable("in-flight fork twin reap"));
+                    }
+                }
+            }
+        }
+        {
+            let active = w
+                .active_serve_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let w_rt = Arc::as_ptr(&w.runtime) as usize;
+            for req in active.values() {
+                if !req.replied {
+                    if let Some(cid) = req.caller_domain {
+                        if domain_indices.contains_key(&(w_rt, cid)) {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "in-flight cut-internal Offer call (tracked in #3374)",
+                            ));
+                        }
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "in-flight external Offer call did not drain",
+                        ));
+                    }
+                }
+            }
+        }
+        if !w
+            .pending_animated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return Err(RuntimeSnapshotError::NonDurable(
+                "in-flight parked AnimatedOffer call",
+            ));
+        }
+        if w.serve.has_domain_pending_or_in_flight() {
+            return Err(RuntimeSnapshotError::NonDurable(
+                "in-flight Offer call in ServeQueue",
+            ));
+        }
+
         let pb = w.powerbox.lock_read();
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
@@ -181,10 +313,36 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                         "live un-attested Code handle",
                     ));
                 }
-                CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
-                    return Err(RuntimeSnapshotError::NonDurable(
-                        "live Offer/LiveImpl handle",
-                    ));
+                CapKind::PureOffer(_) => {
+                    if entry.label.as_deref().is_none_or(str::is_empty) {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "unnamed external Offer handle",
+                        ));
+                    }
+                }
+                CapKind::LiveOffer(lo) => {
+                    if !domain_indices.contains_key(&world_key(&lo.target))
+                        && entry.label.as_deref().is_none_or(str::is_empty)
+                    {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "unnamed external Offer handle",
+                        ));
+                    }
+                }
+                CapKind::AnimatedOffer(ap) => {
+                    if is_animated_inner {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "nested AnimatedOffer inside AnimatedProvider",
+                        ));
+                    }
+                    let ptr = Arc::as_ptr(ap) as usize;
+                    let named = entry.label.as_deref().is_some_and(|s| !s.is_empty());
+                    let rec = anim_refs.entry(ptr).or_insert_with(|| {
+                        anim_order.push(ptr);
+                        (Arc::clone(ap), 0, true)
+                    });
+                    rec.1 += 1;
+                    rec.2 &= named;
                 }
                 CapKind::Host { type_id, .. }
                     if temen_ir::is_non_builtin_iface(*type_id)
@@ -227,31 +385,30 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
         }
-        drop(pb);
-        for c in w.live_child_domains() {
-            children_out.push(c);
-        }
-        for (_, tw) in w
-            .fork_twins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            if tw.domain.terminal_exit().is_none() {
-                children_out.push(Arc::clone(tw));
-            }
-        }
         Ok(())
     };
 
-    visited.insert(world.domain.id);
-    inspect_one(world, &mut regions, &mut pipes, &mut stack)?;
-    while let Some(child) = stack.pop() {
-        if visited.insert(child.domain.id) {
-            inspect_one(&child, &mut regions, &mut pipes, &mut stack)?;
-        }
+    // Pass 2: inspect root + all live descendant domains in DFS pre-order.
+    inspect_world(
+        world,
+        false,
+        &mut regions,
+        &mut pipes,
+        &mut animated_refs,
+        &mut animated_order,
+    )?;
+    for ch in &child_worlds {
+        inspect_world(
+            ch,
+            false,
+            &mut regions,
+            &mut pipes,
+            &mut animated_refs,
+            &mut animated_order,
+        )?;
     }
 
+    // Pass 3: credit internal checkpoint Powerboxes (`RuntimeDebugSession`).
     for extra_pb in extra_pbs {
         for (_, entry) in extra_pb.caps.live() {
             match &entry.kind {
@@ -265,11 +422,55 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                         e.1 += 1;
                     }
                 }
+                CapKind::AnimatedOffer(ap) => {
+                    let ptr = Arc::as_ptr(ap) as usize;
+                    if let Some(e) = animated_refs.get_mut(&ptr) {
+                        e.1 += 1;
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    // Pass 4: classify AnimatedProviders as exclusive (Cut-Internal) vs shared (Cut-External).
+    let mut animated_providers = Vec::new();
+    let mut animated_indices = HashMap::new();
+    for ptr in animated_order {
+        let (ap, cut_refs, all_named) = &animated_refs[&ptr];
+        // `+ 1` accounts for our own temporary `Arc` stored inside `animated_refs`.
+        if Arc::strong_count(ap) <= *cut_refs + 1 {
+            // Exclusive to `Cut` — verify its inner idle `DomainWorld` is durable & cut-closed.
+            if ap.busy.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight AnimatedOffer call",
+                ));
+            }
+            if !ap.world.ordered_live_cut_children().is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "AnimatedProvider owns live child domains",
+                ));
+            }
+            inspect_world(
+                &ap.world,
+                true,
+                &mut regions,
+                &mut pipes,
+                &mut HashMap::new(),
+                &mut Vec::new(),
+            )?;
+            let idx = animated_providers.len() as u32;
+            animated_providers.push(Arc::clone(ap));
+            animated_indices.insert(ptr, idx);
+        } else if !*all_named {
+            // Shared outside `Cut` -> serialized as `ExternalOffer`, which requires a grant name.
+            return Err(RuntimeSnapshotError::NonDurable(
+                "unnamed external Offer handle",
+            ));
+        }
+    }
+
+    // Pass 5: verify SharedRegion and Pipe cut-closure.
     for (reg, cut_refs) in regions.values() {
         // `+ 1` accounts for our own temporary `Arc` stored inside `regions`.
         if Arc::strong_count(reg) > cut_refs + 1 {
@@ -286,7 +487,11 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             ));
         }
     }
-    Ok(())
+    Ok(CutPlan {
+        domain_indices,
+        animated_providers,
+        animated_indices,
+    })
 }
 
 /// Register all cut-internal [`RuntimeSharedRegion`]s referenced by `world` (either from prior
@@ -336,6 +541,7 @@ pub(crate) fn capture_domain_artifact(
     context_frames: Vec<ContextFramesSnap>,
     cut_regions: &mut Vec<RegionSnap>,
     region_id_to_idx: &mut BTreeMap<u64, u32>,
+    cut_plan: &CutPlan,
     is_root: bool,
 ) -> RuntimeArtifact {
     collect_world_regions(world, cut_regions, region_id_to_idx);
@@ -442,6 +648,38 @@ pub(crate) fn capture_domain_artifact(
                         digest: prog.digest(),
                     }
                 }
+                CapKind::PureOffer(po) => DurableHandleKind::ExternalOffer {
+                    ops: po.ops.clone(),
+                },
+                CapKind::LiveOffer(lo) => {
+                    if let Some(&target_domain_idx) =
+                        cut_plan.domain_indices.get(&world_key(&lo.target))
+                    {
+                        DurableHandleKind::LiveOffer {
+                            target_domain_idx,
+                            export_idx: lo.export_idx,
+                            inline_self: lo.inline_self,
+                        }
+                    } else {
+                        DurableHandleKind::ExternalOffer {
+                            ops: lo.ops.clone(),
+                        }
+                    }
+                }
+                CapKind::AnimatedOffer(ap) => {
+                    let ptr = Arc::as_ptr(ap) as usize;
+                    if let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) {
+                        DurableHandleKind::AnimatedOffer {
+                            provider_idx,
+                            export_idx: ap.export_idx,
+                            policy: offer_policy_to_u8(ap.policy),
+                        }
+                    } else {
+                        DurableHandleKind::ExternalOffer {
+                            ops: ap.ops.clone(),
+                        }
+                    }
+                }
                 _ => continue,
             };
             out.push(DurableHandleSnap {
@@ -488,13 +726,55 @@ pub(crate) fn capture_domain_artifact(
         Vec::new()
     };
     host_caps.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let root_digest = world
+        .module_digest
+        .or_else(|| world.image().engine.source_module().map(module_digest))
+        .unwrap_or([0u8; 32]);
+    let animated_providers = if is_root && !cut_plan.animated_providers.is_empty() {
+        let mut snaps = Vec::with_capacity(cut_plan.animated_providers.len());
+        for ap in &cut_plan.animated_providers {
+            let ap_art = capture_domain_artifact(
+                &ap.world,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                cut_regions,
+                region_id_to_idx,
+                cut_plan,
+                false,
+            );
+            let module_ir = if ap_art.module_digest != root_digest {
+                ap.world.image().engine.source_module().map(encode_module)
+            } else {
+                None
+            };
+            snaps.push(AnimatedProviderSnap {
+                export_idx: ap.export_idx,
+                policy: offer_policy_to_u8(ap.policy),
+                poisoned: ap.poisoned.load(std::sync::atomic::Ordering::Acquire),
+                artifact: Box::new(ap_art),
+                module_ir,
+            });
+        }
+        snaps
+    } else {
+        Vec::new()
+    };
+
+    // Clone `cut_regions` AFTER capturing `animated_providers` so any regions referenced by
+    // exclusive animated providers are included in the root `TAG_REGIONS` table!
     let regions = if is_root {
         cut_regions.clone()
     } else {
         Vec::new()
     };
     RuntimeArtifact {
-        module_digest: world.module_digest.unwrap_or([0u8; 32]),
+        module_digest: root_digest,
         reserved_log2,
         mapped_bytes,
         root_tls,
@@ -514,10 +794,11 @@ pub(crate) fn capture_domain_artifact(
         host_caps,
         context_frames,
         delta_base: None,
+        animated_providers,
     }
 }
 
-/// Encode a captured [`RuntimeArtifact`] into canonical `FORMAT_VERSION = 61` bytes.
+/// Encode a captured [`RuntimeArtifact`] into canonical `FORMAT_VERSION = 62` bytes.
 pub(crate) fn encode_captured(art: &RuntimeArtifact) -> Vec<u8> {
     encode_runtime_artifact(art)
 }
@@ -527,15 +808,16 @@ pub(crate) fn encode_captured(art: &RuntimeArtifact) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CutAccount {
     /// Minimum root `mem` usage: root window growth past declared size + live nested windows +
-    /// cut `SharedRegion` bytes + pipe capacities (`p.cap`) + live fibers (`FIBER_STACK` each).
+    /// animated provider windows + cut `SharedRegion` bytes + pipe capacities (`p.cap`) + live
+    /// fibers (`FIBER_STACK` each).
     pub min_root_mem: u64,
     /// Minimum root `tasks` usage: root task (1) + live threads + live nested domains & threads.
     pub min_root_tasks: u64,
 }
 
-/// Walk the entire snapshot cut (root + recursive detached children + fork twins) and sum every
-/// memory-bearing and task-bearing object that thaw will rebuild, without trusting `TAG_BUDGETS`
-/// `used_*` counters (`#3034`, `#3149`, `#3160`).
+/// Walk the entire snapshot cut (root + recursive detached children + fork twins + animated
+/// providers) and sum every memory-bearing and task-bearing object that thaw will rebuild, without
+/// trusting `TAG_BUDGETS` `used_*` counters (`#3034`, `#3149`, `#3160`, `#3373`).
 pub(crate) fn account_snapshot_cut(
     art: &RuntimeArtifact,
     root_declared_bytes: u64,
@@ -544,8 +826,9 @@ pub(crate) fn account_snapshot_cut(
         art: &RuntimeArtifact,
         depth: usize,
         root_declared_bytes: u64,
-        seen_regions: &mut std::collections::HashSet<u64>,
-        seen_pipes: &mut std::collections::HashSet<u64>,
+        count_domain_task: bool,
+        seen_regions: &mut HashSet<u64>,
+        seen_pipes: &mut HashSet<u64>,
         acc: &mut CutAccount,
     ) -> Result<(), RuntimeSnapshotError> {
         if depth > temen_snapshot::runtime::MAX_DETACHED_DEPTH {
@@ -567,7 +850,8 @@ pub(crate) fn account_snapshot_cut(
             };
 
         // Root's declared window is what the embedder chose to run (Invariant 3 `#3100`); its
-        // growth past declared size and every nested domain's full window are charged to `mem`.
+        // growth past declared size and every nested domain's / animated provider's full window
+        // are charged to `mem`.
         let win_charge = if depth == 0 {
             art.mapped_bytes.saturating_sub(root_declared_bytes)
         } else {
@@ -575,8 +859,11 @@ pub(crate) fn account_snapshot_cut(
         };
         add_mem(acc, win_charge)?;
 
-        // Every domain in the cut carries 1 main task plus 1 per live (uncompleted) thread.
-        add_tasks(acc, 1)?;
+        // Every active domain in the cut carries 1 main task plus 1 per live (uncompleted) thread;
+        // idle `AnimatedProvider`s carry 0 active tasks.
+        if count_domain_task {
+            add_tasks(acc, 1)?;
+        }
         let live_threads = art.threads.iter().filter(|t| t.completed.is_none()).count() as u64;
         add_tasks(acc, live_threads)?;
 
@@ -610,6 +897,7 @@ pub(crate) fn account_snapshot_cut(
                     child_art,
                     depth + 1,
                     root_declared_bytes,
+                    true,
                     seen_regions,
                     seen_pipes,
                     acc,
@@ -621,6 +909,18 @@ pub(crate) fn account_snapshot_cut(
                 &tw.artifact,
                 depth + 1,
                 root_declared_bytes,
+                true,
+                seen_regions,
+                seen_pipes,
+                acc,
+            )?;
+        }
+        for ap in &art.animated_providers {
+            walk(
+                &ap.artifact,
+                depth + 1,
+                root_declared_bytes,
+                false,
                 seen_regions,
                 seen_pipes,
                 acc,
@@ -633,12 +933,13 @@ pub(crate) fn account_snapshot_cut(
         min_root_mem: 0,
         min_root_tasks: 0,
     };
-    let mut seen_regions = std::collections::HashSet::new();
-    let mut seen_pipes = std::collections::HashSet::new();
+    let mut seen_regions = HashSet::new();
+    let mut seen_pipes = HashSet::new();
     walk(
         art,
         0,
         root_declared_bytes,
+        true,
         &mut seen_regions,
         &mut seen_pipes,
         &mut acc,

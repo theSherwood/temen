@@ -106,6 +106,10 @@ pub struct SvcRequest {
     /// Used by `self.reap` (`FORK.md §8.6`) to scope child reaping strictly to the caller's own
     /// forked twins.
     pub caller_domain: Option<DomainId>,
+    /// Optional caller [`WaitIndex`] when the caller lives in a different `Runtime` from the
+    /// server (e.g., an external `LiveOffer` granted across runtimes or thawed domains, `#3373`).
+    /// `None` on the same-runtime hot path.
+    pub reply_waits: Option<Arc<WaitIndex>>,
 }
 
 /// Optional doorbell signalled (strictly outside [`ServeQueue`]'s mutex) whenever a request is
@@ -118,6 +122,8 @@ struct InFlight {
     call_id: CallId,
     reply_waitable: WaitableId,
     reply: Arc<SvcReplySlot>,
+    caller_domain: Option<DomainId>,
+    reply_waits: Option<Arc<WaitIndex>>,
 }
 
 struct ServeQueueInner {
@@ -477,6 +483,17 @@ impl ServeQueue {
         lock_unpoisoned(&self.inner).closed
     }
 
+    /// True if any domain-to-domain live-offer request (`caller_domain.is_some()`) is currently
+    /// queued or in-flight on this serve queue, or an inline direct handoff is active.
+    /// Host-injected `InitialSvcRequest`s (`caller_domain: None`) are snapshotted via
+    /// `TAG_SERVE_HANDLERS` and do not block durability.
+    pub fn has_domain_pending_or_in_flight(&self) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        g.handoff_active
+            || g.queue.iter().any(|r| r.caller_domain.is_some())
+            || g.in_flight.iter().any(|f| f.caller_domain.is_some())
+    }
+
     /// Enqueue a cross-domain live-offer call and wake one `svc.wait` waiter.
     ///
     /// Returns `Err(temen_ir::errno::EPIPE)` if the server domain is already closed, or
@@ -489,7 +506,16 @@ impl ServeQueue {
         args: Vec<i64>,
         reply_waitable: WaitableId,
     ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
-        self.enqueue_inner(waits, None, export_idx, op, args, reply_waitable, None)
+        self.enqueue_inner(
+            waits,
+            None,
+            export_idx,
+            op,
+            args,
+            reply_waitable,
+            None,
+            None,
+        )
     }
 
     /// Like [`Self::enqueue`], tagging the request with the calling [`DomainId`] so `self.reap`
@@ -511,6 +537,33 @@ impl ServeQueue {
             args,
             reply_waitable,
             None,
+            None,
+        )
+    }
+
+    /// Like [`Self::enqueue_from_domain`], allowing the caller to live on a different [`WaitIndex`]
+    /// (`reply_waits = Some(...)`) than the server's `waits` (cross-runtime external `LiveOffer`,
+    /// `#3373`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_from_domain_with_waits(
+        &self,
+        server_waits: &WaitIndex,
+        reply_waits: Option<Arc<WaitIndex>>,
+        caller_domain: DomainId,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+    ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
+        self.enqueue_inner(
+            server_waits,
+            Some(caller_domain),
+            export_idx,
+            op,
+            args,
+            reply_waitable,
+            None,
+            reply_waits,
         )
     }
 
@@ -533,6 +586,7 @@ impl ServeQueue {
             args,
             reply_waitable,
             page_sink_id,
+            None,
         )
     }
 
@@ -546,6 +600,7 @@ impl ServeQueue {
         args: Vec<i64>,
         reply_waitable: WaitableId,
         page_sink_id: Option<u64>,
+        reply_waits: Option<Arc<WaitIndex>>,
     ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
         let (call_id, reply, notifier) = {
             let mut g = lock_unpoisoned(&self.inner);
@@ -567,6 +622,7 @@ impl ServeQueue {
                 reply: Arc::clone(&reply),
                 page_sink_id,
                 caller_domain,
+                reply_waits,
             });
             (call_id, reply, g.notifier.clone())
         };
@@ -588,6 +644,8 @@ impl ServeQueue {
                 call_id: req.call_id,
                 reply_waitable: req.reply_waitable,
                 reply: Arc::clone(&req.reply),
+                caller_domain: req.caller_domain,
+                reply_waits: req.reply_waits.clone(),
             });
             return Ok(Some(req));
         }
@@ -612,7 +670,10 @@ impl ServeQueue {
             SvcReply::Err(_) | SvcReply::Trapped(_) => WakeReason::Revoked,
         };
         req.reply.set(reply);
-        waits.notify_all(WaitKey::Object(req.reply_waitable), reason);
+        req.reply_waits
+            .as_deref()
+            .unwrap_or(waits)
+            .notify_all(WaitKey::Object(req.reply_waitable), reason);
     }
 
     /// Close this serve queue on server domain termination (Invariant 6: death-is-revocation).
@@ -633,11 +694,18 @@ impl ServeQueue {
         };
         for req in queued {
             req.reply.set(SvcReply::Err(temen_ir::errno::EBADF));
-            waits.notify_all(WaitKey::Object(req.reply_waitable), WakeReason::Revoked);
+            req.reply_waits
+                .as_deref()
+                .unwrap_or(waits)
+                .notify_all(WaitKey::Object(req.reply_waitable), WakeReason::Revoked);
         }
         for flight in in_flight {
             flight.reply.set(SvcReply::Err(temen_ir::errno::EBADF));
-            waits.notify_all(WaitKey::Object(flight.reply_waitable), WakeReason::Revoked);
+            flight
+                .reply_waits
+                .as_deref()
+                .unwrap_or(waits)
+                .notify_all(WaitKey::Object(flight.reply_waitable), WakeReason::Revoked);
         }
         waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Revoked);
         if let Some(n) = notifier {

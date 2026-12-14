@@ -26,7 +26,9 @@
 /// modules thaw faithfully (`#3098`).
 /// v61 (`#3319`): retire in-window `ShadowArena`, `root_sp`, and per-context `durable_slot` / `sp`;
 /// all live execution contexts carry canonical host-captured IR frames in `TAG_FRAMES`.
-pub const FORMAT_VERSION: u16 = 61;
+/// v62 (`#3373`): add durable offer handles (`ExternalOffer` with structural op signatures,
+/// cut-internal `LiveOffer`, cut-internal `AnimatedOffer`) and `TAG_ANIMATED_PROVIDERS = 13`.
+pub const FORMAT_VERSION: u16 = 62;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;
