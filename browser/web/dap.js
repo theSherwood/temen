@@ -75,7 +75,7 @@ export function createDapClient(ex, memory) {
   const dec = new TextDecoder();
   ex.temen_dap_reset();
 
-  const stage = async ({ module = null, artifact = null, fsName = null, fsData = null }) => {
+  const stage = ({ module = null, artifact = null, fsName = null, fsData = null }) => {
     if (module && module.length) {
       const p = ex.temen_alloc(module.length);
       new Uint8Array(memory.buffer).set(module, p);
@@ -126,13 +126,13 @@ export function createDapClient(ex, memory) {
     return { msgs, fb };
   };
 
-  const send = async (command, args = {}) => {
+  const send = (command, args = {}) => {
     const req = { seq: ++seq, type: 'request', command, arguments: args };
     const { msgs, fb } = pump(req);
     return { ...splitSingle(msgs), fb };
   };
 
-  const sendBatch = async (items) => {
+  const sendBatch = (items) => {
     const reqs = items.map(([command, args = {}]) => ({
       seq: ++seq,
       type: 'request',
@@ -152,7 +152,7 @@ export function createDapClient(ex, memory) {
     };
   };
 
-  const freezeArtifact = async (idle = false) => {
+  const freezeArtifact = (idle = false) => {
     const rc = ex.temen_dap_freeze_artifact(idle ? 1 : 0);
     if (rc !== 0) throw new Error('temen_dap_freeze_artifact failed');
     const rp = ex.temen_dap_response_ptr();
