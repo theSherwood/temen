@@ -408,6 +408,83 @@ self.onmessage = async (e) => {
       return;
     }
 
+    // ---- worker-hosted DAP server (#3363, #2341, #3344) -----------------------------------------
+    if (msg.type === 'dapReset') {
+      ex.temen_dap_reset();
+      self.postMessage({ type: 'reply', id: msg.id, ok: true });
+      return;
+    }
+    if (msg.type === 'dapStage') {
+      let rc = 0;
+      if (msg.module && msg.module.length) {
+        const p = Number(ex.temen_alloc(msg.module.length));
+        u8().set(msg.module, p);
+        rc = Number(ex.temen_dap_stage_module(p, msg.module.length));
+        ex.temen_dealloc(p, msg.module.length);
+      }
+      if (rc === 0 && msg.artifact && msg.artifact.length) {
+        const p = Number(ex.temen_alloc(msg.artifact.length));
+        u8().set(msg.artifact, p);
+        rc = Number(ex.temen_dap_stage_artifact(p, msg.artifact.length));
+        ex.temen_dealloc(p, msg.artifact.length);
+      }
+      if (rc === 0 && msg.fsName && msg.fsData) {
+        const nb = new TextEncoder().encode(msg.fsName);
+        const np = Number(ex.temen_alloc(nb.length));
+        const dp = msg.fsData.length ? Number(ex.temen_alloc(msg.fsData.length)) : 0;
+        const view = u8();
+        view.set(nb, np);
+        if (dp) view.set(msg.fsData, dp);
+        rc = Number(ex.temen_dap_stage_fs_base(np, nb.length, dp, msg.fsData.length));
+        ex.temen_dealloc(np, nb.length);
+        if (dp) ex.temen_dealloc(dp, msg.fsData.length);
+      }
+      self.postMessage({ type: 'reply', id: msg.id, ok: rc === 0, rc });
+      return;
+    }
+    if (msg.type === 'dapRequest') {
+      const enc = new TextEncoder();
+      const dec = new TextDecoder();
+      const bytes = enc.encode(typeof msg.payload === 'string' ? msg.payload : JSON.stringify(msg.payload));
+      const p = Number(ex.temen_alloc(bytes.length));
+      u8().set(bytes, p);
+      const rc = Number(ex.temen_dap_request(p, bytes.length));
+      ex.temen_dealloc(p, bytes.length);
+      if (rc !== 0) {
+        self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'DAP request rejected (bad JSON)' });
+        return;
+      }
+      const rp = Number(ex.temen_dap_response_ptr());
+      const rl = Number(ex.temen_dap_response_len());
+      const text = rl ? dec.decode(u8().slice(rp, rp + rl)) : '[]';
+      const msgs = JSON.parse(text);
+      const fw = Number(ex.temen_framebuffer_width());
+      const fh = Number(ex.temen_framebuffer_height());
+      let fb = null;
+      if (fw && fh) {
+        const fp = Number(ex.temen_framebuffer_ptr());
+        const fl = Number(ex.temen_framebuffer_len());
+        if (fp && fl) fb = { w: fw, h: fh, rgba: u8().slice(fp, fp + fl) };
+      }
+      self.postMessage(
+        { type: 'reply', id: msg.id, ok: true, msgs, fb },
+        fb ? [fb.rgba.buffer] : [],
+      );
+      return;
+    }
+    if (msg.type === 'dapFreeze') {
+      const rc = Number(ex.temen_dap_freeze_artifact(msg.idle ? 1 : 0));
+      if (rc !== 0) {
+        self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'temen_dap_freeze_artifact failed' });
+        return;
+      }
+      const rp = Number(ex.temen_dap_response_ptr());
+      const rl = Number(ex.temen_dap_response_len());
+      const bytes = rl ? u8().slice(rp, rp + rl) : new Uint8Array(0);
+      self.postMessage({ type: 'reply', id: msg.id, ok: true, bytes }, [bytes.buffer]);
+      return;
+    }
+
     if (msg.type === 'stats') {
       self.postMessage({
         type: 'reply', id: msg.id, ok: true,

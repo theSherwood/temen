@@ -322,6 +322,7 @@ name = "temen-dap"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
+ "temen-encode",
  "temen-fs",
  "temen-ir",
  "temen-kernel",

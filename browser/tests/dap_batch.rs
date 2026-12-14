@@ -135,4 +135,173 @@ fn array_pump_batches_requests_in_one_crossing() {
         .and_then(|f| f.as_array())
         .expect("stackTrace body");
     assert!(!frames.is_empty(), "a paused frame in the batched read");
+
+    // Phase 2 (#3363): Coarse Boundary Timeline ↔ Fine DAP Debugger round-trip on the real
+    // stripped `bounce.temen` reactor through the browser FFI (`temen_onramp_freeze` →
+    // `temen_dap_stage_module` + `temen_dap_stage_artifact` → `attach` to `tick` → IR disassembly
+    // + step + stepBack → `temen_dap_freeze_artifact(1)` → `temen_onramp_thaw` → live tick +
+    // framebuffer).
+    let bounce_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/assets/bounce.temen");
+    let bounce = std::fs::read(&bounce_path).expect("read bounce.temen");
+
+    // 1) Boot bounce reactor, run 3 frames, freeze canonical v61 artifact.
+    assert_eq!(
+        temen_browser::temen_onramp_open(bounce.as_ptr(), bounce.len()),
+        0,
+        "bounce reactor open"
+    );
+    let run_one_frame = || {
+        assert_eq!(
+            temen_browser::temen_onramp_frame_begin(0, 0),
+            0,
+            "frame_begin ok"
+        );
+        loop {
+            let step = temen_browser::temen_coop_run();
+            if step == 0 {
+                break;
+            }
+            assert!(step >= 0, "coop_run step failed: {step}");
+        }
+        assert_eq!(
+            temen_browser::temen_status(),
+            temen_browser::STATUS_OK,
+            "frame status ok"
+        );
+    };
+    for _ in 0..3 {
+        run_one_frame();
+    }
+    assert!(
+        temen_browser::temen_framebuffer_len() > 0,
+        "bounce produced a framebuffer"
+    );
+    let frozen_len = temen_browser::temen_onramp_freeze(bounce.as_ptr(), bounce.len());
+    assert!(frozen_len > 0, "bounce freeze succeeded");
+    let frozen_artifact = unsafe {
+        std::slice::from_raw_parts(temen_browser::temen_onramp_artifact_ptr(), frozen_len).to_vec()
+    };
+    temen_browser::temen_onramp_close();
+
+    // 2) Stage binary module + frozen v61 artifact into browser DAP and attach to `tick`.
+    temen_dap_reset();
+    assert_eq!(
+        temen_browser::temen_dap_stage_module(bounce.as_ptr(), bounce.len()),
+        0
+    );
+    assert_eq!(
+        temen_browser::temen_dap_stage_artifact(frozen_artifact.as_ptr(), frozen_artifact.len()),
+        0
+    );
+    let attach_batch = Json::Arr(vec![
+        req(10, "initialize", Json::obj(vec![])),
+        req(
+            11,
+            "attach",
+            Json::obj(vec![
+                ("engine", Json::s("bytecode")),
+                ("powerbox", Json::s("onramp")),
+                ("functionName", Json::s("tick")),
+                ("reactorEntrySp", Json::Bool(true)),
+                ("stopOnEntry", Json::Bool(true)),
+            ]),
+        ),
+        req(12, "configurationDone", Json::obj(vec![])),
+        req(13, "stackTrace", Json::obj(vec![("threadId", Json::i(1))])),
+    ]);
+    let attach_out = pump(&attach_batch);
+    let attach_resp = responses(&attach_out);
+    assert_eq!(attach_resp.len(), 4);
+    for (r, cmd) in
+        attach_resp
+            .iter()
+            .zip(["initialize", "attach", "configurationDone", "stackTrace"])
+    {
+        assert_eq!(
+            r.get("success"),
+            Some(&Json::Bool(true)),
+            "reactor DAP {cmd} succeeded: {r}"
+        );
+    }
+
+    // 3) Verify automatic on-demand IR disassembly (`sourceReference > 0`) on stripped bounce.temen.
+    let rframes = attach_resp[3]
+        .get("body")
+        .and_then(|b| b.get("stackFrames"))
+        .and_then(|f| f.as_array())
+        .expect("reactor stackFrames");
+    assert!(!rframes.is_empty(), "paused at tick entry");
+    let sref = rframes[0]
+        .get("source")
+        .and_then(|s| s.get("sourceReference"))
+        .and_then(|n| n.as_i64())
+        .expect("virtual IR disassembly sourceReference");
+    assert!(sref > 0, "stripped reactor exposes virtual IR disassembly");
+    let src_out = pump(&req(
+        14,
+        "source",
+        Json::obj(vec![("sourceReference", Json::i(sref))]),
+    ));
+    let disasm = responses(&src_out)[0]
+        .get("body")
+        .and_then(|b| b.get("content"))
+        .and_then(|s| s.as_str())
+        .expect("IR disassembly content");
+    assert!(
+        disasm.contains("func ") && disasm.contains("block "),
+        "disassembly contains Temen IR text"
+    );
+
+    // 4) Step forward twice, then stepBack once (proving deterministic rewind on thawed artifact).
+    let step_out = pump(&Json::Arr(vec![
+        req(15, "stepIn", Json::obj(vec![])),
+        req(16, "stepIn", Json::obj(vec![])),
+        req(17, "stepBack", Json::obj(vec![])),
+    ]));
+    for r in responses(&step_out) {
+        assert_eq!(r.get("success"), Some(&Json::Bool(true)), "step ok: {r}");
+    }
+
+    // 5) Export idle v61 artifact (`idle = 1` finishes the in-flight `tick()` cleanly and exposes
+    //    its display framebuffer) and thaw right back into the fast OnrampReactor.
+    assert_eq!(
+        temen_browser::temen_dap_freeze_artifact(1),
+        0,
+        "idle freeze from DAP succeeded"
+    );
+    let exported_artifact = unsafe {
+        std::slice::from_raw_parts(
+            temen_browser::temen_dap_response_ptr(),
+            temen_browser::temen_dap_response_len(),
+        )
+        .to_vec()
+    };
+    assert!(!exported_artifact.is_empty(), "exported artifact non-empty");
+    assert!(
+        temen_browser::temen_framebuffer_len() > 0,
+        "completing tick in DAP published a framebuffer"
+    );
+
+    // 6) Thaw back into OnrampReactor and tick smoothly.
+    assert_eq!(
+        temen_browser::temen_onramp_thaw(
+            exported_artifact.as_ptr(),
+            exported_artifact.len(),
+            bounce.as_ptr(),
+            bounce.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+        ),
+        0,
+        "thaw exported DAP artifact back into OnrampReactor"
+    );
+    run_one_frame();
+    assert!(
+        temen_browser::temen_framebuffer_len() > 0,
+        "post-thaw reactor produced a framebuffer"
+    );
+    temen_browser::temen_onramp_close();
 }

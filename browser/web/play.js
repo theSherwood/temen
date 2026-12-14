@@ -13,7 +13,7 @@ import {
 } from './wasmjit-module.js';
 import { SnapshotClient } from './snapshot-client.js';
 import { NIM_PROGRAMS } from './nim-programs.js';
-import { createDapClient } from './dap.js';
+import { createDapClient, createWorkerDapClient } from './dap.js';
 import { initWebGPU, teardownWebGPU, webgpuAvailable } from './webgpu.js';
 import { createEditor, setVimAll, refreshAll } from './editor.js';
 import { formatPgOutput } from './pg-format.js';
@@ -4049,6 +4049,7 @@ function closeReactorCard() {
   activeReactorCard = null;
   if (!c) return;
   c.reactorBytes = null;
+  c.reactorFs = null;
   saveStateRender(c);
 }
 
@@ -4150,6 +4151,7 @@ async function runReactor(c, opts = {}) {
   // Hold the module (and its served file) beside the run: a save-state freezes against exactly the
   // module the guest was opened over, and this is where that is known.
   c.reactorBytes = bytes;
+  c.reactorFs = file;
   saveStateRender(c);
   let tier = reactorJit ? 'wasm-JIT' : 'interpreter';
   runStage(rec, `open:${tier}`, performance.now() - tOpen);
@@ -4548,29 +4550,42 @@ async function proveSelfhostParity(c) {
   }
 }
 
-// ---- the DAP debugger (DEBUGGING.md): breakpoints · stepping · variables, on the bytecode engine --
-// One debug session at a time. The panel drives the `temen-dap` server (bytecode backend) through the
-// `dap.js` client over the wasm FFI: launch the Temen text, run to a breakpoint, highlight the stopped
-// source line, and show the paused frame's named locals; Step/Continue advance it. This is the same
-// DAP an editor speaks — the playground is just another DAP frontend.
+// ---- the DAP debugger (DEBUGGING.md, #3363): worker-hosted, batched, Coarse ↔ Fine time-travel ---
+// One debug session at a time. Runs `temen-dap` inside a private-memory `card-worker.js` Worker
+// (falling back to main-thread `eng` if Workers are unavailable), using batched JSON arrays so long
+// `continue` / `reverseContinue` / `seek` never freeze the UI. Supports:
+//   - Source-level debugging (Temen text, chibicc `-g` C)
+//   - Stripped binary `.temen` module debugging with automatic on-demand Temen IR disassembly
+//   - Coarse Boundary Timeline ↔ Fine DAP Debugger bridge (`inspectReactorInDebugger` ↔ `debugResumeFast`)
 let dapClient = null; // the active DAP client while a session runs (else null)
 let dapCard = null; // the card the session belongs to
 let dapWatch = new Set(); // source-variable names armed as data breakpoints (watchpoints) this session
 let dapScopeRef = 0; // the paused frame's Locals `variablesReference` (what `dataBreakpointInfo` scopes to)
 let dapStopped = 1; // the DAP threadId that hit the current stop (stepping always drives this thread)
 let dapThread = 1; // the DAP threadId currently being inspected (select a thread to view its stack)
-let dapSource = 'source.temt'; // the DAP source path breakpoints target this session (the launched
-                              // program's `debug.file`; for chibicc the compiled IR's `/in.c`, not the C editor)
+let dapFrameIdx = 0; // selected stack frame index in the focused thread
+let dapSource = 'source.temt'; // editor breakpoint target path (debug.file or auto source.temt)
+let dapDisasmCache = new Map(); // sourceReference -> IR disassembly string
+let dapDisasmBps = new Map(); // sourceReference -> Set<1-based line>
+let dapResumeTier = null; // non-null ('wasm-JIT' | 'interpreter') when attached from a live reactor
+let dapOp = Promise.resolve(); // FIFO queue serializing async worker DAP operations
+
+function queueDapOp(fn) {
+  const p = dapOp.then(fn, fn);
+  dapOp = p.catch(() => {});
+  return p;
+}
+
+const escHtml = (s) => String(s)
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;');
 
 // The DAP source a breakpoint request targets — the program's own `debug.file 0 "…"` if it declares
 // one, else the name the engine's auto debug info uses (temen-text's AUTO_DEBUG_FILE = "source.temt"), so
 // breakpoints bind for a hand-written program with no explicit `debug` section. For chibicc this reads
 // the *compiled IR*'s `debug.file` (`/in.c`) — the C editor lines still map through chibicc's debug.loc.
-//
-// `prefer` names the file the editor actually shows, and wins when the IR declares it (#1392): a
-// *linked* program's merged file table starts with the **library's** files — the prebuilt libc's
-// `include/__pg_stdio_impl.h` is file 0 — so file 0 is no longer the user's source, and breakpoints
-// aimed at it would bind in the libc and never fire on a C line.
 function dapSourceName(src, prefer) {
   if (prefer && new RegExp(`debug\\.file\\s+\\d+\\s+"${prefer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(src)) {
     return prefer;
@@ -4579,44 +4594,139 @@ function dapSourceName(src, prefer) {
   return m ? m[1] : 'source.temt';
 }
 
-// Push the card's current breakpoint lines (editor 0-based → DAP 1-based) to the server, against the
-// session's source (`dapSource` — set at launch to the launched program's `debug.file`).
-function dapSyncBreakpoints(c) {
+// Push the card's current editor breakpoint lines (editor 0-based → DAP 1-based) to the server.
+async function dapSyncBreakpoints(c) {
+  if (!dapClient || dapCard !== c || !c.editor || !dapSource) return;
   const breakpoints = c.editor.breakpointLines().map((l) => ({ line: l + 1 }));
-  dapClient.send('setBreakpoints', {
+  await dapClient.send('setBreakpoints', {
     source: { path: dapSource },
     breakpoints,
   });
 }
 
-// Render the inspected thread's paused frame + its named locals into the card's Variables pane, and
-// highlight its source line (frame.line is 1-based; 0 ⇒ an unmapped op, so no highlight). For a
-// multithreaded (`thread.spawn`) guest a thread selector lists every live vCPU — clicking one focuses
-// its stack (`select_task`, via a per-thread `stackTrace`) without resuming; the thread that hit the
-// stop is marked ●, and stepping always drives *it*. Each memory-located variable gets a ● watch
-// toggle (a data breakpoint); a promoted SSA scalar has no window address, so its toggle is disabled.
-function dapShowStop(c) {
-  // Live threads (one per vCPU). A single-vCPU guest reports just thread 1, so the bar is hidden.
-  const threads = dapClient.send('threads', {}).response.body.threads;
-  if (!threads.some((t) => t.id === dapThread)) dapThread = dapStopped; // inspected thread went away
-  const frame = dapClient.send('stackTrace', { threadId: dapThread }).response.body.stackFrames[0];
-  if (!frame) return;
-  if (frame.line > 0) c.editor.setStopLine(frame.line - 1);
-  else c.editor.clearStopLine();
-  const scope = dapClient.send('scopes', { frameId: frame.id }).response.body.scopes[0];
+// Toggle a virtual IR disassembly breakpoint on `temen-ir://func/{N}` and push the updated set.
+function dapToggleDisasmBp(c, sref, path, line) {
+  if (!dapClient || dapCard !== c) return;
+  let set = dapDisasmBps.get(sref);
+  if (!set) { set = new Set(); dapDisasmBps.set(sref, set); }
+  if (set.has(line)) set.delete(line);
+  else set.add(line);
+  return queueDapOp(async () => {
+    if (!dapClient || dapCard !== c) return;
+    const bps = [...set].sort((a, b) => a - b).map((l) => ({ line: l }));
+    const r = await dapClient.send('setBreakpoints', {
+      source: { path, sourceReference: sref },
+      breakpoints: bps,
+    });
+    if (!dapClient || dapCard !== c) return;
+    const verified = new Set();
+    for (const bp of r.response?.body?.breakpoints || []) {
+      if (bp.verified && bp.line > 0) verified.add(bp.line);
+    }
+    dapDisasmBps.set(sref, verified);
+    await dapShowStop(c, dapFrameIdx);
+  });
+}
+
+// Render on-demand Temen IR disassembly into `.dbg-source` when stopped in a stripped binary module.
+async function dapRenderDisasm(c, frame) {
+  const el = c.el.dbgSource;
+  if (!el) return;
+  const sref = frame?.source?.sourceReference || 0;
+  if (!sref) {
+    el.innerHTML = '';
+    return;
+  }
+  let text = dapDisasmCache.get(sref);
+  if (text == null) {
+    const r = await dapClient.send('source', { sourceReference: sref });
+    if (!dapClient || dapCard !== c) return;
+    text = r.response?.body?.content || '';
+    dapDisasmCache.set(sref, text);
+  }
+  const path = frame.source.path || `temen-ir://func/${sref - 1}`;
+  const bps = dapDisasmBps.get(sref) || new Set();
+  const lines = text.replace(/\n$/, '').split('\n');
+  el.innerHTML = lines
+    .map((ln, idx) => {
+      const n = idx + 1;
+      const cur = n === frame.line ? ' cur' : '';
+      const bp = bps.has(n) ? ' bp' : '';
+      return `<div class="ir-line${cur}${bp}" data-sref="${sref}" data-path="${escHtml(path)}" data-line="${n}" title="Click to toggle IR breakpoint"><span class="ir-ln">${bps.has(n) ? '● ' : ''}${n}</span><span>${escHtml(ln)}</span></div>`;
+    })
+    .join('');
+  const curEl = el.querySelector('.ir-line.cur');
+  if (curEl) curEl.scrollIntoView({ block: 'nearest' });
+}
+
+// Render the inspected thread's paused frame, call stack, optional IR disassembly, and named locals
+// (or live SSA registers for stripped binaries) using batched worker DAP calls.
+async function dapShowStop(c, wantedFrameIdx = 0) {
+  if (!dapClient || dapCard !== c) return;
+  const thResp = await dapClient.send('threads', {});
+  if (!dapClient || dapCard !== c) return;
+  const threads = thResp.response?.body?.threads || [];
+  if (!threads.some((t) => t.id === dapThread)) dapThread = dapStopped;
+  const stResp = await dapClient.send('stackTrace', { threadId: dapThread, levels: 24 });
+  if (!dapClient || dapCard !== c) return;
+  const frames = stResp.response?.body?.stackFrames || [];
+  if (!frames.length) return;
+  dapFrameIdx = Math.max(0, Math.min(wantedFrameIdx, frames.length - 1));
+  const frame = frames[dapFrameIdx];
+
+  if (c.el.dbgStack) {
+    c.el.dbgStack.innerHTML = frames.length > 1
+      ? frames
+          .map((f, idx) => {
+            const sel = idx === dapFrameIdx ? ' sel' : '';
+            return `<button class="frm${sel}" data-frame="${idx}" title="Inspect frame ${escHtml(f.name)}">${escHtml(f.name)}:${f.line}</button>`;
+          })
+          .join('')
+      : '';
+  }
+
+  if (frame.source?.sourceReference > 0) {
+    if (c.editor) c.editor.clearStopLine();
+    await dapRenderDisasm(c, frame);
+    if (!dapClient || dapCard !== c) return;
+  } else {
+    if (c.el.dbgSource) c.el.dbgSource.innerHTML = '';
+    if (c.editor) {
+      if (frame.line > 0) c.editor.setStopLine(frame.line - 1);
+      else c.editor.clearStopLine();
+    }
+  }
+
+  const scResp = await dapClient.send('scopes', { frameId: frame.id });
+  if (!dapClient || dapCard !== c) return;
+  const scope = scResp.response?.body?.scopes?.[0];
+  if (!scope) {
+    c.el.dbgVars.innerHTML = `<div>${escHtml(frame.name)} · line ${frame.line}</div>`;
+    return;
+  }
   dapScopeRef = scope.variablesReference;
-  const vars = dapClient.send('variables', { variablesReference: dapScopeRef }).response.body.variables;
+  const varResp = await dapClient.send('variables', { variablesReference: dapScopeRef });
+  if (!dapClient || dapCard !== c) return;
+  const vars = varResp.response?.body?.variables || [];
+
+  // Query dataBreakpointInfo for every variable in ONE batched worker crossing instead of N.
+  let dataIds = [];
+  if (vars.length > 0) {
+    const batch = await dapClient.sendBatch(
+      vars.map((v) => ['dataBreakpointInfo', { variablesReference: dapScopeRef, name: v.name }]),
+    );
+    if (!dapClient || dapCard !== c) return;
+    dataIds = batch.responses.map((r) => r?.body?.dataId ?? null);
+  }
   const rows = vars
-    .map((v) => {
-      // A `null` dataId ⇒ no watchable window address here (an SSA-promoted scalar) → disabled toggle.
-      const dataId = dapClient.send('dataBreakpointInfo', { variablesReference: dapScopeRef, name: v.name })
-        .response.body.dataId;
+    .map((v, idx) => {
+      const dataId = dataIds[idx];
       const on = dapWatch.has(v.name);
       const cls = `wp${dataId == null ? ' off' : ''}${on ? ' on' : ''}`;
       const title = dataId == null ? 'no watchable address here'
         : (on ? 'Remove this data breakpoint' : 'Break when this value changes');
-      const toggle = `<button class="${cls}" data-watch="${v.name}"${dataId == null ? ' disabled' : ''} title="${title}">●</button>`;
-      return `<div>${toggle} <span class="bpname">${v.name}</span> = ${v.value}${v.type ? ` <em>${v.type}</em>` : ''}</div>`;
+      const toggle = `<button class="${cls}" data-watch="${escHtml(v.name)}"${dataId == null ? ' disabled' : ''} title="${title}">●</button>`;
+      return `<div>${toggle} <span class="bpname">${escHtml(v.name)}</span> = ${escHtml(v.value)}${v.type ? ` <em>${escHtml(v.type)}</em>` : ''}</div>`;
     })
     .join('');
   const bar = threads.length > 1
@@ -4624,61 +4734,81 @@ function dapShowStop(c) {
         .map((t) => {
           const sel = t.id === dapThread ? ' sel' : '';
           const mark = t.id === dapStopped ? ' ●' : '';
-          return `<button class="thr${sel}" data-thread="${t.id}" title="Inspect ${t.name} (● = stopped here)">${t.name}${mark}</button>`;
+          return `<button class="thr${sel}" data-thread="${t.id}" title="Inspect ${escHtml(t.name)} (● = stopped here)">${escHtml(t.name)}${mark}</button>`;
         })
         .join('')}</div>`
     : '';
-  c.el.dbgVars.innerHTML = `${bar}<div>${frame.name} · line ${frame.line}</div>${rows}`;
-  dapArmWatches(); // (re)arm the watched set against this stop's addresses
+  c.el.dbgVars.innerHTML = `${bar}<div>${escHtml(frame.name)} · line ${frame.line}</div>${rows}`;
+  await dapArmWatches();
 }
 
-// Focus a different thread's stack (multithreaded sessions) and re-render — no resume; stepping still
-// drives the stopped thread.
+// Focus a different thread's stack (multithreaded sessions) and re-render — no resume.
 function dapSelectThread(c, id) {
   if (dapCard !== c || !dapClient) return;
   dapThread = id;
-  dapShowStop(c);
-}
-
-// Arm the current watch set as DAP data breakpoints: mint a fresh `dataId` for each watched variable
-// (`dataBreakpointInfo`, scoped to the paused frame) and replace the server's set (`setDataBreakpoints`
-// takes the full list each call). A name that no longer resolves to an address is silently dropped.
-function dapArmWatches() {
-  if (!dapClient) return;
-  const breakpoints = [];
-  for (const name of dapWatch) {
-    const dataId = dapClient.send('dataBreakpointInfo', { variablesReference: dapScopeRef, name })
-      .response.body.dataId;
-    if (dataId != null) breakpoints.push({ dataId, accessType: 'write' });
+  // Reflect the selection immediately in the DOM before the worker round-trip completes.
+  for (const b of c.el.dbgVars.querySelectorAll('.dbg-threads .thr')) {
+    b.classList.toggle('sel', Number(b.dataset.thread) === id);
   }
-  dapClient.send('setDataBreakpoints', { breakpoints });
+  return queueDapOp(() => dapShowStop(c, 0));
 }
 
-// Toggle a data breakpoint on a source variable, then re-render (which re-arms + refreshes the ● state).
+// Arm the current watch set as DAP data breakpoints in one batch + one setDataBreakpoints.
+async function dapArmWatches() {
+  if (!dapClient) return;
+  const names = [...dapWatch];
+  const breakpoints = [];
+  if (names.length > 0) {
+    const batch = await dapClient.sendBatch(
+      names.map((name) => ['dataBreakpointInfo', { variablesReference: dapScopeRef, name }]),
+    );
+    if (!dapClient) return;
+    for (const r of batch.responses) {
+      const dataId = r?.body?.dataId;
+      if (dataId != null) breakpoints.push({ dataId, accessType: 'write' });
+    }
+  }
+  if (!dapClient) return;
+  await dapClient.send('setDataBreakpoints', { breakpoints });
+}
+
+// Toggle a data breakpoint on a source variable, then re-render.
 function dapToggleWatch(c, name) {
   if (dapCard !== c || !dapClient) return;
-  dapWatch.has(name) ? dapWatch.delete(name) : dapWatch.add(name);
-  dapShowStop(c);
+  const nowOn = !dapWatch.has(name);
+  if (nowOn) dapWatch.add(name);
+  else dapWatch.delete(name);
+  // Reflect the armed toggle immediately in the DOM; the queued worker op commits setDataBreakpoints
+  // strictly before any subsequent Continue/Step click runs.
+  for (const b of c.el.dbgVars.querySelectorAll('button[data-watch]')) {
+    if (b.dataset.watch === name) b.classList.toggle('on', nowOn);
+  }
+  return queueDapOp(() => dapShowStop(c, dapFrameIdx));
 }
 
-// Handle a resume reply: a `terminated` event ends the session; a `stopped` event pauses (show it).
-function dapHandle(c, reply) {
-  // A powerbox session (chibicc under the on-ramp I/O powerbox) streams the guest's captured stdout as
-  // `output` events. The event carries the *full* current output (it rewinds on a reverse step), so
-  // replace the pane with the latest one — the program's own output shows as you step / reverse.
+// Handle a resume reply: present any `display` framebuffer, update stdout, and pause or end.
+async function dapHandle(c, reply) {
+  if (!dapClient || dapCard !== c) return;
+  if (reply.fb && c.el.canvas) {
+    c.el.canvas.hidden = false;
+    presentFrameData(c, reply.fb.w, reply.fb.h, reply.fb.rgba);
+  }
   const output = reply.events.filter((e) => e.event === 'output').pop();
   if (output) c.el.stdout.textContent = output.body.output;
   if (reply.events.some((e) => e.event === 'terminated')) {
-    endDebug(c, 'program finished');
+    await endDebug(c, 'program finished');
     return;
   }
   const stopped = reply.events.find((e) => e.event === 'stopped');
   if (stopped) {
-    // Focus follows the thread that hit the stop (stepping drives it); the user can then select another.
     dapStopped = stopped.body.threadId || 1;
     dapThread = dapStopped;
-    dapShowStop(c);
-    const where = dapClient.send('threads', {}).response.body.threads.length > 1
+    await dapShowStop(c, 0);
+    if (!dapClient || dapCard !== c) return;
+    const th = await dapClient.send('threads', {});
+    if (!dapClient || dapCard !== c) return;
+    const nThreads = th.response?.body?.threads?.length || 1;
+    const where = nThreads > 1
       ? `paused (${stopped.body.reason}) in thread-${dapStopped - 1} — Step / Continue, Stop to end`
       : `paused (${stopped.body.reason}) — Step / Continue, Stop to end`;
     setState(c, 'running', where);
@@ -4688,14 +4818,8 @@ function dapHandle(c, reply) {
 // Fetch chibicc and compile the card's current C source to TEMEN-IR text with `-g` (the debug waist:
 // source lines + variable names), for a source-level debug session. Returns `{ ir, status, stderr }`;
 // the caller reports a failed compile. Mirrors `runChibicc`'s pass 1, always debug-on.
-//
-// Separate compilation reaches the debugger too (#1392): compile the user's C as a program unit and hand
-// back the **linked** program's IR text (`temen_link_text_libs`) — the linker merges the units' debug
-// info, so breakpoints on C lines and C locals still bind, and a step *into* `printf` lands in the libc's
-// own file.
 async function chibiccCompileIR(c) {
   const compiler = await fetchModule(c.ex.url, onFetchProgress(c, baseName(c.ex.url)));
-  // The card's own program: a `//// child:` program below it compiles on its own (#2219).
   const srcBytes = new TextEncoder().encode(splitChildren(c.editor.getValue()).parent);
   if (srcBytes.length === 0) return { ir: '', status: -1, stderr: 'empty source' };
   let units;
@@ -4725,17 +4849,79 @@ async function chibiccCompileIR(c) {
   return { ir, status, stderr };
 }
 
-// Start a debug session on the bytecode engine. For an TEMEN-text card the editor content *is* the
-// program. For the chibicc C card, compile the C with `-g` first and debug the emitted IR at **C source
-// level**: breakpoints on C lines + C locals by name bind through chibicc's `debug.loc`/`debug.var`,
-// while the editor keeps showing C. (The DAP backend runs deny-all, so a program that calls a host
-// capability — e.g. `printf` → `write` — CapFaults; compute-only programs debug cleanly.)
-async function startDebug(c) {
-  if (broken) return;
+// Coarse Boundary Timeline → Fine DAP Debugger bridge (#3363): freeze the live/scrubbed reactor
+// into a canonical `v61` artifact and live-attach `temen-dap` to `tick` with automatic Temen IR
+// disassembly and full `display`/`keyboard`/`mouse`/`fs` overlay support.
+async function inspectReactorInDebugger(c) {
+  if (broken || c !== activeReactorCard || !c.reactorBytes) return;
+  scrubPause();
+  const modBytes = c.reactorBytes;
+  const fsFile = c.reactorFs;
+  const tier = reactorJit ? 'wasm-JIT' : 'interpreter';
+  const artifact = await reactorDo(() => freezeReactor(modBytes));
+  if (!artifact) {
+    const n = eng.ex.temen_stdout_len();
+    const why = n > 0
+      ? new TextDecoder().decode(new Uint8Array(eng.memory.buffer).slice(eng.ex.temen_stdout_ptr(), eng.ex.temen_stdout_ptr() + n))
+      : `status ${eng.ex.temen_status()}`;
+    setState(c, 'error', `inspect refused: ${why}`);
+    logTo(c, `inspect in debugger refused: ${why}`);
+    return;
+  }
   await stopReactor();
-  if (dapCard) endDebug(dapCard, null); // supersede any running session
-  let programText;
-  if (c.ex.kind === 'chibicc') {
+  await startDebug(c, {
+    binaryModule: modBytes,
+    artifact,
+    fsFile,
+    functionName: 'tick',
+    reactorEntrySp: true,
+    resumeTier: tier,
+  });
+}
+
+// Fine DAP Debugger → Coarse 60 fps `wasm-JIT` bridge (#3363): export an idle canonical `v61`
+// artifact from the debugged reactor (finishing the current `tick` if mid-frame) and thaw it right
+// back into `runReactor`.
+function debugResumeFast(c) {
+  if (!dapClient || dapCard !== c || !dapResumeTier) return;
+  const tier = dapResumeTier;
+  setState(c, 'running', `freezing v61 artifact to resume on ${tier}…`);
+  return queueDapOp(async () => {
+    if (!dapClient || dapCard !== c) return;
+    try {
+      const artifact = await dapClient.freezeArtifact(true);
+      await endDebug(c, null);
+      await runReactor(c, { thaw: artifact, tier });
+    } catch (e) {
+      setState(c, 'error', `resume fast failed: ${e.message}`);
+      logTo(c, `resume fast failed: ${e.message}`);
+    }
+  });
+}
+
+// Start a debug session on the bytecode engine (hosted in `card-worker.js`, #3363).
+// Supports Temen text, chibicc `-g` C, binary `.temen` modules, and frozen reactor `v61` artifacts.
+async function startDebug(c, opts = null) {
+  if (broken) return;
+  if (!opts?.artifact) await stopReactor();
+  if (dapCard) await endDebug(dapCard, null);
+
+  let programText = null;
+  let binaryModule = opts?.binaryModule || null;
+  const artifact = opts?.artifact || null;
+  const fsFile = opts?.fsFile || null;
+
+  if (binaryModule) {
+    setState(c, 'running', artifact ? 'attaching debugger to frozen v61 artifact…' : 'loading binary module in debugger…');
+  } else if (c.ex.kind === 'module') {
+    setState(c, 'running', 'fetching binary module for debugger…');
+    try {
+      binaryModule = await fetchModule(c.ex.url, onFetchProgress(c, baseName(c.ex.url)));
+    } catch (e) {
+      setState(c, 'error', `${e.message}`);
+      return;
+    }
+  } else if (c.ex.kind === 'chibicc') {
     setState(c, 'running', 'compiling with -g…');
     let compiled;
     try {
@@ -4750,65 +4936,127 @@ async function startDebug(c) {
     }
     programText = compiled.ir;
     logTo(c, `compiled with -g: ${compiled.ir.length}B debuggable Temen IR`);
-  } else {
+  } else if (c.editor) {
     programText = c.editor.getValue();
-  }
-  dapClient = createDapClient(eng.ex, eng.memory);
-  dapCard = c;
-  dapWatch = new Set();
-  dapStopped = 1;
-  dapThread = 1;
-  // Breakpoints target the launched program's `debug.file`. For a chibicc card that is the memfs path
-  // the card compiles (`/in.c` — `chibicc_card_argv`), which after a link is not file 0 any more.
-  dapSource = dapSourceName(programText, c.ex.kind === 'chibicc' ? '/in.c' : null);
-  c.el.result.textContent = '';
-  c.el.dbgVars.innerHTML = '';
-  // Clear the output pane for a chibicc session — the guest's own stdout (its `printf`s under the I/O
-  // powerbox) streams in here as it steps, rather than the compile's emitted IR.
-  if (c.ex.kind === 'chibicc') c.el.stdout.textContent = '';
-  dapClient.send('initialize', {});
-  // A chibicc C program runs under the on-ramp I/O powerbox, so a `printf` (a `write` cap) runs and its
-  // output streams back as `output` events instead of trapping; so does an `onramp`-recipe Temen card,
-  // which resolves its powerbox by name (`instantiator`/`budget`/`child`, #1528) exactly as its Run
-  // does. Every other hand-written Temen card stays deny-all.
-  const launchArgs = { programText, function: 0, args: [], engine: 'bytecode' };
-  if (c.ex.kind === 'chibicc' || c.ex.mode === 'onramp') launchArgs.powerbox = 'onramp';
-  const launch = dapClient.send('launch', launchArgs);
-  if (!launch.response.success) {
-    endDebug(c, null);
-    setState(c, 'error', 'debug launch failed — does the program parse and verify?');
+  } else {
     return;
   }
-  dapSyncBreakpoints(c);
-  c.editor.setReadOnly(true);
-  c.el.dbg.classList.add('active');
-  c.el.run.disabled = true;
-  logTo(c, 'debug session started (bytecode engine) — running to the first breakpoint');
-  dapHandle(c, dapClient.send('configurationDone', {}));
+
+  dapClient = snapshotClient
+    ? await createWorkerDapClient(snapshotClient)
+    : createDapClient(eng.ex, eng.memory);
+  dapCard = c;
+  dapWatch = new Set();
+  dapDisasmCache = new Map();
+  dapDisasmBps = new Map();
+  dapStopped = 1;
+  dapThread = 1;
+  dapFrameIdx = 0;
+  dapResumeTier = opts?.resumeTier || null;
+  dapOp = Promise.resolve();
+  dapSource = programText
+    ? dapSourceName(programText, c.ex.kind === 'chibicc' ? '/in.c' : null)
+    : null;
+
+  c.el.result.textContent = '';
+  c.el.dbgVars.innerHTML = '';
+  if (c.el.dbgStack) c.el.dbgStack.innerHTML = '';
+  if (c.el.dbgSource) c.el.dbgSource.innerHTML = '';
+  if (c.el.dbgResumeFast) c.el.dbgResumeFast.hidden = !dapResumeTier;
+  if (c.ex.kind === 'chibicc' || c.ex.kind === 'module') c.el.stdout.textContent = '';
+
+  try {
+    if (binaryModule || artifact || fsFile) {
+      await dapClient.stage({
+        module: binaryModule,
+        artifact,
+        fsName: fsFile?.name || null,
+        fsData: fsFile?.data || null,
+      });
+    }
+    await dapClient.send('initialize', {});
+    const isAttach = !!artifact;
+    const launchArgs = { engine: 'bytecode' };
+    if (programText) launchArgs.programText = programText;
+    if (opts?.functionName) launchArgs.functionName = opts.functionName;
+    else launchArgs.function = 0;
+    if (opts?.reactorEntrySp) launchArgs.reactorEntrySp = true;
+    else if (!isAttach) launchArgs.args = [];
+    if (binaryModule) launchArgs.stopOnEntry = true;
+    if (c.ex.kind === 'chibicc' || c.ex.mode === 'onramp' || binaryModule) {
+      launchArgs.powerbox = 'onramp';
+    }
+    if (c.ex.kind === 'module' && c.editor) {
+      launchArgs.stdin = c.editor.getValue();
+    }
+    const launch = await dapClient.send(isAttach ? 'attach' : 'launch', launchArgs);
+    if (!launch.response?.success) {
+      await endDebug(c, null);
+      setState(c, 'error', isAttach ? 'debug attach failed — artifact/module mismatch?' : 'debug launch failed — does the program parse and verify?');
+      return;
+    }
+    await dapSyncBreakpoints(c);
+    if (c.editor) c.editor.setReadOnly(true);
+    c.el.dbg.classList.add('active');
+    c.el.run.disabled = true;
+    logTo(c, isAttach
+      ? `attached debugger to frozen v61 artifact (${fmtBytes(artifact.length)}) in worker`
+      : 'debug session started (bytecode engine in worker) — running to the first breakpoint');
+    const done = await dapClient.send('configurationDone', {});
+    await dapHandle(c, done);
+  } catch (e) {
+    await endDebug(c, null);
+    setState(c, 'error', `debug error: ${e.message}`);
+    logTo(c, `debug error: ${e.message}`);
+  }
 }
 
-// A step verb (continue / next / stepIn / stepOut) on the active session.
+// A step verb (continue / next / stepIn / stepOut / stepBack / reverseContinue) on the active session.
 function debugStep(c, command) {
   if (dapCard !== c || !dapClient) return;
-  c.editor.clearStopLine();
-  dapHandle(c, dapClient.send(command, {}));
+  if (c.editor) c.editor.clearStopLine();
+  // Immediately clear the previous `paused` banner so UI & automation wait for the new stop.
+  const verb = (command === 'stepBack' || command === 'reverseContinue') ? 'rewinding…' : 'stepping…';
+  setState(c, 'running', verb);
+  return queueDapOp(async () => {
+    if (dapCard !== c || !dapClient) return;
+    try {
+      const reply = await dapClient.send(command, {});
+      await dapHandle(c, reply);
+    } catch (e) {
+      setState(c, 'error', `debug step failed: ${e.message}`);
+      logTo(c, `debug step failed: ${e.message}`);
+    }
+  });
 }
 
-// End the session: disconnect, clear the stop highlight, restore the editor.
-function endDebug(c, message) {
+// End the session: clear the stop highlight and restore the editor synchronously, then disconnect.
+async function endDebug(c, message) {
   if (!dapClient || dapCard !== c) {
     if (message && c) setState(c, 'done', message);
     return;
   }
-  dapClient.send('disconnect', {});
+  const client = dapClient;
   dapClient = null;
   dapCard = null;
   dapWatch = new Set();
-  c.editor.clearStopLine();
-  c.editor.setReadOnly(false);
+  dapDisasmCache = new Map();
+  dapDisasmBps = new Map();
+  dapResumeTier = null;
+  if (c.editor) {
+    c.editor.clearStopLine();
+    c.editor.setReadOnly(false);
+  }
+  if (c.el.dbgStack) c.el.dbgStack.innerHTML = '';
+  if (c.el.dbgSource) c.el.dbgSource.innerHTML = '';
+  if (c.el.dbgResumeFast) c.el.dbgResumeFast.hidden = true;
   c.el.dbg.classList.remove('active');
   c.el.run.disabled = broken;
   if (message) setState(c, 'done', message);
+  try {
+    await client.send('disconnect', {});
+  } catch { /* worker already closed */ }
+  client.close();
 }
 
 // Parse + verify a card's Temen text **inside the sandbox** (`temen_parse`) and return the encoded
@@ -5014,7 +5262,7 @@ async function runText(c) {
 async function runDemo(c) {
   if (broken) return;
   if (c.editor) c.editor.clearError();
-  if (dapCard) endDebug(dapCard, null); // a fresh Run supersedes any debug session
+  if (dapCard) await endDebug(dapCard, null); // a fresh Run supersedes any debug session
   await stopReactor(); // a fresh Run supersedes any running reactor loop
   const ex = c.ex;
   if (ex.kind === 'reactor') return runReactor(c);
@@ -5179,7 +5427,7 @@ function buildCard(name, ex) {
       if (ex.bp != null) editor.toggleBreakpoint(ex.bp);
       editor.onGutterClick((line) => {
         editor.toggleBreakpoint(line);
-        if (dapCard === c) dapSyncBreakpoints(c);
+        if (dapCard === c) queueDapOp(() => dapSyncBreakpoints(c));
       });
     }
   }
@@ -5275,13 +5523,17 @@ function buildCard(name, ex) {
     l.append(gflag, ' debug info (-g)');
     controls.appendChild(l);
   }
-  // A debug-capable card gets a Debug button (starts a DAP session on the bytecode engine).
+  // A debug-capable card gets a Debug button (starts a worker-hosted DAP session on the bytecode
+  // engine — source-level for Temen/-g C, automatic on-demand IR disassembly for binary `.temen`).
+  const hasDbgPanel = !!(ex.debug || ex.kind === 'reactor' || (ex.kind === 'module' && ex.url));
   let debugBtn = null;
-  if (ex.debug) {
+  if (ex.debug || (ex.kind === 'module' && ex.url)) {
     debugBtn = el('button', 'debug', 'Debug');
     debugBtn.title = ex.kind === 'chibicc'
       ? 'Compile with -g and debug the C at source level — breakpoints on C lines, C locals by name (tick "debug info (-g)" first)'
-      : 'Debug this Temen program on the bytecode engine — breakpoints, stepping, variables';
+      : ex.kind === 'module'
+        ? 'Debug this binary .temen module on the bytecode engine — on-demand IR disassembly, stepping, SSA registers'
+        : 'Debug this Temen program on the bytecode engine — breakpoints, stepping, variables';
     debugBtn.disabled = true;
     controls.appendChild(debugBtn);
   }
@@ -5370,9 +5622,11 @@ function buildCard(name, ex) {
     const resume = el('button', 'scrub-resume', 'Resume');
     resume.title = 'Play on from this frame (the frames after it are abandoned)';
     resume.disabled = true;
-    wrap.append(back, range, fwd, label, resume);
+    const inspect = el('button', 'scrub-inspect', 'Inspect in Debugger');
+    inspect.title = 'Freeze this frame as a v61 artifact and open it in the time-travel DAP debugger (IR disassembly + stepping + Resume fast)';
+    wrap.append(back, range, fwd, label, resume, inspect);
     section.appendChild(wrap);
-    scrubRow = { wrap, range, label, resume, back, fwd };
+    scrubRow = { wrap, range, label, resume, inspect, back, fwd };
     // A seek is reactor work: it runs the frames it crosses, so it waits for a frame in flight. A drag
     // fires faster than frames replay, so a seek waiting its turn takes the latest target instead of
     // queueing another. The bar shows the target at once, so a step taken before the seek lands counts
@@ -5400,6 +5654,7 @@ function buildCard(name, ex) {
       scrubResumeFrom(scrub.viewing);
       resumeReactorLoop();
     }));
+    inspect.addEventListener('click', () => inspectReactorInDebugger(c));
   }
 
   // …and a **save-state** row (#1458): freeze this guest to a §12 artifact in IndexedDB and come back
@@ -5483,10 +5738,10 @@ function buildCard(name, ex) {
     canvas.style.touchAction = 'none';
   }
 
-  // Debugger panel (DAP over the bytecode engine): step controls + a live Variables pane. Hidden until
-  // a session pauses (`.dbg.active`). Only built for debug-capable cards.
-  let dbg = null, dbgVars = null;
-  if (ex.debug) {
+  // Debugger panel (worker-hosted DAP over the bytecode engine, #3363): step controls, call stack,
+  // automatic Temen IR disassembly viewer for stripped binaries/reactors, and live Variables pane.
+  let dbg = null, dbgVars = null, dbgStack = null, dbgSource = null, dbgResumeFast = null;
+  if (hasDbgPanel) {
     dbg = el('div', 'dbg');
     const dc = el('div', 'dbg-controls');
     const mk = (label, title, cmd) => {
@@ -5496,6 +5751,11 @@ function buildCard(name, ex) {
       b.addEventListener('click', () => (cmd ? debugStep(c, cmd) : endDebug(c, 'debug session ended')));
       return b;
     };
+    dbgResumeFast = el('button', null, '⚡ Resume fast');
+    dbgResumeFast.dataset.cmd = 'resumeFast';
+    dbgResumeFast.title = 'Freeze current state to canonical v61 and resume 60 fps wasm-JIT playback';
+    dbgResumeFast.hidden = true;
+    dbgResumeFast.addEventListener('click', () => debugResumeFast(c));
     dc.append(
       mk('▶ Continue', 'Run to the next breakpoint', 'continue'),
       mk('⤼ Step Over', 'Step over the next source line', 'next'),
@@ -5505,16 +5765,19 @@ function buildCard(name, ex) {
       // to the previous breakpoint.
       mk('⤺ Step Back', 'Re-execute to one step earlier', 'stepBack'),
       mk('◀◀ Reverse', 'Run backward to the previous breakpoint', 'reverseContinue'),
+      dbgResumeFast,
       mk('■ Stop', 'End the debug session', null),
     );
+    dbgStack = el('div', 'dbg-stack');
+    dbgSource = el('div', 'dbg-source');
     dbgVars = el('pre', 'dbg-vars');
-    dbg.append(dc, dbgVars);
+    dbg.append(dc, dbgStack, dbgSource, dbgVars);
     section.appendChild(dbg);
   }
 
   const c = {
     name, ex, editor, jsEditor, id,
-    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, term },
+    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
   };
   // `pickFile` cards: a file input + the canvas as a drop target. The picked file replaces the card's
   // served file (`c.userFile`, under the same guest-visible name) for every later Run; a running loop
@@ -5549,13 +5812,20 @@ function buildCard(name, ex) {
     c._syncDbgBtn = syncDbg;
   }
   // Clicking a variable's ● toggle arms/clears a data breakpoint; clicking a thread button focuses that
-  // thread's stack (delegated: the Variables pane is re-rendered on every stop, so the listener lives
-  // on the stable container).
+  // thread's stack; clicking a stack frame or IR disassembly line inspects / toggles IR breakpoints.
   if (dbgVars) dbgVars.addEventListener('click', (ev) => {
     const w = ev.target.closest('button[data-watch]');
     if (w && !w.disabled) { dapToggleWatch(c, w.dataset.watch); return; }
     const t = ev.target.closest('button[data-thread]');
     if (t) dapSelectThread(c, Number(t.dataset.thread));
+  });
+  if (dbgStack) dbgStack.addEventListener('click', (ev) => {
+    const f = ev.target.closest('button[data-frame]');
+    if (f) queueDapOp(() => dapShowStop(c, Number(f.dataset.frame)));
+  });
+  if (dbgSource) dbgSource.addEventListener('click', (ev) => {
+    const row = ev.target.closest('.ir-line');
+    if (row) dapToggleDisasmBp(c, Number(row.dataset.sref), row.dataset.path, Number(row.dataset.line));
   });
   stopBtn.addEventListener('click', () => stopDemo(c));
   if (proveBtn) {

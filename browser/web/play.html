@@ -115,6 +115,23 @@
       .dbg-vars .wp.on { color: var(--bad); }
       .dbg-vars .wp.off { color: var(--faint); opacity: 0.4; cursor: default; }
       .dbg-vars:empty { display: none; }
+      .dbg-stack { display: flex; gap: 0.3rem; flex-wrap: wrap; margin-bottom: 0.4rem; }
+      .dbg-stack:empty { display: none; }
+      .dbg-stack .frm { padding: 0.12rem 0.5rem; font-size: 0.74rem; border: 1px solid var(--border);
+                        border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+      .dbg-stack .frm:hover { border-color: var(--accent); color: var(--fg); }
+      .dbg-stack .frm.sel { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .dbg-source { background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+                    padding: 0.35rem 0; margin: 0 0 0.5rem; max-height: 15rem; overflow: auto;
+                    font: 0.78rem/1.45 ui-monospace, monospace; }
+      .dbg-source:empty { display: none; }
+      .dbg-source .ir-line { display: flex; gap: 0.6rem; padding: 0 0.6rem; cursor: pointer; white-space: pre; }
+      .dbg-source .ir-line:hover { background: rgba(128, 128, 128, 0.12); }
+      .dbg-source .ir-line.cur { background: rgba(245, 158, 11, 0.22); }
+      .dbg-source .ir-ln { min-width: 2.4rem; text-align: right; color: var(--faint); user-select: none; }
+      .dbg-source .ir-line.bp .ir-ln { color: var(--bad); font-weight: 700; }
+      .dbg-controls button[data-cmd="resumeFast"] { border-color: var(--good); color: var(--good); }
+      .scrub-inspect { padding: 0.3rem 0.7rem; font-size: 0.8rem; color: var(--accent); }
       .state { font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
       .state[data-state="error"], .state[data-state="stopped"] { color: var(--bad); }
       .state[data-state="done"] { color: var(--good); }

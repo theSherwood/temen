@@ -199,10 +199,34 @@ pub fn print_module(m: &Module) -> String {
         if i > 0 {
             s.push('\n');
         }
-        print_func_at(&mut s, f, &fn_results, m, Some(i));
+        print_func_at(&mut s, f, &fn_results, m, Some(i), None);
     }
     print_debug_info(&mut s, m);
     s
+}
+
+/// `(block, inst, line_1based)` map produced by [`print_func_with_lines`].
+pub type DisasmLines = Vec<(u32, u32, u32)>;
+
+/// Render a single function `func_idx` to canonical Temen IR text alongside its exact
+/// `(block, inst, line_1based)` map (including each block's terminator at `inst = b.insts.len()`).
+///
+/// Used by `temen-dap` for O(|func|) on-demand IR disassembly of stripped binary `.temen` modules
+/// (`#3363`) without re-parsing or allocating text for the entire module.
+pub fn print_func_with_lines(m: &Module, func_idx: u32) -> Option<(String, DisasmLines)> {
+    let f = m.funcs.get(func_idx as usize)?;
+    let fn_results: Vec<usize> = m.funcs.iter().map(|fun| fun.results.len()).collect();
+    let mut s = String::new();
+    let mut lines = Vec::new();
+    print_func_at(
+        &mut s,
+        f,
+        &fn_results,
+        m,
+        Some(func_idx as usize),
+        Some(&mut lines),
+    );
+    Some((s, lines))
 }
 
 /// Print the frontend-neutral debug-info waist (DEBUGGING.md §6) as module-level directives after
@@ -393,16 +417,25 @@ fn quote_str(s: &str) -> String {
     format!("\"{}\"", escape_bytes(s.as_bytes()))
 }
 
-fn print_func_at(s: &mut String, f: &Func, fn_results: &[usize], m: &Module, idx: Option<usize>) {
+fn print_func_at(
+    s: &mut String,
+    f: &Func,
+    fn_results: &[usize],
+    m: &Module,
+    idx: Option<usize>,
+    mut lines: Option<&mut Vec<(u32, u32, u32)>>,
+) {
     // §3.5 settled surface: every definition carries its checked positional label, and one
     // brace construct groups everything — `func N (…) -> (…) { block N (…) { … } }`.
     let label = idx.map(|i| format!("{i} ")).unwrap_or_default();
+    let mut line: u32 = 1;
     let _ = writeln!(
         s,
         "func {label}({}) -> ({}) {{",
         types(&f.params),
         types(&f.results)
     );
+    line += 1;
     for (bi, b) in f.blocks.iter().enumerate() {
         // Block header: its parent in the dominance certificate when that is not the entry, then
         // its named, typed params (indices 0..k) and its captures, each named for the value of an
@@ -424,6 +457,7 @@ fn print_func_at(s: &mut String, f: &Func, fn_results: &[usize], m: &Module, idx
             p => format!(" in {p}"),
         };
         let _ = writeln!(s, "  block {bi}{parent} ({}) {{", inputs.join(", "));
+        line += 1;
 
         let mut next = b.inputs() as u32; // next value index in this block
                                           // The value index of the immediately-preceding instruction when it is an `i32.const 0` — the
@@ -431,7 +465,10 @@ fn print_func_at(s: &mut String, f: &Func, fn_results: &[usize], m: &Module, idx
                                           // sugar only when its handle is that adjacent const (so parse re-pairs them exactly); any
                                           // other CapCall CAP_SELF prints as the raw `call.cap`, which round-trips on its own.
         let mut prev_const0: Option<u32> = None;
-        for inst in &b.insts {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if let Some(ref mut map) = lines {
+                map.push((bi as u32, ii as u32, line));
+            }
             let n = inst.result_count(fn_results, &m.types);
             if n == 0 {
                 // No-result instruction (`store`, void `call`): no `vN =` binding.
@@ -445,11 +482,17 @@ fn print_func_at(s: &mut String, f: &Func, fn_results: &[usize], m: &Module, idx
                     print_inst(inst, m, prev_const0)
                 );
             }
+            line += 1;
             prev_const0 = matches!(inst, Inst::ConstI32(0)).then_some(next);
             next += n as u32;
         }
+        if let Some(ref mut map) = lines {
+            map.push((bi as u32, b.insts.len() as u32, line));
+        }
         let _ = writeln!(s, "    {}", print_term(&b.term, m));
+        line += 1;
         s.push_str("  }\n");
+        line += 1;
     }
     s.push_str("}\n");
 }
