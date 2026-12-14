@@ -22,6 +22,10 @@
 // its host contract in a `SAFETY:` note. That is exactly the pattern `not_unsafe_ptr_arg_deref` warns
 // about, so allow it crate-wide for these boundary functions.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![cfg_attr(
+    all(target_arch = "wasm32", target_feature = "atomics"),
+    feature(stdarch_wasm_atomic_wait)
+)]
 
 use std::alloc::Layout;
 
@@ -2804,13 +2808,40 @@ pub extern "C" fn temen_x2_wait() {
     }
 }
 
+/// #2765 — monotonic atomic word bumped whenever the Worker drains `X2_INBOX` or releases the
+/// `x2_door` / `PumpSignal` lock, so the main thread waits with `Atomics.waitAsync` instead of
+/// 1 ms `setTimeout` polling.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+static X2_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_signal_bump() {
+    X2_SIGNAL.fetch_add(1, std::sync::atomic::Ordering::Release);
+    // SAFETY: `X2_SIGNAL` is a valid aligned `i32` in shared wasm linear memory.
+    unsafe {
+        let _ = core::arch::wasm32::memory_atomic_notify(X2_SIGNAL.as_ptr(), u32::MAX);
+    }
+}
+
+/// Address of the shared `i32` word bumped whenever `X2_INBOX` drains or `x2_door` releases a
+/// lock (`#2765`). The page passes this to `Atomics.waitAsync` to retry without busy polling.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_signal_ptr() -> *const i32 {
+    X2_SIGNAL.as_ptr()
+}
+
 /// The door every run on executor 2 takes ([`temen_x2_stop`], [`temen_x2_wake`]): one at a time
 /// runs, so one serves.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn x2_door() -> &'static std::sync::Arc<temen_runtime::RunDoor> {
     static DOOR: std::sync::OnceLock<std::sync::Arc<temen_runtime::RunDoor>> =
         std::sync::OnceLock::new();
-    DOOR.get_or_init(Default::default)
+    DOOR.get_or_init(|| {
+        std::sync::Arc::new(temen_runtime::RunDoor::with_progress_hook(
+            std::sync::Arc::new(x2_signal_bump),
+        ))
+    })
 }
 
 /// #1414 S5a: stop the run on executor 2 (`ask` nonzero), or set up for the next run (`ask` zero:
@@ -2899,12 +2930,15 @@ impl X2Inbox {
         use std::sync::atomic::Ordering;
         let took = self.took.load(Ordering::Relaxed);
         let put = self.put.load(Ordering::Acquire);
-        let words = (0..put.wrapping_sub(took))
+        let words: Vec<u64> = (0..put.wrapping_sub(took))
             .map(|i| {
                 self.words[took.wrapping_add(i) as usize % X2_INBOX_WORDS].load(Ordering::Relaxed)
             })
             .collect();
         self.took.store(put, Ordering::Release);
+        if !words.is_empty() {
+            x2_signal_bump();
+        }
         words
     }
 
@@ -3646,12 +3680,6 @@ fn attach_browser_stream_tees(pb: &temen_runtime::StdPowerbox) {
     pb.set_stdout_tee(move |b| emit(1, &s1, b));
     let s2 = seq;
     pb.set_stderr_tee(move |b| emit(2, &s2, b));
-}
-
-/// Pump a `temen-runtime::CoopPump` firing any virtual timer deadlines immediately until all
-/// remaining tasks are parked on external I/O (stdin/terminal) or the root finishes.
-fn pump_clockless(pump: &mut temen_runtime::CoopPump) -> temen_runtime::PumpStep {
-    pump.run_clockless()
 }
 
 // The capability-side half of a moment is **each capability's own state**, declared once by the
@@ -5335,12 +5363,21 @@ struct PgSession {
     pb: std::sync::Arc<temen_runtime::StdPowerbox>,
     /// Bytes of the run's cumulative stdout already returned (delta cursor).
     stdout_pos: usize,
+    /// Earliest pending relative timer deadline in nanoseconds when `pg_pump` yielded
+    /// [`PG_TIMER`], else `None`.
+    idle_timer_ns: Option<u64>,
     /// The backend exited or trapped — no further queries are possible.
     ended: bool,
     /// Live handle onto the session's `mem_fs` data dir, so [`temen_pg_snapshot`] can serialize the
     /// current database (tables, WAL, catalogs) back out for the host to persist across reloads.
     fs_snap: temen_fs::MemFsHandle,
 }
+
+/// Positive return code from [`temen_pg_open`], [`temen_pg_query`], or [`temen_pg_resume`]
+/// indicating the backend is parked on a finite timer (`#2575`). Read the deadline via
+/// [`temen_pg_idle_timer`], sleep in real time, call [`temen_pg_pass_time`], then
+/// [`temen_pg_resume`].
+pub const PG_TIMER: i32 = 1;
 
 /// The one live session (single-threaded wasm ⇒ a plain static). `None` until [`temen_pg_open`].
 static mut PG_SESSION: Option<PgSession> = None;
@@ -5363,10 +5400,12 @@ fn pg_report(out: PbOutcome) -> i32 {
 }
 
 /// Run the backend to its next stop and report it. Parked at a stdin read, ready for the next query,
-/// is [`STATUS_OK`]. Anything else ends the session; a backend that returns has exited, as one that
-/// calls `exit` has (#2288), so an ended session never reads as ready.
+/// is `0` (`STATUS_OK`). Parked on a finite timer is [`PG_TIMER`] (`1`, `#2575`). Anything else
+/// ends the session; a backend that returns has exited, as one that calls `exit` has (#2288), so
+/// an ended session never reads as ready.
 fn pg_pump(s: &mut PgSession) -> i32 {
-    let ev = pump_clockless(&mut s.run);
+    s.idle_timer_ns = None;
+    let ev = s.run.pump();
     let all_stdout = s.pb.stdout();
     let stdout = all_stdout.get(s.stdout_pos..).unwrap_or(&[]).to_vec();
     s.stdout_pos = all_stdout.len();
@@ -5380,6 +5419,16 @@ fn pg_pump(s: &mut PgSession) -> i32 {
             }
             pg_report(pb_out)
         }
+        temen_runtime::PumpStep::Idle {
+            next_deadline_ns: Some(ns),
+        } => {
+            s.idle_timer_ns = Some(ns);
+            let _ = pg_report(PbOutcome {
+                stdout,
+                ..PbOutcome::refused(STATUS_OK)
+            });
+            PG_TIMER
+        }
         _ => pg_report(PbOutcome {
             stdout,
             ..PbOutcome::refused(STATUS_OK)
@@ -5391,8 +5440,8 @@ fn pg_pump(s: &mut PgSession) -> i32 {
 /// data image at `[img_ptr, img_len)` on the `fs` cap, and boot `postgres --single` to its `backend>`
 /// prompt — leaving it **suspended at the first stdin read** (blocking stdin) rather than running to
 /// exit. Replaces any prior session. Sets [`temen_status`]; the banner + prompt land in `temen_stdout_*`.
-/// Returns `0` on a ready backend, else the negative `STATUS_*`. Drive with [`temen_pg_query`], end with
-/// [`temen_pg_close`].
+/// Returns `0` on a ready backend, [`PG_TIMER`] (`1`) if parked on a timer, else the negative
+/// `STATUS_*`. Drive with [`temen_pg_query`], end with [`temen_pg_close`].
 #[no_mangle]
 pub extern "C" fn temen_pg_open(
     mod_ptr: *const u8,
@@ -5433,6 +5482,7 @@ pub extern "C" fn temen_pg_open(
         run,
         pb,
         stdout_pos: 0,
+        idle_timer_ns: None,
         ended: false,
         fs_snap,
     };
@@ -5446,8 +5496,9 @@ pub extern "C" fn temen_pg_open(
 /// **Run one query on the open session.** Push the SQL at `[sql_ptr, sql_len)` (a trailing newline is
 /// added if absent, so `--single` executes it) onto the backend's stdin and resume until it parks at the
 /// next prompt. Sets [`temen_status`]; the query's output (result rows + the next `backend>`) lands in
-/// `temen_stdout_*` as a **delta** (just this query's bytes). Returns `0` on a ready backend, else the
-/// negative `STATUS_*` (incl. [`STATUS_UNSUPPORTED`] if no session is open or it already ended).
+/// `temen_stdout_*` as a **delta** (just this query's bytes). Returns `0` on a ready backend,
+/// [`PG_TIMER`] (`1`) if parked on a timer, else the negative `STATUS_*` (incl.
+/// [`STATUS_UNSUPPORTED`] if no session is open or it already ended).
 #[no_mangle]
 pub extern "C" fn temen_pg_query(sql_ptr: *const u8, sql_len: usize) -> i32 {
     // SAFETY: single-threaded wasm; exclusive access to the session static.
@@ -5470,6 +5521,39 @@ pub extern "C" fn temen_pg_query(sql_ptr: *const u8, sql_len: usize) -> i32 {
         line.push(b'\n'); // flush the statement to `--single`'s line reader
         session.pb.provide_stdin(&line, Some(&waits));
     }
+    pg_pump(session)
+}
+
+/// Relative wait deadline in nanoseconds after [`temen_pg_open`], [`temen_pg_query`], or
+/// [`temen_pg_resume`] returned [`PG_TIMER`], or `-1` when no timer is pending (`#2575`).
+#[no_mangle]
+pub extern "C" fn temen_pg_idle_timer() -> i64 {
+    // SAFETY: single-threaded wasm; shared read of the session static.
+    unsafe { (*core::ptr::addr_of!(PG_SESSION)).as_ref() }
+        .and_then(|s| s.idle_timer_ns)
+        .map_or(-1, |ns| ns.min(i64::MAX as u64) as i64)
+}
+
+/// Advance the Postgres session's virtual clock by `ns` nanoseconds after sleeping out a
+/// [`PG_TIMER`] wait (`#2575`).
+#[no_mangle]
+pub extern "C" fn temen_pg_pass_time(ns: u64) {
+    // SAFETY: single-threaded wasm; exclusive access to the session static.
+    if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(PG_SESSION)).as_mut() } {
+        s.idle_timer_ns = None;
+        s.run.pass_time(ns);
+    }
+}
+
+/// Resume pumping the Postgres session after [`temen_pg_pass_time`] (`#2575`), returning `0` on
+/// prompt ready, [`PG_TIMER`] (`1`) on another timer, or negative `STATUS_*`.
+#[no_mangle]
+pub extern "C" fn temen_pg_resume() -> i32 {
+    // SAFETY: single-threaded wasm; exclusive access to the session static.
+    let session = unsafe { (*core::ptr::addr_of_mut!(PG_SESSION)).as_mut() };
+    let Some(session) = session.filter(|s| !s.ended) else {
+        return pg_report(PbOutcome::refused(STATUS_UNSUPPORTED));
+    };
     pg_pump(session)
 }
 
@@ -6753,186 +6837,21 @@ pub extern "C" fn temen_run_bash(
     bash_run_over_engine(m, eng, &[b"bash", b"-c", cmd], stdin, &commands).publish()
 }
 
-/// #1122 — the live interactive bash session's control block, shared between the **session
-/// Worker** (which blocks inside [`temen_bash_session`] for the whole session) and the **control
-/// Worker** (which calls [`temen_bash_feed`]/[`temen_bash_drain`]/[`temen_bash_exited`] from its
-/// own instantiation of this module over the same shared linear memory — statics live in that
-/// memory, so both see this cell). A `Mutex`, never a `RefCell`: the two Workers are real wasm
-/// threads.
-struct BashSession {
-    posix: temen_posix::Posix,
-    /// How much of the personality's accumulated stdout/stderr the control Worker has drained.
-    out_off: usize,
-    err_off: usize,
-    /// How much of the **interleaved terminal transcript** (`kind` 2 — prompt, echo, and output in
-    /// arrival order, what a terminal shows; readline's echo rides fd 2, so the two-stream view
-    /// reorders it against command output) has been drained.
-    tx_off: usize,
-    /// `None` while the session runs; the exit code once it finished.
-    exit: Option<i32>,
-}
-static BASH_SESSION: std::sync::Mutex<Option<BashSession>> = std::sync::Mutex::new(None);
-/// #1122 — **type-ahead**: keystrokes fed before the session Worker has published its session
-/// (the two Workers start concurrently, so the race is real) queue here and flush into the
-/// terminal the moment [`temen_bash_session`] publishes — exactly a real terminal's type-ahead.
-static BASH_TYPEAHEAD: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-
-/// #1122 route (b) — run **interactive `bash -i`** to completion on `temen-runtime` (Cooperative
-/// mode), over the #797 controlling terminal, with `external_wake` armed.
-#[no_mangle]
-pub extern "C" fn temen_bash_session(
-    mod_ptr: *const u8,
-    mod_len: usize,
-    bins_ptr: *const u8,
-    bins_len: usize,
-) -> i32 {
-    par_install_panic_capture(); // I22: a mid-session engine panic self-identifies (FILE:LINE) not a bare `unreachable`
-    let slice = |p: *const u8, n: usize| -> &'static [u8] {
-        if p.is_null() || n == 0 {
-            &[]
-        } else {
-            // SAFETY: the host guarantees the range is a live `temen_alloc`ation it just filled.
-            unsafe { core::slice::from_raw_parts(p, n) }
-        }
-    };
-    // #1144 — reuse the decoded+compiled bash program across sessions (same cache as `temen_run_bash`).
-    let Ok((m, eng)) = cached_bash_engine(slice(mod_ptr, mod_len)) else {
-        return -1;
-    };
-    let owned = parse_shell_cmds(slice(bins_ptr, bins_len));
-    let commands: Vec<(temen_runtime::Engine, Vec<&str>)> = owned
-        .iter()
-        .filter_map(|(n, cm)| {
-            temen_runtime::compile_bytecode(cm)
-                .ok()
-                .map(|e| (e, vec![n.as_str()]))
-        })
-        .collect();
-    let env = bash_env(true);
-    let Some((cfg, posix)) = posix_runtime_build(
-        m,
-        &eng,
-        &[b"bash", b"-i"],
-        &env,
-        &[],
-        &commands,
-        true,
-        false,
-    ) else {
-        return -1;
-    };
-    // The card's pane is a TERMINAL: arm the interleaved transcript so `temen_bash_drain(2)` hands it
-    // prompt, echo, and output in arrival order (the #802 rung-3 sink).
-    posix.enable_transcript();
-    // Publish the session BEFORE entering the run: from here the control Worker's feed/drain reach
-    // the live personality. (The session lock is never held while the engine runs or feeds.)
-    *BASH_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(BashSession {
-        posix: posix.clone(),
-        out_off: 0,
-        err_off: 0,
-        tx_off: 0,
-        exit: None,
-    });
-    // Flush the type-ahead: keystrokes that raced this Worker's startup queued in
-    // [`BASH_TYPEAHEAD`] — deposit them into the (already enabled) terminal now, so bash's first
-    // read finds them, exactly like typing ahead of a slow shell.
-    let ahead = std::mem::take(&mut *BASH_TYPEAHEAD.lock().unwrap_or_else(|e| e.into_inner()));
-    if !ahead.is_empty() {
-        posix.feed_terminal(&ahead);
-    }
-    let out = temen_runtime::run(eng, 0, &[], cfg);
-    let code = match out.exit {
-        temen_kernel::ContextExit::Returned(_) => 0,
-        temen_kernel::ContextExit::Exited(c)
-        | temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Exit(c)) => c,
-        temen_kernel::ContextExit::Trapped(_) => -2,
-    };
-    if let Some(s) = BASH_SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-    {
-        s.exit = Some(code);
-    }
-    code
-}
-
-/// #1122 — deliver keystrokes into the live session's terminal (the #797 feed-time line
-/// discipline: canonical editing, echo, `^C`/`^D` handling). Called by the control Worker; a call
-/// with no live session is a no-op.
-#[no_mangle]
-pub extern "C" fn temen_bash_feed(ptr: *const u8, len: usize) {
-    let bytes = if ptr.is_null() || len == 0 {
-        return;
-    } else {
-        // SAFETY: the host guarantees the range is a live allocation it just filled.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
-    };
-    // Clone the Posix handle out and RELEASE the session lock before feeding: `feed_terminal`
-    // takes the personality's world locks, which the running session also takes — feeding under
-    // the session lock would couple the two lock orders for no benefit.
-    let px = BASH_SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|s| s.posix.clone());
-    match px {
-        Some(px) => px.feed_terminal(bytes),
-        // No session published yet (the session Worker is still starting): queue as type-ahead —
-        // [`temen_bash_session`] flushes it the moment the terminal is live. Dropping these bytes
-        // would eat the user's (or the E2E's) first line.
-        None => BASH_TYPEAHEAD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(bytes),
-    }
-}
-
-/// #1122 — drain the session's NEW output bytes (`kind` 0 = the personality's stdout, 1 = stderr
-/// — bash's prompt lands on stderr, 2 = the **interleaved terminal transcript**: fd 1 + fd 2 + the
-/// line discipline's echo in arrival order, the stream a terminal pane should render) into
-/// `[buf, cap)`; returns how many bytes were copied and advances that kind's drain offset. `0` =
-/// nothing new (or no live session).
-#[no_mangle]
-pub extern "C" fn temen_bash_drain(kind: i32, buf: *mut u8, cap: usize) -> usize {
-    if buf.is_null() || cap == 0 {
-        return 0;
-    }
-    let mut g = BASH_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = g.as_mut() else { return 0 };
-    let (bytes, off) = match kind {
-        0 => (s.posix.stdout(), &mut s.out_off),
-        1 => (s.posix.stderr(), &mut s.err_off),
-        _ => (s.posix.transcript(), &mut s.tx_off),
-    };
-    let fresh = &bytes[(*off).min(bytes.len())..];
-    let n = fresh.len().min(cap);
-    // SAFETY: the host guarantees `[buf, cap)` is a live allocation owned by the caller.
-    unsafe { core::ptr::copy_nonoverlapping(fresh.as_ptr(), buf, n) };
-    *off += n;
-    n
-}
-
-/// #1122 — the session's state: `-1` while it runs (or before one started), else its exit code.
-#[no_mangle]
-pub extern "C" fn temen_bash_exited() -> i32 {
-    BASH_SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|s| s.exit)
-        .unwrap_or(-1)
-}
-
-// === #1122 route (a) — the cooperative SUSPEND/RESUME bash session =============================
-// The interactive card's other driver: no session Worker blocked on a doorbell, no cross-Worker
-// wake — the run is a resumable [`temen_runtime::CoopPump`] this thread PUMPS.
+// === #1122 / #3362 — the cooperative SUSPEND/RESUME bash session ================================
+// Single private-memory Worker driver: no session Worker blocked on a doorbell, no 40 ms control
+// poll (#2765), no shared-memory allocator coupling (#2246). The run is a resumable
+// [`temen_runtime::CoopPump`] that yields `BASH_COOP_IDLE` at the prompt and `BASH_COOP_TIMER`
+// when parked on a timed wait (#2575), so the Worker sleeps in real wall-clock time via
+// `setTimeout` and calls [`temen_bash_coop_pass_time`] before pumping again.
 
 struct BashCoopSession {
     run: temen_runtime::CoopPump,
     posix: temen_posix::Posix,
     /// How much of the interleaved terminal transcript the embedder has drained.
     tx_off: usize,
+    /// Earliest pending relative timer deadline in nanoseconds when the last pump yielded
+    /// [`BASH_COOP_TIMER`], else `None`.
+    idle_timer_ns: Option<u64>,
     /// `None` while the session runs; the exit code once it finished (`-2` = engine trap).
     exit: Option<i32>,
 }
@@ -6942,12 +6861,13 @@ static mut BASH_COOP: Option<BashCoopSession> = None;
 pub const BASH_COOP_IDLE: i32 = 0;
 pub const BASH_COOP_DONE: i32 = 1;
 pub const BASH_COOP_TRAP: i32 = 2;
+/// All tasks are parked and at least one carries a finite timeout (`temen_bash_coop_idle_timer`).
+pub const BASH_COOP_TIMER: i32 = 3;
 
-/// Open an interactive `bash -i` session on the suspend/resume driver over `[mod_ptr, mod_len)` (the
-/// same cached decode+compile as `temen_bash_session`) with the `/bin` registry blob
-/// `[bins_ptr, bins_len)`. Returns `0`, or `-1` for a module that doesn't decode / isn't bash-shaped,
-/// `-2` if scheduling trapped. Idempotent: closes any prior session. Nothing runs yet — call
-/// `temen_bash_coop_pump` to reach the first prompt.
+/// Open an interactive `bash -i` session on the suspend/resume driver over `[mod_ptr, mod_len)`
+/// with the `/bin` registry blob `[bins_ptr, bins_len)`. Returns `0`, or `-1` for a module that
+/// doesn't decode / isn't bash-shaped, `-2` if scheduling trapped. Idempotent: closes any prior
+/// session. Nothing runs yet — call `temen_bash_coop_pump` to reach the first prompt.
 #[no_mangle]
 pub extern "C" fn temen_bash_coop_open(
     mod_ptr: *const u8,
@@ -7001,15 +6921,18 @@ pub extern "C" fn temen_bash_coop_open(
             run,
             posix,
             tx_off: 0,
+            idle_timer_ns: None,
             exit: None,
         });
     }
     0
 }
 
-/// Pump the session: run until every task is parked on terminal input (`BASH_COOP_IDLE` — feed and
-/// pump again), the shell exited (`BASH_COOP_DONE` — read the code with `temen_bash_coop_exit`), or
-/// the engine trapped (`BASH_COOP_TRAP`). `-1` with no live session.
+/// Pump the session: run until every task is parked on terminal input (`BASH_COOP_IDLE`), parked
+/// with a finite timer deadline (`BASH_COOP_TIMER` — read [`temen_bash_coop_idle_timer`], sleep,
+/// then call [`temen_bash_coop_pass_time`] and pump again, `#2575`), the shell exited
+/// (`BASH_COOP_DONE` — read [`temen_bash_coop_exit`]), or the engine trapped (`BASH_COOP_TRAP`).
+/// Returns `-1` with no live session.
 #[no_mangle]
 pub extern "C" fn temen_bash_coop_pump() -> i32 {
     // SAFETY: single-threaded access to the session statics.
@@ -7019,7 +6942,8 @@ pub extern "C" fn temen_bash_coop_pump() -> i32 {
     if s.exit.is_some() {
         return BASH_COOP_DONE;
     }
-    match pump_clockless(&mut s.run) {
+    s.idle_timer_ns = None;
+    match s.run.pump() {
         temen_runtime::PumpStep::Done(out) => match out.exit {
             temen_kernel::ContextExit::Returned(_) => {
                 s.exit = Some(0);
@@ -7035,7 +6959,34 @@ pub extern "C" fn temen_bash_coop_pump() -> i32 {
                 BASH_COOP_TRAP
             }
         },
+        temen_runtime::PumpStep::Idle {
+            next_deadline_ns: Some(ns),
+        } => {
+            s.idle_timer_ns = Some(ns);
+            BASH_COOP_TIMER
+        }
         _ => BASH_COOP_IDLE,
+    }
+}
+
+/// Relative wait deadline in nanoseconds after `temen_bash_coop_pump` returned
+/// [`BASH_COOP_TIMER`], or `-1` when no timer is pending (`#2575`).
+#[no_mangle]
+pub extern "C" fn temen_bash_coop_idle_timer() -> i64 {
+    // SAFETY: single-threaded access to the session statics.
+    unsafe { (*core::ptr::addr_of!(BASH_COOP)).as_ref() }
+        .and_then(|s| s.idle_timer_ns)
+        .map_or(-1, |ns| ns.min(i64::MAX as u64) as i64)
+}
+
+/// Advance the bash session's virtual clock by `ns` nanoseconds after sleeping out a
+/// [`BASH_COOP_TIMER`] wait (`#2575`), waking any timed waits whose deadline elapsed.
+#[no_mangle]
+pub extern "C" fn temen_bash_coop_pass_time(ns: u64) {
+    // SAFETY: single-threaded access to the session statics.
+    if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(BASH_COOP)).as_mut() } {
+        s.idle_timer_ns = None;
+        s.run.pass_time(ns);
     }
 }
 

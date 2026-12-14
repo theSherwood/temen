@@ -13829,10 +13829,17 @@ impl CoopPump {
                 &mut self.parked,
                 &mut obs,
             );
+            let had_finished = !obs.finished.is_empty();
             for (entry, exit) in obs.finished {
                 if let Some(step) = self.handle_entry_finished(entry, exit) {
                     return step;
                 }
+            }
+            if had_finished {
+                // Completing a child domain or thread (e.g. a parked child killed via
+                // `DomainControl::kill`) runs lifecycle exit hooks that can wake a parked parent
+                // (`waitpid`), unpause tasks, or enqueue work. Re-drain before declaring `Idle`.
+                continue;
             }
 
             if let Some(exit) = self.root_world.domain.terminal_exit() {

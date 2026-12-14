@@ -225,32 +225,51 @@ function discardWorker(pool, w) {
   scheduleReap(pool);
 }
 
+// Pack `{ [name]: Uint8Array }`, `[[name, Uint8Array], ...]`, or `[{ name, bytes }, ...]` into the
+// `[u32 count][u32 nameLen][name][u32 dataLen][data]...` registry blob expected by
+// `parse_shell_cmds` / `blob_entries` in `browser/src/lib.rs` (#3362: single shared packer).
+// A `Uint8Array` is passed through verbatim.
+export function packBlob(entries) {
+  if (entries instanceof Uint8Array) return entries;
+  let list = [];
+  if (Array.isArray(entries)) {
+    list = entries.map((e) => (Array.isArray(e) ? e : [e.name, e.bytes]));
+  } else if (entries) {
+    list = Object.entries(entries);
+  }
+  if (!list.length) return new Uint8Array(0);
+  const enc = new TextEncoder();
+  const parts = list.map(([k, v]) => [enc.encode(k), v instanceof Uint8Array ? v : enc.encode(String(v))]);
+  const total = 4 + parts.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, parts.length, true);
+  let off = 4;
+  for (const [k, v] of parts) {
+    dv.setUint32(off, k.length, true); off += 4;
+    out.set(k, off); off += k.length;
+    dv.setUint32(off, v.length, true); off += 4;
+    out.set(v, off); off += v.length;
+  }
+  return out;
+}
+
 export function makeRunner({ module, memory, ex }) {
   const u8 = () => new Uint8Array(memory.buffer);
   const tlsSize = ex.__tls_size.value, tlsAlign = ex.__tls_align.value || 1;
   const pool = poolFor(memory);
-
-  // Pack `{ [name]: Uint8Array }` or `[[name, Uint8Array], ...]` into the `[u32 count][u32 nameLen][name][u32 dataLen][data]...`
-  // blob wire format expected by `parse_shell_cmds` / `blob_entries` in `browser/src/lib.rs`.
-  // A `Uint8Array` is treated as an already-packed registry blob and passed through verbatim.
-  const packBlob = (entries) => {
-    if (entries instanceof Uint8Array) return entries;
-    const list = !entries ? [] : Array.isArray(entries) ? entries : Object.entries(entries);
-    if (!list.length) return new Uint8Array(0);
-    const enc = new TextEncoder();
-    const parts = list.map(([k, v]) => [enc.encode(k), v instanceof Uint8Array ? v : enc.encode(String(v))]);
-    const total = 4 + parts.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
-    const out = new Uint8Array(total);
-    const dv = new DataView(out.buffer);
-    dv.setUint32(0, parts.length, true);
-    let off = 4;
-    for (const [k, v] of parts) {
-      dv.setUint32(off, k.length, true); off += 4;
-      out.set(k, off); off += k.length;
-      dv.setUint32(off, v.length, true); off += 4;
-      out.set(v, off); off += v.length;
+  const sigOff = typeof ex.temen_x2_signal_ptr === 'function' ? Number(ex.temen_x2_signal_ptr()) : 0;
+  const readSig = () => (sigOff ? Atomics.load(new Int32Array(memory.buffer, sigOff, 1), 0) : 0);
+  // #2765 — event-driven wait on `X2_SIGNAL` (no 1 ms `setTimeout` busy polling).
+  const waitSignal = (before, timeoutMs) => {
+    if (sigOff && typeof Atomics.waitAsync === 'function') {
+      const view = new Int32Array(memory.buffer, sigOff, 1);
+      const r = timeoutMs === undefined
+        ? Atomics.waitAsync(view, 0, before)
+        : Atomics.waitAsync(view, 0, before, timeoutMs);
+      return r.async ? r.value : Promise.resolve();
     }
-    return out;
+    return new Promise((r) => queueMicrotask(r));
   };
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
@@ -265,22 +284,42 @@ export function makeRunner({ module, memory, ex }) {
     // Once the run is over, neither its `signal` nor a stop it is still asking reaches the next run,
     // and nothing more is left for it.
     let finished = false, unlisten = null;
-    // #1414 5b-2: what the page leaves for the run, in order. Each `put` leaves one message in the
-    // engine's inbox, or answers `false` while the inbox is full. Then the Worker is woken to take
-    // what is there, and the put is asked again a moment later. Once everything is left, the Worker
-    // is woken to take it.
+    // #1414 5b-2 / #2765: what the page leaves for the run, in order. Each `put` leaves one message
+    // in the engine's inbox, or returns `false` while full; on contention we wait on `X2_SIGNAL`
+    // via `Atomics.waitAsync` (bumped when the Worker drains the inbox or releases the door lock)
+    // instead of 1 ms `setTimeout` polling.
     const pending = [];
+    let waking = false;
     const wake = () => {
-      if (!finished && !ex.temen_x2_wake()) setTimeout(wake, 1);
+      if (finished || waking) return;
+      const before = readSig();
+      if (ex.temen_x2_wake()) return;
+      waking = true;
+      waitSignal(before).then(() => {
+        waking = false;
+        if (!finished) wake();
+      });
     };
+    let flushing = false;
     const flush = () => {
-      for (; pending.length && !finished; pending.shift()) {
-        if (!pending[0]()) {
+      if (flushing) return;
+      flushing = true;
+      (async () => {
+        try {
+          while (pending.length && !finished) {
+            const before = readSig();
+            if (pending[0]()) {
+              pending.shift();
+            } else {
+              wake();
+              await waitSignal(before);
+            }
+          }
           wake();
-          return void setTimeout(flush, 1);
+        } finally {
+          flushing = false;
         }
-      }
-      wake();
+      })();
     };
     const give = (put) => {
       if (finished) return;
@@ -510,11 +549,15 @@ export function makeRunner({ module, memory, ex }) {
         let stopped = false, grace = null, failed = null;
         const stop = () => {
           stopped = true;
-          // Asked until the run's lock was free to be told: it never waits on the page.
-          const ask = () => {
-            if (!finished && !ex.temen_x2_stop(1)) setTimeout(ask, 1);
-          };
-          ask();
+          // Asked until the run's lock was free to be told: never blocks on the main thread, and
+          // waits on `X2_SIGNAL` via `Atomics.waitAsync` rather than 1 ms polling (#2765).
+          (async () => {
+            while (!finished) {
+              const before = readSig();
+              if (ex.temen_x2_stop(1)) return;
+              await waitSignal(before, 16);
+            }
+          })();
           grace = setTimeout(() => {
             tornDown = true;
             reject(Object.assign(new Error('stopped'), { broken: true }));
@@ -594,15 +637,17 @@ export function makeRunner({ module, memory, ex }) {
             } else if (m.kind === 'fail') {
               if (root === w) root = null;
               threads.delete(w);
+              tornDown = true;
               discardWorker(pool, w);
-              end(() => reject(Object.assign(new Error(m.why || 'guest trap'), { faultAddr: m.faultAddr })));
+              end(() => reject(Object.assign(new Error(m.why || 'guest trap'), { faultAddr: m.faultAddr, broken: true })));
             }
           };
           w.onerror = (e) => {
             if (root === w) root = null;
             threads.delete(w);
+            tornDown = true;
             discardWorker(pool, w);
-            reject(new Error(e.message || 'worker error'));
+            reject(Object.assign(new Error(e.message || 'worker error'), { broken: true }));
           };
           w.postMessage({
             kind: 'task',
@@ -631,10 +676,14 @@ export function makeRunner({ module, memory, ex }) {
       finished = true;
       if (unlisten) unlisten();
       if (root) {
+        tornDown = true;
         discardWorker(pool, root);
         root = null;
       }
       if (tornDown) {
+        // #2246: terminating a Worker still running in shared memory can leave Chromium stopping it
+        // ~2 s later inside dlmalloc's spinlock. Poison this pool so the caller rotates to a fresh
+        // `WebAssembly.Memory` (`loadEngine(prev)`) instead of reusing this one.
         pool.broken = true;
         for (const w of threads) discardWorker(pool, w);
         threads.clear();
@@ -663,6 +712,7 @@ export function makeRunner({ module, memory, ex }) {
     });
   };
   runAcrossWorkers.close = () => drainPool(pool);
+  runAcrossWorkers.isBroken = () => pool.broken;
   return runAcrossWorkers;
 }
 

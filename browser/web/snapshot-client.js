@@ -21,8 +21,8 @@ export class SnapshotClient {
     let w = this._workers.get(url);
     if (w) return w;
     if (url === SnapshotClient.NIMC_KEY) this.nimWorkerSpawns = (this.nimWorkerSpawns || 0) + 1; // test hook: reuse ⇒ stays 1
-    const worker = new Worker(new URL('./snapshot-worker.js', import.meta.url), { type: 'module' });
-    w = { worker, seq: 0, pending: new Map(), chunks: new Map(), prewarm: null };
+    const worker = new Worker(new URL('./card-worker.js', import.meta.url), { type: 'module' });
+    w = { worker, seq: 0, pending: new Map(), chunks: new Map(), bash: null, prewarm: null };
     w.ready = new Promise((resolve, reject) => {
       w._resolveReady = resolve;
       w._rejectReady = reject;
@@ -39,6 +39,18 @@ export class SnapshotClient {
         if (onChunk) onChunk(m.bytes);
         return;
       }
+      if (m.type === 'bash-out') {
+        if (w.bash && w.bash.onOut) w.bash.onOut(m.text);
+        return;
+      }
+      if (m.type === 'bash-done') {
+        if (w.bash && w.bash.onDone) w.bash.onDone(m.rc);
+        return;
+      }
+      if (m.type === 'bash-fail') {
+        if (w.bash && w.bash.onFail) w.bash.onFail(m.why);
+        return;
+      }
       if (m.type === 'reply') {
         w.chunks.delete(m.id);
         const resolve = w.pending.get(m.id);
@@ -49,11 +61,12 @@ export class SnapshotClient {
       }
     };
     worker.onerror = (e) => {
-      const err = new Error(e.message || 'snapshot worker error');
+      const err = new Error(e.message || 'card worker error');
       w._rejectReady(err); // no-op once ready has settled
       // Fail every in-flight request so its caller can fall back / report, instead of hanging forever.
       for (const [id, resolve] of w.pending) resolve({ ok: false, error: err.message });
       w.pending.clear();
+      if (w.bash && w.bash.onFail) w.bash.onFail(err.message);
     };
     worker.postMessage({ type: 'init', module: this._engineModule, maxPages: this._maxPages });
     this._workers.set(url, w);
@@ -73,6 +86,17 @@ export class SnapshotClient {
       w.pending.set(id, resolve);
       w.worker.postMessage({ type, id, ...payload });
     });
+  }
+
+  // Terminate and forget the dedicated worker for `key` (private memory → safe anytime, #2246).
+  terminate(key) {
+    const w = this._workers.get(key);
+    if (!w) return;
+    w.bash = null;
+    for (const [, resolve] of w.pending) resolve({ ok: false, error: 'terminated' });
+    w.pending.clear();
+    w.worker.terminate();
+    this._workers.delete(key);
   }
 
   // Open the warm session for `url` on its worker (idempotent per URL). `getBytes()` fetches the module
@@ -115,12 +139,7 @@ export class SnapshotClient {
   async runStream(bytes, stdin, onChunk) {
     const w = this._workerFor(SnapshotClient.STREAM_KEY);
     await w.ready;
-    const id = ++w.seq;
-    if (onChunk) w.chunks.set(id, onChunk);
-    return new Promise((resolve) => {
-      w.pending.set(id, resolve);
-      w.worker.postMessage({ type: 'runStream', id, bytes, stdin: stdin || null });
-    });
+    return this._request(w, 'runStream', { bytes, stdin: stdin || null }, onChunk);
   }
 
   // Run a module's `_start` on the **wasm-JIT tier** off the main thread with **live stdout** (#1141);
@@ -130,12 +149,7 @@ export class SnapshotClient {
   async runJitStream(bytes, stdin, cacheKey, onChunk) {
     const w = this._workerFor(SnapshotClient.STREAM_KEY);
     await w.ready;
-    const id = ++w.seq;
-    if (onChunk) w.chunks.set(id, onChunk);
-    return new Promise((resolve) => {
-      w.pending.set(id, resolve);
-      w.worker.postMessage({ type: 'runJitStream', id, bytes, stdin: stdin || null, cacheKey });
-    });
+    return this._request(w, 'runJitStream', { bytes, stdin: stdin || null, cacheKey }, onChunk);
   }
 
   // Compile a whole Nim program off the main thread, and run it. `getAssets()` resolves `{ bundle }`,
@@ -178,8 +192,83 @@ export class SnapshotClient {
     const w = this._workers.get(SnapshotClient.NIMC_KEY);
     if (!w) return;
     if (w.pending.size === 0) return; // idle → keep the warm worker; nothing to abort
-    w.worker.terminate();
-    this._workers.delete(SnapshotClient.NIMC_KEY);
+    this.terminate(SnapshotClient.NIMC_KEY);
+  }
+
+  // Open an interactive `bash -i` session on a private-memory card worker (#3362, #2246, #2765,
+  // #2575). Keystrokes arriving while the worker starts are buffered automatically and flushed on
+  // open; `close()` terminates the isolated worker cleanly without affecting the page's engine.
+  openBash(key, bytes, bins, { onOut, onDone, onFail }) {
+    this.terminate(key);
+    const w = this._workerFor(key);
+    w.bash = { onOut, onDone, onFail };
+    const queued = [];
+    let opened = false;
+    let closed = false;
+    (async () => {
+      try {
+        await w.ready;
+        if (closed) return;
+        const r = await this._request(w, 'bashOpen', { bytes, bins: bins || null });
+        if (closed) return;
+        if (!r.ok) {
+          if (onFail) onFail(r.error || 'bashOpen failed');
+          return;
+        }
+        opened = true;
+        for (const chunk of queued.splice(0)) {
+          w.worker.postMessage({ type: 'bashKeys', bytes: chunk });
+        }
+      } catch (e) {
+        if (!closed && onFail) onFail(String((e && e.message) || e));
+      }
+    })();
+    return {
+      sendKeys: (chunk) => {
+        if (closed || !chunk || !chunk.length) return;
+        if (!opened) queued.push(chunk);
+        else w.worker.postMessage({ type: 'bashKeys', bytes: chunk });
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        this.terminate(key);
+      },
+    };
+  }
+
+  // Persistent PostgreSQL `--single` session on a private-memory card worker (#3362, #2575):
+  // keeps multi-second boot and queries off the main thread and honors real timers.
+  async pgOpen(key, bytes, image) {
+    const w = this._workerFor(key);
+    await w.ready;
+    return this._request(w, 'pgOpen', { bytes, image });
+  }
+
+  async pgQuery(key, sql) {
+    const w = this._workers.get(key);
+    if (!w) return { ok: false, error: 'postgres worker not open' };
+    await w.ready;
+    return this._request(w, 'pgQuery', { sql });
+  }
+
+  async pgSnapshot(key) {
+    const w = this._workers.get(key);
+    if (!w) return { ok: false, error: 'postgres worker not open' };
+    await w.ready;
+    return this._request(w, 'pgSnapshot', {});
+  }
+
+  async pgClose(key) {
+    const w = this._workers.get(key);
+    if (!w) return;
+    try {
+      await w.ready;
+      await this._request(w, 'pgClose', {});
+    } catch {
+      /* worker already gone */
+    }
+    this.terminate(key);
   }
 
   // Query `url`'s worker for its warm+JIT pre-compile state — `{ ok, jitPrimed, compiles, hits }` (for

@@ -2,14 +2,14 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**296 exports** in 37 families — 262 referenced from JS, 34 referenced by nothing, 64 behind a `cfg`.
+**298 exports** in 37 families — 265 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
 | `(corpus runners)` | 15 | 0 | 0 |
 | `abi` | 1 | 1 | 0 |
 | `alloc` | 1 | 1 | 0 |
-| `bash` | 9 | 9 | 0 |
+| `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
 | `coop` | 73 | 66 | 0 |
@@ -26,10 +26,10 @@
 | `module` | 3 | 0 | 0 |
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
-| `onramp` | 32 | 27 | 0 |
+| `onramp` | 32 | 28 | 0 |
 | `par` | 21 | 21 | 18 |
 | `parse` | 3 | 3 | 0 |
-| `pg` | 6 | 6 | 0 |
+| `pg` | 9 | 9 | 0 |
 | `prep` | 1 | 1 | 0 |
 | `run` | 17 | 17 | 0 |
 | `run0` | 1 | 1 | 0 |
@@ -42,7 +42,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 12 | 12 | 0 |
-| `x2` | 35 | 35 | 35 |
+| `x2` | 36 | 36 | 36 |
 
 ## Exports by family
 
@@ -79,12 +79,10 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_bash_coop_drain`
 - `temen_bash_coop_exit`
 - `temen_bash_coop_feed`
+- `temen_bash_coop_idle_timer`
 - `temen_bash_coop_open`
+- `temen_bash_coop_pass_time`
 - `temen_bash_coop_pump`
-- `temen_bash_drain`
-- `temen_bash_exited`
-- `temen_bash_feed`
-- `temen_bash_session`
 
 ### `callprof`
 
@@ -285,7 +283,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_onramp_timeline_keyframe_at`
 - `temen_onramp_timeline_keyframe_count`
 - `temen_onramp_timeline_len`
-- `temen_onramp_timeline_mouse` — *unreferenced*
+- `temen_onramp_timeline_mouse`
 - `temen_onramp_timeline_open`
 - `temen_onramp_timeline_seek_begin`
 - `temen_onramp_timeline_taped_at`
@@ -327,8 +325,11 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 ### `pg`
 
 - `temen_pg_close`
+- `temen_pg_idle_timer`
 - `temen_pg_open`
+- `temen_pg_pass_time`
 - `temen_pg_query`
+- `temen_pg_resume`
 - `temen_pg_snapshot`
 - `temen_pg_snapshot_len`
 - `temen_pg_snapshot_ptr`
@@ -440,6 +441,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_run` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_set_tls` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_shim_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_signal_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_slot_func` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_slot_unit` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_slot_wasm_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
