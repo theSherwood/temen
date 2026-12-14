@@ -2339,27 +2339,32 @@ async function runShell(c) {
   if (!script.endsWith('\n')) script += '\n';
   const stdinBytes = new TextEncoder().encode(script);
   runNote(rec, { commands: cmds.map((x) => x.name), scriptBytes: stdinBytes.length });
-  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
   setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
   const t0 = performance.now();
   let rv = 0, status = 0, stdout = '', tier = 'interpreter', tierups = 0;
   if (useParallel) {
+    let curPar;
     try {
-      const r = await run(bytes, {
+      curPar = await ensureParRunner();
+      const r = await curPar.run(bytes, {
         shell: true,
         stdin: stdinBytes,
         bins: cmds.map((x) => [x.name, x.bytes]),
         tierup: true,
       });
-      stdout = readParStdout(eng);
+      stdout = readParStdout(curPar.eng);
       rv = r.exit !== null && r.exit !== undefined ? r.exit : Number(r.value ?? 0);
       status = r.exit !== null && r.exit !== undefined ? 5 : 0;
       tierups = r.tierups || 0;
       tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
     } catch (e) {
+      if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
       logTo(c, `parallel shell unavailable (${e.message}); falling back to the interpreter`);
       const r = shellInterp(bytes, stdinBytes, cmdsBlob);
       ({ rv, status, stdout } = r);
+    } finally {
+      if (curPar?.run?.isBroken?.()) rotateParRunner();
     }
   } else {
     const r = shellInterp(bytes, stdinBytes, cmdsBlob);
@@ -2443,29 +2448,34 @@ async function runBash(c) {
   const script = c.editor.getValue();
   const cmdBytes = new TextEncoder().encode(script);
   runNote(rec, { bins: bins.length, scriptBytes: cmdBytes.length });
-  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
   setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
   const t0 = performance.now();
   let rv = 0, status = 0, stdout = '', exitCode = 0, tier = 'interpreter', tierups = 0;
   if (useParallel) {
+    let curPar;
     try {
-      const r = await run(bytes, {
+      curPar = await ensureParRunner();
+      const r = await curPar.run(bytes, {
         posix: true,
         argv: ['bash', '-c', script],
         bins: bins.map((x) => [x.name, x.bytes]),
         tierup: true,
       });
-      stdout = readParStdout(eng);
+      stdout = readParStdout(curPar.eng);
       exitCode = r.exit ?? 0;
       rv = exitCode;
       status = r.exit !== null && r.exit !== undefined ? 5 : 0;
       tierups = r.tierups || 0;
       tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
     } catch (e) {
+      if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
       logTo(c, `parallel bash unavailable (${e.message}); falling back to the interpreter`);
       const r = bashInterp(bytes, cmdBytes, binsBlob);
       ({ rv, status, stdout } = r);
       exitCode = eng.ex.temen_exit_code();
+    } finally {
+      if (curPar?.run?.isBroken?.()) rotateParRunner();
     }
   } else {
     const r = bashInterp(bytes, cmdBytes, binsBlob);
@@ -3231,7 +3241,7 @@ async function runNimc(c) {
     return { bundle };
   };
   const source = c.editor.getValue();
-  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && run);
+  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
   nimPrewarmed = true; // a Run warms the toolchain itself: a pre-warm not yet started would only queue
   setState(c, 'running', useParallel
     ? 'compiling & running Nim on parallel Workers (nifler2 → nimsem → hexer → temen-link)…'
@@ -3241,13 +3251,18 @@ async function runNimc(c) {
   let ranParallel = false;
   try {
     if (useParallel) {
+      let curPar;
       try {
+        curPar = await ensureParRunner();
         nimMainToolchain ??= nimToolchain((await getAssets()).bundle);
-        r = await nimCompileRunParallel(eng, run, nimMainToolchain, source);
+        r = await nimCompileRunParallel(curPar.eng, curPar.run, nimMainToolchain, source);
         ranParallel = true;
       } catch (e) {
+        if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
         logTo(c, `parallel Nim build unavailable (${e.message}); falling back to the cooperative pump`);
         r = null;
+      } finally {
+        if (curPar?.run?.isBroken?.()) rotateParRunner();
       }
     }
     if (!r) {
