@@ -1929,7 +1929,7 @@ fn const_gep_offset(g: &crate::ll::ast::ConstGetElementPtr, types: &Types) -> Re
 /// the globals layout's phase A (assign addresses) before phase B can serialize the actual bytes.
 fn const_size(c: &Constant, types: &Types) -> Result<u64, Error> {
     match c {
-        Constant::Int { bits, .. } if *bits <= 64 => Ok((*bits as u64).div_ceil(8).max(1)),
+        Constant::Int { bits, .. } if *bits <= 64 => Ok(int_alloc_size(*bits)),
         Constant::Float(Float::Single(_)) => Ok(4),
         Constant::Float(Float::Double(_)) => Ok(8),
         // A `blockaddress` is pointer-width (its `get_type` is the unsized `label` type, so it must be
@@ -1979,7 +1979,7 @@ fn const_bytes(
 ) -> Result<Vec<u8>, Error> {
     match c {
         Constant::Int { bits, value } if *bits <= 64 => {
-            let n = (*bits as usize).div_ceil(8).max(1);
+            let n = int_alloc_size(*bits) as usize;
             Ok(value.to_le_bytes()[..n].to_vec())
         }
         Constant::Float(Float::Single(f)) => Ok(f.to_bits().to_le_bytes().to_vec()),
@@ -3038,12 +3038,20 @@ fn emit_fcmp(
     })
 }
 
+/// LLVM x86-64 LP64 DataLayout `getTypeAllocSize` for an integer width (`i64:64-i128:128`): byte
+/// width rounded up to the next power of two (`i1..=i8` -> 1, `i9..=i16` -> 2, `i17..=i32` -> 4,
+/// `i33..=i64` -> 8, `i65..=i128` -> 16). Matches LLVM GEP strides and struct field offsets (even
+/// inside packed `<{ ... }>` structs, e.g. C bitfield `i24` fields, #3370).
+fn int_alloc_size(bits: u32) -> u64 {
+    (bits as u64).div_ceil(8).max(1).next_power_of_two()
+}
+
 /// The size in bytes of an LLVM type (the SysV/§3d layout for the subset we lower). Used to lay
 /// out `alloca` frames and compute GEP strides. SIMD vectors and odd scalars are a clean
 /// `Unsupported` until a later slice.
 fn type_size(ty: &Type, types: &Types) -> Result<u64, Error> {
     match ty {
-        Type::IntegerType { bits } => Ok((*bits as u64).div_ceil(8).max(1)),
+        Type::IntegerType { bits } => Ok(int_alloc_size(*bits)),
         Type::PointerType { .. } => Ok(8),
         Type::FPType(FPType::Single) => Ok(4),
         Type::FPType(FPType::Double) => Ok(8),
@@ -21633,22 +21641,36 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
             } else if vec128_shape(l.loaded_ty.as_ref()).is_some() {
                 (&l.dest, ctx.push(Inst::V128Load { addr, offset }))
             } else if let Some(bits) = nonstd_int_bits(l.loaded_ty.as_ref()) {
-                // Non-power-of-two integer load (e.g. an `i56` niche-discriminant field): temen-IR has no
-                // `iN` load, so read the enclosing `i64` and mask to N bits. The window-bounded read may
-                // touch up to 3 padding/adjacent bytes, discarded by the mask (the narrow-int path
-                // over-reads the same way); a read straddling the window end traps, which is safe.
-                let raw = ctx.push(Inst::Load {
-                    op: temen_ir::LoadOp::I64,
-                    addr,
-                    offset,
-                });
-                let m = ctx.const_i64(((1u64 << bits) - 1) as i64);
-                let v = ctx.push(Inst::IntBin {
-                    ty: IntTy::I64,
-                    op: BinOp::And,
-                    a: raw,
-                    b: m,
-                });
+                // Non-power-of-two integer load (17..=31 in `i32`, 33..=63 in `i64`, e.g. an `i24`
+                // C bitfield or `i56` Rust niche-discriminant field): read the enclosing container
+                // word and mask to `bits` so trailing padding/adjacent bytes never leak (#3370).
+                let v = if bits < 32 {
+                    let raw = ctx.push(Inst::Load {
+                        op: temen_ir::LoadOp::I32,
+                        addr,
+                        offset,
+                    });
+                    let m = ctx.push(Inst::ConstI32(((1u32 << bits) - 1) as i32));
+                    ctx.push(Inst::IntBin {
+                        ty: IntTy::I32,
+                        op: BinOp::And,
+                        a: raw,
+                        b: m,
+                    })
+                } else {
+                    let raw = ctx.push(Inst::Load {
+                        op: temen_ir::LoadOp::I64,
+                        addr,
+                        offset,
+                    });
+                    let m = ctx.const_i64(((1u64 << bits) - 1) as i64);
+                    ctx.push(Inst::IntBin {
+                        ty: IntTy::I64,
+                        op: BinOp::And,
+                        a: raw,
+                        b: m,
+                    })
+                };
                 (&l.dest, v)
             } else if let Some(&(lb, to)) = ctx.s.sext_fused.get(&l.dest) {
                 // Fused signed-narrow load: the result's only use is a same-block `sext`, so emit a
@@ -23895,25 +23917,59 @@ fn finish(ctx: &mut BlockCtx, dest: &Name, idx: ValIdx) -> Result<(), Error> {
     Ok(())
 }
 
-/// The bit width of a **non-power-of-two integer** (33..=63 bits, e.g. an `i56` niche-discriminant
-/// field) that the on-ramp legalizes via the enclosing `i64`. `None` for the natively-handled widths
-/// (≤32 → `i32` container, 64 → `i64`) and non-integers. temen-IR has only `i32`/`i64` memory ops, so a
-/// load of such a width reads the enclosing `i64` and masks to the width; a store splits into exact
-/// byte-width writes (so it never clobbers an adjacent field).
+/// The bit width of a **non-power-of-two integer** (`17..=31` in `i32`, e.g. an `i24` C bitfield,
+/// or `33..=63` in `i64`, e.g. an `i56` Rust niche-discriminant field) that the on-ramp legalizes
+/// via its enclosing container (#3370). `None` for the natively-handled widths (`1..=16`, `32`,
+/// `64`) and non-integers. Loads read the enclosing `i32`/`i64` and mask to `bits`; stores split
+/// into exact `ceil(bits/8)` byte-width writes so they never clobber an adjacent byte.
 fn nonstd_int_bits(ty: &Type) -> Option<u32> {
     match ty {
-        Type::IntegerType { bits } if *bits > 32 && *bits < 64 => Some(*bits),
+        Type::IntegerType { bits } if (*bits > 16 && *bits < 32) || (*bits > 32 && *bits < 64) => {
+            Some(*bits)
+        }
         _ => None,
     }
 }
 
-/// Store a non-power-of-two integer (`bits` in 33..=63, held in an `i64`) **byte-exactly** — exactly
-/// `ceil(bits/8)` bytes, so it never clobbers an adjacent field (unlike an over-write). The low 32
-/// bits go as an `i32`; the remaining 1–3 bytes as `i16`/`i8` chunks shifted down from the high half.
-/// (`bits` ≥ 57 ⇒ 8 bytes ⇒ a plain `i64` store.)
+/// Store a non-power-of-two integer (`17..=31` in `i32`, `33..=63` in `i64`) **byte-exactly** —
+/// `ceil(bits/8)` bytes, so it never clobbers an adjacent field (unlike an over-write).
 fn store_nonstd_int(ctx: &mut BlockCtx, addr: ValIdx, value: ValIdx, bits: u32) {
     use temen_ir::StoreOp;
-    let byte_len = bits.div_ceil(8); // 5..=8 for 33..=63
+    let byte_len = bits.div_ceil(8);
+    if bits < 32 {
+        if byte_len >= 4 {
+            ctx.push_effect(Inst::Store {
+                op: StoreOp::I32,
+                addr,
+                value,
+                offset: 0,
+            });
+            return;
+        }
+        // `bits` in 17..=24 (3 bytes, e.g. `i24`): write low 16 bits at +0 and top byte at +2.
+        ctx.push_effect(Inst::Store {
+            op: StoreOp::I32_16,
+            addr,
+            value,
+            offset: 0,
+        });
+        let c16 = ctx.push(Inst::ConstI32(16));
+        let hi = ctx.push(Inst::IntBin {
+            ty: IntTy::I32,
+            op: BinOp::ShrU,
+            a: value,
+            b: c16,
+        });
+        let c2 = ctx.const_i64(2);
+        let addr2 = ctx.add_i64(addr, c2);
+        ctx.push_effect(Inst::Store {
+            op: StoreOp::I32_8,
+            addr: addr2,
+            value: hi,
+            offset: 0,
+        });
+        return;
+    }
     if byte_len >= 8 {
         ctx.push_effect(Inst::Store {
             op: StoreOp::I64,

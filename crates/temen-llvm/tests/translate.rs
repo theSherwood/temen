@@ -16391,3 +16391,85 @@ pub extern "C" fn run() -> i64 {
     }
     let _ = std::fs::remove_file(&rs_path);
 }
+
+#[test]
+fn odd_int_alloc_size_and_i24_load_store() {
+    // Regression (#3370): LLVM x86-64 LP64 DataLayout gives non-power-of-two integers power-of-two
+    // alloc sizes (`i24 -> 4`, `i48 -> 8`, `i96 -> 16`) even inside packed structs `<{ ... }>`.
+    // Tree-sitter's 24-byte `QueryState` lowers to `<{ i32, i32, i32, i16, i16, i16, i24, [2 x i8] }>`,
+    // which previously strided by 23 bytes instead of 24 and left `load i24` unmasked / `store i24`
+    // overwriting byte +3.
+    let ll = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+%struct.QueryState = type <{ i32, i32, i32, i16, i16, i16, i24, [2 x i8] }>
+
+@arr_i24 = private constant [2 x i24] [i24 1193046, i24 11259375]
+
+define i64 @run() {
+entry:
+  ; 1. Verify packed struct stride (24) and trailing field offset (22) match LLVM DataLayout.
+  %p1 = getelementptr %struct.QueryState, ptr null, i64 1
+  %stride = ptrtoint ptr %p1 to i64
+  %pf = getelementptr %struct.QueryState, ptr null, i64 0, i32 7
+  %foff = ptrtoint ptr %pf to i64
+  %p48 = getelementptr i48, ptr null, i64 1
+  %s48 = ptrtoint ptr %p48 to i64
+  %p96 = getelementptr i96, ptr null, i64 1
+  %s96 = ptrtoint ptr %p96 to i64
+
+  ; 2. Verify `store i24` writes exactly 3 bytes (preserving byte +3 = 0xAA) and `load i24`
+  ; masks off byte +3 so bits 24..31 are zero.
+  %slot = alloca i32, align 4
+  store i32 -1431655766, ptr %slot ; 0xAAAAAAAA
+  store i24 1193046, ptr %slot     ; 0x123456 -> memory becomes 56 34 12 AA
+  %word = load i32, ptr %slot
+  %hi_byte = lshr i32 %word, 24    ; must remain 0xAA (170)
+  %loaded24 = load i24, ptr %slot  ; must be 0x00123456 (not 0xAA123456)
+  %loaded32 = zext i24 %loaded24 to i32
+  %loaded_hi = lshr i32 %loaded32, 24 ; must be 0
+
+  ; 3. Verify `[2 x i24]` constant array uses 4-byte alloc stride for element 1.
+  %e1_ptr = getelementptr [2 x i24], ptr @arr_i24, i64 0, i64 1
+  %e1 = load i24, ptr %e1_ptr
+  %e1_64 = zext i24 %e1 to i64
+
+  ; Combine all checks into one deterministic result:
+  ; stride(24) + foff(22)*100 + s48(8)*10000 + s96(16)*100000
+  ; + hi_byte(170)*10000000 + loaded_hi(0)*1000000000 + (loaded24==0x123456 ? 1 : 0)*10000000000
+  ; + (e1==0xABCDEF ? 1 : 0)*100000000000
+  %ok_load = icmp eq i32 %loaded32, 1193046
+  %ok_load64 = zext i1 %ok_load to i64
+  %ok_e1 = icmp eq i64 %e1_64, 11259375
+  %ok_e1_64 = zext i1 %ok_e1 to i64
+  %hi64 = zext i32 %hi_byte to i64
+  %lhi64 = zext i32 %loaded_hi to i64
+
+  %t1 = mul i64 %foff, 100
+  %a1 = add i64 %stride, %t1
+  %t2 = mul i64 %s48, 10000
+  %a2 = add i64 %a1, %t2
+  %t3 = mul i64 %s96, 100000
+  %a3 = add i64 %a2, %t3
+  %t4 = mul i64 %hi64, 10000000
+  %a4 = add i64 %a3, %t4
+  %t5 = mul i64 %lhi64, 1000000000
+  %a5 = add i64 %a4, %t5
+  %t6 = mul i64 %ok_load64, 10000000000
+  %a6 = add i64 %a5, %t6
+  %t7 = mul i64 %ok_e1_64, 100000000000
+  %res = add i64 %a6, %t7
+  ret i64 %res
+}
+"#;
+    let expected = 24
+        + 22 * 100
+        + 8 * 10_000
+        + 16 * 100_000
+        + 170 * 10_000_000
+        + 10_000_000_000
+        + 100_000_000_000;
+    let got = run_ll_i64("odd_int_alloc_size_and_i24_load_store", ll);
+    assert_eq!(got, expected);
+}
