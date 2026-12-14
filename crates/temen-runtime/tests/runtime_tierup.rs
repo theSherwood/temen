@@ -868,6 +868,219 @@ block 0 () {
     }
 }
 
+/// Regression pin for interactive `bash -i` `^C` over `CoopPump::pump()`: when a parked child
+/// (`cat` blocked on stdin) is killed via `DomainControl::kill()` while its parent (`bash`) is
+/// parked on `waitpid`, `drain_coop_queues` finishes the child and the child's exit hook notifies
+/// the parent's `chld_waitable`. A single `CoopPump::pump()` MUST re-drain and run the woken
+/// parent instead of returning `PumpStep::Idle` prematurely while the parent's slot is ready.
+#[test]
+fn coop_pump_wakes_waiting_parent_when_parked_child_is_killed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use temen_kernel::{
+        CapOutcome, ContextExit, DomainControl, DomainId, GuestMem, LifecycleHooks, WaitIndex,
+        WaitKey, WaitableId, WakeReason,
+    };
+    use temen_runtime::{
+        CapHandler, CapResult, CoopPump, Engine, ExecImageSource, ForkedTwin, GrantKind,
+        InitialGrant, PumpStep, ReplaceImagePlan, SpawnProcessPlan,
+    };
+
+    let child_mod = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v0 = call.cap 100 3 () -> (i64) vh ()
+  return v0
+}
+}
+"#,
+    );
+    let child_eng = compile_bytecode(&child_mod).expect("compile child");
+
+    let parent_mod = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v0 = call.cap 100 1 () -> (i64) vh ()
+  v1 = call.cap 100 2 () -> (i64) vh ()
+  return v1
+}
+}
+"#,
+    );
+
+    struct ChildHooks {
+        ended: Arc<AtomicBool>,
+        parent_waitable: WaitableId,
+        waits: Arc<WaitIndex>,
+    }
+    impl LifecycleHooks for ChildHooks {
+        fn on_domain_exit(&self, _domain: DomainId, _exit: &ContextExit) {
+            self.ended.store(true, Ordering::Release);
+            self.waits
+                .notify_all(WaitKey::Object(self.parent_waitable), WakeReason::Ready);
+        }
+    }
+
+    struct ParkChildCap {
+        child_waitable: WaitableId,
+    }
+    impl CapHandler for ParkChildCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Park {
+                key: WaitKey::Object(self.child_waitable),
+                deadline: None,
+                interruptible: true,
+            }
+        }
+        fn still_waiting(&self, _key: WaitKey) -> bool {
+            true
+        }
+    }
+
+    struct ParentCap {
+        child_eng: Engine,
+        ended: Arc<AtomicBool>,
+        child_ctl: Arc<Mutex<Option<DomainControl>>>,
+        parent_waitable: WaitableId,
+        child_waitable: WaitableId,
+    }
+    impl CapHandler for ParentCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Ready(vec![0])
+        }
+        fn call_ex(
+            &self,
+            _domain: DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapResult {
+            match op {
+                1 => {
+                    let ended = Arc::clone(&self.ended);
+                    let child_ctl = Arc::clone(&self.child_ctl);
+                    let parent_waitable = self.parent_waitable;
+                    let child_waitable = self.child_waitable;
+                    CapResult::SpawnProcess(Box::new(SpawnProcessPlan {
+                        child_pid: Some(2),
+                        fork_factory: Box::new(move |_pid, _did, ctl, waits: Arc<WaitIndex>| {
+                            *child_ctl.lock().unwrap() = Some(ctl);
+                            Some(ForkedTwin {
+                                hooks: Arc::new(ChildHooks {
+                                    ended,
+                                    parent_waitable,
+                                    waits,
+                                }),
+                                caps: Arc::new(ParkChildCap { child_waitable }),
+                                abandon: None,
+                            })
+                        }),
+                        image: ReplaceImagePlan {
+                            source: ExecImageSource::Compiled(self.child_eng.clone()),
+                            args_blob: None,
+                            keep_handles: None,
+                            named_grants: None,
+                            on_commit: Box::new(|_| {}),
+                            on_rollback: None,
+                        },
+                    }))
+                }
+                2 => {
+                    if self.ended.load(Ordering::Acquire) {
+                        CapResult::Kernel(CapOutcome::Ready(vec![130]))
+                    } else {
+                        CapResult::Kernel(CapOutcome::Park {
+                            key: WaitKey::Object(self.parent_waitable),
+                            deadline: None,
+                            interruptible: true,
+                        })
+                    }
+                }
+                _ => CapResult::Kernel(CapOutcome::Ready(vec![0])),
+            }
+        }
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(self.parent_waitable) && !self.ended.load(Ordering::Acquire)
+        }
+    }
+
+    let ended = Arc::new(AtomicBool::new(false));
+    let child_ctl = Arc::new(Mutex::new(None));
+    let cap = Arc::new(ParentCap {
+        child_eng,
+        ended: Arc::clone(&ended),
+        child_ctl: Arc::clone(&child_ctl),
+        parent_waitable: WaitableId(99_101),
+        child_waitable: WaitableId(99_102),
+    });
+    let cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "proc".to_string(),
+            kind: GrantKind::Host {
+                type_id: 100,
+                inner_handle: 1,
+            },
+        }],
+        caps: cap,
+        ..RunConfig::default()
+    };
+    let mut pump =
+        CoopPump::new(compile_bytecode(&parent_mod).expect("compile"), 0, &[], cfg).expect("pump");
+
+    // 1. Both parent (waitpid) and child (read) park -> Idle.
+    assert!(matches!(
+        pump.pump(),
+        PumpStep::Idle {
+            next_deadline_ns: None
+        }
+    ));
+
+    // 2. Kill the parked child (like ^C / SIGINT -> kill_pid -> DomainControl::kill).
+    child_ctl
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("child_ctl captured")
+        .kill();
+
+    // 3. One single pump() MUST reap the killed child, wake the parent, and run parent to Done(130).
+    match pump.pump() {
+        PumpStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![130]));
+            assert!(ended.load(Ordering::Acquire));
+        }
+        other => panic!(
+            "expected Done(Returned([130])) on first pump after child kill, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
 fn test_parallel_platform() -> temen_runtime::ParallelPlatform {
     use std::sync::OnceLock;
     use std::time::Instant;
