@@ -538,19 +538,16 @@ impl CraneliftBridge {
         }
         self.release_carrier_gate_for_park();
         let reason = match deadline {
-            Some(dl) => {
-                let rem = self.world.runtime.deadline_remaining(dl);
-                match self.world.runtime.wait_slot_timeout(slot, rem) {
-                    Some(r) => r,
-                    None => {
-                        if self.world.waits.cancel(key, ctx, WakeReason::Timeout) {
-                            WakeReason::Timeout
-                        } else {
-                            slot.poll().unwrap_or(WakeReason::Timeout)
-                        }
+            Some(dl) => match self.world.runtime.wait_slot_deadline(slot, dl) {
+                Some(r) => r,
+                None => {
+                    if self.world.waits.cancel(key, ctx, WakeReason::Timeout) {
+                        WakeReason::Timeout
+                    } else {
+                        slot.poll().unwrap_or(WakeReason::Timeout)
                     }
                 }
-            }
+            },
             None => self.world.wait_slot_untimed(slot)?,
         };
         if !self.reacquire_carrier_gate_after_park() {

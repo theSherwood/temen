@@ -186,5 +186,6 @@ mod unit_own_funcrefs;
 mod validator_mutants;
 mod vcpu_tls;
 mod vcpu_tls_domains;
+mod virtual_clock;
 mod wasi_named_imports;
 mod wasm_diff;
