@@ -3433,6 +3433,7 @@ async function runPg(c) {
   // `\reset` (a bare meta-command in the editor): drop the saved database and close any live session, so
   // the next Run boots from the pristine image. The way back to a clean slate once a session persists.
   if (c.editor.getValue().trim() === '\\reset') {
+    setState(c, 'running', 'clearing saved database…');
     c.pgEpoch = (c.pgEpoch || 0) + 1;
     c.pgDirty = false;
     if (c.pgSession) {
@@ -3542,6 +3543,7 @@ async function runPg(c) {
     runEnd(rec, { ok: true });
     return;
   }
+  setState(c, 'running', 'running query…');
   c.el.run.disabled = true;
   try {
     let rc, status, stdout, queryMs, sqlBytes;

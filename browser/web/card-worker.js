@@ -44,6 +44,12 @@ let bashDec = null;
 // ---- persistent Postgres state (#2575) ----------------------------------------------------------
 const PG_TIMER = 1;
 let pgSessionOpen = false;
+let pgTurn = Promise.resolve();
+const runPgTurn = (fn) => {
+  const p = pgTurn.then(fn);
+  pgTurn = p.catch(() => {});
+  return p;
+};
 
 // ---- live stdout relay for streaming runs -------------------------------------------------------
 const relay = (id) => {
@@ -336,61 +342,69 @@ self.onmessage = async (e) => {
 
     // ---- persistent Postgres session (#2575 / #3362) --------------------------------------------
     if (msg.type === 'pgOpen') {
-      const mod = msg.bytes;
-      const img = msg.image;
-      const mp = Number(ex.temen_alloc(mod.length));
-      const ip = Number(ex.temen_alloc(img.length));
-      const view = u8();
-      view.set(mod, mp);
-      view.set(img, ip);
-      const t0 = performance.now();
-      const rc0 = Number(ex.temen_pg_open(mp, mod.length, ip, img.length));
-      ex.temen_dealloc(mp, mod.length);
-      ex.temen_dealloc(ip, img.length);
-      const { rc, stdout } = await drivePgTimers(rc0);
-      const ms = performance.now() - t0;
-      const status = Number(ex.temen_status());
-      pgSessionOpen = rc === 0;
-      self.postMessage({ type: 'reply', id: msg.id, ok: true, rc, status, stdout, ms });
+      await runPgTurn(async () => {
+        const mod = msg.bytes;
+        const img = msg.image;
+        const mp = Number(ex.temen_alloc(mod.length));
+        const ip = Number(ex.temen_alloc(img.length));
+        const view = u8();
+        view.set(mod, mp);
+        view.set(img, ip);
+        const t0 = performance.now();
+        const rc0 = Number(ex.temen_pg_open(mp, mod.length, ip, img.length));
+        ex.temen_dealloc(mp, mod.length);
+        ex.temen_dealloc(ip, img.length);
+        const { rc, stdout } = await drivePgTimers(rc0);
+        const ms = performance.now() - t0;
+        const status = Number(ex.temen_status());
+        pgSessionOpen = rc === 0;
+        self.postMessage({ type: 'reply', id: msg.id, ok: true, rc, status, stdout, ms });
+      });
       return;
     }
     if (msg.type === 'pgQuery') {
-      if (!pgSessionOpen) {
-        self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'postgres session not open' });
-        return;
-      }
-      const b = new TextEncoder().encode(msg.sql.endsWith('\n') ? msg.sql : `${msg.sql}\n`);
-      const p = Number(ex.temen_alloc(b.length));
-      u8().set(b, p);
-      const t0 = performance.now();
-      const rc0 = Number(ex.temen_pg_query(p, b.length));
-      ex.temen_dealloc(p, b.length);
-      const { rc, stdout } = await drivePgTimers(rc0);
-      const ms = performance.now() - t0;
-      const status = Number(ex.temen_status());
-      if (rc !== 0) pgSessionOpen = false;
-      self.postMessage({ type: 'reply', id: msg.id, ok: true, rc, status, stdout, ms, sqlBytes: b.length });
+      await runPgTurn(async () => {
+        if (!pgSessionOpen) {
+          self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'postgres session not open' });
+          return;
+        }
+        const b = new TextEncoder().encode(msg.sql.endsWith('\n') ? msg.sql : `${msg.sql}\n`);
+        const p = Number(ex.temen_alloc(b.length));
+        u8().set(b, p);
+        const t0 = performance.now();
+        const rc0 = Number(ex.temen_pg_query(p, b.length));
+        ex.temen_dealloc(p, b.length);
+        const { rc, stdout } = await drivePgTimers(rc0);
+        const ms = performance.now() - t0;
+        const status = Number(ex.temen_status());
+        if (rc !== 0) pgSessionOpen = false;
+        self.postMessage({ type: 'reply', id: msg.id, ok: true, rc, status, stdout, ms, sqlBytes: b.length });
+      });
       return;
     }
     if (msg.type === 'pgSnapshot') {
-      if (Number(ex.temen_pg_snapshot()) !== 0) {
-        self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'snapshot unavailable' });
-        return;
-      }
-      const p = Number(ex.temen_pg_snapshot_ptr());
-      const l = Number(ex.temen_pg_snapshot_len());
-      if (!p || !l) {
-        self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'empty snapshot' });
-        return;
-      }
-      const bytes = u8().slice(p, p + l);
-      self.postMessage({ type: 'reply', id: msg.id, ok: true, bytes }, [bytes.buffer]);
+      await runPgTurn(async () => {
+        if (Number(ex.temen_pg_snapshot()) !== 0) {
+          self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'snapshot unavailable' });
+          return;
+        }
+        const p = Number(ex.temen_pg_snapshot_ptr());
+        const l = Number(ex.temen_pg_snapshot_len());
+        if (!p || !l) {
+          self.postMessage({ type: 'reply', id: msg.id, ok: false, error: 'empty snapshot' });
+          return;
+        }
+        const bytes = u8().slice(p, p + l);
+        self.postMessage({ type: 'reply', id: msg.id, ok: true, bytes }, [bytes.buffer]);
+      });
       return;
     }
     if (msg.type === 'pgClose') {
-      ex.temen_pg_close();
-      pgSessionOpen = false;
-      self.postMessage({ type: 'reply', id: msg.id, ok: true });
+      await runPgTurn(async () => {
+        ex.temen_pg_close();
+        pgSessionOpen = false;
+        self.postMessage({ type: 'reply', id: msg.id, ok: true });
+      });
       return;
     }
 
