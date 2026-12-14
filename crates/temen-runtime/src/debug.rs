@@ -686,76 +686,28 @@ impl RuntimeDebugSession {
     pub fn freeze_artifact(
         &self,
     ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
-        use temen_snapshot::runtime::{ContextFramesKind, RuntimeSnapshotError};
+        use temen_snapshot::runtime::RuntimeSnapshotError;
         if self.exited.is_some() {
             return Err(RuntimeSnapshotError::Malformed(
                 "cannot freeze an exited RuntimeDebugSession",
             ));
         }
         let mut extra: HashMap<DomainId, ExtraDomainFrames> = HashMap::new();
-        let mut capture_task = |entry: &CoopEntry, rewind: bool| {
-            let img = entry.world.image();
-            #[allow(irrefutable_let_patterns)]
-            let Engine::Bytecode(ref code) = img.engine
-            else {
-                return;
-            };
-            let mut exec = entry.task.exec.clone();
-            if rewind {
-                exec.rewind_for_reexec();
-            }
-            let mut fstack = entry.task.fiber_stack.clone();
-            while let Some(active) = fstack.pop() {
-                let fiber_exec = std::mem::replace(&mut exec, active.resumer_exec);
-                let (fslot, _) = temen_kernel::unpack_fiber_handle(active.handle);
-                if let Ok(cf) = fiber_exec.capture_frames(code, ContextFramesKind::Fiber(fslot)) {
-                    extra
-                        .entry(entry.world.domain.id)
-                        .or_default()
-                        .frames
-                        .push(cf);
-                }
-                exec.rewind_for_reexec();
-            }
-            if !exec.has_frames() {
-                return;
-            }
-            let ed = extra.entry(entry.world.domain.id).or_default();
-            if let Some(slot) = entry.task.thread_slot {
-                let handle = entry
-                    .world
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handle_of_slot(slot);
-                if let Some(h) = handle {
-                    ed.thread_tls.insert(h, entry.task.tls);
-                    if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Thread(h as u32)) {
-                        ed.frames.push(cf);
-                    }
-                }
-            } else {
-                ed.root_tls = Some(entry.task.tls);
-                if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Root) {
-                    ed.frames.push(cf);
-                }
-            }
-        };
         for t in &self.runnable {
-            capture_task(t, false);
+            crate::driver::capture_coop_entry_frames(t, false, &mut extra);
         }
         for t in &self.paused {
-            capture_task(t, false);
+            crate::driver::capture_coop_entry_frames(t, false, &mut extra);
         }
         for p in &self.parked {
             let rewind = matches!(
                 p.kind,
                 ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
             );
-            capture_task(&p.entry, rewind);
+            crate::driver::capture_coop_entry_frames(&p.entry, rewind, &mut extra);
         }
         for (_, e) in &self.replay_cap_wakes {
-            capture_task(e, false);
+            crate::driver::capture_coop_entry_frames(e, false, &mut extra);
         }
         let extra_pbs: Vec<&Powerbox> = self
             .checkpoints

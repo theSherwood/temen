@@ -24,6 +24,7 @@ pub struct Moment {
     image: PageImage,
     streams: Option<StdStreamSnapshot>,
     host_caps: Vec<(String, Vec<u8>)>,
+    used_fuel: Option<u64>,
 }
 
 impl Moment {
@@ -39,7 +40,20 @@ impl Moment {
             image,
             streams,
             host_caps,
+            used_fuel: None,
         })
+    }
+
+    /// Attach the session's root `used_fuel` at the moment of capture so restoring the moment
+    /// rewinds fuel accounting too (`#3361`).
+    pub fn with_used_fuel(mut self, used_fuel: u64) -> Self {
+        self.used_fuel = Some(used_fuel);
+        self
+    }
+
+    /// Root `used_fuel` recorded on this moment, if any.
+    pub fn used_fuel(&self) -> Option<u64> {
+        self.used_fuel
     }
 
     /// Restore this moment's window bytes, page protections, and §13 `SharedRegion` aliases into `mem`.

@@ -9111,6 +9111,64 @@ fn quiesce_coop_entries_and_capture(
     ContextExit::Returned(Vec::new())
 }
 
+/// Non-destructively snapshot `entry`'s live Bytecode call stack (including any nested active
+/// `fiber_stack`) into `extra` for canonical `v61` `FrameSnap` encoding. Shared by
+/// [`CoopPump::capture_artifact`] and [`crate::debug::RuntimeDebugSession::freeze_artifact`]
+/// (`INVARIANTS.md` #15).
+pub(crate) fn capture_coop_entry_frames(
+    entry: &CoopEntry,
+    rewind: bool,
+    extra: &mut HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
+) {
+    use temen_snapshot::runtime::ContextFramesKind;
+    let img = entry.world.image();
+    #[allow(irrefutable_let_patterns)]
+    let Engine::Bytecode(ref code) = img.engine
+    else {
+        return;
+    };
+    let mut exec = entry.task.exec.clone();
+    if rewind {
+        exec.rewind_for_reexec();
+    }
+    let mut fstack = entry.task.fiber_stack.clone();
+    while let Some(active) = fstack.pop() {
+        let fiber_exec = std::mem::replace(&mut exec, active.resumer_exec);
+        let (fslot, _) = temen_kernel::unpack_fiber_handle(active.handle);
+        if let Ok(cf) = fiber_exec.capture_frames(code, ContextFramesKind::Fiber(fslot)) {
+            extra
+                .entry(entry.world.domain.id)
+                .or_default()
+                .frames
+                .push(cf);
+        }
+        exec.rewind_for_reexec();
+    }
+    if !exec.has_frames() {
+        return;
+    }
+    let ed = extra.entry(entry.world.domain.id).or_default();
+    if let Some(slot) = entry.task.thread_slot {
+        let handle = entry
+            .world
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_of_slot(slot);
+        if let Some(h) = handle {
+            ed.thread_tls.insert(h, entry.task.tls);
+            if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Thread(h as u32)) {
+                ed.frames.push(cf);
+            }
+        }
+    } else {
+        ed.root_tls = Some(entry.task.tls);
+        if let Ok(cf) = exec.capture_frames(code, ContextFramesKind::Root) {
+            ed.frames.push(cf);
+        }
+    }
+}
+
 /// Multi-domain cooperative single-Carrier round-robin driver (native + wasm32/wasm64 clean, with
 /// `#2967` last-sleeper deadlock settle, Stage 2b child-domain + live-serve scheduling,
 /// Stage 2c wakeable pause queue + `external_wake` doorbell, and Stage 2d durable freeze/thaw).
@@ -10641,6 +10699,7 @@ struct ThawCutContext {
     host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>>,
     attestation: Option<temen_kernel::Attestation>,
     on_domain_created: Option<Arc<dyn Fn(temen_kernel::DomainId, DomainControl) + Send + Sync>>,
+    external_region: Option<Arc<temen_mem::Region>>,
 }
 
 /// Restored domain cut ready to execute (`run_thawed_entry`), serve persistent calls
@@ -10786,6 +10845,7 @@ pub(crate) fn restore_cut_from_artifact(
         host_pic_progs,
         attestation: cfg.attestation,
         on_domain_created: cfg.on_domain_created.clone(),
+        external_region: cfg.external_region.clone(),
     };
 
     restore_domain_from_artifact(
@@ -11445,7 +11505,23 @@ fn restore_domain_from_artifact(
     match &engine {
         Engine::Bytecode(_) => {
             if art.mapped_bytes > 0 || engine.memory_size_log2().is_some() {
-                let m = BytecodeMem::new(init_log2, res_log2, &[]).map_err(|_| {
+                let m = if depth == 0 {
+                    if let Some(ext) = cut.external_region.take() {
+                        BytecodeMem::new_over_region_with_opts(
+                            ext,
+                            init_log2,
+                            res_log2,
+                            &[],
+                            false,
+                            None,
+                        )
+                    } else {
+                        BytecodeMem::new(init_log2, res_log2, &[])
+                    }
+                } else {
+                    BytecodeMem::new(init_log2, res_log2, &[])
+                }
+                .map_err(|_| {
                     RuntimeSnapshotError::Malformed("failed to allocate thawed BytecodeMem")
                 })?;
                 crate::durable::restore_guest_mem_with_regions(
@@ -12396,6 +12472,11 @@ impl DomainSession {
             .first()
             .map(|s| s.used_fuel)
             .unwrap_or(0)
+    }
+
+    /// Restore root `used_fuel` when rewinding an in-memory checkpoint (`Moment`, `#3361`).
+    pub fn set_fuel_used(&self, used_fuel: u64) {
+        self.world.budgets.set_root_used_fuel(used_fuel);
     }
 
     /// Total compiled code bytes currently retained across all non-compacted §22 guest-JIT units.
@@ -13976,6 +14057,45 @@ impl CoopPump {
                 "CoopPump::finish did not return Done",
             )),
         }
+    }
+
+    /// Non-destructively encode this live [`CoopPump`]'s state at any `Idle` / `Paused` / `CapPark`
+    /// boundary into canonical `v61` `FrameSnap` wire bytes (`#3361`), leaving the pump alive to
+    /// continue running afterwards.
+    ///
+    /// Shares [`capture_coop_entry_frames`] with `RuntimeDebugSession::freeze_artifact`
+    /// (`INVARIANTS.md` #15). Refuses if the pump is finished or currently inside an active emitted
+    /// wasm-JIT call.
+    pub fn capture_artifact(
+        &self,
+    ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        if self.done.is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "cannot capture a finished CoopPump",
+            ));
+        }
+        if self.pending_tierup.is_some() || self.pending_jit.is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "cannot capture CoopPump during an active emitted-tier call",
+            ));
+        }
+        let mut extra: HashMap<temen_kernel::DomainId, ExtraDomainFrames> = HashMap::new();
+        for t in &self.runnable {
+            capture_coop_entry_frames(t, false, &mut extra);
+        }
+        for t in &self.paused {
+            capture_coop_entry_frames(t, false, &mut extra);
+        }
+        for p in &self.parked {
+            let rewind = matches!(
+                p.kind,
+                ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
+            );
+            capture_coop_entry_frames(&p.entry, rewind, &mut extra);
+        }
+        self.root_world
+            .quiesce_and_capture_with_frames(0, &extra, &[])
     }
 
     fn drain_fuel_cells(&mut self) {

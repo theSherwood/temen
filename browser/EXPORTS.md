@@ -2,14 +2,14 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**304 exports** in 37 families — 262 referenced from JS, 42 referenced by nothing, 64 behind a `cfg`.
+**296 exports** in 37 families — 262 referenced from JS, 34 referenced by nothing, 64 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
 | `(corpus runners)` | 15 | 0 | 0 |
 | `abi` | 1 | 1 | 0 |
 | `alloc` | 1 | 1 | 0 |
-| `bash` | 10 | 9 | 0 |
+| `bash` | 9 | 9 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
 | `coop` | 73 | 66 | 0 |
@@ -21,17 +21,17 @@
 | `foreign` | 7 | 7 | 7 |
 | `framebuffer` | 4 | 4 | 0 |
 | `jspb` | 2 | 2 | 0 |
-| `link` | 11 | 8 | 0 |
+| `link` | 9 | 8 | 0 |
 | `mem` | 3 | 0 | 0 |
 | `module` | 3 | 0 | 0 |
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
-| `onramp` | 36 | 27 | 0 |
+| `onramp` | 32 | 27 | 0 |
 | `par` | 21 | 21 | 18 |
 | `parse` | 3 | 3 | 0 |
 | `pg` | 6 | 6 | 0 |
 | `prep` | 1 | 1 | 0 |
-| `run` | 18 | 17 | 0 |
+| `run` | 17 | 17 | 0 |
 | `run0` | 1 | 1 | 0 |
 | `selfhost` | 1 | 1 | 0 |
 | `set` | 2 | 2 | 0 |
@@ -76,7 +76,6 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 
 ### `bash`
 
-- `temen_bash_coop_close` — *unreferenced*
 - `temen_bash_coop_drain`
 - `temen_bash_coop_exit`
 - `temen_bash_coop_feed`
@@ -106,6 +105,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_call_interp`
 - `temen_coop_cap_len`
 - `temen_coop_cap_ptr`
+- `temen_coop_capture_artifact` — *unreferenced*
 - `temen_coop_close`
 - `temen_coop_deliver`
 - `temen_coop_deliver_cap`
@@ -121,7 +121,6 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_jit_param_types_ptr`
 - `temen_coop_jit_result_types_len`
 - `temen_coop_jit_result_types_ptr`
-- `temen_coop_jit_wasm_by_handle_len` — *unreferenced*
 - `temen_coop_jit_wasm_by_handle_ptr`
 - `temen_coop_jit_wasm_by_slot_len`
 - `temen_coop_jit_wasm_len`
@@ -225,14 +224,12 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 ### `link`
 
 - `temen_link_child_libs`
-- `temen_link_encode_lib` — *unreferenced*
 - `temen_link_encode_libs`
 - `temen_link_lib_close`
 - `temen_link_lib_open`
 - `temen_link_run`
 - `temen_link_run_lib`
 - `temen_link_run_libs`
-- `temen_link_text` — *unreferenced*
 - `temen_link_text_lib` — *unreferenced*
 - `temen_link_text_libs`
 
@@ -264,14 +261,11 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 
 ### `onramp`
 
-- `temen_onramp_artifact_len` — *unreferenced*
 - `temen_onramp_artifact_ptr`
 - `temen_onramp_close`
 - `temen_onramp_frame_begin`
 - `temen_onramp_freeze`
 - `temen_onramp_key`
-- `temen_onramp_moment_bytes` — *unreferenced*
-- `temen_onramp_moment_clear` — *unreferenced*
 - `temen_onramp_moment_free` — *unreferenced*
 - `temen_onramp_moment_restore` — *unreferenced*
 - `temen_onramp_moment_take` — *unreferenced*
@@ -287,7 +281,6 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_onramp_timeline_begin_tick`
 - `temen_onramp_timeline_close`
 - `temen_onramp_timeline_end_tick`
-- `temen_onramp_timeline_held_bytes` — *unreferenced*
 - `temen_onramp_timeline_key`
 - `temen_onramp_timeline_keyframe_at`
 - `temen_onramp_timeline_keyframe_count`
@@ -356,7 +349,6 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_run_nested`
 - `temen_run_onramp`
 - `temen_run_onramp_fs`
-- `temen_run_onramp_posix` — *unreferenced*
 - `temen_run_pb`
 - `temen_run_pg`
 - `temen_run_reflect`

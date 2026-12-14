@@ -1117,3 +1117,46 @@ fn a_thawed_reactor_reads_on_from_its_vm_fs_file() {
         "the thawed guest reads the file it wrote, from its cursor"
     );
 }
+
+/// `#1719`: `OnrampCaps::fs` runs on `temen_fs::MemFsHandle::with_base_file`, so freezing a
+/// reactor serving a large immutable asset (like DOOM's WAD) omits the base bytes from the
+/// artifact, thaws cleanly when the same base file is re-supplied, and refuses thaw when absent.
+#[test]
+fn base_fs_overlay_omits_large_base_file_from_artifact_and_fails_closed_when_absent() {
+    let mut blob = vec![0xA5u8; 256 * 1024];
+    for (i, b) in blob.iter_mut().take(256).enumerate() {
+        *b = i as u8;
+    }
+    let m = temen_encode::decode_module(FSREAD).expect("decode fsread.temen");
+    let mut live = OnrampReactor::open_with_fs(&m, "data.bin".to_string(), blob.clone())
+        .expect("open fsread with 256 KiB base file");
+    let first = frame_hash(&stepped(&mut live));
+
+    let artifact = live
+        .freeze(&m)
+        .expect("freeze reactor with 256 KiB base file");
+    assert!(
+        artifact.len() < 128 * 1024,
+        "artifact ({} B) must omit the 256 KiB immutable base file (#1719)",
+        artifact.len()
+    );
+
+    // Omitting the base file (or supplying the wrong filename) on thaw must fail closed.
+    assert!(
+        OnrampReactor::thaw(&artifact, &m, None).is_err(),
+        "thaw without re-supplying the base file must fail closed"
+    );
+    assert!(
+        OnrampReactor::thaw(&artifact, &m, Some(("other.bin".to_string(), blob.clone()))).is_err(),
+        "thaw with a mismatched base filename must fail closed"
+    );
+
+    // Re-supplying the base file thaws cleanly and continues identically.
+    let mut thawed = OnrampReactor::thaw(&artifact, &m, Some(("data.bin".to_string(), blob)))
+        .expect("thaw with re-supplied base file");
+    assert_eq!(
+        frame_hash(&stepped(&mut thawed)),
+        first,
+        "thawed reactor renders identically with re-supplied base file"
+    );
+}
