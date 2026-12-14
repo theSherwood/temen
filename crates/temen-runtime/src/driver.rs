@@ -1498,7 +1498,11 @@ impl DomainWorld {
         let mut kernel_mem = None;
         let mut initial_mem_bytes = 0u64;
         let mut va_pool_charge = 0u64;
-        let charge_child_va = runtime.has_domains() || held;
+        let is_child = match prealloc_domain_id {
+            Some(id) => id != temen_kernel::DomainId(0),
+            None => runtime.has_domains(),
+        };
+        let charge_child_va = is_child || held;
 
         let linked_mem_log2 = linked.as_ref().and_then(|s| s.memory_size_log2);
         match &engine {
@@ -1533,7 +1537,7 @@ impl DomainWorld {
                     let is_root_ext = external_region.is_some();
                     let region = match external_region {
                         Some(r) => Some(r),
-                        None if runtime.has_domains() => match runtime.child_window() {
+                        None if is_child => match runtime.child_window() {
                             Some(make) => match make(size_log2) {
                                 Some(r) => Some(r),
                                 None => {
@@ -1673,11 +1677,7 @@ impl DomainWorld {
                 temen_mem::va_pool::give(va_pool_charge);
                 runtime.budgets.refund_tasks(budget, 1);
                 runtime.budgets.refund_mem(budget, initial_mem_bytes);
-                let target = if runtime.has_domains() {
-                    "a child"
-                } else {
-                    "the run"
-                };
+                let target = if is_child { "a child" } else { "the run" };
                 runtime.record_note(format!(
                     "refused {target}: no grant satisfies its import `{missing}`"
                 ));
