@@ -4106,13 +4106,7 @@ fn onramp_run(m: &temen_ir::Module, stdin: &[u8], env: &[Vec<u8>], nested: bool)
         }
         let mut plan = plan::Plan::single(window, &[], &names);
         plan.nodes[0].env = env.to_vec();
-        let Some(root_src) = plan.root_src().ok() else {
-            return PbOutcome::refused(STATUS_UNSUPPORTED);
-        };
-        let Ok(root_mod) = temen_text::parse_module(&root_src) else {
-            return PbOutcome::refused(STATUS_UNSUPPORTED);
-        };
-        let Ok(root_eng) = temen_runtime::compile_bytecode(&root_mod) else {
+        let Ok(root_eng) = plan::build_root_engine(&plan) else {
             return PbOutcome::refused(STATUS_UNSUPPORTED);
         };
         let args = plan.root_grants_and_args(&mut cfg, &[eng], &handles);
@@ -6058,6 +6052,24 @@ fn stash(slot: &mut (*mut u8, usize), data: Vec<u8>) {
 pub(crate) fn stash_out(data: Vec<u8>) {
     // SAFETY: single-reader browser stash, matching `temen_run_onramp` / `temen_compat_run_all`.
     unsafe { stash(&mut *core::ptr::addr_of_mut!(OUT), data) };
+}
+
+/// Stash `data` into the main `ERR` slot (readable via `temen_stderr_ptr`/`_len`).
+pub(crate) fn stash_err(data: Vec<u8>) {
+    // SAFETY: single-reader browser stash.
+    unsafe { stash(&mut *core::ptr::addr_of_mut!(ERR), data) };
+}
+
+/// Record the last execution status (`STATUS_*`) readable via `temen_status`.
+pub(crate) fn set_last_status(status: i32) {
+    // SAFETY: single-threaded browser wasm.
+    unsafe { LAST_STATUS = status };
+}
+
+/// Record the last guest exit code readable via `temen_exit_code`.
+pub(crate) fn set_last_exit_code(code: i32) {
+    // SAFETY: single-threaded browser wasm.
+    unsafe { EXIT_CODE = code };
 }
 
 // ---- Per-function call profiler FFI (opt-in `callprof` feature; tier-up break-even measurement) ---
