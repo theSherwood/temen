@@ -162,6 +162,34 @@ try {
     ? ok('JS-powerbox card: an unbound import refuses the run, naming itself')
     : fail(`JS-powerbox unbound import: ${JSON.stringify(refused)}`);
 
+  // #1717/#1807/#1721/#3364 — the declarative version-1 Plan card: compiles the edited JSON graph
+  // into one verified Temen IR root guest (`temen_plan_validate` → `temen_plan_run`), spawning three
+  // §14 child stages (`echo | upper | cat`) over minted pipes with a split fuel budget.
+  const planCard = 'Declarative Plan (version 1 — §14 pipe graph)';
+  await runCard(page, planCard);
+  const pl = await page.evaluate((sel) => ({
+    state: document.querySelector(`${sel} .state`).dataset.state,
+    result: document.querySelector(`${sel} .result`).textContent.trim(),
+    stdout: document.querySelector(`${sel} .stdout`).textContent,
+  }), card(planCard));
+  pl.state === 'done' && pl.result === '29' && pl.stdout === 'HELLO FROM DECLARATIVE PLAN!\n'
+    ? ok('declarative Plan card: 3-stage §14 Pipe graph ran end-to-end → HELLO FROM DECLARATIVE PLAN!')
+    : fail(`declarative Plan run: ${JSON.stringify(pl)}`);
+
+  // A malformed version fails closed before any guest op runs.
+  await page.evaluate((sel) => {
+    const cm = document.querySelector(`${sel} .CodeMirror`).CodeMirror;
+    cm.setValue(cm.getValue().replace('"version": 1', '"version": 2'));
+  }, card(planCard));
+  await runCard(page, planCard);
+  const planRefused = await page.evaluate((sel) => ({
+    state: document.querySelector(`${sel} .state`).dataset.state,
+    text: document.querySelector(`${sel} .state`).textContent,
+  }), card(planCard));
+  planRefused.state === 'error' && planRefused.text.includes('version')
+    ? ok('declarative Plan card: unsupported plan version fails closed')
+    : fail(`declarative Plan bad version: ${JSON.stringify(planRefused)}`);
+
   // The Lua card mounted a Lua-mode editor with the Lua source…
   const lua = await page.evaluate((sel) => {
     const cm = document.querySelector(`${sel} .CodeMirror`)?.CodeMirror;

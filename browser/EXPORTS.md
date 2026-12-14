@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**302 exports** in 37 families — 269 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
+**306 exports** in 38 families — 273 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -30,6 +30,7 @@
 | `par` | 21 | 21 | 18 |
 | `parse` | 3 | 3 | 0 |
 | `pg` | 9 | 9 | 0 |
+| `plan` | 4 | 4 | 0 |
 | `prep` | 1 | 1 | 0 |
 | `run` | 17 | 17 | 0 |
 | `run0` | 1 | 1 | 0 |
@@ -337,6 +338,13 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_pg_snapshot`
 - `temen_pg_snapshot_len`
 - `temen_pg_snapshot_ptr`
+
+### `plan`
+
+- `temen_plan_add_module`
+- `temen_plan_reset`
+- `temen_plan_run`
+- `temen_plan_validate`
 
 ### `prep`
 

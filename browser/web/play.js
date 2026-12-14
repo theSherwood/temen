@@ -18,6 +18,7 @@ import { initWebGPU, teardownWebGPU, webgpuAvailable } from './webgpu.js';
 import { createEditor, setVimAll, refreshAll } from './editor.js';
 import { formatPgOutput } from './pg-format.js';
 import { definePowerbox } from './powerbox.js';
+import { runPlan, validatePlan } from './plan.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -1645,6 +1646,139 @@ int main(void) {
           (sizeof@l string.0.@1)))))))))))
 `,
   },
+  'Declarative Plan (version 1 — §14 pipe graph)': {
+    kind: 'plan',
+    editable: true,
+    lang: 'js',
+    mode: 'io',
+    desc: 'A run as data (#1717 Option C, #1807, #1721): edit the canonical version-1 JSON graph ' +
+      'document below and click Run. The sandbox compiles your plan into one verified Temen IR ' +
+      'root guest (temen_plan_validate → temen_plan_run), which spawns each stage as a detached ' +
+      '§14 child with its own window, split budget, and named grants, mints Pipe/SharedRegion/Offer ' +
+      'edges inside the sandbox, and joins the pipeline. Module 0 = echo, Module 1 = ASCII upper ' +
+      'filter, Module 2 = cat. Try removing "stdout" from node 2 or setting a tight fuel budget.',
+    modules: [
+      // Module 0: echo — writes a greeting line to its resolved `stdout` stream.
+      `memory 16
+data 20480 "stdout"
+data 20496 "hello from declarative plan!\\n"
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 20480
+  vl = i64.const 6
+  vh = self.resolve vn vl
+  vb = i64.const 20496
+  vbl = i64.const 29
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh (vb, vbl)
+  return vw
+  }
+}
+export 0 func "_start" 0
+`,
+      // Module 1: upper — uppercases ASCII a..z bytes from `stdin` to `stdout`.
+      `memory 16
+data 20480 "stdin"
+data 20496 "stdout"
+func () -> (i64) {
+block 0 () {
+  vinn = i64.const 20480
+  vinl = i64.const 5
+  vin = self.resolve vinn vinl
+  voutn = i64.const 20496
+  voutl = i64.const 6
+  vout = self.resolve voutn voutl
+  vz = i64.const 0
+  br 1(vin, vout, vz)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf = i64.const 24576
+  vone = i64.const 1
+  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vone)
+  vzero = i64.const 0
+  vdone = i64.le_s vn vzero
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
+  }
+}
+export 0 func "_start" 0
+`,
+      // Module 2: cat — copies `stdin` to `stdout` and returns total bytes forwarded.
+      `memory 16
+data 20480 "stdin"
+data 20496 "stdout"
+func () -> (i64) {
+block 0 () {
+  vinn = i64.const 20480
+  vinl = i64.const 5
+  vin = self.resolve vinn vinl
+  voutn = i64.const 20496
+  voutl = i64.const 6
+  vout = self.resolve voutn voutl
+  vz = i64.const 0
+  br 1(vin, vout, vz)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf = i64.const 24576
+  vcap = i64.const 64
+  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vcap)
+  vzero = i64.const 0
+  vdone = i64.le_s vn vzero
+  br_if vdone 2(tot) 3(hi, ho, tot, vn)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64, n: i64) {
+  vbuf3 = i64.const 24576
+  vw = call.cap 0 1 (i64, i64) -> (i64) ho3 (vbuf3, n)
+  vt = i64.add tot3 n
+  br 1(hi3, ho3, vt)
+  }
+}
+export 0 func "_start" 0
+`,
+    ],
+    src: `{
+  "version": 1,
+  "caps": ["stdout"],
+  "nodes": [
+    { "module": 0, "window_log2": 16, "grants": [] },
+    { "module": 1, "window_log2": 16, "grants": [], "budget": { "fuel": 500000, "mem": 1048576, "tasks": 4 } },
+    { "module": 2, "window_log2": 16, "grants": ["stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" },
+    { "from": 1, "from_name": "stdout", "to": 2, "to_name": "stdin" }
+  ]
+}
+`,
+  },
   'Shell (temen-posix — write & run a script)': {
     kind: 'shell',
     parallel: true, // #2376: run pipeline stages & external commands across Web Workers (Executor 2)
@@ -2294,103 +2428,6 @@ function shellInterp(bytes, stdinBytes, cmdsBlob) {
   return { rv, status, stdout };
 }
 
-// A card's Run for the shell: fetch the module (+ its PATH registry — the __stage ring runner and any
-// external commands), feed the editor's script as stdin, run it, show the captured stdout. The shell
-// runs on the bytecode cooperative engine (the wasm-safe interpreter tier that lowers its
-// Instantiator/SharedRegion call.caps), so there is no JIT toggle.
-async function runShell(c) {
-  const ex = c.ex;
-  // The shell carries Instantiator/SharedRegion call.caps, so it runs on the bytecode cooperative engine
-  // (no wasm-JIT tier); the recorder still logs its fetch/run split + cache to the console.
-  const rec = runStart(c, { tier: 'interpreter' });
-  setState(c, 'running', 'fetching shell…');
-  c.el.result.textContent = '';
-  c.el.stdout.textContent = '';
-  c.el.canvas.hidden = true;
-  let bytes;
-  try {
-    bytes = await fetchTimed(rec, c, ex.url);
-  } catch (e) {
-    setState(c, 'error', `${e.message} — run \`node build-onramp-assets.mjs\` to generate it`);
-    logTo(c, `fetch failed: ${e.message}`);
-    runNote(rec, { fetchError: e.message });
-    runEnd(rec, { ok: false });
-    return;
-  }
-  logTo(c, `fetched ${ex.url}: ${bytes.length}B shell`);
-  // The PATH registry (`ex.cmds`: `[{ name, url }]`) — the `__stage` ring runner (concurrent pipelines:
-  // detached §14 children + SharedRegion + futex) and external commands like `primes`. Each is an
-  // optional companion asset: a fetch failure drops just that command (pipelines fall back to memfs
-  // staging; a missing external command is `not found`), so it is logged, not fatal.
-  const cmds = [];
-  for (const cmd of ex.cmds || []) {
-    try {
-      const cb = await fetchTimed(rec, c, cmd.url);
-      cmds.push({ name: cmd.name, bytes: cb });
-      logTo(c, `fetched ${cmd.url}: ${cb.length}B (${cmd.name})`);
-    } catch (e) {
-      logTo(c, `command '${cmd.name}' unavailable (${e.message})`);
-    }
-  }
-  const cmdsBlob = packBlob(cmds);
-  // The editor holds the shell script — it is the shell's stdin. Ensure a trailing newline so the last
-  // line runs (the read-eval loop acts on a completed line).
-  let script = c.editor.getValue();
-  if (!script.endsWith('\n')) script += '\n';
-  const stdinBytes = new TextEncoder().encode(script);
-  runNote(rec, { commands: cmds.map((x) => x.name), scriptBytes: stdinBytes.length });
-  const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
-  setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
-  const t0 = performance.now();
-  let rv = 0, status = 0, stdout = '', tier = 'interpreter', tierups = 0;
-  if (useParallel) {
-    let curPar;
-    try {
-      curPar = await ensureParRunner();
-      const r = await curPar.run(bytes, {
-        shell: true,
-        stdin: stdinBytes,
-        bins: cmds.map((x) => [x.name, x.bytes]),
-        tierup: true,
-      });
-      stdout = readParStdout(curPar.eng);
-      rv = r.exit !== null && r.exit !== undefined ? r.exit : Number(r.value ?? 0);
-      status = r.exit !== null && r.exit !== undefined ? 5 : 0;
-      tierups = r.tierups || 0;
-      tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
-    } catch (e) {
-      if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
-      logTo(c, `parallel shell unavailable (${e.message}); falling back to the interpreter`);
-      const r = shellInterp(bytes, stdinBytes, cmdsBlob);
-      ({ rv, status, stdout } = r);
-    } finally {
-      if (curPar?.run?.isBroken?.()) rotateParRunner();
-    }
-  } else {
-    const r = shellInterp(bytes, stdinBytes, cmdsBlob);
-    ({ rv, status, stdout } = r);
-  }
-  const ms = runStage(rec, `run:${tier}`, performance.now() - t0).toFixed(0);
-  runTier(rec, tier);
-  c.el.stdout.textContent = stdout;
-  c.el.result.textContent = `${rv}`;
-  runNote(rec, { stdoutBytes: stdout.length, tierups });
-  // 0 = OK, 5 = clean Exit (the `exit` builtin); anything else is a decode error / trap.
-  if (status === 0 || status === 5) {
-    setState(c, 'done', `done (${tier}) · status ${status} · ${ms}ms`);
-    logTo(c, `shell run (${tier}) → ${rv} (status ${status}) in ${ms}ms`);
-    runEnd(rec, { ok: true, status, result: rv });
-  } else {
-    setState(c, 'error', `run failed: status ${status} (1=decode 2=unsupported 3=trap)`);
-    logTo(c, `shell run status ${status}`);
-    runEnd(rec, { ok: false, status, result: rv });
-  }
-}
-
-// Run **real GNU bash** single-shot on the bytecode cooperative engine, through the `temen_run_bash`
-// entry (#1080) — it grants the POSIX personality (bash's fd 1/2, signals, fork/exec/wait) and, when
-// `binsBlob` is given, registers each `/bin/<name>` module as a filesystem executable bash can
-// `fork → execve`. The editor text runs as `bash -c '<script>'`. Returns { rv, status, stdout }.
 function bashInterp(bytes, cmdBytes, binsBlob) {
   const p = eng.ex.temen_alloc(bytes.length);
   const cmdP = cmdBytes.length ? eng.ex.temen_alloc(cmdBytes.length) : 0;
@@ -2410,14 +2447,15 @@ function bashInterp(bytes, cmdBytes, binsBlob) {
   return { rv, status, stdout };
 }
 
-// A card's Run for bash: fetch bash.temen (a deploy-built asset — GPLv3, never committed) + the /bin
-// coreutils, run the editor's script as `bash -c`, show the captured stdout. Runs on Executor 2
-// (parallel Web Workers + emitted /bin leaves, #2376) when available and checked, falling back to
-// `temen_run_bash` on the cooperative engine otherwise.
-async function runBash(c) {
+// Unified batch command-shell driver (`shell` and `bash`, INVARIANTS #15 / #3364): fetches the
+// shell module + its companion command registry, runs across Executor 2 parallel Workers when
+// enabled (falling back to the cooperative interpreter), and renders stdout/exit status.
+async function runCommandShell(c) {
   const ex = c.ex;
+  const isBash = ex.kind === 'bash';
+  const label = isBash ? 'bash' : 'shell';
   const rec = runStart(c, { tier: 'interpreter' });
-  setState(c, 'running', 'fetching bash…');
+  setState(c, 'running', `fetching ${label}…`);
   c.el.result.textContent = '';
   c.el.stdout.textContent = '';
   c.el.canvas.hidden = true;
@@ -2425,29 +2463,39 @@ async function runBash(c) {
   try {
     bytes = await fetchTimed(rec, c, ex.url);
   } catch (e) {
-    setState(c, 'error', `${e.message} — bash.temen is built at deploy (GPLv3, never committed): run \`node build-bash-assets.mjs\``);
+    const hint = isBash
+      ? 'bash.temen is built at deploy (GPLv3, never committed): run `node build-bash-assets.mjs`'
+      : 'run `node build-onramp-assets.mjs` to generate it';
+    setState(c, 'error', `${e.message} — ${hint}`);
     logTo(c, `fetch failed: ${e.message}`);
     runNote(rec, { fetchError: e.message });
     runEnd(rec, { ok: false });
     return;
   }
-  logTo(c, `fetched ${ex.url}: ${bytes.length}B bash`);
-  // The /bin registry — each coreutil is an optional companion asset: a fetch failure drops just
-  // that command (bash then reports `not found` for it), so it is logged, not fatal.
-  const bins = [];
+  logTo(c, `fetched ${ex.url}: ${bytes.length}B ${label}`);
+  const cmds = [];
   for (const cmd of ex.cmds || []) {
     try {
       const cb = await fetchTimed(rec, c, cmd.url);
-      bins.push({ name: cmd.name, bytes: cb });
+      cmds.push({ name: cmd.name, bytes: cb });
+      if (!isBash) logTo(c, `fetched ${cmd.url}: ${cb.length}B (${cmd.name})`);
     } catch (e) {
       logTo(c, `command '${cmd.name}' unavailable (${e.message})`);
     }
   }
-  logTo(c, `fetched /bin: ${bins.map((x) => x.name.slice(5)).join(' ')}`);
-  const binsBlob = packBlob(bins);
-  const script = c.editor.getValue();
-  const cmdBytes = new TextEncoder().encode(script);
-  runNote(rec, { bins: bins.length, scriptBytes: cmdBytes.length });
+  if (isBash) logTo(c, `fetched /bin: ${cmds.map((x) => x.name.slice(5)).join(' ')}`);
+  const cmdsBlob = packBlob(cmds);
+  let script = c.editor.getValue();
+  if (!isBash && !script.endsWith('\n')) script += '\n';
+  const scriptBytes = new TextEncoder().encode(script);
+  runNote(rec, isBash
+    ? { bins: cmds.length, scriptBytes: scriptBytes.length }
+    : { commands: cmds.map((x) => x.name), scriptBytes: scriptBytes.length });
+
+  const runCoop = () => {
+    const r = isBash ? bashInterp(bytes, scriptBytes, cmdsBlob) : shellInterp(bytes, scriptBytes, cmdsBlob);
+    return { ...r, exitCode: isBash ? eng.ex.temen_exit_code() : r.rv };
+  };
   const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
   setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
   const t0 = performance.now();
@@ -2456,47 +2504,78 @@ async function runBash(c) {
     let curPar;
     try {
       curPar = await ensureParRunner();
-      const r = await curPar.run(bytes, {
-        posix: true,
-        argv: ['bash', '-c', script],
-        bins: bins.map((x) => [x.name, x.bytes]),
-        tierup: true,
-      });
+      const opts = isBash
+        ? { posix: true, argv: ['bash', '-c', script], bins: cmds.map((x) => [x.name, x.bytes]), tierup: true }
+        : { shell: true, stdin: scriptBytes, bins: cmds.map((x) => [x.name, x.bytes]), tierup: true };
+      const r = await curPar.run(bytes, opts);
       stdout = readParStdout(curPar.eng);
-      exitCode = r.exit ?? 0;
+      exitCode = r.exit ?? Number(r.value ?? 0);
       rv = exitCode;
       status = r.exit !== null && r.exit !== undefined ? 5 : 0;
       tierups = r.tierups || 0;
       tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
     } catch (e) {
       if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
-      logTo(c, `parallel bash unavailable (${e.message}); falling back to the interpreter`);
-      const r = bashInterp(bytes, cmdBytes, binsBlob);
-      ({ rv, status, stdout } = r);
-      exitCode = eng.ex.temen_exit_code();
+      logTo(c, `parallel ${label} unavailable (${e.message}); falling back to the interpreter`);
+      ({ rv, status, stdout, exitCode } = runCoop());
     } finally {
       if (curPar?.run?.isBroken?.()) rotateParRunner();
     }
   } else {
-    const r = bashInterp(bytes, cmdBytes, binsBlob);
-    ({ rv, status, stdout } = r);
-    exitCode = eng.ex.temen_exit_code();
+    ({ rv, status, stdout, exitCode } = runCoop());
   }
   const ms = runStage(rec, `run:${tier}`, performance.now() - t0).toFixed(0);
   runTier(rec, tier);
   c.el.stdout.textContent = stdout;
-  c.el.result.textContent = `${exitCode}`;
-  runNote(rec, { stdoutBytes: stdout.length, exitCode, tierups });
-  // 0 = OK (a final external command exec'd on the root returns directly), 5 = clean Exit
-  // (bash's exit_shell); anything else is a decode error / trap.
+  c.el.result.textContent = `${isBash ? exitCode : rv}`;
+  runNote(rec, { stdoutBytes: stdout.length, ...(isBash ? { exitCode } : {}), tierups });
   if (status === 0 || status === 5) {
-    setState(c, 'done', `done (${tier}) · exit ${exitCode} · ${ms}ms`);
-    logTo(c, `bash run (${tier}) → exit ${exitCode} (status ${status}) in ${ms}ms`);
+    const summary = isBash ? `exit ${exitCode}` : `status ${status}`;
+    setState(c, 'done', `done (${tier}) · ${summary} · ${ms}ms`);
+    logTo(c, `${label} run (${tier}) → ${isBash ? `exit ${exitCode}` : rv} (status ${status}) in ${ms}ms`);
     runEnd(rec, { ok: true, status, result: rv });
   } else {
     setState(c, 'error', `run failed: status ${status} (1=decode 2=unsupported 3=trap)`);
-    logTo(c, `bash run status ${status}`);
+    logTo(c, `${label} run status ${status}`);
     runEnd(rec, { ok: false, status, result: rv });
+  }
+}
+
+// Declarative `version: 1` Plan document card (#1717 Option C, #1807, #1721, #3364): validates
+// the edited JSON plan into a verified Temen IR root guest and runs all §14 child nodes + edges.
+async function runPlanCard(c) {
+  const rec = runStart(c, { tier: 'interpreter', mode: 'plan-v1' });
+  setState(c, 'running', 'validating plan…');
+  c.el.result.textContent = '';
+  c.el.stdout.textContent = '';
+  c.el.canvas.hidden = true;
+  const docText = c.editor.getValue();
+  const check = validatePlan(eng, docText);
+  if (!check.ok) {
+    const msg = check.error || 'plan validation failed';
+    setState(c, 'error', `plan refused: ${msg}`);
+    logTo(c, `plan refused: ${msg}`);
+    runNote(rec, { planError: msg });
+    runEnd(rec, { ok: false });
+    return;
+  }
+  logTo(c, `validated version-1 plan → generated ${check.rootIr.length}B verified root IR`);
+  setState(c, 'running', 'running plan…');
+  const t0 = performance.now();
+  const out = runPlan(eng, c.ex.modules || [], docText, null);
+  const ms = runStage(rec, 'run:plan', performance.now() - t0).toFixed(0);
+  c.el.stdout.textContent = out.stdout;
+  c.el.result.textContent = `${out.value}`;
+  if (out.status === 0 || out.status === 5) {
+    setState(c, 'done', `done (plan v1) · ${ms}ms`);
+    logTo(c, `plan run → ${out.value} (${out.stdout.length}B stdout) in ${ms}ms`);
+    runEnd(rec, { ok: true, status: out.status, result: out.value });
+  } else {
+    const msg = out.stderr.trim() || `plan failed: status ${out.status}`;
+    setState(c, 'error', msg);
+    logTo(c, msg);
+    runNote(rec, { planError: msg });
+    runEnd(rec, { ok: false, status: out.status });
   }
 }
 
@@ -5270,8 +5349,8 @@ async function runDemo(c) {
   if (ex.kind === 'chibicc') return runChibicc(c);
   if (ex.kind === 'selfhost') return runSelfhost(c);
   if (ex.kind === 'nimc') return runNimc(c);
-  if (ex.kind === 'shell') return runShell(c);
-  if (ex.kind === 'bash') return runBash(c);
+  if (ex.kind === 'plan') return runPlanCard(c);
+  if (ex.kind === 'shell' || ex.kind === 'bash') return runCommandShell(c);
   if (ex.kind === 'bash-i' || ex.kind === 'bash-i-coop') return runBashInteractive(c);
   if (ex.kind === 'module') return runModule(c);
   if (ex.kind === 'jspb') return runJsPowerbox(c);
