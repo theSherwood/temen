@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "temen-dap"
 version = "0.0.0"
 edition.workspace = true
@@ -30,3 +31,8 @@ temen-snapshot.workspace = true
 [[bin]]
 name = "temen-dap"
 path = "src/main.rs"
+
+# Consolidated integration test targets (#2595, #3378).
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

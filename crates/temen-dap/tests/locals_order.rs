@@ -11,7 +11,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 /// Two globals declared *before* the frame's locals in the debug table — the shape a link produces

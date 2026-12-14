@@ -5,8 +5,7 @@
 //! decoupled reservation window, seeding the module's data + argv payload into that window, and
 //! running it on its own carrier — no carve, no copy-in, no copy-back.
 
-#[path = "support/detached.rs"]
-mod detached;
+use crate::detached;
 
 use detached::{
     grant, grants, grants_with_limits, module, nester, parent_room_after_refusal, rec,

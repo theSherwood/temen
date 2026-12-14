@@ -8,8 +8,8 @@
 //! op-17 record of the same child to its join on every engine. A deleted coroutine op (op 2,
 //! #2069) rides along.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits, Trap};

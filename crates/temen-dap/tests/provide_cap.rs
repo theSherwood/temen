@@ -5,7 +5,7 @@
 //! `temen-interp/tests/debug_run_cap_park.rs`; a DAP-level round-trip needs a launch that grants
 //! a host proc — the embedder-declared-caps launch, tracked under #1366 slice (c).)
 
-mod support;
+use crate::support;
 use support::{req, response};
 use temen_dap::{DapServer, Json};
 

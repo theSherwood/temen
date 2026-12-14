@@ -3,8 +3,8 @@
 //! `crates/temen/tests/jit_fuzz.rs` exercises `irgen` continuously. A failure here is a
 //! transform bug (or a generator bug), surfaced without a fuzzing toolchain.
 
-#[path = "support/durgen.rs"]
-mod durgen;
+#[allow(unused_imports)]
+use crate::durgen;
 
 #[test]
 fn freeze_thaw_equivalence_over_generated_modules() {

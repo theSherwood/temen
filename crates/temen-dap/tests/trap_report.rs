@@ -7,7 +7,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::req;
 
 /// A guest that dereferences NULL: load from address 0. Under the unconditional #1094 guard,

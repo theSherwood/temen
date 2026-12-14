@@ -8,8 +8,8 @@
 //! budget's `channel` bounding the child (#989), a parent serving its child's `exec` (#744), and the
 //! spawn record's payload, window, pager, budget and region rules (#1863).
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::sync::Arc;
 

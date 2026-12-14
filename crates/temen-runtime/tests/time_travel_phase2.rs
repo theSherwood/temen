@@ -1227,8 +1227,7 @@ block 0 (x: i64) {
     }
 }
 
-#[path = "support/thaw_fuzz.rs"]
-mod thaw_fuzz;
+use crate::thaw_fuzz;
 
 /// `#3342`: Structure-aware `FrameSnap` / `ContextFramesSnap` trust-boundary assertions across
 /// `Engine::Bytecode`, `Engine::Cranelift`, and `RuntimeDebugSession::from_artifact`, plus

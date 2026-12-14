@@ -16,8 +16,8 @@
 //! `call.dyn(slot 5) * 1000 + install2` (= 42 · 1000 + 6) to the shared stdout and return their
 //! reply (the run's value is the original's).
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_encode::encode_module;
 use temen_ir::{cap_id, handles, SpawnRec};

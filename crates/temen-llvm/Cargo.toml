@@ -75,3 +75,10 @@ path = "src/bin/translate.rs"
 # fail deterministically — a latent TLS-caching bug the unoptimized build has been hiding.
 [profile.dev.package."*"]
 opt-level = 2
+
+# #3379: `demo_clay_vs_native` (36k lines of LLVM IR) and `demo_sqlite_vs_native` (257k lines of C)
+# spend minutes inside `temen-llvm`'s own `.ll` parser and lowering passes when the crate itself
+# runs at `opt-level = 0`. Optimizing `temen-llvm` under the `test` profile keeps `debug-assertions`
+# and overflow checks on while slashing translation wall clock.
+[profile.test.package.temen-llvm]
+opt-level = 2

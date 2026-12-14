@@ -21,8 +21,8 @@
 //! `RunConfig::handoff` (2.1b) — it measured the queued transport. A parked-provider cache
 //! (~300-450 ns floor) remains the priced-but-not-queued option if ~740 ns ever matters.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::time::Instant;
 

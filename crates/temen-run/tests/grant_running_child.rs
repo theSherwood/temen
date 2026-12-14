@@ -19,8 +19,7 @@ use temen_runtime::{
     compile_bytecode, compile_cranelift, run, Engine, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 /// Where the first spawn record sits, and the second's: above the durable control words (rec.rs).
 const REC_A: u64 = 17408;

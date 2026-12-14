@@ -8,7 +8,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{event, req, response, LOOP_SUM_DBG};
 
 /// What the debugger reported over one full session — the fields that must match across engines.

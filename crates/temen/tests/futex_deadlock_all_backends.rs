@@ -36,10 +36,10 @@
 //! `jit_fuel.rs`: the poller that wakes its fiber after 1000 polls completes, and the one that
 //! never does exhausts its budget at the identical safepoint.
 
+#[allow(unused_imports)]
+use crate::kernel_lane;
 use std::time::{Duration, Instant};
 use temen_jit::JitOutcome;
-#[path = "support/kernel_lane.rs"]
-mod kernel_lane;
 
 use temen_kernel::{ContextExit, Trap};
 use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};

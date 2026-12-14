@@ -4,7 +4,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{event, req, response};
 
 // `main` (func 0, main.c) calls `lib` (func 1, lib.c — a library's file, `debug.lib 0`). The call is

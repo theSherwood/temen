@@ -6,7 +6,7 @@
 
 use temen_dap::{BytecodeBackend, DapServer, Debuggee, IrPc, Json, Stop, Value, VarValue};
 
-mod support;
+use crate::support;
 use support::{req, response, LOOP_SUM_DBG};
 use temen_text::parse_module;
 

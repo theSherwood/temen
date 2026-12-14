@@ -6,7 +6,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 /// Open "f" (READ|WRITE|CREATE = 1|2|16 = 19, so the one fd both writes and reads) → fd, write the

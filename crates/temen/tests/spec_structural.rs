@@ -6,8 +6,8 @@
 //! differs only in the target op. Together with the value/memory/SIMD suites this homes
 //! every one of the 86 `Inst` variants and all 7 `Terminator`s in a spec row.
 
-#[path = "support/opcode_pin.rs"]
-mod opcode_pin;
+#[allow(unused_imports)]
+use crate::opcode_pin;
 
 use temen::encode::{decode_module, decode_unit, encode_module, encode_unit};
 use temen::verify::verify_module;

@@ -8,8 +8,7 @@
 //! space is the process's.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-#[path = "support/detached.rs"]
-mod detached;
+use crate::detached;
 
 use detached::{
     grants, module, parent_room_after_refusal, returned_i64, run_on_reserved, BackendKind,

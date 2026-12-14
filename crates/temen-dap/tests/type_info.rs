@@ -5,7 +5,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 // One frame with an `int`, a `char *`, a `char[4]` and a two-int struct, all in the window, stopped

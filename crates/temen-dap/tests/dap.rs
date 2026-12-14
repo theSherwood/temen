@@ -4,7 +4,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{event, req, response, LOOP_SUM_DBG};
 
 #[test]

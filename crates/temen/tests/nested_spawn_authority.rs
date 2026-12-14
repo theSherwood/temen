@@ -8,8 +8,8 @@
 //! the spawn machinery itself is known to work.
 #![cfg(unix)]
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{cap_id, handles, Module, SpawnRec};
 use temen_kernel::{ContextExit, Limits};

@@ -20,8 +20,7 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 use temen_ir::{Module, SpawnRec};
 use temen_kernel::{ContextExit, Limits};

@@ -11,8 +11,8 @@
 //! seeds, runs in CI) as the regression + non-vacuity gate; the libFuzzer `wasm_diff` target drives
 //! the *same* `fuzz_one_wasm` from coverage-guided input for the unbounded confinement exploration.
 
-#[path = "support/wasmdiff.rs"]
-mod wasmdiff;
+#[allow(unused_imports)]
+use crate::wasmdiff;
 
 use wasmdiff::{fuzz_one_wasm, Gen};
 

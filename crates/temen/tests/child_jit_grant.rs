@@ -14,8 +14,8 @@
 //! module and installs into the child's own dispatch table; the four outcomes must match the
 //! interpreter's byte-for-byte.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_encode::encode_module;
 use temen_interp::{Trap, Value};

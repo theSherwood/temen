@@ -5,8 +5,8 @@
 //! caller could not reach anyway. It is still the authority the op is made against: a revoked or
 //! forged `Instantiator` must trap `CapFault` on every engine.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits, Trap};

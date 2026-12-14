@@ -4,10 +4,8 @@
 //! resolves each new unit's imports against it, compiles + installs the unit, and registers its name.
 //! Later prompts then reach it through the shared `call.dyn` table.
 
-mod support {
-    #[path = "kernel_unit.rs"]
-    pub mod kernel_unit;
-}
+#[allow(unused_imports)]
+use crate::support;
 
 use std::collections::HashMap;
 use std::sync::Arc;

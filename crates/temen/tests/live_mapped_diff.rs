@@ -6,8 +6,8 @@
 //! coverage-guided version nightly). Per AGENTS.md the masking lowering is fuzzed as its own unit; per
 //! INVARIANTS #9 the interpreter is the oracle a mismatch fails against.
 
-#[path = "support/live_mapped.rs"]
-mod live_mapped;
+#[allow(unused_imports)]
+use crate::live_mapped;
 
 use live_mapped::{case_from_seed, fuzz_one, Cat};
 

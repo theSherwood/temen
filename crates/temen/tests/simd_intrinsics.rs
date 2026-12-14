@@ -7,16 +7,16 @@
 //! Gated `#![cfg(unix)]` (needs the chibicc toolchain, like the other frontend suites).
 #![cfg(unix)]
 
-#[path = "support/repo_root.rs"]
-mod repo_root_mod;
+#[allow(unused_imports)]
+use crate::repo_root_mod;
 use repo_root_mod::repo_root;
 
 use std::process::Command;
 
 use temen_run::{Backend, Outcome, RunConfig, Value};
 
-#[path = "support/chibicc.rs"]
-mod chibicc_mod;
+#[allow(unused_imports)]
+use crate::chibicc_mod;
 use chibicc_mod::chibicc;
 
 fn c_to_ir(src: &str) -> String {

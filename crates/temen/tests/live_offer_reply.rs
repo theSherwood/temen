@@ -12,8 +12,8 @@
 //! bytecode engine's pump and executor 2, and the Cranelift JIT, which must agree (INVARIANTS #9). On the JIT a caller
 //! without a fiber holds its powerbox outright, and one with a fiber shares it in a cell.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_interp::{Trap, Value};
 use temen_ir::handles;

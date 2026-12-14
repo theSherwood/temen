@@ -27,8 +27,8 @@
 //! concurrent child; the priced-but-not-queued parked-provider cache (~300-450 ns floor)
 //! remains the lever if it ever matters.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::time::Instant;
 

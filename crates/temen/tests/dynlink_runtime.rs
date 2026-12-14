@@ -1,10 +1,8 @@
 //! Dynamic linking, end to end: a **plugin compiled at runtime** calls into the **host program**
 //! through the shared `call.dyn` table, with the callee resolved by **name** to its table slot.
 
-mod support {
-    #[path = "kernel_unit.rs"]
-    pub mod kernel_unit;
-}
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::Arc;
 use support::kernel_unit::KernelDomain;

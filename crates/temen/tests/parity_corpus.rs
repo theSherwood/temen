@@ -26,8 +26,8 @@ use std::mem::{discriminant, Discriminant};
 use temen_ir::{Inst, Module, Terminator};
 use temen_parity::{catalog, supports, supports_term, Backend, Focus};
 
-#[path = "support/irgen.rs"]
-mod irgen;
+#[allow(unused_imports)]
+use crate::irgen;
 
 /// Seeds swept by the deterministic generator. Generation is pure and cheap (no compilation), so a
 /// wide sweep is fast and exercises the generator's full op range.

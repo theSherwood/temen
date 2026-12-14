@@ -7,8 +7,8 @@
 //! coverage-guided version nightly). Per AGENTS.md the masking lowering is fuzzed as its own unit; per
 //! INVARIANTS #9 the interpreter is the oracle a mismatch fails against.
 
-#[path = "support/paged.rs"]
-mod paged;
+#[allow(unused_imports)]
+use crate::paged;
 
 use paged::{case_from_seed_pagestate, fuzz_one_pagestate, Cat};
 

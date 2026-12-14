@@ -123,6 +123,20 @@ opt-level = 2
 opt-level = 2
 [profile.test.package.temen-wasm-jit]
 opt-level = 2
+# #3377: post-#3187 unified runtime crates — these execute guest workloads in tests and must not
+# run at opt-level = 0.
+[profile.test.package.temen-bytecode]
+opt-level = 2
+[profile.test.package.temen-kernel]
+opt-level = 2
+[profile.test.package.temen-runtime]
+opt-level = 2
+[profile.test.package.temen-posix]
+opt-level = 2
+[profile.test.package.temen-snapshot]
+opt-level = 2
+[profile.test.package.temen-fiber]
+opt-level = 2
 # And every dependency (the `"*"` glob, which is dependencies only): the JIT generates code with
 # Cranelift, so each JIT run in a test first compiles its module through a dependency, and an
 # unoptimized Cranelift takes longer than the run. A 665-function nim program's `run_powerbox` goes

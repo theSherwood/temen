@@ -3,8 +3,8 @@
 //! the interpreter-vs-JIT differential (`jit_fuzz.rs`). A failure here is a backend
 //! divergence in the durable transform's emitted IR.
 
-#[path = "support/durjit.rs"]
-mod durjit;
+#[allow(unused_imports)]
+use crate::durjit;
 
 #[test]
 fn freeze_thaw_cross_backend_over_generated_modules() {

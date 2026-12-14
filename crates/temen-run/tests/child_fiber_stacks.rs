@@ -2,8 +2,7 @@
 //! root does: its domain's fiber table ends with it. Alone in its binary: the count of live stacks
 //! is the process's.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 use std::sync::Arc;
 use temen_ir::{handles, SpawnRec};

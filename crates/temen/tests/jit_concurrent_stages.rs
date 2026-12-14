@@ -12,8 +12,8 @@
 //! - **canonical futex keys across windows**: `atomic.wait`/`notify` in different windows key on
 //!   the backing identity and rendezvous.
 
-#[path = "support/pipeline.rs"]
-mod pipeline;
+#[allow(unused_imports)]
+use crate::pipeline;
 
 use temen_ir::{handles, Module, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits};

@@ -1,10 +1,8 @@
 //! Host-assisted dynamic linking, end to end over a **serialized** unit (DESIGN.md §22 dynamic linking, the
 //! host-assisted resolve path).
 
-mod support {
-    #[path = "kernel_unit.rs"]
-    pub mod kernel_unit;
-}
+#[allow(unused_imports)]
+use crate::support;
 
 use support::kernel_unit::KernelDomain;
 use temen_encode::{decode_module, encode_module, encode_symbol_table};

@@ -13,8 +13,8 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-#[path = "support/kernel_lane.rs"]
-mod kernel_lane;
+#[allow(unused_imports)]
+use crate::kernel_lane;
 
 use temen_jit::{compile_and_run, JitOutcome};
 use temen_kernel::ContextExit;

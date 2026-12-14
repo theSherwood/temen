@@ -3,8 +3,8 @@
 //! deterministic seed range so they gate on stable CI and cannot silently rot, mirroring
 //! how `fuzz_smoke` mirrors the escape-TCB targets and `jit_fuzz` mirrors `diff`.
 
-#[path = "support/specfuzz.rs"]
-mod specfuzz;
+#[allow(unused_imports)]
+use crate::specfuzz;
 
 /// The op-semantics differential (interp / bytecode / JIT vs the spec `eval`) over seeded
 /// pseudo-random inputs. Compiles a JIT module per seed, so keep the count modest.

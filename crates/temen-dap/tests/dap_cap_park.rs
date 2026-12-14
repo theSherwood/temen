@@ -7,7 +7,7 @@
 //! launch is refused (IMPORTS.md §2.1, fail-closed opt-in); with a non-bytecode/non-powerbox launch
 //! the arg is refused.
 
-mod support;
+use crate::support;
 use support::{req, response};
 use temen_dap::{DapServer, Json};
 
