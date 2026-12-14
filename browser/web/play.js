@@ -3387,12 +3387,13 @@ function persistPg(c) {
     return;
   }
   c.pgSaving = true;
-  (async () => {
+  const epoch = c.pgEpoch || 0;
+  c.pgSavePromise = (async () => {
     let bytes;
     try {
       if (c.pgWorkerKey && snapshotClient) {
         const snap = await snapshotClient.pgSnapshot(c.pgWorkerKey);
-        if (!snap.ok || !snap.bytes) return;
+        if (!snap.ok || !snap.bytes || (c.pgEpoch || 0) !== epoch) return;
         bytes = snap.bytes;
       } else {
         if (eng.ex.temen_pg_snapshot() !== 0) return;
@@ -3405,6 +3406,7 @@ function persistPg(c) {
       logTo(c, `snapshot failed: ${e.message}`);
       return;
     }
+    if ((c.pgEpoch || 0) !== epoch) return;
     try {
       await pgSave(pgKey(c), bytes);
     } catch (e) {
@@ -3412,7 +3414,8 @@ function persistPg(c) {
     }
   })().finally(() => {
     c.pgSaving = false;
-    if (c.pgDirty) {
+    c.pgSavePromise = null;
+    if (c.pgDirty && (c.pgEpoch || 0) === epoch) {
       c.pgDirty = false;
       persistPg(c);
     }
@@ -3430,7 +3433,8 @@ async function runPg(c) {
   // `\reset` (a bare meta-command in the editor): drop the saved database and close any live session, so
   // the next Run boots from the pristine image. The way back to a clean slate once a session persists.
   if (c.editor.getValue().trim() === '\\reset') {
-    await pgClear(pgKey(c));
+    c.pgEpoch = (c.pgEpoch || 0) + 1;
+    c.pgDirty = false;
     if (c.pgSession) {
       if (c.pgWorkerKey && snapshotClient) {
         await snapshotClient.pgClose(c.pgWorkerKey);
@@ -3441,6 +3445,8 @@ async function runPg(c) {
       c.pgSession = false;
       c.el.stop.disabled = true;
     }
+    if (c.pgSavePromise) await c.pgSavePromise;
+    await pgClear(pgKey(c));
     setState(c, 'done', 'saved database cleared — the next Run boots a fresh cluster');
     logTo(c, 'reset: cleared the saved session');
     c.el.run.disabled = broken;
