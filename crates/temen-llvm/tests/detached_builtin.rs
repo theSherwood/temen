@@ -148,17 +148,17 @@ fn poll_kill_and_detach_lower_to_their_ops() {
 }
 
 const LL_GRANT: &str = r#"
-declare i64 @__vm_grant(i32, i64, i64)
+declare i64 @__vm_grant(i32, i64, i64, ptr, i64)
 
-define i64 @hand_down(i32 %inst, i64 %child, i64 %region) {
-  %g = call i64 @__vm_grant(i32 %inst, i64 %child, i64 %region)
+define i64 @hand_down(i32 %inst, i64 %child, i64 %region, ptr %name, i64 %name_len) {
+  %g = call i64 @__vm_grant(i32 %inst, i64 %child, i64 %region, ptr %name, i64 %name_len)
   ret i64 %g
 }
 "#;
 
-/// #2220 / #3263 — a spawner grants a capability into its running child: `__vm_grant` lowers to
-/// `call.cap INSTANTIATOR` op 6 on the `Instantiator` in its first argument, with the child handle
-/// and then the handle it grants — `@hand_down`'s last three parameters, in order.
+/// #2220 / #3263 / #3372 — a spawner grants a capability into its running child: `__vm_grant`
+/// lowers to `call.cap INSTANTIATOR` op 6 on the `Instantiator` in its first argument, with
+/// `(child, handle, name_ptr, name_len)` in order.
 #[test]
 fn grant_lowers_to_op_6_with_the_child_then_the_handle() {
     let t = temen_llvm::translate_ll_str(LL_GRANT).expect("translate");
@@ -185,8 +185,8 @@ fn grant_lowers_to_op_6_with_the_child_then_the_handle() {
     assert_eq!((*ty, *op), (6, 6), "Instantiator op 6");
     assert_eq!(
         (*inst, args.as_slice()),
-        (n - 3, &[n - 2, n - 1][..]),
-        "inst, then (child, handle)"
+        (n - 5, &[n - 4, n - 3, n - 2, n - 1][..]),
+        "inst, then (child, handle, name_ptr, name_len)"
     );
 }
 

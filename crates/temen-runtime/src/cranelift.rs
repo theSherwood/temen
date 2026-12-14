@@ -2212,6 +2212,11 @@ impl CraneliftBridge {
                 }) => {
                     self.world.maybe_activate_pending_freeze();
                     if self.world.is_frame_freezing() {
+                        if let Some((rw, rslot)) = self.world.in_flight_external_call(ctx) {
+                            if self.world.drain_external_reply(ctx, rw, &rslot) {
+                                continue;
+                            }
+                        }
                         return Ok(BridgeCapOutcome::Freeze {
                             completed_results: None,
                         });
@@ -2262,6 +2267,11 @@ impl CraneliftBridge {
                                 || (pf.contains(PollFlags::FREEZE)
                                     && self.world.trigger_frame_freeze())
                             {
+                                if let Some((rw, rslot)) = self.world.in_flight_external_call(ctx) {
+                                    if self.world.drain_external_reply(ctx, rw, &rslot) {
+                                        continue;
+                                    }
+                                }
                                 return Ok(BridgeCapOutcome::Freeze {
                                     completed_results: None,
                                 });
@@ -2395,6 +2405,14 @@ impl CraneliftBridge {
                                     }
                                     WakeReason::Freeze => {
                                         if self.world.trigger_frame_freeze() {
+                                            if let Some((rw, rslot)) =
+                                                self.world.in_flight_external_call(ctx)
+                                            {
+                                                if self.world.drain_external_reply(ctx, rw, &rslot)
+                                                {
+                                                    continue;
+                                                }
+                                            }
                                             return Ok(BridgeCapOutcome::Freeze {
                                                 completed_results: None,
                                             });

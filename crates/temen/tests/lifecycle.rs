@@ -478,7 +478,7 @@ fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
         ),
         (
             "grant",
-            "  vgh = i64.extend_i32_s vout\n  vo = call.cap 6 6 (i32, i64) -> (i32) vinst (vbad, vgh)\n  vr = i64.extend_i32_s vo\n",
+            "  vgh = i64.extend_i32_s vout\n  vo = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vinst (vbad, vgh, vop, vol)\n  vr = i64.extend_i32_s vo\n",
             false,
         ),
     ];

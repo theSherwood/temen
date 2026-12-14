@@ -809,7 +809,9 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             browser_u,
             leaf,
             F,
-            not_yet("wired Offer handles are non-durable (#1681)"),
+            conditional(
+                "durable for cut-internal exclusive AnimatedOffer and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374",
+            ),
             F,
             F,
             F,
@@ -823,7 +825,9 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             browser_u,
             leaf,
             F,
-            not_yet("LiveImpl handles pointing at a running peer domain are non-durable (#1681)"),
+            conditional(
+                "durable for cut-internal LiveOffer and named cut-external LiveOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374",
+            ),
             F,
             F,
             F,

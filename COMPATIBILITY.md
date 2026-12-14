@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**356 of 356 cells audited** (278 ✅ Full · 39 🔶 Conditional · 27 ⛔ Declines · 12 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (278 ✅ Full · 41 🔶 Conditional · 27 ⛔ Declines · 10 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -49,8 +49,8 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 | `Attester` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | ⛔ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `WebGPU` | 🚧 | 🚧 | 🚧 | 🔶 | ⛔ | 🚧 | ⛔ | 🚧 | 🚧 | 🚧 | 🚧 | 🔶 |
 | `HostIface` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 | ✅ | ✅ |
-| `Offer` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `LiveImpl` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🚧 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `Offer` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `LiveImpl` | ✅ | ✅ | ✅ | ✅ | ⛔ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ### Capability notes
 
@@ -99,10 +99,10 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - *Nesting* 🔶 — only a forkable HostIface (carrying a fork factory) crosses into a child
 
 **`Offer`**
-- *Freeze/Thaw* 🚧 — wired Offer handles are non-durable (#1681)
+- *Freeze/Thaw* 🔶 — durable for cut-internal exclusive AnimatedOffer and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374
 
 **`LiveImpl`**
-- *Freeze/Thaw* 🚧 — LiveImpl handles pointing at a running peer domain are non-durable (#1681)
+- *Freeze/Thaw* 🔶 — durable for cut-internal LiveOffer and named cut-external LiveOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374
 
 ## 2. Runtime mechanics (portable probes across execution axes)
 

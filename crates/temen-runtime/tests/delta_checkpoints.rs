@@ -84,6 +84,7 @@ fn minimal_artifact(
         host_caps: vec![],
         context_frames: vec![],
         delta_base: None,
+        animated_providers: vec![],
     }
 }
 

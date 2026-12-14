@@ -242,6 +242,32 @@ impl ProbeBox {
         )
     }
 
+    pub fn grant_pure_offer(
+        &mut self,
+        name: impl Into<String>,
+        engine: Engine,
+        export_idx: u32,
+    ) -> i32 {
+        self.push_grant(name, GrantKind::PureOffer { engine, export_idx })
+    }
+
+    pub fn grant_animated_offer(
+        &mut self,
+        name: impl Into<String>,
+        engine: Engine,
+        export_idx: u32,
+    ) -> i32 {
+        self.push_grant(
+            name,
+            GrantKind::AnimatedOffer {
+                engine,
+                export_idx,
+                policy: None,
+                limits: None,
+            },
+        )
+    }
+
     pub fn grant_host_proc(
         &mut self,
         name: impl Into<String>,

@@ -516,7 +516,11 @@ block 0 (vh: i64) {
 "#;
     let call = r#"
   v764 = i64.extend_i32_u v7
-  vin = call.cap 6 6 (i32, i64) -> (i32) v0 (v5, v764)
+  vgnp = i64.const 17600
+  vgnch = i32.const 115
+  i32.store vgnp vgnch
+  vgnl = i64.const 1
+  vin = call.cap 6 6 (i32, i64, i64, i64) -> (i32) v0 (v5, v764, vgnp, vgnl)
   vin64 = i64.extend_i32_s vin
   vcall = call.cap 268435456 0 (i64) -> (i64) v7 (vin64)"#;
     let r = run(&caller(call, ""), server);
@@ -595,7 +599,11 @@ block 2 (wh: i64, wn: i64) {
 /// The parent's call of `again(h, 1)`, `h` the child's index of the offer over itself.
 const AGAIN_CALL: &str = r#"
   v764 = i64.extend_i32_u v7
-  vin = call.cap 6 6 (i32, i64) -> (i32) v0 (v5, v764)
+  vgnp = i64.const 17600
+  vgnch = i32.const 115
+  i32.store vgnp vgnch
+  vgnl = i64.const 1
+  vin = call.cap 6 6 (i32, i64, i64, i64) -> (i32) v0 (v5, v764, vgnp, vgnl)
   vin64 = i64.extend_i32_s vin
   vone = i64.const 1
   vcall = call.cap 268435456 0 (i64, i64) -> (i64) v7 (vin64, vone)"#;
@@ -712,7 +720,11 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vz = i64.const 0
   vtob = call.cap 6 5 (i32, i64) -> (i32) v0 (vb, vz)
   vtob64 = i64.extend_i32_u vtob
-  vin = call.cap 6 6 (i32, i64) -> (i32) v0 (va, vtob64)
+  vgnp = i64.const 17600
+  vgnch = i32.const 115
+  i32.store vgnp vgnch
+  vgnl = i64.const 1
+  vin = call.cap 6 6 (i32, i64, i64, i64) -> (i32) v0 (va, vtob64, vgnp, vgnl)
   vin64 = i64.extend_i32_s vin
   vtoa = call.cap 6 5 (i32, i64) -> (i32) v0 (va, vz)
   vone = i64.const 1
@@ -889,8 +901,12 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vtob = call.cap 6 5 (i32, i64) -> (i32) v0 (vb, vz)
   vtoa64 = i64.extend_i32_u vtoa
   vtob64 = i64.extend_i32_u vtob
-  vina = call.cap 6 6 (i32, i64) -> (i32) v0 (va, vtob64)
-  vinb = call.cap 6 6 (i32, i64) -> (i32) v0 (vb, vtoa64)
+  vgnp = i64.const 17600
+  vgnch = i32.const 115
+  i32.store vgnp vgnch
+  vgnl = i64.const 1
+  vina = call.cap 6 6 (i32, i64, i64, i64) -> (i32) v0 (va, vtob64, vgnp, vgnl)
+  vinb = call.cap 6 6 (i32, i64, i64, i64) -> (i32) v0 (vb, vtoa64, vgnp, vgnl)
   vina64 = i64.extend_i32_s vina
   vinb64 = i64.extend_i32_s vinb
   vn = i64.const 99

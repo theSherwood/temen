@@ -997,6 +997,16 @@ impl Drop for OsSpawnGuard<'_> {
     }
 }
 
+fn grants_have_live_offer(grants: &[crate::InitialGrant]) -> bool {
+    grants.iter().any(|g| {
+        let mut k = &g.kind;
+        while let crate::powerbox::GrantKind::WithTrust { inner, .. } = k {
+            k = inner;
+        }
+        matches!(k, crate::powerbox::GrantKind::LiveOffer(_))
+    })
+}
+
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
 /// `grant_aliases`, and `import_slot_rules`, returning `Err(import_name)` for the first
 /// unsatisfied required import. Reuses the single `Powerbox::bind_imports_with_rules` binder
@@ -1070,13 +1080,15 @@ impl DomainWorld {
         linked: Option<crate::pic_link::LinkedDomainSeed>,
         cfg: RunConfig,
     ) -> Result<Arc<DomainWorld>, Trap> {
-        let runtime = Runtime::new_with_options(
-            cfg.limits,
-            cfg.mode,
-            cfg.external_wake || cfg.held,
-            cfg.max_mappings,
-        );
+        let external_wake =
+            cfg.external_wake || cfg.held || grants_have_live_offer(&cfg.initial_grants);
+        let runtime =
+            Runtime::new_with_options(cfg.limits, cfg.mode, external_wake, cfg.max_mappings);
         runtime.set_handoff(cfg.handoff && cfg.parallel_tier.is_none());
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(d) = cfg.freeze_drain_timeout {
+            runtime.set_freeze_drain_timeout_ms(d.as_millis().min(u128::from(u64::MAX)) as u64);
+        }
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
@@ -1112,6 +1124,9 @@ impl DomainWorld {
         budget: BudgetId,
         cfg: RunConfig,
     ) -> Result<Arc<DomainWorld>, Trap> {
+        // Reserve the domain's own `DomainId` BEFORE `materialize_grant` so internal provider
+        // worlds (e.g. `GrantKind::AnimatedOffer`) never steal `DomainId(0)` from the root domain.
+        let prealloc_domain_id = runtime.alloc_domain_id();
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         let mut pipes = HashMap::new();
         for g in &cfg.initial_grants {
@@ -1144,6 +1159,7 @@ impl DomainWorld {
         cfg.caps.bind_pool(cap_pool).map_err(|_| Trap::CapFault)?;
         let world = Self::new_in_runtime_inner(
             runtime,
+            Some(prealloc_domain_id),
             engine,
             budget,
             cfg.memory_size_log2,
@@ -1395,6 +1411,7 @@ impl DomainWorld {
     ) -> Result<Arc<DomainWorld>, Trap> {
         Self::new_in_runtime_inner(
             runtime,
+            None,
             engine,
             budget,
             size_override,
@@ -1423,6 +1440,7 @@ impl DomainWorld {
     #[allow(clippy::too_many_arguments)]
     fn new_in_runtime_inner(
         runtime: Arc<Runtime>,
+        prealloc_domain_id: Option<temen_kernel::DomainId>,
         engine: Engine,
         budget: BudgetId,
         size_override: Option<u8>,
@@ -1667,7 +1685,7 @@ impl DomainWorld {
             }
         }
 
-        let domain_id = runtime.alloc_domain_id();
+        let domain_id = prealloc_domain_id.unwrap_or_else(|| runtime.alloc_domain_id());
         let domain = Domain::new(domain_id, budget, hooks);
         runtime.register_domain(&domain);
         let waits = Arc::clone(&runtime.waits);
@@ -2281,6 +2299,147 @@ impl DomainWorld {
         out
     }
 
+    /// Return all live child domains and fork twins in the exact deterministic DFS pre-order used
+    /// by both [`crate::durable::validate_durable_cut_with_internal_powerboxes`] and
+    /// [`Self::capture_world_artifact_with_frames`] (`#3373`, Invariant #15):
+    /// 1. Live joinable §14 children in ascending `ThreadTable` slot order;
+    /// 2. Remaining live detached §14 children in `live_child_domains()` order;
+    /// 3. Live fork twins in ascending `pid` order.
+    pub(crate) fn ordered_live_cut_children(&self) -> Vec<Arc<DomainWorld>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            for (_slot, entry) in tbl.table.live() {
+                if let ChildSlot::Domain(ch) = entry {
+                    seen.insert(ch.world.domain.id);
+                    if ch.world.child_join_exit().is_none() {
+                        out.push(Arc::clone(&ch.world));
+                    }
+                }
+            }
+        }
+        for ch in self.live_child_domains() {
+            if seen.insert(ch.domain.id) && ch.domain.terminal_exit().is_none() {
+                out.push(ch);
+            }
+        }
+        let mut live_twins: Vec<(i32, Arc<DomainWorld>)> = self
+            .fork_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, tw)| tw.domain.terminal_exit().is_none())
+            .map(|(pid, tw)| (*pid, Arc::clone(tw)))
+            .collect();
+        live_twins.sort_by_key(|(pid, _)| *pid);
+        for (_, tw) in live_twins {
+            if seen.insert(tw.domain.id) {
+                out.push(tw);
+            }
+        }
+        out
+    }
+
+    /// If `ctx` has an in-flight outbound `PendingLiveCall::AwaitingReply` targeting a domain
+    /// outside the freezing cut (`!target.is_frame_freezing() && !target.domain.is_freezing()`),
+    /// return its `(reply_waitable, reply_slot)` for the `DrainingExternal` freeze barrier
+    /// (`#3373`).
+    pub(crate) fn in_flight_external_call(
+        &self,
+        ctx: ContextId,
+    ) -> Option<(WaitableId, Arc<temen_kernel::SvcReplySlot>)> {
+        let pending = self
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match pending.get(&ctx) {
+            Some(PendingLiveCall::AwaitingReply {
+                target_world,
+                reply_waitable,
+                reply_slot,
+            }) => {
+                let same_runtime = Arc::ptr_eq(&target_world.runtime, &self.runtime);
+                let target_freezing = same_runtime
+                    && (target_world.is_frame_freezing()
+                        || target_world.domain.poll_flags().contains(PollFlags::FREEZE));
+                if !target_freezing {
+                    Some((*reply_waitable, Arc::clone(reply_slot)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Bounded two-phase `DrainingExternal` wait (`#3373`): wait up to
+    /// `runtime.freeze_drain_timeout_ms()` for an already-in-flight external `LiveOffer` reply to
+    /// arrive so the caller can consume `Ready`, advance PC past the call, and freeze cleanly.
+    /// Returns `true` iff `reply_slot` is ready; `false` if the bound expired (caller freezes with
+    /// the call still pending, causing `validate_durable_cut` to fail closed with `NonDurable`).
+    pub(crate) fn drain_external_reply(
+        &self,
+        ctx: ContextId,
+        reply_w: WaitableId,
+        reply_slot: &Arc<temen_kernel::SvcReplySlot>,
+    ) -> bool {
+        if !reply_slot.is_pending() {
+            return true;
+        }
+        let timeout_ms = self.runtime.freeze_drain_timeout_ms();
+        if timeout_ms == 0 {
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let key = WaitKey::Object(reply_w);
+            let spec = WaiterSpec {
+                domain: self.domain.id,
+                ctx,
+                kind: ContextKind::Root,
+                interruptible: false,
+            };
+            while reply_slot.is_pending() {
+                let pf = self.domain.poll_flags();
+                if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                    return false;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return !reply_slot.is_pending();
+                }
+                match self.waits.register_object_checked(
+                    key,
+                    spec,
+                    || {
+                        let pf = self.domain.poll_flags();
+                        reply_slot.is_pending()
+                            && !pf.contains(PollFlags::ENDED)
+                            && !pf.contains(PollFlags::KILL)
+                    },
+                    || false,
+                ) {
+                    RegisteredPark::Parked { slot, .. } => {
+                        let _ = slot.wait_timeout_blocking(deadline.saturating_duration_since(now));
+                        let _ = self.waits.cancel(key, ctx, WakeReason::Timeout);
+                    }
+                    RegisteredPark::Immediate(_) => {}
+                    RegisteredPark::Paused
+                    | RegisteredPark::Revoked
+                    | RegisteredPark::Interrupted => return !reply_slot.is_pending(),
+                }
+            }
+            !reply_slot.is_pending()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (ctx, reply_w);
+            !reply_slot.is_pending()
+        }
+    }
+
     /// True if a host-captured `FrameSnap` freeze is active on this domain (`#3318`).
     #[inline]
     pub(crate) fn is_frame_freezing(&self) -> bool {
@@ -2871,7 +3030,8 @@ impl DomainWorld {
         extra: &HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
         extra_pbs: &[&crate::powerbox::Powerbox],
     ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
-        crate::durable::validate_durable_cut_with_internal_powerboxes(self, extra_pbs)?;
+        let cut_plan =
+            crate::durable::validate_durable_cut_with_internal_powerboxes(self, extra_pbs)?;
         let effective_tls = extra
             .get(&self.domain.id)
             .and_then(|e| e.root_tls)
@@ -2884,11 +3044,19 @@ impl DomainWorld {
             .unwrap_or(root_tls);
         let mut cut_regions = Vec::new();
         let mut region_id_to_idx = std::collections::BTreeMap::new();
+        for ap in &cut_plan.animated_providers {
+            crate::durable::collect_world_regions(
+                &ap.world,
+                &mut cut_regions,
+                &mut region_id_to_idx,
+            );
+        }
         let art = self.capture_world_artifact_with_frames(
             effective_tls,
             extra,
             &mut cut_regions,
             &mut region_id_to_idx,
+            &cut_plan,
             true,
         );
         Ok(crate::durable::encode_captured(&art))
@@ -2897,12 +3065,14 @@ impl DomainWorld {
     /// Capture this quiesced durable domain (and any live threads, fibers, `ServeHandler`s,
     /// §14 detached children, fork twins, cut pipes/regions, host caps, and 3-dim `BudgetTree`)
     /// into a [`temen_snapshot::runtime::RuntimeArtifact`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_world_artifact_with_frames(
         &self,
         root_tls: i64,
         extra: &HashMap<temen_kernel::DomainId, ExtraDomainFrames>,
         cut_regions: &mut Vec<temen_snapshot::runtime::RegionSnap>,
         region_id_to_idx: &mut std::collections::BTreeMap<u64, u32>,
+        cut_plan: &crate::durable::CutPlan,
         is_root: bool,
     ) -> temen_snapshot::runtime::RuntimeArtifact {
         crate::durable::collect_world_regions(self, cut_regions, region_id_to_idx);
@@ -3013,7 +3183,7 @@ impl DomainWorld {
             .clone();
 
         // Capture completed-but-unjoined threads and both completed and live §14 detached children
-        // preserving their exact generational `ThreadTable` handles across v61 freeze/thaw.
+        // preserving their exact generational `ThreadTable` handles across v62 freeze/thaw.
         let mut detached_children: Vec<temen_snapshot::runtime::DetachedChildSnap> = Vec::new();
         let mut seen_child_ids = std::collections::HashSet::new();
         let mut live_joinable_children: Vec<(i32, Arc<DomainWorld>)> = Vec::new();
@@ -3064,7 +3234,15 @@ impl DomainWorld {
                 }
             }
         }
-        let parent_digest = self.module_digest.unwrap_or([0u8; 32]);
+        let parent_digest = self
+            .module_digest
+            .or_else(|| {
+                self.image()
+                    .engine
+                    .source_module()
+                    .map(crate::durable::module_digest)
+            })
+            .unwrap_or([0u8; 32]);
         let child_module_ir = |ch: &DomainWorld, ch_digest: [u8; 32]| -> Option<Vec<u8>> {
             if ch_digest != parent_digest {
                 ch.image()
@@ -3089,6 +3267,7 @@ impl DomainWorld {
                 extra,
                 cut_regions,
                 region_id_to_idx,
+                cut_plan,
                 false,
             );
             let module_ir = child_module_ir(&ch, ch_art.module_digest);
@@ -3109,6 +3288,7 @@ impl DomainWorld {
                     extra,
                     cut_regions,
                     region_id_to_idx,
+                    cut_plan,
                     false,
                 );
                 let module_ir = child_module_ir(&ch, ch_art.module_digest);
@@ -3123,7 +3303,7 @@ impl DomainWorld {
             }
         }
 
-        let live_twins: Vec<(i32, Arc<DomainWorld>)> = self
+        let mut live_twins: Vec<(i32, Arc<DomainWorld>)> = self
             .fork_twins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3131,6 +3311,7 @@ impl DomainWorld {
             .filter(|(_, tw)| tw.domain.terminal_exit().is_none())
             .map(|(pid, tw)| (*pid, Arc::clone(tw)))
             .collect();
+        live_twins.sort_by_key(|(pid, _)| *pid);
         let mut twins: Vec<temen_snapshot::runtime::TwinSnap> =
             Vec::with_capacity(live_twins.len());
         for (pid, tw) in live_twins {
@@ -3140,6 +3321,7 @@ impl DomainWorld {
                 extra,
                 cut_regions,
                 region_id_to_idx,
+                cut_plan,
                 false,
             );
             let module_ir = child_module_ir(&tw, tw_art.module_digest);
@@ -3162,6 +3344,7 @@ impl DomainWorld {
             context_frames,
             cut_regions,
             region_id_to_idx,
+            cut_plan,
             is_root,
         )
     }
@@ -7166,6 +7349,12 @@ fn step_carrier_once_inner<O: StepObserver>(
                         if world.is_frame_freezing()
                             || (pf.contains(PollFlags::FREEZE) && world.trigger_frame_freeze())
                         {
+                            if let Some((rw, rslot)) = world.in_flight_external_call(task.ctx) {
+                                if world.drain_external_reply(task.ctx, rw, &rslot) {
+                                    task.exec.rewind_for_reexec();
+                                    continue;
+                                }
+                            }
                             task.exec.rewind_for_reexec();
                             return CarrierPause::Frozen;
                         }
@@ -7222,6 +7411,14 @@ fn step_carrier_once_inner<O: StepObserver>(
                                 }
                                 world.maybe_activate_pending_freeze();
                                 if world.is_frame_freezing() {
+                                    if let Some((rw, rslot)) =
+                                        world.in_flight_external_call(task.ctx)
+                                    {
+                                        if world.drain_external_reply(task.ctx, rw, &rslot) {
+                                            task.exec.rewind_for_reexec();
+                                            continue;
+                                        }
+                                    }
                                     task.exec.rewind_for_reexec();
                                     return CarrierPause::Frozen;
                                 }
@@ -8296,6 +8493,24 @@ fn drive_parallel_loop(
                     tok.leave(&mut task.tls);
                 }
                 if matches!(reason, WakeReason::Freeze) && world.trigger_frame_freeze() {
+                    if matches!(kind, ParkKind::CapCall) {
+                        if let Some((rw, rslot)) = world.in_flight_external_call(task.ctx) {
+                            if world.drain_external_reply(task.ctx, rw, &rslot) {
+                                if let Some(ref mut lg) = lane_guard {
+                                    if let Some(g) = LaneGuard::acquire_blocking(
+                                        &world.budgets,
+                                        world.domain.budget,
+                                        || world.domain.terminal_exit().is_some(),
+                                    ) {
+                                        **lg = Some(g);
+                                    }
+                                }
+                                let _ = world.draw_fuel(fuel);
+                                task.exec.rewind_for_reexec();
+                                continue;
+                            }
+                        }
+                    }
                     if matches!(
                         kind,
                         ParkKind::Futex | ParkKind::CapFutex { .. } | ParkKind::CapCall
@@ -9104,6 +9319,19 @@ fn quiesce_coop_entries_and_capture(
         }
     }
     for mut entry in entries {
+        if let Some((rw, rslot)) = entry.world.in_flight_external_call(entry.task.ctx) {
+            if entry.world.drain_external_reply(entry.task.ctx, rw, &rslot) {
+                let _ = step_carrier_once(
+                    &entry.world,
+                    CarrierId(0),
+                    &mut entry.task,
+                    &mut entry.fuel,
+                    false,
+                    false,
+                    None,
+                );
+            }
+        }
         entry.world.refund_fuel(&mut entry.fuel);
         entry.world.record_frozen_carrier_task(&mut entry.task);
     }
@@ -10682,6 +10910,16 @@ struct PendingClifThread {
     resumed_exec: ExecState,
 }
 
+struct DeferredLiveOffer {
+    owner_world: Arc<DomainWorld>,
+    owner_cut_idx: Option<usize>,
+    handle: i32,
+    name: Option<String>,
+    target_domain_idx: u32,
+    export_idx: u32,
+    inline_self: bool,
+}
+
 struct ThawCutContext {
     runtime: Arc<Runtime>,
     budgets: Arc<BudgetTree>,
@@ -10697,6 +10935,21 @@ struct ThawCutContext {
     host_jit_grant: Option<JitGrantConfig>,
     host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary>,
     host_pic_progs: HashMap<[u8; 32], Arc<crate::pic_link::LinkedProgram>>,
+    /// Restoring host's materialized `initial_grants` (plus `grant_aliases`) keyed by name,
+    /// used to re-bind `DurableHandleKind::ExternalOffer` via structural superset matching
+    /// (`entry_covers_ops`, `#3373`).
+    host_external_grants: HashMap<String, crate::powerbox::CapEntry>,
+    /// Cut-internal `AnimatedProvider`s restored from root `TAG_ANIMATED_PROVIDERS` (`#3373`).
+    live_animated_providers: Vec<Arc<crate::powerbox::AnimatedProvider>>,
+    /// Restored domains in exact DFS pre-order matching `CutPlan::domain_indices` (`#3373`).
+    domains: Vec<Arc<DomainWorld>>,
+    /// Deferred cut-internal `LiveOffer` handles wired in Phase 2 once `domains` is complete.
+    deferred_live_offers: Vec<DeferredLiveOffer>,
+    /// Domains awaiting Phase 2 `bind_imports_with_rules` after `deferred_live_offers` are wired.
+    domains_to_bind: Vec<(Arc<DomainWorld>, Vec<Option<crate::ImportSlotRule>>, bool)>,
+    /// Pre-reserved `DomainId(0)` for the thawed root domain so Phase 0b `AnimatedProvider`s
+    /// never steal `DomainId(0)` from root (`#3373`).
+    root_domain_id: Option<temen_kernel::DomainId>,
     attestation: Option<temen_kernel::Attestation>,
     on_domain_created: Option<Arc<dyn Fn(temen_kernel::DomainId, DomainControl) + Send + Sync>>,
     external_region: Option<Arc<temen_mem::Region>>,
@@ -10750,7 +11003,7 @@ fn resolve_nested_engine(
 
 /// Single shared cut restoration path for `run_thawed_entry`, `DomainSession::from_artifact`,
 /// `RuntimeDebugSession::from_artifact`, and recursive live `detached_children` / `twins`
-/// (`#3318`, `#3098`, `#3034`, Invariant #15).
+/// (`#3318`, `#3098`, `#3034`, `#3373`, Invariant #15).
 pub(crate) fn restore_cut_from_artifact(
     engine: Engine,
     entry_func: u32,
@@ -10774,9 +11027,10 @@ pub(crate) fn restore_cut_from_artifact(
         .unwrap_or_else(temen_ir::default_reserved_log2)
         .max(init_log2);
 
-    // 1. Cut-wide multi-dimension budget validation & reconciliation (`#3100`, `#3149`, `#3160`):
-    //    derive true cut `mem` (growth + nested windows + regions + pipe capacities + fibers) and
-    //    `tasks` (root + live threads + nested domains) without trusting `TAG_BUDGETS` `used_*`.
+    // 1. Cut-wide multi-dimension budget validation & reconciliation (`#3100`, `#3149`, `#3160`,
+    //    `#3373`): derive true cut `mem` (growth + nested windows + animated providers + regions +
+    //    pipe capacities + fibers) and `tasks` (root + live threads + nested domains) without
+    //    trusting `TAG_BUDGETS` `used_*`.
     let cut_account = crate::durable::account_snapshot_cut(art, declared_bytes)?;
     let budgets = if art.budgets.is_empty() {
         Arc::new(BudgetTree::new(cfg.limits))
@@ -10794,8 +11048,14 @@ pub(crate) fn restore_cut_from_artifact(
         });
 
     let mode = cfg.mode;
-    let runtime = Runtime::new_with_budgets(Arc::clone(&budgets), mode, cfg.external_wake);
+    let external_wake = cfg.external_wake || grants_have_live_offer(&cfg.initial_grants);
+    let runtime = Runtime::new_with_budgets(Arc::clone(&budgets), mode, external_wake);
+    let root_domain_id = runtime.alloc_domain_id();
     runtime.set_handoff(cfg.handoff);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(d) = cfg.freeze_drain_timeout {
+        runtime.set_freeze_drain_timeout_ms(d.as_millis().min(u128::from(u64::MAX)) as u64);
+    }
     if let Some(f) = cfg.child_window.clone() {
         runtime.set_child_window(f);
     }
@@ -10828,11 +11088,48 @@ pub(crate) fn restore_cut_from_artifact(
         }
     }
 
+    // Materialize the restoring host's `initial_grants` once so both root powerbox seeding and
+    // cut-wide `ExternalOffer` structural superset matching share the exact same live entries.
+    let mut root_grants: Vec<(String, crate::powerbox::CapEntry)> =
+        Vec::with_capacity(cfg.initial_grants.len());
+    let mut host_external_grants: HashMap<String, crate::powerbox::CapEntry> = HashMap::new();
+    {
+        let mut pipes = HashMap::new();
+        for g in &cfg.initial_grants {
+            let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg, &mut pipes)
+                .map_err(|_| RuntimeSnapshotError::Malformed("failed to materialize thaw grant"))?;
+            host_external_grants.insert(g.name.clone(), entry.clone());
+            root_grants.push((g.name.clone(), entry));
+        }
+        for (alias, target) in &cfg.grant_aliases {
+            if !host_external_grants.contains_key(alias) {
+                if let Some(ent) = host_external_grants.get(target).cloned() {
+                    host_external_grants.insert(alias.clone(), ent);
+                }
+            }
+        }
+    }
+
+    // Reconstruct cut-internal `RuntimeSharedRegion`s once at depth 0 before restoring any
+    // `AnimatedProvider`s, root, children, or twins so all share the exact same live `Arc`s.
+    let mut live_regions = Vec::with_capacity(art.regions.len());
+    for r in &art.regions {
+        let rid = runtime.alloc_region_id();
+        let space = runtime.alloc_shared_mem_space();
+        let created =
+            crate::region::RuntimeSharedRegion::from_bytes(&r.bytes, rid, space, false)
+                .map_err(|_| RuntimeSnapshotError::Malformed("failed to allocate thawed region"))?;
+        if r.sealed_write {
+            created.seal_write_for_restore();
+        }
+        live_regions.push(created);
+    }
+
     let mut cut = ThawCutContext {
         runtime,
         budgets,
         host_res_cap,
-        live_regions: Vec::new(),
+        live_regions,
         region_snaps: art.regions.clone(),
         pipes_by_id: HashMap::new(),
         mode,
@@ -10843,12 +11140,71 @@ pub(crate) fn restore_cut_from_artifact(
         host_jit_grant,
         host_pic_libs,
         host_pic_progs,
+        host_external_grants,
+        live_animated_providers: Vec::with_capacity(art.animated_providers.len()),
+        domains: Vec::new(),
+        deferred_live_offers: Vec::new(),
+        domains_to_bind: Vec::new(),
+        root_domain_id: Some(root_domain_id),
         attestation: cfg.attestation,
         on_domain_created: cfg.on_domain_created.clone(),
         external_region: cfg.external_region.clone(),
     };
 
-    restore_domain_from_artifact(
+    // Phase 0b: Restore cut-internal exclusive `AnimatedProvider` worlds from
+    // `TAG_ANIMATED_PROVIDERS` before root so `DurableHandleKind::AnimatedOffer` resolves
+    // directly in Phase 1 (`#3373`).
+    let root_digest = cfg
+        .module_digest
+        .or_else(|| (art.module_digest != [0u8; 32]).then_some(art.module_digest))
+        .unwrap_or([0u8; 32]);
+    for ap_snap in &art.animated_providers {
+        let policy = crate::durable::offer_policy_from_u8(ap_snap.policy)?;
+        let prov_engine = resolve_nested_engine(
+            &engine,
+            root_digest,
+            ap_snap.artifact.module_digest,
+            ap_snap.module_ir.as_deref(),
+        )?;
+        let imp = prov_engine
+            .impl_exports()
+            .get(ap_snap.export_idx as usize)
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "animated provider export_idx OOB",
+            ))?;
+        let ops = prov_engine.interface_named_ops(imp.interface).ok_or(
+            RuntimeSnapshotError::Malformed("animated provider interface OOB"),
+        )?;
+        let func_indices = imp.ops.clone();
+        let type_id = cut.runtime.intern_iface(&ops);
+        let prov_restored = restore_domain_from_artifact(
+            prov_engine,
+            0,
+            &[],
+            &ap_snap.artifact,
+            BudgetId::ROOT,
+            1,
+            true,
+            false,
+            &mut cut,
+            None,
+            None,
+        )?;
+        cut.live_animated_providers
+            .push(Arc::new(crate::powerbox::AnimatedProvider {
+                world: prov_restored.world,
+                export_idx: ap_snap.export_idx,
+                type_id,
+                policy,
+                ops,
+                func_indices,
+                busy: Arc::new(AtomicBool::new(false)),
+                poisoned: AtomicBool::new(ap_snap.poisoned),
+            }));
+    }
+
+    // Phase 1: Recursively build root + live detached children + live fork twins in DFS pre-order.
+    let restored = restore_domain_from_artifact(
         engine,
         entry_func,
         entry_args,
@@ -10856,9 +11212,53 @@ pub(crate) fn restore_cut_from_artifact(
         BudgetId::ROOT,
         0,
         allow_idle,
+        true,
         &mut cut,
         Some(cfg),
-    )
+        Some(root_grants),
+    )?;
+
+    // Phase 2: Wire all deferred cut-internal `LiveOffer` handles once `cut.domains` is complete,
+    // then run `bind_imports_with_rules` on every domain in the cut (`#3373`).
+    for def in cut.deferred_live_offers {
+        let target_world = cut.domains.get(def.target_domain_idx as usize).ok_or(
+            RuntimeSnapshotError::Malformed("live offer target_domain_idx OOB"),
+        )?;
+        if def.inline_self && def.owner_cut_idx != Some(def.target_domain_idx as usize) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "inline_self live offer targets different domain",
+            ));
+        }
+        let entry = crate::powerbox::make_live_offer_entry_inner(
+            &cut.runtime,
+            target_world,
+            def.export_idx,
+            def.name.clone(),
+            def.inline_self,
+        )
+        .map_err(|_| RuntimeSnapshotError::Malformed("live offer export_idx OOB"))?;
+        let mut pb = def.owner_world.powerbox.lock_mut();
+        pb.pin_exact(def.handle, entry, def.name.as_deref())
+            .map_err(|_| RuntimeSnapshotError::Malformed("failed to pin live offer handle"))?;
+        if def.inline_self {
+            pb.self_export_handles.insert(def.export_idx, def.handle);
+        }
+    }
+    for (w, rules, is_root) in cut.domains_to_bind {
+        let eng = w.engine();
+        let mut pb = w.powerbox.lock_mut();
+        if is_root {
+            if pb.bind_imports_with_rules(&eng, &rules).is_err() {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "failed to bind imports on thaw",
+                ));
+            }
+        } else {
+            let _ = pb.bind_imports_with_rules(&eng, &[]);
+        }
+    }
+
+    Ok(restored)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10870,8 +11270,10 @@ fn restore_domain_from_artifact(
     budget_id: BudgetId,
     depth: usize,
     allow_idle: bool,
+    register_in_cut_domains: bool,
     cut: &mut ThawCutContext,
     root_cfg: Option<RunConfig>,
+    root_grants: Option<Vec<(String, crate::powerbox::CapEntry)>>,
 ) -> Result<RestoredCut, temen_snapshot::runtime::RuntimeSnapshotError> {
     use temen_snapshot::runtime::{ContextFramesKind, PageSnapState, RuntimeSnapshotError};
 
@@ -11177,25 +11579,8 @@ fn restore_domain_from_artifact(
         }
     }
 
-    // 1c. Reconstruct cut-internal `RuntimeSharedRegion`s once at root (`TAG_REGIONS` lives at
-    //     `depth == 0` so root + live children/twins all index the exact same live `Arc`s) and
-    //     deduplicate `PipeState`s by non-zero `id` across the cut (`#3098`).
-    if depth == 0 && cut.live_regions.is_empty() && !art.regions.is_empty() {
-        cut.live_regions.reserve(art.regions.len());
-        for r in &art.regions {
-            let rid = cut.runtime.alloc_region_id();
-            let space = cut.runtime.alloc_shared_mem_space();
-            let created =
-                crate::region::RuntimeSharedRegion::from_bytes(&r.bytes, rid, space, false)
-                    .map_err(|_| {
-                        RuntimeSnapshotError::Malformed("failed to allocate thawed region")
-                    })?;
-            if r.sealed_write {
-                created.seal_write_for_restore();
-            }
-            cut.live_regions.push(created);
-        }
-    }
+    // 1c. Reuse cut-wide `RuntimeSharedRegion`s built in Phase 0 and deduplicate `PipeState`s by
+    //     non-zero `id` across the cut (`#3098`).
     let live_regions = &cut.live_regions;
     let mut live_pipes: Vec<Arc<crate::region::PipeState>> = Vec::with_capacity(art.pipes.len());
     for p in &art.pipes {
@@ -11234,20 +11619,15 @@ fn restore_domain_from_artifact(
         live_pipes.push(pipe);
     }
 
-    // 2. Materialize initial grants (for root), merge captured durable handles, and bind imports.
+    // 2. Seed initial grants (for root), merge captured durable handles (pinning `ExternalOffer` /
+    //    `AnimatedOffer` and deferring cut-internal `LiveOffer` to Phase 2).
     let mut initial_svc_requests = Vec::new();
     let mut import_slot_rules = Vec::new();
     let cfg_digest = root_cfg.as_ref().and_then(|c| c.module_digest);
     let mut powerbox = if let Some(mut cfg) = root_cfg {
         initial_svc_requests = std::mem::take(&mut cfg.initial_svc_requests);
         import_slot_rules = cfg.import_slot_rules.clone();
-        let mut grants = Vec::with_capacity(cfg.initial_grants.len());
-        let mut pipes = HashMap::new();
-        for g in &cfg.initial_grants {
-            let entry = materialize_grant(&cut.runtime, budget_id, g, &cfg, &mut pipes)
-                .map_err(|_| RuntimeSnapshotError::Malformed("failed to materialize thaw grant"))?;
-            grants.push((g.name.clone(), entry));
-        }
+        let grants = root_grants.unwrap_or_default();
         let mut pb = if cfg.initial_slot_generations.is_empty() {
             Powerbox::new(engine.imports().len())
         } else {
@@ -11260,8 +11640,41 @@ fn restore_domain_from_artifact(
                     .map_err(|_| RuntimeSnapshotError::Malformed("failed to pin thaw grant"))?;
             }
         } else {
+            // Names handled directly by durable offer entries in `TAG_HANDLES` (`ExternalOffer`,
+            // `AnimatedOffer`, `LiveOffer`) are pinned at their exact snapshot `(slot, gen)` below
+            // rather than inserted at a fresh slot here; also reserve those slots so unrelated
+            // host `initial_grants` never squat on them (`#3373`).
+            let grant_names: std::collections::HashSet<&str> =
+                grants.iter().map(|(n, _)| n.as_str()).collect();
+            let mut handled_offer_names: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            let mut reserved_slots: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            for dh in &art.handles {
+                let is_offer = matches!(
+                    dh.kind,
+                    temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
+                        | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
+                        | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. }
+                );
+                if is_offer {
+                    if let Some(ref n) = dh.name {
+                        handled_offer_names.insert(n.as_str());
+                    }
+                    if dh.handle >= 0 {
+                        reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
+                    }
+                } else if dh.handle >= 0
+                    && dh.name.as_deref().is_none_or(|n| !grant_names.contains(n))
+                {
+                    reserved_slots.insert(temen_ir::handles::slot_of(dh.handle));
+                }
+            }
             for (name, entry) in grants {
-                pb.insert(entry, Some(&name))
+                if handled_offer_names.contains(name.as_str()) {
+                    continue;
+                }
+                pb.insert_avoiding(entry, Some(&name), &reserved_slots)
                     .map_err(|_| RuntimeSnapshotError::Malformed("failed to insert thaw grant"))?;
             }
         }
@@ -11270,7 +11683,80 @@ fn restore_domain_from_artifact(
     } else {
         Powerbox::new(engine.imports().len())
     };
+    let mut local_deferred_live_offers: Vec<(i32, Option<String>, u32, u32, bool)> = Vec::new();
     for dh in &art.handles {
+        match &dh.kind {
+            temen_snapshot::runtime::DurableHandleKind::ExternalOffer { ops } => {
+                let name = dh.name.as_deref().filter(|s| !s.is_empty()).ok_or(
+                    RuntimeSnapshotError::Malformed("unnamed external offer handle"),
+                )?;
+                let host_entry =
+                    cut.host_external_grants
+                        .get(name)
+                        .ok_or(RuntimeSnapshotError::Malformed(
+                            "missing external offer grant on thaw",
+                        ))?;
+                if crate::powerbox::entry_covers_ops(host_entry, ops).is_none() {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "external offer interface mismatch on thaw",
+                    ));
+                }
+                let mut cloned = host_entry.clone();
+                cloned.label = Some(name.to_string());
+                powerbox
+                    .pin_exact(dh.handle, cloned, Some(name))
+                    .map_err(|_| {
+                        RuntimeSnapshotError::Malformed("failed to pin external offer handle")
+                    })?;
+                continue;
+            }
+            temen_snapshot::runtime::DurableHandleKind::LiveOffer {
+                target_domain_idx,
+                export_idx,
+                inline_self,
+            } => {
+                local_deferred_live_offers.push((
+                    dh.handle,
+                    dh.name.clone(),
+                    *target_domain_idx,
+                    *export_idx,
+                    *inline_self,
+                ));
+                continue;
+            }
+            temen_snapshot::runtime::DurableHandleKind::AnimatedOffer {
+                provider_idx,
+                export_idx,
+                policy,
+            } => {
+                let want_policy = crate::durable::offer_policy_from_u8(*policy)?;
+                let prov = cut
+                    .live_animated_providers
+                    .get(*provider_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed(
+                        "animated offer provider_idx OOB",
+                    ))?;
+                if prov.export_idx != *export_idx || prov.policy != want_policy {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "animated offer metadata mismatch",
+                    ));
+                }
+                let entry = crate::powerbox::CapEntry {
+                    type_id: prov.type_id,
+                    label: dh.name.clone(),
+                    kind: crate::powerbox::CapKind::AnimatedOffer(Arc::clone(prov)),
+                    trust: temen_kernel::trust::TrustLabel::Untrusted,
+                };
+                powerbox
+                    .pin_exact(dh.handle, entry, dh.name.as_deref())
+                    .map_err(|_| {
+                        RuntimeSnapshotError::Malformed("failed to pin animated offer handle")
+                    })?;
+                continue;
+            }
+            _ => {}
+        }
+
         let (type_id, kind) = match &dh.kind {
             temen_snapshot::runtime::DurableHandleKind::AddressSpace { base, size } => (
                 temen_ir::cap_id::ADDRESS_SPACE,
@@ -11400,6 +11886,9 @@ fn restore_domain_from_artifact(
                     )),
                 )
             }
+            temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
+            | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
+            | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. } => unreachable!(),
         };
         if let Some(ref name) = dh.name {
             if let Some(&existing_h) = powerbox.names.get(name) {
@@ -11463,34 +11952,9 @@ fn restore_domain_from_artifact(
             // only handles explicitly re-granted by the restoring host carry host trust.
             trust: temen_kernel::trust::TrustLabel::Untrusted,
         };
-        let slot = temen_ir::handles::slot_of(dh.handle);
-        let gen = temen_ir::handles::generation_of(dh.handle).max(1);
-        let pinned_h = if dh.handle >= 0 && powerbox.caps.get(slot).is_none() {
-            let s = powerbox.caps.slot_mut(slot);
-            s.generation = s.generation.max(gen);
-            s.entry = Some(entry);
-            powerbox.active = true;
-            powerbox.caps.handle(slot)
-        } else {
-            powerbox
-                .insert(entry, None)
-                .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?
-        };
-        if let Some(ref name) = dh.name {
-            powerbox.names.insert(name.clone(), pinned_h);
-        }
-    }
-    if depth == 0 {
-        if powerbox
-            .bind_imports_with_rules(&engine, &import_slot_rules)
-            .is_err()
-        {
-            return Err(RuntimeSnapshotError::Malformed(
-                "failed to bind imports on thaw",
-            ));
-        }
-    } else {
-        let _ = powerbox.bind_imports_with_rules(&engine, &[]);
+        powerbox
+            .pin_exact(dh.handle, entry, dh.name.as_deref())
+            .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?;
     }
 
     // 3. Allocate a BLANK window (`&[]` — NO `initial_data` overlay, `#2511`/`#2628`) sized to
@@ -11561,7 +12025,13 @@ fn restore_domain_from_artifact(
 
     // 4. Construct thawed `DomainWorld` with host-recomputed `Attestation` (never trusting
     //    `art.attestation` — `#3263`, Invariant #3).
-    let domain_id = cut.runtime.alloc_domain_id();
+    let domain_id = if depth == 0 && register_in_cut_domains {
+        cut.root_domain_id
+            .take()
+            .unwrap_or_else(|| cut.runtime.alloc_domain_id())
+    } else {
+        cut.runtime.alloc_domain_id()
+    };
     let domain = Domain::new(domain_id, budget_id, Arc::clone(&cut.hooks));
     let thaw_attestation = cut
         .attestation
@@ -11603,7 +12073,30 @@ fn restore_domain_from_artifact(
     if let Some(jit_state) = restored_jit {
         world.replace_jit_state(jit_state);
     }
-    if depth == 0 {
+    let owner_cut_idx = if register_in_cut_domains {
+        let idx = cut.domains.len();
+        cut.domains.push(Arc::clone(&world));
+        Some(idx)
+    } else {
+        None
+    };
+    for (handle, name, target_domain_idx, export_idx, inline_self) in local_deferred_live_offers {
+        cut.deferred_live_offers.push(DeferredLiveOffer {
+            owner_world: Arc::clone(&world),
+            owner_cut_idx,
+            handle,
+            name,
+            target_domain_idx,
+            export_idx,
+            inline_self,
+        });
+    }
+    cut.domains_to_bind.push((
+        Arc::clone(&world),
+        import_slot_rules,
+        depth == 0 && register_in_cut_domains,
+    ));
+    if depth == 0 && register_in_cut_domains {
         // Restore host-capability state blobs (`TAG_HOST_CAPS`) fail-closed before launching any
         // carrier (`#3318`).
         world
@@ -11715,6 +12208,7 @@ fn restore_domain_from_artifact(
             op: 0,
             args: Vec::new(),
             reply_waitable: reply_w,
+            reply_waits: None,
             reply: temen_kernel::SvcReplySlot::new(),
             page_sink_id: None,
             caller_domain: None,
@@ -11842,7 +12336,9 @@ fn restore_domain_from_artifact(
             BudgetId(ch.budget_id),
             depth + 1,
             false,
+            true,
             cut,
+            None,
             None,
         )?;
         child_restored
@@ -11914,7 +12410,9 @@ fn restore_domain_from_artifact(
             budget_id,
             depth + 1,
             false,
+            true,
             cut,
+            None,
             None,
         )?;
         world.record_fork_twin(tw.pid, Arc::clone(&twin_restored.world));
@@ -12240,6 +12738,20 @@ impl DomainSession {
             ));
         }
         self.world.quiesce_and_capture(0)
+    }
+
+    /// Borrow a [`crate::LiveOfferHandle`] targeting `export_idx` of this session's root domain,
+    /// suitable for passing to another domain or thawed cut via [`crate::GrantKind::LiveOffer`]
+    /// (`#3373`).
+    pub fn live_offer(&self, export_idx: u32) -> Result<crate::LiveOfferHandle, Trap> {
+        let eng = self.world.engine();
+        if (export_idx as usize) >= eng.impl_exports().len() {
+            return Err(Trap::CapFault);
+        }
+        Ok(crate::LiveOfferHandle {
+            target: Arc::clone(&self.world),
+            export_idx,
+        })
     }
 
     /// Restore an idle [`DomainSession`] from a decoded canonical v60

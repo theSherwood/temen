@@ -1726,7 +1726,11 @@ block 0 (vlen: i64) {
   i32.store vrec vh_loop_mod offset=8
   vc3 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   vh_good_64 = i64.extend_i32_s vh_good_mod
-  vgranted = call.cap 6 6 (i32, i64) -> (i32) vh_inst (vc3, vh_good_64)
+  vgn_ptr = i64.const 33000
+  vgn_ch = i32.const 103
+  i32.store vgn_ptr vgn_ch
+  vgn_len = i64.const 1
+  vgranted = call.cap 6 6 (i32, i64, i64, i64) -> (i32) vh_inst (vc3, vh_good_64, vgn_ptr, vgn_len)
   vkill = call.cap 6 4 (i32) -> (i32) vh_inst (vc3)
   vpoll3 = call.cap 6 2 (i32) -> (i32) vh_inst (vc3)
   vs3, vv3 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc3)

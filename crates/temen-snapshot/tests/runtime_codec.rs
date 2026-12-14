@@ -44,6 +44,7 @@ fn minimal_artifact() -> RuntimeArtifact {
         host_caps: vec![],
         context_frames: vec![],
         delta_base: None,
+        animated_providers: vec![],
     }
 }
 
@@ -634,6 +635,195 @@ fn context_frames_roundtrip_and_fail_closed() {
     bad_sj.context_frames[0].setjmps[0].frame_depth = 9;
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&bad_sj)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+}
+
+#[test]
+fn durable_offers_v62_roundtrip_and_fail_closed() {
+    use temen_ir::{FuncType, ValType};
+    use temen_snapshot::runtime::{
+        AnimatedProviderSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
+    };
+
+    let mut child = minimal_child_artifact();
+    child.handles.push(DurableHandleSnap {
+        handle: 100,
+        name: Some("parent_svc".into()),
+        kind: DurableHandleKind::LiveOffer {
+            target_domain_idx: 0,
+            export_idx: 2,
+            inline_self: false,
+        },
+    });
+    child.handles.push(DurableHandleSnap {
+        handle: 101,
+        name: Some("self_exp".into()),
+        kind: DurableHandleKind::LiveOffer {
+            target_domain_idx: 1,
+            export_idx: 0,
+            inline_self: true,
+        },
+    });
+
+    let mut art = minimal_artifact();
+    art.detached_children.push(DetachedChildSnap {
+        child_handle: 12,
+        budget_id: 0,
+        entry_func: 0,
+        completed: None,
+        artifact: Some(Box::new(child)),
+        module_ir: None,
+    });
+    art.animated_providers.push(AnimatedProviderSnap {
+        export_idx: 1,
+        policy: OFFER_POLICY_SINGLE,
+        poisoned: false,
+        artifact: Box::new(minimal_child_artifact()),
+        module_ir: Some(b"anim-ir".to_vec()),
+    });
+    art.handles = vec![
+        DurableHandleSnap {
+            handle: 10,
+            name: Some("ext_kv".into()),
+            kind: DurableHandleKind::ExternalOffer {
+                ops: vec![
+                    (
+                        "get".into(),
+                        FuncType {
+                            params: vec![ValType::I64, ValType::I32],
+                            results: vec![ValType::I64],
+                        },
+                    ),
+                    (
+                        "put_vec".into(),
+                        FuncType {
+                            params: vec![ValType::I64, ValType::F32, ValType::F64, ValType::V128],
+                            results: vec![ValType::I32, ValType::Cap],
+                        },
+                    ),
+                ],
+            },
+        },
+        DurableHandleSnap {
+            handle: 11,
+            name: Some("child_svc".into()),
+            kind: DurableHandleKind::LiveOffer {
+                target_domain_idx: 1,
+                export_idx: 0,
+                inline_self: false,
+            },
+        },
+        DurableHandleSnap {
+            handle: 12,
+            name: None,
+            kind: DurableHandleKind::LiveOffer {
+                target_domain_idx: 0,
+                export_idx: 0,
+                inline_self: true,
+            },
+        },
+        DurableHandleSnap {
+            handle: 13,
+            name: Some("anim".into()),
+            kind: DurableHandleKind::AnimatedOffer {
+                provider_idx: 0,
+                export_idx: 1,
+                policy: OFFER_POLICY_SINGLE,
+            },
+        },
+    ];
+
+    let bytes = encode_runtime_artifact(&art);
+    let dec = decode_runtime_artifact(&bytes).expect("decode v62 durable offers");
+    assert_eq!(dec, art);
+    assert_eq!(encode_runtime_artifact(&dec), bytes);
+
+    // 1. Unnamed ExternalOffer must fail closed.
+    let mut unnamed = art.clone();
+    unnamed.handles[0].name = None;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&unnamed)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+    let mut empty_name = art.clone();
+    empty_name.handles[0].name = Some(String::new());
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&empty_name)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 2. LiveOffer target_domain_idx OOB must fail closed (cut has 2 domains: 0 and 1).
+    let mut oob_dom = art.clone();
+    oob_dom.handles[1].kind = DurableHandleKind::LiveOffer {
+        target_domain_idx: 2,
+        export_idx: 0,
+        inline_self: false,
+    };
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&oob_dom)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 3. Cross-domain inline_self LiveOffer must fail closed.
+    let mut bad_inline = art.clone();
+    bad_inline.handles[2].kind = DurableHandleKind::LiveOffer {
+        target_domain_idx: 1,
+        export_idx: 0,
+        inline_self: true,
+    };
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_inline)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 4. AnimatedOffer provider_idx OOB must fail closed.
+    let mut oob_prov = art.clone();
+    oob_prov.handles[3].kind = DurableHandleKind::AnimatedOffer {
+        provider_idx: 1,
+        export_idx: 1,
+        policy: OFFER_POLICY_SINGLE,
+    };
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&oob_prov)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 5. AnimatedOffer policy mismatch against AnimatedProviderSnap must fail closed.
+    let mut bad_pol = art.clone();
+    bad_pol.handles[3].kind = DurableHandleKind::AnimatedOffer {
+        provider_idx: 0,
+        export_idx: 1,
+        policy: OFFER_POLICY_THREADED,
+    };
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_pol)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 6. Invalid policy byte (> OFFER_POLICY_THREADED) must fail closed.
+    let mut bad_pol_byte = art.clone();
+    bad_pol_byte.animated_providers[0].policy = 9;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_pol_byte)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 7. Non-idle AnimatedProviderSnap (with live thread) must fail closed.
+    let mut non_idle = art;
+    non_idle.animated_providers[0]
+        .artifact
+        .threads
+        .push(ThreadSnap {
+            ctx_id: 1,
+            entry_func: 0,
+            arg: 0,
+            arg1: 0,
+            tls: 0,
+            completed: None,
+        });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&non_idle)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 }
