@@ -49,6 +49,27 @@ pub type SharedSchedSink = Arc<Mutex<dyn FnMut(&SchedTraceEvent) + Send>>;
 /// A shared, re-installable rewind-event consumer (`#2917`).
 pub type SharedRewindSink = Arc<Mutex<dyn FnMut(RewindEvent) + Send>>;
 
+/// Closure that captures an embedder capability's opaque rewind state.
+pub type CapCaptureFn = Box<dyn Fn() -> Vec<u8> + Send>;
+
+/// Closure that restores an embedder capability's opaque rewind state.
+pub type CapRestoreFn = Box<dyn Fn(&[u8]) + Send>;
+
+/// Extra embedder capability state capture/restore pair registered on a debug session so
+/// time-travel rewind (`stepBack`/`seek`) restores embedder-owned host capability state alongside
+/// guest memory and `StdPowerbox` streams (`#3363`).
+pub struct ExtraCapState {
+    pub capture: CapCaptureFn,
+    pub restore: CapRestoreFn,
+}
+
+/// Pluggable embedder hook invoked during [`BytecodeBackend`] startup after standard powerbox
+/// grants are wired (`#3363`), allowing an embedder (such as `browser/`'s `OnrampCaps`) to attach
+/// named host capabilities (`display`, `keyboard`, `mouse`, `fs` overlay, etc.) and time-travel
+/// rewind hooks before the session launches or thaws a `v61` artifact.
+pub type RunConfigHook =
+    Arc<dyn Fn(&Module, &mut RunConfig) -> Result<Vec<ExtraCapState>, String> + Send + Sync>;
+
 fn wrap_sink(sink: &SharedSink) -> AccessSinkFn {
     let s = Arc::clone(sink);
     Box::new(move |clock, task, ev| {
@@ -329,6 +350,7 @@ impl BytecodeBackend {
             fs_seed,
             host_caps,
             None,
+            None,
         )
     }
 
@@ -361,6 +383,42 @@ impl BytecodeBackend {
             fs_seed,
             host_caps,
             Some(artifact),
+            None,
+        )
+    }
+
+    /// Open (or attach to `artifact`) a bytecode debug session with an optional embedder
+    /// [`RunConfigHook`] for custom host capabilities (`#3363`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_config_hook(
+        module: Module,
+        func: FuncIdx,
+        args: &[Value],
+        artifact: Option<&[u8]>,
+        fuel: u64,
+        powerbox: bool,
+        stdin: Vec<u8>,
+        block_stdin: bool,
+        mem_limit: Option<u64>,
+        seed: Option<u64>,
+        fs_seed: Option<FsSeed>,
+        host_caps: Vec<String>,
+        config_hook: Option<RunConfigHook>,
+    ) -> Option<BytecodeBackend> {
+        Self::open_inner(
+            module,
+            func,
+            args,
+            fuel,
+            powerbox,
+            stdin,
+            block_stdin,
+            mem_limit,
+            seed,
+            fs_seed,
+            host_caps,
+            artifact,
+            config_hook,
         )
     }
 
@@ -378,6 +436,7 @@ impl BytecodeBackend {
         fs_seed: Option<FsSeed>,
         host_caps: Vec<String>,
         artifact: Option<&[u8]>,
+        config_hook: Option<RunConfigHook>,
     ) -> Option<BytecodeBackend> {
         // A seed is meaningless with one vCPU — decline rather than silently ignore it.
         if seed.is_some() && !module_spawns_threads(&module) {
@@ -512,6 +571,11 @@ impl BytecodeBackend {
             }
         }
 
+        let extra_cap_hooks = match config_hook {
+            Some(hook) => hook(&module, &mut cfg).ok()?,
+            None => Vec::new(),
+        };
+
         let mut sess = if let Some(bytes) = artifact {
             let mut digests = vec![temen_runtime::module_digest(&module)];
             if module.debug_info.is_some() {
@@ -554,6 +618,11 @@ impl BytecodeBackend {
                 move |&cursor| hub_res.restore_cursor(cursor),
             );
         }
+        for hook in extra_cap_hooks {
+            let cap = hook.capture;
+            let res = hook.restore;
+            sess.add_extra_state_hook(cap, move |bytes| res(bytes));
+        }
 
         Some(BytecodeBackend {
             sess,
@@ -570,10 +639,86 @@ impl BytecodeBackend {
         })
     }
 
+    /// Borrow the loaded module (used for on-demand IR disassembly of stripped modules, `#3363`).
+    pub fn module(&self) -> &Module {
+        &self.module
+    }
+
+    /// Exported symbol name for `func`, if any (used to label stripped binary stack frames).
+    pub fn exported_func_name(&self, func: u32) -> Option<&str> {
+        self.module
+            .exports
+            .iter()
+            .find(|e| e.func == func)
+            .map(|e| e.name.as_str())
+    }
+
+    /// Read live SSA registers (`v0`, `v1`, …) defined in the current block of `frame_from_top`
+    /// for stripped modules lacking `debug_info` (`#3363`). Returns `(name, formatted_value, type)`.
+    pub fn frame_ssa_values(&self, frame_from_top: usize) -> Vec<(String, String, String)> {
+        let Some(&pc) = self.frame_pcs().get(frame_from_top) else {
+            return Vec::new();
+        };
+        if pc.module != 0 {
+            return Vec::new();
+        }
+        let Some(fdef) = self.module.funcs.get(pc.func as usize) else {
+            return Vec::new();
+        };
+        let Some(bdef) = fdef.blocks.get(pc.block) else {
+            return Vec::new();
+        };
+        let fn_results: Vec<usize> = self.module.funcs.iter().map(|f| f.results.len()).collect();
+        let mut max_vals = bdef.inputs();
+        for inst in bdef.insts.iter().take(pc.inst) {
+            max_vals += inst.result_count(&fn_results, &self.module.types);
+        }
+        let mut out = Vec::new();
+        for idx in 0..max_vals.min(128) {
+            if let Some((_, _, reg)) = self.sess.read_ssa_raw(frame_from_top, idx) {
+                let ty = bdef.params.get(idx).copied();
+                let (vstr, tstr) = match ty {
+                    Some(ValType::I32) => ((reg.0 as u32 as i32).to_string(), "i32"),
+                    Some(ValType::I64) => ((reg.0 as u64 as i64).to_string(), "i64"),
+                    Some(ValType::F32) => (format!("{}", f32::from_bits(reg.0 as u32)), "f32"),
+                    Some(ValType::F64) => (format!("{}", f64::from_bits(reg.0 as u64)), "f64"),
+                    Some(ValType::V128) => (format!("0x{:032x}", reg.0), "v128"),
+                    Some(ValType::Cap) => (format!("cap({})", reg.0 as u32 as i32), "cap"),
+                    _ => {
+                        if reg.0 > u64::MAX as u128 {
+                            (format!("0x{:032x}", reg.0), "v128")
+                        } else {
+                            ((reg.0 as u64 as i64).to_string(), "i64")
+                        }
+                    }
+                };
+                out.push((format!("v{idx}"), vstr, tstr.to_string()));
+            }
+        }
+        out
+    }
+
     /// Non-destructively export the live debug session as canonical `v61` artifact wire bytes
     /// so execution can resume on native Cranelift or browser `CoopPump` (`#3344`).
     pub fn freeze_artifact(&self) -> Option<Vec<u8>> {
         self.sess.freeze_artifact().ok()
+    }
+
+    /// Export an **idle** canonical `v61` artifact suitable for [`temen_runtime::DomainSession::from_artifact`]
+    /// / `OnrampReactor::thaw` (`#3363`). If mid-tick (`turn > 0` and not yet returned), clears
+    /// breakpoints and finishes the current entry call cleanly first.
+    pub fn freeze_idle_artifact(&mut self) -> Option<Vec<u8>> {
+        if let Ok(bytes) = self.sess.freeze_idle_artifact() {
+            return Some(bytes);
+        }
+        // Finish the current tick cleanly so memory + host caps commit at a frame boundary.
+        self.sess.clear_breakpoints();
+        let stop = self.run_until_stop();
+        if matches!(stop, Stop::Finished(Ok(_))) {
+            self.sess.freeze_idle_artifact().ok()
+        } else {
+            None
+        }
     }
 
     pub fn set_access_sink(&mut self, sink: SharedSink) {

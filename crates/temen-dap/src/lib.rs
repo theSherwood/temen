@@ -22,11 +22,18 @@ mod json;
 pub mod models;
 pub mod races;
 pub use backend::{
-    BytecodeBackend, Debuggee, IrPc, SharedSink, SourceLoc, Stop, StopReason, Trap, Value,
-    VarValue, WatchId, WatchKind,
+    BytecodeBackend, Debuggee, ExtraCapState, IrPc, RunConfigHook, SharedSink, SourceLoc, Stop,
+    StopReason, Trap, Value, VarValue, WatchId, WatchKind,
 };
 pub use json::{parse, Json};
 pub use temen_runtime::debug::{BlockedOn, MemEvent, SchedTraceEvent};
+
+/// On-demand IR disassembly for one function of a stripped binary module (`#3363`).
+struct DisasmFunc {
+    text: String,
+    /// `(block, inst, line_1based)` in emission order (including block terminators).
+    lines: Vec<(u32, u32, u32)>,
+}
 
 /// The DAP server: protocol state + (after `launch`) a debug [`Session`]. Drive it by feeding parsed
 /// request objects to [`handle`](DapServer::handle), or run the wire loop with [`run_stdio`].
@@ -42,6 +49,14 @@ pub struct DapServer {
     just_my_code: bool,
     /// Set once the guest has finished (or the client disconnected).
     terminated: bool,
+    /// Optional embedder-staged binary `.temen` module bytes (`#3363`), avoiding base64 JSON
+    /// overhead in wasm32 browser hosts.
+    staged_module: Option<Vec<u8>>,
+    /// Optional embedder-staged canonical `v61` artifact bytes (`#3363`).
+    staged_artifact: Option<Vec<u8>>,
+    /// Optional embedder `RunConfig` customizer for host capabilities (`display`/`keyboard`/
+    /// `mouse`/`fs` overlay, etc., `#3363`).
+    config_hook: Option<RunConfigHook>,
 }
 
 /// The live debug target, created by `launch`, driven directly by [`BytecodeBackend`]
@@ -80,6 +95,10 @@ struct Session {
     stdout_shown: usize,
     /// [`stdout_shown`](Self::stdout_shown)'s twin for the guest's stderr stream.
     stderr_shown: usize,
+    /// Lazy per-function IR disassembly cache for stripped binary modules (`#3363`).
+    disasm_cache: std::collections::HashMap<u32, DisasmFunc>,
+    /// Active breakpoints set on virtual `temen-ir://func/{N}` sources, keyed by func index.
+    disasm_bps: std::collections::HashMap<u32, Vec<IrPc>>,
 }
 
 /// A source-line breakpoint as `setBreakpoints` asked for it (DEBUGGING.md W5): a line of a file,
@@ -174,6 +193,33 @@ impl Session {
                 None => true,
             })
     }
+    /// Lazily disassemble function `func` of module 0 into Temen IR text + line map (`#3363`).
+    fn disasm_func(&mut self, func: u32) -> Option<&DisasmFunc> {
+        if !self.disasm_cache.contains_key(&func) {
+            let (text, lines) = temen_text::print_func_with_lines(self.inspector.module(), func)?;
+            self.disasm_cache.insert(func, DisasmFunc { text, lines });
+        }
+        self.disasm_cache.get(&func)
+    }
+}
+
+/// Parse a virtual IR disassembly source reference (`sourceReference > 0` or `"temen-ir://func/N"`).
+fn parse_disasm_func_ref(args: Option<&Json>) -> Option<u32> {
+    let args = args?;
+    let src = args.get("source");
+    let sref = args
+        .get("sourceReference")
+        .or_else(|| src.and_then(|s| s.get("sourceReference")))
+        .and_then(|v| v.as_i64());
+    if let Some(r) = sref {
+        if r > 0 {
+            return u32::try_from(r - 1).ok();
+        }
+    }
+    let path = src
+        .and_then(|s| s.get("path").or_else(|| s.get("name")))
+        .and_then(|v| v.as_str())?;
+    path.strip_prefix("temen-ir://func/")?.parse::<u32>().ok()
 }
 
 /// An event to emit after a response: `(event-name, body)`.
@@ -210,6 +256,37 @@ impl DapServer {
         DapServer::default()
     }
 
+    /// Stage binary `.temen` module bytes directly on the server (`#3363`), consumed by the next
+    /// `launch`/`attach` when neither `programText`, `program`, nor `programBase64` is supplied.
+    pub fn stage_module(&mut self, bytes: Vec<u8>) {
+        self.staged_module = Some(bytes);
+    }
+
+    /// Stage canonical `v61` artifact bytes directly on the server (`#3363`), consumed by the next
+    /// `attach` (or `launch`) when neither `artifactBase64` nor `artifactPath` is supplied.
+    pub fn stage_artifact(&mut self, bytes: Vec<u8>) {
+        self.staged_artifact = Some(bytes);
+    }
+
+    /// Register an embedder [`RunConfigHook`] (`#3363`) invoked on every `launch`/`attach` to wire
+    /// custom host capabilities (`display`/`keyboard`/`mouse`/`fs` overlay, etc.).
+    pub fn set_config_hook(&mut self, hook: RunConfigHook) {
+        self.config_hook = Some(hook);
+    }
+
+    /// Export canonical `v61` artifact wire bytes directly without base64 JSON encoding (`#3363`).
+    /// When `idle` is true, returns an idle frame-boundary artifact suitable for
+    /// [`temen_runtime::DomainSession::from_artifact`] (finishing an in-progress entry call if
+    /// needed).
+    pub fn freeze_artifact_bytes(&mut self, idle: bool) -> Option<Vec<u8>> {
+        let s = self.session.as_mut()?;
+        if idle {
+            s.inspector.freeze_idle_artifact()
+        } else {
+            s.inspector.freeze_artifact()
+        }
+    }
+
     /// Whether the session has ended (guest finished or client disconnected).
     pub fn is_terminated(&self) -> bool {
         self.terminated
@@ -236,6 +313,7 @@ impl DapServer {
             "configurationDone" => self.on_configuration_done(),
             "threads" => self.on_threads(),
             "stackTrace" => self.on_stack_trace(args),
+            "source" => self.on_source(args),
             "scopes" => self.on_scopes(args),
             "variables" => self.on_variables(args),
             "continue" => self.on_continue(args),
@@ -249,7 +327,7 @@ impl DapServer {
             "provideCap" => self.on_provide_cap(args),
             "memModelStats" => self.on_mem_model_stats(),
             "fsImage" => self.on_fs_image(),
-            "temen/freezeArtifact" | "freezeArtifact" => self.on_freeze_artifact(),
+            "temen/freezeArtifact" | "freezeArtifact" => self.on_freeze_artifact(args),
             "blockedThreads" => self.on_blocked_threads(),
             "races" => self.on_races(),
             "memoryMap" => self.on_memory_map(),
@@ -344,8 +422,9 @@ impl DapServer {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // Optional `v61` frozen artifact bytes (`artifactBase64` or `artifactPath`, `#3344`).
-        // Required on `attach`; optional on `launch`.
+        // Optional `v61` frozen artifact bytes (`artifactBase64`, `artifactPath`, or embedder-staged
+        // via `DapServer::stage_artifact`, `#3344`, `#3363`). Required on `attach`; optional on
+        // `launch`.
         let artifact: Option<Vec<u8>> = if let Some(b64) = args.get("artifactBase64") {
             let Some(bytes) = b64.as_str().and_then(base64_decode) else {
                 return (false, Json::Null, vec![]);
@@ -359,33 +438,75 @@ impl DapServer {
                 return (false, Json::Null, vec![]);
             };
             Some(bytes)
+        } else if let Some(staged) = self.staged_artifact.take() {
+            Some(staged)
         } else if is_attach {
             return (false, Json::Null, vec![]);
         } else {
             None
         };
 
-        // `programText` (inline IR) wins for tests; otherwise read `program` (a path).
-        let text = match args.get("programText").and_then(|v| v.as_str()) {
-            Some(t) => t.to_string(),
-            None => match args.get("program").and_then(|v| v.as_str()) {
-                Some(path) => match std::fs::read_to_string(path) {
-                    Ok(t) => t,
-                    Err(_) => return (false, Json::Null, vec![]),
-                },
-                None => return (false, Json::Null, vec![]),
-            },
-        };
-        // Synthesize debug info for a program with no explicit `debug` section, so hand-written Temen
-        // text is debuggable (breakpoints by line, SSA values by name). An explicit section wins.
-        let Ok(module) = temen_text::parse_module_debug(&text) else {
+        // Module source: `programBase64` (binary `.temen`), `programText` (inline IR text),
+        // `program` (path — `.temen` binary or text IR), or embedder-staged binary bytes
+        // (`DapServer::stage_module`, `#3363`).
+        let module = if let Some(b64) = args.get("programBase64").and_then(|v| v.as_str()) {
+            let Some(bytes) = base64_decode(b64) else {
+                return (false, Json::Null, vec![]);
+            };
+            let Ok(m) = temen_encode::decode_module(&bytes) else {
+                return (false, Json::Null, vec![]);
+            };
+            m
+        } else if let Some(text) = args.get("programText").and_then(|v| v.as_str()) {
+            // Synthesize debug info for hand-written Temen text with no explicit `debug` section.
+            let Ok(m) = temen_text::parse_module_debug(text) else {
+                return (false, Json::Null, vec![]);
+            };
+            m
+        } else if let Some(path) = args.get("program").and_then(|v| v.as_str()) {
+            let Ok(raw) = std::fs::read(path) else {
+                return (false, Json::Null, vec![]);
+            };
+            if let Ok(m) = temen_encode::decode_module(&raw) {
+                m
+            } else if let Ok(text) = String::from_utf8(raw) {
+                let Ok(m) = temen_text::parse_module_debug(&text) else {
+                    return (false, Json::Null, vec![]);
+                };
+                m
+            } else {
+                return (false, Json::Null, vec![]);
+            }
+        } else if let Some(staged) = self.staged_module.take() {
+            let Ok(m) = temen_encode::decode_module(&staged) else {
+                return (false, Json::Null, vec![]);
+            };
+            m
+        } else {
             return (false, Json::Null, vec![]);
         };
-        let func = args.get("function").and_then(|v| v.as_i64()).unwrap_or(0) as u32;
+        let func = if let Some(name) = args.get("functionName").and_then(|v| v.as_str()) {
+            let Some(idx) = module.resolve_export(name) else {
+                return (false, Json::Null, vec![]);
+            };
+            idx
+        } else {
+            args.get("function").and_then(|v| v.as_i64()).unwrap_or(0) as u32
+        };
         let Some(fdef) = module.funcs.get(func as usize) else {
             return (false, Json::Null, vec![]);
         };
-        let call_args = coerce_args(args.get("args"), &fdef.params);
+        let call_args = if args.get("args").is_none()
+            && args
+                .get("reactorEntrySp")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && fdef.params.as_slice() == [ValType::I64]
+        {
+            vec![Value::I64(temen_ir::powerbox_entry_sp(&module) as i64)]
+        } else {
+            coerce_args(args.get("args"), &fdef.params)
+        };
         let fuel = args
             .get("fuel")
             .and_then(|v| v.as_i64())
@@ -472,35 +593,21 @@ impl DapServer {
             .and_then(|v| v.as_str())
             .and_then(base64_decode)
             .and_then(|bytes| temen_fs::decode_image(&bytes).ok());
-        let backend_opt = match artifact.as_deref() {
-            Some(art_bytes) => BytecodeBackend::from_artifact(
-                module,
-                func,
-                &call_args,
-                art_bytes,
-                fuel,
-                powerbox,
-                stdin,
-                block_stdin,
-                mem_limit,
-                seed,
-                fs_seed,
-                host_caps,
-            ),
-            None => BytecodeBackend::new_with_fs_seed(
-                module,
-                func,
-                &call_args,
-                fuel,
-                powerbox,
-                stdin,
-                block_stdin,
-                mem_limit,
-                seed,
-                fs_seed,
-                host_caps,
-            ),
-        };
+        let backend_opt = BytecodeBackend::open_with_config_hook(
+            module,
+            func,
+            &call_args,
+            artifact.as_deref(),
+            fuel,
+            powerbox,
+            stdin,
+            block_stdin,
+            mem_limit,
+            seed,
+            fs_seed,
+            host_caps,
+            self.config_hook.clone(),
+        );
         let (mut inspector, scheduled) = match backend_opt {
             Some(mut b) => {
                 if schedule.is_some() {
@@ -609,6 +716,8 @@ impl DapServer {
             scheduled,
             stdout_shown: 0,
             stderr_shown: 0,
+            disasm_cache: std::collections::HashMap::new(),
+            disasm_bps: std::collections::HashMap::new(),
         });
         (true, Json::Null, vec![])
     }
@@ -617,13 +726,6 @@ impl DapServer {
         let Some(session) = self.session.as_mut() else {
             return (false, Json::Null, vec![]);
         };
-        // The requested source, which the backend matches to a module's debug-info file (exact /
-        // suffix / basename) in every module it debugs (#2239).
-        let path = args
-            .and_then(|a| a.get("source"))
-            .and_then(|s| s.get("path").or_else(|| s.get("name")))
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
         let requested = args
             .and_then(|a| a.get("breakpoints"))
             .and_then(|b| b.as_array())
@@ -633,6 +735,56 @@ impl DapServer {
             .iter()
             .map(|bp| bp.get("line").and_then(|l| l.as_i64()).unwrap_or(0) as u32)
             .collect();
+        // Virtual IR disassembly source (`temen-ir://func/{N}`, `#3363`): bind directly to the
+        // instruction PC matching each requested line in the function's disassembled IR.
+        if let Some(func) = parse_disasm_func_ref(args) {
+            if let Some(prev) = session.disasm_bps.remove(&func) {
+                for pc in prev {
+                    session.inspector.clear_breakpoint(pc);
+                }
+            }
+            let map = session
+                .disasm_func(func)
+                .map(|d| d.lines.clone())
+                .unwrap_or_default();
+            let mut installed = Vec::new();
+            let mut out = Vec::new();
+            for req_line in lines {
+                if let Some(&(block, inst, bound_line)) =
+                    map.iter().find(|&&(_, _, l)| l >= req_line)
+                {
+                    let pc = IrPc {
+                        module: 0,
+                        func,
+                        block: block as usize,
+                        inst: inst as usize,
+                    };
+                    session.inspector.set_breakpoint(pc);
+                    installed.push(pc);
+                    out.push(Json::obj(vec![
+                        ("verified", Json::Bool(true)),
+                        ("line", Json::i(bound_line as i64)),
+                    ]));
+                } else {
+                    out.push(Json::obj(vec![("verified", Json::Bool(false))]));
+                }
+            }
+            if !installed.is_empty() {
+                session.disasm_bps.insert(func, installed);
+            }
+            return (
+                true,
+                Json::obj(vec![("breakpoints", Json::Arr(out))]),
+                vec![],
+            );
+        }
+        // The requested source, which the backend matches to a module's debug-info file (exact /
+        // suffix / basename) in every module it debugs (#2239).
+        let path = args
+            .and_then(|a| a.get("source"))
+            .and_then(|s| s.get("path").or_else(|| s.get("name")))
+            .and_then(|p| p.as_str())
+            .unwrap_or("");
         // Per DAP, setBreakpoints *replaces this source's* breakpoints, and only this source's: a
         // client sends one request per source (#2295).
         let bound = session.inspector.set_line_breakpoints(path, lines.clone());
@@ -860,23 +1012,57 @@ impl DapServer {
             // thread's frame even after the client switches threads.
             let frame_id = session.frame_refs.len();
             session.frame_refs.push((tid, index));
-            // Frame name: the `-g` function name (`compute`) when present, else `func{N}`. So the
-            // VS Code call stack reads `#0 compute`, not `#0 func0`.
+            // Frame name: the `-g` function name (`compute`), exported symbol name (`tick`),
+            // else `func{N}`.
             let fname = session
                 .inspector
                 .func_name(pc)
+                .or_else(|| {
+                    (pc.module == 0)
+                        .then(|| {
+                            session
+                                .inspector
+                                .exported_func_name(pc.func)
+                                .map(str::to_string)
+                        })
+                        .flatten()
+                })
                 .unwrap_or_else(|| format!("func{}", pc.func));
             let source = session.inspector.source_loc(pc);
+            let disasm_line = if source.is_none()
+                && pc.module == 0
+                && session.inspector.debug_info(0).is_none()
+            {
+                session.disasm_func(pc.func).and_then(|d| {
+                    d.lines
+                        .iter()
+                        .find(|&&(b, i, _)| b as usize == pc.block && i as usize == pc.inst)
+                        .map(|&(_, _, l)| l)
+                })
+            } else {
+                None
+            };
             let mut fields = vec![
                 ("id", Json::i(frame_id as i64)),
                 ("name", Json::s(format!("#{index} {fname}"))),
                 (
                     "line",
-                    Json::i(source.as_ref().map(|s| s.line as i64).unwrap_or(0)),
+                    Json::i(
+                        source
+                            .as_ref()
+                            .map(|s| s.line as i64)
+                            .or_else(|| disasm_line.map(|l| l as i64))
+                            .unwrap_or(0),
+                    ),
                 ),
                 (
                     "column",
-                    Json::i(source.as_ref().map(|s| s.col as i64).unwrap_or(0)),
+                    Json::i(
+                        source
+                            .as_ref()
+                            .map(|s| s.col as i64)
+                            .unwrap_or(if disasm_line.is_some() { 1 } else { 0 }),
+                    ),
                 ),
             ];
             if let Some(src) = &source {
@@ -891,6 +1077,15 @@ impl DapServer {
                     fields.push(("presentationHint", Json::s("subtle")));
                 }
                 fields.push(("source", Json::obj(src_fields)));
+            } else if disasm_line.is_some() {
+                fields.push((
+                    "source",
+                    Json::obj(vec![
+                        ("name", Json::s(format!("{fname}.temen"))),
+                        ("path", Json::s(format!("temen-ir://func/{}", pc.func))),
+                        ("sourceReference", Json::i((pc.func as i64) + 1)),
+                    ]),
+                ));
             }
             out.push(Json::Obj(
                 fields
@@ -904,6 +1099,28 @@ impl DapServer {
             Json::obj(vec![
                 ("stackFrames", Json::Arr(out)),
                 ("totalFrames", Json::i(pcs.len() as i64)),
+            ]),
+            vec![],
+        )
+    }
+
+    /// Standard DAP `source` request (`#3363`): serve on-demand formatted Temen IR disassembly for
+    /// virtual `sourceReference` / `temen-ir://func/{N}` sources of stripped binary modules.
+    fn on_source(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
+        let Some(session) = self.session.as_mut() else {
+            return (false, Json::Null, vec![]);
+        };
+        let Some(func) = parse_disasm_func_ref(args) else {
+            return (false, Json::Null, vec![]);
+        };
+        let Some(disasm) = session.disasm_func(func) else {
+            return (false, Json::Null, vec![]);
+        };
+        (
+            true,
+            Json::obj(vec![
+                ("content", Json::s(disasm.text.clone())),
+                ("mimeType", Json::s("text/x-temen")),
             ]),
             vec![],
         )
@@ -1026,9 +1243,24 @@ impl DapServer {
             .and_then(|r| session.frame_refs.get(r as usize))?;
         session.inspector.select_task(tid);
         let pc = *session.inspector.frame_pcs().get(frame_idx)?;
-        // The frame's module's own §6 info: a child's module has its own (#2239).
+        // The frame's module's own §6 info: a child's module has its own (#2239). When a binary
+        // module is stripped (no `debug_info`), surface the frame's live SSA registers (`#3363`).
         let module = pc.module;
-        let debug = session.inspector.debug_info(module)?;
+        let Some(debug) = session.inspector.debug_info(module) else {
+            let ssa = session.inspector.frame_ssa_values(frame_idx);
+            let out = ssa
+                .into_iter()
+                .map(|(name, value, ty)| {
+                    Json::obj(vec![
+                        ("name", Json::s(name)),
+                        ("value", Json::s(value)),
+                        ("type", Json::s(ty)),
+                        ("variablesReference", Json::i(0)),
+                    ])
+                })
+                .collect();
+            return Some(out);
+        };
         let types = &debug.types;
         // The stopped source line drives lexical-scope resolution of shadowed names (§6).
         let line = session.inspector.source_loc(pc).map(|s| s.line);
@@ -1595,14 +1827,16 @@ impl DapServer {
         (true, Json::obj(vec![("image", Json::s(image))]), vec![])
     }
 
-    /// Custom `temen/freezeArtifact` request (`#3344`): non-destructively export the live debug
-    /// session as canonical `v61` artifact wire bytes (base64 `data` + `byteLength`) so a native
-    /// Cranelift or browser `CoopPump` runner can thaw and resume at full speed.
-    fn on_freeze_artifact(&mut self) -> (bool, Json, Vec<Event>) {
-        let Some(s) = self.session.as_ref() else {
-            return (false, Json::Null, vec![]);
-        };
-        let Some(bytes) = s.inspector.freeze_artifact() else {
+    /// Custom `temen/freezeArtifact` request (`#3344`, `#3363`): non-destructively export the live
+    /// debug session as canonical `v61` artifact wire bytes (base64 `data` + `byteLength`) so a
+    /// native Cranelift or browser `CoopPump` / `DomainSession` runner can thaw and resume at full
+    /// speed. Pass `idle: true` to export an idle boundary artifact for `DomainSession::from_artifact`.
+    fn on_freeze_artifact(&mut self, args: Option<&Json>) -> (bool, Json, Vec<Event>) {
+        let idle = args
+            .and_then(|a| a.get("idle"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let Some(bytes) = self.freeze_artifact_bytes(idle) else {
             return (false, Json::Null, vec![]);
         };
         let len = bytes.len() as i64;

@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**298 exports** in 37 families — 265 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
+**302 exports** in 37 families — 269 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
 | `coop` | 73 | 66 | 0 |
-| `dap` | 4 | 4 | 0 |
+| `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
 | `exit` | 1 | 1 | 0 |
@@ -173,10 +173,14 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 
 ### `dap`
 
+- `temen_dap_freeze_artifact`
 - `temen_dap_request`
 - `temen_dap_reset`
 - `temen_dap_response_len`
 - `temen_dap_response_ptr`
+- `temen_dap_stage_artifact`
+- `temen_dap_stage_fs_base`
+- `temen_dap_stage_module`
 
 ### `dealloc`
 

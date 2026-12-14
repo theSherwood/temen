@@ -1028,7 +1028,7 @@ const PAR_JIT_TABLE_LOG2: u8 = 4;
 /// to its own functions by index, so the table must cover the host program's function count (~800).
 /// This is the **minimum**: a guest with more functions needs a bigger table (see
 /// [`tierup_table_log2`]).
-const ONRAMP_JIT_TABLE_LOG2: u8 = 10;
+pub(crate) const ONRAMP_JIT_TABLE_LOG2: u8 = 10;
 
 /// The B2 shared dispatch-table log2 for a guest with `n_funcs` functions (#1009 Mechanism 1): at
 /// least [`ONRAMP_JIT_TABLE_LOG2`], but grown so `1 << log2` covers every function — exactly the
@@ -3405,7 +3405,7 @@ type MouseQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<i64
 /// which is what lets the state hooks and a thaw registrar close over the same capabilities the
 /// reactor is holding.
 #[derive(Clone)]
-struct OnrampCaps {
+pub(crate) struct OnrampCaps {
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
     keys: KeyQueue,
     mouse: MouseQueue,
@@ -3423,7 +3423,7 @@ struct OnrampCaps {
 impl OnrampCaps {
     /// The cells a reactor's capabilities read and write, with `fs` serving one read-only base file
     /// through `temen-fs` (`#1719`).
-    fn new(fs: Option<(String, Vec<u8>)>) -> OnrampCaps {
+    pub(crate) fn new(fs: Option<(String, Vec<u8>)>) -> OnrampCaps {
         OnrampCaps {
             frame: std::sync::Arc::new(std::sync::Mutex::new(None)),
             keys: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
@@ -3449,7 +3449,7 @@ impl OnrampCaps {
     }
 
     /// Take the frame the last `tick` presented through `display` (`None` if it presented none).
-    fn take_frame(&self) -> Option<Frame> {
+    pub(crate) fn take_frame(&self) -> Option<Frame> {
         self.frame.lock().unwrap().take()
     }
 
@@ -3474,7 +3474,7 @@ impl OnrampCaps {
     /// `name`'s guest-observable state, as the provider that owns it chooses to serialize it — see
     /// the note above [`encode_events`] for what each capability declares and why `display` declares
     /// nothing.
-    fn get_state(&self, name: &str) -> Option<Vec<u8>> {
+    pub(crate) fn get_state(&self, name: &str) -> Option<Vec<u8>> {
         match name {
             "keyboard" => Some(encode_events(&self.keys.lock().unwrap())),
             "mouse" => Some(encode_events(&self.mouse.lock().unwrap())),
@@ -3484,7 +3484,7 @@ impl OnrampCaps {
     }
 
     /// Put a [`get_state`](Self::get_state) back into the cells — the read half's exact inverse.
-    fn set_state(&self, name: &str, bytes: &[u8]) {
+    pub(crate) fn set_state(&self, name: &str, bytes: &[u8]) {
         match name {
             "keyboard" => {
                 *self.keys.lock().unwrap() =
@@ -3501,11 +3501,11 @@ impl OnrampCaps {
     }
 
     /// Every capability this powerbox can serve, **in grant order**.
-    const NAMES: [&'static str; 5] = ["display", "keyboard", "mouse", "webgpu", "fs"];
+    pub(crate) const NAMES: [&'static str; 5] = ["display", "keyboard", "mouse", "webgpu", "fs"];
 
     /// Grant all active on-ramp graphical/fs capabilities onto a `temen-runtime` [`CapRouter`]
     /// and `initial_grants` list. `fs` routes directly to `temen-fs` (`#1719`).
-    fn grant_runtime(
+    pub(crate) fn grant_runtime(
         &self,
         router: &mut temen_runtime::CapRouter,
         grants: &mut Vec<temen_runtime::InitialGrant>,
@@ -8044,6 +8044,26 @@ fn base_live(
         .chain(program.data_funcrefs.iter().filter_map(|r| export(&r.name)))
         .chain(ref_syms.filter_map(export));
     temen_ir::reachable_funcs(base, roots).unwrap_or_else(|_| vec![true; base.funcs.len()])
+}
+
+/// Publish a freshly presented `display` frame into the exported `FB`/`FB_W`/`FB_H` slots.
+pub(crate) fn publish_framebuffer(frame: Frame) {
+    // SAFETY: single-threaded browser wasm; read back only through `temen_framebuffer_*`.
+    unsafe {
+        stash(&mut *core::ptr::addr_of_mut!(FB), frame.rgba);
+        FB_W = frame.width;
+        FB_H = frame.height;
+    }
+}
+
+/// Clear the exported framebuffer dimensions before a DAP request so the caller can tell whether
+/// that step/continue presented a new `display` frame.
+pub(crate) fn clear_framebuffer() {
+    // SAFETY: single-threaded browser wasm.
+    unsafe {
+        FB_W = 0;
+        FB_H = 0;
+    }
 }
 
 /// Pointer / length of the RGBA framebuffer the most recent [`temen_run_onramp`] guest presented via

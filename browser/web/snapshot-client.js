@@ -271,6 +271,37 @@ export class SnapshotClient {
     this.terminate(key);
   }
 
+  // Worker-hosted DAP session (#3363): keeps long `continue` / `reverseContinue` / `seek`
+  // off the main thread and transfers binary modules/artifacts without base64 JSON expansion.
+  async dapReset(key = '__dap__') {
+    const w = this._workerFor(key);
+    await w.ready;
+    return this._request(w, 'dapReset', {});
+  }
+
+  async dapStage(key, { module = null, artifact = null, fsName = null, fsData = null }) {
+    const w = this._workerFor(key);
+    await w.ready;
+    return this._request(w, 'dapStage', { module, artifact, fsName, fsData });
+  }
+
+  async dapRequest(key, payload) {
+    const w = this._workerFor(key);
+    await w.ready;
+    return this._request(w, 'dapRequest', { payload });
+  }
+
+  async dapFreeze(key, idle = false) {
+    const w = this._workers.get(key);
+    if (!w) return { ok: false, error: 'dap worker not open' };
+    await w.ready;
+    return this._request(w, 'dapFreeze', { idle });
+  }
+
+  dapClose(key = '__dap__') {
+    this.terminate(key);
+  }
+
   // Query `url`'s worker for its warm+JIT pre-compile state — `{ ok, jitPrimed, compiles, hits }` (for
   // tests/telemetry). Resolves `{ ok:false }` if no worker exists for `url` yet.
   stats(url) {

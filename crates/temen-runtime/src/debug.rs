@@ -579,10 +579,23 @@ impl RuntimeDebugSession {
             root_task,
             coop_extra_tasks,
             ..
-        } = restore_cut_from_artifact(engine, entry_func, entry_args, art, cfg, false)?;
-        let root_ct = root_task.ok_or(RuntimeSnapshotError::Malformed(
-            "thawed debug session missing root task",
-        ))?;
+        } = restore_cut_from_artifact(engine, entry_func, entry_args, art, cfg, true)?;
+        let root_ct = match root_task {
+            Some(ct) => ct,
+            None => {
+                // Clean idle `DomainSession::freeze_idle()` artifact (e.g. a browser reactor
+                // between frames): memory, handles, and host caps are restored — enter
+                // `entry_func(entry_args)` at instruction 0 so the debugger can step the frame.
+                let img = root_world.image();
+                let root_exec =
+                    ExecState::new_entry(img.code(), entry_func, entry_args).map_err(|_| {
+                        RuntimeSnapshotError::Malformed(
+                            "invalid entry_func/args for thawed idle artifact",
+                        )
+                    })?;
+                CarrierTask::new_root(&root_world, root_exec)
+            }
+        };
 
         let arm_dirty = |w: &DomainWorld| {
             if let Some(ref bmem) = w.image().bytecode_mem {
@@ -709,6 +722,38 @@ impl RuntimeDebugSession {
         for (_, e) in &self.replay_cap_wakes {
             crate::driver::capture_coop_entry_frames(e, false, &mut extra);
         }
+        let extra_pbs: Vec<&Powerbox> = self
+            .checkpoints
+            .iter()
+            .flat_map(|(_, cp)| cp.domains.iter().map(|d| &d.powerbox))
+            .collect();
+        self.root_world
+            .quiesce_and_capture_with_frames(0, &extra, &extra_pbs)
+    }
+
+    /// Non-destructively export an **idle** canonical `v61` artifact (memory, handles, budgets,
+    /// and host capability state with no active root execution frames) suitable for
+    /// [`crate::DomainSession::from_artifact`] (`#3363`).
+    ///
+    /// Allowed only at a clean boundary: either after the entry function returned cleanly
+    /// (`ContextExit::Returned(_)`) or at `turn == 0` before the entry function has executed any
+    /// instructions. Fails closed otherwise (the caller should run the entry call to return or use
+    /// [`Self::freeze_artifact`] for a mid-execution cut).
+    pub fn freeze_idle_artifact(
+        &self,
+    ) -> Result<Vec<u8>, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        let at_clean_boundary = match &self.exited {
+            Some(ContextExit::Returned(_)) => true,
+            Some(_) => false,
+            None => self.turn == 0,
+        };
+        if !at_clean_boundary {
+            return Err(RuntimeSnapshotError::Malformed(
+                "freeze_idle_artifact requires an entry boundary (turn == 0) or clean return",
+            ));
+        }
+        let extra: HashMap<DomainId, ExtraDomainFrames> = HashMap::new();
         let extra_pbs: Vec<&Powerbox> = self
             .checkpoints
             .iter()
