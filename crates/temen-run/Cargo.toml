@@ -120,3 +120,7 @@ path = "tests/alloc_free.rs"
 [[test]]
 name = "child_records"
 path = "tests/child_records.rs"
+
+[[test]]
+name = "jit_child_code"
+path = "tests/jit_child_code.rs"

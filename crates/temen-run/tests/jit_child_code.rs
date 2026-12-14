@@ -15,7 +15,8 @@
 //! The process-wide compile counters move only for one test's runs: the other runs its in
 //! processes of their own.
 
-use crate::detached;
+#[path = "support/detached.rs"]
+mod detached;
 
 use detached::{module, nester, rec, within_a_minute};
 use std::path::PathBuf;

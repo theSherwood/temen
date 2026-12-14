@@ -39,7 +39,6 @@ mod host_buffers;
 mod imports_impl;
 mod imports_phase1;
 mod imports_phase2;
-mod jit_child_code;
 mod jit_child_fibers;
 mod jit_child_threads;
 mod jit_fork;
