@@ -1488,3 +1488,80 @@ block 0 () {
         }
     }
 }
+
+/// `#3361`: `CoopPump::capture_artifact` captures a canonical `v61` `FrameSnap` artifact
+/// non-destructively at a cooperative yield boundary, leaving the live pump runnable to
+/// completion while a thawed `CoopPump::from_artifact` reproduces the exact same result.
+#[test]
+fn coop_pump_capture_artifact_is_nondestructive_and_roundtrips_via_from_artifact() {
+    let (m, _digest) = parse(
+        r#"
+        memory 16
+        func () -> (i64) {
+        block 0 () {
+          zero = i64.const 0
+          one = i64.const 1
+          limit = i64.const 200
+          br 1(zero, zero, one, limit)
+        }
+        block 1 (i: i64, acc: i64, one: i64, limit: i64) {
+          done = i64.ge_s i limit
+          br_if done 3(acc) 2(i, acc, one, limit)
+        }
+        block 2 (i: i64, acc: i64, one: i64, limit: i64) {
+          acc2 = i64.add acc i
+          i2 = i64.add i one
+          br 1(i2, acc2, one, limit)
+        }
+        block 3 (res: i64) {
+          return res
+        }
+        }
+        "#,
+    );
+    let eng = compile_bytecode(&m).expect("compile");
+
+    let mut live = temen_runtime::CoopPump::new(eng.clone(), 0, &[], RunConfig::default())
+        .expect("CoopPump::new");
+    // Advance one slice so the pump pauses mid-loop at a cooperative yield boundary.
+    match live.pump_for(40) {
+        temen_runtime::PumpStep::Paused => {}
+        _ => panic!("expected Paused after first slice"),
+    }
+
+    // Non-destructive capture: must produce valid v61 bytes while `live` keeps running.
+    let art = live
+        .capture_artifact()
+        .expect("capture_artifact at yield boundary");
+    let snap = decode_runtime_artifact(&art).expect("decode captured v61 artifact");
+    assert!(
+        !snap.context_frames.is_empty(),
+        "captured artifact must carry live FrameSnap frames"
+    );
+
+    // Drive the original live pump to completion.
+    let live_out = match live.pump() {
+        temen_runtime::PumpStep::Done(out) => out,
+        _ => panic!("expected live pump Done"),
+    };
+    assert_eq!(live_out.exit, ContextExit::Returned(vec![19900]));
+
+    // Thaw a fresh CoopPump from the captured artifact and drive it to completion.
+    let mut thawed = temen_runtime::CoopPump::from_artifact(
+        eng,
+        0,
+        &[],
+        &snap,
+        RunConfig::default(),
+        temen_runtime::TierUpConfig::default(),
+    )
+    .expect("CoopPump::from_artifact");
+    let thawed_out = match thawed.pump() {
+        temen_runtime::PumpStep::Done(out) => out,
+        _ => panic!("expected thawed pump Done"),
+    };
+    assert_eq!(
+        thawed_out.exit, live_out.exit,
+        "thawed CoopPump must match live pump completion"
+    );
+}

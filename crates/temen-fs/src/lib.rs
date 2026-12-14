@@ -320,10 +320,53 @@ pub fn copy_to_guest(
     true
 }
 
+/// Backing storage for an open descriptor or mapping: either a mutable guest-owned overlay buffer
+/// (charged to the payer and captured in [`MemFsHandle::capture_state`]) or an immutable
+/// embedder-supplied base file (`#1719`, zero-copy `Arc<[u8]>`, excluded from capture bytes).
+#[derive(Clone)]
+enum MemFile {
+    Overlay(FileData),
+    Base { key: String, bytes: Arc<[u8]> },
+}
+
+impl MemFile {
+    fn len(&self) -> usize {
+        match self {
+            MemFile::Overlay(d) => d.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            MemFile::Base { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            MemFile::Overlay(d) => {
+                let guard = d.lock().unwrap_or_else(|e| e.into_inner());
+                f(&guard)
+            }
+            MemFile::Base { bytes, .. } => f(bytes),
+        }
+    }
+
+    fn as_overlay(&self) -> Option<&FileData> {
+        match self {
+            MemFile::Overlay(d) => Some(d),
+            MemFile::Base { .. } => None,
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MemFile::Overlay(a), MemFile::Overlay(b)) => Arc::ptr_eq(a, b),
+            (MemFile::Base { bytes: a, .. }, MemFile::Base { bytes: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// One open file: a shared byte buffer (kept alive independently of the name table, so a `remove`
 /// of an open file behaves POSIX-like — the data survives until the last close) + cursor + mode.
 struct MemOpen {
-    data: FileData,
+    data: MemFile,
     pos: usize,
     readable: bool,
     writable: bool,
@@ -371,19 +414,22 @@ impl CrashCtl {
 struct MemMapping {
     base: u64,
     len: u64,
-    data: FileData,
+    data: MemFile,
     file_off: u64,
 }
 
 impl MemMapping {
     /// Copy the whole mapping from the guest window back into its file, growing the file if the
     /// mapping reaches past its end: `false` when the file cannot grow to hold it (#2306). Nothing
-    /// to copy without a window, or if the range can't be read.
+    /// to copy without a window, for a read-only base mapping, or if the range can't be read.
     fn write_back(&self, mem: Option<&dyn GuestMem>) -> bool {
+        let Some(data) = self.data.as_overlay() else {
+            return true;
+        };
         let Some(bytes) = mem.and_then(|m| read_slice(m, self.base, self.len)) else {
             return true;
         };
-        let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = data.lock().unwrap_or_else(|e| e.into_inner());
         d.write_at(self.file_off, &bytes)
     }
 }
@@ -391,6 +437,11 @@ impl MemMapping {
 #[derive(Default)]
 struct MemFsState {
     files: HashMap<String, FileData>,
+    /// Immutable embedder-supplied base files (`#1719`), excluded from [`Self::encode`] capture
+    /// bytes and re-attached by the embedder on restore.
+    base_files: HashMap<String, Arc<[u8]>>,
+    /// Base-file keys explicitly removed or renamed away by the guest.
+    whiteouts: std::collections::BTreeSet<String>,
     /// Explicitly-`mkdir`'d directories (normalized keys). A path is *also* treated as a directory
     /// when it is a strict prefix of an existing file key, so `initdb`-style trees created purely by
     /// writing files still walk correctly; `dirs` records the empty ones a walk would otherwise miss.
@@ -417,11 +468,23 @@ fn norm(p: &str) -> String {
 }
 
 impl MemFsState {
+    fn has_base(&self, key: &str) -> bool {
+        !self.whiteouts.contains(key) && self.base_files.contains_key(key)
+    }
+
+    fn file_exists(&self, key: &str) -> bool {
+        self.files.contains_key(key) || self.has_base(key)
+    }
+
     /// Is `key` (already normalized) a directory in this flat store?
     fn is_dir(&self, key: &str) -> bool {
         key.is_empty() || self.dirs.contains(key) || {
             let prefix = format!("{key}/");
             self.files.keys().any(|k| k.starts_with(&prefix))
+                || self
+                    .base_files
+                    .keys()
+                    .any(|k| !self.whiteouts.contains(k) && k.starts_with(&prefix))
                 || self.dirs.iter().any(|d| d.starts_with(&prefix))
         }
     }
@@ -431,6 +494,11 @@ impl MemFsState {
         let (mode, size) = if let Some(data) = self.files.get(key) {
             let len = data.lock().unwrap_or_else(|e| e.into_inner()).len() as i64;
             (S_IFREG | 0o644, len)
+        } else if let Some(bytes) = (!self.whiteouts.contains(key))
+            .then(|| self.base_files.get(key))
+            .flatten()
+        {
+            (S_IFREG | 0o444, bytes.len() as i64)
         } else if self.is_dir(key) {
             // Owner-only (0700), the natural mode for a hermetic in-memory store — and the mode
             // Postgres' `checkDataDir` demands of its data directory (0700 or 0750).
@@ -473,6 +541,13 @@ impl MemFsState {
                 set.insert(c);
             }
         }
+        for k in self.base_files.keys() {
+            if !self.whiteouts.contains(k) {
+                if let Some(c) = child(k) {
+                    set.insert(c);
+                }
+            }
+        }
         for d in &self.dirs {
             if let Some(c) = child(d) {
                 set.insert(c);
@@ -500,6 +575,11 @@ impl MemFsState {
                 )
             })
             .collect();
+        for (k, bytes) in &self.base_files {
+            if !self.files.contains_key(k) && !self.whiteouts.contains(k) {
+                files.push((k.clone(), bytes.to_vec()));
+            }
+        }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let dirs: Vec<String> = self.dirs.iter().cloned().collect(); // BTreeSet ⇒ already sorted
         (files, dirs)
@@ -518,12 +598,13 @@ impl MemFsState {
 /// #2306 — what the store holds of its payer's budget.
 impl MemFsState {
     /// What the store's tables cost, an [`ENTRY`] each and their names: its file and directory
-    /// names, open descriptors, `opendir` snapshots and mappings. [`Self::tables`] holds it, kept
-    /// current as each op changes them.
+    /// names, whiteouts, open descriptors, `opendir` snapshots and mappings. [`Self::tables`] holds
+    /// it, kept current as each op changes them.
     fn tables_cost(&self) -> u64 {
         let named = |k: &String| ENTRY + k.len() as u64;
         let open = self.open.iter().flatten().count() + self.maps.len();
         self.files.keys().map(named).sum::<u64>()
+            + self.whiteouts.iter().map(named).sum::<u64>()
             + self.dirs.iter().map(named).sum::<u64>()
             + ENTRY * open as u64
             + self
@@ -588,24 +669,47 @@ impl MemFsState {
                 .all(|d| data(&mut d.lock().unwrap_or_else(|e| e.into_inner()), payer))
     }
 
-    /// Every buffer the store holds: its files', its open descriptors' and its mappings'.
+    /// Every mutable overlay buffer the store holds: its files', its open descriptors' and its
+    /// mappings'. Immutable embedder-supplied `base_files` are never billed to the guest.
     fn buffers(&self) -> impl Iterator<Item = &FileData> {
-        let opens = self.open.iter().flatten().map(|o| &o.data);
-        let mapped = self.maps.iter().map(|m| &m.data);
+        let opens = self
+            .open
+            .iter()
+            .flatten()
+            .filter_map(|o| o.data.as_overlay());
+        let mapped = self.maps.iter().filter_map(|m| m.data.as_overlay());
         self.files.values().chain(opens).chain(mapped)
     }
 }
 
-/// The [`MemFsHandle::capture_state`] layout version; any other refuses to decode.
+/// The [`MemFsHandle::capture_state`] layout versions; any other refuses to decode.
+/// - `1`: overlay-only format (no whiteouts or base-layer references).
+/// - `2`: overlay + base-layer references (`#1719`, omits immutable `base_files` bytes).
 const STATE_VERSION: u8 = 1;
+const STATE_VERSION_OVERLAY: u8 = 2;
 
 impl MemFsState {
-    /// Serialize the whole store (#1491). Little-endian: the version byte; files (path, buffer id)
-    /// sorted by path; dirs; the open table (per slot: absent, or buffer id + cursor + mode bits);
-    /// the `opendir` table (per slot: absent, or the names still to yield); the live mappings
-    /// (base, len, file offset, buffer id); the crash controller; then the buffers, each once. A
-    /// buffer id names a shared `Arc`, so aliasing survives the round trip.
+    /// Serialize the guest-mutable overlay + descriptors (#1491, #1719). Immutable `base_files`
+    /// bytes are **never** serialized: an open descriptor or mapping over a base file records only
+    /// its base key and cursor, and is re-bound against the embedder's `base_files` on restore.
     fn encode(&self) -> Vec<u8> {
+        let uses_overlay_v2 = !self.base_files.is_empty()
+            || !self.whiteouts.is_empty()
+            || self
+                .open
+                .iter()
+                .flatten()
+                .any(|o| matches!(o.data, MemFile::Base { .. }))
+            || self
+                .maps
+                .iter()
+                .any(|m| matches!(m.data, MemFile::Base { .. }));
+        let version = if uses_overlay_v2 {
+            STATE_VERSION_OVERLAY
+        } else {
+            STATE_VERSION
+        };
+
         let mut bufs: Vec<Vec<u8>> = Vec::new();
         let mut ids: HashMap<usize, u32> = HashMap::new();
         let mut id = |a: &FileData| -> u32 {
@@ -614,7 +718,7 @@ impl MemFsState {
                 (bufs.len() - 1) as u32
             })
         };
-        let mut out = vec![STATE_VERSION];
+        let mut out = vec![version];
         let put_u32 = |o: &mut Vec<u8>, v: usize| o.extend_from_slice(&(v as u32).to_le_bytes());
         let put_u64 = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
         let put_str = |o: &mut Vec<u8>, s: &str| {
@@ -629,6 +733,18 @@ impl MemFsState {
             put_str(&mut out, path);
             put_u32(&mut out, id(data) as usize);
         }
+        if version == STATE_VERSION_OVERLAY {
+            let mut base_keys: Vec<&String> = self.base_files.keys().collect();
+            base_keys.sort();
+            put_u32(&mut out, base_keys.len());
+            for k in base_keys {
+                put_str(&mut out, k);
+            }
+            put_u32(&mut out, self.whiteouts.len());
+            for w in &self.whiteouts {
+                put_str(&mut out, w);
+            }
+        }
         put_u32(&mut out, self.dirs.len());
         for d in &self.dirs {
             put_str(&mut out, d);
@@ -638,10 +754,21 @@ impl MemFsState {
             match o {
                 None => out.push(0),
                 Some(o) => {
-                    out.push(1);
-                    put_u32(&mut out, id(&o.data) as usize);
-                    put_u64(&mut out, o.pos as u64);
-                    out.push(o.readable as u8 | (o.writable as u8) << 1 | (o.append as u8) << 2);
+                    let mode = o.readable as u8 | (o.writable as u8) << 1 | (o.append as u8) << 2;
+                    match &o.data {
+                        MemFile::Overlay(d) => {
+                            out.push(1);
+                            put_u32(&mut out, id(d) as usize);
+                            put_u64(&mut out, o.pos as u64);
+                            out.push(mode);
+                        }
+                        MemFile::Base { key, .. } => {
+                            out.push(2);
+                            put_str(&mut out, key);
+                            put_u64(&mut out, o.pos as u64);
+                            out.push(mode);
+                        }
+                    }
                 }
             }
         }
@@ -671,7 +798,21 @@ impl MemFsState {
             put_u64(&mut out, m.base);
             put_u64(&mut out, m.len);
             put_u64(&mut out, m.file_off);
-            put_u32(&mut out, id(&m.data) as usize);
+            if version == STATE_VERSION_OVERLAY {
+                match &m.data {
+                    MemFile::Overlay(d) => {
+                        out.push(0);
+                        put_u32(&mut out, id(d) as usize);
+                    }
+                    MemFile::Base { key, .. } => {
+                        out.push(1);
+                        put_str(&mut out, key);
+                    }
+                }
+            } else {
+                let d = m.data.as_overlay().expect("v1 maps are overlay-only");
+                put_u32(&mut out, id(d) as usize);
+            }
         }
         match &self.crash {
             None => out.push(0),
@@ -691,9 +832,20 @@ impl MemFsState {
     }
 
     /// The inverse of [`encode`](Self::encode). Fail-closed: a wrong version, a truncated field, a
-    /// buffer id past the table or trailing bytes refuse the whole store rather than yield part of it.
+    /// buffer id past the table, an un-supplied base key, or trailing bytes refuse the whole store.
     /// The store has no payer until it is bound to one ([`Self::bind`]).
     fn decode(bytes: &[u8]) -> Result<MemFsState, String> {
+        Self::decode_with_base(bytes, &HashMap::new())
+    }
+
+    fn decode_with_base(
+        bytes: &[u8],
+        base_files: &HashMap<String, Arc<[u8]>>,
+    ) -> Result<MemFsState, String> {
+        enum OpenRef {
+            Overlay(usize),
+            Base(String),
+        }
         struct Rd<'a>(&'a [u8]);
         impl<'a> Rd<'a> {
             fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -723,12 +875,25 @@ impl MemFsState {
             }
         }
         let mut r = Rd(bytes);
-        if r.u8()? != STATE_VERSION {
+        let version = r.u8()?;
+        if version != STATE_VERSION && version != STATE_VERSION_OVERLAY {
             return Err("memfs state: unsupported version".into());
         }
         let mut files = Vec::new();
         for _ in 0..r.u32()? {
             files.push((r.str()?, r.u32()?));
+        }
+        let mut whiteouts = std::collections::BTreeSet::new();
+        if version == STATE_VERSION_OVERLAY {
+            for _ in 0..r.u32()? {
+                let key = r.str()?;
+                if !base_files.contains_key(&key) {
+                    return Err(format!("memfs state: missing base file {key:?}"));
+                }
+            }
+            for _ in 0..r.u32()? {
+                whiteouts.insert(r.str()?);
+            }
         }
         let mut dirs = std::collections::BTreeSet::new();
         for _ in 0..r.u32()? {
@@ -738,7 +903,10 @@ impl MemFsState {
         for _ in 0..r.u32()? {
             open.push(match r.u8()? {
                 0 => None,
-                1 => Some((r.u32()?, r.len()?, r.u8()?)),
+                1 => Some((OpenRef::Overlay(r.u32()?), r.len()?, r.u8()?)),
+                2 if version == STATE_VERSION_OVERLAY => {
+                    Some((OpenRef::Base(r.str()?), r.len()?, r.u8()?))
+                }
                 _ => return Err("memfs state: bad open-slot tag".into()),
             });
         }
@@ -768,7 +936,19 @@ impl MemFsState {
         }
         let mut maps = Vec::new();
         for _ in 0..r.u32()? {
-            maps.push((r.u64()?, r.u64()?, r.u64()?, r.u32()?));
+            let base = r.u64()?;
+            let len = r.u64()?;
+            let file_off = r.u64()?;
+            let target = if version == STATE_VERSION_OVERLAY {
+                match r.u8()? {
+                    0 => OpenRef::Overlay(r.u32()?),
+                    1 => OpenRef::Base(r.str()?),
+                    _ => return Err("memfs state: bad map tag".into()),
+                }
+            } else {
+                OpenRef::Overlay(r.u32()?)
+            };
+            maps.push((base, len, file_off, target));
         }
         let crash = match r.u8()? {
             0 => None,
@@ -799,18 +979,32 @@ impl MemFsState {
                 .cloned()
                 .ok_or_else(|| "memfs state: buffer id out of range".to_string())
         };
+        let resolve = |target: OpenRef| -> Result<MemFile, String> {
+            match target {
+                OpenRef::Overlay(i) => Ok(MemFile::Overlay(buf(i)?)),
+                OpenRef::Base(key) => {
+                    let bytes = base_files
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| format!("memfs state: missing base file {key:?}"))?;
+                    Ok(MemFile::Base { key, bytes })
+                }
+            }
+        };
         let mut st = MemFsState {
             files: files
                 .into_iter()
                 .map(|(p, i)| Ok((p, buf(i)?)))
                 .collect::<Result<_, String>>()?,
+            base_files: base_files.clone(),
+            whiteouts,
             dirs,
             open: open
                 .into_iter()
                 .map(|o| {
-                    o.map(|(i, pos, mode)| {
+                    o.map(|(target, pos, mode)| {
                         Ok(MemOpen {
-                            data: buf(i)?,
+                            data: resolve(target)?,
                             pos,
                             readable: mode & 1 != 0,
                             writable: mode & 2 != 0,
@@ -823,11 +1017,11 @@ impl MemFsState {
             opendirs,
             maps: maps
                 .into_iter()
-                .map(|(base, len, file_off, i)| {
+                .map(|(base, len, file_off, target)| {
                     Ok(MemMapping {
                         base,
                         len,
-                        data: buf(i)?,
+                        data: resolve(target)?,
                         file_off,
                     })
                 })
@@ -849,6 +1043,60 @@ impl MemFsState {
                 };
                 let flags = a(2);
                 let existing = self.files.get(&path).cloned();
+                let write_intent = flags & (O_CREATE | O_WRITE | O_APPEND | O_TRUNC) != 0;
+                // Immutable base-layer lookup (`#1719`): zero-copy on read-only open, copy-on-write
+                // into the overlay on write intent.
+                if existing.is_none() && !self.whiteouts.contains(&path) {
+                    if let Some(base_bytes) = self.base_files.get(&path).cloned() {
+                        if !write_intent {
+                            if !self.grow_tables(ENTRY) {
+                                return ENOSPC;
+                            }
+                            let o = MemOpen {
+                                data: MemFile::Base {
+                                    key: path,
+                                    bytes: base_bytes,
+                                },
+                                pos: 0,
+                                // Honor `flags == 0` as read-only for base-layer files so prebuilt
+                                // reactor guests (`doom.temen`, `uxn.temen`, `fsread.temen`) work
+                                // unchanged on `temen-fs` (#1719).
+                                readable: flags == 0 || flags & O_READ != 0,
+                                writable: false,
+                                append: false,
+                            };
+                            let fd = alloc_fd(&mut self.open);
+                            self.open[fd] = Some(o);
+                            return fd as i64;
+                        }
+                        // Copy-on-write materialize into `self.files`.
+                        let named = ENTRY + path.len() as u64;
+                        if !self.grow_tables(ENTRY + named) {
+                            return ENOSPC;
+                        }
+                        let d = self.new_file();
+                        if flags & O_TRUNC == 0
+                            && !d
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_at(0, &base_bytes)
+                        {
+                            self.shrink_tables(ENTRY + named);
+                            return ENOSPC;
+                        }
+                        self.files.insert(path, d.clone());
+                        let o = MemOpen {
+                            data: MemFile::Overlay(d),
+                            pos: 0,
+                            readable: flags & O_READ != 0,
+                            writable: flags & (O_WRITE | O_APPEND) != 0,
+                            append: flags & O_APPEND != 0,
+                        };
+                        let fd = alloc_fd(&mut self.open);
+                        self.open[fd] = Some(o);
+                        return fd as i64;
+                    }
+                }
                 // A **read-only** open of an explicitly-tracked directory (`mkdir`'d or seeded) — e.g.
                 // Postgres `fsync`s directories at checkpoint via `open(dir, O_RDONLY)` + `fsync`.
                 // Return a read-only fd over an empty buffer: `sync`/`close` succeed, reads yield EOF,
@@ -856,14 +1104,18 @@ impl MemFsState {
                 // open (a write/create never resolves to a dir), and only `dirs` (not the `""` root or
                 // a mere file-key prefix), so an ordinary `open(name, "w")` that happens to prefix
                 // another file still creates a file.
-                let write_intent = flags & (O_CREATE | O_WRITE | O_APPEND | O_TRUNC) != 0;
                 let dir = existing.is_none() && !write_intent && self.dirs.contains(&path);
                 let create = existing.is_none() && !dir;
                 if create && flags & O_CREATE == 0 {
                     return ENOENT;
                 }
                 // #2306 — the descriptor is an entry of the store's tables, and so is a name it creates.
-                let named = if create { ENTRY + path.len() as u64 } else { 0 };
+                let unwhiteout = create && self.whiteouts.contains(&path);
+                let named = if create && !unwhiteout {
+                    ENTRY + path.len() as u64
+                } else {
+                    0
+                };
                 if !self.grow_tables(ENTRY + named) {
                     return ENOSPC;
                 }
@@ -876,13 +1128,16 @@ impl MemFsState {
                     }
                     None if dir => self.new_file(),
                     None => {
+                        if unwhiteout {
+                            self.whiteouts.remove(&path);
+                        }
                         let d = self.new_file();
                         self.files.insert(path, d.clone());
                         d
                     }
                 };
                 let o = MemOpen {
-                    data,
+                    data: MemFile::Overlay(data),
                     pos: 0,
                     readable: dir || flags & O_READ != 0,
                     writable: flags & (O_WRITE | O_APPEND) != 0,
@@ -903,20 +1158,27 @@ impl MemFsState {
                 if buf < 0 || len < 0 {
                     return EINVAL;
                 }
-                let data = o.data.lock().unwrap_or_else(|e| e.into_inner());
-                let avail = data.len().saturating_sub(o.pos);
-                let n = avail.min(len as usize);
-                if n > 0 {
-                    let Some(m) = mem else {
-                        return EFAULT;
-                    };
-                    if write_slice(m, buf as u64, &data[o.pos..o.pos + n]).is_none() {
-                        return EFAULT;
+                let pos = o.pos;
+                let res = o.data.with_bytes(|data| {
+                    let avail = data.len().saturating_sub(pos);
+                    let n = avail.min(len as usize);
+                    if n > 0 {
+                        let Some(m) = mem else {
+                            return Err(EFAULT);
+                        };
+                        if write_slice(m, buf as u64, &data[pos..pos + n]).is_none() {
+                            return Err(EFAULT);
+                        }
                     }
+                    Ok(n)
+                });
+                match res {
+                    Ok(n) => {
+                        o.pos += n;
+                        n as i64
+                    }
+                    Err(e) => e,
                 }
-                drop(data);
-                o.pos += n;
-                n as i64
             }
             FS_WRITE => {
                 if self.crash_frozen() {
@@ -928,6 +1190,9 @@ impl MemFsState {
                 if !o.writable {
                     return EBADF;
                 }
+                let Some(overlay) = o.data.as_overlay() else {
+                    return EBADF;
+                };
                 let (buf, len) = (a(1), a(2));
                 if buf < 0 || len < 0 {
                     return EINVAL;
@@ -939,7 +1204,7 @@ impl MemFsState {
                     },
                     None => return EFAULT,
                 };
-                let mut data = o.data.lock().unwrap_or_else(|e| e.into_inner());
+                let mut data = overlay.lock().unwrap_or_else(|e| e.into_inner());
                 if o.append {
                     o.pos = data.len();
                 }
@@ -956,7 +1221,7 @@ impl MemFsState {
                 let Some(Some(o)) = self.open.get_mut(a(0) as usize) else {
                     return EBADF;
                 };
-                let size = o.data.lock().unwrap_or_else(|e| e.into_inner()).len() as i64;
+                let size = o.data.len() as i64;
                 let base = match a(1) {
                     0 => 0,
                     1 => o.pos as i64,
@@ -985,11 +1250,7 @@ impl MemFsState {
                 // writes are in the file by the time the process exits, mapping or not. The mappings
                 // stay live: a later `msync`/`munmap` copies back again.
                 if !self.crash_frozen() {
-                    for map in self
-                        .maps
-                        .iter()
-                        .filter(|m| Arc::ptr_eq(&m.data, &closed.data))
-                    {
+                    for map in self.maps.iter().filter(|m| m.data.ptr_eq(&closed.data)) {
                         map.write_back(mem);
                     }
                 }
@@ -1000,11 +1261,26 @@ impl MemFsState {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
-                if self.files.remove(&path).is_none() {
-                    return ENOENT;
+                let in_overlay = self.files.contains_key(&path);
+                let in_base = self.base_files.contains_key(&path);
+                if in_overlay {
+                    self.files.remove(&path);
+                    if in_base {
+                        // Overlay entry replaced by a whiteout of the exact same key cost.
+                        self.whiteouts.insert(path);
+                    } else {
+                        self.shrink_tables(ENTRY + path.len() as u64);
+                    }
+                    0
+                } else if in_base && !self.whiteouts.contains(&path) {
+                    if !self.grow_tables(ENTRY + path.len() as u64) {
+                        return ENOSPC;
+                    }
+                    self.whiteouts.insert(path);
+                    0
+                } else {
+                    ENOENT
                 }
-                self.shrink_tables(ENTRY + path.len() as u64);
-                0
             }
             FS_RENAME => {
                 let from = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
@@ -1015,19 +1291,59 @@ impl MemFsState {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
-                if !self.files.contains_key(&from) {
+                if !self.file_exists(&from) {
                     return ENOENT;
                 }
-                // #2306 — the entry is charged for its new name, all of it or none: a longer name costs
-                // more, and a file the rename replaces hands back its own entry.
-                let come = ENTRY + to.len() as u64;
-                let replaced = from != to && self.files.contains_key(&to);
-                let gone = ENTRY + from.len() as u64 + if replaced { come } else { 0 };
-                if come > gone && !self.grow_tables(come - gone) {
+                if from == to {
+                    return 0;
+                }
+                let from_in_overlay = self.files.contains_key(&from);
+                let from_in_base = self.base_files.contains_key(&from);
+                let to_in_overlay = self.files.contains_key(&to);
+                let to_whited = self.whiteouts.contains(&to);
+                let come = if to_in_overlay || to_whited {
+                    0
+                } else {
+                    ENTRY + to.len() as u64
+                };
+                let whiteout_cost = if from_in_base && !from_in_overlay {
+                    ENTRY + from.len() as u64
+                } else {
+                    0
+                };
+                let gone = if from_in_overlay && !from_in_base {
+                    ENTRY + from.len() as u64
+                } else {
+                    0
+                };
+                let net_grow = come + whiteout_cost;
+                if net_grow > gone && !self.grow_tables(net_grow - gone) {
                     return ENOSPC;
                 }
-                self.shrink_tables(gone.saturating_sub(come));
-                let d = self.files.remove(&from).expect("checked above");
+                let d = if from_in_overlay {
+                    let d = self.files.remove(&from).expect("checked above");
+                    if from_in_base {
+                        self.whiteouts.insert(from);
+                    }
+                    d
+                } else {
+                    let base = self.base_files.get(&from).cloned().expect("checked above");
+                    let d = self.new_file();
+                    if !d
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_at(0, &base)
+                    {
+                        if net_grow > gone {
+                            self.shrink_tables(net_grow - gone);
+                        }
+                        return ENOSPC;
+                    }
+                    self.whiteouts.insert(from);
+                    d
+                };
+                self.shrink_tables(gone.saturating_sub(net_grow));
+                self.whiteouts.remove(&to);
                 self.files.insert(to, d);
                 0
             }
@@ -1041,14 +1357,16 @@ impl MemFsState {
                 if !o.writable {
                     return EBADF; // POSIX ftruncate needs a writable descriptor
                 }
+                let Some(overlay) = o.data.as_overlay() else {
+                    return EBADF;
+                };
                 let len = a(1);
                 if len < 0 {
                     return EINVAL;
                 }
                 // POSIX: shrink discards, grow zero-fills; the cursor is untouched. #2306: growth the
                 // store's payer has no room for is refused.
-                if !o
-                    .data
+                if !overlay
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .resize(len as u64)
@@ -1086,14 +1404,14 @@ impl MemFsState {
                 }
                 // Copy the file region into the guest buffer (zero-fill past EOF, like a file-backed
                 // mmap of a hole).
-                let d = data.lock().unwrap_or_else(|e| e.into_inner());
-                let copied = copy_to_guest(m, buf as u64, len as u64, |at, piece| {
-                    let from =
-                        usize::try_from(foff as u64 + at).map_or(d.len(), |f| f.min(d.len()));
-                    let n = piece.len().min(d.len() - from);
-                    piece[..n].copy_from_slice(&d[from..from + n]);
+                let copied = data.with_bytes(|d| {
+                    copy_to_guest(m, buf as u64, len as u64, |at, piece| {
+                        let from =
+                            usize::try_from(foff as u64 + at).map_or(d.len(), |f| f.min(d.len()));
+                        let n = piece.len().min(d.len() - from);
+                        piece[..n].copy_from_slice(&d[from..from + n]);
+                    })
                 });
-                drop(d);
                 if !copied {
                     self.shrink_tables(ENTRY);
                     return EFAULT;
@@ -1130,7 +1448,10 @@ impl MemFsState {
                 if self.crash_barrier() {
                     return 0; // power-loss: this msync's bytes never reach the file
                 }
-                if !data
+                let Some(overlay) = data.as_overlay() else {
+                    return EACCES; // read-only base mapping
+                };
+                if !overlay
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .write_at(file_pos, &bytes)
@@ -1180,7 +1501,7 @@ impl MemFsState {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
-                if key.is_empty() || self.is_dir(&key) || self.files.contains_key(&key) {
+                if key.is_empty() || self.is_dir(&key) || self.file_exists(&key) {
                     return EEXIST;
                 }
                 if !self.grow_tables(ENTRY + key.len() as u64) {
@@ -1194,7 +1515,7 @@ impl MemFsState {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
-                if self.files.contains_key(&key) {
+                if self.file_exists(&key) {
                     return ENOTDIR;
                 }
                 if !self.is_dir(&key) {
@@ -1218,7 +1539,7 @@ impl MemFsState {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
-                if self.files.contains_key(&key) {
+                if self.file_exists(&key) {
                     return ENOTDIR;
                 }
                 if !self.is_dir(&key) {
@@ -1319,8 +1640,9 @@ impl MemFsState {
                 if self.crash_frozen() {
                     return 0; // power-loss: nothing reaches the store
                 }
-                let existed = self.files.contains_key(&path);
-                if !existed && self.is_dir(&path) {
+                let existed_overlay = self.files.contains_key(&path);
+                let existed_any = existed_overlay || self.has_base(&path);
+                if !existed_any && self.is_dir(&path) {
                     return EISDIR;
                 }
                 // The barriers `host_fs` passes before its rename (its temporary file's sync, and the
@@ -1330,7 +1652,8 @@ impl MemFsState {
                 }
                 // #2306 — a new name is an entry of the store's tables, and the bytes are charged
                 // to the store's payer as they are written.
-                let named = if existed {
+                let unwhiteout = !existed_overlay && self.whiteouts.contains(&path);
+                let named = if existed_overlay || unwhiteout {
                     0
                 } else {
                     ENTRY + path.len() as u64
@@ -1349,6 +1672,7 @@ impl MemFsState {
                 }
                 // Descriptors and mappings open on the old bytes keep them, as a host's old file
                 // lives on for whoever has it open.
+                self.whiteouts.remove(&path);
                 self.files.insert(path, data);
                 // The third, the directory's sync: the swap is done, so a crash there keeps it.
                 self.crash_barrier();
@@ -1401,6 +1725,24 @@ impl MemFsHandle {
         MemFsHandle(Arc::new(Mutex::new(st)))
     }
 
+    /// `#1719` — a store backed by an immutable embedder-owned base layer (`Arc<[u8]>`). Base
+    /// files are served zero-copy on read, copy-on-write on mutation, never billed to the guest's
+    /// budget, and **omitted from [`Self::capture_state`]** (only overlay writes, whiteouts, and
+    /// open descriptor cursors are captured; the embedder re-supplies the base layer on restore).
+    pub fn with_base(base_files: Vec<(String, Arc<[u8]>)>) -> MemFsHandle {
+        let mut st = MemFsState::default();
+        for (p, bytes) in base_files {
+            st.base_files.insert(norm(&p), bytes);
+        }
+        MemFsHandle(Arc::new(Mutex::new(st)))
+    }
+
+    /// Convenience for [`Self::with_base`] with a single read-only base file (e.g. DOOM's WAD or
+    /// Uxn's ROM/source, `#1719`).
+    pub fn with_base_file(name: impl AsRef<str>, bytes: Arc<[u8]>) -> MemFsHandle {
+        Self::with_base(vec![(name.as_ref().to_string(), bytes)])
+    }
+
     /// `#2306` — bind this store to `payer`: charge all existing bytes unconditionally (seeded or
     /// restored state) and enforce `payer`'s `Budget.mem` ceiling on all future growth (`-ENOSPC`).
     /// A store bills only the first domain it is bound to.
@@ -1425,6 +1767,20 @@ impl MemFsHandle {
         )?))))
     }
 
+    /// `#1719` — rebuild a store from a [`capture_state`](Self::capture_state) while re-attaching
+    /// the embedder's immutable `base_files`. Fails closed if the captured state references a base
+    /// file not present in `base_files`.
+    pub fn from_state_with_base(
+        bytes: &[u8],
+        base_files: Vec<(String, Arc<[u8]>)>,
+    ) -> Result<MemFsHandle, String> {
+        let map: HashMap<String, Arc<[u8]>> =
+            base_files.into_iter().map(|(p, b)| (norm(&p), b)).collect();
+        Ok(MemFsHandle(Arc::new(Mutex::new(
+            MemFsState::decode_with_base(bytes, &map)?,
+        ))))
+    }
+
     /// A store rebuilt from a [`capture_state`](Self::capture_state) and bound to `payer`.
     pub fn rebuild(bytes: &[u8], payer: &CapPool) -> Option<MemFsHandle> {
         let mut st = MemFsState::decode(bytes).ok()?;
@@ -1432,19 +1788,20 @@ impl MemFsHandle {
             .then(|| MemFsHandle(Arc::new(Mutex::new(st))))
     }
 
-    /// `#1491` — the **whole** store as bytes: every file, directory, open descriptor (with its
-    /// cursor and mode), `opendir` handle and live mapping. Files that share a buffer still share
-    /// one after a round trip.
+    /// `#1491` / `#1719` — the guest-mutable store as bytes: overlay files, whiteouts,
+    /// directories, open descriptors (with cursors and base-file references), `opendir` handles
+    /// and live mappings. Immutable `base_files` bytes are excluded.
     pub fn capture_state(&self) -> Vec<u8> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).encode()
     }
 
     /// Replace this live store's contents with a [`capture_state`](Self::capture_state), in place,
-    /// so every handler already granted over it sees the restored store. `Err` (leaving the store
-    /// unchanged) on bytes this version cannot fully read.
+    /// preserving any immutable `base_files` mounted on this handle so every handler already
+    /// granted over it sees the restored store. `Err` (leaving the store unchanged) on bytes this
+    /// version cannot fully read or referencing an absent base file.
     pub fn restore_state(&self, bytes: &[u8]) -> Result<(), String> {
-        let mut restored = MemFsState::decode(bytes)?;
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored = MemFsState::decode_with_base(bytes, &st.base_files)?;
         if let Some(payer) = st.tables.payer() {
             restored.bind(payer);
         }
@@ -1463,9 +1820,16 @@ impl MemFsHandle {
     /// Native `temen-runtime` [`CapHandler`] over this live store (every handler minted here
     /// shares the same underlying store, using `temen_kernel::GuestMem` directly).
     pub fn cap_handler(&self) -> Arc<dyn CapHandler> {
+        self.cap_handler_named("fs")
+    }
+
+    /// Like [`Self::cap_handler`], recording/restoring its `TAG_HOST_CAPS` snapshot blob under
+    /// `state_name` during `DomainSession::freeze_idle` / `CoopPump::freeze_now` / thaw.
+    pub fn cap_handler_named(&self, state_name: &'static str) -> Arc<dyn CapHandler> {
         Arc::new(MemFsCapHandler {
             st: self.0.clone(),
             op_in_arg0: false,
+            state_name,
         })
     }
 
@@ -1485,6 +1849,7 @@ impl MemFsHandle {
 struct MemFsCapHandler {
     st: Arc<Mutex<MemFsState>>,
     op_in_arg0: bool,
+    state_name: &'static str,
 }
 
 impl CapHandler for MemFsCapHandler {
@@ -1524,6 +1889,25 @@ impl CapHandler for MemFsCapHandler {
         }
         Ok(())
     }
+
+    fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        let bytes = self.st.lock().unwrap_or_else(|e| e.into_inner()).encode();
+        vec![(self.state_name.to_string(), bytes)]
+    }
+
+    fn restore_host_caps(&self, caps: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
+        let Some((_, bytes)) = caps.iter().find(|(n, _)| n == self.state_name) else {
+            return Ok(());
+        };
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored = MemFsState::decode_with_base(bytes, &st.base_files)
+            .map_err(|_| "corrupt memfs host_cap state")?;
+        if let Some(payer) = st.tables.payer() {
+            restored.bind(payer);
+        }
+        *st = restored;
+        Ok(())
+    }
 }
 
 /// Native `temen-runtime` [`CapHandler`] for the `vm_fs` seam (op in `args[0]`, arguments after).
@@ -1531,6 +1915,7 @@ pub fn vm_fs_cap_handler(fs: &MemFsHandle) -> Arc<dyn CapHandler> {
     Arc::new(MemFsCapHandler {
         st: fs.0.clone(),
         op_in_arg0: true,
+        state_name: "vm_fs",
     })
 }
 
@@ -1914,7 +2299,7 @@ mod tests {
         extra.push(0);
         assert!(MemFsHandle::from_state(&extra).is_err(), "trailing bytes");
         let mut version = bytes.clone();
-        version[0] = STATE_VERSION + 1;
+        version[0] = STATE_VERSION_OVERLAY + 1;
         assert!(
             MemFsHandle::from_state(&version).is_err(),
             "another version"
@@ -2093,5 +2478,70 @@ mod tests {
             );
             mem.with_bytes(|b| assert_eq!(sb.as_slice(), &b[256..256 + STATBUF_LEN]));
         }
+    }
+
+    /// `#1719`: an immutable base file (e.g. DOOM's 4 MiB WAD) is served zero-copy on read
+    /// (including `flags == 0`), its open cursor rides `capture_state` / `restore_state` in ~50
+    /// bytes without duplicating the base bytes, copy-on-write materializes only on mutation, and
+    /// restore fails closed if the embedder omits the referenced base file.
+    #[test]
+    fn base_overlay_omits_base_bytes_from_capture_and_supports_cow_and_whiteout() {
+        let wad: Arc<[u8]> = Arc::from(vec![0xA5u8; 256 * 1024]); // 256 KiB simulated WAD
+        let handle = MemFsHandle::with_base_file("doom1.wad", Arc::clone(&wad));
+        let fs = handle.cap_handler();
+        let mem = SliceGuestMem::new(1024);
+        mem.with_bytes_mut(|b| b[..9].copy_from_slice(b"doom1.wad"));
+
+        // Open with flags == 0 (legacy reactor guest convention) and read first 4 bytes.
+        let fd = call_cap(&fs, FS_OPEN, &[0, 9, 0], &mem);
+        assert!(fd >= 3, "fd={fd}");
+        assert_eq!(call_cap(&fs, FS_SEEK, &[fd, 2, 0], &mem), wad.len() as i64);
+        assert_eq!(call_cap(&fs, FS_SEEK, &[fd, 0, 100], &mem), 100);
+        assert_eq!(call_cap(&fs, FS_READ, &[fd, 64, 8], &mem), 8);
+        mem.with_bytes(|b| assert_eq!(&b[64..72], &[0xA5; 8]));
+
+        // Capture must NOT embed the 256 KiB WAD bytes!
+        let snap = handle.capture_state();
+        assert!(
+            snap.len() < 256,
+            "base-layer capture must omit base bytes, got {} bytes",
+            snap.len()
+        );
+
+        // Advance cursor further, then restore in place: cursor rewinds to 108.
+        assert_eq!(call_cap(&fs, FS_SEEK, &[fd, 0, 500], &mem), 500);
+        handle.restore_state(&snap).expect("restore in place");
+        assert_eq!(call_cap(&fs, FS_SEEK, &[fd, 1, 0], &mem), 108);
+
+        // Fail-closed: restoring into a handle lacking the base file must Err.
+        let wrong = MemFsHandle::new(false);
+        assert!(wrong.restore_state(&snap).is_err());
+
+        // Copy-on-write mutation + whiteout round-trip.
+        let fd_w = call_cap(&fs, FS_OPEN, &[0, 9, O_READ | O_WRITE | O_TRUNC], &mem);
+        assert!(fd_w >= 3);
+        mem.with_bytes_mut(|b| b[128..133].copy_from_slice(b"hello"));
+        assert_eq!(call_cap(&fs, FS_WRITE, &[fd_w, 128, 5], &mem), 5);
+        assert_eq!(call_cap(&fs, FS_CLOSE, &[fd_w], &mem), 0);
+        // The original base Arc is untouched; overlay now has 5 bytes.
+        assert_eq!(wad.len(), 256 * 1024);
+        let fd_r = call_cap(&fs, FS_OPEN, &[0, 9, O_READ], &mem);
+        assert_eq!(call_cap(&fs, FS_SEEK, &[fd_r, 2, 0], &mem), 5);
+        assert_eq!(call_cap(&fs, FS_CLOSE, &[fd_r], &mem), 0);
+
+        // Removing the overlaid base file creates a whiteout so it disappears.
+        assert_eq!(call_cap(&fs, FS_REMOVE, &[0, 9], &mem), 0);
+        assert_eq!(call_cap(&fs, FS_OPEN, &[0, 9, O_READ], &mem), ENOENT);
+        let snap_removed = handle.capture_state();
+        let rebuilt = MemFsHandle::from_state_with_base(
+            &snap_removed,
+            vec![("doom1.wad".into(), Arc::clone(&wad))],
+        )
+        .expect("rebuild with whiteout");
+        let fs_rebuilt = rebuilt.cap_handler();
+        assert_eq!(
+            call_cap(&fs_rebuilt, FS_OPEN, &[0, 9, O_READ], &mem),
+            ENOENT
+        );
     }
 }

@@ -40,10 +40,16 @@ mod webgpu;
 // module's import manifest binds them, one wasm import services every call. Built on both targets —
 // natively the JS side is a test hook, so the binding path is testable off-browser (`tests/jspb.rs`).
 pub mod compat_runner;
+mod dap;
 /// The JS ↔ Rust export ABI as data (#1414) — host-side tooling, kept out of the cdylib.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exports_abi;
+mod foreign;
 pub mod jspb;
+mod mem_profile;
+pub use dap::*;
+pub use foreign::*;
+pub use mem_profile::*;
 
 // ---- self-contained smoke probe (no host imports) --------------------------------------------
 
@@ -3355,16 +3361,11 @@ type KeyQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<i32>>
 /// empty.
 type MouseQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<i64>>>;
 
-/// The `fs` capability's per-`open` byte cursors, shared between the capability closure and whoever
-/// granted it. Shared (rather than owned by the closure) because it is **host-side guest state**: a
-/// reactor moment must capture and restore it alongside the window, or a rewound guest reads its file
-/// from a cursor the moment never had. See [`Moment`].
-type FsCursors = std::sync::Arc<std::sync::Mutex<Vec<u64>>>;
-
 /// The host-side halves of the on-ramp powerbox's **stateful** capabilities, handed back to whoever
 /// granted them: the presented-frame cell (`display`), the input queues (`keyboard`/`mouse`), and the
-/// `fs` server's cursors. A reactor holds these next to its window because together they are its whole
-/// state — the window image carries the guest's memory, and this carries the rest.
+/// `temen-fs` store (`fs`, backed by a zero-copy immutable base layer `#1719`). A reactor holds
+/// these next to its window because together they are its whole state — the window image carries
+/// the guest's memory, and this carries the rest.
 ///
 /// Every field is an `Arc` or fixed at open, so a clone *shares* the cells rather than copying them —
 /// which is what lets the state hooks and a thaw registrar close over the same capabilities the
@@ -3374,9 +3375,10 @@ struct OnrampCaps {
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
     keys: KeyQueue,
     mouse: MouseQueue,
-    /// The served file and its per-`open` cursors — `Some` iff a file was served. The bytes are
-    /// `Arc`ed because every handler this mints closes over them, and a thaw mints a second one.
-    fs: Option<(String, std::sync::Arc<Vec<u8>>, FsCursors)>,
+    /// `#1719`: unified `temen-fs` store backed by a zero-copy immutable base file (e.g. DOOM WAD,
+    /// Uxn ROM, Uxntal source). Its `capture_state` omits the immutable base bytes and captures
+    /// only open cursors and copy-on-write overlay changes.
+    fs: Option<temen_fs::MemFsHandle>,
     /// Whether the page had a GPU when the reactor opened, which `webgpu` is served only with. A freeze
     /// refuses `webgpu` ([`cap_state`](Self::cap_state)), so a reactor that has no GPU to use must not
     /// hold it, or nothing the page opens could be saved.
@@ -3385,18 +3387,15 @@ struct OnrampCaps {
 }
 
 impl OnrampCaps {
-    /// The cells a reactor's capabilities read and write, with `fs` serving one read-only file.
+    /// The cells a reactor's capabilities read and write, with `fs` serving one read-only base file
+    /// through `temen-fs` (`#1719`).
     fn new(fs: Option<(String, Vec<u8>)>) -> OnrampCaps {
         OnrampCaps {
             frame: std::sync::Arc::new(std::sync::Mutex::new(None)),
             keys: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             mouse: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             fs: fs.map(|(name, data)| {
-                (
-                    name,
-                    std::sync::Arc::new(data),
-                    std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                )
+                temen_fs::MemFsHandle::with_base_file(name, std::sync::Arc::from(data))
             }),
             #[cfg(target_arch = "wasm32")]
             gpu: webgpu::available(),
@@ -3440,26 +3439,17 @@ impl OnrampCaps {
 
     /// `name`'s guest-observable state, as the provider that owns it chooses to serialize it — see
     /// the note above [`encode_events`] for what each capability declares and why `display` declares
-    /// nothing. The one definition; [`cap_state`](Self::cap_state) hands it to the host and a thaw's
-    /// registrar re-seeds through it.
+    /// nothing.
     fn get_state(&self, name: &str) -> Option<Vec<u8>> {
         match name {
             "keyboard" => Some(encode_events(&self.keys.lock().unwrap())),
             "mouse" => Some(encode_events(&self.mouse.lock().unwrap())),
-            "fs" => self.fs.as_ref().map(|(_, _, c)| {
-                c.lock()
-                    .unwrap()
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect()
-            }),
+            "fs" => self.fs.as_ref().map(|h| h.capture_state()),
             _ => None,
         }
     }
 
     /// Put a [`get_state`](Self::get_state) back into the cells — the read half's exact inverse.
-    /// Bytes may come from an artifact, so every decode tolerates a short or ragged input rather than
-    /// panicking: a truncated queue restores the events it can.
     fn set_state(&self, name: &str, bytes: &[u8]) {
         match name {
             "keyboard" => {
@@ -3468,11 +3458,8 @@ impl OnrampCaps {
             }
             "mouse" => *self.mouse.lock().unwrap() = decode_events(bytes).into_iter().collect(),
             "fs" => {
-                if let Some((_, _, c)) = self.fs.as_ref() {
-                    *c.lock().unwrap() = bytes
-                        .chunks_exact(8)
-                        .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
-                        .collect();
+                if let Some(h) = self.fs.as_ref() {
+                    let _ = h.restore_state(bytes);
                 }
             }
             _ => {}
@@ -3483,7 +3470,7 @@ impl OnrampCaps {
     const NAMES: [&'static str; 5] = ["display", "keyboard", "mouse", "webgpu", "fs"];
 
     /// Grant all active on-ramp graphical/fs capabilities onto a `temen-runtime` [`CapRouter`]
-    /// and `initial_grants` list (same names and semantics as [`Self::grant`]).
+    /// and `initial_grants` list. `fs` routes directly to `temen-fs` (`#1719`).
     fn grant_runtime(
         &self,
         router: &mut temen_runtime::CapRouter,
@@ -3498,19 +3485,22 @@ impl OnrampCaps {
                     .then(|| std::sync::Mutex::new(temen_gpu::Gpu::new(webgpu::Js::new()))),
             });
         for name in Self::NAMES {
-            let inner_handle = match name {
-                "display" => ONRAMP_CAP_DISPLAY,
-                "keyboard" => ONRAMP_CAP_KEYBOARD,
-                "mouse" => ONRAMP_CAP_MOUSE,
+            let (inner_handle, route_handler) = match name {
+                "display" => (ONRAMP_CAP_DISPLAY, std::sync::Arc::clone(&handler)),
+                "keyboard" => (ONRAMP_CAP_KEYBOARD, std::sync::Arc::clone(&handler)),
+                "mouse" => (ONRAMP_CAP_MOUSE, std::sync::Arc::clone(&handler)),
                 #[cfg(target_arch = "wasm32")]
-                "webgpu" if self.gpu => ONRAMP_CAP_WEBGPU,
-                "fs" if self.fs.is_some() => ONRAMP_CAP_FS,
+                "webgpu" if self.gpu => (ONRAMP_CAP_WEBGPU, std::sync::Arc::clone(&handler)),
+                "fs" => match self.fs.as_ref() {
+                    Some(fs) => (ONRAMP_CAP_FS, fs.cap_handler()),
+                    None => continue,
+                },
                 _ => continue,
             };
             router.route_handle(
                 temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle,
-                std::sync::Arc::clone(&handler),
+                route_handler,
             );
             grants.push(temen_runtime::InitialGrant {
                 name: name.to_string(),
@@ -3605,59 +3595,30 @@ impl temen_runtime::CapHandler for OnrampCapsRuntimeHandler {
                 }
                 None => -1,
             },
-            ONRAMP_CAP_FS => match self.caps.fs.as_ref() {
-                Some((name, data, cursors)) => {
-                    let mut cursors = cursors.lock().unwrap();
-                    match op {
-                        0 => {
-                            let len = args.get(1).copied().unwrap_or(0).max(0) as usize;
-                            let mut requested = vec![0u8; len];
-                            let ok = mem.is_some_and(|m| {
-                                m.read_bytes(args[0] as u64, &mut requested).is_ok()
-                            });
-                            if ok && String::from_utf8_lossy(&requested).contains(name.as_str()) {
-                                cursors.push(0);
-                                (cursors.len() - 1) as i64
-                            } else {
-                                -2
-                            }
-                        }
-                        1 => {
-                            let (buf, want) = (args[1] as u64, args[2] as u64);
-                            let Some(&cur) = cursors.get(args[0] as usize) else {
-                                return temen_kernel::CapOutcome::Ready(vec![-1]);
-                            };
-                            let end = (cur + want).min(data.len() as u64);
-                            if end > cur {
-                                if let Some(mem) = mem {
-                                    let _ = mem.write_bytes(buf, &data[cur as usize..end as usize]);
-                                }
-                            }
-                            cursors[args[0] as usize] = end;
-                            (end - cur) as i64
-                        }
-                        3 => {
-                            let (whence, off) = (args[1], args[2]);
-                            let Some(cur) = cursors.get(args[0] as usize).copied() else {
-                                return temen_kernel::CapOutcome::Ready(vec![-1]);
-                            };
-                            let base = match whence {
-                                1 => cur as i64,
-                                2 => data.len() as i64,
-                                _ => 0,
-                            };
-                            cursors[args[0] as usize] = (base + off).max(0) as u64;
-                            cursors[args[0] as usize] as i64
-                        }
-                        2 => args.get(2).copied().unwrap_or(0),
-                        _ => 0,
-                    }
-                }
-                None => -1,
-            },
             _ => return temen_kernel::CapOutcome::Trap(temen_kernel::Trap::CapFault),
         };
         temen_kernel::CapOutcome::Ready(vec![res])
+    }
+
+    fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for name in ["keyboard", "mouse"] {
+            if let Some(bytes) = self.caps.get_state(name) {
+                out.push((name.to_string(), bytes));
+            }
+        }
+        out
+    }
+
+    fn restore_host_caps(&self, caps: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
+        for (name, bytes) in caps {
+            if name == "keyboard" || name == "mouse" {
+                self.caps.set_state(name, bytes);
+            } else if name == "fs" && self.caps.fs.is_none() {
+                return Err("artifact requires fs base file");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5634,6 +5595,7 @@ impl OnrampReactor {
         cfg.external_region = Some(back.clone());
         cfg.external_region_seed = seed_data;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+        cfg.module_digest = Some(temen_runtime::module_digest(m));
         let session =
             temen_runtime::DomainSession::new(eng, cfg).map_err(|_| STATUS_UNSUPPORTED)?;
         Ok(OnrampReactor {
@@ -5690,8 +5652,10 @@ impl OnrampReactor {
         }
     }
 
-    /// Freeze this reactor into a **§12 artifact** — a save-state (#1458): the window image and its
-    /// sparse page map, plus each named capability's own state (#1455).
+    /// Freeze this reactor into a canonical `v61` **§12 artifact** — a save-state (`#1458`,
+    /// `#3361`): delegates directly to [`temen_runtime::DomainSession::freeze_idle`], which
+    /// captures guest memory, page protections, powerbox handles, budgets, §22 JIT tables, and
+    /// `TAG_HOST_CAPS` (`keyboard`, `mouse`, `fs` overlay cursors, `vm_fs`).
     pub fn freeze(
         &self,
         module: &temen_ir::Module,
@@ -5699,72 +5663,57 @@ impl OnrampReactor {
         if self.caps.has_gpu() {
             return Err(temen_runtime::RuntimeSnapshotError::NonDurable("webgpu"));
         }
-        let Some(mem) = self.session.bytecode_mem() else {
-            return Err(temen_runtime::RuntimeSnapshotError::Malformed(
-                "reactor has no window",
-            ));
-        };
-        let (mapped_bytes, pages) = temen_runtime::durable::snapshot_guest_mem(mem.as_ref(), &[]);
-        if pages.iter().any(|p| {
-            matches!(
-                p.state,
-                temen_snapshot::runtime::PageSnapState::Backed { .. }
-            )
-        }) {
-            return Err(temen_runtime::RuntimeSnapshotError::NonDurable(
-                "backed region alias",
-            ));
-        }
-        let art = temen_runtime::RuntimeArtifact {
-            module_digest: temen_runtime::module_digest(module),
-            reserved_log2: self.session.reserved_log2(),
-            mapped_bytes,
-            root_tls: 0,
-            attestation: 1,
-            pages,
-            threads: Vec::new(),
-            fibers: Vec::new(),
-            serve_handlers: Vec::new(),
-            budgets: Vec::new(),
-            regions: Vec::new(),
-            pipes: Vec::new(),
-            detached_children: Vec::new(),
-            twins: Vec::new(),
-            handles: Vec::new(),
-            jit_table_log2: 0,
-            jit_tables: Vec::new(),
-            host_caps: self.capture_host_caps(),
-            context_frames: Vec::new(),
-            delta_base: None,
-        };
-        Ok(temen_snapshot::runtime::encode_runtime_artifact(&art))
+        let _ = module; // module_digest is pinned on `DomainSession` at open/thaw.
+        self.session.freeze_idle()
     }
 
-    /// Rebuild a reactor from a [`freeze`](Self::freeze) artifact: the guest resumes at the frame it
-    /// was frozen on without re-running `_start`.
+    /// Rebuild a reactor from a [`freeze`](Self::freeze) artifact via canonical
+    /// [`temen_runtime::DomainSession::from_artifact`] (`#3361`, Invariant #15): the guest resumes
+    /// at the frame it was frozen on without re-running `_start`, with its flat `root_window`
+    /// mounted for emitted `wasm-JIT` frames and all host-capability states restored automatically.
     pub fn thaw(
         artifact: &[u8],
         m: &temen_ir::Module,
         fs: Option<(String, Vec<u8>)>,
     ) -> Result<OnrampReactor, i32> {
+        onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
         let art = temen_snapshot::runtime::decode_runtime_artifact(artifact)
             .map_err(|_| STATUS_UNSUPPORTED)?;
-        if art.module_digest != temen_runtime::module_digest(m) {
+        let want_digest = temen_runtime::module_digest(m);
+        if art.module_digest != want_digest {
             return Err(STATUS_UNSUPPORTED);
         }
-        let r = Self::build_session(m, fs, art.mapped_bytes, false)?;
-        let Some(mem) = r.session.bytecode_mem() else {
-            return Err(STATUS_UNSUPPORTED);
-        };
-        temen_runtime::durable::restore_guest_mem(
-            mem.as_ref(),
-            art.mapped_bytes,
-            &art.pages,
-            &art.regions,
-        )
-        .map_err(|_| STATUS_UNSUPPORTED)?;
-        r.restore_host_caps(&art.host_caps);
-        Ok(r)
+        let module = reactor_module(m);
+        let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
+        let entry_sp = temen_ir::powerbox_entry_sp(&module);
+        let eng = temen_runtime::compile_bytecode(&module).map_err(|_| STATUS_UNSUPPORTED)?;
+        let OnrampRuntime {
+            mut cfg,
+            pb,
+            caps,
+            vm_fs,
+        } = grant_onramp_caps_runtime(&module, &eng, &[], fs, None, &take_staged())?;
+        let declared = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let page = temen_mem::host_page_size();
+        let back =
+            root_window(declared.max(art.mapped_bytes).max(page)).ok_or(STATUS_UNSUPPORTED)?;
+        cfg.external_region = Some(back.clone());
+        cfg.external_region_seed = false;
+        cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+        cfg.module_digest = Some(want_digest);
+        let session = temen_runtime::DomainSession::from_artifact(eng, &art, cfg)
+            .map_err(|_| STATUS_UNSUPPORTED)?;
+        Ok(OnrampReactor {
+            module,
+            session,
+            back,
+            pb,
+            entry_sp,
+            tick,
+            caps,
+            vm_fs,
+            last_trap: None,
+        })
     }
 
     /// One call into the guest — `_start` at open, `tick` each frame — as a pump run over the live
@@ -5868,6 +5817,7 @@ impl OnrampReactor {
             Some(self.pb.snapshot_streams()),
             self.capture_host_caps(),
         )
+        .map(|m| m.with_used_fuel(self.session.fuel_used()))
     }
 
     /// Put the guest back at `moment`: the window image and the capability state are reinstated, so the
@@ -5882,6 +5832,9 @@ impl OnrampReactor {
         }
         if let Some(streams) = moment.streams() {
             self.pb.restore_streams(streams);
+        }
+        if let Some(fuel) = moment.used_fuel() {
+            self.session.set_fuel_used(fuel);
         }
         self.restore_host_caps(moment.host_caps());
         true
@@ -6637,34 +6590,6 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
     }
 }
 
-/// Decode the module at `[mod_ptr, mod_len)` and run function 0 under the **POSIX personality** (see
-/// [`onramp_posix_exec`]) — the entry the real `temen-posix` shell runs through in the playground. Same
-/// capture/accessor contract as [`temen_run_onramp`]: seed stdin from `[stdin_ptr, stdin_len)`, read the
-/// captured streams via `temen_stdout_ptr`+`temen_stdout_len` / `temen_stderr_ptr`+`temen_stderr_len`, the
-/// exit code via [`temen_exit_code`], and the status via [`temen_status`]. Returns the guest's `i64`
-/// result. Shares the `OUT`/`ERR`/`EXIT_CODE` capture slots with `temen_run_onramp` — read them before
-/// the next call either export makes.
-#[no_mangle]
-pub extern "C" fn temen_run_onramp_posix(
-    mod_ptr: *const u8,
-    mod_len: usize,
-    stdin_ptr: *const u8,
-    stdin_len: usize,
-) -> i64 {
-    // SAFETY: the host guarantees both ranges are live `temen_alloc`ations it just filled.
-    let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
-    let stdin: &[u8] = if stdin_ptr.is_null() || stdin_len == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }
-    };
-    let m = match temen_encode::decode_module(bytes) {
-        Ok(m) => m,
-        Err(_) => return PbOutcome::refused(STATUS_DECODE_ERR).publish(),
-    };
-    onramp_posix_exec(&m, stdin).publish()
-}
-
 /// A **registry blob** of `entries` ([`blob_entries`] reads one): the framing a host uses to hand
 /// the cdylib a whole set in one buffer, and that a prebuilt set (the nim library, #958) ships in.
 pub fn registry_blob(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -7025,7 +6950,7 @@ pub extern "C" fn temen_bash_coop_open(
     bins_len: usize,
 ) -> i32 {
     par_install_panic_capture();
-    temen_bash_coop_close();
+    bash_coop_close();
     let slice = |p: *const u8, n: usize| -> &'static [u8] {
         if p.is_null() || n == 0 {
             &[]
@@ -7155,8 +7080,7 @@ pub extern "C" fn temen_bash_coop_exit() -> i32 {
 }
 
 /// Tear the session down (idempotent).
-#[no_mangle]
-pub extern "C" fn temen_bash_coop_close() {
+fn bash_coop_close() {
     // SAFETY: single-threaded access to the session statics.
     unsafe {
         *core::ptr::addr_of_mut!(BASH_COOP) = None;
@@ -7415,63 +7339,10 @@ fn link_lib_exports(lib: &temen_ir::Module) -> Vec<(String, temen_ir::FuncIdx)> 
         .collect()
 }
 
-/// **Link a program against a library and hand back the linked program's IR text** (#1392) — the
-/// *debugger* path, the twin of [`temen_link_run`]'s run path. A host that wants to **step** a
-/// separately-compiled program passes this text to its DAP session (`programText`): the linker now
-/// merges both units' debug info, and the text waist carries it, so stepping and variable
-/// inspection work across the link. Read the text back through [`temen_stdout_ptr`] /
-/// [`temen_stdout_len`]; returns 0 on success, else a negative `STATUS_*` (also in [`LAST_STATUS`]).
-///
-/// This is what makes the seeded libc worth moving into a prebuilt unit: compiling the user's TU
-/// against declarations alone is ~12x faster than compiling the libc bodies into it, and that win
-/// now reaches debug sessions and not just release runs.
-#[no_mangle]
-pub extern "C" fn temen_link_text(
-    prog_ptr: *const u8,
-    prog_len: usize,
-    lib_ptr: *const u8,
-    lib_len: usize,
-    entry_ptr: *const u8,
-    entry_len: usize,
-) -> i32 {
-    let Ok(entry) = core::str::from_utf8(link_slice(entry_ptr, entry_len)) else {
-        return -link_failed(LinkFailure::decode("the entry name is not UTF-8"));
-    };
-    let lib = match link_load_unit(link_slice(lib_ptr, lib_len)) {
-        Ok(m) => m,
-        Err(e) => return -link_failed(LinkFailure::decode(format!("the library {e}"))),
-    };
-    let program = match link_load_unit(link_slice(prog_ptr, prog_len)) {
-        Ok(m) => m,
-        Err(e) => return -link_failed(LinkFailure::decode(format!("the program unit {e}"))),
-    };
-    let lib_exports = link_lib_exports(&lib);
-    let unit = temen_ir::LinkUnitRef {
-        module: &lib,
-        exports: &lib_exports,
-        data_exports: &lib.data_exports,
-        live: None,
-    };
-    match link_program(unit, &program, entry) {
-        Ok(m) => {
-            let text = temen_text::print_module(&m);
-            // SAFETY: single-threaded wasm; the slot is read back only via the export accessors.
-            unsafe {
-                stash(&mut *core::ptr::addr_of_mut!(OUT), text.into_bytes());
-                LAST_STATUS = STATUS_OK;
-            }
-            0
-        }
-        Err(f) => -link_failed(f),
-    }
-}
-
-/// [`temen_link_text`] against the **resident** library `handle` ([`temen_link_lib_open`]) — the
-/// debugger's twin of [`temen_link_run_lib`], and the shape the chibicc card wants (#1392): open the
-/// prebuilt libc unit once, then each compile hands only the user's small program unit here and gets the
-/// linked program's IR text (with both units' merged debug info) for its DAP session. Same accessors
-/// and return convention as [`temen_link_text`]; an unknown or closed handle is
-/// [`STATUS_UNSUPPORTED`].
+/// Link a program unit against the **resident** library `handle` ([`temen_link_lib_open`]) and
+/// stash the linked program's IR text (`temen_stdout_ptr`/`_len`) with both units' merged debug
+/// info (#1392). Returns 0 on success, else a negative `STATUS_*` ([`STATUS_UNSUPPORTED`] for an
+/// unknown or closed handle).
 #[no_mangle]
 pub extern "C" fn temen_link_text_lib(
     handle: i32,
@@ -7569,8 +7440,9 @@ pub extern "C" fn temen_link_text_libs(
     )
 }
 
-/// [`temen_link_encode_lib`] against several resident libraries (#1408) — see
-/// [`temen_link_run_libs`] for the handle list.
+/// Link a program unit against several resident libraries (#1408) and stash the linked module's
+/// `temen-encode` bytes (`temen_stdout_ptr`/`_len`) — see [`temen_link_run_libs`] for the handle
+/// list.
 #[no_mangle]
 pub extern "C" fn temen_link_encode_libs(
     handles_ptr: *const i32,
@@ -7905,31 +7777,6 @@ fn link_lib_stash(
         }
         Err(f) => -link_failed(f),
     }
-}
-
-/// [`temen_link_text_lib`]'s **binary** twin: link the program unit against the resident library
-/// `handle` and stash the linked module's `temen-encode` bytes (`temen_stdout_ptr`/`_len`), ready to run
-/// on either tier — `temen_run`/`moduleInterp` or the wasm-JIT. This is what the chibicc card uses
-/// (#1392): pass 1 compiles the user's TU to a program unit, this links it against the prebuilt libc
-/// unit, and the existing run passes are unchanged — no IR text round trip for the ~350 KB of linked
-/// libc the text waist would otherwise print and reparse. Returns 0, else a negative `STATUS_*`
-/// ([`STATUS_UNSUPPORTED`] for an unknown or closed handle).
-#[no_mangle]
-pub extern "C" fn temen_link_encode_lib(
-    handle: i32,
-    prog_ptr: *const u8,
-    prog_len: usize,
-    entry_ptr: *const u8,
-    entry_len: usize,
-) -> i32 {
-    link_lib_stash(
-        &[handle],
-        prog_ptr,
-        prog_len,
-        entry_ptr,
-        entry_len,
-        temen_encode::encode_module,
-    )
 }
 
 /// Link `program` (unit 1) against `lib` (unit 0), take `entry` as the program's entry, wrap it in
@@ -8494,19 +8341,6 @@ pub extern "C" fn temen_onramp_moment_restore(slot: i32) -> i32 {
     })
 }
 
-/// The window-image size of the moment in `slot`, or `0` for an empty slot — what holding it costs,
-/// so the page can size its keyframe ring against a memory budget rather than a guessed frame count.
-#[no_mangle]
-pub extern "C" fn temen_onramp_moment_bytes(slot: i32) -> usize {
-    // SAFETY: single-threaded wasm; shared read of the slot table.
-    let slots = unsafe { &*core::ptr::addr_of!(MOMENTS) };
-    usize::try_from(slot)
-        .ok()
-        .and_then(|i| slots.get(i))
-        .and_then(|s| s.as_ref())
-        .map_or(0, |m| m.byte_len())
-}
-
 /// Release the moment in `slot`, freeing its window image for reuse. Idempotent; an out-of-range slot
 /// is ignored. Both tiers' moments live in the one table, so this frees either.
 #[no_mangle]
@@ -8514,17 +8348,6 @@ pub extern "C" fn temen_onramp_moment_free(slot: i32) {
     // SAFETY: single-threaded wasm; exclusive access to the slot table for this call.
     let slots = unsafe { &mut *core::ptr::addr_of_mut!(MOMENTS) };
     if let Some(s) = usize::try_from(slot).ok().and_then(|i| slots.get_mut(i)) {
-        *s = None;
-    }
-}
-
-/// Release **every** held moment (the page calls this when a reactor closes — the moments belong to
-/// that guest's window and mean nothing to the next one). Keeps the slot vector for reuse.
-#[no_mangle]
-pub extern "C" fn temen_onramp_moment_clear() {
-    // SAFETY: single-threaded wasm; exclusive access to the slot table for this call.
-    let slots = unsafe { &mut *core::ptr::addr_of_mut!(MOMENTS) };
-    for s in slots.iter_mut() {
         *s = None;
     }
 }
@@ -8715,13 +8538,6 @@ pub extern "C" fn temen_onramp_timeline_len() -> i32 {
     unsafe { (*core::ptr::addr_of!(TIMELINE)).as_ref() }.map_or(-1, |t| t.len() as i32)
 }
 
-/// Total bytes the ladder is holding, so a page can show (or cap) what a scrub bar costs.
-#[no_mangle]
-pub extern "C" fn temen_onramp_timeline_held_bytes() -> usize {
-    // SAFETY: single-threaded wasm; shared read of the timeline.
-    unsafe { (*core::ptr::addr_of!(TIMELINE)).as_ref() }.map_or(0, |t| t.held_bytes())
-}
-
 /// How many keyframes the ladder holds, and…
 #[no_mangle]
 pub extern "C" fn temen_onramp_timeline_keyframe_count() -> i32 {
@@ -8801,15 +8617,11 @@ pub extern "C" fn temen_onramp_freeze(mod_ptr: *const u8, mod_len: usize) -> usi
     len
 }
 
-/// Pointer / length of the artifact from the most recent [`temen_onramp_freeze`] (valid until the next
-/// freeze; cdylib-managed — do not free).
+/// Pointer to the artifact from the most recent [`temen_onramp_freeze`] (which returns its length;
+/// valid until the next freeze; cdylib-managed — do not free).
 #[no_mangle]
 pub extern "C" fn temen_onramp_artifact_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(ARTIFACT)).0 }
-}
-#[no_mangle]
-pub extern "C" fn temen_onramp_artifact_len() -> usize {
-    unsafe { (*core::ptr::addr_of!(ARTIFACT)).1 }
 }
 
 /// Open a reactor from a [`temen_onramp_freeze`] artifact instead of from `_start`: the guest comes
@@ -9260,298 +9072,8 @@ pub extern "C" fn temen_parse_len() -> usize {
 /// The stashed [`temen_parse`] output (same cdylib-managed lifetime as `OUT`/`ERR`).
 static mut PARSE: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 
-// ---- Debug Adapter Protocol (DEBUGGING.md) — the debugger, over the bytecode engine --------------
-// The playground drives the same `temen-dap` server the CLI/editor use, but selecting the **bytecode**
-// backend (`"engine":"bytecode"` in `launch`) so it debugs the engine that actually ships, never the
-// tree-walker (which stays the differential oracle). The wire is trivial: JS sends a DAP request JSON,
-// the cdylib parses it, calls the pure `DapServer::handle`, and stashes the reply (a JSON array of one
-// response + any events) for the JS to read back — the same request→messages logic the `dap.rs` tests
-// drive, minus the `Content-Length` framing (`run_stdio`, unused in wasm).
-
-/// The live DAP session's server (single-threaded, main-thread only, like every stash here).
-static mut DAP_SERVER: Option<temen_dap::DapServer> = None;
-/// The stashed reply of the most recent [`temen_dap_request`] (cdylib-managed, like `PARSE`).
-static mut DAP_OUT: (*mut u8, usize) = (core::ptr::null_mut(), 0);
-
-/// Start a fresh debug session (drop any prior server). Call before the `initialize` request so each
-/// session begins clean.
-#[no_mangle]
-pub extern "C" fn temen_dap_reset() -> i32 {
-    // SAFETY: single-threaded main-thread state, like `PARSE`/`OUT`.
-    unsafe {
-        *core::ptr::addr_of_mut!(DAP_SERVER) = Some(temen_dap::DapServer::new());
-    }
-    0
-}
-
-/// Feed one DAP request (a JSON object at `[ptr, len)`) to the session server and stash the JSON array
-/// of reply messages (`[response, event…]`) for [`temen_dap_response_ptr`] + [`temen_dap_response_len`].
-/// Returns `0`, or `-1` if the request isn't valid UTF-8 / JSON. Lazily creates the server if
-/// [`temen_dap_reset`] wasn't called first.
-#[no_mangle]
-pub extern "C" fn temen_dap_request(ptr: *const u8, len: usize) -> i32 {
-    // SAFETY: the host guarantees `[ptr, len)` is a live allocation it just filled.
-    let bytes: &[u8] = unsafe { host_slice(ptr, len) };
-    // SAFETY: single-reader stash on the main thread, like the `temen_parse` accessors.
-    let put = |data: Vec<u8>| unsafe { stash(&mut *core::ptr::addr_of_mut!(DAP_OUT), data) };
-    let text = match core::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            put(Vec::new());
-            return -1;
-        }
-    };
-    let req = match temen_dap::parse(text) {
-        Some(j) => j,
-        None => {
-            put(Vec::new());
-            return -1;
-        }
-    };
-    // SAFETY: single-threaded; the server is only ever touched from the main thread.
-    let server = unsafe {
-        let slot = &mut *core::ptr::addr_of_mut!(DAP_SERVER);
-        if slot.is_none() {
-            *slot = Some(temen_dap::DapServer::new());
-        }
-        slot.as_mut().unwrap()
-    };
-    // A top-level JSON **array** batches requests (INTERACTIVE_EMBEDDING.md, the step+reads
-    // bundle): each element is handled in order and the reply messages concatenate into the one
-    // reply array — a step + N state reads in a single FFI crossing. A single object stays the
-    // one-request pump; the reply shape is identical either way (`web/dap.js` already consumes an
-    // array and filters by `type`).
-    let reply = match &req {
-        temen_dap::Json::Arr(reqs) => {
-            let mut msgs = Vec::new();
-            for r in reqs {
-                msgs.extend(server.handle(r));
-            }
-            temen_dap::Json::Arr(msgs)
-        }
-        _ => temen_dap::Json::Arr(server.handle(&req)),
-    }
-    .to_string()
-    .into_bytes();
-    put(reply);
-    0
-}
-
-/// Pointer / length of the most recent [`temen_dap_request`] reply (a JSON array of DAP messages).
-#[no_mangle]
-pub extern "C" fn temen_dap_response_ptr() -> *const u8 {
-    unsafe { (*core::ptr::addr_of!(DAP_OUT)).0 }
-}
-#[no_mangle]
-pub extern "C" fn temen_dap_response_len() -> usize {
-    unsafe { (*core::ptr::addr_of!(DAP_OUT)).1 }
-}
-
-// ---- W3 in the browser: run-mode memory profiling (INTERACTIVE_EMBEDDING.md slice 4) -------------
-// The debug tier feeds the host-side models through the access sink (`temen-dap`); a **non-debug**
-// profiling run uses the W3 instrumentation pass instead: rewrite the module so every memory op
-// announces itself on a host-fn capability — the `temen-run` `with_mem_hooks` twin, reproduced here
-// because the cdylib depends on neither `temen-run` nor its OS-bound PAL (`temen-opt` is pure IR and
-// wasm-clean) — feed the same `MemModel`, and stash its stats JSON. The rewrite never meets a
-// debugger: run-mode entries inspect nothing, so the inserted ops are invisible by construction.
-
-/// The stashed stats JSON of the most recent [`temen_mem_profile`] run.
-static mut MEMPROF: (*mut u8, usize) = (core::ptr::null_mut(), 0);
-
-/// The `temen-run` `decode_mem_event` twin (the op/arg layout is owned by
-/// `temen_opt::instrument::mem_hook_op`). Drift between the twins is pinned by
-/// `browser/tests/mem_profile.rs`, which compares this hook-fed model against a sink-fed one on
-/// the same guest, stats-for-stats.
-fn decode_mem_event(op: u32, args: &[i64]) -> Option<temen_runtime::debug::MemEvent> {
-    use temen_opt::instrument::mem_hook_op as k;
-    use temen_runtime::debug::MemEvent as E;
-    let a = |i: usize| args.get(i).copied().map(|v| v as u64);
-    Some(match (op, args.len()) {
-        (k::LOAD, 2) => E::Load {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::STORE, 2) => E::Store {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::ATOMIC_LOAD, 2) => E::AtomicLoad {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::ATOMIC_STORE, 2) => E::AtomicStore {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::ATOMIC_RMW, 2) => E::AtomicRmw {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::ATOMIC_CMPXCHG, 2) => E::AtomicCmpxchg {
-            addr: a(0)?,
-            width: args[1] as u8,
-        },
-        (k::COPY, 3) => E::Copy {
-            dst: a(0)?,
-            src: a(1)?,
-            len: a(2)?,
-        },
-        (k::FILL, 2) => E::Fill {
-            dst: a(0)?,
-            len: a(1)?,
-        },
-        _ => return None,
-    })
-}
-
-/// Profile `[ptr, len)`'s module (function 0, deny-all plus the hook grant — a compute guest):
-/// instrument with the W3 pass, re-verify (fail-closed like every rewrite), run on the bytecode
-/// engine feeding a [`temen_dap::models::MemModel`] (geometry from the args; `0` = the teaching
-/// default), and stash the stats JSON for [`temen_mem_profile_stats_ptr`]. Returns `0` on a clean
-/// run, `1` on a guest trap (stats still stashed — the final event is the attempted faulting
-/// access), `-1` undecodable, `-2` manifest-carrying (fail-closed: the hook grant would occupy
-/// import slot 0 — IMPORTS.md §2.1, the `temen-run` rule), `-3` failed re-verification, `-4`
-/// outside the bytecode subset.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn temen_mem_profile(
-    ptr: *const u8,
-    len: usize,
-    l1_sets: u32,
-    l1_ways: u32,
-    l1_line: u32,
-    l2_sets: u32,
-    l2_ways: u32,
-    l2_line: u32,
-    page_size: u32,
-) -> i32 {
-    use std::sync::{Arc, Mutex};
-    let put = |data: Vec<u8>| unsafe { stash(&mut *core::ptr::addr_of_mut!(MEMPROF), data) };
-    // SAFETY: the host guarantees `[ptr, len)` is a live allocation it just filled.
-    let bytes: &[u8] = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let Ok(m) = temen_encode::decode_module(bytes) else {
-        put(Vec::new());
-        return -1;
-    };
-    if !m.imports.is_empty() {
-        put(Vec::new());
-        return -2;
-    }
-    // Slot 0 of a fresh `temen-runtime` Powerbox deterministically receives handle `pack(0, 1)`.
-    let handle = temen_ir::handles::pack(0, 1);
-    let spec = temen_opt::instrument::MemHookSpec {
-        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-        handle,
-    };
-    let (im, _stats) = temen_opt::instrument::instrument_mem_hooks(&m, spec);
-    if let Err(e) = temen_verify::verify_module(&im) {
-        put(format!("{e:?}").into_bytes()); // the error text, for diagnostics
-        return -3;
-    }
-    let d = temen_dap::models::MemModelCfg::default();
-    let dim = |v: u32, def: u64| if v == 0 { def } else { v as u64 };
-    let cfg = temen_dap::models::MemModelCfg {
-        l1: temen_dap::models::CacheCfg {
-            sets: dim(l1_sets, d.l1.sets),
-            ways: if l1_ways == 0 {
-                d.l1.ways
-            } else {
-                l1_ways as usize
-            },
-            line: dim(l1_line, d.l1.line),
-        },
-        l2: temen_dap::models::CacheCfg {
-            sets: dim(l2_sets, d.l2.sets),
-            ways: if l2_ways == 0 {
-                d.l2.ways
-            } else {
-                l2_ways as usize
-            },
-            line: dim(l2_line, d.l2.line),
-        },
-        page_size: dim(page_size, d.page_size),
-    };
-    let model = Arc::new(Mutex::new(temen_dap::models::MemModel::new(cfg)));
-    model
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_snapshots(false); // run-mode: forward-only clock, no seeks
-
-    struct MemHookCap {
-        model: Arc<Mutex<temen_dap::models::MemModel>>,
-        clock: std::sync::atomic::AtomicU64,
-    }
-    impl temen_runtime::CapHandler for MemHookCap {
-        fn call(
-            &self,
-            _domain: temen_kernel::DomainId,
-            _ctx: temen_kernel::ContextId,
-            _handle: i32,
-            _type_id: u32,
-            op: u32,
-            args: &[i64],
-            _mem: Option<&dyn temen_kernel::GuestMem>,
-        ) -> temen_kernel::CapOutcome {
-            if let Some(ev) = decode_mem_event(op, args) {
-                let n = self
-                    .clock
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                self.model
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(n, 0, ev);
-            }
-            temen_kernel::CapOutcome::Ready(Vec::new())
-        }
-    }
-
-    let Ok(eng) = temen_runtime::compile_bytecode(&im) else {
-        put(Vec::new());
-        return -4;
-    };
-    let mut run_cfg = temen_runtime::RunConfig {
-        caps: Arc::new(MemHookCap {
-            model: Arc::clone(&model),
-            clock: std::sync::atomic::AtomicU64::new(0),
-        }),
-        initial_grants: vec![temen_runtime::InitialGrant {
-            name: "mem_hook".to_string(),
-            kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                inner_handle: 0,
-            },
-        }],
-        ..run_config(u64::MAX)
-    };
-    if let Some(mc) = im.memory {
-        if let Some(declared) = 1u64.checked_shl(u32::from(mc.size_log2)) {
-            run_cfg.limits.mem = run_cfg.limits.mem.max(declared);
-        }
-    }
-    let out = temen_runtime::run(eng, 0, &[], run_cfg);
-    let status = match out.exit {
-        temen_kernel::ContextExit::Returned(_) => 0,
-        temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => 1,
-    };
-    let json = model
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stats_json()
-        .to_string();
-    put(json.into_bytes());
-    status
-}
-
-/// Pointer / length of the most recent [`temen_mem_profile`] stats JSON.
-#[no_mangle]
-pub extern "C" fn temen_mem_profile_stats_ptr() -> *const u8 {
-    unsafe { (*core::ptr::addr_of!(MEMPROF)).0 }
-}
-#[no_mangle]
-pub extern "C" fn temen_mem_profile_stats_len() -> usize {
-    unsafe { (*core::ptr::addr_of!(MEMPROF)).1 }
-}
+// DAP (`temen_dap_*`) and W3 memory profiling (`temen_mem_profile*`) live in `src/dap.rs` and
+// `src/mem_profile.rs` (#3361).
 
 // ---- wasm-JIT tier (BROWSER.md § "wasm-JIT tier"), slice 2: emit + expose to the JS host ---------
 
@@ -13007,21 +12529,7 @@ pub extern "C" fn temen_coop_nfuncs() -> usize {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.sigs.len())
 }
 
-/// Emitted-wasm length for **any** compiled unit by code handle (`0` if none — the unit is
-/// interpreter-only), so the JS host can instantiate an *installed* slot's unit it hasn't itself
-/// invoked. The bytes (via [`temen_coop_jit_wasm_by_handle_ptr`]) stay valid until the next call.
-#[no_mangle]
-pub extern "C" fn temen_coop_jit_wasm_by_handle_len(code: i32) -> usize {
-    // SAFETY: single-threaded wasm; exclusive access to the session.
-    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
-        return 0;
-    };
-    s.jit_wasm_by_handle = s.run.jit_code_wasm(code);
-    s.jit_wasm_by_handle.as_ref().map_or(0, |w| w.len())
-}
-
-/// Pointer to the emitted wasm the last [`temen_coop_jit_wasm_by_handle_len`] /
-/// [`temen_coop_jit_wasm_by_slot_len`] resolved.
+/// Pointer to the emitted wasm the last [`temen_coop_jit_wasm_by_slot_len`] resolved.
 #[no_mangle]
 pub extern "C" fn temen_coop_jit_wasm_by_handle_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(core::ptr::null(), |s| {
@@ -13128,242 +12636,34 @@ pub extern "C" fn temen_coop_close() {
     close_coop_session();
 }
 
-// ===== Region::Foreign host seam (#1284, DETACHED_JIT.md §3.3) ====================================
-// A detached child's window on the wasm-JIT tier is its own `WebAssembly.Memory`, which this cdylib
-// cannot address (its pointers are offsets into ITS one linear memory). `temen_mem::Region::Foreign`
-// reaches such a memory through a `ForeignOps` table, and here each memory's table is its own: every
-// field is a function of a small accessor instance over that memory, which `web/foreign-mem.js` puts
-// at `slot0 + id * FOREIGN_SLOTS` + the field's place in the function table of each engine instance its
-// agent adopted, telling it `slot0` (`temen_foreign_slots`). So an access is one wasm call, from
-// `Region` straight into the accessor; no JavaScript runs on any access (#1414 5d). Only minting a
-// memory needs JavaScript (`foreign_mint`), and so does giving it back (`foreign_release`). Threads
-// build only (the plain build has no Workers and no detached children, and stays import-free for
-// its Node harnesses).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-mod foreign_mem {
-    /// Set where the foreign memories' slots start in this instance's table (`slot0`).
-    #[no_mangle]
-    pub extern "C" fn temen_foreign_slots(slot0: u32) -> u32 {
-        temen_mem::wasm_foreign::register_slots(slot0)
-    }
-
-    /// A fresh foreign memory id, for `registerForeign` in `web/foreign-mem.js`.
-    #[no_mangle]
-    pub extern "C" fn temen_foreign_next_id() -> u32 {
-        temen_mem::wasm_foreign::next_id()
-    }
-
-    /// Mint a window memory in this agent (#1286, #1414 5d) through the audited
-    /// `temen_mem::wasm_foreign` seam (F3 / #3191).
-    pub fn mint(
-        header: &super::WindowHeader,
-        initial: u64,
-        maximum: u64,
-    ) -> Option<temen_mem::Region> {
-        let desc = header.desc();
-        temen_mem::wasm_foreign::mint_window(&desc, u64::from(header.base), initial, maximum)
-    }
-
-    /// The `read` slot where the agent has no multi-memory: a span out of foreign memory `id`,
-    /// through its 8-byte and 1-byte loads.
-    ///
-    /// # Safety
-    /// `dst` is valid for `len` bytes of writes (`ForeignOps::read`).
-    #[no_mangle]
-    pub unsafe extern "C" fn temen_foreign_read_words(id: u32, off: u64, dst: *mut u8, len: usize) {
-        // SAFETY: the caller's contract (`ForeignOps::read`).
-        let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        temen_mem::wasm_foreign::read_words(id, off, out);
-    }
-
-    /// The `write` slot where the agent has no multi-memory: a span into foreign memory `id`,
-    /// through its 8-byte and 1-byte stores.
-    ///
-    /// # Safety
-    /// `src` is valid for `len` bytes of reads (`ForeignOps::write`).
-    #[no_mangle]
-    pub unsafe extern "C" fn temen_foreign_write_words(
-        id: u32,
-        off: u64,
-        src: *const u8,
-        len: usize,
-    ) {
-        // SAFETY: the caller's contract (`ForeignOps::write`).
-        let data = unsafe { core::slice::from_raw_parts(src, len) };
-        temen_mem::wasm_foreign::write_words(id, off, data);
-    }
-}
-
-/// The header of a window's own memory (#1285, #1414 5d), a root's or a detached child's: what lies
-/// below the window, out of the guest's reach (spans are bounded by `"mapped"` before `win` is
-/// added), sized when the memory is made and fixed after, so the window never moves on
-/// `memory.grow`. The memory starts with this descriptor ([`Self::desc`]), from which any agent
-/// holding the memory reads its layout (`headerOf` in `web/foreign-mem.js`):
-/// - `contexts` contexts, from `context0`, `stride` bytes apart, one per task that can run emitted
-///   code over the window at once. Each holds an env cell and its call scratch
-///   (`temen_wasmjit_env_bytes`), the page-state table a page-checked emit reads (`table_bytes`
-///   at `table_off` from the context's start: one byte per page of the window's maximum), and the
-///   spill stack a spilling emit pushes to (`spill_bytes` at `spill_off`).
-/// - The window, from `base`, a multiple of the wasm page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowHeader {
-    pub base: u32,
-    pub contexts: u32,
-    pub context0: u32,
-    pub stride: u32,
-    pub table_off: u32,
-    pub table_bytes: u32,
-    pub spill_off: u32,
-    pub spill_bytes: u32,
-}
-
-/// Emitted-tier execution contexts reserved in a detached child's foreign window header (`#2443`):
-/// slot `0` is the child's root task, and slots `1..DETACHED_CONTEXTS` serve concurrent spawned
-/// child threads (any further concurrent threads run interpreted).
-pub const DETACHED_CONTEXTS: u32 = 8;
-
-/// The bytes at a window memory's start that hold its [`WindowHeader`]'s descriptor.
-pub const HEADER_DESC_BYTES: u64 = 64;
-/// The bytes of a context's env cell and its call scratch, the table after them.
-const CONTEXT_ENV_BYTES: u64 = 4096;
-const _: () = assert!(temen_wasm_jit::ENV_CELL_BYTES as u64 <= CONTEXT_ENV_BYTES);
-use temen_mem::wasm_foreign::{WASM32_MAX, WASM_PAGE};
-
-impl WindowHeader {
-    /// The header of a window that grows to at most `maximum` bytes, with one context and a spill
-    /// stack in it when `spill`.
-    pub fn new(maximum: u64, spill: bool) -> WindowHeader {
-        Self::with_contexts(maximum, 1, spill)
-    }
-
-    /// The header of a window that grows to at most `maximum` bytes, with `contexts` (`>= 1`)
-    /// independent emitted-tier contexts (each with its own env cell, call scratch, page-state
-    /// table, and optional spill stack, `#2443`).
-    pub fn with_contexts(maximum: u64, contexts: u32, spill: bool) -> WindowHeader {
-        let page = temen_mem::host_page_size();
-        let table = maximum.min(WASM32_MAX).div_ceil(page).next_multiple_of(8);
-        let spill = if spill { COOP_SPILL_BYTES as u64 } else { 0 };
-        let contexts = u64::from(contexts.max(1));
-        let context0 = HEADER_DESC_BYTES;
-        let stride = CONTEXT_ENV_BYTES + table + spill;
-        let base = (context0 + contexts * stride).next_multiple_of(WASM_PAGE);
-        // A table covers at most 4 GiB, so no field passes a few MiB.
-        let w = |v: u64| v as u32;
-        WindowHeader {
-            base: w(base),
-            contexts: w(contexts),
-            context0: w(context0),
-            stride: w(stride),
-            table_off: w(CONTEXT_ENV_BYTES),
-            table_bytes: w(table),
-            spill_off: w(CONTEXT_ENV_BYTES + table),
-            spill_bytes: w(spill),
-        }
-    }
-
-    /// The descriptor the memory starts with: the fields as little-endian `u32`s, in order.
-    pub fn desc(&self) -> [u8; HEADER_DESC_BYTES as usize] {
-        let mut d = [0; HEADER_DESC_BYTES as usize];
-        let fields = [
-            self.base,
-            self.contexts,
-            self.context0,
-            self.stride,
-            self.table_off,
-            self.table_bytes,
-            self.spill_off,
-            self.spill_bytes,
-        ];
-        for (at, v) in d.chunks_exact_mut(4).zip(fields) {
-            at.copy_from_slice(&v.to_le_bytes());
-        }
-        d
-    }
-}
-
-/// A `Region::Foreign` over the page-registered memory `id` with `len` addressable bytes, which leaves
-/// the memory registered when it drops ([`temen_mem::wasm_foreign::foreign_region`]).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-pub fn foreign_region(id: u32, len: u64) -> temen_mem::Region {
-    temen_mem::wasm_foreign::foreign_region(id, len)
-}
-
-/// **Self-test** of the Foreign seam over a real second `WebAssembly.Memory`: `temen_mem::differential`
-/// — `ops` seeded random operations (mixed atomics, words, bytes, bulk zero/fill/overlapping copy,
-/// out-of-range) — the proxied region vs the safe `Paged` reference. Returns 0 when every op and the
-/// final images agree; otherwise 1 with the first divergence in the stdout stash (`temen_stdout_ptr`).
-/// The browser-side twin of `differential_foreign_vs_paged_fuzz` (mock ops).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+/// Non-destructively capture the active cooperative session (`COOP_RUN`) into canonical `v61`
+/// `FrameSnap` wire bytes (`#3361`), returning the artifact byte length (`0` on failure with
+/// diagnostic stashed in `temen_stdout_*`). Read the bytes via [`temen_onramp_artifact_ptr`].
 #[no_mangle]
-pub extern "C" fn temen_foreign_selftest(id: u32, size: u32, ops: u32) -> u32 {
-    let page = 4096u64;
-    let a = foreign_region(id, size as u64);
-    let b = temen_mem::Region::paged(size as u64, page);
-    match temen_mem::differential(
-        &a,
-        &b,
-        size as u64,
-        page,
-        ops as usize,
-        0x1284_c0ff_ee00_0001,
-    ) {
-        Ok(()) => 0,
-        Err(msg) => {
-            unsafe { stash(&mut *core::ptr::addr_of_mut!(OUT), msg.into_bytes()) };
-            1
-        }
-    }
-}
-
-/// Write one 32-bit word into foreign memory `id` at `off` — the page checks it landed in the CHILD
-/// memory (and nowhere in this one): the isolation half of the seam.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-#[no_mangle]
-pub extern "C" fn temen_foreign_poke(id: u32, off: u32, val: u32) {
-    foreign_region(id, off as u64 + 4).write_word(off as u64, 4, val as u64);
-}
-
-/// **Per-access cost probe** for the decline-path gate (#1284): `iters` seeded accesses, returning a
-/// checksum the page compares across backings. `kind` 0/1 = one `write_word` + one `read_word` (8-byte,
-/// aligned — the bytecode interpreter's path) over a flat `Owned` buffer / the Foreign memory `id`;
-/// 2/3 = one `set_byte` + one `byte` (the tree-walker's path) over the same two; 4/5 = one 8-byte
-/// atomic fetch-add; 6/7 = one 64-byte `write_from` + one `read_into`. The page times each.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-#[no_mangle]
-pub extern "C" fn temen_foreign_bench(id: u32, size: u32, kind: u32, iters: u32) -> u64 {
-    let size = size as u64;
-    let region = if kind & 1 == 0 {
-        temen_mem::Region::owned_zeroed(size, 4096).expect("bench region allocation")
-    } else {
-        foreign_region(id, size)
+pub extern "C" fn temen_coop_capture_artifact() -> usize {
+    let set = |s: i32| unsafe { LAST_STATUS = s };
+    let Some(s) = (unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }) else {
+        set(STATUS_UNSUPPORTED);
+        return 0;
     };
-    // Both backings start from an all-zero image so the seeded stream yields the same checksum (the
-    // Foreign memory persists across calls; the Owned buffer is fresh).
-    region.zero(0, size);
-    let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(kind >> 1);
-    let mut sum = 0u64;
-    for _ in 0..iters {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        let off = (s % (size / 8)) * 8;
-        if kind < 2 {
-            region.write_word(off, 8, s);
-            sum = sum.wrapping_add(region.read_word((off + 64) % size, 8));
-        } else if kind < 4 {
-            region.set_byte(off, s as u8);
-            sum = sum.wrapping_add(u64::from(region.byte((off + 64) % size)));
-        } else if kind < 6 {
-            sum = sum.wrapping_add(region.atomic_rmw(off, 8, temen_mem::RmwOp::Add, s));
-        } else {
-            let at = off % (size - 128);
-            let mut span = [s as u8; 64];
-            region.write_from(at, &span);
-            region.read_into(at + 64, &mut span);
-            sum = sum.wrapping_add(u64::from(span[7]));
+    match s.run.capture_artifact() {
+        Ok(art) => {
+            let len = art.len();
+            unsafe { stash(&mut *core::ptr::addr_of_mut!(ARTIFACT), art) };
+            set(STATUS_OK);
+            len
+        }
+        Err(e) => {
+            unsafe {
+                stash(
+                    &mut *core::ptr::addr_of_mut!(OUT),
+                    format!("{e:?}").into_bytes(),
+                )
+            };
+            set(STATUS_UNSUPPORTED);
+            0
         }
     }
-    sum
 }
 
 /// **Portable compatibility suite (`#3357`)**: runs every `wasm32`-clean probe in
