@@ -5970,6 +5970,12 @@ fn stash(slot: &mut (*mut u8, usize), data: Vec<u8>) {
     };
 }
 
+/// Stash `data` into the main `OUT` slot (readable via `temen_stdout_ptr`/`_len`).
+pub(crate) fn stash_out(data: Vec<u8>) {
+    // SAFETY: single-reader browser stash, matching `temen_run_onramp` / `temen_compat_run_all`.
+    unsafe { stash(&mut *core::ptr::addr_of_mut!(OUT), data) };
+}
+
 // ---- Per-function call profiler FFI (opt-in `callprof` feature; tier-up break-even measurement) ---
 // Not present in a shipped build. Arm with `temen_callprof_reset(n_funcs)`, run a guest via
 // `temen_run_onramp`, then `temen_callprof_dump()` and read the buffer (LE `u64` per function).
@@ -12654,12 +12660,7 @@ pub extern "C" fn temen_coop_capture_artifact() -> usize {
             len
         }
         Err(e) => {
-            unsafe {
-                stash(
-                    &mut *core::ptr::addr_of_mut!(OUT),
-                    format!("{e:?}").into_bytes(),
-                )
-            };
+            stash_out(format!("{e:?}").into_bytes());
             set(STATUS_UNSUPPORTED);
             0
         }
