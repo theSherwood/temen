@@ -49,7 +49,7 @@ export function createEditor(textarea, lang) {
     tabSize: 2,
     indentUnit: 2,
     lineWrapping: false,
-    mode: MODE[lang] || MODE.temt,
+    mode: MODE[lang] || MODE.temen,
     // Two dedicated gutters left of the line numbers: parse/verify error markers, and the debugger's
     // breakpoint dots (DEBUGGING.md — the DAP-over-bytecode panel).
     gutters: ['temen-error-gutter', 'dap-bp-gutter', 'CodeMirror-linenumbers'],

@@ -78,8 +78,11 @@ fn query(sql: &str) -> (i32, String) {
     (rc, engine_stdout())
 }
 
+static PG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_session_parks_between_queries_and_reports_its_exit() {
+    let _g = PG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(chibicc) = chibicc_temen() else {
         eprintln!("SKIP: chibicc.temen absent");
         return;
@@ -109,5 +112,49 @@ fn a_session_parks_between_queries_and_reports_its_exit() {
         rc, -STATUS_UNSUPPORTED,
         "an ended session takes no more queries"
     );
+    temen_browser::temen_pg_close();
+}
+
+/// `#2575`: a timed wait inside a Postgres session yields `PG_TIMER` with the remaining deadline
+/// instead of jumping virtual time immediately, and finishes once `temen_pg_pass_time` advances
+/// past the deadline.
+#[test]
+fn timed_wait_yields_pg_timer_and_resumes_after_pass_time() {
+    let _g = PG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+memory 17
+func () -> (i64) {
+block 0 () {
+  addr = i64.const 65536
+  zero = i32.const 0
+  timeout = i64.const 50000000
+  r = i32.atomic.wait addr zero timeout
+  res = i64.extend_i32_s r
+  return res
+}
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse timer module");
+    let bytes = temen_encode::encode_module(&m);
+    let image = temen_fs::encode_image(&[], &[]);
+
+    let rc = temen_browser::temen_pg_open(bytes.as_ptr(), bytes.len(), image.as_ptr(), image.len());
+    assert_eq!(
+        rc,
+        temen_browser::PG_TIMER,
+        "timed wait must yield PG_TIMER rather than jumping the clock"
+    );
+    assert_eq!(temen_browser::temen_pg_idle_timer(), 50_000_000);
+
+    // Advance only part of the wait: still parked with the remaining 30 ms.
+    temen_browser::temen_pg_pass_time(20_000_000);
+    assert_eq!(temen_browser::temen_pg_resume(), temen_browser::PG_TIMER);
+    assert_eq!(temen_browser::temen_pg_idle_timer(), 30_000_000);
+
+    // Advance the remaining 30 ms: atomic.wait times out and the guest finishes.
+    temen_browser::temen_pg_pass_time(30_000_000);
+    let rc2 = temen_browser::temen_pg_resume();
+    assert_eq!(rc2, -STATUS_EXIT);
+    assert_eq!(temen_browser::temen_pg_idle_timer(), -1);
     temen_browser::temen_pg_close();
 }

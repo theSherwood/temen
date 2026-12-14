@@ -100,6 +100,7 @@ impl Drop for FlagJoinGuard {
 pub(crate) struct PumpSignal {
     mu: Mutex<PumpSignalState>,
     cv: Condvar,
+    on_progress: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct PumpSignalState {
@@ -115,13 +116,32 @@ impl PumpSignal {
                 finished: None,
             }),
             cv: Condvar::new(),
+            on_progress: Mutex::new(None),
         })
     }
 
+    fn set_progress_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.on_progress.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    pub(crate) fn fire_progress(&self) {
+        let hook = self
+            .on_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
     pub(crate) fn notify(&self) {
-        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        g.gen = g.gen.wrapping_add(1);
-        self.cv.notify_all();
+        {
+            let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.gen = g.gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        self.fire_progress();
     }
 
     /// Non-blocking twin of [`Self::notify`] for [`RunDoor`] (main-thread safe on wasm32+atomics).
@@ -137,10 +157,13 @@ impl PumpSignal {
     }
 
     pub(crate) fn set_finished(&self, out: RunOutput) {
-        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        g.finished = Some(out);
-        g.gen = g.gen.wrapping_add(1);
-        self.cv.notify_all();
+        {
+            let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            g.finished = Some(out);
+            g.gen = g.gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        self.fire_progress();
     }
 }
 
@@ -156,11 +179,29 @@ pub struct RunDoor {
     stopped: AtomicBool,
     woken: AtomicBool,
     target: Mutex<Option<DoorTarget>>,
+    on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl RunDoor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a `RunDoor` with a worker-side progress hook invoked whenever the door or its
+    /// attached `PumpSignal` releases an internal lock (`#2765` `Atomics.waitAsync` wakeup).
+    pub fn with_progress_hook(hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            woken: AtomicBool::new(false),
+            target: Mutex::new(None),
+            on_progress: Some(hook),
+        }
+    }
+
+    fn fire_progress(&self) {
+        if let Some(ref f) = self.on_progress {
+            f();
+        }
     }
 
     /// Clear prior stop/wake requests before starting the next run.
@@ -228,16 +269,25 @@ impl RunDoor {
     }
 
     pub(crate) fn attach(&self, runtime: &Arc<Runtime>, signal: Option<&Arc<PumpSignal>>) {
-        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(DoorTarget {
-            runtime: Arc::downgrade(runtime),
-            signal: signal.map(Arc::downgrade),
-        });
+        if let Some(sig) = signal {
+            sig.set_progress_hook(self.on_progress.clone());
+        }
+        {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(DoorTarget {
+                runtime: Arc::downgrade(runtime),
+                signal: signal.map(Arc::downgrade),
+            });
+        }
+        self.fire_progress();
     }
 
     pub(crate) fn detach(&self) {
-        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        self.fire_progress();
     }
 }
 
@@ -618,9 +668,13 @@ impl ParallelRun {
                 return ParallelStep::Done(Box::new(out));
             }
             if self.door.as_ref().is_some_and(|d| d.take_wake()) {
+                drop(g);
+                sig.fire_progress();
                 return ParallelStep::Paused;
             }
             if let Some(id) = self.declared_caps.as_ref().and_then(|h| h.take_announced()) {
+                drop(g);
+                sig.fire_progress();
                 return ParallelStep::CapPark { id };
             }
             let packed = self.runtime.carrier_state.load(Ordering::SeqCst);
@@ -628,6 +682,8 @@ impl ParallelRun {
             let blocked = packed as u32;
             if live > 0 && blocked >= live {
                 self.idle_gen = g.gen;
+                drop(g);
+                sig.fire_progress();
                 return ParallelStep::Idle;
             }
             g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -640,20 +696,23 @@ impl ParallelRun {
         let Some(ref sig) = self.signal else {
             return;
         };
-        let mut g = sig.mu.lock().unwrap_or_else(|e| e.into_inner());
-        while g.gen == self.idle_gen
-            && g.finished.is_none()
-            && !self
-                .door
-                .as_ref()
-                .is_some_and(|d| d.has_wake() || d.is_stopped())
-            && !self
-                .declared_caps
-                .as_ref()
-                .is_some_and(|h| h.has_announced())
         {
-            g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            let mut g = sig.mu.lock().unwrap_or_else(|e| e.into_inner());
+            while g.gen == self.idle_gen
+                && g.finished.is_none()
+                && !self
+                    .door
+                    .as_ref()
+                    .is_some_and(|d| d.has_wake() || d.is_stopped())
+                && !self
+                    .declared_caps
+                    .as_ref()
+                    .is_some_and(|h| h.has_announced())
+            {
+                g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
         }
+        sig.fire_progress();
     }
 
     /// Shared [`WaitIndex`] for answering parked `DeclaredCapHub` requests or feeding `stdin`.

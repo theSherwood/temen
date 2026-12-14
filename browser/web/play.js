@@ -5,7 +5,7 @@
 // a §14 root `Instantiator` (sandboxed children on their own Workers). The page services no
 // authority either way — all of it is Rust-side, in shared linear memory.
 
-import { loadEngine, makeRunner, readParStdout } from './par.js';
+import { loadEngine, makeRunner, packBlob, readParStdout } from './par.js';
 import { openReactor } from './reactor.js';
 import {
   runJitModule, runWarmCoop, runJitCompiler, runJitSelfhost, nimToolchain, nimCompileRun,
@@ -1993,11 +1993,24 @@ function winSizeOf(src) {
 // ---- per-card run machinery ----------------------------------------------------------------------
 // Each demo renders as a self-contained card (its own editor + controls + output). The run functions
 // take that card's context `c`, so state never leaks between cards, and only one run is ever active at
-// a time (a fresh Run supersedes any running reactor). `eng`/`run` are the shared wasm engine; `broken`
-// latches when a threaded run outlasted its Stop and its Workers were torn down (shared state may wedge
-// → every card's Run disables).
-let eng, run, aborter = null, broken = false;
-let snapshotClient = null; // the snapshot worker (issue #804): owns warm-card sessions off the main thread
+// a time (a fresh Run supersedes any running reactor). `eng` serves main-thread operations; parallel
+// text runs own a separate `parEng` (`loadEngine(eng)`, ~0.5 ms) that rotates on any forced Worker
+// teardown (#2246) so Chromium's ~2 s delayed `Worker.terminate()` can never wedge the page.
+let eng, parEng = null, parRun = null, aborter = null, broken = false;
+async function ensureParRunner() {
+  if (!parEng || !parRun || parRun.isBroken?.()) {
+    if (parRun) parRun.close();
+    parEng = await loadEngine(eng);
+    parRun = makeRunner(parEng);
+  }
+  return { eng: parEng, run: parRun };
+}
+function rotateParRunner() {
+  if (parRun) parRun.close();
+  parEng = null;
+  parRun = null;
+}
+let snapshotClient = null; // the card worker client (#804/#3362): owns off-main-thread sessions
 let engineReady = false; // set once the wasm engine loads; gates the per-card Debug/Run enablement
 const cards = [];
 
@@ -2254,29 +2267,6 @@ function warmEval(stdinBytes) {
   return { rv, status, stdout };
 }
 
-// Pack a shell PATH registry — `[{ name, bytes }]` — into the blob `temen_run_shell` parses: a u32 entry
-// count, then per entry u32 name-length + UTF-8 name + u32 module-length + module bytes (all
-// little-endian). The `__stage` ring runner and every external command (`primes`, …) travel in one
-// buffer. Returns null for an empty registry (the shell then runs bare).
-function buildCmdsBlob(cmds) {
-  if (!cmds || !cmds.length) return null;
-  const enc = new TextEncoder();
-  const parts = cmds.map((c) => ({ name: enc.encode(c.name), bytes: c.bytes }));
-  let total = 4;
-  for (const p of parts) total += 4 + p.name.length + 4 + p.bytes.length;
-  const blob = new Uint8Array(total);
-  const dv = new DataView(blob.buffer);
-  let o = 0;
-  dv.setUint32(o, parts.length, true); o += 4;
-  for (const p of parts) {
-    dv.setUint32(o, p.name.length, true); o += 4;
-    blob.set(p.name, o); o += p.name.length;
-    dv.setUint32(o, p.bytes.length, true); o += 4;
-    blob.set(p.bytes, o); o += p.bytes.length;
-  }
-  return blob;
-}
-
 // Run the `temen-posix` **shell** single-shot on the bytecode cooperative engine, through the
 // `temen_run_shell` entry (STAGE1.md) — it grants the POSIX personality and (when `cmdsBlob` is given)
 // the shell's PATH registry: the `__stage` ring-filter runner and any external commands. The editor
@@ -2342,7 +2332,7 @@ async function runShell(c) {
       logTo(c, `command '${cmd.name}' unavailable (${e.message})`);
     }
   }
-  const cmdsBlob = buildCmdsBlob(cmds);
+  const cmdsBlob = packBlob(cmds);
   // The editor holds the shell script — it is the shell's stdin. Ensure a trailing newline so the last
   // line runs (the read-eval loop acts on a completed line).
   let script = c.editor.getValue();
@@ -2449,7 +2439,7 @@ async function runBash(c) {
     }
   }
   logTo(c, `fetched /bin: ${bins.map((x) => x.name.slice(5)).join(' ')}`);
-  const binsBlob = buildCmdsBlob(bins);
+  const binsBlob = packBlob(bins);
   const script = c.editor.getValue();
   const cmdBytes = new TextEncoder().encode(script);
   runNote(rec, { bins: bins.length, scriptBytes: cmdBytes.length });
@@ -2500,14 +2490,10 @@ async function runBash(c) {
   }
 }
 
-// #1122 — the **interactive bash card**: a live `bash -i` session over the #797 controlling
-// terminal, on the cooperative bytecode engine, inside a dedicated Worker. Two Workers over the
-// page engine's shared memory (see bash-worker.js): the SESSION Worker blocks in
-// `temen_bash_session` for the whole session (the pump parks on the external-wake doorbell while
-// bash waits at the prompt); the CONTROL Worker feeds keystrokes (`temen_bash_feed` — the
-// line discipline runs at feed time) and poll-drains stdout/stderr back to the page. The page
-// itself never calls into the session's wasm (a contended Mutex would `Atomics.wait`, banned on
-// the main thread).
+// #1122 / #3362 — the **interactive bash cards**: a live `bash -i` session over the #797
+// controlling terminal, running on a dedicated private-memory `card-worker.js` Worker
+// (`temen_bash_coop_*`). No shared-memory allocator coupling (#2246), no 40 ms control poll
+// (#2765), and real `setTimeout` timers (#2575).
 async function runBashInteractive(c) {
   const ex = c.ex;
   const rec = runStart(c, { tier: 'interpreter' });
@@ -2515,6 +2501,11 @@ async function runBashInteractive(c) {
   c.el.result.textContent = '';
   c.el.stdout.textContent = '';
   c.el.canvas.hidden = true;
+  if (!snapshotClient) {
+    setState(c, 'error', 'card worker unavailable');
+    runEnd(rec, { ok: false });
+    return;
+  }
   let bytes;
   try {
     bytes = await fetchTimed(rec, c, ex.url);
@@ -2532,53 +2523,16 @@ async function runBashInteractive(c) {
       logTo(c, `command '${cmd.name}' unavailable (${e.message})`);
     }
   }
-  const binsBlob = buildCmdsBlob(bins);
-  // Stage the module + /bin blob in the shared memory (kept live for the whole session), then
-  // carve each Worker's stack + TLS the par.js way (16-aligned, leaked for the run).
-  const u8 = () => new Uint8Array(eng.memory.buffer);
-  const modPtr = eng.ex.temen_par_alloc(bytes.length);
-  u8().set(bytes, modPtr);
-  const binsPtr = binsBlob.length ? eng.ex.temen_par_alloc(binsBlob.length) : 0;
-  if (binsPtr) u8().set(binsBlob, binsPtr);
-  const STACK = 1 << 20;
-  const tlsSize = eng.ex.__tls_size.value, tlsAlign = eng.ex.__tls_align.value || 1;
-  const roundUp = (n, a) => (a > 1 ? Math.ceil(n / a) * a : n);
-  const carve = () => ({
-    stackTop: eng.ex.temen_par_alloc(STACK) + STACK,
-    tlsBase: tlsSize > 0 ? roundUp(eng.ex.temen_par_alloc(tlsSize + tlsAlign), tlsAlign) : 0,
-  });
-  const mk = (role) => {
-    const w = new Worker(new URL('./bash-worker.js', import.meta.url), { type: 'module' });
-    w.postMessage({
-      module: eng.module, memory: eng.memory, role,
-      modPtr, modLen: bytes.length, binsPtr, binsLen: binsBlob.length, ...carve(),
-    });
-    return w;
-  };
-  // #1122 route (a): the cooperative-session card runs ONE Worker in the `coop` role (it owns the
-  // resumable run: open, pump-to-idle, feed, pump…) and it doubles as the control side (keys in,
-  // transcript out). The threads card keeps its blocking session Worker + control Worker pair.
-  const coop = ex.kind === 'bash-i-coop';
-  const session = mk(coop ? 'coop' : 'session');
-  const control = coop ? session : mk('control');
-  c.bashWorkers = coop ? [session] : [session, control];
+  const binsBlob = packBlob(bins);
   // A minimal TERMINAL model for the output pane (readline rung, #1496): the session's bytes are a
-  // terminal stream, not plain text. Readline runs against the personality's fixed termcap entry
-  // (`temen_posix::TERMCAP_ENTRY` — 80×24, NO auto-margin), so it edits with `\b`, returns to
-  // column 0 with `\r`, wraps a long line at 79 columns and moves DOWN with `\n\r`, UP with
-  // `ESC [ A`, right with `ESC [ C`, and clears to the end of the line with `ESC [ K`. The
-  // bracketed-paste toggles (`ESC [ ? 2004 h/l`) and any other CSI are parsed and dropped. The pane
-  // is a grid of rows with a cursor: printable bytes overwrite at the cursor, `\n` moves to the next
-  // row (created at the bottom — command output arrives with bare `\n`s, so the pane behaves as an
-  // ONLCR terminal), and every row stays editable so a wrapped readline line is redrawn in place
-  // after a cursor-up. Without this the pane showed raw control characters after every Backspace.
+  // terminal stream, not plain text.
   const term = { rows: [''], row: 0, col: 0, esc: '' };
   const render = () => { c.el.stdout.textContent = term.rows.join('\n'); };
   const append = (text) => {
     for (const ch of text) {
       if (term.esc) {
         term.esc += ch;
-        if (term.esc.length === 2 && ch !== '[') term.esc = ''; // ESC x — a 2-byte sequence, dropped
+        if (term.esc.length === 2 && ch !== '[') term.esc = '';
         else if (term.esc.length > 2 && /[@-~]/.test(ch)) {
           const n = parseInt(term.esc.slice(2, -1), 10) || 1;
           const line = term.rows[term.row];
@@ -2603,50 +2557,38 @@ async function runBashInteractive(c) {
         term.rows[term.row] = line.slice(0, term.col) + ch + line.slice(term.col + 1);
         term.col += 1;
       }
-      // other control bytes (BEL, …) are dropped
     }
     render();
   };
   const finish = (why) => {
-    if (!c.bashWorkers) return;
-    for (const w of c.bashWorkers) w.terminate();
-    c.bashWorkers = null;
+    if (!c.bashSession) return;
+    c.bashSession.close();
+    c.bashSession = null;
     c.el.term.disabled = true;
     c.el.run.disabled = broken;
     c.el.stop.disabled = true;
     runEnd(rec, { ok: !why });
   };
-  session.onmessage = (e) => {
-    const m = e.data;
-    if (m.kind === 'fail') {
-      setState(c, 'error', `session failed: ${m.why}`);
-      logTo(c, `session worker: ${m.why}`);
-      finish(m.why);
-    }
-    // 'exit' also arrives via the control Worker's 'done' (which has drained the farewell first).
-  };
-  control.onmessage = (e) => {
-    const m = e.data;
-    if (m.kind === 'out' || m.kind === 'err') append(m.text);
-    else if (m.kind === 'done') {
-      c.el.result.textContent = `${m.rc}`;
-      setState(c, 'done', `session ended · exit ${m.rc}`);
-      logTo(c, `bash -i session ended with exit ${m.rc}`);
+  const workerKey = `__bash__:${c.name}`;
+  const session = snapshotClient.openBash(workerKey, bytes, binsBlob.length ? binsBlob : null, {
+    onOut: (text) => append(text),
+    onDone: (rc) => {
+      c.el.result.textContent = `${rc}`;
+      setState(c, 'done', `session ended · exit ${rc}`);
+      logTo(c, `bash -i session ended with exit ${rc}`);
       finish(null);
-    } else if (m.kind === 'fail') {
-      setState(c, 'error', `control failed: ${m.why}`);
-      finish(m.why);
-    }
-  };
-  // Keystrokes reach the terminal ONE KEY AT A TIME, as bytes — what a terminal emulator does and
-  // what readline needs (it reads the tty in raw mode and does its own echo and editing): printable
-  // keys as themselves, Enter `\n`, Backspace DEL (readline's rubout / the discipline's VERASE in
-  // canonical mode), Tab, arrows/Home/End/Delete as their ANSI sequences, Ctrl+<letter> as the
-  // control byte (so ^C/^D/^Z reach the #797 line discipline's ISIG/VEOF handling exactly as
-  // before — #798: ^Z is VSUSP, SIGTSTP at the foreground pgid). The visible text is the TERMINAL's
-  // echo in the pane above, so the input box stays empty; anything placed in it without key events
-  // (a test's `fill`) is flushed ahead of the next key.
-  const send = (arr) => control.postMessage({ kind: 'keys', bytes: Uint8Array.from(arr) });
+    },
+    onFail: (why) => {
+      setState(c, 'error', `session failed: ${why}`);
+      logTo(c, `session worker: ${why}`);
+      finish(why);
+    },
+  });
+  c.bashSession = session;
+  // Keystrokes reach the terminal ONE KEY AT A TIME, as bytes (readline raw mode + #797 line
+  // discipline). Anything placed in the input box without key events (a test's `fill`) is flushed
+  // ahead of the next key.
+  const send = (arr) => session.sendKeys(Uint8Array.from(arr));
   const enc = new TextEncoder();
   const SEQ = {
     ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
@@ -3352,20 +3294,10 @@ async function runNimc(c) {
   runEnd(rec, { ok, status: r.status, result: `${r.stdout.length} B stdout` });
 }
 
-// Boot PostgreSQL `--single` single-shot on the main engine (the `temen_run_pg` entry): fetch the
-// pre-translated+resolved module + the data image, feed the editor's SQL as stdin, mount the image on
-// an in-memory `fs` cap, run to a queried backend, read the captured stdout. A fresh boot per Run.
-// Read the engine's captured stdout buffer (the `temen_pg_*` delta, or a `temen_run_pg` full capture).
-function readEngineStdout() {
-  const p = eng.ex.temen_stdout_ptr();
-  const l = eng.ex.temen_stdout_len();
-  return new TextDecoder().decode(new Uint8Array(eng.memory.buffer).slice(p, p + l));
-}
-
 // The Postgres session's stdout, with `postgres --single`'s raw debug-tuple result blocks reformatted
 // into psql-style aligned tables (`pg-format.js`). Prompts/banner/notices pass through untouched.
 function readPgStdout() {
-  return formatPgOutput(readEngineStdout());
+  return formatPgOutput(readModuleStdout());
 }
 
 // ---- IndexedDB: one byte-blob store, two features -------------------------------------------------
@@ -3427,51 +3359,56 @@ async function idbDel(dbName, store, key) {
 const PG_DB = 'temen-pg';
 const PG_STORE = 'sessions';
 const pgKey = (c) => c.ex.url;
+const pgWorkerKey = (c) => `__pg__:${c.ex.url}`;
 const pgLoad = (key) => idbGet(PG_DB, PG_STORE, key);
 const pgSave = (key, bytes) => idbPut(PG_DB, PG_STORE, key, bytes);
 const pgClear = (key) => idbDel(PG_DB, PG_STORE, key);
 // Snapshot the live session's data dir and persist it, **coalescing** concurrent saves: at most one IDB
-// write is in flight; a query that lands mid-write just marks the card dirty and re-saves once it drains
-// (so a burst of queries collapses to one trailing write of the latest state). The snapshot bytes are
-// copied straight out of wasm memory before the async write, so a later `memory.grow` can't detach them.
+// write is in flight; a query that lands mid-write just marks the card dirty and re-saves once it drains.
 function persistPg(c) {
   if (!c.pgSession) return;
-  let bytes;
-  try {
-    if (eng.ex.temen_pg_snapshot() !== 0) return;
-    const p = eng.ex.temen_pg_snapshot_ptr();
-    const l = eng.ex.temen_pg_snapshot_len();
-    if (!p || !l) return;
-    bytes = new Uint8Array(eng.memory.buffer, p, l).slice(); // detach from the wasm buffer
-  } catch (e) {
-    logTo(c, `snapshot failed: ${e.message}`);
-    return;
-  }
   if (c.pgSaving) {
     c.pgDirty = true;
     return;
   }
   c.pgSaving = true;
-  pgSave(pgKey(c), bytes)
-    .catch((e) => logTo(c, `session save failed: ${e.message}`))
-    .finally(() => {
-      c.pgSaving = false;
-      if (c.pgDirty) {
-        c.pgDirty = false;
-        persistPg(c);
+  (async () => {
+    let bytes;
+    try {
+      if (c.pgWorkerKey && snapshotClient) {
+        const snap = await snapshotClient.pgSnapshot(c.pgWorkerKey);
+        if (!snap.ok || !snap.bytes) return;
+        bytes = snap.bytes;
+      } else {
+        if (eng.ex.temen_pg_snapshot() !== 0) return;
+        const p = eng.ex.temen_pg_snapshot_ptr();
+        const l = eng.ex.temen_pg_snapshot_len();
+        if (!p || !l) return;
+        bytes = new Uint8Array(eng.memory.buffer, p, l).slice();
       }
-    });
+    } catch (e) {
+      logTo(c, `snapshot failed: ${e.message}`);
+      return;
+    }
+    try {
+      await pgSave(pgKey(c), bytes);
+    } catch (e) {
+      logTo(c, `session save failed: ${e.message}`);
+    }
+  })().finally(() => {
+    c.pgSaving = false;
+    if (c.pgDirty) {
+      c.pgDirty = false;
+      persistPg(c);
+    }
+  });
 }
 
-// PostgreSQL as a **live interactive session** (the `temen_pg_open`/`_query`/`_close` path): the first Run
-// boots one `postgres --single` backend to the `backend>` prompt (a few seconds) and leaves it suspended
-// on its blocking stdin; every Run after feeds the editor's SQL to that *same* backend and resumes it to
-// the next prompt — so queries are sub-second and state persists across them. The output pane is a
-// running transcript; Stop closes the session (`stopDemo`), and the next Run boots fresh.
+// PostgreSQL as a **live interactive session** (the `temen_pg_open`/`_query`/`_close` path), running
+// inside a dedicated private-memory `card-worker.js` (#3362, #2575) so the multi-second boot and
+// queries never freeze the UI and timed waits honor real wall-clock time.
 async function runPg(c) {
   const ex = c.ex;
-  // Postgres boots + queries on the main engine (no wasm-JIT tier); the recorder logs the boot vs. query
-  // split, whether the session was restored from IndexedDB, and each query's timing to the console.
   const rec = runStart(c, { tier: 'interpreter' });
   c.el.result.textContent = '';
   c.el.canvas.hidden = true;
@@ -3480,7 +3417,12 @@ async function runPg(c) {
   if (c.editor.getValue().trim() === '\\reset') {
     await pgClear(pgKey(c));
     if (c.pgSession) {
-      eng.ex.temen_pg_close();
+      if (c.pgWorkerKey && snapshotClient) {
+        await snapshotClient.pgClose(c.pgWorkerKey);
+        c.pgWorkerKey = null;
+      } else {
+        eng.ex.temen_pg_close();
+      }
       c.pgSession = false;
       c.el.stop.disabled = true;
     }
@@ -3498,7 +3440,6 @@ async function runPg(c) {
     c.el.stdout.textContent = '';
     let modBytes, imgBytes, restored = false;
     try {
-      // Sequential (not Promise.all) so the two large downloads report progress one at a time.
       modBytes = await fetchTimed(rec, c, ex.url);
       const saved = await pgLoad(pgKey(c));
       if (saved) {
@@ -3520,28 +3461,43 @@ async function runPg(c) {
       ? 'restoring your saved database… (first Run only — a few seconds)'
       : 'booting postgres… (first Run only — a few seconds; later queries are instant)');
     c.el.run.disabled = true;
-    await new Promise((r) => setTimeout(r, 30)); // let the status paint before the synchronous boot
     try {
-      const modP = eng.ex.temen_alloc(modBytes.length);
-      const imgP = eng.ex.temen_alloc(imgBytes.length);
-      const view = new Uint8Array(eng.memory.buffer);
-      view.set(modBytes, modP);
-      view.set(imgBytes, imgP);
-      const t0 = performance.now();
-      const rc = eng.ex.temen_pg_open(modP, modBytes.length, imgP, imgBytes.length);
-      const ms = runStage(rec, restored ? 'restore' : 'boot', performance.now() - t0).toFixed(0);
-      eng.ex.temen_dealloc(modP, modBytes.length);
-      eng.ex.temen_dealloc(imgP, imgBytes.length);
-      c.el.stdout.textContent += readPgStdout(); // the banner + first prompt
+      let rc, status, stdout, bootMs;
+      if (snapshotClient) {
+        const wKey = pgWorkerKey(c);
+        const r = await snapshotClient.pgOpen(wKey, modBytes, imgBytes);
+        if (!r.ok) throw new Error(r.error || 'pgOpen failed');
+        rc = r.rc;
+        status = r.status;
+        stdout = formatPgOutput(r.stdout || '');
+        bootMs = r.ms;
+        if (rc === 0) c.pgWorkerKey = wKey;
+        else snapshotClient.terminate(wKey);
+      } else {
+        await new Promise((r) => setTimeout(r, 30));
+        const modP = eng.ex.temen_alloc(modBytes.length);
+        const imgP = eng.ex.temen_alloc(imgBytes.length);
+        const view = new Uint8Array(eng.memory.buffer);
+        view.set(modBytes, modP);
+        view.set(imgBytes, imgP);
+        const t0 = performance.now();
+        rc = eng.ex.temen_pg_open(modP, modBytes.length, imgP, imgBytes.length);
+        bootMs = performance.now() - t0;
+        eng.ex.temen_dealloc(modP, modBytes.length);
+        eng.ex.temen_dealloc(imgP, imgBytes.length);
+        status = eng.ex.temen_status();
+        stdout = readPgStdout();
+      }
+      const ms = runStage(rec, restored ? 'restore' : 'boot', bootMs).toFixed(0);
+      c.el.stdout.textContent += stdout; // the banner + first prompt
       if (rc !== 0) {
-        // A saved image that won't boot is likely corrupt — drop it so the next Run starts clean.
         if (restored) {
           await pgClear(pgKey(c));
           logTo(c, 'saved session failed to boot — cleared it; Run again for a fresh database');
         }
-        setState(c, 'error', `boot failed: status ${eng.ex.temen_status()} (1=decode 3=trap 6=verify)`);
+        setState(c, 'error', `boot failed: status ${status} (1=decode 3=trap 6=verify)`);
         c.el.run.disabled = broken;
-        runNote(rec, { bootStatus: eng.ex.temen_status() });
+        runNote(rec, { bootStatus: status });
         runEnd(rec, { ok: false });
         return;
       }
@@ -3565,28 +3521,42 @@ async function runPg(c) {
     runEnd(rec, { ok: true });
     return;
   }
+  c.el.run.disabled = true;
   try {
-    const text = sql.endsWith('\n') ? sql : sql + '\n';
-    const b = new TextEncoder().encode(text);
-    const p = eng.ex.temen_alloc(b.length);
-    new Uint8Array(eng.memory.buffer).set(b, p);
-    const t0 = performance.now();
-    const rc = eng.ex.temen_pg_query(p, b.length);
-    const ms = runStage(rec, 'query', performance.now() - t0).toFixed(0);
-    eng.ex.temen_dealloc(p, b.length);
+    let rc, status, stdout, queryMs, sqlBytes;
+    if (c.pgWorkerKey && snapshotClient) {
+      const r = await snapshotClient.pgQuery(c.pgWorkerKey, sql);
+      if (!r.ok) throw new Error(r.error || 'pgQuery failed');
+      rc = r.rc;
+      status = r.status;
+      stdout = formatPgOutput(r.stdout || '');
+      queryMs = r.ms;
+      sqlBytes = r.sqlBytes;
+    } else {
+      const text = sql.endsWith('\n') ? sql : sql + '\n';
+      const b = new TextEncoder().encode(text);
+      sqlBytes = b.length;
+      const p = eng.ex.temen_alloc(b.length);
+      new Uint8Array(eng.memory.buffer).set(b, p);
+      const t0 = performance.now();
+      rc = eng.ex.temen_pg_query(p, b.length);
+      queryMs = performance.now() - t0;
+      eng.ex.temen_dealloc(p, b.length);
+      stdout = readPgStdout();
+      status = eng.ex.temen_status();
+    }
+    const ms = runStage(rec, 'query', queryMs).toFixed(0);
     // Append this query's output delta to the running transcript (result blocks → psql-style tables).
-    c.el.stdout.textContent += readPgStdout();
+    c.el.stdout.textContent += stdout;
     c.el.stdout.scrollTop = c.el.stdout.scrollHeight;
-    const status = eng.ex.temen_status();
-    runNote(rec, { sqlBytes: b.length });
+    runNote(rec, { sqlBytes });
     if (rc === 0) {
       setState(c, 'done', `query ran in ${ms}ms · session live · saved (reload to resume)`);
       logTo(c, `temen_pg_query in ${ms}ms`);
       persistPg(c); // snapshot the (possibly mutated) data dir so it survives a reload
       runEnd(rec, { ok: true, status });
     } else if (status === 5) {
-      // The backend exited (e.g. the SQL issued a shutdown) — the session is over. Persist its final
-      // state first, so even a clean shutdown is resumable.
+      // The backend exited (e.g. the SQL issued a shutdown) — persist its final state first.
       persistPg(c);
       c.pgSession = false;
       c.el.stop.disabled = true;
@@ -3902,7 +3872,8 @@ function sendReactorKey(keyCode, pressed) {
 // (payload `((dx & 0xffff) << 16) | (dy & 0xffff)`). A no-op when no reactor loop is running.
 function sendReactorMouse(kind, payload) {
   if (reactorRAF === null) return;
-  eng.ex.temen_onramp_mouse(kind, payload | 0);
+  if (scrub) eng.ex.temen_onramp_timeline_mouse(kind, payload | 0);
+  else eng.ex.temen_onramp_mouse(kind, payload | 0);
 }
 
 // ---- save-states: the same instant, written down (#1458) ------------------------------------------
@@ -4979,26 +4950,27 @@ async function runText(c) {
     opts.onOutput = (out) => { c.el.stdout.textContent += dec.decode(out, { stream: true }); };
   }
   const t0 = performance.now();
+  let curPar;
   try {
-    const { value, started, tierups } = await run(guest, opts);
+    curPar = await ensureParRunner();
+    const { value, started, tierups } = await curPar.run(guest, opts);
     const tiered = opts.tierup && tierups > 0;
     const label = tiered ? 'interpreter+wasm-JIT' : mode === 'jit' ? 'wasm-JIT' : 'interpreter';
     const ms = runStage(rec, `run:${label}`, performance.now() - t0).toFixed(0);
     c.el.result.textContent = `${value}`;
-    if (mode === 'io') c.el.stdout.textContent = readParStdout(eng);
+    if (mode === 'io') c.el.stdout.textContent = readParStdout(curPar.eng);
     const tierNote = tiered ? ` · ${tierups} region${tierups === 1 ? '' : 's'} on emitted wasm` : '';
     setState(c, 'done', `done: ${started} Worker${started === 1 ? '' : 's'} · ${ms}ms${tierNote}`);
     logTo(c, `run → ${value} across ${started} Workers in ${ms}ms${tierNote}`);
     runNote(rec, { workers: started, tierups });
     runEnd(rec, { ok: true, result: value });
   } catch (e) {
+    // #2246: if any Worker was forcibly terminated mid-engine, discard this parallel engine's
+    // memory and rotate to a fresh one on the next Run — the page itself stays completely usable.
+    if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
     if (e.message === 'stopped') {
-      // A run that outlasted its Stop had its Workers torn down mid-run; shared state (locks) may be
-      // wedged. Any other stopped run ended as one does, and the engine runs the next.
-      broken = !!e.broken;
-      setState(c, 'stopped', broken ? 'stopped — reload the page to run again' : 'stopped');
+      setState(c, 'stopped', 'stopped');
       logTo(c, 'stopped by user');
-      if (broken) for (const card of cards) { card.el.run.disabled = true; if (card.el.prove) card.el.prove.disabled = true; }
       runNote(rec, { stopped: true });
       runEnd(rec, { ok: false });
     } else {
@@ -5008,6 +4980,7 @@ async function runText(c) {
       runEnd(rec, { ok: false });
     }
   } finally {
+    if (curPar?.run?.isBroken?.()) rotateParRunner();
     aborter = null;
     c.el.run.disabled = broken;
     c.el.stop.disabled = true;
@@ -5034,21 +5007,26 @@ async function runDemo(c) {
   return runText(c);
 }
 
-// A card's Stop: close a live Postgres session, end a running reactor, or abort a threaded text run.
+// A card's Stop: close a live Postgres/bash session, end a running reactor, or abort a threaded run.
 function stopDemo(c) {
-  if (c.bashWorkers) {
-    // Tearing down the session Workers mid-run leaves the shared session state (the personality's
-    // world locks, the doorbell) unusable — same caveat as a par.js stop: reload before reusing.
-    for (const w of c.bashWorkers) w.terminate();
-    c.bashWorkers = null;
+  if (c.bashSession) {
+    // Private-memory card worker (#2246/#3362): terminating it frees its isolated memory cleanly,
+    // so the user can click Run again immediately with zero page reload.
+    c.bashSession.close();
+    c.bashSession = null;
     if (c.el.term) c.el.term.disabled = true;
     c.el.run.disabled = broken;
     c.el.stop.disabled = true;
-    setState(c, 'stopped', 'session torn down — reload the page before starting another');
+    setState(c, 'stopped', 'stopped');
     return;
   }
   if (c.pgSession) {
-    eng.ex.temen_pg_close();
+    if (c.pgWorkerKey && snapshotClient) {
+      snapshotClient.pgClose(c.pgWorkerKey);
+      c.pgWorkerKey = null;
+    } else {
+      eng.ex.temen_pg_close();
+    }
     c.pgSession = false;
     c.el.run.disabled = broken;
     c.el.stop.disabled = true;
@@ -5716,7 +5694,6 @@ async function main() {
   }
   try {
     eng = await loadEngine();
-    run = makeRunner(eng);
   } catch (e) {
     setEngineState('error', `engine load failed: ${e.message}`);
     return;

@@ -37,30 +37,45 @@ const fail = (m) => {
 };
 
 const modBytes = readFileSync(modPath);
-function open(imgBytes) {
+async function drivePgTimers(rc) {
+  let out = readStdout();
+  while (rc === 1) {
+    const ns = BigInt(ex.temen_pg_idle_timer());
+    const ms = ns > 0n ? Number(ns / 1_000_000n) : 0;
+    const t0 = performance.now();
+    await new Promise((r) => setTimeout(r, ms));
+    const elapsedNs = BigInt(Math.max(1, Math.round((performance.now() - t0) * 1e6)));
+    ex.temen_pg_pass_time(elapsedNs > ns ? elapsedNs : ns);
+    rc = Number(ex.temen_pg_resume());
+    out += readStdout();
+  }
+  return { rc, out };
+}
+async function open(imgBytes) {
   const modP = put(modBytes);
   const imgP = put(imgBytes);
-  const rc = ex.temen_pg_open(modP, N(modBytes.length), imgP, N(imgBytes.length));
+  const rc0 = Number(ex.temen_pg_open(modP, N(modBytes.length), imgP, N(imgBytes.length)));
   ex.temen_dealloc(modP, N(modBytes.length));
   ex.temen_dealloc(imgP, N(imgBytes.length));
-  return Number(rc);
+  return drivePgTimers(rc0);
 }
-function query(sql) {
+async function query(sql) {
   const b = Buffer.from(sql.endsWith('\n') ? sql : sql + '\n');
   const p = put(b);
-  const rc = Number(ex.temen_pg_query(p, N(b.length)));
+  const rc0 = Number(ex.temen_pg_query(p, N(b.length)));
   ex.temen_dealloc(p, N(b.length));
-  return { rc, out: readStdout() };
+  return drivePgTimers(rc0);
 }
 
 // 1) Boot from the pristine image.
-if (open(readFileSync(imgPath)) !== 0) fail(`initial boot: status ${ex.temen_status()}`);
-if (!readStdout().includes('backend>')) fail('no prompt after boot');
+const boot = await open(readFileSync(imgPath));
+if (boot.rc !== 0) fail(`initial boot: status ${ex.temen_status()}`);
+if (!boot.out.includes('backend>')) fail('no prompt after boot');
 console.error('booted pristine backend');
 
 // 2) Create + insert a sentinel row.
-if (query('CREATE TABLE persist_probe (x int);').rc !== 0) fail(`CREATE: status ${ex.temen_status()}`);
-if (query('INSERT INTO persist_probe VALUES (424242);').rc !== 0) fail(`INSERT: status ${ex.temen_status()}`);
+if ((await query('CREATE TABLE persist_probe (x int);')).rc !== 0) fail(`CREATE: status ${ex.temen_status()}`);
+if ((await query('INSERT INTO persist_probe VALUES (424242);')).rc !== 0) fail(`INSERT: status ${ex.temen_status()}`);
 console.error('created table + inserted row');
 
 // 3) Snapshot the live data dir, copy the image out, tear the backend down.
@@ -73,11 +88,11 @@ console.error(`snapshot image ${sl} B`);
 ex.temen_pg_close();
 
 // 4) Reboot a fresh backend from the snapshot (recovery runs here).
-if (open(snapshot) !== 0) fail(`reboot from snapshot: status ${ex.temen_status()}`);
+if ((await open(snapshot)).rc !== 0) fail(`reboot from snapshot: status ${ex.temen_status()}`);
 console.error('rebooted from snapshot');
 
 // 5) The row survives.
-const { rc, out } = query('SELECT x FROM persist_probe;');
+const { rc, out } = await query('SELECT x FROM persist_probe;');
 if (rc !== 0) fail(`SELECT after reboot: status ${ex.temen_status()}`);
 if (out.includes('ERROR')) fail(`SELECT errored:\n${out}`);
 if (!out.includes('424242')) fail(`row did not survive; SELECT output:\n${out}`);
