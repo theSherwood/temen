@@ -773,8 +773,22 @@ pub struct VirtualClock {
     now_ns: AtomicU64,
     auto_advance: AtomicBool,
     waiters: std::sync::atomic::AtomicUsize,
+    #[cfg(not(target_family = "wasm"))]
+    waiter_observers: std::sync::atomic::AtomicUsize,
     gate: Mutex<()>,
     cv: std::sync::Condvar,
+    #[cfg(not(target_family = "wasm"))]
+    waiter_cv: std::sync::Condvar,
+}
+
+pub(crate) struct VirtualClockWaitGuard<'a> {
+    clock: &'a VirtualClock,
+}
+
+impl Drop for VirtualClockWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.clock.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl VirtualClock {
@@ -784,8 +798,12 @@ impl VirtualClock {
             now_ns: AtomicU64::new(initial_ns),
             auto_advance: AtomicBool::new(true),
             waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(not(target_family = "wasm"))]
+            waiter_observers: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             cv: std::sync::Condvar::new(),
+            #[cfg(not(target_family = "wasm"))]
+            waiter_cv: std::sync::Condvar::new(),
         })
     }
 
@@ -795,8 +813,12 @@ impl VirtualClock {
             now_ns: AtomicU64::new(initial_ns),
             auto_advance: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(not(target_family = "wasm"))]
+            waiter_observers: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             cv: std::sync::Condvar::new(),
+            #[cfg(not(target_family = "wasm"))]
+            waiter_cv: std::sync::Condvar::new(),
         })
     }
 
@@ -810,6 +832,18 @@ impl VirtualClock {
     #[inline]
     pub fn waiters(&self) -> usize {
         self.waiters.load(Ordering::Acquire)
+    }
+
+    /// Register one carrier as waiting on a deadline against this clock until the returned guard
+    /// drops. Lock-free on the hot path unless a host driver is inside [`Self::wait_for_waiters`].
+    pub(crate) fn enter_wait(&self) -> VirtualClockWaitGuard<'_> {
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        #[cfg(not(target_family = "wasm"))]
+        if self.waiter_observers.load(Ordering::Acquire) > 0 {
+            let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.waiter_cv.notify_all();
+        }
+        VirtualClockWaitGuard { clock: self }
     }
 
     /// Whether the runtime auto-advances this clock to the earliest pending deadline when idle.
@@ -850,6 +884,14 @@ impl VirtualClock {
     /// deterministically without wall-clock sleeps.
     #[cfg(not(target_family = "wasm"))]
     pub fn wait_for_waiters(&self, min_waiters: usize, timeout: std::time::Duration) -> bool {
+        struct ObserverGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for ObserverGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.waiter_observers.fetch_add(1, Ordering::AcqRel);
+        let _obs = ObserverGuard(&self.waiter_observers);
         let deadline = std::time::Instant::now() + timeout;
         let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         while self.waiters.load(Ordering::Acquire) < min_waiters {
@@ -857,7 +899,7 @@ impl VirtualClock {
                 return false;
             };
             let (ng, res) = self
-                .cv
+                .waiter_cv
                 .wait_timeout(g, rem)
                 .unwrap_or_else(|e| e.into_inner());
             g = ng;
@@ -877,7 +919,9 @@ impl VirtualClock {
             return;
         }
         self.waiters.fetch_add(1, Ordering::AcqRel);
-        self.cv.notify_all();
+        if self.waiter_observers.load(Ordering::Acquire) > 0 {
+            self.waiter_cv.notify_all();
+        }
         let _g = self.cv.wait_timeout(g, step_timeout);
         self.waiters.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1560,6 +1604,7 @@ impl Runtime {
     ) -> Option<WakeReason> {
         if let (Some(vc), crate::driver::Deadline::ClockNs(abs)) = (self.virtual_clock.get(), dl) {
             flush_carrier_deferred_handoffs(&self.waits);
+            let _wait_guard = vc.enter_wait();
             loop {
                 if let Some(r) = slot.poll() {
                     return Some(r);
@@ -1575,7 +1620,9 @@ impl Runtime {
                     }
                 }
                 #[cfg(not(target_family = "wasm"))]
-                vc.wait_until_or_poll(abs, std::time::Duration::from_millis(1));
+                if let Some(r) = slot.wait_timeout_blocking(std::time::Duration::from_millis(1)) {
+                    return Some(r);
+                }
                 #[cfg(target_family = "wasm")]
                 return slot.poll();
             }
