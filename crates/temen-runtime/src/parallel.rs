@@ -366,6 +366,9 @@ impl<'a> EmittedCall<'a> {
         is_leaf: bool,
         spill: &'a mut Vec<u64>,
     ) -> Self {
+        if let Some(ref stats) = world.observe_stats {
+            stats.add_tierup();
+        }
         let img = world.image();
         let (win, mapped, memory) = match img.bytecode_mem.as_ref() {
             Some(bm) => {
@@ -422,6 +425,9 @@ impl<'a> EmittedCall<'a> {
         io: &mut [i64],
         _spill_len: usize,
     ) -> Result<usize, Trap> {
+        if let Some(ref stats) = self.world.observe_stats {
+            stats.add_bounce();
+        }
         let res = run_parallel_bounce(
             self.world,
             self.carrier_id,
@@ -748,6 +754,11 @@ impl ParallelRun {
             target: Arc::clone(&self.root_world),
             export_idx,
         })
+    }
+
+    /// Point-in-time domain-tree and telemetry report when `RunConfig::observe_domains` is enabled (`#3407`).
+    pub fn domain_tree_report(&self) -> Option<crate::DomainTreeReport> {
+        self.runtime.domain_tree_report()
     }
 
     /// §22 dispatch table `table_log2` of the root domain (`0` if no `Jit` grant reserved slots).

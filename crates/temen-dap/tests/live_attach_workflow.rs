@@ -353,3 +353,50 @@ fn dap_attach_artifact_path_and_fail_closed_gates() {
         "attach via artifactPath must succeed: {attach:?}"
     );
 }
+
+#[test]
+fn dap_domain_tree_reports_live_domain_grants_and_budgets() {
+    let mut dap = DapServer::new();
+    dap.handle(&req(1, "initialize", Json::obj(vec![])));
+    let launch = dap.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![
+            ("programText", Json::s(LOOP_PROGRAM)),
+            ("stopOnEntry", Json::Bool(true)),
+            ("powerbox", Json::s("onramp")),
+        ]),
+    ));
+    assert_eq!(
+        response(&launch).get("success").and_then(|v| v.as_bool()),
+        Some(true),
+        "launch failed: {launch:?}"
+    );
+    dap.handle(&req(3, "configurationDone", Json::obj(vec![])));
+
+    let dt = dap.handle(&req(4, "temen/domainTree", Json::obj(vec![])));
+    let resp = response(&dt);
+    assert_eq!(
+        resp.get("success").and_then(|v| v.as_bool()),
+        Some(true),
+        "temen/domainTree failed: {dt:?}"
+    );
+    let body = resp.get("body").expect("domainTree body");
+    assert_eq!(body.get("version").and_then(|v| v.as_i64()), Some(1));
+    let domains = match body.get("domains") {
+        Some(Json::Arr(arr)) => arr,
+        other => panic!("expected domains array, got {other:?}"),
+    };
+    assert_eq!(domains.len(), 1);
+    assert_eq!(domains[0].get("id").and_then(|v| v.as_i64()), Some(0));
+    let grants = match domains[0].get("grants") {
+        Some(Json::Arr(arr)) => arr,
+        other => panic!("expected grants array, got {other:?}"),
+    };
+    assert!(
+        grants
+            .iter()
+            .any(|g| g.get("name").and_then(|v| v.as_str()) == Some("stdout")),
+        "powerbox DAP session should report stdout grant: {grants:?}"
+    );
+}

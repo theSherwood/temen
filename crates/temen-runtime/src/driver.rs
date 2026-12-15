@@ -140,6 +140,8 @@ pub struct RunOutput {
     pub jit_tables: Box<[temen_snapshot::runtime::JitTableSnap]>,
     /// Final root-domain powerbox slot generations, live slots, and `SharedRegion`/`RegionPost`s.
     pub powerbox: Box<PowerboxSummary>,
+    /// Opt-in domain-tree and telemetry report when `RunConfig::observe_domains == true` (`#3407`).
+    pub domain_tree: Option<Box<crate::observe::DomainTreeReport>>,
 }
 
 /// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
@@ -934,6 +936,9 @@ pub struct DomainWorld {
     /// Active `(module_id, ProgramEmit)` attached to this domain in `ParallelRun`, consulted by
     /// `thread.spawn` even when called from an outlined bounce (`#2443`).
     parallel_tier_info: Mutex<Option<(u32, crate::tierup::ProgramEmit)>>,
+    /// Lock-free per-domain telemetry counters allocated only when `RunConfig::observe_domains` is
+    /// enabled (`#3407`).
+    pub(crate) observe_stats: Option<Arc<crate::observe::DomainStats>>,
     /// §12a parked `ServeHandler` fibers owned by each serving Carrier (`CarrierId`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) parked_serve_handlers:
@@ -1161,6 +1166,9 @@ impl DomainWorld {
         if let Some(wc) = cfg.wall_clock {
             runtime.set_wall_clock(wc);
         }
+        if cfg.observe_domains {
+            runtime.enable_observer();
+        }
         if let Some(p) = cfg.parallel_platform {
             runtime.set_parallel_platform(p);
         }
@@ -1318,16 +1326,20 @@ impl DomainWorld {
                         .unwrap_or_else(|e| e.into_inner()) = grown;
                 }
             }
-            if let Some(blob) = args_blob {
+            if let Some(ref blob) = args_blob {
                 if !blob.is_empty() {
                     let base = temen_ir::module_args_base();
-                    mem.write_bytes(base, &blob)
-                        .map_err(|_| Trap::MemoryFault)?;
+                    mem.write_bytes(base, blob).map_err(|_| Trap::MemoryFault)?;
                 }
             }
             let initial_runs = mem.page_runs().len() as u64;
             if initial_runs > 0 {
                 let _ = world.runtime.host_caps.try_charge_maps(initial_runs);
+            }
+        }
+        if let Some(ref blob) = args_blob {
+            if let Some(obs) = world.runtime.observer() {
+                obs.register_domain(&world, None, Some(blob));
             }
         }
         if let Some((reg, off, badge)) = initial_end_post {
@@ -1824,6 +1836,9 @@ impl DomainWorld {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         let has_kernel_fn_table = jit_state.kernel_fn_table.is_some();
         let never_park_mask = image.never_park_mask;
+        let observe_stats = runtime
+            .observer()
+            .map(|_| Arc::new(crate::observe::DomainStats::default()));
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1901,10 +1916,14 @@ impl DomainWorld {
             active_held_targets: Mutex::new(Vec::new()),
             foreign_ctx_slots: AtomicU64::new(0),
             parallel_tier_info: Mutex::new(None),
+            observe_stats,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
         });
         world.runtime.register_world(&world);
+        if let Some(obs) = world.runtime.observer() {
+            obs.register_domain(&world, None, None);
+        }
         Ok(world)
     }
 
@@ -1955,6 +1974,9 @@ impl DomainWorld {
                 .source_module()
                 .map(crate::durable::module_digest)
         });
+        let observe_stats = runtime
+            .observer()
+            .map(|_| Arc::new(crate::observe::DomainStats::default()));
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -2032,10 +2054,14 @@ impl DomainWorld {
             active_held_targets: Mutex::new(Vec::new()),
             foreign_ctx_slots: AtomicU64::new(0),
             parallel_tier_info: Mutex::new(None),
+            observe_stats,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             parked_serve_handlers: Mutex::new(HashMap::new()),
         });
         world.runtime.register_world(&world);
+        if let Some(obs) = world.runtime.observer() {
+            obs.register_domain(&world, None, None);
+        }
         world
     }
 
@@ -3942,6 +3968,9 @@ impl DomainWorld {
         before_notify: impl FnOnce(),
     ) {
         crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
+        if let Some(obs) = self.runtime.observer() {
+            obs.record_domain_finish(self, &exit);
+        }
         self.ctl.end(exit);
         self.budgets.notify_lane_waiters();
         if let Some(ref held) = self.held {
@@ -4184,6 +4213,9 @@ impl DomainWorld {
         if got == 0 {
             return false;
         }
+        if let Some(ref s) = self.observe_stats {
+            s.add_fuel(got);
+        }
         cell.remaining = cell.remaining.saturating_add(got);
         true
     }
@@ -4191,6 +4223,17 @@ impl DomainWorld {
     pub(crate) fn refund_fuel(&self, cell: &mut FuelCell) {
         if self.metered {
             let left = cell.take_remaining();
+            if let Some(ref s) = self.observe_stats {
+                let mut cur = s.fuel_burned.load(Ordering::Relaxed);
+                while let Err(next) = s.fuel_burned.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(left),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    cur = next;
+                }
+            }
             self.budgets.refund_fuel(self.domain.budget, left);
         }
     }
@@ -4200,6 +4243,9 @@ impl DomainWorld {
             let got = self
                 .budgets
                 .draw_fuel_chunk(self.domain.budget, self.fuel_chunk);
+            if let Some(ref s) = self.observe_stats {
+                s.add_fuel(got);
+            }
             FuelCell::metered(got)
         } else {
             FuelCell::unlimited()
@@ -6532,6 +6578,9 @@ fn step_carrier_once_inner<O: StepObserver>(
                             consumed: false,
                         },
                     );
+                if let Some(ref stats) = world.observe_stats {
+                    stats.add_fiber();
+                }
                 task.exec.deliver_results(&[handle]);
             }
 
@@ -8376,6 +8425,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         result_types: world.active_result_types(),
         jit_tables: world.capture_jit_tables(),
         powerbox: Box::new(world.capture_powerbox_summary()),
+        domain_tree: world.runtime.domain_tree_report().map(Box::new),
     }
 }
 
@@ -8404,6 +8454,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         result_types: world.active_result_types(),
         jit_tables: world.capture_jit_tables(),
         powerbox: Box::new(world.capture_powerbox_summary()),
+        domain_tree: world.runtime.domain_tree_report().map(Box::new),
     }
 }
 
@@ -11169,6 +11220,7 @@ fn trapped_run_output(t: Trap) -> RunOutput {
         result_types: Vec::new(),
         jit_tables: Box::new([]),
         powerbox: Box::new(PowerboxSummary::default()),
+        domain_tree: None,
     }
 }
 
@@ -11206,6 +11258,7 @@ fn run_world_entry<G>(
                 result_types: world.active_result_types(),
                 jit_tables: Box::new([]),
                 powerbox: Box::new(world.capture_powerbox_summary()),
+                domain_tree: world.runtime.domain_tree_report().map(Box::new),
             };
         }
     };
@@ -11235,6 +11288,7 @@ fn run_world_entry<G>(
                         result_types: world.active_result_types(),
                         jit_tables: Box::new([]),
                         powerbox: Box::new(world.capture_powerbox_summary()),
+                        domain_tree: world.runtime.domain_tree_report().map(Box::new),
                     };
                 }
             };
@@ -11309,6 +11363,7 @@ fn run_world_entry<G>(
         result_types: world.active_result_types(),
         jit_tables: world.capture_jit_tables(),
         powerbox: Box::new(world.take_final_powerbox_summary()),
+        domain_tree: world.runtime.domain_tree_report().map(Box::new),
     }
 }
 
@@ -11499,6 +11554,9 @@ pub(crate) fn restore_cut_from_artifact(
     let mode = cfg.mode;
     let external_wake = cfg.external_wake || grants_have_live_offer(&cfg.initial_grants);
     let runtime = Runtime::new_with_budgets(Arc::clone(&budgets), mode, external_wake);
+    if cfg.observe_domains {
+        runtime.enable_observer();
+    }
     let root_domain_id = runtime.alloc_domain_id();
     runtime.set_handoff(cfg.handoff);
     #[cfg(not(target_family = "wasm"))]
@@ -13353,6 +13411,7 @@ pub(crate) fn run_thawed_entry(
         result_types: world.active_result_types(),
         jit_tables: world.capture_jit_tables(),
         powerbox: Box::new(world.take_final_powerbox_summary()),
+        domain_tree: world.runtime.domain_tree_report().map(Box::new),
     })
 }
 
@@ -13704,6 +13763,7 @@ impl DomainSession {
                 result_types: self.world.active_result_types(),
                 jit_tables: self.world.capture_jit_tables(),
                 powerbox: Box::new(self.world.capture_powerbox_summary()),
+                domain_tree: self.world.runtime.domain_tree_report().map(Box::new),
             };
         }
 
@@ -13729,6 +13789,7 @@ impl DomainSession {
                     result_types: self.world.active_result_types(),
                     jit_tables: self.world.capture_jit_tables(),
                     powerbox: Box::new(self.world.capture_powerbox_summary()),
+                    domain_tree: self.world.runtime.domain_tree_report().map(Box::new),
                 };
             }
         };
@@ -13757,6 +13818,7 @@ impl DomainSession {
                             result_types: self.world.active_result_types(),
                             jit_tables: self.world.capture_jit_tables(),
                             powerbox: Box::new(self.world.capture_powerbox_summary()),
+                            domain_tree: self.world.runtime.domain_tree_report().map(Box::new),
                         };
                     }
                 };
@@ -13818,7 +13880,13 @@ impl DomainSession {
             result_types: self.world.active_result_types(),
             jit_tables: self.world.capture_jit_tables(),
             powerbox: Box::new(self.world.capture_powerbox_summary()),
+            domain_tree: self.world.runtime.domain_tree_report().map(Box::new),
         }
+    }
+
+    /// Point-in-time domain-tree and telemetry report when `RunConfig::observe_domains` is enabled (`#3407`).
+    pub fn domain_tree_report(&self) -> Option<crate::DomainTreeReport> {
+        self.world.runtime.domain_tree_report()
     }
 
     /// Resolve exported function `name` and invoke it with `args`.
@@ -14925,6 +14993,9 @@ impl CoopPump {
                 return Err(Trap::CapFault);
             };
 
+        if let Some(ref stats) = world.observe_stats {
+            stats.add_bounce();
+        }
         let bounce_exec = resolve_bounce_exec(&world, target, io)?;
 
         let mut bounce_task = CarrierTask {
@@ -15272,6 +15343,9 @@ impl CoopPump {
                             .map(|m| (m, img.bytecode_mem.as_ref().and_then(|b| b.foreign_id())))
                     };
                     if let Some((mapped, memory)) = extent {
+                        if let Some(ref stats) = entry.world.observe_stats {
+                            stats.add_tierup();
+                        }
                         self.pending_tierup = Some(PendingTierUp {
                             entry,
                             dst: TierUpDst::Entry {
@@ -15368,6 +15442,9 @@ impl CoopPump {
                     mapped,
                     memory,
                 } => {
+                    if let Some(ref stats) = entry.world.observe_stats {
+                        stats.add_tierup();
+                    }
                     self.pending_tierup = Some(PendingTierUp {
                         entry,
                         dst: TierUpDst::Frame { module, func },
@@ -15550,6 +15627,11 @@ impl CoopPump {
         PumpStep::Done(self.build_output(final_exit))
     }
 
+    /// Point-in-time domain-tree and telemetry report when `RunConfig::observe_domains` is enabled (`#3407`).
+    pub fn domain_tree_report(&self) -> Option<crate::DomainTreeReport> {
+        self.root_world.runtime.domain_tree_report()
+    }
+
     fn build_output(&self, exit: ContextExit) -> RunOutput {
         let fuel_used = self
             .root_world
@@ -15571,6 +15653,7 @@ impl CoopPump {
             result_types: self.root_world.active_result_types(),
             jit_tables: self.root_world.capture_jit_tables(),
             powerbox: Box::new(self.root_world.capture_powerbox_summary()),
+            domain_tree: self.root_world.runtime.domain_tree_report().map(Box::new),
         }
     }
 }

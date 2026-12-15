@@ -328,6 +328,7 @@ impl DapServer {
             "memModelStats" => self.on_mem_model_stats(),
             "fsImage" => self.on_fs_image(),
             "temen/freezeArtifact" | "freezeArtifact" => self.on_freeze_artifact(args),
+            "temen/domainTree" | "domainTree" => self.on_domain_tree(),
             "blockedThreads" => self.on_blocked_threads(),
             "races" => self.on_races(),
             "memoryMap" => self.on_memory_map(),
@@ -1846,6 +1847,22 @@ impl DapServer {
             Json::obj(vec![("data", Json::s(data)), ("byteLength", Json::i(len))]),
             vec![],
         )
+    }
+
+    /// Custom `temen/domainTree` request (`#3407`): return the live point-in-time
+    /// `DomainTreeReport` (`version: 1`) across root and all child domains, including grants,
+    /// exported offers, pipe taps, shared regions, offer call counts, budgets, and counters.
+    fn on_domain_tree(&self) -> (bool, Json, Vec<Event>) {
+        let Some(s) = self.session.as_ref() else {
+            return (false, Json::Null, vec![]);
+        };
+        let Some(raw) = s.inspector.domain_tree_json() else {
+            return (false, Json::Null, vec![]);
+        };
+        match json::parse(&raw) {
+            Some(val) => (true, val, vec![]),
+            None => (false, Json::Null, vec![]),
+        }
     }
 
     /// The custom `memModelStats` request (slice 4): the armed memory model's counters + line-state

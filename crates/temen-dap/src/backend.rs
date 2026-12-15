@@ -456,6 +456,7 @@ impl BytecodeBackend {
                 ..Limits::default()
             },
             reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+            observe_domains: true,
             ..RunConfig::default()
         };
 
@@ -719,6 +720,11 @@ impl BytecodeBackend {
         } else {
             None
         }
+    }
+
+    /// Point-in-time `DomainTreeReport` serialized to canonical `version: 1` JSON (`#3407`).
+    pub fn domain_tree_json(&self) -> Option<String> {
+        self.sess.domain_tree_report().map(|r| r.to_json_string())
     }
 
     pub fn set_access_sink(&mut self, sink: SharedSink) {

@@ -992,3 +992,126 @@ export 0 func "_start" 0
     assert_eq!(stdout, b"workspace: HELLO, SANDBOX!\n");
     temen_plan_reset();
 }
+
+#[test]
+fn plan_run_observe_domains_emits_full_domain_tree_and_pipe_tap() {
+    let read_report = || -> Option<String> {
+        let len = temen_browser::temen_run_report_len();
+        if len == 0 {
+            return None;
+        }
+        let ptr = temen_browser::temen_run_report_ptr();
+        assert!(!ptr.is_null());
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf8(bytes.to_vec()).expect("valid utf8 json"))
+    };
+
+    temen_plan_reset();
+    let hello = include_bytes!("../web/assets/hello_c.temen");
+    let upper = r#"memory 16
+data 20480 "stdin"
+data 20496 "stdout"
+func () -> (i64) {
+block 0 () {
+  vp0 = i64.const 20480
+  vl0 = i64.const 5
+  vin = self.resolve vp0 vl0
+  vp1 = i64.const 20496
+  vl1 = i64.const 6
+  vout = self.resolve vp1 vl1
+  v0 = i64.const 0
+  br 1(vin, vout, v0)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf1 = i64.const 24576
+  vone = i64.const 1
+  vn1 = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf1, vone)
+  vz = i64.const 0
+  vdone = i64.le_s vn1 vz
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz3 = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz3
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw5 = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
+  }
+}
+export 0 func "_start" 0
+"#;
+    assert_eq!(temen_plan_add_module(hello.as_ptr(), hello.len()), 0);
+    assert_eq!(temen_plan_add_module(upper.as_ptr(), upper.len()), 1);
+
+    let doc = r#"{
+  "version": 1,
+  "caps": ["exit", "stdout"],
+  "nodes": [
+    { "module": 0, "window_log2": 17, "argv": ["hello_c"], "grants": ["exit"] },
+    { "module": 1, "window_log2": 16, "argv": ["upper"], "grants": ["stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
+  ]
+}"#;
+    assert_eq!(temen_plan_validate(doc.as_ptr(), doc.len()), 0);
+
+    // Default off: no report stashed.
+    temen_browser::temen_set_observe_domains(0);
+    let _ = temen_plan_run(doc.as_ptr(), doc.len(), std::ptr::null(), 0);
+    assert_eq!(temen_browser::temen_status(), temen_browser::STATUS_OK);
+    assert!(
+        read_report().is_none(),
+        "disabled observer must stash no report"
+    );
+
+    // Enabled: full 3-domain tree + tapped Pipe edge.
+    temen_browser::temen_set_observe_domains(1);
+    let _ = temen_plan_run(doc.as_ptr(), doc.len(), std::ptr::null(), 0);
+    temen_browser::temen_set_observe_domains(0);
+    assert_eq!(temen_browser::temen_status(), temen_browser::STATUS_OK);
+
+    let json = read_report().expect("enabled observer must stash DomainTreeReport JSON");
+    assert!(
+        json.starts_with("{\"version\":1,\"domains\":["),
+        "json={json}"
+    );
+    assert!(
+        json.contains("\"name\":\"hello_c\""),
+        "missing hello_c: {json}"
+    );
+    assert!(json.contains("\"name\":\"upper\""), "missing upper: {json}");
+    assert!(
+        json.contains("\"parent_id\":0"),
+        "missing parent_id=0: {json}"
+    );
+    assert!(
+        json.contains("\"tap_preview\":\"hello, sandbox!\\n\""),
+        "missing tapped pipe preview: {json}"
+    );
+    assert!(
+        json.contains("\"bytes_written\":16"),
+        "missing bytes_written: {json}"
+    );
+    temen_plan_reset();
+}
