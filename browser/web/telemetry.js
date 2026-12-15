@@ -262,6 +262,9 @@ export function computeTelemetryDelta(curr, prev) {
   return {
     total_ms_delta: ct - pt,
     total_ms_ratio: pt > 0 ? ct / pt : null,
+    speedup: ct > 0 && pt > 0 ? pt / ct : null,
+    prev_backend: prev.backend || null,
+    curr_backend: curr.backend || null,
     stages,
     fuel_delta: Number(ca.fuel_burned || 0) - Number(pa.fuel_burned || 0),
     tierups_delta: Number(ca.tierups || 0) - Number(pa.tierups || 0),

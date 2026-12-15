@@ -38,9 +38,9 @@ const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error' && !benignAssetMiss(m)) errors.push(m.text()); });
-await page.goto(`http://127.0.0.1:${port}/web/play.html`);
+await page.goto(`http://127.0.0.1:${port}/web/play.html#demo=gnu-bash-5-2-terminal`);
 
-const CARD = 'section[data-demo="bash -i (cooperative session)"]';
+const CARD = 'section[data-demo="GNU Bash 5.2 Terminal"]';
 const runBtn = page.locator(`${CARD} button.run`);
 const term = page.locator(`${CARD} input.term-input`);
 const stdout = page.locator(`${CARD} pre.stdout`);

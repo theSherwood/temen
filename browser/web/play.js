@@ -8,7 +8,7 @@
 import { loadEngine, makeRunner, packBlob, readParStdout } from './par.js';
 import { openSession } from './session.js';
 import {
-  runJitModule, runWarmCoop, runJitCompiler, runJitSelfhost, nimToolchain, nimCompileRun,
+  runJitModule, runWarmCoop, runJitCompiler, nimToolchain, nimCompileRun,
   nimCompileRunParallel,
 } from './wasmjit-module.js';
 import { SnapshotClient } from './snapshot-client.js';
@@ -27,405 +27,239 @@ const $ = (id) => document.getElementById(id);
 // Each example: the Temen text, its powerbox mode, and what to expect. The kernels are the proven
 // schedule-independent ones from `gencorpus.rs` (same ground truths the validation page asserts).
 const EXAMPLES = {
-  hello: {
-    mode: 'io',
-    desc: 'One vCPU call.cap-writes a greeting through the host-I/O powerbox and returns the byte ' +
-      'count (14). stdout comes back onto the page after the run.',
-    src: `memory 16
-data 16384 "hello, world!\\n"
-func (i32) -> (i64) {
-block 0 (v0: i32) {
-  v1 = i64.const 16384
-  v2 = i64.const 14
-  v3 = call.cap 0 1 (i64, i64) -> (i64) v0(v1, v2)
-  return v3
-  }
-}
-`,
-  },
-  threads: {
-    mode: 'plain',
-    desc: 'thread.spawn fans 8 vCPUs out — each onto its own real Web Worker — every one ' +
-      'atomic.rmw.adds a shared counter 500 times, the root joins them and returns 4000 on every ' +
-      'interleaving.',
-    src: `memory 16
+  "Multi-Domain Pipe & Offer Graph (Plan v1)": {
+    category: "Capabilities",
+    kind: "plan",
+    editable: true,
+    lang: "js",
+    mode: "io",
+    desc: "A multi-domain system as declarative data (#1717/#1721): edit the canonical version-1 JSON graph and click Run. The runtime compiles your plan into one verified Temen IR root guest, spawns each stage as an isolated §14 child domain with its own window, split fuel/memory budget, and explicit grants, mints Pipe / SharedRegion / Offer edges inside the sandbox, and taps live traffic in the Workbench below. Try revoking a capability or setting a fuel cap directly from any DomainCard’s Authority tab.",
+    programs: [
+      {
+        name: "3-Stage Pipe Graph (echo | upper | cat)",
+        modules: [
+          `memory 16
+data 20480 "stdout"
+data 20496 "hello from declarative plan!\\n"
 func () -> (i64) {
 block 0 () {
-  v0 = i64.const 0
-  br 1(v0)
-}
-block 1 (v1: i64) {
-  v2 = i64.const 8
-  v3 = i64.lt_u v1 v2
-  br_if v3 2(v1) 3()
-}
-block 2 (v4: i64) {
-  v5 = i64.const 500
-  v6 = thread.spawn 1 v5 v5
-  v7 = i64.const 4
-  v8 = i64.mul v4 v7
-  v9 = i64.const 16400
-  v10 = i64.add v9 v8
-  i32.store v10 v6
-  v11 = i64.const 1
-  v12 = i64.add v4 v11
-  br 1(v12)
-}
-block 3 () {
-  v13 = i64.const 0
-  br 4(v13)
-}
-block 4 (v14: i64) {
-  v15 = i64.const 8
-  v16 = i64.lt_u v14 v15
-  br_if v16 5(v14) 6()
-}
-block 5 (v17: i64) {
-  v18 = i64.const 4
-  v19 = i64.mul v17 v18
-  v20 = i64.const 16400
-  v21 = i64.add v20 v19
-  v22 = i32.load v21
-  v23_st, v23 = thread.join v22
-  v24 = i64.const 1
-  v25 = i64.add v17 v24
-  br 4(v25)
-}
-block 6 () {
-  v26 = i64.const 16384
-  v27 = i64.atomic.load v26
-  return v27
+  vn = i64.const 20480
+  vl = i64.const 6
+  vh = self.resolve vn vl
+  vb = i64.const 20496
+  vbl = i64.const 29
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh (vb, vbl)
+  return vw
   }
 }
-func (i64, i64) -> (i64) {
-block 0 (vsp: i64, v0: i64) {
-  br 1(v0)
-}
-block 1 (v1: i64) {
-  v2 = i64.const 0
-  v3 = i64.eq v1 v2
-  br_if v3 3() 2(v1)
-}
-block 2 (v4: i64) {
-  v5 = i64.const 16384
-  v6 = i64.const 1
-  v7 = i64.atomic.rmw.add v5 v6
-  v8 = i64.const -1
-  v9 = i64.add v4 v8
-  br 1(v9)
-}
-block 3 () {
-  v10 = i64.const 0
-  return v10
-  }
-}
-`,
-  },
-  io: {
-    mode: 'io',
-    desc: '8 worker vCPUs (one Web Worker each) all call.cap-write "tick\\n" through the run\'s ONE ' +
-      'shared powerbox and bump a shared counter — result 8, stdout "tick\\n" × 8, on every schedule.',
-    src: `memory 16
-data 16384 "tick\\n"
-func (i32) -> (i64) {
-block 0 (v0: i32) {
-  vh0 = i64.extend_i32_u v0
-  v1 = i64.const 0
-  br 1(v1, vh0)
-}
-block 1 (vi: i64, vhh: i64) {
-  v2 = i64.const 8
-  v3 = i64.lt_u vi v2
-  br_if v3 2(vi, vhh) 3()
-}
-block 2 (vi2: i64, vhh2: i64) {
-  vsp = i64.const 0
-  vt = thread.spawn 1 vsp vhh2
-  v4 = i64.const 4
-  v5 = i64.mul vi2 v4
-  v6 = i64.const 16400
-  v7 = i64.add v6 v5
-  i32.store v7 vt
-  v8 = i64.const 1
-  v9 = i64.add vi2 v8
-  br 1(v9, vhh2)
-}
-block 3 () {
-  v10 = i64.const 0
-  br 4(v10)
-}
-block 4 (vj: i64) {
-  v11 = i64.const 8
-  v12 = i64.lt_u vj v11
-  br_if v12 5(vj) 6()
-}
-block 5 (vj2: i64) {
-  v13 = i64.const 4
-  v14 = i64.mul vj2 v13
-  v15 = i64.const 16400
-  v16 = i64.add v15 v14
-  v17 = i32.load v16
-  v18_st, v18 = thread.join v17
-  v19 = i64.const 1
-  v20 = i64.add vj2 v19
-  br 4(v20)
-}
-block 6 () {
-  v21 = i64.const 16392
-  v22 = i64.atomic.load v21
-  return v22
-  }
-}
-func (i64, i64) -> (i64) {
-block 0 (vsp: i64, vh: i64) {
-  vhandle = i32.wrap_i64 vh
-  vptr = i64.const 16384
-  vlen = i64.const 5
-  vw = call.cap 0 1 (i64, i64) -> (i64) vhandle(vptr, vlen)
-  v1 = i64.const 16392
-  v2 = i64.const 1
-  v3 = i64.atomic.rmw.add v1 v2
-  v4 = i64.const 0
-  return v4
-  }
-}
-`,
-  },
-  'JS powerbox (capabilities defined in JavaScript)': {
-    kind: 'jspb',
-    editable: true,
-    desc: 'Everywhere else on this page a guest’s capabilities are implemented Rust-side. Here the ' +
-      'page adds its own: the JavaScript below is a set of capabilities — one function per capability ' +
-      'the guest imports, joining the run’s powerbox and bound by name when the module is instantiated. ' +
-      'The guest logs a line, has the ' +
-      'host uppercase a string inside its own window (proving the host can write back, bounds-checked), ' +
-      'and reads the host clock. Edit either pane and Run; give the guest an import the JS doesn’t ' +
-      'define and the run is refused before a single guest op executes.',
-    src: `; Every capability this guest calls is implemented in JavaScript, bound by name at instantiation.
-memory 16
-data 16384 "hello from the guest\\n"
-data 16448 "the host is javascript\\n"
 export 0 func "_start" 0
+`,
+          `memory 16
+data 20480 "stdin"
+data 20496 "stdout"
 func () -> (i64) {
 block 0 () {
-  ; js.log(ptr, len) -> bytes written
-  v0 = i32.const 0
-  v1 = i64.const 16384
-  v2 = i64.const 21
-  v3 = call.sym "js.log" (i64, i64) -> (i64) v0 (v1, v2)
-  ; js.upper(ptr, len) uppercases those bytes inside the guest's OWN window ...
-  v4 = i32.const 0
-  v5 = i64.const 16448
-  v6 = i64.const 23
-  v7 = call.sym "js.upper" (i64, i64) -> (i64) v4 (v5, v6)
-  ; ... and the guest logs them back, so the host's write is visible from inside
-  v8 = i32.const 0
-  v9 = call.sym "js.log" (i64, i64) -> (i64) v8 (v5, v6)
-  ; js.now() -> the host clock, returned as the guest's result
-  v10 = i32.const 0
-  v11 = call.sym "js.now" () -> (i64) v10 ()
-  return v11
+  vinn = i64.const 20480
+  vinl = i64.const 5
+  vin = self.resolve vinn vinl
+  voutn = i64.const 20496
+  voutl = i64.const 6
+  vout = self.resolve voutn voutl
+  vz = i64.const 0
+  br 1(vin, vout, vz)
   }
-}
-`,
-    js: `// The powerbox: one entry per capability the guest imports. A handler gets the call's
-// i64 args (BigInt) and \`mem\`, a bounds-checked view of the guest's window that is live
-// for this call only. Return a number or BigInt (negative = an errno the guest can test).
-({
-  'js.log': (args, mem) => {
-    print(mem.str(args[0], args[1]));   // into this card's output pane
-    return args[1];                     // bytes written
-  },
-
-  'js.upper': (args, mem) => {
-    const s = mem.str(args[0], args[1]);
-    return mem.write(args[0], s.toUpperCase()) ? 0 : -14;  // -EFAULT if it didn't fit
-  },
-
-  'js.now': () => BigInt(Date.now()),
-})
-`,
-  },
-
-  jit: {
-    mode: 'jit',
-    desc: '§22 guest-JIT: 8 worker vCPUs each install a host-compiled unit into the SHARED Domain ' +
-      '(a freshly raced dispatch slot) and call_indirect it — service(6,7) = 142, folded to 1136.',
-    src: `memory 16
-func (i32, i32) -> (i64) {
-block 0 (v0: i32, v1: i32) {
-  vje = i64.extend_i32_u v0
-  vce = i64.extend_i32_u v1
-  vc32 = i64.const 32
-  vchi = i64.shl vce vc32
-  vpacked = i64.or vchi vje
-  vi0 = i64.const 0
-  br 1(vi0, vpacked)
-}
-block 1 (vi: i64, vp: i64) {
-  vn = i64.const 8
-  vlt = i64.lt_u vi vn
-  br_if vlt 2(vi, vp) 3()
-}
-block 2 (vi2: i64, vp2: i64) {
-  vsp = i64.const 0
-  vt = thread.spawn 1 vsp vp2
-  v4 = i64.const 4
-  v5 = i64.mul vi2 v4
-  v6 = i64.const 16400
-  v7 = i64.add v6 v5
-  i32.store v7 vt
-  v8 = i64.const 1
-  v9 = i64.add vi2 v8
-  br 1(v9, vp2)
-}
-block 3 () {
-  vj0 = i64.const 0
-  br 4(vj0)
-}
-block 4 (vj: i64) {
-  vn2 = i64.const 8
-  vlt2 = i64.lt_u vj vn2
-  br_if vlt2 5(vj) 6()
-}
-block 5 (vj2: i64) {
-  v13 = i64.const 4
-  v14 = i64.mul vj2 v13
-  v15 = i64.const 16400
-  v16 = i64.add v15 v14
-  v17 = i32.load v16
-  v18_st, v18 = thread.join v17
-  v19 = i64.const 1
-  v20 = i64.add vj2 v19
-  br 4(v20)
-}
-block 6 () {
-  v21 = i64.const 16392
-  v22 = i64.atomic.load v21
-  return v22
-  }
-}
-func (i64, i64) -> (i64) {
-block 0 (vsp: i64, vp: i64) {
-  vmask = i64.const 4294967295
-  vjit64 = i64.and vp vmask
-  vjit = i32.wrap_i64 vjit64
-  vsh = i64.const 32
-  vcode = i64.shr_u vp vsh
-  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
-  vslot32 = i32.wrap_i64 vslot
-  va = i32.const 6
-  vb = i32.const 7
-  vr = call.dyn (i32, i32) -> (i32) vslot32 (va, vb)
-  vr64 = i64.extend_i32_u vr
-  vc8 = i64.const 16392
-  vold = i64.atomic.rmw.add vc8 vr64
-  vret = i64.const 0
-  return vret
-  }
-}
-`,
-  },
-  inst: {
-    mode: 'inst',
-    desc: '§14 sandboxing: the root spawns 8 **detached** copies of itself — each on its OWN Web Worker, ' +
-      'in a fresh 64 KiB window of its own `WebAssembly.Memory`, paid from the budget the root was ' +
-      'granted — joins them and sums 8 × 5 = 40. A copy starts at the program’s `_child` export: the ' +
-      'host grants the program its **child image** as `child`, and one op-17 spawn record serves all eight.',
-    src: `memory 16
-data 16384 "child"
-export 0 func "_child" 1   ; where a copy of this program starts: the host grants its image as "child"
-; the root: (instantiator, budget) -> sum
-func (i32, i32) -> (i64) {
-block 0 (v0: i32, vbud: i32) {
-  vcn = i64.const 16384
-  vcl = i64.const 5
-  vchild = self.resolve vcn vcl         ; this program's child image, by name
-  ; the op-17 spawn record at 17408 (temen_ir::SpawnRec, 64 bytes): size_log2 0 (the declared
-  ; window) | pager none, the child image | budget, region -1 (none). Everything else — grants, args,
-  ; child_off — stays zero.
-  vr0 = i64.const 17408
-  vf0 = i64.const -4294967296           ; size_log2 0, pager u32::MAX
-  i64.store vr0 vf0
-  vr1 = i64.const 17416
-  i32.store vr1 vchild                  ; module: the child image
-  vr1b = i64.const 17420
-  i32.store vr1b vbud                   ; budget
-  vr6 = i64.const 17456
-  vnone = i32.const -1
-  i32.store vr6 vnone                   ; region -1 (none)
-  vi0 = i64.const 0
-  br 1(vi0, v0)
-}
-block 1 (vi: i64, vinst: i32) {
-  vn = i64.const 8
-  vlt = i64.lt_u vi vn
-  br_if vlt 2(vi, vinst) 3(vinst)
-}
-block 2 (vi2: i64, vinst2: i32) {
-  vrp = i64.const 17408
-  vh = call.cap 6 0 (i64) -> (i32) vinst2 (vrp)
-  v4 = i64.const 4
-  vholo = i64.mul vi2 v4
-  v16 = i64.const 16400
-  vhoff = i64.add v16 vholo
-  i32.store vhoff vh
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf = i64.const 24576
   vone = i64.const 1
-  vinext = i64.add vi2 vone
-  br 1(vinext, vinst2)
-}
-block 3 (vinst3: i32) {
-  vj0 = i64.const 0
-  vs0 = i64.const 0
-  br 4(vj0, vs0, vinst3)
-}
-block 4 (vj: i64, vs: i64, vinst4: i32) {
-  vn2 = i64.const 8
-  vlt2 = i64.lt_u vj vn2
-  br_if vlt2 5(vj, vs, vinst4) 6(vs)
-}
-block 5 (vj2: i64, vs2: i64, vinst5: i32) {
-  v4b = i64.const 4
-  vjlo = i64.mul vj2 v4b
-  v16b = i64.const 16400
-  vjoff = i64.add v16b vjlo
-  vhh = i32.load vjoff
-  vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst5 (vhh)
-  vsn = i64.add vs2 vr
-  v1b = i64.const 1
-  vjn = i64.add vj2 v1b
-  br 4(vjn, vsn, vinst5)
-}
-block 6 (vs3: i64) {
-  return vs3
+  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vone)
+  vzero = i64.const 0
+  vdone = i64.le_s vn vzero
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
   }
 }
-; a copy: its own window, its own Worker
-func (i64) -> (i64) {
-block 0 (v0: i64) {
-  v1 = i64.const 5
-  return v1
+export 0 func "_start" 0
+`,
+          `memory 16
+data 20480 "stdin"
+data 20496 "stdout"
+func () -> (i64) {
+block 0 () {
+  vinn = i64.const 20480
+  vinl = i64.const 5
+  vin = self.resolve vinn vinl
+  voutn = i64.const 20496
+  voutl = i64.const 6
+  vout = self.resolve voutn voutl
+  vz = i64.const 0
+  br 1(vin, vout, vz)
   }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf = i64.const 24576
+  vcap = i64.const 64
+  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vcap)
+  vzero = i64.const 0
+  vdone = i64.le_s vn vzero
+  br_if vdone 2(tot) 3(hi, ho, tot, vn)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64, n: i64) {
+  vbuf3 = i64.const 24576
+  vw = call.cap 0 1 (i64, i64) -> (i64) ho3 (vbuf3, n)
+  vt = i64.add tot3 n
+  br 1(hi3, ho3, vt)
+  }
+}
+export 0 func "_start" 0
+`,
+        ],
+        src: `{
+  "version": 1,
+  "caps": ["stdout"],
+  "nodes": [
+    { "module": 0, "window_log2": 16, "grants": [] },
+    { "module": 1, "window_log2": 16, "grants": [], "budget": { "fuel": 500000, "mem": 1048576, "tasks": 4 } },
+    { "module": 2, "window_log2": 16, "grants": ["stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" },
+    { "from": 1, "from_name": "stdout", "to": 2, "to_name": "stdin" }
+  ]
 }
 `,
+      },
+      {
+        name: "Compiled C + Workspace FS (hello_c | fs + upper)",
+        modules: [
+          {
+            url: "./assets/hello_c.temen",
+          },
+          `memory 16
+data 20480 "fs"
+data 20496 "stdin"
+data 20512 "stdout"
+data 20528 "note.txt"
+func () -> (i64) {
+block 0 () {
+  vfnp = i64.const 20480
+  vfnl = i64.const 2
+  vfs = self.resolve vfnp vfnl
+  vinp = i64.const 20496
+  vinl = i64.const 5
+  vin = self.resolve vinp vinl
+  vonp = i64.const 20512
+  vonl = i64.const 6
+  vout = self.resolve vonp vonl
+  vpp = i64.const 20528
+  vpl = i64.const 8
+  vfl = i64.const 1
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
+  vbuf = i64.const 24576
+  vcap = i64.const 128
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vw0 = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
+  br 1(vin, vout, vw0)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf1 = i64.const 24576
+  vone = i64.const 1
+  vn1 = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf1, vone)
+  vz = i64.const 0
+  vdone = i64.le_s vn1 vz
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz3 = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz3
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw5 = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
+  }
+}
+export 0 func "_start" 0
+`,
+        ],
+        src: `{
+  "version": 1,
+  "caps": ["exit", "fs", "stdout"],
+  "workspace": {
+    "dirs": ["tmp"],
+    "files": {
+      "note.txt": "workspace: "
+    }
   },
-
-  '§14 attenuation: two children, two powerboxes (Temen)': {
-    kind: 'module',
+  "nodes": [
+    { "module": 0, "window_log2": 17, "grants": ["exit"] },
+    { "module": 1, "window_log2": 16, "grants": ["fs", "stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
+  ]
+}
+`,
+      },
+    ],
+  },
+  "Capability Attenuation & Isolation": {
+    category: "Capabilities",
+    debug: true,
     editable: true,
-    lang: 'temen',
-    mode: 'io',
-    desc: 'A parent spawns the **same child twice** with **different grant lists** — that is ' +
-      'the whole mechanism of per-child attenuation (DESIGN.md §3c "attenuation needs no new IR"): a ' +
-      'child\'s powerbox is exactly the handles its parent lists at spawn. The parent resolves its own ' +
-      '`instantiator`, `budget`, `stdout` and `child` (its child image, which starts at its `_child` ' +
-      'export) by name, fills the op-17 spawn record (a detached window of its own paid from the budget, ' +
-      'no fuel cap) and a 16-byte grant ' +
-      'record, and spawns child A with `{"stdout" → its stdout}` and child B with an empty list. Each ' +
-      'child `self.resolve`s `"stdout"`: A finds a re-grant of the parent\'s stream and prints through ' +
-      'it; B finds nothing and returns 0. Result 10 (= A·10 + B), stdout "granted" once. Edit the grant ' +
-      'count (`vn1`/`vn0`) to explore; runs on the bytecode engine with in-process confined children.',
-    src: `; Two children, two powerboxes — attenuation is the grant list (#1509).
+    mode: "onramp",
+    desc: "Object-capability security without extra IR or ambient authority: a parent spawns isolated §14 child domains with attenuated powerboxes, pre-mapped SharedRegions, and split BudgetTree ceilings. Each child’s attributed stdout, grants, and source live inside its own DomainCard — and under Debug you can causally rewind time before Instantiator.spawn and watch future children vanish.",
+    programs: [
+      {
+        name: "§14 Attenuation: Two Children, Two Powerboxes",
+        mode: "onramp",
+        bp: null,
+        src: `; Two children, two powerboxes — attenuation is the grant list (#1509).
 memory 20
 data 16384 "instantiator"
 data 16400 "stdout"
@@ -516,25 +350,12 @@ block 2 (vh2: i32) {
   }
 }
 `,
-  },
-
-  detached: {
-    mode: 'onramp',
-    debug: true, // steppable: the debug scheduler services the spawn (#1528), under the on-ramp powerbox
-    bp: 42, // a breakpoint just past the join, where `vj` holds what the detached child returned
-    desc: '§5 detached child + a **pre-mapped SharedRegion**: the parent mints a ' +
-      '64 KiB region, maps it at 65536 in its own window and stores 41 there, then spawns **a copy of itself** ' +
-      '(its child image, which starts at its `_child` export) as a DETACHED child — a fresh 128 KiB window ' +
-      'of its own, nothing of the parent addressable — with ' +
-      'the region pre-mapped at 65536 of the child’s window before it starts. The spawn is an op-17 ' +
-      '**spawn record** the parent lays in its own window: the child’s module, its window size, the ' +
-      '`Budget` that pays for it, the region and where it maps; no pager, grants or args. The child needs no ' +
-      'handle, no `map`, no page-size query: it reads 41 at 65536, stores 82 at 65544, returns 42. After ' +
-      '`join` the parent reads 82 back through its own mapping and returns 1000 × 42 + 82 = **42082**. ' +
-      'The parent finds its `instantiator`, `addrspace`, `budget` (the detached-window allowance) and ' +
-      '`child` (its child image) by name through `self.resolve` — the on-ramp powerbox, one thread, ' +
-      'the bulk data plane between a parent and a child whose memory it cannot otherwise address.',
-    src: `memory 17
+      },
+      {
+        name: "Detached Child over SharedRegion (+ DAP Time Travel)",
+        mode: "onramp",
+        bp: 42,
+        src: `memory 17
 data 20480 "instantiator"
 data 20496 "addrspace"
 data 20512 "budget"
@@ -598,20 +419,398 @@ block 0 (v0: i64) {
   }
 }
 `,
+      },
+      {
+        name: "8 Detached Children on Web Workers",
+        mode: "inst",
+        bp: null,
+        src: `memory 16
+data 16384 "child"
+export 0 func "_child" 1   ; where a copy of this program starts: the host grants its image as "child"
+; the root: (instantiator, budget) -> sum
+func (i32, i32) -> (i64) {
+block 0 (v0: i32, vbud: i32) {
+  vcn = i64.const 16384
+  vcl = i64.const 5
+  vchild = self.resolve vcn vcl         ; this program's child image, by name
+  ; the op-17 spawn record at 17408 (temen_ir::SpawnRec, 64 bytes): size_log2 0 (the declared
+  ; window) | pager none, the child image | budget, region -1 (none). Everything else — grants, args,
+  ; child_off — stays zero.
+  vr0 = i64.const 17408
+  vf0 = i64.const -4294967296           ; size_log2 0, pager u32::MAX
+  i64.store vr0 vf0
+  vr1 = i64.const 17416
+  i32.store vr1 vchild                  ; module: the child image
+  vr1b = i64.const 17420
+  i32.store vr1b vbud                   ; budget
+  vr6 = i64.const 17456
+  vnone = i32.const -1
+  i32.store vr6 vnone                   ; region -1 (none)
+  vi0 = i64.const 0
+  br 1(vi0, v0)
+}
+block 1 (vi: i64, vinst: i32) {
+  vn = i64.const 8
+  vlt = i64.lt_u vi vn
+  br_if vlt 2(vi, vinst) 3(vinst)
+}
+block 2 (vi2: i64, vinst2: i32) {
+  vrp = i64.const 17408
+  vh = call.cap 6 0 (i64) -> (i32) vinst2 (vrp)
+  v4 = i64.const 4
+  vholo = i64.mul vi2 v4
+  v16 = i64.const 16400
+  vhoff = i64.add v16 vholo
+  i32.store vhoff vh
+  vone = i64.const 1
+  vinext = i64.add vi2 vone
+  br 1(vinext, vinst2)
+}
+block 3 (vinst3: i32) {
+  vj0 = i64.const 0
+  vs0 = i64.const 0
+  br 4(vj0, vs0, vinst3)
+}
+block 4 (vj: i64, vs: i64, vinst4: i32) {
+  vn2 = i64.const 8
+  vlt2 = i64.lt_u vj vn2
+  br_if vlt2 5(vj, vs, vinst4) 6(vs)
+}
+block 5 (vj2: i64, vs2: i64, vinst5: i32) {
+  v4b = i64.const 4
+  vjlo = i64.mul vj2 v4b
+  v16b = i64.const 16400
+  vjoff = i64.add v16b vjlo
+  vhh = i32.load vjoff
+  vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst5 (vhh)
+  vsn = i64.add vs2 vr
+  v1b = i64.const 1
+  vjn = i64.add vj2 v1b
+  br 4(vjn, vsn, vinst5)
+}
+block 6 (vs3: i64) {
+  return vs3
+  }
+}
+; a copy: its own window, its own Worker
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 5
+  return v1
+  }
+}
+`,
+      },
+    ],
+  },
+  "Custom JavaScript Powerbox": {
+    category: "Capabilities",
+    kind: "jspb",
+    editable: true,
+    desc: "Everywhere else on this page a guest’s capabilities are implemented Rust-side. Here the page adds its own: the JavaScript below is a set of capabilities — one function per capability the guest imports, joining the run’s powerbox and bound by name when the module is instantiated. The guest logs a line, has the host uppercase a string inside its own window (proving the host can write back, bounds-checked), and reads the host clock. Edit either pane and Run; give the guest an import the JS doesn’t define and the run is refused before a single guest op executes.",
+    src: `; Every capability this guest calls is implemented in JavaScript, bound by name at instantiation.
+memory 16
+data 16384 "hello from the guest\\n"
+data 16448 "the host is javascript\\n"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  ; js.log(ptr, len) -> bytes written
+  v0 = i32.const 0
+  v1 = i64.const 16384
+  v2 = i64.const 21
+  v3 = call.sym "js.log" (i64, i64) -> (i64) v0 (v1, v2)
+  ; js.upper(ptr, len) uppercases those bytes inside the guest's OWN window ...
+  v4 = i32.const 0
+  v5 = i64.const 16448
+  v6 = i64.const 23
+  v7 = call.sym "js.upper" (i64, i64) -> (i64) v4 (v5, v6)
+  ; ... and the guest logs them back, so the host's write is visible from inside
+  v8 = i32.const 0
+  v9 = call.sym "js.log" (i64, i64) -> (i64) v8 (v5, v6)
+  ; js.now() -> the host clock, returned as the guest's result
+  v10 = i32.const 0
+  v11 = call.sym "js.now" () -> (i64) v10 ()
+  return v11
+  }
+}
+`,
+    js: `// The powerbox: one entry per capability the guest imports. A handler gets the call's
+// i64 args (BigInt) and \`mem\`, a bounds-checked view of the guest's window that is live
+// for this call only. Return a number or BigInt (negative = an errno the guest can test).
+({
+  'js.log': (args, mem) => {
+    print(mem.str(args[0], args[1]));   // into this card's output pane
+    return args[1];                     // bytes written
   },
 
-  'Debugger (Temen — breakpoints, step, variables)': {
+  'js.upper': (args, mem) => {
+    const s = mem.str(args[0], args[1]);
+    return mem.write(args[0], s.toUpperCase()) ? 0 : -14;  // -EFAULT if it didn't fit
+  },
+
+  'js.now': () => BigInt(Date.now()),
+})
+`,
+  },
+  "Temen IR & Concurrency": {
+    category: "Capabilities",
+    editable: true,
+    mode: "io",
+    desc: "Hand-written Temen SSA text parsed, verified, and executed inside your browser across real Web Workers and shared linear memory. Pick a preset to explore host I/O capabilities, multi-Worker atomic threads, concurrent streaming output, or §22 guest-JIT CodeGen.",
+    programs: [
+      {
+        name: "Hello World (Host I/O)",
+        mode: "io",
+        src: `memory 16
+data 16384 "hello, world!\\n"
+func (i32) -> (i64) {
+block 0 (v0: i32) {
+  v1 = i64.const 16384
+  v2 = i64.const 14
+  v3 = call.cap 0 1 (i64, i64) -> (i64) v0(v1, v2)
+  return v3
+  }
+}
+`,
+      },
+      {
+        name: "Parallel Threads (8 Web Workers + Atomics)",
+        mode: "plain",
+        src: `memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  br 1(v0)
+}
+block 1 (v1: i64) {
+  v2 = i64.const 8
+  v3 = i64.lt_u v1 v2
+  br_if v3 2(v1) 3()
+}
+block 2 (v4: i64) {
+  v5 = i64.const 500
+  v6 = thread.spawn 1 v5 v5
+  v7 = i64.const 4
+  v8 = i64.mul v4 v7
+  v9 = i64.const 16400
+  v10 = i64.add v9 v8
+  i32.store v10 v6
+  v11 = i64.const 1
+  v12 = i64.add v4 v11
+  br 1(v12)
+}
+block 3 () {
+  v13 = i64.const 0
+  br 4(v13)
+}
+block 4 (v14: i64) {
+  v15 = i64.const 8
+  v16 = i64.lt_u v14 v15
+  br_if v16 5(v14) 6()
+}
+block 5 (v17: i64) {
+  v18 = i64.const 4
+  v19 = i64.mul v17 v18
+  v20 = i64.const 16400
+  v21 = i64.add v20 v19
+  v22 = i32.load v21
+  v23_st, v23 = thread.join v22
+  v24 = i64.const 1
+  v25 = i64.add v17 v24
+  br 4(v25)
+}
+block 6 () {
+  v26 = i64.const 16384
+  v27 = i64.atomic.load v26
+  return v27
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, v0: i64) {
+  br 1(v0)
+}
+block 1 (v1: i64) {
+  v2 = i64.const 0
+  v3 = i64.eq v1 v2
+  br_if v3 3() 2(v1)
+}
+block 2 (v4: i64) {
+  v5 = i64.const 16384
+  v6 = i64.const 1
+  v7 = i64.atomic.rmw.add v5 v6
+  v8 = i64.const -1
+  v9 = i64.add v4 v8
+  br 1(v9)
+}
+block 3 () {
+  v10 = i64.const 0
+  return v10
+  }
+}
+`,
+      },
+      {
+        name: "Concurrent Streaming I/O (8 Workers)",
+        mode: "io",
+        src: `memory 16
+data 16384 "tick\\n"
+func (i32) -> (i64) {
+block 0 (v0: i32) {
+  vh0 = i64.extend_i32_u v0
+  v1 = i64.const 0
+  br 1(v1, vh0)
+}
+block 1 (vi: i64, vhh: i64) {
+  v2 = i64.const 8
+  v3 = i64.lt_u vi v2
+  br_if v3 2(vi, vhh) 3()
+}
+block 2 (vi2: i64, vhh2: i64) {
+  vsp = i64.const 0
+  vt = thread.spawn 1 vsp vhh2
+  v4 = i64.const 4
+  v5 = i64.mul vi2 v4
+  v6 = i64.const 16400
+  v7 = i64.add v6 v5
+  i32.store v7 vt
+  v8 = i64.const 1
+  v9 = i64.add vi2 v8
+  br 1(v9, vhh2)
+}
+block 3 () {
+  v10 = i64.const 0
+  br 4(v10)
+}
+block 4 (vj: i64) {
+  v11 = i64.const 8
+  v12 = i64.lt_u vj v11
+  br_if v12 5(vj) 6()
+}
+block 5 (vj2: i64) {
+  v13 = i64.const 4
+  v14 = i64.mul vj2 v13
+  v15 = i64.const 16400
+  v16 = i64.add v15 v14
+  v17 = i32.load v16
+  v18_st, v18 = thread.join v17
+  v19 = i64.const 1
+  v20 = i64.add vj2 v19
+  br 4(v20)
+}
+block 6 () {
+  v21 = i64.const 16392
+  v22 = i64.atomic.load v21
+  return v22
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vh: i64) {
+  vhandle = i32.wrap_i64 vh
+  vptr = i64.const 16384
+  vlen = i64.const 5
+  vw = call.cap 0 1 (i64, i64) -> (i64) vhandle(vptr, vlen)
+  v1 = i64.const 16392
+  v2 = i64.const 1
+  v3 = i64.atomic.rmw.add v1 v2
+  v4 = i64.const 0
+  return v4
+  }
+}
+`,
+      },
+      {
+        name: "Guest-JIT CodeGen (§22)",
+        mode: "jit",
+        src: `memory 16
+func (i32, i32) -> (i64) {
+block 0 (v0: i32, v1: i32) {
+  vje = i64.extend_i32_u v0
+  vce = i64.extend_i32_u v1
+  vc32 = i64.const 32
+  vchi = i64.shl vce vc32
+  vpacked = i64.or vchi vje
+  vi0 = i64.const 0
+  br 1(vi0, vpacked)
+}
+block 1 (vi: i64, vp: i64) {
+  vn = i64.const 8
+  vlt = i64.lt_u vi vn
+  br_if vlt 2(vi, vp) 3()
+}
+block 2 (vi2: i64, vp2: i64) {
+  vsp = i64.const 0
+  vt = thread.spawn 1 vsp vp2
+  v4 = i64.const 4
+  v5 = i64.mul vi2 v4
+  v6 = i64.const 16400
+  v7 = i64.add v6 v5
+  i32.store v7 vt
+  v8 = i64.const 1
+  v9 = i64.add vi2 v8
+  br 1(v9, vp2)
+}
+block 3 () {
+  vj0 = i64.const 0
+  br 4(vj0)
+}
+block 4 (vj: i64) {
+  vn2 = i64.const 8
+  vlt2 = i64.lt_u vj vn2
+  br_if vlt2 5(vj) 6()
+}
+block 5 (vj2: i64) {
+  v13 = i64.const 4
+  v14 = i64.mul vj2 v13
+  v15 = i64.const 16400
+  v16 = i64.add v15 v14
+  v17 = i32.load v16
+  v18_st, v18 = thread.join v17
+  v19 = i64.const 1
+  v20 = i64.add vj2 v19
+  br 4(v20)
+}
+block 6 () {
+  v21 = i64.const 16392
+  v22 = i64.atomic.load v21
+  return v22
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vp: i64) {
+  vmask = i64.const 4294967295
+  vjit64 = i64.and vp vmask
+  vjit = i32.wrap_i64 vjit64
+  vsh = i64.const 32
+  vcode = i64.shr_u vp vsh
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
+  vslot32 = i32.wrap_i64 vslot
+  va = i32.const 6
+  vb = i32.const 7
+  vr = call.dyn (i32, i32) -> (i32) vslot32 (va, vb)
+  vr64 = i64.extend_i32_u vr
+  vc8 = i64.const 16392
+  vold = i64.atomic.rmw.add vc8 vr64
+  vret = i64.const 0
+  return vret
+  }
+}
+`,
+      },
+    ],
+  },
+  "Time-Travel Debugger Studio": {
+    category: "Time Travel",
     debug: true,
-    bp: 7, // a breakpoint pre-placed on line 8 (0-based 7), the loop body
-    mode: 'plain',
-    desc: 'The §DEBUGGING Debug Adapter Protocol debugger, running on the bytecode engine right here ' +
-      'in the sandbox — no `debug` section needed. The engine auto-derives a line table and names the ' +
-      'SSA values straight from the Temen text, so any program you write here is debuggable. Click the ' +
-      'gutter to set/clear breakpoints (one is pre-placed on line 8), then press Debug: it stops at the ' +
-      'line, highlights it, and shows the in-scope values (i / acc) in the Variables pane. Step and ' +
-      'Continue walk the loop — watch acc accumulate. Run executes it normally (→ 15). Same DAP server ' +
-      'VS Code speaks, driven over the wasm FFI.',
-    src: `; Sum i = n..1 into acc. Click the gutter to set a breakpoint, then press Debug.
+    editable: true,
+    mode: "plain",
+    desc: "Deterministic reverse debugging (DAP) across loops, memory watchpoints, multi-threaded schedules, futex wait/notify handoffs, and first-class §12 fibers — all running client-side on the bytecode engine. Click Debug to stop at the pre-placed breakpoint, inspect variables & threads, step forward or ◀◀ Reverse / scrub turns in the DomainCard Time Travel tab.",
+    programs: [
+      {
+        name: "Breakpoints, Step & Reverse",
+        mode: "plain",
+        bp: 7,
+        src: `; Sum i = n..1 into acc. Click the gutter to set a breakpoint, then press Debug.
 func () -> (i64) {
 block 0 () {
   n = i64.const 5
@@ -630,20 +829,12 @@ block 2 (r: i64) {
   }
 }
 `,
-  },
-
-  'Debugger (Temen — watchpoints / data breakpoints)': {
-    debug: true,
-    bp: 11, // a breakpoint pre-placed on line 12 (0-based 11), the loop body, so a session pauses to arm
-    mode: 'plain',
-    desc: 'The same DAP debugger, showing data breakpoints (watchpoints) on the bytecode engine. ' +
-      'A counter lives at a fixed window address, named `count` by the `debug` section. Press Debug: it ' +
-      'stops at the pre-placed breakpoint (line 12) with `count` in the Variables pane. Click the ● next ' +
-      'to `count` to break when it changes, then Continue — the debugger stops the instant the loop-body ' +
-      'store writes it (stop reason “data breakpoint”), before the write lands. Continue again to watch ' +
-      'it climb 0 → 1 → 2. A promoted SSA value has no address, so its ● is greyed — honestly ' +
-      'unwatchable. This is DEBUGGING.md slice 5 (the engine-side watchpoints) reaching the playground.',
-    src: `; A counter lives at a fixed window address. Set a watch on \`count\` in the
+      },
+      {
+        name: "Watchpoints (Data Breakpoints)",
+        mode: "plain",
+        bp: 11,
+        src: `; A counter lives at a fixed window address. Set a watch on \`count\` in the
 ; Variables pane (click its ● toggle), then Continue: the debugger stops the
 ; instant a store changes it — stop reason "data breakpoint".
 memory 16
@@ -686,23 +877,12 @@ debug.loc 0 2 1 0 21 3
 debug.type 0 base "long" signed 8
 debug.var 0 "count" fixed 16384 "long" 0
 `,
-  },
-
-  'Debugger (Temen — threads)': {
-    debug: true,
-    bp: 19, // a breakpoint pre-placed on line 20 (0-based 19), the worker's atomic increment
-    mode: 'plain',
-    desc: 'The DAP debugger going multithreaded, on the bytecode engine. The root spawns two worker ' +
-      'vCPUs that each atomically bump a shared counter, then joins them. A breakpoint is pre-placed in ' +
-      'the worker (line 20): press Debug and it stops in the first worker. The Variables pane grows a ' +
-      'thread selector — one chip per live vCPU (the one that hit the stop is marked ●). Click another ' +
-      'thread to inspect its stack without resuming; Step/Continue always drive the stopped thread. ' +
-      'Continue again to catch the second worker, then finish (→ 2). Because the schedule is ' +
-      'deterministic, ◀◀ Reverse walks *backward* to the previous worker breakpoint (replay to an ' +
-      'earlier global turn), and a data breakpoint fires in whichever thread touches the range. A ' +
-      'cooperative debug scheduler runs the whole interleaving right here in the sandbox — DEBUGGING.md ' +
-      'Milestone B on the bytecode engine.',
-    src: `; The root spawns two worker vCPUs; each atomically bumps a shared counter,
+      },
+      {
+        name: "Multithreaded Reverse Replay",
+        mode: "plain",
+        bp: 19,
+        src: `; The root spawns two worker vCPUs; each atomically bumps a shared counter,
 ; then the root joins them and returns the total (→ 2). A breakpoint is pre-
 ; placed in the worker — press Debug, then use the thread selector that appears.
 memory 16
@@ -728,19 +908,12 @@ block 0 (sp: i64, inc: i64) {
   }
 }
 `,
-  },
-
-  'Debugger (Temen — wait / notify)': {
-    debug: true,
-    bp: 27, // a breakpoint pre-placed on line 28 (0-based 27), the worker's read *after* the futex wait
-    mode: 'plain',
-    desc: 'A futex handoff, debugged on the multithreaded bytecode engine. The root (producer) stores a ' +
-      'value into mem[8], sets a flag and atomic.notify’s mem[0], then joins; the worker (consumer) ' +
-      'atomic.wait’s on mem[0] until woken, then reads mem[8] (→ 987654). A breakpoint is pre-placed on ' +
-      'the worker’s read (line 28) — press Debug: the worker parks on the wait, the root’s notify wakes ' +
-      'it, and the debugger stops at the read. The thread selector shows both vCPUs; the debug scheduler ' +
-      'drives the whole wait/notify handoff deterministically right here in the sandbox.',
-    src: `; A futex handoff. The root stores 987654 to mem[8], flags + notifies mem[0],
+      },
+      {
+        name: "Futex Wait / Notify",
+        mode: "plain",
+        bp: 27,
+        src: `; A futex handoff. The root stores 987654 to mem[8], flags + notifies mem[0],
 ; and joins. The worker waits on mem[0], then reads mem[8]. A breakpoint sits
 ; on the worker's read (line 28) — it fires once the root's notify wakes it.
 memory 16
@@ -773,20 +946,12 @@ block 0 (sp: i64, arg: i64) {
   }
 }
 `,
-  },
-
-  'Debugger (Temen — fibers / generators)': {
-    debug: true,
-    bp: 18, // a breakpoint pre-placed on line 19 (0-based 18), inside the fiber body
-    mode: 'plain',
-    desc: 'Debugging §12 fibers (cooperative coroutines / generators) on the bytecode engine. The root ' +
-      'cont.new’s a fiber, then cont.resume’s it twice: the fiber runs, suspends a value back, and on ' +
-      'the second resume finishes — the root sums the two (→ 36). A breakpoint sits inside the fiber ' +
-      '(line 19): press Debug and the debugger follows cont.resume *into* the fiber and stops there, its ' +
-      'own frame live. Step walks the fiber; Continue runs the suspend/resume handoff. ◀◀ Reverse ' +
-      'replays across the switches too. The debugger tracks the active continuation as it switches ' +
-      'between the root and the fiber, right here in the sandbox.',
-    src: `; A generator fiber. The root creates it (cont.new) and resumes it twice; the
+      },
+      {
+        name: "First-Class Fibers / Generators",
+        mode: "plain",
+        bp: 18,
+        src: `; A generator fiber. The root creates it (cont.new) and resumes it twice; the
 ; fiber suspends 11 back, then on the next resume returns 25 — the root sums
 ; them (→ 36). The breakpoint on line 19 fires once cont.resume enters the fiber.
 func () -> (i64) {
@@ -813,20 +978,12 @@ block 0 (sp: i64, arg: i64) {
   }
 }
 `,
-  },
-
-  'Debugger (Temen — fibers + threads)': {
-    debug: true,
-    bp: 36, // a breakpoint pre-placed on line 37 (0-based 36), inside the fiber body
-    mode: 'plain',
-    desc: 'Fibers composed with threads on the scheduled bytecode engine. Two worker threads each run a ' +
-      '§12 generator fiber: the worker cont.new’s the fiber, cont.resume’s it twice (it suspends 11, then ' +
-      'returns 25), and atomically adds the 25 into mem[0] — two workers → 50. A breakpoint sits inside ' +
-      'the fiber body (line 37): press Debug and a *worker* vCPU (not the root) stops there, its own ' +
-      'fiber frame live. The thread selector switches between the workers; Continue lets the other ' +
-      'worker’s fiber hit it too, then the run finishes. ◀◀ Reverse replays the whole schedule — ' +
-      'fibers-on-threads included — deterministically. Fibers and threads, composed under one debugger.',
-    src: `; Two worker threads, each running a generator fiber. Each worker cont.new’s a
+      },
+      {
+        name: "Fibers + Threads Combined",
+        mode: "plain",
+        bp: 36,
+        src: `; Two worker threads, each running a generator fiber. Each worker cont.new’s a
 ; fiber, resumes it twice (it suspends 11, then returns 25), and atomically adds
 ; the returned 25 into mem[0]. Two workers → 50. The breakpoint on line 37 fires
 ; once a worker’s cont.resume enters the fiber — a *worker* vCPU, not the root.
@@ -870,69 +1027,210 @@ block 0 (sp2: i64, arg2: i64) {
   }
 }
 `,
+      },
+    ],
   },
-
-  // ---- on-ramp modules: real C/C++ guests, compiled through clang → temen-llvm and run as a
-  //      pre-built .temen via `temen_run_onramp` (no in-browser parse). Built by
-  //      `build-onramp-assets.mjs` at `--host-page 65536` (the wasm page). ------------------------
-  'Forth (a JIT-compiling Forth written in Temen IR)': {
-    kind: 'module',
-    // #1233: the kernel's outer interpreter tiers up onto emitted wasm and defines/dispatches its
-    // words from there (browser-forth-coop-test). Thread words (`spawn`/`join`) reached from that
-    // emitted frame decline the run to the interpreter (logged) — the card's default program uses
-    // them; delete those lines to watch it run on the wasm-JIT tier.
+  "DOOM (1993)": {
+    category: "Time Travel",
+    kind: "session",
+    url: "./assets/doom.temen",
+    file: "./assets/doom1.wad",
+    fileName: "doom1.wad",
+    jit: true,
+    mode: "io",
+    desc: "Unmodified shareware DOOM compiled through the LLVM on-ramp and running at 60 FPS on the wasm-JIT tier. Scrub backward through live gameplay frames, freeze and Export/Import portable canonical v61 `.temen-snap` files (thawable in another tab or native `temen-run --thaw`), or click Inspect in Debugger to drop into the time-travel DAP debugger and ⚡ Resume fast.",
+  },
+  "Mandelbrot Zoom (CPU · wasm-JIT)": {
+    category: "Time Travel",
+    kind: "session",
+    url: "./assets/mandelzoom.temen",
+    jit: true,
+    mode: "io",
+    desc: "Double-precision Mandelbrot zoom rendered on the CPU inside the sandbox. Toggle \"wasm-JIT\" or click \"Prove interp ≡ JIT\" to see a ~24× speedup on emitted wasm with byte-identical frames and live Perf telemetry, plus instant frame scrubbing and portable v61 snapshots.",
+  },
+  "WebGPU Mandelbrot (Capability GPU)": {
+    category: "Time Travel",
+    kind: "session",
+    url: "./assets/gpu_shader.temen",
+    mode: "io",
+    webgpu: true,
+    desc: "crates/temen-run/demos/display/gpu_shader.c — a sandboxed C guest builds a render pipeline from a WGSL fragment shader through the `webgpu` capability, then draws and presents a frame each tick. The Mandelbrot escape-time loop runs on the **GPU** (via the browser’s WebGPU / navigator.gpu), so it stays smooth at 640×480 while zooming into a seahorse valley. Per frame only a short command stream crosses the capability boundary — the same protocol temen serves natively over wgpu — and the guest never holds a GPU pointer. Needs a WebGPU-capable browser (Chrome/Edge, recent Firefox). Click Stop to end.",
+  },
+  "Conway's Life (Heap Snapshots)": {
+    category: "Time Travel",
+    kind: "session",
+    url: "./assets/life.temen",
+    jit: true,
+    mode: "io",
+    desc: "Conway’s Game of Life with its grid on the guest malloc heap — proving full-heap persistence across frames, bounded keyframe-ladder scrubbing, IndexedDB & portable v61 `.temen-snap` Export/Import, and byte-exact Interpreter ≡ wasm-JIT parity.",
+  },
+  "JavaScript (QuickJS)": {
+    category: "Time Travel",
+    kind: "module",
+    warm: true,
     jit: true,
     editable: true,
-    lang: 'forth',
-    url: './assets/forth.temen',
-    mode: 'io',
-    desc: 'crates/temen-run/demos/forth/forth.temt — a sectorforth-class Forth whose **kernel is ' +
-      'hand-written Temen text IR** (no C, no runtime) and whose every colon definition is compiled ' +
-      'to a verified Temen IR unit through the guest-driven **Jit** capability (DESIGN.md §22), ' +
-      'inside the sandbox, in your browser. The data stack is SSA, not memory: a word’s declared ' +
-      'stack effect `( a b -- c )` *is* its function signature, `dup`/`swap`/`over` cost nothing, and ' +
-      '`if`/`begin` are IR blocks whose params carry the live stack. Fibers are words over ' +
-      '`cont.new`/`cont.resume`/`suspend` (`task`/`resume`/`yield`), threads over `thread.spawn` ' +
-      '(`spawn`/`join`), atomics are one-op templates. Each line you type is itself compiled as an ' +
-      'anonymous unit, installed, called, and uninstalled. Edit the Forth on the left and click Run: ' +
-      'it is fed to the kernel as stdin and the output appears below. Tick **wasm-JIT** and the ' +
-      'kernel’s outer loop itself runs on emitted wasm, defining and dispatching the words from ' +
-      'there; a program using the thread words (`spawn`/`join`) declines back to the interpreter ' +
-      '(logged). Issue #1214, #1233.',
-    src: `\ Forth on Temen: every word below is JIT-compiled to a verified IR unit.
+    lang: "js",
+    url: "./assets/qjs_snapshot.temen",
+    mode: "io",
+    desc: "Bellard's unmodified QuickJS 2024-01-13 — a full JavaScript engine (NaN-boxing, a bytecode VM with computed-goto dispatch, BigInt, regex, Unicode) compiled through the LLVM on-ramp. Edit the JS on the left and click Run: it evaluates in a fresh runtime (each Run starts clean), and prints anything you print()/console.log() plus the value of the last expression. Real QuickJS, running client-side in the sandbox — no ambient authority. By default it uses a warm-runtime snapshot: the first Run initializes the QuickJS runtime (~once), and every Run after restores that warm image and evaluates only your code — so a trivial program runs in milliseconds instead of rebuilding the whole engine each time. Tick \"wasm-JIT\" to evaluate on emitted wasm over that same warm image (warm+JIT — near-native eval, init still paid once); \"Prove interp ≡ JIT\" checks the stdout is byte-identical on both tiers.",
+    src: `// Write JavaScript here, then click Run. Each Run is a fresh QuickJS runtime.
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+console.log("fib(0..10):", Array.from({length: 11}, (_, i) => fib(i)).join(" "));
+
+const xs = [5, 3, 8, 1, 9, 2, 7];
+console.log("sorted:", xs.slice().sort((a, b) => a - b).join(","));
+
+console.log("json:", JSON.stringify({ ok: true, nums: [1, 2, 3], nested: { pi: Math.PI } }));
+
+// the completion value of the last expression is printed too:
+"0.1 + 0.2 = " + (0.1 + 0.2);
+`,
+  },
+  "Python (MicroPython)": {
+    category: "Time Travel",
+    kind: "module",
+    warm: true,
+    editable: true,
+    lang: "python",
+    url: "./assets/micropython_snapshot.temen",
+    mode: "io",
+    desc: "MicroPython 1.24.1 — its compiler (lexer, parser, bytecode emitter), VM, object model, GC, and int/float/str/list/dict/comprehensions/closures/exceptions, compiled through the LLVM on-ramp. Edit the Python on the left and click Run: your code is piped to the guest as stdin, compiled and executed, and its output appears below. Real Python, running client-side in the sandbox — byte-identical to a native MicroPython build (crates/temen-run/demos/micropython). It uses a warm-runtime snapshot (pre-warmed on a worker at page load): the interpreter is initialized once, then every Run restores that warm image and executes only your code (each Run starts clean).",
+    src: `# Write Python here, then click Run.
+print('hello, temen!')
+
+# list & dict comprehensions
+print([x * x for x in range(6)])
+d = {'a': 1, 'b': 2, 'c': 3}
+print('sum of values:', sum(d.values()))
+
+# recursion + closures
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+print('fib(0..9):', [fib(i) for i in range(10)])
+
+# floats (guest openlibm)
+print('float:', 3.0 / 2, round(2 ** 0.5, 6))
+
+# exceptions
+try:
+    1 / 0
+except Exception as e:
+    print('caught', repr(e))
+`,
+  },
+  "Lua 5.4": {
+    category: "Time Travel",
+    kind: "module",
+    warm: true,
+    jit: true,
+    editable: true,
+    lang: "lua",
+    url: "./assets/lua_snapshot.temen",
+    mode: "io",
+    desc: "Lua 5.4.7 — its core (lexer, parser, GC, bytecode VM) plus the base/string/table/math/coroutine/io/os libraries, compiled through the LLVM on-ramp. Edit the Lua on the left and click Run: your code is piped to the guest as stdin, evaluated, and its output appears below. Real Lua, running client-side in the sandbox. By default it uses a warm-runtime snapshot (pre-warmed on a worker at page load): the Lua runtime + libraries are initialized once, then every Run restores that warm image and evaluates only your code (each Run starts clean). Tick \"wasm-JIT\" to evaluate on emitted wasm over that same warm image (warm+JIT — near-native eval); \"Prove interp ≡ JIT\" checks the stdout is byte-identical on both tiers.",
+    src: `-- Write Lua here, then click Run.
+print("Hello from " .. _VERSION)
+
+-- recursion
+local function fib(n) return n < 2 and n or fib(n - 1) + fib(n - 2) end
+local out = {}
+for i = 1, 10 do out[i] = fib(i) end
+print("fib(1..10):", table.concat(out, " "))
+
+-- tables + sort
+local t = { 5, 3, 8, 1, 9, 2, 7 }
+table.sort(t)
+print("sorted:", table.concat(t, ", "))
+
+-- string.format + math
+print(string.format("pi ~ %.4f, 255 in hex = 0x%X", math.pi, 255))
+
+-- io.write (stdout via the Stream capability — no trailing newline)
+io.write("counting: ")
+for i = 1, 5 do io.write(i, " ") end
+io.write("\\n")
+
+-- coroutines: a lazy generator
+local function squares(n)
+  return coroutine.wrap(function()
+    for i = 1, n do coroutine.yield(i * i) end
+  end)
+end
+local sq = {}
+for v in squares(6) do sq[#sq + 1] = v end
+print("squares:", table.concat(sq, " "))
+`,
+  },
+  "Tcl 8.6": {
+    category: "Time Travel",
+    kind: "module",
+    warm: true,
+    jit: true,
+    editable: true,
+    lang: "tcl",
+    url: "./assets/tcl_snapshot.temen",
+    mode: "io",
+    desc: "The reference Tcl 8.6.14 interpreter with the full standard library — its bytecode compiler + execution engine, expr, string/list/dict, Henry Spencer regex, libtommath bignums, plus the script-library commands (clock, file, glob, auto_load, package) served from an embedded in-guest VFS. Edit the Tcl on the left and click Run: your script is piped to the guest as stdin, evaluated, and its output appears below. Real Tcl, running client-side in the sandbox. It uses a warm-runtime snapshot (pre-warmed on a worker at page load): Tcl_Init runs once, then every Run restores that warm image and evaluates only your script (each Run starts clean).",
+    src: `# Write Tcl here, then click Run. The full standard library is available.
+proc fib {n} { expr {$n < 2 ? $n : [fib [expr {$n-1}]] + [fib [expr {$n-2}]]} }
+puts "fib(1..10): [lmap i {1 2 3 4 5 6 7 8 9 10} {fib $i}]"
+puts "sorted:     [lsort -integer {5 3 8 1 9 2 7}]"
+
+# clock, file, glob — the script library, from the embedded VFS (no real filesystem):
+puts "clock:      [clock format 1000000000 -gmt 1 -format {%Y-%m-%d %H:%M:%S} ] UTC"
+puts "file:       [file join /a b c]  ext=[file extension archive.tar.gz]"
+puts [format "pi ~ %.4f, 255 = 0x%X, sqrt2 = %.6f" 3.14159265 255 [expr {sqrt(2)}]]
+
+dict set d a 1; dict set d b 2
+puts "dict:       $d"
+puts "regexp:     [regexp -inline {(\\w+)@(\\w+)} user@host]"
+puts [string toupper "tcl on temen"]
+`,
+  },
+  "JIT-Compiling Forth (§22 Guest-JIT)": {
+    category: "Compilers",
+    kind: "module",
+    jit: true,
+    editable: true,
+    lang: "forth",
+    url: "./assets/forth.temen",
+    mode: "io",
+    desc: "crates/temen-run/demos/forth/forth.temt — a sectorforth-class Forth whose **kernel is hand-written Temen text IR** (no C, no runtime) and whose every colon definition is compiled to a verified Temen IR unit through the guest-driven **Jit** capability (DESIGN.md §22), inside the sandbox, in your browser. The data stack is SSA, not memory: a word’s declared stack effect `( a b -- c )` *is* its function signature, `dup`/`swap`/`over` cost nothing, and `if`/`begin` are IR blocks whose params carry the live stack. Fibers are words over `cont.new`/`cont.resume`/`suspend` (`task`/`resume`/`yield`), threads over `thread.spawn` (`spawn`/`join`), atomics are one-op templates. Each line you type is itself compiled as an anonymous unit, installed, called, and uninstalled. Edit the Forth on the left and click Run: it is fed to the kernel as stdin and the output appears below. Tick **wasm-JIT** and the kernel’s outer loop itself runs on emitted wasm, defining and dispatching the words from there; a program using the thread words (`spawn`/`join`) declines back to the interpreter (logged). Issue #1214, #1233.",
+    src: ` Forth on Temen: every word below is JIT-compiled to a verified IR unit.
 : sq ( n -- n ) dup * ;
 : fact ( n -- n ) dup 1 > if dup 1- recurse * else drop 1 then ;
 5 sq . 10 fact . cr
 
-\ loops: begin/until, begin/while/repeat
+ loops: begin/until, begin/while/repeat
 : countdown ( n -- ) begin dup . 1- dup 0= until drop cr ;
 5 countdown
 : sum-to ( n -- s ) 0 swap begin dup 0 > while tuck + swap 1- repeat drop ;
 100 sum-to . cr
 
-\ counted loops: do/loop, i is the index; the accumulator stays on the data stack
+ counted loops: do/loop, i is the index; the accumulator stays on the data stack
 : sumsq ( n -- s ) 0 swap 0 do i i * + loop ;
 5 sumsq . cr
 
-\ memory: variables, strings, the heap
+ memory: variables, strings, the heap
 variable x   42 x !   x @ 1+ x !   x @ . cr
 ." hello, forth" cr
 
-\ fibers: a generator word is a task; resume it from any later line
+ fibers: a generator word is a task; resume it from any later line
 : counter ( x -- y ) begin 1+ dup yield drop again ;
 ' counter task
 dup 0 resume . . cr
 dup 10 resume . . cr
 drop
 
-\ threads: run a word on another vCPU, join its result; atomics on a shared cell
+ threads: run a word on another vCPU, join its result; atomics on a shared cell
 : work ( x -- y ) 1000 * ;
 ' work 7 spawn join . cr
 variable hits
 : bump ( n -- y ) begin dup 0 > while 1 hits atomic+! drop 1- repeat ;
 ' bump 100 spawn ' bump 100 spawn join swap join + . hits @ . cr
 
-\ capstone: a whole program — the sieve of Eratosthenes counts primes below N
+ capstone: a whole program — the sieve of Eratosthenes counts primes below N
 variable arr   variable lim
 : primes ( n -- c )
   lim !  here arr !  lim @ allot  0
@@ -946,133 +1244,199 @@ variable arr   variable lim
 10 primes . 100 primes . 1000 primes . cr
 `,
   },
-  'hello (C → Temen)': {
-    kind: 'module',
-    jit: true, // _start is wasm-JIT-emittable (proven byte-identical by browser-jit-module-test)
-    url: './assets/hello_c.temen',
-    mode: 'io',
-    desc: 'crates/temen-run/demos/hello.c — a C program compiled with stock clang, translated by the ' +
-      'LLVM on-ramp, and run through the powerbox: it write(1, …)s a greeting and exits. The output ' +
-      'below is the guest’s real stdout. Toggle "wasm-JIT" to run the whole program (_start) on ' +
-      'emitted wasm instead of the interpreter — "Prove interp ≡ JIT" checks the stdout matches.',
-  },
-  'gradient (C → framebuffer)': {
-    kind: 'module',
-    url: './assets/gradient.temen',
-    mode: 'io',
-    desc: 'crates/temen-run/demos/display/gradient.c — a C guest renders a 128×128 RGBA image and ' +
-      'presents one frame through the `display` capability (resolved by name, like Lua’s io / ' +
-      'SQLite’s VFS). The host reads the frame out of guest memory and blits it to the canvas on the ' +
-      'right. This is the framebuffer output path the graphical demos (Doom) ride.',
-  },
-  'bounce (interactive — arrow keys)': {
-    kind: 'session',
-    jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
-    url: './assets/bounce.temen',
-    jit: true, // tick() emits after cap-call outlining — toggle "wasm-JIT" to run it near-natively
-    mode: 'io',
-    desc: 'crates/temen-run/demos/display/bounce.c — a C guest whose exported tick() runs one frame. ' +
-      'Click Run, then steer the box with the arrow keys: the page calls tick() once per animation ' +
-      'frame (the reactor run model), feeding key events in through the `keyboard` capability and ' +
-      'blitting the frame it presents through `display`. State persists between frames. This is the ' +
-      'interactive per-frame loop + input path Doom rides. Toggle "wasm-JIT" to run the whole tick() ' +
-      'on emitted wasm instead of the interpreter. Click Stop to end the loop.',
-  },
-  'life (Conway — heap persistence)': {
-    kind: 'session',
-    jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
-    url: './assets/life.temen',
-    jit: true, // tick() emits after cap-call outlining — toggle "wasm-JIT" to run it near-natively
-    mode: 'io',
-    desc: 'crates/temen-run/demos/display/life.c — Conway’s Game of Life. Its cell grid lives in the ' +
-      'malloc heap (which the on-ramp grows above the mapped window — exactly where Doom’s allocator ' +
-      'will sit). Each tick computes the next generation from the current one, so the glider only ' +
-      'advances if the reactor persists the guest’s whole memory (heap included) between frames. ' +
-      'Click Run to watch it evolve; Stop to end. Toggle "wasm-JIT" to run the whole tick() on ' +
-      'emitted wasm instead of the interpreter. This is the heap-persistence proof Doom needs.',
-  },
-  'Mandelbrot zoom (interactive — arrow keys)': {
-    kind: 'session',
-    jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
-    url: './assets/mandelzoom.temen',
-    jit: true, // f64 tick() emits after cap-call outlining — toggle "wasm-JIT" for a ~24× speedup
-    mode: 'io',
-    desc: 'crates/temen-run/demos/display/mandelzoom.c — a C guest whose exported tick() computes a ' +
-      'full double-precision Mandelbrot for the current view (in the sandbox, on the CPU — no GPU) ' +
-      'and presents the RGBA frame through the `display` capability. Click Run: it auto-zooms toward ' +
-      'a seahorse valley with a cycling rainbow palette; steer the zoom target with the arrow keys. ' +
-      'Every frame is a fresh ~43k-pixel escape-time render; on the wasm interpreter that runs at a ' +
-      'few FPS, so toggle "wasm-JIT" to run the whole tick() on emitted wasm — the f64 escape loop ' +
-      'then runs near-natively (~24× faster here) and the frame rate jumps (shown live). The compute ' +
-      'is all guest code; only the finished frame crosses the capability boundary. Click Stop to end.',
-  },
-  'GPU: Mandelbrot zoom (WebGPU shader)': {
-    kind: 'session',
-    url: './assets/gpu_shader.temen',
-    mode: 'io',
-    webgpu: true,
-    desc: 'crates/temen-run/demos/display/gpu_shader.c — a sandboxed C guest builds a render pipeline ' +
-      'from a WGSL fragment shader through the `webgpu` capability, then draws and presents a frame each ' +
-      'tick. The Mandelbrot escape-time loop runs on the **GPU** (via the browser’s WebGPU / navigator.gpu), ' +
-      'so it stays smooth at 640×480 while zooming into a seahorse valley. Per frame only a short command ' +
-      'stream crosses the capability boundary — the same protocol temen serves natively over wgpu — and ' +
-      'the guest never holds a GPU pointer. ' +
-      'Needs a WebGPU-capable browser (Chrome/Edge, recent Firefox). Click Stop to end.',
-  },
-  'DOOM (1993 — arrow keys, Ctrl fires)': {
-    kind: 'session',
-    url: './assets/doom.temen',
-    file: './assets/doom1.wad', // served to the guest through the `fs` capability as `fileName`
-    fileName: 'doom1.wad',
-    jit: true, // the whole tick() is wasm-JIT-emittable — the "wasm-JIT" toggle runs it near-natively
-    mode: 'io',
-    desc: 'Shareware DOOM (via doomgeneric), compiled from id Software’s C through the LLVM on-ramp ' +
-      'and run in the sandbox. Click Run: _start reads the IWAD through the `fs` capability and boots ' +
-      'Doom’s whole engine, then the page calls the guest’s tick() once per animation frame (the ' +
-      'reactor loop), blitting each 320×200 frame it presents through `display`. Arrow keys move, ' +
-      'Ctrl fires, Space uses doors/switches, Esc/Enter drive the menus. The zone heap persists in ' +
-      'the guest window between frames (slice 3a). Boot takes a few seconds on the wasm interpreter — ' +
-      'the renderer is byte-exact to a native build (the §18 differential). Toggle "wasm-JIT" to run ' +
-      'the whole tick() on emitted wasm (near-native) instead of the interpreter — it multiplies the ' +
-      'frame rate (shown live). Click Stop to end.',
-  },
-  'Uxn (Varvara — arrow keys, letters cycle the palette)': {
-    kind: 'session',
-    url: './assets/uxn.temen',
-    file: './assets/uxn_demo.rom',
-    fileName: 'boot.rom',
-    pickFile: 'ROM', // a file picker / drop target: run your own .rom in place of the demo (served as boot.rom)
-    mouse: true, // pointer + wheel events over the canvas feed the `mouse` capability (the Varvara Mouse device)
-    jit: true, // tick() (the whole Uxn interpreter + compositor) emits — toggle "wasm-JIT" to run it near-natively
-    mode: 'io',
-    desc: 'crates/temen-run/demos/uxn — the Uxn virtual machine (an 8-bit stack machine, 32 opcodes × ' +
-      'three mode bits) with its Varvara devices (System, Console, Screen, Controller, Datetime), written ' +
-      'in C from the spec and compiled through the LLVM on-ramp as a reactor guest. Click Run: _start reads ' +
-      'the demo ROM (demo.tal, assembled by the in-tree uxnasm) through the `fs` capability and runs its ' +
-      'reset vector; then each animation frame the page calls tick(), which drains the `keyboard` ' +
-      'capability into the Controller device, fires the Screen vector, and presents the two composed 2-bit ' +
-      'layers as RGBA through `display`; pointer events over the canvas feed the Varvara Mouse device through ' +
-      'the `mouse` capability. Arrow keys steer the player, or click to put it under the pointer; any letter ' +
-      'key or a wheel notch cycles the palette; Space resets the swarm. Pick or drop a `.rom` of your own to ' +
-      'run it instead of the demo (it is served to the guest as boot.rom). A frame-hash differential pins the ' +
-      'guest byte-exact to a native build of the same C. Click Stop to end.',
-  },
-  'Uxntal (write & run — assembled in the sandbox)': {
-    kind: 'session',
+  "C Studio (chibicc → Temen)": {
+    category: "Compilers",
+    kind: "chibicc",
+    debug: true,
+    jit: true,
     editable: true,
-    lang: 'tal',
-    url: './assets/uxn.temen',
-    fileName: 'boot.tal', // the editor text is served to the guest under this name; it assembles it at _start
+    lang: "c",
+    url: "./assets/chibicc.temen",
+    mode: "io",
+    desc: "A full in-browser C compiler (`chibicc.temen`) running client-side inside the sandbox: edit C (including multi-file `//// file:` projects and multi-domain `//// child:` spawns), compile to verified Temen IR on the wasm-JIT tier, link against prebuilt libc + dlmalloc, run, or tick `-g` and time-travel debug C lines and local variables directly in your browser.",
+    programs: [
+      {
+        name: "C Compiler & Libc (printf, math, multi-file)",
+        gOn: false,
+        bp: null,
+        src: `// Write C here, then click Run. printf output shows in the pane on the
+// right; the emitted Temen IR appears below it, and main()'s return is the result.
+#include <stdio.h>
+
+int main(void) {
+  printf("Hello from C — compiled to Temen IR in your browser!\\n\\n");
+
+  // A little numerical integration: estimate pi via the Leibniz series.
+  double pi = 0.0;
+  for (int k = 0; k < 20000; k++)
+    pi += (k % 2 ? -4.0 : 4.0) / (2 * k + 1);
+
+  printf("  pi  ~ %.6f   (%%e: %e)\\n", pi, pi);
+  printf("  e   ~ %.10g\\n", 2.718281828459045);
+  printf("  1/7 = %.4f,  2^0.5 rounds to %.3g\\n", 1.0 / 7.0, 1.41421356);
+  return 0;
+}
+`,
+      },
+      {
+        name: "§14 Attenuation from C (<temen/spawn.h>)",
+        gOn: false,
+        bp: null,
+        src: `// Two children, two powerboxes — attenuation is the grant list (#1509).
+#include <stdio.h>
+#include <temen.h>
+#include <temen/spawn.h>
+
+static long scratch[16];     /* the spawn record + one grant record (8-byte aligned) */
+
+int main(void) {
+  int out = (int)__vm_resolve("stdout", 6);    /* this program's own stdout handle */
+  long worker = __vm_resolve("worker", 6);     /* worker.c below, granted by the page */
+  /* size 0: each child's window is its module's declared memory, paid from the "budget" grant. */
+  vm_grant g[1];
+  g[0].name = "stdout";
+  g[0].handle = out;
+  long st;                                              /* how a child ended: 0 = it returned */
+  long a = vm_spawn(worker, 0, g, 1, 0, 0, scratch);    /* A: stdout re-granted */
+  long ra = vm_join(a, &st);
+  long b = vm_spawn(worker, 0, g, 0, 0, 0, scratch);    /* B: empty grant list */
+  long rb = vm_join(b, &st);
+  printf("child A (granted stdout) returned %ld\\n", ra);
+  printf("child B (no grants)      returned %ld\\n", rb);
+  return (int)(ra * 10 + rb);
+}
+
+//// child: worker.c
+// The child: a program of its own, in a window of its own (its own data image, none of the parent's
+// memory). Its powerbox is what the parent listed: it resolves "stdout", a re-grant or nothing.
+#include <temen.h>
+
+long __vm_write(int h, void *buf, long len);
+
+int main(void) {
+  long h = __vm_resolve("stdout", 6);
+  if (h < 0) return 0;
+  __vm_write((int)h, "granted\\n", 8);    /* through the re-grant */
+  return 1;
+}
+`,
+      },
+      {
+        name: "Detached Child over SharedRegion (C)",
+        gOn: false,
+        bp: null,
+        src: `// A detached child that shares memory with its parent: a pre-mapped SharedRegion.
+//
+// The parent mints a SharedRegion, maps it into its own window, fills it with numbers, and spawns
+// square.c (below, a program of its own) as a DETACHED child: a fresh window of its own, with nothing
+// of the parent's memory addressable — except the region, which the runtime pre-maps into the child's
+// window at CHILD_OFF before it starts. The child squares the numbers in place; after join the parent
+// reads the results back through its own mapping. No copying, nothing for the child to resolve or map:
+// the shared pages are just memory at a fixed offset.
+#include <stdio.h>
+#include <temen.h>
+
+#define N 8
+#define REGION_LEN 65536  // one 64 KiB region (the map granule)
+#define CHILD_OFF 1048576 // where square.c sees it: 1 MiB into its window, clear of its data and stack
+
+int main(void) {
+  int inst = (int)__vm_resolve("instantiator", 12); // spawn authority
+  int budget = (int)__vm_resolve("budget", 6);       // the detached-window allowance
+  int square = (int)__vm_resolve("square", 6);       // square.c, granted by the page
+  // The allowance is one window's worth of detached memory: this program's own size.
+  long win = __vm_budget_read(budget, 1); // field 1 = memory, in bytes
+  int region = (int)__vm_region_create(REGION_LEN);
+  long *p = (long *)(win - REGION_LEN); // the parent's view: its top 64 KiB, above all its data
+  __vm_region_map(region, (long)p, 0, REGION_LEN, 3);
+  for (int i = 0; i < N; i++) p[i] = i + 1;
+  // The spawn record: square.c, run from its own start in its declared window (size 0), paid from
+  // budget, with the region at CHILD_OFF. Every field VM_SPAWN_REC_INIT leaves is none.
+  struct vm_spawn_rec rec = VM_SPAWN_REC_INIT;
+  rec.module = square;
+  rec.budget = budget;
+  rec.region = region;
+  rec.child_off = CHILD_OFF;
+  long h = __vm_instantiate_rec(inst, (long)&rec);
+  if (h < 0) {
+    printf("spawn refused: %ld\\n", h);
+    return 1;
+  }
+  long st; // how the child ended: 0 if it returned, else its trap's code
+  long r = __vm_instantiate_join(inst, h, &st);
+  if (st != 0) {
+    printf("child trapped: %ld\\n", st);
+    return 1;
+  }
+  printf("child returned %ld; the region now holds:", r);
+  for (int i = 0; i < N; i++) printf(" %ld", p[i]);
+  printf("\\n");
+  return 0;
+}
+
+//// child: square.c
+// The child: squares the numbers its parent left in the region, which the runtime mapped at CHILD_OFF
+// before it started. It holds no handle and calls no capability: the shared pages are just memory.
+#define N 8
+#define CHILD_OFF 1048576
+
+int main(void) {
+  long *p = (long *)CHILD_OFF;
+  for (int i = 0; i < N; i++) p[i] = p[i] * p[i];
+  return N;
+}
+`,
+      },
+      {
+        name: "Source-Level C Time-Travel Debugging (-g)",
+        gOn: true,
+        bp: 8,
+        src: `// Debug a C program with printf — the debugger runs it under the I/O powerbox,
+// so its output streams into the pane and reverse rewinds it. A breakpoint is
+// pre-placed on "acc += i;": press Debug, step, watch i/acc, then Continue.
+#include <stdio.h>
+
+int main(void) {
+  int acc = 0;
+  for (int i = 3; i > 0; i--) {
+    acc += i;
+    printf("i=%d, acc=%d\\n", i, acc);
+  }
+  printf("sum = %d\\n", acc);
+  return 0;
+}
+`,
+      },
+    ],
+  },
+  "Nim Studio (Nimony)": {
+    category: "Compilers",
+    kind: "nimc",
+    parallel: true,
+    editable: true,
+    lang: "nim",
+    mode: "io",
+    url: "./assets/nimony.blob.gz",
+    programs: NIM_PROGRAMS,
+    desc: "**Compile a whole Nim program in your browser, with nimony's own driver** (#958, #763). Pick a program, or write your own, and click Run: `nimony t -r --novalidate --isMain prog.nim` builds it the way it does on a host, then runs it. nimony plans the build and nifmake runs every step through `/bin/sh`: `nifler2` parses each module, `nimsem` checks it (and builds and runs a program of its own for a macro, or for anything evaluated at compile time), `shoggoth` lowers it, and `temen-link` links the whole program into one Temen module. Every tool is a verified Temen module that **nimony built from its own source, with no C compiler**; they fork, exec and wait on each other in one sandboxed process tree over an in-memory filesystem. The tree runs on the interpreter, while the processes that only compute (the parser, the lowering, and your program unless it starts threads) run on emitted wasm, suspended by JSPI where one waits on a pipe. Your program can start threads and processes of its own: all of them run on this card's one Worker, taking turns. Most of the standard library comes prebuilt (`strutils`, `tables`, `json`, `macros`, `osproc`, `rawthreads`, …), so a build compiles only your own modules. The output below is your program's real stdout. (The toolchain ships as one gzipped asset and inflates in-browser.)",
+  },
+  "Uxntal Studio (Uxn / Varvara)": {
+    category: "Compilers",
+    kind: "session",
+    editable: true,
+    lang: "tal",
+    url: "./assets/uxn.temen",
+    fileName: "boot.tal",
+    pickFile: "ROM",
+    pickFileName: "boot.rom",
     mouse: true,
     jit: true,
-    mode: 'io',
-    desc: 'Write Uxntal (the Uxn assembly language) on the left and click Run: the same uxn.temen guest as ' +
-      'the Uxn card receives your source as boot.tal through the `fs` capability, assembles it **inside the ' +
-      'sandbox** with the in-tree uxnasm (compiled into the guest), and runs the ROM — the Screen vector per ' +
-      'frame, the Controller and Mouse devices fed from the keyboard and the canvas. An assembly error ' +
-      'appears in the stdout pane with its line. The starter is a paint program: drag with the left button ' +
-      'to draw, 1–3 pick a color, Space clears. Console/write output shows up in stdout too.',
-    src: `( paint.tal — draw with the mouse. Keys 1-3 pick a color, Space clears. )
+    mode: "io",
+    desc: "Write and edit Uxntal assembly right in the browser — assembled inside the sandbox by the in-tree `uxnasm` compiled into `uxn.temen`, then executed on the Varvara VM (Screen, Controller, Mouse, Console) with 60 FPS wasm-JIT, frame scrubbing, and v61 snapshots. Switch between `paint.tal` and `demo.tal`, or drop your own `.rom` onto the canvas.",
+    programs: [
+      {
+        name: "Paint (paint.tal — mouse drawing)",
+        src: `( paint.tal — draw with the mouse. Keys 1-3 pick a color, Space clears. )
 
 |00 @System &vector $2 &expansion $2 &wst $1 &rst $1 &metadata $2 &r $2 &g $2 &b $2 &debug $1 &state $1
 |20 @Screen &vector $2 &width $2 &height $2 &auto $1 &pad $1 &x $2 &y $2 &addr $2 &pixel $1 &sprite $1
@@ -1135,841 +1499,295 @@ JMP2r
 @brush ( 1bpp, a round dot )
   3c7e ffff ffff 7e3c
 `,
-  },
-  'Lua (5.4.7 — write & run)': {
-    kind: 'module',
-    warm: true, // issue #805: the two-phase `lua_snapshot` driver (warmup + eval_run) — init the Lua
-    // runtime + editor libs once, snapshot, then restore-and-eval per Run. Runs on the snapshot worker
-    // (pre-warmed off the main thread), so the first Run is instant like the QuickJS card.
-    jit: true, // eval_run is also wasm-JIT-emittable; ticking "wasm-JIT" runs warm+JIT (near-native eval
-    // over the restored snapshot), falling back to warm-interp if the eval declines.
-    editable: true,
-    lang: 'lua',
-    url: './assets/lua_snapshot.temen',
-    mode: 'io',
-    desc: 'Lua 5.4.7 — its core (lexer, parser, GC, bytecode VM) plus the base/string/table/math/' +
-      'coroutine/io/os libraries, compiled through the LLVM on-ramp. Edit the Lua on the left and ' +
-      'click Run: your code is piped to the guest as stdin, evaluated, and its output appears below. ' +
-      'Real Lua, running client-side in the sandbox. By default it uses a warm-runtime snapshot ' +
-      '(pre-warmed on a worker at page load): the Lua runtime + libraries are initialized once, then ' +
-      'every Run restores that warm image and evaluates only your code (each Run starts clean). Tick ' +
-      '"wasm-JIT" to evaluate on emitted wasm over that same warm image (warm+JIT — near-native eval); ' +
-      '"Prove interp ≡ JIT" checks the stdout is byte-identical on both tiers.',
-    src: `-- Write Lua here, then click Run.
-print("Hello from " .. _VERSION)
+      },
+      {
+        name: "Bouncing Swarm (demo.tal — arrows & palette)",
+        src: `( demo.tal — the playground's Uxn demo ROM.
+  A 256x192 screen: a striped background, "UXN ON TEMEN" set in a tiny 1bpp font, a swarm of 2bpp
+  sprites bouncing off the walls on the foreground layer, and a player sprite you steer with the arrow
+  keys, or click to put it under the pointer. Any letter key or a wheel notch cycles the palette;
+  Space resets the swarm.
+  Build: uxnasm demo.tal demo.rom )
 
--- recursion
-local function fib(n) return n < 2 and n or fib(n - 1) + fib(n - 2) end
-local out = {}
-for i = 1, 10 do out[i] = fib(i) end
-print("fib(1..10):", table.concat(out, " "))
+( devices )
+|00 @System &vector $2 &expansion $2 &wst $1 &rst $1 &metadata $2 &r $2 &g $2 &b $2 &debug $1 &state $1
+|20 @Screen &vector $2 &width $2 &height $2 &auto $1 &pad $1 &x $2 &y $2 &addr $2 &pixel $1 &sprite $1
+|80 @Controller &vector $2 &button $1 &key $1
+|90 @Mouse &vector $2 &x $2 &y $2 &state $1 &pad $3 &scrollx $2 &scrolly $2
 
--- tables + sort
-local t = { 5, 3, 8, 1, 9, 2, 7 }
-table.sort(t)
-print("sorted:", table.concat(t, ", "))
+( zero page )
+|0000
+@px $2 @py $2 ( the player )
+@theme $1
+@balls $30 ( 8 balls x { x* y* dx dy } )
 
--- string.format + math
-print(string.format("pi ~ %.4f, 255 in hex = 0x%X", math.pi, 255))
+|0100 @on-reset ( -> )
+  #0100 .Screen/width DEO2
+  #00c0 .Screen/height DEO2
+  #00 .theme STZ
+  set-palette
+  draw-background
+  draw-title
+  #0078 .px STZ2
+  #0058 .py STZ2
+  reset-balls
+  ;on-frame .Screen/vector DEO2
+  ;on-key .Controller/vector DEO2
+  ;on-mouse .Mouse/vector DEO2
+BRK
 
--- io.write (stdout via the Stream capability — no trailing newline)
-io.write("counting: ")
-for i = 1, 5 do io.write(i, " ") end
-io.write("\\n")
+@on-frame ( -> )
+  ( erase: the foreground with color 0 is transparent )
+  #40 draw-balls
+  #40 draw-player
+  ( the held arrows move the player )
+  .Controller/button DEI
+  DUP #10 AND #00 EQU ?{ .py LDZ2 #0001 SUB2 .py STZ2 }
+  DUP #20 AND #00 EQU ?{ .py LDZ2 INC2 .py STZ2 }
+  DUP #40 AND #00 EQU ?{ .px LDZ2 #0001 SUB2 .px STZ2 }
+  #80 AND #00 EQU ?{ .px LDZ2 INC2 .px STZ2 }
+  .px LDZ2 #00f8 clamp .px STZ2
+  .py LDZ2 #00b8 clamp .py STZ2
+  step-balls
+  ( redraw )
+  #c7 draw-balls
+  #c7 draw-player
+BRK
 
--- coroutines: a lazy generator
-local function squares(n)
-  return coroutine.wrap(function()
-    for i = 1, n do coroutine.yield(i * i) end
-  end)
-end
-local sq = {}
-for v in squares(6) do sq[#sq + 1] = v end
-print("squares:", table.concat(sq, " "))
+@on-key ( -> )
+  .Controller/key DEI
+  DUP #20 EQU #00 EQU ?{ reset-balls }
+  DUP #61 LTH ?{ .theme LDZ INC .theme STZ set-palette }
+  POP
+BRK
+
+@on-mouse ( -> )
+  ( a left click moves the player under the pointer: erase it first, the frame redraws it )
+  .Mouse/state DEI #01 AND #00 EQU ?{
+    #40 draw-player
+    .Mouse/x DEI2 #0004 SUB2 #00f8 clamp .px STZ2
+    .Mouse/y DEI2 #0004 SUB2 #00b8 clamp .py STZ2 }
+  ( a wheel notch cycles the palette )
+  .Mouse/scrolly DEI2 #0000 EQU2 ?{ .theme LDZ INC .theme STZ set-palette }
+BRK
+
+( --- palette ----------------------------------------------------------------------------------- )
+
+@set-palette ( -- )
+  .theme LDZ #03 AND #06 MUL #00 SWP ;palettes ADD2 ( addr* )
+  DUP2 LDA2 .System/r DEO2
+  INC2 INC2 DUP2 LDA2 .System/g DEO2
+  INC2 INC2 LDA2 .System/b DEO2
+JMP2r
+
+( --- background: 16px bands of colors 1 and 2, painted top-down with the fill op -------------- )
+
+@draw-background ( -- )
+  #0000 .Screen/x DEO2
+  #00
+  &loop ( i )
+    DUP #10 MUL #00 SWP .Screen/y DEO2
+    DUP #01 AND INC #80 ORA .Screen/pixel DEO
+    INC DUP #0c NEQ ?&loop
+  POP
+JMP2r
+
+( --- title: glyph indices from the table, 8px apart via auto-x ------------------------------- )
+
+@draw-title ( -- )
+  #0050 .Screen/x DEO2
+  #0008 .Screen/y DEO2
+  #01 .Screen/auto DEO
+  ;title
+  &loop ( addr* )
+    LDAk ( addr* g )
+    DUP #ff EQU ?&done
+    #00 SWP #30 SFT2 ;font ADD2 .Screen/addr DEO2
+    #03 .Screen/sprite DEO
+    INC2 !&loop
+  &done POP POP2
+  #00 .Screen/auto DEO
+JMP2r
+
+( --- the swarm ------------------------------------------------------------------------------- )
+
+@reset-balls ( -- )
+  #40 draw-balls
+  ;ball-init ;balls #30
+  &loop ( src* dst* n )
+    STH
+    OVR2 LDA ROT ROT STAk ROT POP
+    INC2 SWP2 INC2 SWP2
+    STHr #01 SUB DUP ?&loop
+  POP POP2 POP2
+JMP2r
+
+@draw-balls ( color -- )
+  ;ball-sprite .Screen/addr DEO2
+  ;balls #08
+  &loop ( color addr* n )
+    STH
+    DUP2 LDA2 .Screen/x DEO2
+    DUP2 INC2 INC2 LDA2 .Screen/y DEO2
+    ROT DUP .Screen/sprite DEO ROT ROT
+    #0006 ADD2
+    STHr #01 SUB DUP ?&loop
+  POP POP2 POP
+JMP2r
+
+@step-balls ( -- )
+  ;balls #08
+  &loop ( addr* n )
+    STH
+    DUP2 #00f8 bounce-axis
+    DUP2 INC2 INC2 #00b8 bounce-axis
+    #0006 ADD2
+    STHr #01 SUB DUP ?&loop
+  POP POP2
+JMP2r
+
+( advance one coordinate by its delta (4 bytes further on); past the limit, flip the delta instead )
+@bounce-axis ( paddr* limit* -- )
+  STH2
+  DUP2 LDA2
+  OVR2 #0004 ADD2 LDA sext ADD2 ( paddr* p'* )
+  DUP2 STH2r GTH2 ?{ SWP2 STA2 JMP2r }
+  POP2 #0004 ADD2 ( daddr* )
+  DUP2 LDA #00 SWP SUB ( daddr* -d )
+  ROT ROT STA
+JMP2r
+
+( --- helpers ---------------------------------------------------------------------------------- )
+
+@draw-player ( color -- )
+  ;player-sprite .Screen/addr DEO2
+  .px LDZ2 .Screen/x DEO2
+  .py LDZ2 .Screen/y DEO2
+  .Screen/sprite DEO
+JMP2r
+
+@clamp ( v* max* -- v'* ) ( a wrapped-negative v clamps to 0 )
+  OVR2 #8000 GTH2 ?{
+    OVR2 OVR2 GTH2 ?{ POP2 JMP2r }
+    NIP2 JMP2r }
+  POP2 POP2 #0000
+JMP2r
+
+@sext ( b -- s* )
+  DUP #80 AND #00 EQU ?{ #ff SWP JMP2r }
+  #00 SWP
+JMP2r
+
+( --- data ------------------------------------------------------------------------------------- )
+
+@palettes ( r* g* b* per theme )
+  123f 134f 246f
+  2eff 16af 123e
+  0f8f 0c4f 1e2f
+  fff0 f0f0 ff00
+
+@ball-init ( x* y* dx dy )
+  0010 0020 01 01
+  0030 0050 ff 02
+  0050 0030 02 ff
+  0070 0070 01 ff
+  0090 0040 ff ff
+  00b0 0060 02 01
+  00d0 0038 01 02
+  00e8 0080 ff 01
+
+@ball-sprite ( 2bpp: a white ring around a colored core )
+  3c7e ffff ffff 7e3c
+  0018 3c3c 3c18 0000
+
+@player-sprite ( 2bpp: a white outline around a dark core )
+  183c 6699 8181 66c3
+  0000 1866 7e18 0000
+
+@title ( glyph indices, ff-terminated: UXN ON TEMEN )
+  00 01 02 07 03 02 07 04 05 06 05 02 ff
+
+@font ( 1bpp glyphs: U X N O T E M space )
+  6666 6666 6666 3c00
+  6666 3c18 3c66 6600
+  6676 7e7e 6e66 6600
+  3c66 6666 6666 3c00
+  7e18 1818 1818 1800
+  7e60 607c 6060 7e00
+  667e 7e6a 6262 6200
+  0000 0000 0000 0000
 `,
+      },
+    ],
   },
-  'C compiler (chibicc → Temen — compile & run)': {
-    kind: 'chibicc',
-    debug: true, // source-level C debugging: tick "debug info (-g)", then Debug (see the debugger below)
-    jit: true, // chibicc's _start emits to wasm (333 funcs; cap-call/float helpers bounce cross-tier) —
-    //          toggle "wasm-JIT" to run the compile several× faster (byte-identical IR, gated by
-    //          coop_tierup_driver.rs's `coop_open_fs_compiles_c_with_chibicc_as_a_root_leaf`)
-    editable: true,
-    lang: 'c',
-    url: './assets/chibicc.temen',
-    mode: 'io',
-    desc: 'A real C compiler — chibicc, itself compiled through the LLVM on-ramp — running client-side ' +
-      'in the sandbox. Edit the C on the left and click Run: the page runs chibicc.temen over your source ' +
-      '(seeded on an fs capability at /in.c), which emits Temen IR; the page then temen_parse-es that IR into ' +
-      'a module and runs it. Your program’s output (what printf writes) appears in the pane, with the ' +
-      'emitted Temen IR below it, and main()’s return value as the result. A libc ships as headers ' +
-      '(seeded under /include) — #include <stdio.h>/<string.h>/<stdlib.h>/<ctype.h>/<math.h>/<assert.h>/' +
-      '<limits.h>/<stddef.h>/<errno.h> as guest C over the powerbox’s ambient write, including %f/%e/%g float ' +
-      'formatting (correctly rounded to the requested precision — not a bignum shortest-round-trip, so a few ' +
-      'exact-tie roundings can differ from glibc). Split the editor into a multi-file project with `//// file: name` ' +
-      'marker lines — the code above the first marker is /in.c, and it can #include "name" the sibling files ' +
-      '(headers or extra .c, unity-build style). A `//// child: name.c` line starts a separate program ' +
-      'instead: the page compiles it on its own and grants it to yours as `name`, a module it can spawn as ' +
-      'a §14 child (the §14 C cards below do). Compile a program and run it, entirely in the browser, on the Temen.',
-    src: `// Write C here, then click Run. printf output shows in the pane on the
-// right; the emitted Temen IR appears below it, and main()'s return is the result.
-#include <stdio.h>
-
-int main(void) {
-  printf("Hello from C — compiled to Temen IR in your browser!\\n\\n");
-
-  // A little numerical integration: estimate pi via the Leibniz series.
-  double pi = 0.0;
-  for (int k = 0; k < 20000; k++)
-    pi += (k % 2 ? -4.0 : 4.0) / (2 * k + 1);
-
-  printf("  pi  ~ %.6f   (%%e: %e)\\n", pi, pi);
-  printf("  e   ~ %.10g\\n", 2.718281828459045);
-  printf("  1/7 = %.4f,  2^0.5 rounds to %.3g\\n", 1.0 / 7.0, 1.41421356);
-  return 0;
-}
-`,
-  },
-  '§14 attenuation from C (chibicc + <temen/spawn.h>)': {
-    kind: 'chibicc',
-    jit: true,
-    editable: true,
-    lang: 'c',
-    url: './assets/chibicc.temen',
-    mode: 'io',
-    desc: 'The same two-children demo written in **C**, compiled in your browser by chibicc.temen: ' +
-      '`<temen/spawn.h>` (the tree\'s `posix_libc/spawn.c`, seeded as a header) turns the op-17 spawn ' +
-      'record into one call — `vm_spawn(module, size_log2, grants, n, args, args_len, scratch)` — so ' +
-      'per-child attenuation is just **which `vm_grant`s you list**. The child is a program of its own: ' +
-      'the `//// child: worker.c` line starts it, and the page compiles it separately, links it to run as a ' +
-      'child and grants it to `main` as `worker`. The parent spawns it twice, each into a **window of its ' +
-      'own** (paid from the `budget` grant and returned when the child ends): A with `{"stdout"}`, B with ' +
-      'none. A resolves the re-granted stream and prints "granted"; B finds nothing. main() prints both ' +
-      'results and returns A·10 + B = 10.',
-    src: `// Two children, two powerboxes — attenuation is the grant list (#1509).
-#include <stdio.h>
-#include <temen.h>
-#include <temen/spawn.h>
-
-static long scratch[16];     /* the spawn record + one grant record (8-byte aligned) */
-
-int main(void) {
-  int out = (int)__vm_resolve("stdout", 6);    /* this program's own stdout handle */
-  long worker = __vm_resolve("worker", 6);     /* worker.c below, granted by the page */
-  /* size 0: each child's window is its module's declared memory, paid from the "budget" grant. */
-  vm_grant g[1];
-  g[0].name = "stdout";
-  g[0].handle = out;
-  long st;                                              /* how a child ended: 0 = it returned */
-  long a = vm_spawn(worker, 0, g, 1, 0, 0, scratch);    /* A: stdout re-granted */
-  long ra = vm_join(a, &st);
-  long b = vm_spawn(worker, 0, g, 0, 0, 0, scratch);    /* B: empty grant list */
-  long rb = vm_join(b, &st);
-  printf("child A (granted stdout) returned %ld\\n", ra);
-  printf("child B (no grants)      returned %ld\\n", rb);
-  return (int)(ra * 10 + rb);
-}
-
-//// child: worker.c
-// The child: a program of its own, in a window of its own (its own data image, none of the parent's
-// memory). Its powerbox is what the parent listed: it resolves "stdout", a re-grant or nothing.
-#include <temen.h>
-
-long __vm_write(int h, void *buf, long len);
-
-int main(void) {
-  long h = __vm_resolve("stdout", 6);
-  if (h < 0) return 0;
-  __vm_write((int)h, "granted\\n", 8);    /* through the re-grant */
-  return 1;
-}
-`,
-  },
-
-  'detached child over a pre-mapped region (chibicc → Temen)': {
-    kind: 'chibicc',
-    jit: false, // the parent spawns + joins a §5 detached child: interpreter-serviced, no wasm-JIT tier
-    editable: true,
-    lang: 'c',
-    url: './assets/chibicc.temen',
-    mode: 'io',
-    desc: 'The **IR card above, in C**: `main` mints a SharedRegion, maps it into its own window, fills it ' +
-      'with 1…8, and spawns `square.c` — a program of its own, below the `//// child:` line, which the page ' +
-      'compiles separately and grants as `square` — as a **detached** child (`Instantiator` op 17, a ' +
-      '`struct vm_spawn_rec` from `<temen.h>`) with the region **pre-mapped** into the child’s fresh window. The child squares the ' +
-      'numbers in place through plain pointer access — it holds no handle and calls no capability — and ' +
-      'after `join` the parent prints the results it reads back through its own mapping. Everything the ' +
-      'parent needs comes by name from the powerbox (`__vm_resolve`: `instantiator`, `budget`, `square`) ' +
-      'plus the `<temen.h>` builtins — the region ops, `__vm_budget_read`, and the spawn/join themselves, ' +
-      'each a static `call.cap` on the handle it names. Compiled by chibicc in your browser, linked against ' +
-      'the prebuilt libc, run on the bytecode engine.',
-    src: `// A detached child that shares memory with its parent: a pre-mapped SharedRegion.
-//
-// The parent mints a SharedRegion, maps it into its own window, fills it with numbers, and spawns
-// square.c (below, a program of its own) as a DETACHED child: a fresh window of its own, with nothing
-// of the parent's memory addressable — except the region, which the runtime pre-maps into the child's
-// window at CHILD_OFF before it starts. The child squares the numbers in place; after join the parent
-// reads the results back through its own mapping. No copying, nothing for the child to resolve or map:
-// the shared pages are just memory at a fixed offset.
-#include <stdio.h>
-#include <temen.h>
-
-#define N 8
-#define REGION_LEN 65536  // one 64 KiB region (the map granule)
-#define CHILD_OFF 1048576 // where square.c sees it: 1 MiB into its window, clear of its data and stack
-
-int main(void) {
-  int inst = (int)__vm_resolve("instantiator", 12); // spawn authority
-  int budget = (int)__vm_resolve("budget", 6);       // the detached-window allowance
-  int square = (int)__vm_resolve("square", 6);       // square.c, granted by the page
-  // The allowance is one window's worth of detached memory: this program's own size.
-  long win = __vm_budget_read(budget, 1); // field 1 = memory, in bytes
-  int region = (int)__vm_region_create(REGION_LEN);
-  long *p = (long *)(win - REGION_LEN); // the parent's view: its top 64 KiB, above all its data
-  __vm_region_map(region, (long)p, 0, REGION_LEN, 3);
-  for (int i = 0; i < N; i++) p[i] = i + 1;
-  // The spawn record: square.c, run from its own start in its declared window (size 0), paid from
-  // budget, with the region at CHILD_OFF. Every field VM_SPAWN_REC_INIT leaves is none.
-  struct vm_spawn_rec rec = VM_SPAWN_REC_INIT;
-  rec.module = square;
-  rec.budget = budget;
-  rec.region = region;
-  rec.child_off = CHILD_OFF;
-  long h = __vm_instantiate_rec(inst, (long)&rec);
-  if (h < 0) {
-    printf("spawn refused: %ld\\n", h);
-    return 1;
-  }
-  long st; // how the child ended: 0 if it returned, else its trap's code
-  long r = __vm_instantiate_join(inst, h, &st);
-  if (st != 0) {
-    printf("child trapped: %ld\\n", st);
-    return 1;
-  }
-  printf("child returned %ld; the region now holds:", r);
-  for (int i = 0; i < N; i++) printf(" %ld", p[i]);
-  printf("\\n");
-  return 0;
-}
-
-//// child: square.c
-// The child: squares the numbers its parent left in the region, which the runtime mapped at CHILD_OFF
-// before it started. It holds no handle and calls no capability: the shared pages are just memory.
-#define N 8
-#define CHILD_OFF 1048576
-
-int main(void) {
-  long *p = (long *)CHILD_OFF;
-  for (int i = 0; i < N; i++) p[i] = p[i] * p[i];
-  return N;
-}
-`,
-  },
-  'C source-level debugging (chibicc → Temen — breakpoints on C lines)': {
-    kind: 'chibicc',
-    debug: true,
-    gOn: true, // debug info starts ON: this card is ready to Debug (the compiler emits chibicc's -g waist)
-    bp: 8, // pre-place a breakpoint on the `acc += i;` line (0-based editor line 8)
+  "GNU Bash 5.2 Terminal": {
+    category: "Systems",
+    kind: "bash-studio",
+    parallel: true,
     jit: false,
     editable: true,
-    lang: 'c',
-    url: './assets/chibicc.temen',
-    mode: 'io',
-    desc: 'Debug a **C program at source level**, entirely in the browser. chibicc compiles this C with ' +
-      '`-g` (the DEBUGGING.md §6 debug-info waist — source lines + variable names), and the DAP debugger ' +
-      'runs the emitted IR on the bytecode engine: set a breakpoint in the gutter on a C line, press ' +
-      'Debug, and it stops on that C line with the C locals (i, acc) named in the Variables pane. This ' +
-      'program **`printf`s** — the debugger runs it under the on-ramp **I/O powerbox**, so its output ' +
-      'streams into the stdout pane as you step, and **reverse debugging rewinds the output** (the ' +
-      'capability-input tape replays faithfully). Step / Continue / Step Back / Reverse all work; a ' +
-      'breakpoint is pre-placed on the `acc += i;` line. Untick "debug info (-g)" to compile clean, ' +
-      'faster IR (and disable the debugger).',
-    src: `// Debug a C program with printf — the debugger runs it under the I/O powerbox,
-// so its output streams into the pane and reverse rewinds it. A breakpoint is
-// pre-placed on "acc += i;": press Debug, step, watch i/acc, then Continue.
-#include <stdio.h>
-
-int main(void) {
-  int acc = 0;
-  for (int i = 3; i > 0; i--) {
-    acc += i;
-    printf("i=%d, acc=%d\\n", i, acc);
-  }
-  printf("sum = %d\\n", acc);
-  return 0;
-}
-`,
-  },
-  'chibicc compiles its own source (self-host → Temen)': {
-    kind: 'selfhost',
-    jit: true, // chibicc's _start emits to wasm; every cc1 TU (giants included) compiles in a few hundred ms
-    editable: false,
-    url: './assets/chibicc.temen',
-    image: './assets/chibicc_selfhost.img',
-    // The tractable cc1 TUs (SELFHOST_C.md); the giants (preprocess/parse/codegen_ir) are added next.
-    tus: ['strings.c', 'hashmap.c', 'unicode.c', 'type.c', 'tokenize.c'],
-    mode: 'io',
-    desc: 'The self-host capstone (SELFHOST_C.md): **chibicc compiles its own source, in your browser.** ' +
-      'Pick one of chibicc’s own cc1 translation units — its tokenizer, parser, type system — and click ' +
-      'Run: chibicc.temen (itself a C compiler, compiled to Temen IR through the LLVM on-ramp) compiles that ' +
-      'file in `--emit-object` mode into a linkable TEMEN-IR object, reading the ~96-file glibc header ' +
-      'closure `chibicc.h` pulls from an in-memory filesystem seeded into the sandbox — no server, no ' +
-      '/usr/include, all client-side. The emitted object is **byte-identical to a native chibicc build** ' +
-      '(gated in CI). On the wasm-JIT even the 3400-line giants compile in a few hundred milliseconds; ' +
-      '“Prove interp ≡ JIT” recompiles on both engines and checks the objects match to the byte.',
-  },
-  'nim: compile & run a Nim program (nimony, in your browser)': {
-    kind: 'nimc',
-    parallel: true, // #2376: run process tree + Nim threads across Web Workers (Executor 2)
-    editable: true,
-    lang: 'nim',
-    mode: 'io',
-    // nimony's own toolchain, each tool built by nimony with no C compiler (`scripts/nim-toolchain.sh`),
-    // with nimony's library and that library prebuilt: one gzipped registry blob (temen-run's
-    // `nim_card_bundle`).
-    url: './assets/nimony.blob.gz',
-    // The dropdown (`nim-programs.js`): picking one loads it into the editor (#2374).
-    programs: NIM_PROGRAMS,
-    desc: "**Compile a whole Nim program in your browser, with nimony's own driver** (#958, #763). Pick " +
-      "a program, or write your own, and click Run: `nimony t -r --novalidate --isMain prog.nim` builds it the way it " +
-      "does on a host, then runs it. nimony plans the build and nifmake runs every step through " +
-      "`/bin/sh`: `nifler2` parses each module, `nimsem` checks it (and builds and runs a program of its " +
-      "own for a macro, or for anything evaluated at compile time), `shoggoth` lowers it, and `temen-link` " +
-      "links the whole program into one Temen module. Every tool is a verified Temen module that " +
-      "**nimony built from its own source, with no C compiler**; they fork, exec and wait on each other " +
-      "in one sandboxed process tree over an in-memory filesystem. The tree runs on the interpreter, " +
-      "while the processes that only compute (the parser, the lowering, and your program unless it " +
-      "starts threads) run on emitted wasm, suspended by JSPI where one waits on a pipe. Your program " +
-      "can start threads and processes of its own: all of them run on this card's one Worker, taking " +
-      "turns. Most of the standard library comes prebuilt (`strutils`, `tables`, `json`, `macros`, " +
-      "`osproc`, `rawthreads`, …), so a build compiles only your own modules. The output below is your " +
-      "program's real stdout. (The toolchain ships as one gzipped asset and inflates in-browser.)",
-  },
-  'temen-leng: translate real nimony Leng → Temen IR (self-host)': {
-    kind: 'module',
-    jit: true, // #1011: `compile_jit(Batch)` is WasmDriven with ~281/282 funcs emitted — the whole
-    // translator runs as emitted wasm (the old "folds to the tree-walker" note conflated this with the
-    // *native* Cranelift JIT's 64 MiB window cap, which the wasm-JIT doesn't have). Defaults to the
-    // wasm-JIT tier; a decline/trap falls back to the interpreter, and "Prove interp ≡ JIT" checks parity.
-    editable: true,
-    lang: 'temen',
-    url: './assets/temen-leng.temen',
-    mode: 'io',
-    desc: "The **leng self-host capstone** (NIM.md §3e): temen-leng — the Leng→TEMEN-IR translator, itself compiled to a verified Temen module through the LLVM on-ramp — **running client-side in the sandbox**. The editor holds a **real hexer Leng file** (verbatim `hexer c` output from Nim's `system/stringimpl` — string types, `=wasMoved`, ARC). Click Run: the page pipes it to `temen-leng.temen` on stdin, the translator parses the NIF and emits **Temen IR text** on stdout (shown below), and the run's exit code is the result (0 = ok, 2 = an unsupported/malformed Leng construct). The emitted IR is **byte-identical to running temen-leng natively** (gated in CI by `leng_selfhost_asset.rs`). By default the translator runs on the **wasm-JIT tier** (the whole `_start` emitted to wasm — #1011); untick *wasm-JIT* to compare the interpreter, or *Prove interp ≡ JIT* to check they agree byte-for-byte. Edit the Leng to translate your own — the same real translator, no server, all in your browser, on the Temen.",
-    src: `(stmts
- (type :string.0. . (object . (fld :bytes.0 . (u 64)) (fld :more.0 . (ptr LongString.0.))))
- (type :LongString.0. . (object . (fld :fullLen.0 . (i +64)) (fld :rc.0 . (i +64)) (fld :capImpl.0 . (i +64)) (fld :data.0 . (uarray (c 8)))))
- (proc@,1g,nimony/lib/std/system/stringimpl.nim :=wasMoved.2.@5
-  (params@H
-   (param@1 :s.40 .
-    (ptr@3 string.0.@4))).
-  (pragmas@X
-   (exportc "nimStrWasMoved")
-   (inline 0 0)
-   (smry~X
-    (param 0 0 reads writes)))
-  (stmts@2,1
-   (asgn@8
-    (dot~7
-     (deref~1 s.40)bytes.0 0)
-    (conv@2
-     (u@B,c,nimony/lib/std/system/basic_types.nim 64)0))))
- (proc@,1j,nimony/lib/std/system/stringimpl.nim :=destroy.2.@5
-  (params@G
-   (param@1 :s.41 . string.0.@3)).
-  (pragmas@S
-   (exportc "nimStrDestroy")
-   (inline 0 150)
-   (smry~S writeGlobal readGlobal callsUnknown
-    (param 0 0 reads writes escapes)))
-  (stmts@2,1
-   (if
-    (elif@3
-     (eq@9
-      (conv~9,~13
-       (i@U,E,nimony/lib/std/system/defaults.nim 64)
-       (deref@1
-        (cast
-         (ptr@5
-          (u@4 8))
-         (addr@K
-          (dot@1 s.41~G,13 bytes.0 0)))))
-      (suf@1,~1Y 255 "i64"))
-     (stmts~1,1
-      (var@3 :\`x.223 .
-       (bool@J,A,nimony/lib/std/system/arcops.nim)
-       (call arcDec.0.
-        (addr@D
-         (dot
-          (deref
-           (dot~5 s.41~1 more.0 0))rc.0 0))))
-      (if
-       (elif@3 \`x.223
-        (stmts~1,1
-         (call dealloc.1.
-          (conv@9
-           (ptr@J,2f,nimony/lib/std/system/memory.nim
-            (void))
-           (dot s.41~1 more.0 0)))))))))))
- (proc@,1o,nimony/lib/std/system/stringimpl.nim :=copy.2.@5
-  (params@D
-   (param@1 :dest.11 .
-    (ptr@6 string.0.@4))
-   (param@J :src.6 . string.0.@5)).
-  (pragmas@j
-   (exportc "nimStrCopy")
-   (smry~j writeGlobal readGlobal callsUnknown
-    (param 0 0 reads writes escapes)
-    (param 1 1 reads escapes)))
-  (stmts@2,1
-   (var@4 :ssrc.0 .
-    (i@7,~1B 64)
-    (conv~1,~18
-     (i@U,E,nimony/lib/std/system/defaults.nim 64)
-     (deref@1
-      (cast
-       (ptr@5
-        (u@4 8))
-       (addr@K
-        (dot@1 src.6~8,18 bytes.0 0))))))
-   (if@,1
-    (elif@3
-     (le@5 ssrc.0~5
-      (suf@a,~1b 14 "i64"))
-     (stmts~1,2
-      (var@4 :sdest.0 .
-       (i@5,~1E 64)
-       (conv~3,~1B
-        (i@U,E,nimony/lib/std/system/defaults.nim 64)
-        (deref@1
-         (cast
-          (ptr@5
-           (u@4 8))
-          (addr@K
-           (dot@1
-            (deref~5,1B dest.11)bytes.0 0))))))
-      (if@,1
-       (elif@3
-        (eq@6 sdest.0~6
-         (suf@2,~1h 255 "i64"))
-        (stmts~1,1
-         (var@3 :\`x.224 .
-          (bool@J,A,nimony/lib/std/system/arcops.nim)
-          (call arcDec.0.
-           (addr@G
-            (dot
-             (deref
-              (dot~5
-               (deref~4 dest.11)more.0 0))rc.0 0))))
-         (if
-          (elif@3 \`x.224
-           (stmts~1,1
-            (call dealloc.1.
-             (conv@C
-              (ptr@J,2f,nimony/lib/std/system/memory.nim
-               (void))
-              (dot
-               (deref~4 dest.11)more.0 0)))))))))
-      (call@,4 copyMem.0.
-       (conv@D
-        (ptr@P,O,nimony/lib/std/system/memory.nim
-         (void))
-        (addr
-         (dot@4
-          (deref~4 dest.11)bytes.0 0)))
-       (conv@U
-        (ptr@P,O,nimony/lib/std/system/memory.nim
-         (void))
-        (addr
-         (dot@3 src.6~3 bytes.0 0)))
-       (sizeof@l string.0.@1))))
-    (else
-     (stmts
-      (stmts
-       (stmts
-        (stmts@2,9
-         (if
-          (elif@3
-           (eq@B
-            (addr~7
-             (deref@1 dest.11))
-            (addr@7 src.6@1))
-           (stmts@P
-            (ret .))))
-         (var@4,1 :sdest.1 .
-          (i@5,~1M 64)
-          (conv~3,~1J
-           (i@U,E,nimony/lib/std/system/defaults.nim 64)
-           (deref@1
-            (cast
-             (ptr@5
-              (u@4 8))
-             (addr@K
-              (dot@1
-               (deref~5,1J dest.11)bytes.0 0))))))
-         (if@,2
-          (elif@3
-           (eq@6 sdest.1~6
-            (suf@2,~1p 255 "i64"))
-           (stmts~1,1
-            (var@3 :\`x.225 .
-             (bool@J,A,nimony/lib/std/system/arcops.nim)
-             (call arcDec.0.
-              (addr@G
-               (dot
-                (deref
-                 (dot~5
-                  (deref~4 dest.11)more.0 0))rc.0 0))))
-            (if
-             (elif@3 \`x.225
-              (stmts~1,1
-               (call dealloc.1.
-                (conv@C
-                 (ptr@J,2f,nimony/lib/std/system/memory.nim
-                  (void))
-                 (dot
-                  (deref~4 dest.11)more.0 0)))))))))
-         (if@,5
-          (elif@3
-           (eq@5 ssrc.0~5
-            (suf@3,~1s 255 "i64"))
-           (stmts~1,1
-            (call arcInc.0.
-             (addr@F
-              (dot
-               (deref
-                (dot~5 src.6~3 more.0 0))rc.0 0))))))
-         (call@,7 copyMem.0.
-          (conv@D
-           (ptr@P,O,nimony/lib/std/system/memory.nim
-            (void))
-           (addr
-            (dot@4
-             (deref~4 dest.11)bytes.0 0)))
-          (conv@U
-           (ptr@P,O,nimony/lib/std/system/memory.nim
-            (void))
-           (addr
-            (dot@3 src.6~3 bytes.0 0)))
-          (sizeof@l string.0.@1)))))))))))
-`,
-  },
-  'Declarative Plan (version 1 — §14 pipe graph)': {
-    kind: 'plan',
-    editable: true,
-    lang: 'js',
-    mode: 'io',
-    desc: 'A run as data (#1717 Option C, #1807, #1721): edit the canonical version-1 JSON graph ' +
-      'document below and click Run. The sandbox compiles your plan into one verified Temen IR ' +
-      'root guest (temen_plan_validate → temen_plan_run), which spawns each stage as a detached ' +
-      '§14 child with its own window, split budget, and named grants, mints Pipe/SharedRegion/Offer ' +
-      'edges inside the sandbox, and joins the pipeline. Module 0 = echo, Module 1 = ASCII upper ' +
-      'filter, Module 2 = cat. Try removing "stdout" from node 2 or setting a tight fuel budget.',
-    modules: [
-      // Module 0: echo — writes a greeting line to its resolved `stdout` stream.
-      `memory 16
-data 20480 "stdout"
-data 20496 "hello from declarative plan!\\n"
-func () -> (i64) {
-block 0 () {
-  vn = i64.const 20480
-  vl = i64.const 6
-  vh = self.resolve vn vl
-  vb = i64.const 20496
-  vbl = i64.const 29
-  vw = call.cap 0 1 (i64, i64) -> (i64) vh (vb, vbl)
-  return vw
-  }
-}
-export 0 func "_start" 0
-`,
-      // Module 1: upper — uppercases ASCII a..z bytes from `stdin` to `stdout`.
-      `memory 16
-data 20480 "stdin"
-data 20496 "stdout"
-func () -> (i64) {
-block 0 () {
-  vinn = i64.const 20480
-  vinl = i64.const 5
-  vin = self.resolve vinn vinl
-  voutn = i64.const 20496
-  voutl = i64.const 6
-  vout = self.resolve voutn voutl
-  vz = i64.const 0
-  br 1(vin, vout, vz)
-  }
-block 1 (hi: i32, ho: i32, tot: i64) {
-  vbuf = i64.const 24576
-  vone = i64.const 1
-  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vone)
-  vzero = i64.const 0
-  vdone = i64.le_s vn vzero
-  br_if vdone 2(tot) 3(hi, ho, tot)
-  }
-block 2 (t: i64) {
-  return t
-  }
-block 3 (hi3: i32, ho3: i32, tot3: i64) {
-  vbuf3 = i64.const 24576
-  vb = i32.load8_u vbuf3
-  va = i32.const 97
-  vz = i32.const 122
-  vge = i32.ge_u vb va
-  vle = i32.le_u vb vz
-  vis = i32.and vge vle
-  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
-  }
-block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
-  vd = i32.const 32
-  vu = i32.sub c vd
-  vbuf4 = i64.const 24576
-  i32.store8 vbuf4 vu
-  br 5(hi4, ho4, tot4)
-  }
-block 5 (hi5: i32, ho5: i32, tot5: i64) {
-  vbuf5 = i64.const 24576
-  vone5 = i64.const 1
-  vw = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
-  vt = i64.add tot5 vone5
-  br 1(hi5, ho5, vt)
-  }
-}
-export 0 func "_start" 0
-`,
-      // Module 2: cat — copies `stdin` to `stdout` and returns total bytes forwarded.
-      `memory 16
-data 20480 "stdin"
-data 20496 "stdout"
-func () -> (i64) {
-block 0 () {
-  vinn = i64.const 20480
-  vinl = i64.const 5
-  vin = self.resolve vinn vinl
-  voutn = i64.const 20496
-  voutl = i64.const 6
-  vout = self.resolve voutn voutl
-  vz = i64.const 0
-  br 1(vin, vout, vz)
-  }
-block 1 (hi: i32, ho: i32, tot: i64) {
-  vbuf = i64.const 24576
-  vcap = i64.const 64
-  vn = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf, vcap)
-  vzero = i64.const 0
-  vdone = i64.le_s vn vzero
-  br_if vdone 2(tot) 3(hi, ho, tot, vn)
-  }
-block 2 (t: i64) {
-  return t
-  }
-block 3 (hi3: i32, ho3: i32, tot3: i64, n: i64) {
-  vbuf3 = i64.const 24576
-  vw = call.cap 0 1 (i64, i64) -> (i64) ho3 (vbuf3, n)
-  vt = i64.add tot3 n
-  br 1(hi3, ho3, vt)
-  }
-}
-export 0 func "_start" 0
-`,
-    ],
-    src: `{
-  "version": 1,
-  "caps": ["stdout"],
-  "nodes": [
-    { "module": 0, "window_log2": 16, "grants": [] },
-    { "module": 1, "window_log2": 16, "grants": [], "budget": { "fuel": 500000, "mem": 1048576, "tasks": 4 } },
-    { "module": 2, "window_log2": 16, "grants": ["stdout"] }
-  ],
-  "pipes": [
-    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" },
-    { "from": 1, "from_name": "stdout", "to": 2, "to_name": "stdin" }
-  ]
-}
-`,
-  },
-  'Compiled C Workspace Pipeline (Plan v1 — hello_c.temen | fs + upper)': {
-    kind: 'plan',
-    editable: true,
-    lang: 'js',
-    mode: 'io',
-    desc: 'Real committed compiled-C asset + shared temen-fs workspace in a declarative version-1 Plan (#1721): ' +
-      'Node 0 runs the clang-compiled ./assets/hello_c.temen binary and pipes its stdout into Node 1, ' +
-      'which reads "note.txt" from the mounted temen-fs workspace ("fs" capability) and uppercases both.',
-    modules: [
-      // Module 0: committed clang-compiled C binary fetched by runPlanCard.
-      { url: './assets/hello_c.temen' },
-      // Module 1: reads "note.txt" via `fs` (op 0 = open O_READ, op 1 = read) then streams `stdin`,
-      // uppercasing ASCII a..z to `stdout`.
-      `memory 16
-data 20480 "fs"
-data 20496 "stdin"
-data 20512 "stdout"
-data 20528 "note.txt"
-func () -> (i64) {
-block 0 () {
-  vfnp = i64.const 20480
-  vfnl = i64.const 2
-  vfs = self.resolve vfnp vfnl
-  vinp = i64.const 20496
-  vinl = i64.const 5
-  vin = self.resolve vinp vinl
-  vonp = i64.const 20512
-  vonl = i64.const 6
-  vout = self.resolve vonp vonl
-  vpp = i64.const 20528
-  vpl = i64.const 8
-  vfl = i64.const 1
-  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
-  vbuf = i64.const 24576
-  vcap = i64.const 128
-  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
-  vw0 = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
-  br 1(vin, vout, vw0)
-  }
-block 1 (hi: i32, ho: i32, tot: i64) {
-  vbuf1 = i64.const 24576
-  vone = i64.const 1
-  vn1 = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf1, vone)
-  vz = i64.const 0
-  vdone = i64.le_s vn1 vz
-  br_if vdone 2(tot) 3(hi, ho, tot)
-  }
-block 2 (t: i64) {
-  return t
-  }
-block 3 (hi3: i32, ho3: i32, tot3: i64) {
-  vbuf3 = i64.const 24576
-  vb = i32.load8_u vbuf3
-  va = i32.const 97
-  vz3 = i32.const 122
-  vge = i32.ge_u vb va
-  vle = i32.le_u vb vz3
-  vis = i32.and vge vle
-  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
-  }
-block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
-  vd = i32.const 32
-  vu = i32.sub c vd
-  vbuf4 = i64.const 24576
-  i32.store8 vbuf4 vu
-  br 5(hi4, ho4, tot4)
-  }
-block 5 (hi5: i32, ho5: i32, tot5: i64) {
-  vbuf5 = i64.const 24576
-  vone5 = i64.const 1
-  vw5 = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
-  vt = i64.add tot5 vone5
-  br 1(hi5, ho5, vt)
-  }
-}
-export 0 func "_start" 0
-`,
-    ],
-    src: `{
-  "version": 1,
-  "caps": ["exit", "fs", "stdout"],
-  "workspace": {
-    "dirs": ["tmp"],
-    "files": {
-      "note.txt": "workspace: "
-    }
-  },
-  "nodes": [
-    { "module": 0, "window_log2": 17, "grants": ["exit"] },
-    { "module": 1, "window_log2": 16, "grants": ["fs", "stdout"] }
-  ],
-  "pipes": [
-    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
-  ]
-}
-`,
-  },
-  'Shell (temen-posix — write & run a script)': {
-    kind: 'shell',
-    parallel: true, // #2376: run pipeline stages & external commands across Web Workers (Executor 2)
-    jit: false, // the shell carries Instantiator/SharedRegion call.caps → bytecode cooperative engine
-    editable: true,
-    lang: 'shell',
-    url: './assets/shell.temen',
-    // The shell's PATH registry: the __stage ring-filter runner (concurrent pipelines) and the `primes`
-    // external command (a separate compiled-C program the shell exec's as an op-13 §14 child).
+    lang: "shell",
+    url: "./assets/bash.temen",
     cmds: [
-      { name: '__stage', url: './assets/stage_runner.temen' },
-      { name: 'primes', url: './assets/primes.temen' },
-      { name: 'upper', url: './assets/upper.temen' },
+      {
+        name: "/bin/true",
+        url: "./assets/bin_true.temen",
+      },
+      {
+        name: "/bin/false",
+        url: "./assets/bin_false.temen",
+      },
+      {
+        name: "/bin/echo",
+        url: "./assets/bin_echo.temen",
+      },
+      {
+        name: "/bin/cat",
+        url: "./assets/bin_cat.temen",
+      },
+      {
+        name: "/bin/seq",
+        url: "./assets/bin_seq.temen",
+      },
+      {
+        name: "/bin/head",
+        url: "./assets/bin_head.temen",
+      },
+      {
+        name: "/bin/wc",
+        url: "./assets/bin_wc.temen",
+      },
+      {
+        name: "/bin/sort",
+        url: "./assets/bin_sort.temen",
+      },
+      {
+        name: "/bin/uniq",
+        url: "./assets/bin_uniq.temen",
+      },
+      {
+        name: "/bin/ls",
+        url: "./assets/bin_ls.temen",
+      },
+      {
+        name: "/bin/pwd",
+        url: "./assets/bin_pwd.temen",
+      },
+      {
+        name: "/bin/grep",
+        url: "./assets/bin_grep.temen",
+      },
+      {
+        name: "/bin/tr",
+        url: "./assets/bin_tr.temen",
+      },
     ],
-    mode: 'io',
-    desc: 'A real POSIX-style shell — a command interpreter compiled by the in-tree chibicc C ' +
-      'compiler onto the temen-posix personality — running client-side in the sandbox. The same shell ' +
-      'the differential test suite runs (crates/temen/tests/c_shell.rs), on the bytecode cooperative ' +
-      'engine. Type a script on the left and click Run: it is fed to the shell as stdin and the ' +
-      'output appears below. Builtins include echo (with $VARs), cd/pwd, cat/grep/wc/head/tail/sort/' +
-      'uniq/ls, test/[ ], redirection (> >> <), command lists (; && ||), if/then/else, and globbing ' +
-      '— all over an in-memory filesystem. Pipelines run as concurrent stages over shared-memory ' +
-      'rings (detached §14 children + SharedRegion + futex); an unknown name like `primes` (a ' +
-      'generator) or `upper` (a filter that reads stdin) is exec’d as a separate compiled-C program, ' +
-      'a detached §14 child (op 17) — all spawned client-side in the sandbox.',
-    src: `# A real shell, running in the sandbox. Type commands, then click Run.
-echo hello from the sandbox
-
-# variables
-NAME=world
-echo hi $NAME
-
-# primes and upper are not builtins — they are separate compiled-C programs
-# the shell exec's as sandboxed children. primes generates; upper is a filter
-# that reads its stdin.
-echo -- primes up to 30 --
-primes 30
-echo -- upper (a stdin filter) --
-echo shout this line | upper
-
-# a file, then a concurrent ring pipeline: sort and dedupe run as separate
-# stages, streaming over shared-memory rings with backpressure.
-echo banana > fruits
-echo apple >> fruits
-echo banana >> fruits
-echo cherry >> fruits
-echo -- sorted, deduped --
-cat fruits | sort | uniq
-
-if test -f fruits; then echo fruits exists; fi
-`,
-  },
-  'bash (real GNU bash 5.2, AOT-compiled)': {
-    kind: 'bash',
-    parallel: true, // #2376: run fork/execve coreutils across Web Workers + emitted leaves (Executor 2)
-    jit: false, // setjmp/longjmp + fork/exec run on the bytecode cooperative engine
-    editable: true,
-    lang: 'shell',
-    url: './assets/bash.temen',
-    // The /bin registry: the 13 repo-owned coreutils (chibicc-compiled command modules) bash
-    // `fork → execve`s as separate sandboxed programs. Names are full paths — bash resolves
-    // `seq` → `/bin/seq` through PATH=/bin.
-    cmds: [
-      { name: '/bin/true', url: './assets/bin_true.temen' },
-      { name: '/bin/false', url: './assets/bin_false.temen' },
-      { name: '/bin/echo', url: './assets/bin_echo.temen' },
-      { name: '/bin/cat', url: './assets/bin_cat.temen' },
-      { name: '/bin/seq', url: './assets/bin_seq.temen' },
-      { name: '/bin/head', url: './assets/bin_head.temen' },
-      { name: '/bin/wc', url: './assets/bin_wc.temen' },
-      { name: '/bin/sort', url: './assets/bin_sort.temen' },
-      { name: '/bin/uniq', url: './assets/bin_uniq.temen' },
-      { name: '/bin/ls', url: './assets/bin_ls.temen' },
-      { name: '/bin/pwd', url: './assets/bin_pwd.temen' },
-      { name: '/bin/grep', url: './assets/bin_grep.temen' },
-      { name: '/bin/tr', url: './assets/bin_tr.temen' },
+    mode: "io",
+    bashModes: [
+      "Interactive terminal (bash -i)",
+      "Script runner (bash -c)",
     ],
-    mode: 'io',
-    desc: 'The real GNU bash 5.2 binary — compiled whole-program to LLVM bitcode, translated ' +
-      'through the AOT on-ramp, and running client-side on the bytecode cooperative engine under ' +
-      'the temen-posix personality (#802/#1080). Not a reimplementation: bash’s own parser, ' +
-      'expansion, job control, setjmp/longjmp error paths, fork/exec/wait and pipes, with the ' +
-      '13 coreutils in /bin run as separate compiled programs bash fork→execve’s in the ' +
-      'sandbox. Edit the script and click Run: it executes as `bash -c ‘script’` and the ' +
-      'captured stdout appears below. bash is GPLv3 and never committed — this card’s module ' +
-      'is built at deploy (node build-bash-assets.mjs).',
+    desc: "Unmodified GNU Bash 5.2 running over Temen’s POSIX-as-a-library personality inside a dedicated Web Worker: full readline editing, `^C` / `^Z` job control, signals, pipes, and 13 separately-compiled `/bin/*` coreutils spawned via `fork → execve`. Use Interactive terminal mode for a live TTY prompt, or switch to Script runner (`bash -c`) to edit and run multi-command scripts across parallel Web Workers.",
     src: `# Real GNU bash, AOT-compiled, running in your browser's sandbox.
 echo hello from bash $BASH_VERSION
 
@@ -1990,74 +1808,33 @@ if [ -n "$N" ]; then echo N is set; fi
 type seq
 `,
   },
-  'bash -i (an interactive terminal)': {
-    kind: 'bash-i',
-    jit: false, // the session runs on the cooperative bytecode engine, inside a dedicated Worker
-    url: './assets/bash.temen',
-    // The same /bin registry as the batch bash card — full paths, resolved through PATH=/bin.
-    cmds: [
-      { name: '/bin/true', url: './assets/bin_true.temen' },
-      { name: '/bin/false', url: './assets/bin_false.temen' },
-      { name: '/bin/echo', url: './assets/bin_echo.temen' },
-      { name: '/bin/cat', url: './assets/bin_cat.temen' },
-      { name: '/bin/seq', url: './assets/bin_seq.temen' },
-      { name: '/bin/head', url: './assets/bin_head.temen' },
-      { name: '/bin/wc', url: './assets/bin_wc.temen' },
-      { name: '/bin/sort', url: './assets/bin_sort.temen' },
-      { name: '/bin/uniq', url: './assets/bin_uniq.temen' },
-      { name: '/bin/ls', url: './assets/bin_ls.temen' },
-      { name: '/bin/pwd', url: './assets/bin_pwd.temen' },
-      { name: '/bin/grep', url: './assets/bin_grep.temen' },
-      { name: '/bin/tr', url: './assets/bin_tr.temen' },
-    ],
-    mode: 'io',
-    desc: 'A live bash session (#1122): the real GNU bash binary running `-i` on the bytecode ' +
-      'engine inside a dedicated Web Worker, over the sandbox’s controlling terminal. Click Run, ' +
-      'then type at the prompt below — each line you send goes through the terminal’s line ' +
-      'discipline into bash’s parked read; the prompt and output stream back. External commands ' +
-      '(seq, sort, …) fork→execve as separate compiled programs, exactly like the batch card. ' +
-      'Ctrl+D (or typing `exit`) ends the session. bash is GPLv3 and never committed — this ' +
-      'card’s module is built at deploy (node build-bash-assets.mjs).',
-  },
-  'bash -i (cooperative session)': {
-    kind: 'bash-i-coop',
-    jit: false,
-    url: './assets/bash.temen',
-    cmds: [
-      { name: '/bin/true', url: './assets/bin_true.temen' },
-      { name: '/bin/false', url: './assets/bin_false.temen' },
-      { name: '/bin/echo', url: './assets/bin_echo.temen' },
-      { name: '/bin/cat', url: './assets/bin_cat.temen' },
-      { name: '/bin/seq', url: './assets/bin_seq.temen' },
-      { name: '/bin/head', url: './assets/bin_head.temen' },
-      { name: '/bin/wc', url: './assets/bin_wc.temen' },
-      { name: '/bin/sort', url: './assets/bin_sort.temen' },
-      { name: '/bin/uniq', url: './assets/bin_uniq.temen' },
-      { name: '/bin/ls', url: './assets/bin_ls.temen' },
-      { name: '/bin/pwd', url: './assets/bin_pwd.temen' },
-      { name: '/bin/grep', url: './assets/bin_grep.temen' },
-      { name: '/bin/tr', url: './assets/bin_tr.temen' },
-    ],
-    mode: 'io',
-    desc: 'The same live `bash -i` session on the SUSPEND/RESUME driver (#1122 route (a)): instead of a ' +
-      'Worker blocked in the engine and woken across threads, one Worker owns a resumable run and ' +
-      'pumps it — whenever bash waits at the prompt the engine hands control back (idle), your ' +
-      'keystrokes are fed into the terminal, and the run resumes. No doorbell, no blocking, no ' +
-      'SharedArrayBuffer needed by the driver itself; the deterministic cooperative schedule is ' +
-      'unchanged. Same readline line editing, job control, and /bin as the card above.',
-  },
-  'SQLite (:memory: — write & run SQL)': {
-    kind: 'module',
-    jit: true, // _start is wasm-JIT-emittable (proven byte-identical by browser-jit-module-test)
+  "PostgreSQL 17.5": {
+    category: "Systems",
+    kind: "pg",
     editable: true,
-    lang: 'sql',
-    url: './assets/sqlite_repl.temen',
-    mode: 'io',
-    desc: 'The unmodified SQLite 3.50.2 amalgamation (~257k lines of C), compiled through the LLVM ' +
-      'on-ramp. Edit the SQL on the left and click Run: it executes against a fresh in-memory ' +
-      'database (each Run starts clean) and prints result tables, change counts, and errors below. ' +
-      'Real SQLite, running client-side in the sandbox. Toggle "wasm-JIT" to run the whole engine on ' +
-      'emitted wasm (near-native); "Prove interp ≡ JIT" checks the stdout is byte-identical on both tiers.',
+    lang: "sql",
+    url: "./assets/postgres_resolved.temen",
+    image: "./assets/pgdata.img",
+    mode: "io",
+    desc: "A whole, unmodified PostgreSQL 17.5 --single backend — ~15,000 functions compiled LLVM → Temen IR, verified, and run on the bytecode interpreter inside wasm. Its data directory is an in-memory image mounted on a capability-scoped filesystem — no host filesystem, network, or ambient authority. It runs as a live **interactive session**: the first Run boots the backend (a few seconds), then each Run feeds your SQL to the *same* backend on its blocking stdin — so queries after the first are sub-second and state persists across them (a table you CREATE stays for the next query), exactly like psql. **Your database also survives a page reload:** after each query the data directory is snapshotted into your browser (IndexedDB), and the next visit boots from that snapshot — Postgres runs its own crash recovery over it. Run `\\reset` to wipe the saved database and start fresh; Stop just closes the live backend (Run reopens it). The two large artifacts (a ~20 MB module + a ~40 MB image) download once.",
+    src: `-- Click Run to send this to the live backend. Run again with new SQL — the session persists
+-- (the table below stays for later queries), and only the first Run pays the boot.
+-- Your data survives a page reload too: reload, then Run to resume. Type \\reset + Run to wipe it.
+CREATE TABLE t (x int, s text);
+INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three');
+SELECT * FROM t WHERE x > 1 ORDER BY x DESC;
+SELECT count(*), sum(x), avg(x) FROM t;
+`,
+  },
+  "SQLite (:memory:)": {
+    category: "Systems",
+    kind: "module",
+    jit: true,
+    editable: true,
+    lang: "sql",
+    url: "./assets/sqlite_repl.temen",
+    mode: "io",
+    desc: "The unmodified SQLite 3.50.2 amalgamation (~257k lines of C), compiled through the LLVM on-ramp. Edit the SQL on the left and click Run: it executes against a fresh in-memory database (each Run starts clean) and prints result tables, change counts, and errors below. Real SQLite, running client-side in the sandbox. Toggle \"wasm-JIT\" to run the whole engine on emitted wasm (near-native); \"Prove interp ≡ JIT\" checks the stdout is byte-identical on both tiers.",
     src: `-- Write SQL here, then click Run. Each Run is a fresh :memory: database.
 CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, age INT);
 INSERT INTO users(name, age) VALUES ('Ada', 36), ('Alan', 41), ('Grace', 45), ('Edsger', 40);
@@ -2071,150 +1848,6 @@ WITH RECURSIVE fib(n, a, b) AS (
   SELECT 1, 0, 1 UNION ALL SELECT n + 1, b, a + b FROM fib WHERE n < 10
 )
 SELECT n, a AS fib FROM fib;
-`,
-  },
-  'JavaScript (QuickJS — write & run JS)': {
-    kind: 'module',
-    warm: true, // WASM_AOT.md warm-runtime snapshot: init the QuickJS runtime once, then restore that
-    // warm image and eval-only per Run — the "trivial program takes >1s" fixed init is paid once, so
-    // later Runs are ~milliseconds. Fresh-per-Run isolation is enforced in the engine (temen_warm_eval
-    // restores the same post-warmup image each Run). Default path for this card.
-    jit: true, // tick "wasm-JIT" for the **warm+JIT** tier (WASM_AOT.md): `eval_run` emitted to wasm and
-    // run over the restored warm image — init stays paid-once, the eval runs near-native (the win is
-    // compute-heavy JS; a trivial program is already ~instant on warm-interp). `runModule` routes a warm
-    // card's JIT toggle to `runWarmCoop` (not the cold `_start` path). See LLVM.md "Active target — QuickJS".
-    editable: true,
-    lang: 'js',
-    url: './assets/qjs_snapshot.temen',
-    mode: 'io',
-    desc: 'Bellard\'s unmodified QuickJS 2024-01-13 — a full JavaScript engine (NaN-boxing, a bytecode ' +
-      'VM with computed-goto dispatch, BigInt, regex, Unicode) compiled through the LLVM on-ramp. Edit ' +
-      'the JS on the left and click Run: it evaluates in a fresh runtime (each Run starts clean), and ' +
-      'prints anything you print()/console.log() plus the value of the last expression. Real QuickJS, ' +
-      'running client-side in the sandbox — no ambient authority. By default it uses a warm-runtime ' +
-      'snapshot: the first Run initializes the QuickJS runtime (~once), and every Run after restores ' +
-      'that warm image and evaluates only your code — so a trivial program runs in milliseconds instead ' +
-      'of rebuilding the whole engine each time. Tick "wasm-JIT" to evaluate on emitted wasm over that ' +
-      'same warm image (warm+JIT — near-native eval, init still paid once); "Prove interp ≡ JIT" checks ' +
-      'the stdout is byte-identical on both tiers.',
-    src: `// Write JavaScript here, then click Run. Each Run is a fresh QuickJS runtime.
-function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-console.log("fib(0..10):", Array.from({length: 11}, (_, i) => fib(i)).join(" "));
-
-const xs = [5, 3, 8, 1, 9, 2, 7];
-console.log("sorted:", xs.slice().sort((a, b) => a - b).join(","));
-
-console.log("json:", JSON.stringify({ ok: true, nums: [1, 2, 3], nested: { pi: Math.PI } }));
-
-// the completion value of the last expression is printed too:
-"0.1 + 0.2 = " + (0.1 + 0.2);
-`,
-  },
-  // Tcl — the reference Tcl 8.6 interpreter with FULL Tcl_Init: the standard script library (init.tcl,
-  // clock, msgcat, …) is embedded and served through an in-guest Tcl_Filesystem VFS, so clock/file/
-  // glob/auto_load/package all work with no filesystem capability. The `tcl_snapshot.temen` asset is built
-  // by `build-onramp-assets.mjs`; runs byte-identical to native (`demo_tcl_init_stdin`).
-  'Tcl (8.6 — write & run)': {
-    kind: 'module',
-    warm: true, // issue #805 follow-on: the two-phase `tcl_snapshot` driver (warmup = full Tcl_Init,
-    // eval_run = eval-only). Runs on the snapshot worker (pre-warmed off the main thread), so the whole
-    // Tcl_Init (sourcing init.tcl + the standard library) is paid once, not per Run.
-    jit: true, // #865: warm+JIT drives the emitted `eval_run` (near-native eval over the restored warm
-    // image) — tick "wasm-JIT" for it; init stays paid-once via the snapshot. (Previously declined: the
-    // driver drove the cold `_start` export, whose Tcl_Init re-run trapped in encoding init — now fixed.)
-    editable: true,
-    lang: 'tcl',
-    url: './assets/tcl_snapshot.temen',
-    mode: 'io',
-    desc: 'The reference Tcl 8.6.14 interpreter with the full standard library — its bytecode compiler ' +
-      '+ execution engine, expr, string/list/dict, Henry Spencer regex, libtommath bignums, plus the ' +
-      'script-library commands (clock, file, glob, auto_load, package) served from an embedded ' +
-      'in-guest VFS. Edit the Tcl on the left and click Run: your script is piped to the guest as ' +
-      'stdin, evaluated, and its output appears below. Real Tcl, running client-side in the sandbox. ' +
-      'It uses a warm-runtime snapshot (pre-warmed on a worker at page load): Tcl_Init runs once, then ' +
-      'every Run restores that warm image and evaluates only your script (each Run starts clean).',
-    src: `# Write Tcl here, then click Run. The full standard library is available.
-proc fib {n} { expr {$n < 2 ? $n : [fib [expr {$n-1}]] + [fib [expr {$n-2}]]} }
-puts "fib(1..10): [lmap i {1 2 3 4 5 6 7 8 9 10} {fib $i}]"
-puts "sorted:     [lsort -integer {5 3 8 1 9 2 7}]"
-
-# clock, file, glob — the script library, from the embedded VFS (no real filesystem):
-puts "clock:      [clock format 1000000000 -gmt 1 -format {%Y-%m-%d %H:%M:%S} ] UTC"
-puts "file:       [file join /a b c]  ext=[file extension archive.tar.gz]"
-puts [format "pi ~ %.4f, 255 = 0x%X, sqrt2 = %.6f" 3.14159265 255 [expr {sqrt(2)}]]
-
-dict set d a 1; dict set d b 2
-puts "dict:       $d"
-puts "regexp:     [regexp -inline {(\\w+)@(\\w+)} user@host]"
-puts [string toupper "tcl on temen"]
-`,
-  },
-  'MicroPython (1.24.1 — write & run)': {
-    kind: 'module',
-    warm: true, // slice B (#1327): the two-phase `micropython_snapshot` driver (warmup = mp_embed_init,
-    // eval_run = exec-only). Runs on the snapshot worker (pre-warmed off the main thread), so the
-    // interpreter bring-up is paid once, not per Run. warm+JIT declines (eval_run reaches
-    // mp_embed_exec_str's nlr setjmp ⇒ InterpDriven, like Tcl), so this is warm-interpreter only.
-    editable: true,
-    lang: 'python',
-    url: './assets/micropython_snapshot.temen',
-    mode: 'io',
-    desc: 'MicroPython 1.24.1 — its compiler (lexer, parser, bytecode emitter), VM, object model, GC, ' +
-      'and int/float/str/list/dict/comprehensions/closures/exceptions, compiled through the LLVM ' +
-      'on-ramp. Edit the Python on the left and click Run: your code is piped to the guest as stdin, ' +
-      'compiled and executed, and its output appears below. Real Python, running client-side in the ' +
-      'sandbox — byte-identical to a native MicroPython build (crates/temen-run/demos/micropython). ' +
-      'It uses a warm-runtime snapshot (pre-warmed on a worker at page load): the interpreter is ' +
-      'initialized once, then every Run restores that warm image and executes only your code (each ' +
-      'Run starts clean).',
-    src: `# Write Python here, then click Run.
-print('hello, temen!')
-
-# list & dict comprehensions
-print([x * x for x in range(6)])
-d = {'a': 1, 'b': 2, 'c': 3}
-print('sum of values:', sum(d.values()))
-
-# recursion + closures
-def fib(n):
-    return n if n < 2 else fib(n - 1) + fib(n - 2)
-print('fib(0..9):', [fib(i) for i in range(10)])
-
-# floats (guest openlibm)
-print('float:', 3.0 / 2, round(2 ** 0.5, 6))
-
-# exceptions
-try:
-    1 / 0
-except Exception as e:
-    print('caught', repr(e))
-`,
-  },
-  'PostgreSQL (17.5 — write & run SQL)': {
-    kind: 'pg',
-    editable: true,
-    lang: 'sql',
-    url: './assets/postgres_resolved.temen',
-    image: './assets/pgdata.img',
-    mode: 'io',
-    desc: 'A whole, unmodified PostgreSQL 17.5 --single backend — ~15,000 functions compiled LLVM → ' +
-      'Temen IR, verified, and run on the bytecode interpreter inside wasm. Its data directory is an ' +
-      'in-memory image mounted on a capability-scoped filesystem — no host filesystem, network, or ' +
-      'ambient authority. It runs as a live **interactive session**: the first Run boots the backend ' +
-      '(a few seconds), then each Run feeds your SQL to the *same* backend on its blocking stdin — so ' +
-      'queries after the first are sub-second and state persists across them (a table you CREATE stays ' +
-      'for the next query), exactly like psql. **Your database also survives a page reload:** after each ' +
-      'query the data directory is snapshotted into your browser (IndexedDB), and the next visit boots ' +
-      'from that snapshot — Postgres runs its own crash recovery over it. Run `\\reset` to wipe the ' +
-      'saved database and start fresh; Stop just closes the live backend (Run reopens it). The two large ' +
-      'artifacts (a ~20 MB module + a ~40 MB image) download once.',
-    src: `-- Click Run to send this to the live backend. Run again with new SQL — the session persists
--- (the table below stays for later queries), and only the first Run pays the boot.
--- Your data survives a page reload too: reload, then Run to resume. Type \\reset + Run to wipe it.
-CREATE TABLE t (x int, s text);
-INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three');
-SELECT * FROM t WHERE x > 1 ORDER BY x DESC;
-SELECT count(*), sum(x), avg(x) FROM t;
 `,
   },
 };
@@ -2333,7 +1966,7 @@ function extractDomainSources(c, report, planDoc) {
 
   if (c.ex.kind === 'plan' && planDoc && Array.isArray(planDoc.nodes)) {
     out[0] = { title: 'Plan v1 graph manifest', lang: 'json', code: editorText };
-    const mods = Array.isArray(c.ex.modules) ? c.ex.modules : [];
+    const mods = Array.isArray(c.activeModules || c.ex.modules) ? (c.activeModules || c.ex.modules) : [];
     for (const d of domains) {
       if (d.id < 1 || d.id - 1 >= planDoc.nodes.length) continue;
       const node = planDoc.nodes[d.id - 1];
@@ -2407,6 +2040,100 @@ function extractDomainSources(c, report, planDoc) {
     };
   }
   return out;
+}
+
+// Synthesize a pre-run DomainTreeReport preview so the Workbench is immediately alive before the
+// user clicks Run (#3425): Plan v1 cards show all planned domains, grants, budgets, and pipe/region
+// edges straight from the Plan JSON; single-domain & session cards preview Domain #0 (with docked
+// save-state controls and Code tab ready).
+function buildPreviewReport(c) {
+  if (c.ex.kind === 'plan' && c.editor) {
+    try {
+      const doc = JSON.parse(c.editor.getValue());
+      if (doc && doc.version === 1 && Array.isArray(doc.nodes)) {
+        const rootGrants = (doc.caps || []).map((name, i) => ({
+          slot: i, generation: 1, name, kind: 'Host', detail: 'root grant',
+        }));
+        const domains = [{
+          id: 0,
+          parent_id: null,
+          name: 'plan-root',
+          state: { kind: 'ready' },
+          grants: rootGrants,
+          has_visual: false,
+          window_mapped: 65536,
+          fuel_burned: 0,
+          cap_calls: 0,
+          tierups: 0,
+          bounces: 0,
+          vcpus_spawned: 1,
+          fibers_created: 0,
+        }];
+        doc.nodes.forEach((node, idx) => {
+          const domId = idx + 1;
+          const grants = (node.grants || []).map((g, gi) => ({
+            slot: gi, generation: 1, name: g, kind: 'Grant', detail: 're-granted',
+          }));
+          domains.push({
+            id: domId,
+            parent_id: 0,
+            name: node.name || `node-${idx}`,
+            state: { kind: 'ready' },
+            grants,
+            budget: node.budget ? { id: domId, used: { fuel: 0, mem: 0, tasks: 0 }, limits: node.budget } : null,
+            has_visual: false,
+            window_mapped: 1 << (node.window_log2 || 16),
+            fuel_burned: 0,
+            cap_calls: 0,
+            tierups: 0,
+            bounces: 0,
+            vcpus_spawned: 1,
+            fibers_created: 0,
+          });
+        });
+        const pipes = (doc.pipes || []).map((p, i) => ({
+          id: i,
+          writers: [{ domain: p.from + 1, name: p.from_name || 'stdout' }],
+          readers: [{ domain: p.to + 1, name: p.to_name || 'stdin' }],
+          bytes_written: 0,
+          tap_preview: '',
+        }));
+        const regions = (doc.regions || []).map((r, i) => ({
+          id: i,
+          size: r.size || 65536,
+          holders: (r.grants || []).map((g) => ({ domain: g.node + 1, name: g.name || 'region', writable: !!g.writable })),
+        }));
+        return { version: 1, domains, pipes, regions, offers: [] };
+      }
+    } catch { /* fall through to single-domain preview */ }
+  }
+  return {
+    version: 1,
+    domains: [{
+      id: 0,
+      parent_id: null,
+      name: c.name,
+      state: { kind: 'ready' },
+      grants: [],
+      has_visual: c.ex.kind === 'session',
+      window_mapped: 0,
+      fuel_burned: 0,
+      cap_calls: 0,
+      tierups: 0,
+      bounces: 0,
+      vcpus_spawned: 1,
+      fibers_created: 0,
+    }],
+    pipes: [],
+    regions: [],
+    offers: [],
+  };
+}
+
+function refreshPreviewWorkbench(c) {
+  if (!c || !c.workbench) return;
+  const preview = buildPreviewReport(c);
+  updateCardWorkbench(c, { report: preview, telemetry: null, delta: null });
 }
 
 function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null }) {
@@ -2703,33 +2430,6 @@ function warmEval(stdinBytes) {
   return { rv, status, stdout };
 }
 
-// Run the `temen-posix` **shell** single-shot on the bytecode cooperative engine, through the
-// `temen_run_shell` entry (STAGE1.md) — it grants the POSIX personality and (when `cmdsBlob` is given)
-// the shell's PATH registry: the `__stage` ring-filter runner and any external commands. The editor
-// text feeds the shell's stdin as the script. With `__stage` registered, `cat f | sort | uniq`-style
-// pipelines take the concurrent ring path (detached §14 children + SharedRegion + futex); external
-// commands (`primes`) spawn as detached §14 children (op 17). Returns { rv, status, stdout }.
-function shellInterp(bytes, stdinBytes, cmdsBlob) {
-  const p = eng.ex.temen_alloc(bytes.length);
-  let stdinP = 0;
-  const stdinLen = stdinBytes ? stdinBytes.length : 0;
-  if (stdinLen) stdinP = eng.ex.temen_alloc(stdinLen);
-  let cmdsP = 0;
-  const cmdsLen = cmdsBlob ? cmdsBlob.length : 0;
-  if (cmdsLen) cmdsP = eng.ex.temen_alloc(cmdsLen);
-  const view = new Uint8Array(eng.memory.buffer);
-  view.set(bytes, p);
-  if (stdinP) view.set(stdinBytes, stdinP);
-  if (cmdsP) view.set(cmdsBlob, cmdsP);
-  const rv = eng.ex.temen_run_shell(p, bytes.length, stdinP, stdinLen, cmdsP, cmdsLen);
-  const status = eng.ex.temen_status();
-  const stdout = readModuleStdout();
-  eng.ex.temen_dealloc(p, bytes.length);
-  if (stdinP) eng.ex.temen_dealloc(stdinP, stdinLen);
-  if (cmdsP) eng.ex.temen_dealloc(cmdsP, cmdsLen);
-  return { rv, status, stdout };
-}
-
 function bashInterp(bytes, cmdBytes, binsBlob) {
   const p = eng.ex.temen_alloc(bytes.length);
   const cmdP = cmdBytes.length ? eng.ex.temen_alloc(cmdBytes.length) : 0;
@@ -2749,15 +2449,13 @@ function bashInterp(bytes, cmdBytes, binsBlob) {
   return { rv, status, stdout };
 }
 
-// Unified batch command-shell driver (`shell` and `bash`, INVARIANTS #15 / #3364): fetches the
-// shell module + its companion command registry, runs across Executor 2 parallel Workers when
-// enabled (falling back to the cooperative interpreter), and renders stdout/exit status.
+// Batch GNU bash `-c` runner (used by GNU Bash 5.2 Terminal in Script runner mode): fetches bash +
+// /bin coreutils, runs across Executor 2 parallel Workers when enabled (falling back to the
+// cooperative interpreter), and renders stdout/exit status.
 async function runCommandShell(c) {
   const ex = c.ex;
-  const isBash = ex.kind === 'bash';
-  const label = isBash ? 'bash' : 'shell';
   const rec = runStart(c, { tier: 'interpreter' });
-  setState(c, 'running', `fetching ${label}…`);
+  setState(c, 'running', 'fetching bash…');
   c.el.result.textContent = '';
   c.el.stdout.textContent = '';
   c.el.canvas.hidden = true;
@@ -2765,38 +2463,31 @@ async function runCommandShell(c) {
   try {
     bytes = await fetchTimed(rec, c, ex.url);
   } catch (e) {
-    const hint = isBash
-      ? 'bash.temen is built at deploy (GPLv3, never committed): run `node build-bash-assets.mjs`'
-      : 'run `node build-onramp-assets.mjs` to generate it';
-    setState(c, 'error', `${e.message} — ${hint}`);
+    setState(c, 'error', `${e.message} — bash.temen is built at deploy (GPLv3, never committed): run \`node build-bash-assets.mjs\``);
     logTo(c, `fetch failed: ${e.message}`);
     runNote(rec, { fetchError: e.message });
     runEnd(rec, { ok: false });
     return;
   }
-  logTo(c, `fetched ${ex.url}: ${bytes.length}B ${label}`);
+  logTo(c, `fetched ${ex.url}: ${bytes.length}B bash`);
   const cmds = [];
   for (const cmd of ex.cmds || []) {
     try {
       const cb = await fetchTimed(rec, c, cmd.url);
       cmds.push({ name: cmd.name, bytes: cb });
-      if (!isBash) logTo(c, `fetched ${cmd.url}: ${cb.length}B (${cmd.name})`);
     } catch (e) {
       logTo(c, `command '${cmd.name}' unavailable (${e.message})`);
     }
   }
-  if (isBash) logTo(c, `fetched /bin: ${cmds.map((x) => x.name.slice(5)).join(' ')}`);
+  logTo(c, `fetched /bin: ${cmds.map((x) => x.name.slice(5)).join(' ')}`);
   const cmdsBlob = packBlob(cmds);
-  let script = c.editor.getValue();
-  if (!isBash && !script.endsWith('\n')) script += '\n';
+  const script = c.editor.getValue();
   const scriptBytes = new TextEncoder().encode(script);
-  runNote(rec, isBash
-    ? { bins: cmds.length, scriptBytes: scriptBytes.length }
-    : { commands: cmds.map((x) => x.name), scriptBytes: scriptBytes.length });
+  runNote(rec, { bins: cmds.length, scriptBytes: scriptBytes.length });
 
   const runCoop = () => {
-    const r = isBash ? bashInterp(bytes, scriptBytes, cmdsBlob) : shellInterp(bytes, scriptBytes, cmdsBlob);
-    return { ...r, exitCode: isBash ? eng.ex.temen_exit_code() : r.rv };
+    const r = bashInterp(bytes, scriptBytes, cmdsBlob);
+    return { ...r, exitCode: eng.ex.temen_exit_code() };
   };
   const useParallel = !!(ex.parallel && c.el.parallel && c.el.parallel.checked && eng);
   setState(c, 'running', useParallel ? 'running (parallel Workers)…' : 'running…');
@@ -2806,9 +2497,7 @@ async function runCommandShell(c) {
     let curPar;
     try {
       curPar = await ensureParRunner();
-      const opts = isBash
-        ? { posix: true, argv: ['bash', '-c', script], bins: cmds.map((x) => [x.name, x.bytes]), tierup: true }
-        : { shell: true, stdin: scriptBytes, bins: cmds.map((x) => [x.name, x.bytes]), tierup: true };
+      const opts = { posix: true, argv: ['bash', '-c', script], bins: cmds.map((x) => [x.name, x.bytes]), tierup: true };
       const r = await curPar.run(bytes, opts);
       stdout = readParStdout(curPar.eng);
       exitCode = r.exit ?? Number(r.value ?? 0);
@@ -2818,7 +2507,7 @@ async function runCommandShell(c) {
       tier = tierups > 0 ? 'parallel+JIT' : 'parallel';
     } catch (e) {
       if (e.broken || curPar?.run?.isBroken?.()) rotateParRunner();
-      logTo(c, `parallel ${label} unavailable (${e.message}); falling back to the interpreter`);
+      logTo(c, `parallel bash unavailable (${e.message}); falling back to the interpreter`);
       ({ rv, status, stdout, exitCode } = runCoop());
     } finally {
       if (curPar?.run?.isBroken?.()) rotateParRunner();
@@ -2829,16 +2518,15 @@ async function runCommandShell(c) {
   const ms = runStage(rec, `run:${tier}`, performance.now() - t0).toFixed(0);
   runTier(rec, tier);
   c.el.stdout.textContent = stdout;
-  c.el.result.textContent = `${isBash ? exitCode : rv}`;
-  runNote(rec, { stdoutBytes: stdout.length, ...(isBash ? { exitCode } : {}), tierups });
+  c.el.result.textContent = `${exitCode}`;
+  runNote(rec, { stdoutBytes: stdout.length, exitCode, tierups });
   if (status === 0 || status === 5) {
-    const summary = isBash ? `exit ${exitCode}` : `status ${status}`;
-    setState(c, 'done', `done (${tier}) · ${summary} · ${ms}ms`);
-    logTo(c, `${label} run (${tier}) → ${isBash ? `exit ${exitCode}` : rv} (status ${status}) in ${ms}ms`);
+    setState(c, 'done', `done (${tier}) · exit ${exitCode} · ${ms}ms`);
+    logTo(c, `bash run (${tier}) → exit ${exitCode} (status ${status}) in ${ms}ms`);
     runEnd(rec, { ok: true, status, result: rv });
   } else {
     setState(c, 'error', `run failed: status ${status} (1=decode 2=unsupported 3=trap)`);
-    logTo(c, `${label} run status ${status}`);
+    logTo(c, `bash run status ${status}`);
     runEnd(rec, { ok: false, status, result: rv });
   }
 }
@@ -2863,7 +2551,7 @@ async function runPlanCard(c) {
   }
   logTo(c, `validated version-1 plan → generated ${check.rootIr.length}B verified root IR`);
   const resolvedMods = [];
-  for (const mod of c.ex.modules || []) {
+  for (const mod of c.activeModules || c.ex.modules || []) {
     if (mod && typeof mod === 'object' && typeof mod.url === 'string') {
       setState(c, 'running', `fetching ${mod.url}…`);
       try {
@@ -2934,7 +2622,27 @@ async function runBashInteractive(c) {
   // A minimal TERMINAL model for the output pane (readline rung, #1496): the session's bytes are a
   // terminal stream, not plain text.
   const term = { rows: [''], row: 0, col: 0, esc: '' };
-  const render = () => { c.el.stdout.textContent = term.rows.join('\n'); };
+  const render = () => {
+    const text = term.rows.join('\n');
+    c.el.stdout.textContent = text;
+    const domOut = c.el.workbench?.querySelector('[data-domain-card="0"] .wb-dom-stdout');
+    if (domOut) {
+      domOut.textContent = text;
+    } else {
+      updateCardWorkbench(c, {
+        report: {
+          version: 1,
+          domains: [{
+            id: 0, parent_id: null, name: c.name, state: { kind: 'running' },
+            grants: [], stdout_bytes: text.length, stdout_preview: text,
+          }],
+          pipes: [], regions: [], offers: [],
+        },
+        telemetry: rec.telemetry?.snapshot() || null,
+        delta: null,
+      });
+    }
+  };
   const append = (text) => {
     for (const ch of text) {
       if (term.esc) {
@@ -3536,86 +3244,6 @@ async function runChibicc(c) {
     logTo(c, `compiled program status ${r.status}`);
     runEnd(rec, { ok: false, status: r.status, result: r.rv });
   }
-}
-
-// The **self-host** card (SELFHOST_C.md §7 step 5 — the capstone): chibicc compiles its *own* source in
-// the browser. Fetch `chibicc.temen` + the committed closure image (its cc1 TU sources + the ~96-file
-// glibc header closure `chibicc.h` pulls, + the self-host prelude), then run `chibicc.temen
-// --emit-object <selected TU>` over that memfs — chibicc compiling its own tokenizer / parser / codegen
-// into a linkable TEMEN-IR object, client-side. On the wasm-JIT every TU (giants included) compiles in a
-// few hundred ms; a bytecode fallback covers a missing emit. The emitted object IR shows in the pane.
-async function runSelfhost(c) {
-  const ex = c.ex;
-  setState(c, 'running', 'fetching compiler + sources…');
-  c.el.result.textContent = '';
-  c.el.stdout.textContent = '';
-  c.el.canvas.hidden = true;
-  const useJit = !!(ex.jit && c.el.jit && c.el.jit.checked);
-  const rec = runStart(c, { tier: useJit ? 'wasm-JIT' : 'interpreter' });
-  let compiler, image;
-  try {
-    compiler = await fetchTimed(rec, c, ex.url);
-    image = await fetchTimed(rec, c, ex.image);
-  } catch (e) {
-    setState(c, 'error', `${e.message} — run \`node build-selfhost-assets.mjs\` to generate the closure image`);
-    logTo(c, `fetch failed: ${e.message}`);
-    runNote(rec, { fetchError: e.message });
-    runEnd(rec, { ok: false });
-    return;
-  }
-  // The chosen TU (its memfs-relative path) — the dropdown, or the first TU if the control is absent.
-  const tu = c.el.tu ? c.el.tu.value : `frontend/chibicc/${ex.tus[0]}`;
-  const tuBytes = new TextEncoder().encode(tu);
-  const short = tu.split('/').pop();
-  setState(c, 'running', `compiling ${short}…${useJit ? ' [wasm-JIT]' : ''}`);
-  const gOn = c.el.gflag && c.el.gflag.checked ? 1 : 0;
-  runNote(rec, { tu: short, debugInfo: !!gOn });
-  const tCompile = performance.now();
-  let cstatus, tier = 'interpreter';
-  if (useJit) {
-    try {
-      cstatus = await runJitSelfhost(eng.ex, eng.memory, compiler, image, tuBytes, gOn, 'chibicc-selfhost');
-      tier = 'wasm-JIT';
-    } catch (e) {
-      logTo(c, `wasm-JIT self-host unavailable (${e.message}); falling back to the interpreter`);
-      runNote(rec, { jitFallbackReason: e.message });
-      cstatus = undefined;
-    }
-  }
-  if (cstatus === undefined) {
-    // Alloc all three buffers before writing (temen_alloc may detach linear memory), then run on bytecode.
-    const p = eng.ex.temen_alloc(compiler.length);
-    const ip = eng.ex.temen_alloc(image.length);
-    const tp = eng.ex.temen_alloc(tuBytes.length);
-    const view = new Uint8Array(eng.memory.buffer);
-    view.set(compiler, p);
-    view.set(image, ip);
-    view.set(tuBytes, tp);
-    eng.ex.temen_selfhost_emit_object_fs(p, compiler.length, ip, image.length, tp, tuBytes.length, gOn);
-    cstatus = eng.ex.temen_status();
-    eng.ex.temen_dealloc(p, compiler.length);
-    eng.ex.temen_dealloc(ip, image.length);
-    eng.ex.temen_dealloc(tp, tuBytes.length);
-  }
-  const compileMs = runStage(rec, `compile:${tier}`, performance.now() - tCompile);
-  runTier(rec, tier);
-  const obj = readModuleStdout();
-  const cstderr = readModuleStderr();
-  const ms = compileMs.toFixed(0);
-  runNote(rec, { objectBytes: obj.length });
-  logTo(c, `self-host (${tier}): ${short} → ${obj.length}B object IR in ${ms}ms (status ${cstatus})`);
-  if ((cstatus !== 0 && cstatus !== 5) || obj.length === 0) {
-    c.el.stdout.textContent = obj;
-    setState(c, 'error', `compile failed: status ${cstatus}${cstderr ? ` — ${cstderr.trim()}` : ''}`);
-    runEnd(rec, { ok: false, status: cstatus });
-    return;
-  }
-  const bar = '─'.repeat(12);
-  c.el.stdout.textContent =
-    `${bar} chibicc compiled its own ${short} → ${obj.length} B linkable TEMEN-IR object (${tier}) ${bar}\n${obj}`;
-  c.el.result.textContent = `${obj.length} B`;
-  setState(c, 'done', `compiled ${short} (${tier}) · ${obj.length} B object · ${ms}ms`);
-  runEnd(rec, { ok: true, status: cstatus, result: `${obj.length} B object` });
 }
 
 // Compile a **whole Nim program** in the browser with nimony's own driver, and run it (#958, #763). The
@@ -4555,12 +4183,12 @@ async function runSession(c, opts = {}) {
   // needs a served file (Doom reads its WAD at _start) is opened with temen_onramp_open_fs, which grants
   // the `fs` capability over the fetched blob; every other reactor guest uses plain temen_onramp_open.
   let file = null; // { name, data } served to the guest through the `fs` capability, if the card has one
-  if (ex.editable) {
-    // An editable reactor (the Uxntal card) serves the editor text as its file — the guest assembles it.
-    file = { name: ex.fileName, data: new TextEncoder().encode(c.editor.getValue()) };
-  } else if (c.userFile) {
-    file = c.userFile; // a .rom the user picked / dropped (`pickFile` cards) — served under the card's name
+  if (c.userFile) {
+    file = c.userFile; // a .rom the user picked / dropped (`pickFile` cards) — served under pickFileName
     logTo(c, `serving your ${c.userFileLabel} (${file.data.length}B) as ${file.name}`);
+  } else if (ex.editable) {
+    // An editable reactor (Uxntal Studio) serves the editor text as its file — the guest assembles it.
+    file = { name: ex.fileName, data: new TextEncoder().encode(c.editor.getValue()) };
   } else if (ex.file) {
     try {
       file = { name: ex.fileName, data: await fetchTimed(rec, c, ex.file) };
@@ -4737,6 +4365,21 @@ async function framesOn(bytes, file, n, jit) {
   return hs;
 }
 
+function recordParitySpeedup(c, interpMs, jitMs) {
+  const tInterp = createRunTelemetry({ demoId: c.name, mode: 'parity', executor: 'x1', backend: 'bytecode' });
+  tInterp.addStage('exec', Math.max(0.1, interpMs));
+  runHistory.push(tInterp.finish({ ok: true }));
+  const tJit = createRunTelemetry({ demoId: c.name, mode: 'parity', executor: 'x1', backend: 'wasm-jit' });
+  tJit.addStage('exec', Math.max(0.1, jitMs));
+  const tel = tJit.finish({ ok: true });
+  const delta = runHistory.push(tel);
+  const report = (eng && eng.ex ? readRunReport(eng.ex, eng.memory) : null) || c.lastReport || buildPreviewReport(c);
+  c.lastTelemetry = tel;
+  c.lastReport = report;
+  updateCardWorkbench(c, { report, telemetry: tel, delta });
+  return delta?.speedup && delta.speedup >= 1.15 ? ` · ${delta.speedup.toFixed(1)}× faster` : '';
+}
+
 async function proveParity(c) {
   if (broken) return;
   await stopReactor(); // a parity run supersedes any running reactor loop
@@ -4747,8 +4390,8 @@ async function proveParity(c) {
   let bytes, file = null;
   try {
     bytes = await fetchModule(ex.url);
-    if (ex.editable) file = { name: ex.fileName, data: new TextEncoder().encode(c.editor.getValue()) };
-    else if (c.userFile) file = c.userFile;
+    if (c.userFile) file = c.userFile;
+    else if (ex.editable) file = { name: ex.fileName, data: new TextEncoder().encode(c.editor.getValue()) };
     else if (ex.file) file = { name: ex.fileName, data: await fetchModule(ex.file) };
   } catch (e) {
     setState(c, 'error', `${e.message}`);
@@ -4758,17 +4401,21 @@ async function proveParity(c) {
   }
   const N = 30;
   try {
-    // Yield a paint so "proving…" lands before the synchronous interpreter frames block the thread.
     await new Promise((r) => setTimeout(r, 30));
+    const t0 = performance.now();
     const interpH = await framesOn(bytes, file, N, false);
+    const interpMs = performance.now() - t0;
+    const t1 = performance.now();
     const jitH = await framesOn(bytes, file, N, true);
+    const jitMs = performance.now() - t1;
     const n = Math.min(interpH.length, jitH.length);
     let mismatch = -1;
     for (let i = 0; i < n; i++) if (interpH[i] !== jitH[i]) { mismatch = i; break; }
     const identical = mismatch === -1 && interpH.length === jitH.length && n > 0;
     if (identical) {
-      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical framebuffer across ${n} frames`);
-      logTo(c, `parity: ${n} frames byte-identical on both tiers`);
+      const sp = recordParitySpeedup(c, interpMs, jitMs);
+      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical framebuffer across ${n} frames${sp}`);
+      logTo(c, `parity: ${n} frames byte-identical (${interpMs.toFixed(0)}ms interp vs ${jitMs.toFixed(0)}ms wasm-JIT${sp})`);
     } else {
       setState(c, 'error', `✗ tiers diverged at frame ${mismatch} (interp ${interpH.length} / jit ${jitH.length} frames)`);
       logTo(c, `parity: diverged at frame ${mismatch}`);
@@ -4782,10 +4429,6 @@ async function proveParity(c) {
   }
 }
 
-// The module twin of proveParity: run the SAME on-ramp module (with the same editor stdin) on the
-// interpreter and on the wasm-JIT tier and assert the captured **stdout** is byte-identical — the
-// "verified ⇒ same result on both tiers" claim for a run-to-completion guest (framebuffer demos prove
-// it per-frame instead). This is exactly what browser-jit-module-test.mjs asserts in CI.
 async function proveModuleParity(c) {
   if (broken) return;
   await stopReactor();
@@ -4808,22 +4451,19 @@ async function proveModuleParity(c) {
     if (enc.length > 0) stdinBytes = enc;
   }
   try {
-    // Yield a paint so "proving…" lands before the synchronous interpreter run blocks the thread.
     await new Promise((r) => setTimeout(r, 30));
-    // A warm card runs the two **warm** tiers, so prove those agree: warm-interp (`temen_warm_eval`) ≡
-    // warm+JIT (`runWarmCoop`: `eval_run` on the pump, whole or in regions), both evaluating over the same
-    // restored snapshot.
     if (ex.warm) {
       if (!ensureWarmSession(bytes, ex.url)) throw new Error('warm session unavailable for this module');
+      const t0 = performance.now();
       const interpOut = warmEval(stdinBytes).stdout;
-      let warmJitOut;
+      const interpMs = performance.now() - t0;
+      let warmJitOut, jitMs = 0;
       try {
+        const t1 = performance.now();
         await runWarmCoop(eng.ex, eng.memory, stdinBytes, `${ex.url}#coop`);
+        jitMs = performance.now() - t1;
         warmJitOut = readModuleStdout();
       } catch (e) {
-        // A guest with nothing for the emitted tier (status 2) has only one warm tier — the warm
-        // interpreter, which already ran above. That's the documented fallback, not a failure: report
-        // the single-tier result rather than erroring the card.
         if (eng.ex.temen_status() === 2) {
           setState(c, 'done', `✓ warm-interp only — nothing for the emitted tier in this guest (${interpOut.length}B stdout)`);
           logTo(c, `parity: warm+JIT declined; the warm interpreter carries this guest`);
@@ -4834,23 +4474,25 @@ async function proveModuleParity(c) {
         return;
       }
       if (interpOut === warmJitOut) {
-        setState(c, 'done', `✓ warm-interp ≡ warm+JIT — byte-identical stdout (${warmJitOut.length}B)`);
-        logTo(c, `parity: ${warmJitOut.length}B stdout byte-identical on both warm tiers`);
+        const sp = recordParitySpeedup(c, interpMs, jitMs);
+        setState(c, 'done', `✓ warm-interp ≡ warm+JIT — byte-identical stdout (${warmJitOut.length}B)${sp}`);
+        logTo(c, `parity: ${warmJitOut.length}B stdout byte-identical (${interpMs.toFixed(0)}ms interp vs ${jitMs.toFixed(0)}ms warm+JIT${sp})`);
       } else {
         setState(c, 'error', `✗ warm tiers diverged (interp ${interpOut.length}B / jit ${warmJitOut.length}B stdout)`);
         logTo(c, `parity: warm stdout diverged (interp ${interpOut.length}B vs jit ${warmJitOut.length}B)`);
       }
       return;
     }
+    const t0 = performance.now();
     const interp = moduleInterp(bytes, stdinBytes);
-    let jitOut;
+    const interpMs = performance.now() - t0;
+    let jitOut, jitMs = 0;
     try {
+      const t1 = performance.now();
       await runJitModule(eng.ex, eng.memory, bytes, stdinBytes);
+      jitMs = performance.now() - t1;
       jitOut = readModuleStdout();
     } catch (e) {
-      // A **declared** decline (#1233: e.g. the Forth kernel's thread words reached from its emitted
-      // outer loop) is the documented fallback, not a failure — the interpreter carries the program;
-      // report the single-tier result, as the warm path does above.
       if (/declined to the interpreter/.test(e.message)) {
         setState(c, 'done', `✓ interpreter only — wasm-JIT declined this program (${interp.stdout.length}B stdout)`);
         logTo(c, `parity: wasm-JIT declined (${e.message}); the interpreter carries this program`);
@@ -4861,8 +4503,9 @@ async function proveModuleParity(c) {
       return;
     }
     if (interp.stdout === jitOut) {
-      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical stdout (${jitOut.length}B)`);
-      logTo(c, `parity: ${jitOut.length}B stdout byte-identical on both tiers`);
+      const sp = recordParitySpeedup(c, interpMs, jitMs);
+      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical stdout (${jitOut.length}B)${sp}`);
+      logTo(c, `parity: ${jitOut.length}B stdout byte-identical (${interpMs.toFixed(0)}ms interp vs ${jitMs.toFixed(0)}ms wasm-JIT${sp})`);
     } else {
       setState(c, 'error', `✗ tiers diverged (interp ${interp.stdout.length}B / jit ${jitOut.length}B stdout)`);
       logTo(c, `parity: stdout diverged (interp ${interp.stdout.length}B vs jit ${jitOut.length}B)`);
@@ -4876,10 +4519,6 @@ async function proveModuleParity(c) {
   }
 }
 
-// The chibicc-card twin of `proveModuleParity`: run **pass 1** (chibicc compiling the editor's C) on both
-// tiers and assert the emitted TEMEN-IR text is byte-identical — the compiler is the run-to-completion
-// guest, its stdout is the IR. This is what `coop_open_fs_compiles_c_with_chibicc_as_a_root_leaf` asserts
-// natively.
 async function proveChibiccParity(c) {
   if (broken) return;
   await stopReactor();
@@ -4896,7 +4535,6 @@ async function proveChibiccParity(c) {
     c.el.prove.disabled = false;
     return;
   }
-  // The card's own program: a `//// child:` program below it compiles on its own (#2219).
   const srcBytes = new TextEncoder().encode(splitChildren(c.editor.getValue()).parent);
   if (srcBytes.length === 0) {
     setState(c, 'error', 'empty source');
@@ -4904,12 +4542,10 @@ async function proveChibiccParity(c) {
     c.el.prove.disabled = false;
     return;
   }
-  // Both tiers must compile with the same `-g` setting for the IR to match (it's a byte differential).
   const gOn = c.el.gflag && c.el.gflag.checked ? 1 : 0;
   try {
-    // Yield a paint so "proving…" lands before the synchronous interpreter compile blocks the thread.
     await new Promise((r) => setTimeout(r, 30));
-    // Interpreter pass 1.
+    const t0 = performance.now();
     const p = eng.ex.temen_alloc(compiler.length);
     const sp = eng.ex.temen_alloc(srcBytes.length);
     const view = new Uint8Array(eng.memory.buffer);
@@ -4918,11 +4554,13 @@ async function proveChibiccParity(c) {
     eng.ex.temen_run_onramp_fs(p, compiler.length, 0, 0, sp, srcBytes.length, gOn);
     eng.ex.temen_dealloc(p, compiler.length);
     eng.ex.temen_dealloc(sp, srcBytes.length);
+    const interpMs = performance.now() - t0;
     const interpIr = readModuleStdout();
-    // wasm-JIT pass 1.
-    let jitIr;
+    let jitIr, jitMs = 0;
     try {
+      const t1 = performance.now();
       await runJitCompiler(eng.ex, eng.memory, compiler, srcBytes, gOn);
+      jitMs = performance.now() - t1;
       jitIr = readModuleStdout();
     } catch (e) {
       setState(c, 'error', `✗ wasm-JIT unavailable: ${e.message}`);
@@ -4930,78 +4568,12 @@ async function proveChibiccParity(c) {
       return;
     }
     if (interpIr === jitIr) {
-      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical Temen IR (${jitIr.length}B)`);
-      logTo(c, `parity: ${jitIr.length}B emitted IR byte-identical on both tiers`);
+      const spd = recordParitySpeedup(c, interpMs, jitMs);
+      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical Temen IR (${jitIr.length}B)${spd}`);
+      logTo(c, `parity: ${jitIr.length}B emitted IR byte-identical (${interpMs.toFixed(0)}ms interp vs ${jitMs.toFixed(0)}ms wasm-JIT${spd})`);
     } else {
       setState(c, 'error', `✗ tiers diverged (interp ${interpIr.length}B / jit ${jitIr.length}B IR)`);
       logTo(c, `parity: emitted IR diverged (interp ${interpIr.length}B vs jit ${jitIr.length}B)`);
-    }
-  } catch (e) {
-    setState(c, 'error', `parity run failed: ${e.message}`);
-    logTo(c, `parity run failed: ${e.message}`);
-  } finally {
-    c.el.run.disabled = broken;
-    c.el.prove.disabled = false;
-  }
-}
-
-// The self-host twin of `proveChibiccParity`: compile the selected chibicc TU to an object on both the
-// bytecode interpreter and the wasm-JIT and assert the emitted object IR is byte-identical — the same
-// interp≡JIT guarantee `coop_open_fs_compiles_c_with_chibicc_as_a_root_leaf` proves natively, now over
-// chibicc's own source.
-async function proveSelfhostParity(c) {
-  if (broken) return;
-  await stopReactor();
-  const ex = c.ex;
-  setState(c, 'running', 'proving interpreter ≡ wasm-JIT…');
-  c.el.run.disabled = true;
-  c.el.prove.disabled = true;
-  let compiler, image;
-  try {
-    compiler = await fetchModule(ex.url);
-    image = await fetchModule(ex.image);
-  } catch (e) {
-    setState(c, 'error', `${e.message}`);
-    c.el.run.disabled = broken;
-    c.el.prove.disabled = false;
-    return;
-  }
-  const tu = c.el.tu ? c.el.tu.value : `frontend/chibicc/${ex.tus[0]}`;
-  const short = tu.split('/').pop();
-  const tuBytes = new TextEncoder().encode(tu);
-  const gOn = c.el.gflag && c.el.gflag.checked ? 1 : 0;
-  try {
-    // Yield a paint so "proving…" lands before the synchronous interpreter compile blocks the thread.
-    await new Promise((r) => setTimeout(r, 30));
-    // Interpreter emit-object.
-    const p = eng.ex.temen_alloc(compiler.length);
-    const ip = eng.ex.temen_alloc(image.length);
-    const tp = eng.ex.temen_alloc(tuBytes.length);
-    const view = new Uint8Array(eng.memory.buffer);
-    view.set(compiler, p);
-    view.set(image, ip);
-    view.set(tuBytes, tp);
-    eng.ex.temen_selfhost_emit_object_fs(p, compiler.length, ip, image.length, tp, tuBytes.length, gOn);
-    eng.ex.temen_dealloc(p, compiler.length);
-    eng.ex.temen_dealloc(ip, image.length);
-    eng.ex.temen_dealloc(tp, tuBytes.length);
-    const interpObj = readModuleStdout();
-    // wasm-JIT emit-object.
-    let jitObj;
-    try {
-      await runJitSelfhost(eng.ex, eng.memory, compiler, image, tuBytes, gOn);
-      jitObj = readModuleStdout();
-    } catch (e) {
-      setState(c, 'error', `✗ wasm-JIT unavailable: ${e.message}`);
-      logTo(c, `parity: JIT self-host failed: ${e.message}`);
-      return;
-    }
-    if (interpObj === jitObj && interpObj.length > 0) {
-      setState(c, 'done', `✓ interpreter ≡ wasm-JIT — byte-identical object for ${short} (${jitObj.length}B)`);
-      logTo(c, `parity: ${short} → ${jitObj.length}B object byte-identical on both tiers`);
-    } else {
-      setState(c, 'error', `✗ tiers diverged (interp ${interpObj.length}B / jit ${jitObj.length}B)`);
-      logTo(c, `parity: ${short} object diverged (interp ${interpObj.length}B vs jit ${jitObj.length}B)`);
     }
   } catch (e) {
     setState(c, 'error', `parity run failed: ${e.message}`);
@@ -5491,7 +5063,8 @@ async function startDebug(c, opts = null) {
     if (opts?.reactorEntrySp) launchArgs.reactorEntrySp = true;
     else if (!isAttach) launchArgs.args = [];
     if (binaryModule) launchArgs.stopOnEntry = true;
-    if (c.ex.kind === 'chibicc' || c.ex.mode === 'onramp' || binaryModule) {
+    const curMode = c.el.mode ? c.el.mode.value : c.ex.mode;
+    if (c.ex.kind === 'chibicc' || curMode === 'onramp' || binaryModule) {
       launchArgs.powerbox = 'onramp';
     }
     if (c.ex.kind === 'module' && c.editor) {
@@ -5800,10 +5373,13 @@ async function runDemo(c) {
   if (ex.kind === 'session') return runSession(c);
   if (ex.kind === 'pg') return runPg(c);
   if (ex.kind === 'chibicc') return runChibicc(c);
-  if (ex.kind === 'selfhost') return runSelfhost(c);
   if (ex.kind === 'nimc') return runNimc(c);
   if (ex.kind === 'plan') return runPlanCard(c);
-  if (ex.kind === 'shell' || ex.kind === 'bash') return runCommandShell(c);
+  if (ex.kind === 'bash-studio') {
+    const interactive = !c.el.bashMode || c.el.bashMode.value.includes('bash -i');
+    return interactive ? runBashInteractive(c) : runCommandShell(c);
+  }
+  if (ex.kind === 'bash') return runCommandShell(c);
   if (ex.kind === 'bash-i' || ex.kind === 'bash-i-coop') return runBashInteractive(c);
   if (ex.kind === 'module') return runModule(c);
   if (ex.kind === 'jspb') return runJsPowerbox(c);
@@ -5901,20 +5477,21 @@ async function shareCard(c) {
 }
 
 // Apply a shared editor state from the URL hash (`#demo=<slug>&src=<b64url>`) once at startup: seed the
-// target card's editor and open it in focused Workbench view.
+// target card's editor and open it in focused Workbench view. Returns true if a demo was matched.
 function applyHash() {
-  if (!location.hash) return;
+  if (!location.hash) return false;
   let params;
-  try { params = new URLSearchParams(location.hash.slice(1)); } catch { return; }
+  try { params = new URLSearchParams(location.hash.slice(1)); } catch { return false; }
   const id = params.get('demo');
-  if (!id) return;
+  if (!id) return false;
   const c = cards.find((card) => card.id === id);
-  if (!c) return;
+  if (!c) return false;
   const src = params.get('src');
   if (src != null && c.editor) {
     try { c.editor.setValue(fromB64Url(src)); } catch { /* malformed payload — leave the default */ }
   }
   selectWorkbenchDemo(c, { focus: true, updateHash: false });
+  return true;
 }
 
 const POWERBOX_MODES = [
@@ -5933,38 +5510,33 @@ function buildCard(name, ex) {
   section.append(el('h2', 'demo-title', name));
   section.append(el('p', 'desc', ex.desc || ''));
 
-  // Temen text (no `kind`) and editable modules (Lua/SQL/Postgres) get an editor; a fixed C guest or a
-  // reactor gets a lightweight read-only note (its "source" is a pre-built binary).
   const editable = !ex.kind || !!ex.editable;
-  // A card with a dropdown of programs (`ex.programs`, the Nim card's): the picked program is the
-  // editor's default source, so Reset restores it, and the pick persists as an edit does.
+  const isBashStudio = ex.kind === 'bash-studio';
   const programs = ex.programs || null;
   let program = programs && (programs.find((p) => p.name === loadSaved(id + ':program')) || programs[0]);
   let dflt = program ? program.src : (ex.src || '');
   let editor = null;
+  let editorWrap = null;
   if (editable) {
     const ta = el('textarea');
     ta.value = dflt;
-    const wrap = el('div', 'editor');
-    wrap.appendChild(ta);
-    section.appendChild(wrap);
+    editorWrap = el('div', 'editor');
+    editorWrap.appendChild(ta);
+    section.appendChild(editorWrap);
     editor = createEditor(ta, ex.lang || 'temen');
     // Restore a previously edited source, then persist every edit under this card's slug.
     const saved = loadSaved(id);
     if (saved != null && saved !== dflt) editor.setValue(saved);
     editor.onChange(() => saveSrc(id, editor.getValue(), dflt));
-    // Debug-capable cards: a gutter click toggles a breakpoint (live-synced to an active session), and
-    // the demo may pre-place one. (`c` is referenced by the click closure, which only fires post-build.)
     if (ex.debug) {
-      if (ex.bp != null) editor.toggleBreakpoint(ex.bp);
+      const initBp = program && program.bp !== undefined ? program.bp : ex.bp;
+      if (initBp != null) editor.toggleBreakpoint(initBp);
       editor.onGutterClick((line) => {
         editor.toggleBreakpoint(line);
         if (dapCard === c) queueDapOp(() => dapSyncBreakpoints(c));
       });
     }
   }
-  // A card that defines its powerbox in JS (`kind: 'jspb'`) gets a second editor: the guest above, the
-  // JavaScript that implements the capabilities it imports here. Both are editable and both persist.
   let jsEditor = null;
   if (ex.js) {
     section.appendChild(el('p', 'desc', 'the powerbox — one JavaScript function per capability the guest imports:'));
@@ -5980,12 +5552,8 @@ function buildCard(name, ex) {
   }
   if (!editable) {
     section.appendChild(el('pre', 'note',
-      ex.kind === 'bash-i' || ex.kind === 'bash-i-coop'
-        ? `Real GNU bash, interactive (${ex.url}). Click Run to start the session, then type at the prompt in the input below — every key goes to the terminal (readline line editing, arrows, Ctrl+C / Ctrl+D / Ctrl+Z). Stop tears the session down.`
-        : ex.kind === 'session'
+      ex.kind === 'session'
         ? `Pre-built on-ramp reactor module (${ex.url}). Click Run — the page calls tick() once per animation frame; the arrow keys steer it through the keyboard capability.`
-        : ex.kind === 'selfhost'
-        ? `chibicc compiling its own source. Pick one of chibicc’s cc1 translation units and click Run — chibicc.temen compiles that file to a linkable TEMEN-IR object, reading its ~96-file glibc header closure from the seeded in-memory filesystem, entirely in your browser. The emitted object appears below; "Prove interp ≡ JIT" recompiles it on both engines and checks they’re byte-identical.`
         : `Pre-built on-ramp module (${ex.url}). Click Run — it executes as a real C/C++ guest via temen_run_onramp; its stdout appears below.`));
   }
 
@@ -5998,23 +5566,9 @@ function buildCard(name, ex) {
       o.value = v;
       modeSel.appendChild(o);
     }
-    modeSel.value = ex.mode;
+    modeSel.value = (program && program.mode) || ex.mode;
     const l = el('label', null, 'powerbox ');
     l.appendChild(modeSel);
-    controls.appendChild(l);
-  }
-  // The self-host card picks which of chibicc's own cc1 TUs to compile; the option value is the TU's
-  // memfs-relative path (its key in the seeded closure image), read by `runSelfhost`.
-  let tuSel = null;
-  if (ex.kind === 'selfhost') {
-    tuSel = el('select');
-    for (const tu of ex.tus || []) {
-      const o = el('option', null, tu);
-      o.value = `frontend/chibicc/${tu}`;
-      tuSel.appendChild(o);
-    }
-    const l = el('label', null, 'translation unit ');
-    l.appendChild(tuSel);
     controls.appendChild(l);
   }
   let progSel = null;
@@ -6026,13 +5580,21 @@ function buildCard(name, ex) {
     l.appendChild(progSel);
     controls.appendChild(l);
   }
+  let bashModeSel = null;
+  if (isBashStudio) {
+    bashModeSel = el('select', 'bash-mode');
+    for (const m of ex.bashModes || ['Interactive terminal (bash -i)', 'Script runner (bash -c)']) {
+      bashModeSel.appendChild(el('option', null, m));
+    }
+    const l = el('label', null, 'mode ');
+    l.appendChild(bashModeSel);
+    controls.appendChild(l);
+  }
   const runBtn = el('button', 'run', 'Run');
   runBtn.disabled = true;
   const stopBtn = el('button', 'stop', 'Stop');
   stopBtn.disabled = true;
   controls.append(runBtn, stopBtn);
-  // Editable cards get Reset (restore the demo's default source) + Share (copy a permalink of the
-  // current editor contents). A fixed/reactor card has no editable source, so neither applies.
   let resetBtn = null, shareBtn = null;
   if (editable) {
     resetBtn = el('button', 'reset', 'Reset');
@@ -6041,22 +5603,16 @@ function buildCard(name, ex) {
     shareBtn.title = 'Copy a link that reproduces the current editor contents';
     controls.append(resetBtn, shareBtn);
   }
-  // The chibicc C card gets a "debug info (-g)" checkbox: off by default (chibicc then compiles clean,
-  // fast IR — the `debug.*` waist is ~a third of the output). Ticking it makes chibicc emit the source
-  // waist (so Run shows the `debug.*` sections) and enables source-level C debugging via the Debug
-  // button below. Default-on for a card that carries `gOn` (the ready-to-debug demo).
   let gflag = null;
   if (ex.kind === 'chibicc') {
     const l = el('label', 'jit-label');
     l.title = 'Emit chibicc’s debug info (source lines + variable names). Off = clean, fast IR; on = debuggable.';
     gflag = el('input');
     gflag.type = 'checkbox';
-    gflag.checked = !!ex.gOn;
+    gflag.checked = !!(program && program.gOn !== undefined ? program.gOn : ex.gOn);
     l.append(gflag, ' debug info (-g)');
     controls.appendChild(l);
   }
-  // A debug-capable card gets a Debug button (starts a worker-hosted DAP session on the bytecode
-  // engine — source-level for Temen/-g C, automatic on-demand IR disassembly for binary `.temen`).
   const hasDbgPanel = !!(ex.debug || ex.kind === 'session' || (ex.kind === 'module' && ex.url));
   let debugBtn = null;
   if (ex.debug || (ex.kind === 'module' && ex.url)) {
@@ -6072,25 +5628,16 @@ function buildCard(name, ex) {
   let jit = null;
   let proveBtn = null;
   if (ex.jit) {
-    // A reactor emits its per-frame tick(); a module (and the chibicc compiler) emits the whole _start.
-    // The parity check compares the framebuffer (reactor, per frame) or the stdout / emitted IR
-    // (module / chibicc, run-to-completion) accordingly.
-    const isModule = ex.kind === 'module' || ex.kind === 'chibicc' || ex.kind === 'selfhost';
+    const isModule = ex.kind === 'module' || ex.kind === 'chibicc';
     const l = el('label', 'jit-label');
     l.title = isModule
       ? 'Run the whole guest (_start) on emitted wasm (wasm-JIT tier) instead of the interpreter'
       : 'Run the reactor’s tick() on emitted wasm (wasm-JIT tier) instead of the interpreter';
     jit = el('input', 'jit-toggle');
     jit.type = 'checkbox';
-    // Default the wasm-JIT tier ON for every jit card — including warm-snapshot cards (QuickJS/Tcl),
-    // which now default to the accelerated warm cascade warm+JIT → warm-coop → warm-interp (#816): init
-    // stays paid-once via the snapshot, and the eval runs ~10x faster on emitted wasm than the warm
-    // interpreter (bench_warm_coop.mjs), even cold. Unticking forces the plain warm interpreter (a tier
-    // comparison / the "Prove interp ≡ JIT" baseline).
     jit.checked = true;
     l.append(jit, ' wasm-JIT');
     controls.appendChild(l);
-    // "Prove it": run the guest on both tiers and assert the result is byte-identical.
     proveBtn = el('button', 'prove', 'Prove interp ≡ JIT');
     proveBtn.title = isModule
       ? 'Run the guest on the interpreter and the wasm-JIT tier and check stdout is byte-identical'
@@ -6099,6 +5646,7 @@ function buildCard(name, ex) {
     controls.appendChild(proveBtn);
   }
   let parallel = null;
+  let parallelLabel = null;
   if (ex.parallel) {
     const l = el('label', 'jit-label');
     const canPar = !!self.crossOriginIsolated;
@@ -6111,17 +5659,15 @@ function buildCard(name, ex) {
     parallel.disabled = !canPar;
     l.append(parallel, ' parallel (Workers)');
     controls.appendChild(l);
+    parallelLabel = l;
   }
   const state = el('span', 'state', 'ready');
   state.dataset.state = 'ready';
   controls.appendChild(state);
   section.appendChild(controls);
 
-  // #1122 — the interactive bash card's terminal input line: Enter sends the line (+ '\n') into
-  // the session's line discipline; Ctrl+C / Ctrl+D send the raw control bytes. Wired by
-  // `runBashInteractive` (disabled until a session is live).
   let term = null;
-  if (ex.kind === 'bash-i' || ex.kind === 'bash-i-coop') {
+  if (isBashStudio || ex.kind === 'bash-i' || ex.kind === 'bash-i-coop') {
     term = el('input', 'term-input');
     term.type = 'text';
     term.placeholder = 'type a command and press Enter (Ctrl+C / Ctrl+D work) — Run starts the session';
@@ -6132,10 +5678,6 @@ function buildCard(name, ex) {
     section.appendChild(term);
   }
 
-  // Reactor cards get a **scrub bar**: the run's keyframe ladder made steerable (#1457). Hidden until
-  // this card's reactor is the live one. Dragging the range pauses the loop and seeks — restore the
-  // newest keyframe at or before the target, then re-run forward over the taped input; Resume plays on
-  // from wherever you stopped, abandoning the future you scrubbed past.
   let scrubRow = null;
   if (ex.kind === 'session') {
     const wrap = el('div', 'scrub');
@@ -6159,10 +5701,6 @@ function buildCard(name, ex) {
     wrap.append(back, range, fwd, label, resume, inspect);
     section.appendChild(wrap);
     scrubRow = { wrap, range, label, resume, inspect, back, fwd };
-    // A seek is reactor work: it runs the frames it crosses, so it waits for a frame in flight. A drag
-    // fires faster than frames replay, so a seek waiting its turn takes the latest target instead of
-    // queueing another. The bar shows the target at once, so a step taken before the seek lands counts
-    // from where it is going.
     let seekWanted = null;
     const seekTo = (t) => {
       if (!scrub) return;
@@ -6189,9 +5727,6 @@ function buildCard(name, ex) {
     inspect.addEventListener('click', () => inspectReactorInDebugger(c));
   }
 
-  // …and a **save-state** row (#1458): freeze this guest to a §12 artifact in IndexedDB and come back
-  // to it later — after a Stop, after a reload, after closing the tab. Unlike the scrub row this one is
-  // always visible, because Load is exactly what you want on a cold page where nothing is running.
   let saveRow = null;
   if (ex.kind === 'session') {
     const wrap = el('div', 'savestate');
@@ -6252,13 +5787,9 @@ function buildCard(name, ex) {
   out.append(canvas, gpucanvas, legacyDetails);
   section.appendChild(out);
 
-  // On-screen dpad for the interactive reactors: arrows steer, plus the action keys Doom's menus/play
-  // use. Only rendered for reactor cards; CSS shows it on touch / narrow screens. Each button dispatches
-  // the same keyboard-cap event as the physical key (pressed on pointerdown, released on up/leave).
   let dpad = null;
   if (ex.kind === 'session') {
     dpad = el('div', 'dpad');
-    // [label, JS keyCode] — arrows (37/38/40/39), fire (Ctrl 17), use (Space 32), enter (13), esc (27).
     for (const [label, code] of [['←', 37], ['↑', 38], ['↓', 40], ['→', 39], ['fire', 17], ['use', 32], ['↵', 13], ['esc', 27]]) {
       const b = el('button', 'dkey', label);
       b.type = 'button';
@@ -6272,10 +5803,6 @@ function buildCard(name, ex) {
     }
     section.appendChild(dpad);
   }
-  // Pointer + wheel over the canvas → the `mouse` capability, for cards that declare `mouse` (the Uxn
-  // card's Varvara Mouse device). Coordinates map from the CSS-scaled canvas to frame pixels; JS
-  // `buttons` (1 left, 2 right, 4 middle) are remapped to Varvara's (1 left, 2 middle, 4 right). Only
-  // while this card's loop runs, so an idle canvas never queues events.
   if (ex.kind === 'session' && ex.mouse) {
     const pointer = (e) => {
       if (reactorRAF === null || activeReactorCard !== c) return;
@@ -6298,8 +5825,6 @@ function buildCard(name, ex) {
     canvas.style.touchAction = 'none';
   }
 
-  // Debugger panel (worker-hosted DAP over the bytecode engine, #3363): step controls, call stack,
-  // automatic Temen IR disassembly viewer for stripped binaries/reactors, and live Variables pane.
   let dbg = null, dbgVars = null, dbgStack = null, dbgSource = null, dbgResumeFast = null;
   if (hasDbgPanel) {
     dbg = el('div', 'dbg');
@@ -6321,8 +5846,6 @@ function buildCard(name, ex) {
       mk('⤼ Step Over', 'Step over the next source line', 'next'),
       mk('↳ Step In', 'Step into a call', 'stepIn'),
       mk('↰ Step Out', 'Run to the caller', 'stepOut'),
-      // Reverse debugging (bytecode backend, deterministic replay): step one op back, or run backward
-      // to the previous breakpoint.
       mk('⤺ Step Back', 'Re-execute to one step earlier', 'stepBack'),
       mk('◀◀ Reverse', 'Run backward to the previous breakpoint', 'reverseContinue'),
       dbgResumeFast,
@@ -6338,11 +5861,30 @@ function buildCard(name, ex) {
   const workbench = createWorkbenchController(workbenchEl);
   const c = {
     name, ex, editor, jsEditor, id, workbench,
-    el: { section, out, legacyDetails, dpad, state, result, stdout, log: logEl, canvas, gpucanvas, workbench: workbenchEl, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
+    activeModules: (program && program.modules) || ex.modules || null,
+    el: {
+      section, out, legacyDetails, dpad, state, result, stdout, log: logEl, canvas, gpucanvas,
+      workbench: workbenchEl, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn,
+      mode: modeSel, prog: progSel, bashMode: bashModeSel, editorWrap, parallelLabel,
+      jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn,
+      dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term,
+    },
   };
-  // `pickFile` cards: a file input + the canvas as a drop target. The picked file replaces the card's
-  // served file (`c.userFile`, under the same guest-visible name) for every later Run; a running loop
-  // restarts on it right away. Pick nothing to keep the card's own file.
+
+  if (isBashStudio && bashModeSel) {
+    const syncBashMode = () => {
+      const interactive = bashModeSel.value.includes('bash -i');
+      if (editorWrap) editorWrap.hidden = interactive;
+      if (resetBtn) resetBtn.hidden = interactive;
+      if (shareBtn) shareBtn.hidden = interactive;
+      if (parallelLabel) parallelLabel.hidden = interactive;
+      if (term) term.hidden = !interactive;
+      if (!interactive) refreshAll();
+    };
+    bashModeSel.addEventListener('change', syncBashMode);
+    syncBashMode();
+  }
+
   if (ex.pickFile) {
     const row = el('div', 'pick');
     const input = el('input');
@@ -6354,9 +5896,10 @@ function buildCard(name, ex) {
     section.appendChild(row);
     const take = async (f) => {
       if (!f) return;
-      c.userFile = { name: ex.fileName, data: new Uint8Array(await f.arrayBuffer()) };
+      const targetName = ex.pickFileName || ex.fileName;
+      c.userFile = { name: targetName, data: new Uint8Array(await f.arrayBuffer()) };
       c.userFileLabel = f.name;
-      logTo(c, `picked ${f.name} (${c.userFile.data.length}B) — it runs as ${ex.fileName}; reload the page to go back to the demo`);
+      logTo(c, `picked ${f.name} (${c.userFile.data.length}B) — it runs as ${targetName}; click Reset to return to Uxntal source`);
       if (activeReactorCard === c) runDemo(c);
     };
     input.addEventListener('change', () => take(input.files[0]));
@@ -6365,15 +5908,11 @@ function buildCard(name, ex) {
   }
   runBtn.addEventListener('click', () => runDemo(c));
   if (debugBtn) debugBtn.addEventListener('click', () => startDebug(c));
-  // chibicc: the Debug button needs debug info, so it tracks the "-g" checkbox (source-level C debugging
-  // is only possible with the emitted `debug.*` waist). Non-chibicc debug cards leave it engine-gated.
   if (gflag && debugBtn) {
     const syncDbg = () => { debugBtn.disabled = broken || !engineReady || !gflag.checked; };
     gflag.addEventListener('change', syncDbg);
     c._syncDbgBtn = syncDbg;
   }
-  // Clicking a variable's ● toggle arms/clears a data breakpoint; clicking a thread button focuses that
-  // thread's stack; clicking a stack frame or IR disassembly line inspects / toggles IR breakpoints.
   if (dbgVars) dbgVars.addEventListener('click', (ev) => {
     const w = ev.target.closest('button[data-watch]');
     if (w && !w.disabled) { dapToggleWatch(c, w.dataset.watch); return; }
@@ -6390,41 +5929,57 @@ function buildCard(name, ex) {
   });
   stopBtn.addEventListener('click', () => stopDemo(c));
   if (proveBtn) {
-    const prove = c.ex.kind === 'chibicc' ? proveChibiccParity : c.ex.kind === 'selfhost' ? proveSelfhostParity : c.ex.kind === 'module' ? proveModuleParity : proveParity;
+    const prove = c.ex.kind === 'chibicc' ? proveChibiccParity : c.ex.kind === 'module' ? proveModuleParity : proveParity;
     proveBtn.addEventListener('click', () => prove(c));
   }
-  // Picking a program replaces the editor's contents with it, as Reset would.
   if (progSel) progSel.addEventListener('change', () => {
     program = programs.find((p) => p.name === progSel.value);
+    if (!program) return;
     dflt = program.src;
+    c.activeModules = program.modules || ex.modules || null;
+    c.userFile = null;
+    c.userFileLabel = null;
     editor.setValue(dflt);
     clearSaved(id);
     saveSrc(id + ':program', program.name, programs[0].name);
     editor.clearError();
-    setState(c, 'ready', `loaded the ${program.name} program`);
+    if (modeSel && program.mode) modeSel.value = program.mode;
+    if (gflag && program.gOn !== undefined) {
+      gflag.checked = !!program.gOn;
+      c._syncDbgBtn?.();
+    }
+    if (ex.debug && editor) {
+      editor.clearBreakpoints();
+      if (program.bp != null) editor.toggleBreakpoint(program.bp);
+    }
+    setState(c, 'ready', `loaded ${program.name}`);
+    refreshPreviewWorkbench(c);
   });
   if (resetBtn) resetBtn.addEventListener('click', () => {
+    c.userFile = null;
+    c.userFileLabel = null;
     editor.setValue(dflt);
     clearSaved(id);
     editor.clearError();
     if (jsEditor) { jsEditor.setValue(ex.js); clearSaved(id + ':js'); }
     setState(c, 'ready', 'reset to the original source');
+    refreshPreviewWorkbench(c);
   });
   if (shareBtn) shareBtn.addEventListener('click', () => shareCard(c));
-  // Offer Load on a cold page: whether this demo has a save-state is a question for IndexedDB, and the
-  // answer is what the row shows before anything has run.
   if (saveRow) saveStateProbe(c);
+  refreshPreviewWorkbench(c);
   return c;
 }
 
+const CATEGORY_META = [
+  { id: 'Capabilities', heading: 'Capabilities & Isolation' },
+  { id: 'Time Travel', heading: 'Time Travel & Snapshots' },
+  { id: 'Compilers', heading: 'In-Sandbox Compilers' },
+  { id: 'Systems', heading: 'Unmodified Systems & POSIX' },
+];
+
 function demoCategory(c) {
-  const k = c.ex.kind || '';
-  if (k === 'plan') return 'Plans';
-  if (k === 'session') return 'Interactive';
-  if (k === 'chibicc' || k === 'selfhost' || k === 'nimc') return 'Compilers';
-  if (k === 'shell' || k === 'bash' || k === 'bash-i' || k === 'bash-i-coop') return 'Shell';
-  if (k === 'pg' || (k === 'module' && /Lua|SQLite|JavaScript|Tcl|MicroPython/i.test(c.name))) return 'Languages';
-  return 'Temen';
+  return c.ex.category || 'Capabilities';
 }
 
 let activeWorkbenchCard = null;
@@ -6441,7 +5996,7 @@ function setWorkbenchFocusMode(on, focusCard = null) {
         card.el.section.classList.toggle('workbench-active', card === target);
       }
       const lbl = $('workbench-banner-label');
-      if (lbl) lbl.textContent = `Workbench · ${target.name}`;
+      if (lbl) lbl.textContent = `${demoCategory(target)} · ${target.name}`;
       const nav = $('nav-list');
       if (nav) {
         for (const a of nav.querySelectorAll('.nav-link')) {
@@ -6471,43 +6026,61 @@ function selectWorkbenchDemo(c, { focus = true, updateHash = true } = {}) {
   }
 }
 
-// The sidebar: searchable demo picker with category chips, Workbench focus mode (choice 3a),
-// scroll-spy in all-demos mode, and global Vim / theme toggles.
+// The sidebar: feature-grouped searchable demo picker with category chips, Workbench focus mode,
+// scroll-spy in browse-all mode, and global Vim / theme toggles.
 function buildSidebar() {
   const nav = $('nav-list');
   const searchEl = $('demo-search');
   const catsEl = $('demo-cats');
   const focusToggle = $('workbench-focus');
   const showAllBtn = $('workbench-show-all');
+  if (showAllBtn) showAllBtn.textContent = `Browse all (${cards.length})`;
 
   const navItems = [];
+  const groupHeads = new Map();
+  let lastCat = null;
   for (const c of cards) {
     const cat = demoCategory(c);
+    if (cat !== lastCat) {
+      const meta = CATEGORY_META.find((m) => m.id === cat);
+      const h = el('div', 'nav-group-head', meta ? meta.heading : cat);
+      h.dataset.category = cat;
+      nav.appendChild(h);
+      groupHeads.set(cat, h);
+      lastCat = cat;
+    }
     const a = el('a', 'nav-link', c.name);
     a.href = `#demo=${encodeURIComponent(c.id)}`;
     a.dataset.target = c.el.section.id;
-    a.dataset.demo = c.name;
+    a.dataset.navDemo = c.name;
     a.dataset.category = cat;
     a.addEventListener('click', (ev) => {
       ev.preventDefault();
       selectWorkbenchDemo(c, { focus: true, updateHash: true });
     });
     nav.appendChild(a);
-    navItems.push({ c, a, cat, hay: `${c.name} ${c.ex.desc || ''} ${cat}`.toLowerCase() });
+    const presetNames = (c.ex.programs || []).map((p) => p.name).join(' ');
+    navItems.push({ c, a, cat, hay: `${c.name} ${presetNames} ${c.ex.desc || ''} ${cat}`.toLowerCase() });
   }
 
   let activeCat = 'All';
   const applyFilter = () => {
     const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const visibleCats = new Set();
     for (const item of navItems) {
       const catOk = activeCat === 'All' || item.cat === activeCat;
       const qOk = !q || item.hay.includes(q);
-      item.a.classList.toggle('filtered-out', !(catOk && qOk));
+      const show = catOk && qOk;
+      item.a.classList.toggle('filtered-out', !show);
+      if (show) visibleCats.add(item.cat);
+    }
+    for (const [cat, h] of groupHeads.entries()) {
+      h.classList.toggle('filtered-out', !visibleCats.has(cat));
     }
   };
 
   if (catsEl) {
-    const order = ['All', 'Plans', 'Temen', 'Compilers', 'Languages', 'Interactive', 'Shell'];
+    const order = ['All', ...CATEGORY_META.map((m) => m.id)];
     const present = new Set(navItems.map((i) => i.cat));
     for (const cat of order) {
       if (cat !== 'All' && !present.has(cat)) continue;
@@ -6545,7 +6118,7 @@ function buildSidebar() {
       const a = links.get(entry.target.id);
       if (a) a.classList.toggle('active', entry.isIntersecting);
     }
-  }, { rootMargin: '-45% 0px -45% 0px' }); // a thin band across the vertical middle
+  }, { rootMargin: '-45% 0px -45% 0px' });
   for (const c of cards) observer.observe(c.el.section);
 }
 
@@ -6579,30 +6152,14 @@ async function nimPrewarm(c) {
   if (nimPrewarmed || !snapshotClient || !ex.url) return;
   nimPrewarmed = true;
   try {
-    // Reuse `fetchModule`'s cache so the user's real Run re-downloads nothing; the worker keeps the
-    // inflated toolchain after this, so the real Run re-uploads nothing either.
     const getAssets = async () => ({ bundle: await gunzip(await fetchModule(ex.url)) });
     setState(c, 'warming', 'warming up the Nim toolchain…');
     await snapshotClient.nimCompile(getAssets, 'echo ""\n');
     setState(c, 'ready', 'toolchain warm — compile is fast');
-    globalThis.__nimPrewarmDone = true; // test/telemetry hook (harmless)
-  } catch (e) { globalThis.__nimPrewarmErr = String(e && e.message || e); /* best-effort; a real Run warms it anyway */ }
+    globalThis.__nimPrewarmDone = true;
+  } catch (e) { globalThis.__nimPrewarmErr = String(e && e.message || e); }
 }
 
-// Pre-warm the nim toolchain in the background on its OWN worker (NIMC_KEY) so the user's first Run is the
-// fast (~3 s) warm path, not the ~10 s cold one. The cold→warm gap is V8 tiering up (Liftoff→TurboFan) the
-// emitted nimsem/hexer guest code inside the worker's isolate — it lives only as long as the worker does
-// (the idle-worker reuse fix, #1386, keeps that alive across Runs) and can't be persisted, so warming early
-// is the only lever. Two triggers, both idempotent via `nimPrewarmed`:
-//   • EAGER, on load (requestIdleCallback, 4 s timeout guarantee) — pays the ~10 s in the background before
-//     the user reaches the card. SKIPPED under automation (`navigator.webdriver`): the prewarm is a full
-//     compile that allocates the toolchain's large foreign memories (~512 MiB nimsem window etc.), and a
-//     browser test that drives its own compile right after load would run two at once and thrash memory
-//     (a real CI 30-min-timeout hang, #1386). Real users are unaffected — and if one hits Run before the
-//     eager prewarm finishes, runNimc's cancelNim() terminates the in-flight (busy) worker, so no double
-//     compile. Deferred to idle so it yields to first paint and the warm cards' prewarm.
-//   • SCROLL-into-view (300 px) — always on: the fallback for backgrounded tabs (idle callbacks throttled
-//     there) and the "about to use it" signal browser tests exercise explicitly.
 function setupNimPrewarm() {
   const nimCard = cards.find((c) => c.ex.kind === 'nimc');
   if (!nimCard) return;
@@ -6614,7 +6171,7 @@ function setupNimPrewarm() {
   }
   if (typeof IntersectionObserver === 'function') {
     const obs = new IntersectionObserver((entries) => {
-      if (!snapshotClient) return; // not ready yet — a later intersection (or the first Run) covers it
+      if (!snapshotClient) return;
       if (entries.some((e) => e.isIntersecting)) { obs.disconnect(); nimPrewarm(nimCard); }
     }, { rootMargin: '300px' });
     obs.observe(nimCard.el.section);
@@ -6629,8 +6186,13 @@ async function main() {
     demosEl.appendChild(c.el.section);
   }
   buildSidebar();
-  refreshAll(); // lay the editors out now they're in the DOM
-  applyHash();  // seed a card's editor from a shared #demo=…&src=… permalink, if present
+  refreshAll();
+  const hashMatched = applyHash();
+  window.addEventListener('hashchange', () => { applyHash(); });
+  const showAll = new URLSearchParams(location.search).get('all') === '1';
+  if (!hashMatched) {
+    setWorkbenchFocusMode(!showAll, cards[0]);
+  }
   setupTheme();
   $('vim').addEventListener('change', (e) => setVimAll(e.target.checked));
 

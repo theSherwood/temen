@@ -40,14 +40,9 @@ const BUILT_AT_DEPLOY = new Set([
   'doom.temen',            // build-onramp-assets.mjs (id's DOOM source is fetched-and-built)
   'doom1.wad',            // build-onramp-assets.mjs — staged from the vendored demos/doom/doom1.wad
   'sqlite_repl.temen',     // build-onramp-assets.mjs (fetches SQLite amalgamation)
-  'shell.temen',           // build-onramp-assets.mjs (copies the committed tests/fixtures/shell.temen)
-  'stage_runner.temen',    // build-onramp-assets.mjs (the shell's __stage ring-filter runner)
-  'primes.temen',          // build-onramp-assets.mjs (the shell's `primes` external command)
-  'upper.temen',           // build-onramp-assets.mjs (the shell's `upper` stdin-filter command)
   'tcl_snapshot.temen',    // build-onramp-assets.mjs (fetches Tcl + openlibm; two-phase warm Tcl_Init driver)
   'postgres_resolved.temen', // build-pg-assets.mjs
   'pgdata.img',           // build-pg-assets.mjs
-  'chibicc_selfhost.img', // build-selfhost-assets.mjs (chibicc's own TU sources + their glibc header closure)
   'bash.temen',           // build-bash-assets.mjs (GPLv3 — fetched-and-built, never committed; #1080)
   // The bash card's /bin coreutils — build-bash-assets.mjs copies the committed tests/fixtures/bin_*.temen.
   'bin_true.temen', 'bin_false.temen', 'bin_echo.temen', 'bin_cat.temen', 'bin_seq.temen',
@@ -63,7 +58,6 @@ const BUILT_AT_DEPLOY = new Set([
 const MAY_BE_ABSENT = new Set([
   'doom.temen',
   'tcl_snapshot.temen', // build fetches Tcl (SourceForge) + openlibm (GitHub) + needs clang/llvm-link — the warm Tcl card degrades to a hint if absent
-  'chibicc_selfhost.img', // build-selfhost-assets.mjs needs a native chibicc + the glibc header tree
   // The bash card degrades to a build hint when its module is absent: bash.temen needs the
   // ftp.gnu.org fetch + clang/llvm (GPLv3 — can never ship committed). The bin_*.temen coreutils
   // ride the same build script (a copy of committed fixtures, so they only miss when the script

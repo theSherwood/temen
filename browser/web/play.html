@@ -171,6 +171,19 @@
       .demo-cat:hover { border-color: var(--accent); color: var(--fg); }
       .demo-cat.active { background: var(--accent); border-color: var(--accent); color: #fff; }
       .nav-link.filtered-out { display: none; }
+      .nav-group-head {
+        margin: 0.55rem 0 0.2rem; padding: 0 0.45rem;
+        font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
+        letter-spacing: 0.06em; color: var(--faint);
+      }
+      .nav-group-head:first-child { margin-top: 0.15rem; }
+      .nav-group-head.filtered-out { display: none; }
+      .wb-speedup-banner {
+        padding: 0.3rem 0.55rem; border-radius: 6px; font-size: 0.78rem; font-weight: 620;
+        background: color-mix(in srgb, var(--good) 14%, transparent);
+        border: 1px solid color-mix(in srgb, var(--good) 40%, var(--border));
+        color: var(--good); font-variant-numeric: tabular-nums;
+      }
       .workbench-banner {
         display: none; align-items: center; justify-content: space-between; gap: 0.6rem;
         padding: 0.5rem 0.85rem; margin-bottom: 0.25rem;
@@ -428,7 +441,7 @@
   <body>
     <header class="top">
       <h1>Temen playground</h1>
-      <p>Temen text across real Web Workers, declarative multi-domain plans, and real C/C++ guests (Lua, SQLite, Postgres, DOOM) via the LLVM on-ramp — all client-side, in the sandbox.</p>
+      <p>Capability-isolated multi-domain trees, deterministic time-travel debugging, portable v61 snapshots, in-sandbox compilers &amp; guest-JIT, and unmodified POSIX systems (Bash, SQLite, PostgreSQL, DOOM) — all client-side in your browser.</p>
       <p class="xlinks"><a href="parity.html?m=ops">ISA Op reference &amp; backend parity →</a> · <a href="parity.html?m=compat">Runtime compatibility matrix →</a></p>
     </header>
     <div class="layout">
@@ -438,7 +451,7 @@
         <div id="demo-cats" class="demo-cats" role="group" aria-label="Demo categories"></div>
         <div id="nav-list"></div>
         <label class="vim-toggle" title="Focus a single selected demo in the Domain-Tree Workbench">
-          <input type="checkbox" id="workbench-focus"> focus mode
+          <input type="checkbox" id="workbench-focus" checked> focus mode
         </label>
         <label class="vim-toggle" title="Vim keybindings in every editor">
           <input type="checkbox" id="vim"> vim mode
@@ -457,7 +470,7 @@
       <main id="demos">
         <div id="workbench-banner" class="workbench-banner">
           <span id="workbench-banner-label">Focused workbench</span>
-          <button id="workbench-show-all" type="button">Show all demos</button>
+          <button id="workbench-show-all" type="button">Browse all demos</button>
         </div>
       </main>
     </div>

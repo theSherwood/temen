@@ -30,7 +30,7 @@ let failed = false;
 const ok = (m) => console.log(`  ok: ${m}`);
 const fail = (m) => { failed = true; console.log(`  FAIL: ${m}`); };
 
-const DEMO = 'bounce (interactive — arrow keys)';
+const DEMO = "Conway's Life (Heap Snapshots)";
 const sel = `[data-demo="${DEMO}"]`;
 const SAVE_AT = 60; // a keyframe tick (stride 30), so the seek that parks us there re-runs zero frames
 const AFTER = 10;   // frames run past the save, on both the original and the thawed run
@@ -63,7 +63,7 @@ const openPage = async (context) => {
   const page = await context.newPage();
   page.on('pageerror', (e) => fail(`pageerror: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' && !benignAssetMiss(m)) fail(`console.error: ${m.text()}`); });
-  await page.goto(`http://127.0.0.1:${port}/web/play.html`, { waitUntil: 'load' });
+  await page.goto(`http://127.0.0.1:${port}/web/play.html#demo=conway-s-life-heap-snapshots`, { waitUntil: 'load' });
   await ready(page);
   return page;
 };

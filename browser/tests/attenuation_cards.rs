@@ -22,13 +22,13 @@ mod pg_heap;
 
 const PLAY_JS: &str = include_str!("../web/play.js");
 
-/// The `src` template literal of the `EXAMPLES` card keyed `key`, with the JS escapes undone.
+/// The `src` template literal of the `EXAMPLES` card or preset keyed `key`, with the JS escapes undone.
 fn card_src(key: &str) -> String {
     let i = PLAY_JS
         .find(key)
         .unwrap_or_else(|| panic!("card {key} not in play.js"));
     let j = PLAY_JS[i..].find("src: `").expect("card src") + i + 6;
-    let k = PLAY_JS[j..].find("`,\n  },").expect("card src end") + j;
+    let k = PLAY_JS[j..].find("`,\n").expect("card src end") + j;
     PLAY_JS[j..k].replace("\\\\", "\\")
 }
 
@@ -36,7 +36,7 @@ const EXPECT_VALUE: i64 = 10;
 
 #[test]
 fn temen_card_grants_stdout_to_one_child_only() {
-    let src = card_src("'§14 attenuation: two children, two powerboxes (Temen)'");
+    let src = card_src("\"§14 Attenuation: Two Children, Two Powerboxes\"");
     let m = temen_text::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}"));
     let run = onramp_exec(&m, b"");
     assert_eq!(
@@ -60,7 +60,7 @@ fn c_card_grants_stdout_to_one_child_only() {
         return;
     };
     let chibicc = temen_encode::decode_module(&bytes).expect("decode chibicc.temen");
-    let src = card_src("'§14 attenuation from C (chibicc + <temen/spawn.h>)'");
+    let src = card_src("\"§14 Attenuation from C (<temen/spawn.h>)\"");
     let compile = |src: String| -> (String, temen_ir::Module) {
         let mut files: Vec<(String, Vec<u8>)> = playground_include_files();
         files.push(("in.c".to_string(), src.into_bytes()));
@@ -120,7 +120,7 @@ fn c_card_grants_stdout_to_one_child_only() {
 /// card that spawns detached runs at the root (#1720); this pins that it still runs at all.
 #[test]
 fn detached_card_spawns_over_a_premapped_region() {
-    let src = card_src("\n  detached: {");
+    let src = card_src("\"Detached Child over SharedRegion (+ DAP Time Travel)\"");
     let m = temen_text::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}"));
     let run = onramp_exec(&m, b"");
     assert_eq!(run.status, STATUS_OK, "trap: {:?}", run.trap);
@@ -133,7 +133,7 @@ fn detached_card_spawns_over_a_premapped_region() {
 /// engine's cooperative driver, which admits them the same way. Eight copies return 5 each.
 #[test]
 fn inst_card_sums_eight_copies_of_itself() {
-    let src = card_src("\n  inst: {");
+    let src = card_src("\"8 Detached Children on Web Workers\"");
     let m = temen_text::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}"));
     let eng = temen_runtime::compile_bytecode(&m).expect("compile inst card");
     let child_mod = temen_ir::child_image(&m)

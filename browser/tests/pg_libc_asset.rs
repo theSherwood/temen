@@ -781,10 +781,10 @@ fn a_closed_library_takes_its_laid_out_base_with_it() {
 #[test]
 fn the_c_detached_card_links_and_squares_through_its_region() {
     const PLAY_JS: &str = include_str!("../web/play.js");
-    let key = "'detached child over a pre-mapped region (chibicc → Temen)'";
+    let key = "\"Detached Child over SharedRegion (C)\"";
     let i = PLAY_JS.find(key).expect("card in play.js");
     let j = PLAY_JS[i..].find("src: `").expect("card src") + i + 6;
-    let k = PLAY_JS[j..].find("`,\n  },").expect("card src end") + j;
+    let k = PLAY_JS[j..].find("`,\n").expect("card src end") + j;
     let src = PLAY_JS[j..k].replace("\\\\", "\\");
     let (parent, children) = card_children::split(&src);
     let (Some(lib), Some(prog)) = (pg_libc(), program_unit(&parent)) else {
