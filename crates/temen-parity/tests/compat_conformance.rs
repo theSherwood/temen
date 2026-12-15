@@ -478,6 +478,9 @@ fn run_freeze_thaw_pair(
     let thaw_stopper = Arc::new(Stopper::default());
     let (mut tpb, targs) =
         materialize_grants(&dm, grants, pass_args, true, thaw_clif, &thaw_stopper);
+    // Unread `ServeQueue` requests are now preserved durably inside the snapshot (#3374);
+    // do not re-inject `initial_svc_requests` on mid-execution thaw.
+    tpb.initial_svc_requests.clear();
     configure_unheld_outside(&mut tpb, outside, armed, &thaw_stopper);
     tpb.reserved_size_log2 = Some(dur_res);
     tpb.durable_run = Some(true);
@@ -753,6 +756,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
                 false,
                 &thaw_stopper,
             );
+            tpb.initial_svc_requests.clear();
             configure_unheld_outside(&mut tpb, probe.outside, true, &thaw_stopper);
             tpb.reserved_size_log2 = Some(dur_res);
             tpb.durable_run = Some(true);
@@ -813,6 +817,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
                 false,
                 &dbg_stopper,
             );
+            dpb.initial_svc_requests.clear();
             dpb.std_pb
                 .set_stdin_blocking(matches!(probe.outside, OutsideEvent::FeedStdin(_)));
             dpb.reserved_size_log2 = Some(dur_res);

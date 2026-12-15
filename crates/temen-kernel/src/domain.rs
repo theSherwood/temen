@@ -303,6 +303,12 @@ impl Domain {
         }
     }
 
+    /// Look up the [`ContextKind`] registered for `ctx`, if present (`#3374`).
+    pub fn context_kind(&self, ctx: ContextId) -> Option<ContextKind> {
+        let t = lock_unpoisoned(&self.table);
+        t.contexts.get(ctx.0 as usize).map(|m| m.kind)
+    }
+
     /// True if any `ContextKind::Thread` context in this domain has not finished yet.
     pub fn has_live_threads(&self) -> bool {
         let t = lock_unpoisoned(&self.table);

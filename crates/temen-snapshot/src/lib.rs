@@ -28,7 +28,11 @@
 /// all live execution contexts carry canonical host-captured IR frames in `TAG_FRAMES`.
 /// v62 (`#3373`): add durable offer handles (`ExternalOffer` with structural op signatures,
 /// cut-internal `LiveOffer`, cut-internal `AnimatedOffer`) and `TAG_ANIMATED_PROVIDERS = 13`.
-pub const FORMAT_VERSION: u16 = 62;
+/// v63 (`#3374`): add durable cut-internal in-flight `LiveOffer` RPC re-linking
+/// (`TAG_PENDING_SVC_REQS = 15`, `TAG_PENDING_CALLS = 16`, extended `ServeHandlerSnap`),
+/// cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY = 14`), and mid-call `AnimatedOffer`
+/// frames (`TAG_PENDING_ANIMATED = 17`).
+pub const FORMAT_VERSION: u16 = 63;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

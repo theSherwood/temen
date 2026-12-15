@@ -526,6 +526,10 @@ fn frame_entry_and_trust_validation_3034() {
             ticket: 7,
             func_idx: 99,
             tls: 0,
+            export_idx: 0,
+            op: 0,
+            caller_domain_idx: None,
+            replied: true,
         });
         thaw_expect_malformed(&bad_srv, "OOB serve_handler func_idx");
 

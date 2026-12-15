@@ -45,6 +45,10 @@ fn minimal_artifact() -> RuntimeArtifact {
         context_frames: vec![],
         delta_base: None,
         animated_providers: vec![],
+        svc_notify: None,
+        pending_svc_reqs: vec![],
+        pending_calls: vec![],
+        pending_animated: vec![],
     }
 }
 
@@ -116,6 +120,10 @@ fn full_runtime_artifact_roundtrips_canonically() {
         ticket: 99,
         func_idx: 3,
         tls: 0x4000,
+        export_idx: 0,
+        op: 0,
+        caller_domain_idx: None,
+        replied: true,
     });
     art.budgets.push(BudgetNodeSnap {
         id: 1,
@@ -824,6 +832,222 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         });
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&non_idle)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+}
+
+#[test]
+fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed() {
+    use temen_snapshot::runtime::{
+        AnimatedProviderSnap, PendingAnimatedCallSnap, PendingLiveCallSnap, PendingSvcReqSnap,
+        SvcNotifySnap, OFFER_POLICY_SINGLE,
+    };
+
+    let dummy_frame = FrameSnap {
+        unit_id: 0,
+        func: 0,
+        block: 0,
+        inst: 0,
+        invoke_flags: 0,
+        values: vec![],
+    };
+    let make_ctx_frames = |kind: ContextFramesKind| ContextFramesSnap {
+        kind,
+        frames: vec![dummy_frame.clone()],
+        setjmps: vec![],
+        next_setjmp_token: 0,
+        upcall_depths: vec![],
+        pending_resume: false,
+        entry_pending_safepoint: false,
+        is_fiber: false,
+    };
+
+    let mut art = minimal_artifact();
+    art.regions.push(RegionSnap {
+        id: 1,
+        bytes: vec![0u8; PAGE],
+        sealed_write: false,
+    });
+    art.regions.push(RegionSnap {
+        id: 2,
+        bytes: vec![0u8; PAGE],
+        sealed_write: true,
+    });
+    art.animated_providers.push(AnimatedProviderSnap {
+        export_idx: 0,
+        policy: OFFER_POLICY_SINGLE,
+        poisoned: false,
+        artifact: Box::new(minimal_child_artifact()),
+        module_ir: None,
+    });
+
+    // Root (domain 0) has Root + Thread(1) + Thread(2):
+    // - Root awaits child (domain 1) active ServeHandler(10).
+    // - Thread(1) awaits child (domain 1) queued PendingSvcReq(11).
+    // - Thread(2) is parked inside AnimatedProvider(0).
+    art.threads.push(ThreadSnap {
+        ctx_id: 1,
+        entry_func: 1,
+        arg: 0,
+        arg1: 0,
+        tls: 0,
+        completed: None,
+    });
+    art.threads.push(ThreadSnap {
+        ctx_id: 2,
+        entry_func: 1,
+        arg: 0,
+        arg1: 0,
+        tls: 0,
+        completed: None,
+    });
+    art.context_frames = vec![
+        make_ctx_frames(ContextFramesKind::Root),
+        make_ctx_frames(ContextFramesKind::Thread(1)),
+        make_ctx_frames(ContextFramesKind::Thread(2)),
+    ];
+    art.pending_calls = vec![
+        PendingLiveCallSnap {
+            ctx_kind: ContextFramesKind::Root,
+            target_domain_idx: 1,
+            call_id: 10,
+            settled_reply: None,
+        },
+        PendingLiveCallSnap {
+            ctx_kind: ContextFramesKind::Thread(1),
+            target_domain_idx: 1,
+            call_id: 11,
+            settled_reply: None,
+        },
+    ];
+    art.pending_animated = vec![PendingAnimatedCallSnap {
+        caller_ctx_kind: ContextFramesKind::Thread(2),
+        provider_idx: 0,
+        frames: make_ctx_frames(ContextFramesKind::Root),
+    }];
+
+    // Child (domain 1) has svc_notify on region 0, active ServeHandler(10), and queued req(11).
+    let mut child = minimal_child_artifact();
+    child.svc_notify = Some(SvcNotifySnap {
+        region_idx: 0,
+        off: 16,
+        badge: 0x08,
+    });
+    child.serve_handlers.push(ServeHandlerSnap {
+        ticket: 10,
+        func_idx: 2,
+        tls: 0,
+        export_idx: 0,
+        op: 1,
+        caller_domain_idx: Some(0),
+        replied: false,
+    });
+    child.context_frames = vec![
+        make_ctx_frames(ContextFramesKind::Root),
+        make_ctx_frames(ContextFramesKind::ServeHandler(10)),
+    ];
+    child.pending_svc_reqs.push(PendingSvcReqSnap {
+        call_id: 11,
+        export_idx: 0,
+        op: 2,
+        args: vec![100, -200, 300],
+        caller_domain_idx: Some(0),
+    });
+    art.detached_children.push(DetachedChildSnap {
+        child_handle: 5,
+        budget_id: 0,
+        entry_func: 0,
+        completed: None,
+        artifact: Some(Box::new(child)),
+        module_ir: None,
+    });
+
+    let bytes = encode_runtime_artifact(&art);
+    let dec = decode_runtime_artifact(&bytes).expect("decode v63 in-flight offers");
+    assert_eq!(dec, art);
+    assert_eq!(encode_runtime_artifact(&dec), bytes);
+
+    // 1. Dangling pending_call (no matching server req/handler) must fail closed.
+    let mut dangling = art.clone();
+    dangling.pending_calls[0].call_id = 999;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&dangling)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 2. Orphaned server handler (replied = false, caller_domain_idx = Some(0), missing pending_call).
+    let mut orphaned = art.clone();
+    orphaned.pending_calls.remove(0);
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&orphaned)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 3. Duplicate call_id across pending_svc_reqs and serve_handlers on the same server domain.
+    let mut dup_id = art.clone();
+    dup_id.detached_children[0]
+        .artifact
+        .as_mut()
+        .unwrap()
+        .pending_svc_reqs[0]
+        .call_id = 10;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&dup_id)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 4. OOB target_domain_idx / caller_domain_idx.
+    let mut oob_target = art.clone();
+    oob_target.pending_calls[0].target_domain_idx = 5;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&oob_target)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 5. Context simultaneously parked in pending_calls and pending_animated.
+    let mut double_park = art.clone();
+    double_park.pending_animated[0].caller_ctx_kind = ContextFramesKind::Root;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&double_park)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 6. svc_notify on sealed region or unaligned offset or badge == 0.
+    let mut sealed_notify = art.clone();
+    sealed_notify.detached_children[0]
+        .artifact
+        .as_mut()
+        .unwrap()
+        .svc_notify = Some(SvcNotifySnap {
+        region_idx: 1,
+        off: 0,
+        badge: 1,
+    });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&sealed_notify)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    let mut unaligned_notify = art.clone();
+    unaligned_notify.detached_children[0]
+        .artifact
+        .as_mut()
+        .unwrap()
+        .svc_notify = Some(SvcNotifySnap {
+        region_idx: 0,
+        off: 4,
+        badge: 1,
+    });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&unaligned_notify)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 7. pending_animated provider_idx OOB.
+    let mut oob_pa = art;
+    oob_pa.pending_animated[0].provider_idx = 3;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&oob_pa)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 }

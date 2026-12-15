@@ -485,6 +485,7 @@ pub(crate) fn flush_carrier_deferred_handoffs(waits: &WaitIndex) {
 pub(crate) enum PendingLiveCall {
     AwaitingReply {
         target_world: Arc<DomainWorld>,
+        call_id: temen_kernel::CallId,
         reply_waitable: WaitableId,
         reply_slot: Arc<SvcReplySlot>,
     },
@@ -496,8 +497,11 @@ pub(crate) enum PendingLiveCall {
 }
 
 /// Active `ServeHandler` request tracked while executing so `self.clone_caller` / `self.reap`
-/// can deliver the caller's reply early without double-replying on handler return.
+/// can deliver the caller's reply early without double-replying on handler return, and freeze
+/// can snapshot full cut-internal RPC metadata (`#3374`).
 pub(crate) struct ActiveServeReq {
+    pub export_idx: u32,
+    pub op: u32,
     pub reply_waitable: WaitableId,
     pub reply_slot: Arc<SvcReplySlot>,
     pub caller_domain: Option<DomainId>,
@@ -527,6 +531,7 @@ impl ServeTwin {
 
 /// Paused animated-offer invocation handed back on mid-run park (`OfferParked`, Bytecode).
 pub(crate) struct PendingAnimatedCall {
+    pub provider: Arc<AnimatedProvider>,
     pub exec: ExecState,
     pub key: WaitKey,
     pub park_kind: InlineParkKind,
@@ -4347,11 +4352,15 @@ fn dispatch_self(
         self_op::SVC_NOTIFY => {
             let raw = *args.first().unwrap_or(&-1);
             if raw == -1 || raw == i64::from(u32::MAX) {
+                *world
+                    .svc_notify_post
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 world.serve.set_notifier(&world.waits, None);
                 return CapOutcome::Ready(vec![0]);
             }
             let post_h = raw as i32;
-            let notifier: Arc<dyn SvcNotifier> = {
+            let notifier: Arc<RegionPostNotifier> = {
                 let pb = world.powerbox.lock_read();
                 match pb.caps.name(post_h) {
                     Named::Forged => return CapOutcome::Trap(Trap::CapFault),
@@ -4372,7 +4381,13 @@ fn dispatch_self(
                     },
                 }
             };
-            world.serve.set_notifier(&world.waits, Some(notifier));
+            *world
+                .svc_notify_post
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&notifier));
+            world
+                .serve
+                .set_notifier(&world.waits, Some(notifier as Arc<dyn SvcNotifier>));
             CapOutcome::Ready(vec![0])
         }
         // Packed reflection ops: low byte 6 (`type_id`), 7 (`covers`), 8 (`export.handle`)
@@ -4558,6 +4573,8 @@ pub(crate) fn start_serve_request(
         .insert(
             req.call_id,
             ActiveServeReq {
+                export_idx: req.export_idx,
+                op: req.op,
                 reply_waitable: req.reply_waitable,
                 reply_slot: Arc::clone(&req.reply),
                 caller_domain: req.caller_domain,
@@ -4656,7 +4673,18 @@ fn run_serve_request(
     let (req, func_idx, handler_ctx) = start_serve_request(world, req)?;
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
     let outcome = run_inline_func(
-        world, world, func_idx, &req.args, fuel, tls, carrier_id, parallel, None, ctx_kind, false,
+        world,
+        world,
+        handler_ctx,
+        func_idx,
+        &req.args,
+        fuel,
+        tls,
+        carrier_id,
+        parallel,
+        None,
+        ctx_kind,
+        false,
     );
     Ok(finish_serve_request(
         world,
@@ -4767,6 +4795,7 @@ where
     let outcome = run_inline_func(
         target_world,
         target_world,
+        ContextId(0),
         func_idx,
         args,
         &mut handler_fuel,
@@ -6238,11 +6267,11 @@ fn signal_region_post(region: &Arc<RuntimeSharedRegion>, off: u32, badge: u64, w
 }
 
 /// `SvcNotifier` adapter signalling a `cap_id::POST` doorbell when `ServeQueue` becomes ready (`#3270`).
-struct RegionPostNotifier {
-    region: Arc<RuntimeSharedRegion>,
-    off: u32,
-    badge: u64,
-    _lease: RegionPostLease,
+pub(crate) struct RegionPostNotifier {
+    pub(crate) region: Arc<RuntimeSharedRegion>,
+    pub(crate) off: u32,
+    pub(crate) badge: u64,
+    pub(crate) _lease: RegionPostLease,
 }
 
 impl SvcNotifier for RegionPostNotifier {
@@ -7652,6 +7681,7 @@ fn invoke_offer_entry(
             let out = run_inline_func(
                 &pure_world,
                 caller_world,
+                ctx,
                 func_idx,
                 &call_args,
                 fuel,
@@ -7747,6 +7777,22 @@ fn invoke_animated_offer(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&ctx);
 
+    // Two-phase freeze barrier (#3374): if the caller's cut is freezing and this is a fresh
+    // animated-offer call, park BEFORE entering the provider so the caller rewinds cleanly.
+    if resumed_exec.is_none()
+        && (caller_world.is_frame_freezing()
+            || caller_world
+                .domain
+                .poll_flags()
+                .contains(temen_kernel::PollFlags::FREEZE))
+    {
+        return CapOutcome::Park {
+            key: WaitKey::Object(caller_world.serve.inbox_waitable()),
+            deadline: None,
+            interruptible: true,
+        };
+    }
+
     let mut busy_guard = if provider.policy == OfferPolicy::Single {
         match SingleBusyGuard::try_enter(&provider.busy) {
             Some(g) => Some(g),
@@ -7783,6 +7829,7 @@ fn invoke_animated_offer(
         crate::driver::resume_inline_bytecode(
             &provider.world,
             caller_world,
+            ctx,
             pa.exec,
             fuel,
             tls,
@@ -7804,6 +7851,7 @@ fn invoke_animated_offer(
         run_inline_func(
             &provider.world,
             caller_world,
+            ctx,
             func_idx,
             &call_args,
             fuel,
@@ -7858,6 +7906,7 @@ fn invoke_animated_offer(
                 .insert(
                     ctx,
                     PendingAnimatedCall {
+                        provider: Arc::clone(provider),
                         exec: *exec,
                         key,
                         park_kind,
@@ -8178,6 +8227,7 @@ fn invoke_live_offer(
                     ctx,
                     PendingLiveCall::AwaitingReply {
                         target_world: Arc::clone(&live.target),
+                        call_id: temen_kernel::CallId(0),
                         reply_waitable: reply_w,
                         reply_slot: Arc::clone(&reply_slot),
                     },
@@ -8278,6 +8328,7 @@ fn invoke_live_offer(
         let outcome = run_inline_func(
             caller_world,
             caller_world,
+            handler_ctx,
             func_idx,
             args,
             fuel,
@@ -8308,10 +8359,12 @@ fn invoke_live_offer(
         pending.get(&ctx).map(|p| match p {
             PendingLiveCall::AwaitingReply {
                 target_world,
+                call_id,
                 reply_waitable,
                 reply_slot,
             } => PendingLiveCall::AwaitingReply {
                 target_world: Arc::clone(target_world),
+                call_id: *call_id,
                 reply_waitable: *reply_waitable,
                 reply_slot: Arc::clone(reply_slot),
             },
@@ -8460,7 +8513,7 @@ fn invoke_live_offer(
                 call_args,
                 reply_w,
             ) {
-                Ok((_cid, slot)) => {
+                Ok((cid, slot)) => {
                     caller_world
                         .pending_live_calls
                         .lock()
@@ -8469,6 +8522,7 @@ fn invoke_live_offer(
                             ctx,
                             PendingLiveCall::AwaitingReply {
                                 target_world: Arc::clone(&live.target),
+                                call_id: cid,
                                 reply_waitable: reply_w,
                                 reply_slot: Arc::clone(&slot),
                             },

@@ -810,7 +810,7 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             leaf,
             F,
             conditional(
-                "durable for cut-internal exclusive AnimatedOffer and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374",
+                "durable for cut-internal exclusive AnimatedOffer (including mid-call parked callees, #3374) and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373)",
             ),
             F,
             F,
@@ -826,7 +826,7 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             leaf,
             F,
             conditional(
-                "durable for cut-internal LiveOffer and named cut-external LiveOffer re-supplied on thaw (#3373); mid-call cut-internal RPCs tracked in #3374",
+                "durable for cut-internal LiveOffer (including mid-call RPCs, FIFO ServeQueue requests, and cut-internal svc_notify, #3374) and named cut-external LiveOffer re-supplied on thaw (#3373)",
             ),
             F,
             F,

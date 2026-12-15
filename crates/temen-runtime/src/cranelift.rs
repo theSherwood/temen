@@ -3287,11 +3287,68 @@ pub(crate) fn run_cranelift_held_deferred_from_fiber(
     out
 }
 
+/// Freeze and capture every remaining parked Cranelift `ServeHandler` owned by `carrier_id`
+/// (`#3374`). Called whenever a Cranelift serving carrier observes a durable freeze so no parked
+/// handler is dropped or left uncaptured.
+fn freeze_carrier_serve_handlers(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    fuel: &mut FuelCell,
+    carrier_tls: &mut i64,
+) {
+    let _ = world.trigger_frame_freeze();
+    loop {
+        let next = {
+            let mut map = world
+                .parked_serve_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get_mut(&carrier_id).and_then(|list| {
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list.remove(0))
+                }
+            })
+        };
+        let Some(h) = next else {
+            break;
+        };
+        let _ = world.waits.cancel(h.key, h.handler_ctx, WakeReason::Freeze);
+        let wake_val = if h.reexec_on_wake { 0i64 } else { i64::MIN };
+        let _ctx_guard = {
+            push_ctx(h.handler_ctx, ContextKind::ServeHandler(h.req.call_id));
+            FiberCtxGuard
+        };
+        let (_opt_kf, step, _vals) = h.kfiber.resume_serve_owned(wake_val, fuel, carrier_tls);
+        drop(_ctx_guard);
+        if let KernelFiberStep::Frozen(captured) = step {
+            if let Ok(snap) = world.finalize_cranelift_frames(
+                captured,
+                ContextFramesKind::ServeHandler(h.req.call_id.0),
+                false,
+                None,
+            ) {
+                world.push_captured_frame(snap);
+                world.record_frozen_serve_handler_from_req(&h.req, h.func_idx, *carrier_tls);
+            }
+            let _ = crate::powerbox::finish_serve_request(
+                world,
+                &h.req,
+                h.func_idx,
+                h.handler_ctx,
+                crate::driver::InlineOutcome::Returned(Vec::new()),
+            );
+        }
+    }
+}
+
 /// §12a Cranelift serve loop (`svc.poll` / `svc.wait`): runs each `ServeHandler` on its own
 /// guard-paged [`KernelFiber`] (`KernelFiber::try_new_serve`) sharing `carrier_tls` with the
 /// serving vCPU, parking individual handlers in `world.parked_serve_handlers[carrier_id]` so the
 /// serve loop can continue serving other requests (including self-calls, `#2742`) and revoke any
 /// carrier-owned parked handlers at once when the serving vCPU returns or traps.
+/// Also resumes any thawed Bytecode `ServeHandler`s staged in `world.restored_serves` (`#3374`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cranelift_serve(
     world: &Arc<DomainWorld>,
@@ -3315,6 +3372,205 @@ pub(crate) fn run_cranelift_serve(
         if handoff_n > 0 {
             served = served.saturating_add(handoff_n.min(i64::MAX as u64) as i64);
         }
+
+        // 0. Resume any ready thawed Bytecode `ServeHandler` staged in `world.restored_serves`
+        //    (cross-engine Bytecode -> Cranelift or Cranelift -> Cranelift thaw, `#3374`).
+        let ready_restored = {
+            let mut list = world
+                .restored_serves
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            let mut i = 0;
+            while i < list.len() {
+                let reason = if let Some(r) = list[i].slot.poll() {
+                    Some(r)
+                } else if list[i]
+                    .deadline
+                    .is_some_and(|dl| world.runtime.deadline_remaining(dl).is_zero())
+                {
+                    if world
+                        .waits
+                        .cancel(list[i].key, list[i].handler_ctx, WakeReason::Timeout)
+                    {
+                        Some(WakeReason::Timeout)
+                    } else {
+                        Some(list[i].slot.poll().unwrap_or(WakeReason::Timeout))
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = reason {
+                    found = Some((list.remove(i), r));
+                    break;
+                }
+                i += 1;
+            }
+            found
+        };
+        if let Some((mut h, reason)) = ready_restored {
+            if matches!(reason, WakeReason::Freeze) || world.is_frame_freezing() {
+                let _ = world.trigger_frame_freeze();
+                world
+                    .restored_serves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(h);
+                freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
+                return CapOutcome::Ready(vec![0]);
+            }
+            let req = h.req.take().expect("restored serve has req");
+            let mut exec = h.exec.take().expect("restored serve has exec");
+            let mut trap_err: Option<Trap> = None;
+            match h.park_kind {
+                crate::driver::ParkKind::Futex => match wake_to_futex_status(reason) {
+                    Ok(st) => exec.deliver_i32(st),
+                    Err(t) => trap_err = Some(t),
+                },
+                crate::driver::ParkKind::CapFutex { .. } => match wake_to_futex_status(reason) {
+                    Ok(st) => exec.deliver_results(&[i64::from(st)]),
+                    Err(t) => trap_err = Some(t),
+                },
+                _ => {}
+            }
+            let outcome = if let Some(t) = trap_err {
+                crate::driver::InlineOutcome::Trapped(t)
+            } else {
+                crate::driver::resume_inline_bytecode(
+                    world,
+                    world,
+                    h.handler_ctx,
+                    exec,
+                    fuel,
+                    &mut h.tls,
+                    carrier_id,
+                    true,
+                    None,
+                    ContextKind::ServeHandler(req.call_id),
+                    true,
+                )
+            };
+            match outcome {
+                crate::driver::InlineOutcome::Returned(vals) => {
+                    if world.is_frame_freezing() {
+                        freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
+                    }
+                    match crate::powerbox::finish_serve_request(
+                        world,
+                        &req,
+                        h.func_idx,
+                        h.handler_ctx,
+                        crate::driver::InlineOutcome::Returned(vals),
+                    ) {
+                        CapOutcome::Ready(ref v) if v.as_slice() == [1] => served += 1,
+                        CapOutcome::Ready(v) if v.as_slice() == [0] => {
+                            return CapOutcome::Ready(v);
+                        }
+                        other => return other,
+                    }
+                }
+                crate::driver::InlineOutcome::Trapped(t) => {
+                    return crate::powerbox::finish_serve_request(
+                        world,
+                        &req,
+                        h.func_idx,
+                        h.handler_ctx,
+                        crate::driver::InlineOutcome::Trapped(t),
+                    );
+                }
+                crate::driver::InlineOutcome::Parked {
+                    exec,
+                    key,
+                    deadline,
+                    interruptible,
+                    park_kind,
+                } => {
+                    let dl = deadline.map(|ns| world.runtime.deadline_after(ns));
+                    let spec = WaiterSpec {
+                        domain: world.domain.id,
+                        ctx: h.handler_ctx,
+                        kind: ContextKind::ServeHandler(req.call_id),
+                        interruptible,
+                    };
+                    let reg = match park_kind {
+                        crate::driver::InlineParkKind::Futex => {
+                            world.waits.register_futex(key, spec, || {
+                                world.domain.poll_flags().is_empty() && world.still_waiting(key)
+                            })
+                        }
+                        crate::driver::InlineParkKind::Reexec => {
+                            world.waits.register_object_checked(
+                                key,
+                                spec,
+                                || world.domain.poll_flags().is_empty() && world.still_waiting(key),
+                                || world.domain.is_interrupt_pending(),
+                            )
+                        }
+                    };
+                    let mut exec = *exec;
+                    let (slot, repark_kind) = match reg {
+                        RegisteredPark::Parked { slot, .. } => (
+                            slot,
+                            match park_kind {
+                                crate::driver::InlineParkKind::Futex => {
+                                    crate::driver::ParkKind::Futex
+                                }
+                                crate::driver::InlineParkKind::Reexec => {
+                                    crate::driver::ParkKind::Reexec
+                                }
+                            },
+                        ),
+                        other => {
+                            let s = WaitSlot::new();
+                            let wake_r = match other {
+                                RegisteredPark::Revoked => WakeReason::Revoked,
+                                RegisteredPark::Paused => WakeReason::Paused,
+                                RegisteredPark::Interrupted => WakeReason::Interrupted,
+                                RegisteredPark::Immediate(_) => WakeReason::Ready,
+                                RegisteredPark::Parked { .. } => unreachable!(),
+                            };
+                            s.wake(wake_r);
+                            let pk = match (park_kind, other) {
+                                (
+                                    crate::driver::InlineParkKind::Futex,
+                                    RegisteredPark::Immediate(_),
+                                ) => {
+                                    // Futex word already changed: rewind so resume re-checks
+                                    // cleanly and delivers WAIT_NOT_EQUAL.
+                                    exec.rewind_for_reexec();
+                                    crate::driver::ParkKind::Reexec
+                                }
+                                (crate::driver::InlineParkKind::Futex, _) => {
+                                    crate::driver::ParkKind::Futex
+                                }
+                                (crate::driver::InlineParkKind::Reexec, _) => {
+                                    crate::driver::ParkKind::Reexec
+                                }
+                            };
+                            (s, pk)
+                        }
+                    };
+                    world
+                        .restored_serves
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(crate::driver::ParkedBytecodeServe {
+                            world: Arc::clone(world),
+                            req: Some(req),
+                            func_idx: h.func_idx,
+                            tls: h.tls,
+                            handler_ctx: h.handler_ctx,
+                            exec: Some(exec),
+                            key,
+                            slot,
+                            deadline: dl,
+                            park_kind: repark_kind,
+                        });
+                }
+            }
+            continue;
+        }
+
         // 1. Resume any ready parked `ServeHandler` owned by this carrier.
         let ready_handler = {
             let mut map = world
@@ -3353,9 +3609,12 @@ pub(crate) fn run_cranelift_serve(
         };
 
         if let Some((h, reason)) = ready_handler {
+            if matches!(reason, WakeReason::Freeze) {
+                let _ = world.trigger_frame_freeze();
+            }
             let wake_val = if h.reexec_on_wake {
                 0i64
-            } else if matches!(reason, WakeReason::Paused) {
+            } else if matches!(reason, WakeReason::Paused | WakeReason::Freeze) {
                 i64::MIN
             } else {
                 match wake_to_futex_status(reason) {
@@ -3438,12 +3697,13 @@ pub(crate) fn run_cranelift_serve(
                         None,
                     ) {
                         world.push_captured_frame(snap);
-                        world.record_frozen_serve_handler(
-                            h.req.call_id.0,
+                        world.record_frozen_serve_handler_from_req(
+                            &h.req,
                             h.func_idx,
                             *carrier_tls,
                         );
                     }
+                    freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
                     return crate::powerbox::finish_serve_request(
                         world,
                         &h.req,
@@ -3466,8 +3726,10 @@ pub(crate) fn run_cranelift_serve(
         }
 
         // 2. Pop the next queued `SvcRequest` from the inbox (unless a freeze is in progress,
-        //    in which case leave queued dispatches unconsumed so `SvcServe` re-issues on thaw).
+        //    in which case freeze any remaining parked handlers and leave queued dispatches
+        //    unconsumed so `SvcServe` re-issues on thaw).
         if world.is_frame_freezing() {
+            freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
             return CapOutcome::Ready(vec![0]);
         }
         match world.serve.try_pop() {
@@ -3576,12 +3838,13 @@ pub(crate) fn run_cranelift_serve(
                             None,
                         ) {
                             world.push_captured_frame(snap);
-                            world.record_frozen_serve_handler(
-                                req.call_id.0,
+                            world.record_frozen_serve_handler_from_req(
+                                &req,
                                 func_idx,
                                 *carrier_tls,
                             );
                         }
+                        freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
                         return crate::powerbox::finish_serve_request(
                             world,
                             &req,
@@ -3621,7 +3884,12 @@ pub(crate) fn run_cranelift_serve(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&carrier_id)
-                    .is_some_and(|v| !v.is_empty());
+                    .is_some_and(|v| !v.is_empty())
+                    || !world
+                        .restored_serves
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
                 if !has_parked && overall_deadline.is_none() {
                     // Delegate untimed empty wait to `CraneliftBridge::cap_call`'s park path
                     // (preserves GuestFiber `FIBER_PARKED`, upcall interrupts, pause/freeze, and
@@ -3645,6 +3913,10 @@ pub(crate) fn run_cranelift_serve(
                         _ => Trap::Killed,
                     };
                     return CapOutcome::Trap(trap);
+                }
+                if pf.contains(PollFlags::FREEZE) && world.trigger_frame_freeze() {
+                    freeze_carrier_serve_handlers(world, carrier_id, fuel, carrier_tls);
+                    return CapOutcome::Ready(vec![0]);
                 }
                 if pf.contains(PollFlags::PAUSED) {
                     release_carrier_lane();
@@ -3679,8 +3951,18 @@ pub(crate) fn run_cranelift_serve(
                             .parked_serve_handlers
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        !map.get(&carrier_id)
+                        if map
+                            .get(&carrier_id)
                             .is_some_and(|v| v.iter().any(|h| h.slot.poll().is_some()))
+                        {
+                            return false;
+                        }
+                        drop(map);
+                        let rs = world
+                            .restored_serves
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        !rs.iter().any(|h| h.slot.poll().is_some())
                     },
                     || world.domain.is_interrupt_pending(),
                 );
@@ -3702,6 +3984,20 @@ pub(crate) fn run_cranelift_serve(
                                     None => rem,
                                 });
                             }
+                        }
+                    }
+                    drop(map);
+                    let rs = world
+                        .restored_serves
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for h in rs.iter() {
+                        if let Some(dl) = h.deadline {
+                            let rem = world.runtime.deadline_remaining(dl);
+                            best = Some(match best {
+                                Some(cur) => cur.min(rem),
+                                None => rem,
+                            });
                         }
                     }
                     best
@@ -3876,7 +4172,10 @@ pub(crate) fn run_cranelift_thread_ex(
             .terminal_exit()
             .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel)),
     };
-    // #2742: revoke any ServeHandlers parked by this serving vCPU at once on vCPU exit.
+    // #2742 / #3374: capture or revoke any ServeHandlers parked by this serving vCPU on exit.
+    if world.is_frame_freezing() {
+        freeze_carrier_serve_handlers(&world, carrier_id, &mut fuel, &mut tls);
+    }
     world.revoke_carrier_serve_handlers(carrier_id);
     // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
     // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
@@ -3963,6 +4262,9 @@ pub(crate) fn run_cranelift_resumed_thread(
             .terminal_exit()
             .unwrap_or(ContextExit::Trapped(Trap::ThreadFault)),
     };
+    if world.is_frame_freezing() {
+        freeze_carrier_serve_handlers(&world, carrier_id, &mut fuel, &mut tls);
+    }
     world.revoke_carrier_serve_handlers(carrier_id);
     release_carrier_lane();
     world.finish_thread(ctx, slot, exit);
@@ -4288,6 +4590,9 @@ fn run_cranelift_entry_inner(
         }
     };
 
+    if world.is_frame_freezing() {
+        freeze_carrier_serve_handlers(world, CarrierId(0), &mut fuel, &mut tls);
+    }
     world.refund_fuel(&mut fuel);
     world.revoke_carrier_serve_handlers(CarrierId(0));
     match completion {
