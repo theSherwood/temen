@@ -422,6 +422,58 @@ function renderAuthorityTab(domain, report, ctx) {
 
 function renderTimeTravelTab(domain, ctx) {
   const wrap = el('div', 'wb-pane wb-pane-tt');
+  const dap = ctx.dapTimeTravel;
+
+  if (dap && dap.active) {
+    const head = el('div', 'wb-kv-row');
+    head.append(
+      el('span', 'wb-k', 'DAP timeline'),
+      el('span', 'wb-v wb-mono wb-tt-turn', `turn ${dap.turn} / ${dap.maxTurn}`),
+    );
+    wrap.appendChild(head);
+
+    const scrub = el('div', 'wb-tt-scrub');
+    const backBtn = el('button', 'wb-mini-btn wb-tt-back', '◀ Back');
+    backBtn.type = 'button';
+    backBtn.title = 'Step one op backward (updates Domain Tree, I/O, Authority & Perf)';
+    backBtn.disabled = dap.turn <= 0;
+    backBtn.addEventListener('click', () => dap.onStepBack?.());
+
+    const range = el('input', 'wb-tt-range');
+    range.type = 'range';
+    range.min = '0';
+    range.max = String(Math.max(dap.maxTurn, dap.turn, 0));
+    range.value = String(dap.turn);
+    range.title = 'Seek deterministic DAP turn across the domain tree';
+    range.disabled = Math.max(dap.maxTurn, dap.turn) === 0;
+    range.addEventListener('change', () => dap.onSeek?.(Number(range.value)));
+
+    const stepBtn = el('button', 'wb-mini-btn wb-tt-fwd', '▶ Step');
+    stepBtn.type = 'button';
+    stepBtn.title = 'Step one op forward';
+    stepBtn.addEventListener('click', () => dap.onStepIn?.());
+
+    scrub.append(backBtn, range, stepBtn);
+    wrap.appendChild(scrub);
+
+    const actions = el('div', 'wb-tt-actions');
+    const revBtn = el('button', 'wb-action', '◀◀ Reverse');
+    revBtn.type = 'button';
+    revBtn.addEventListener('click', () => dap.onReverseContinue?.());
+    const contBtn = el('button', 'wb-action', '▶ Continue');
+    contBtn.type = 'button';
+    contBtn.addEventListener('click', () => dap.onContinue?.());
+    actions.append(revBtn, contBtn);
+    if (typeof dap.onResumeFast === 'function') {
+      const fastBtn = el('button', 'wb-action', '⚡ Resume fast');
+      fastBtn.type = 'button';
+      fastBtn.addEventListener('click', () => dap.onResumeFast());
+      actions.appendChild(fastBtn);
+    }
+    wrap.appendChild(actions);
+    return wrap;
+  }
+
   const note = el(
     'div',
     'wb-tt-desc',
@@ -433,7 +485,7 @@ function renderTimeTravelTab(domain, ctx) {
     const row = el('div', 'wb-kv-row');
     row.append(
       el('span', 'wb-k', 'Timeline'),
-      el('span', 'wb-v', ctx.scrubInfo),
+      el('span', 'wb-v wb-mono', ctx.scrubInfo),
     );
     wrap.appendChild(row);
   }

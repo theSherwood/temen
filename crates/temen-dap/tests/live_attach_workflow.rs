@@ -399,4 +399,43 @@ fn dap_domain_tree_reports_live_domain_grants_and_budgets() {
             .any(|g| g.get("name").and_then(|v| v.as_str()) == Some("stdout")),
         "powerbox DAP session should report stdout grant: {grants:?}"
     );
+    assert_eq!(body.get("turn").and_then(|v| v.as_i64()), Some(0));
+
+    // Step forward 5 instructions and verify turn advances in temen/domainTree, then seek(0) rewinds.
+    for i in 0..5 {
+        let s = dap.handle(&req(
+            10 + i,
+            "stepIn",
+            Json::obj(vec![("granularity", Json::s("instruction"))]),
+        ));
+        assert_eq!(
+            response(&s).get("success").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+    let dt_fwd = dap.handle(&req(20, "temen/domainTree", Json::obj(vec![])));
+    let fwd_turn = response(&dt_fwd)
+        .get("body")
+        .and_then(|b| b.get("turn"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    assert!(
+        fwd_turn > 0,
+        "expected turn > 0 after stepping, got {fwd_turn}"
+    );
+
+    let sk = dap.handle(&req(21, "seek", Json::obj(vec![("t", Json::i(0))])));
+    assert_eq!(
+        response(&sk).get("success").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let dt_back = dap.handle(&req(22, "temen/domainTree", Json::obj(vec![])));
+    assert_eq!(
+        response(&dt_back)
+            .get("body")
+            .and_then(|b| b.get("turn"))
+            .and_then(|v| v.as_i64()),
+        Some(0),
+        "temen/domainTree turn must rewind to 0 after seek(0)"
+    );
 }

@@ -1849,9 +1849,10 @@ impl DapServer {
         )
     }
 
-    /// Custom `temen/domainTree` request (`#3407`): return the live point-in-time
+    /// Custom `temen/domainTree` request (`#3407`, `#3409`): return the live point-in-time
     /// `DomainTreeReport` (`version: 1`) across root and all child domains, including grants,
-    /// exported offers, pipe taps, shared regions, offer call counts, budgets, and counters.
+    /// exported offers, pipe taps, shared regions, offer call counts, budgets, counters, and the
+    /// current seekable `turn` coordinate for time-travel scrubbing.
     fn on_domain_tree(&self) -> (bool, Json, Vec<Event>) {
         let Some(s) = self.session.as_ref() else {
             return (false, Json::Null, vec![]);
@@ -1859,7 +1860,16 @@ impl DapServer {
         let Some(raw) = s.inspector.domain_tree_json() else {
             return (false, Json::Null, vec![]);
         };
+        let pos = if s.scheduled {
+            s.inspector.turn()
+        } else {
+            s.inspector.clock()
+        };
         match json::parse(&raw) {
+            Some(Json::Obj(mut fields)) => {
+                fields.push(("turn".to_string(), Json::i(pos as i64)));
+                (true, Json::Obj(fields), vec![])
+            }
             Some(val) => (true, val, vec![]),
             None => (false, Json::Null, vec![]),
         }

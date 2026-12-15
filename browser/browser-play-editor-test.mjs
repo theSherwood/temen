@@ -113,7 +113,45 @@ try {
     ? ok('debugger stepped the detached spawn — paused past the join with vj = 42')
     : fail(`detached debug: ${JSON.stringify(detDbg)}`);
 
-  // Continue runs the rest under the debugger and the session ends cleanly.
+  // #3409: live DAP `temen/domainTree` + Time Travel turn scrubber synced with the Domain Tree:
+  // paused past the join we see both root (#0) and child (#1); seeking back to turn 0 rewinds
+  // causally before `Instantiator.spawn` so only root (#0) remains!
+  await page.click(`${card('detached')} [data-domain-card="0"] .wb-tab[data-tab="timetravel"]`);
+  const detTreeBefore = await page.evaluate((sel) => ({
+    nodes: document.querySelectorAll(`${sel} .wb-node`).length,
+    turnText: document.querySelector(`${sel} .wb-tt-turn`)?.textContent || '',
+    hasRange: !!document.querySelector(`${sel} .wb-tt-range`),
+    turnVal: Number(document.querySelector(`${sel} .wb-tt-range`)?.value || 0),
+  }), card('detached'));
+  detTreeBefore.nodes >= 2 && detTreeBefore.hasRange && detTreeBefore.turnVal > 0
+    ? ok(`live DAP domainTree: ${detTreeBefore.nodes} domains at ${detTreeBefore.turnText}`)
+    : fail(`live DAP domainTree before rewind: ${JSON.stringify(detTreeBefore)}`);
+
+  await page.evaluate((sel) => {
+    const r = document.querySelector(`${sel} .wb-tt-range`);
+    r.value = '0';
+    r.dispatchEvent(new Event('change', { bubbles: true }));
+  }, card('detached'));
+  await page.waitForFunction(
+    (sel) => document.querySelector(`${sel} .state`).textContent.includes('paused')
+      && Number(document.querySelector(`${sel} .wb-tt-range`)?.value ?? -1) === 0,
+    card('detached'), { timeout: 20_000 },
+  );
+  const detTreeAt0 = await page.evaluate((sel) => ({
+    nodes: document.querySelectorAll(`${sel} .wb-node`).length,
+    turnText: document.querySelector(`${sel} .wb-tt-turn`)?.textContent || '',
+  }), card('detached'));
+  detTreeAt0.nodes === 1 && detTreeAt0.turnText.startsWith('turn 0 /')
+    ? ok(`causal Time Travel rewind: seek(0) pruned future child → 1 domain (${detTreeAt0.turnText})`)
+    : fail(`causal Time Travel rewind at 0: ${JSON.stringify(detTreeAt0)}`);
+
+  // Continue runs past the breakpoint again (re-spawning the child), then finishes cleanly.
+  await page.click(`${card('detached')} .dbg-controls button[data-cmd="continue"]`);
+  await page.waitForFunction(
+    (sel) => document.querySelector(`${sel} .state`).textContent.includes('paused')
+      && Number(document.querySelector(`${sel} .wb-tt-range`)?.value ?? 0) > 0,
+    card('detached'), { timeout: 20_000 },
+  );
   await page.click(`${card('detached')} .dbg-controls button[data-cmd="continue"]`);
   await page.waitForFunction((sel) => !document.querySelector(`${sel} .dbg`).classList.contains('active'),
     card('detached'), { timeout: 20_000 });

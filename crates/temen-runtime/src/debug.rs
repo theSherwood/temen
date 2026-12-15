@@ -1930,6 +1930,10 @@ impl RuntimeDebugSession {
             *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
             *d.world.powerbox.lock_mut() = d.powerbox.clone();
         }
+        if let Some(obs) = self.root_world.runtime.observer() {
+            let alive_ids: Vec<u32> = cp.domains.iter().map(|d| d.world.domain.id.0).collect();
+            obs.rewind_to_domains(&alive_ids);
+        }
         let cp = self
             .checkpoints
             .get(idx)
