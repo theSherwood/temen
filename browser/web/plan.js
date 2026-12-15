@@ -3,6 +3,8 @@
 // validates canonical `version: 1` JSON plans (`temen_plan_validate`), and runs the generated
 // verified root guest over §14 children + `Pipe`/`SharedRegion`/`Offer` edges (`temen_plan_run`).
 
+import { readRunReport } from './telemetry.js';
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -41,14 +43,14 @@ export function runPlan(eng, modules, doc, stdinBytes = null, workspaceImage = n
       const wsRc = withBytes(eng, workspaceImage, (p, n) => eng.ex.temen_plan_set_workspace(p, n));
       if (wsRc !== 0) {
         const err = readBuf(eng, eng.ex.temen_stderr_ptr, eng.ex.temen_stderr_len);
-        return { value: 0, status: eng.ex.temen_status(), exitCode: 0, stdout: '', stderr: `workspace: ${err}` };
+        return { value: 0, status: eng.ex.temen_status(), exitCode: 0, stdout: '', stderr: `workspace: ${err}`, report: null };
       }
     }
     for (let i = 0; i < modules.length; i++) {
       const idx = withBytes(eng, modules[i], (p, n) => eng.ex.temen_plan_add_module(p, n));
       if (idx < 0) {
         const err = readBuf(eng, eng.ex.temen_stderr_ptr, eng.ex.temen_stderr_len);
-        return { value: 0, status: eng.ex.temen_status(), exitCode: 0, stdout: '', stderr: `module ${i}: ${err}` };
+        return { value: 0, status: eng.ex.temen_status(), exitCode: 0, stdout: '', stderr: `module ${i}: ${err}`, report: null };
       }
     }
     const text = typeof doc === 'string' ? doc : JSON.stringify(doc);
@@ -73,7 +75,8 @@ export function runPlan(eng, modules, doc, stdinBytes = null, workspaceImage = n
     const exitCode = eng.ex.temen_exit_code();
     const stdout = readBuf(eng, eng.ex.temen_stdout_ptr, eng.ex.temen_stdout_len);
     const stderr = readBuf(eng, eng.ex.temen_stderr_ptr, eng.ex.temen_stderr_len);
-    return { value: Number(value), status, exitCode, stdout, stderr };
+    const report = readRunReport(eng.ex, eng.memory);
+    return { value: Number(value), status, exitCode, stdout, stderr, report };
   } finally {
     eng.ex.temen_plan_reset();
   }
