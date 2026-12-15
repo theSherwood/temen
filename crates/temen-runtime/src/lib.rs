@@ -589,6 +589,11 @@ pub struct RunConfig {
     /// Optional injectable monotonic virtual clock (`#3381`) replacing real OS time for guest
     /// deadlines and (when attached to [`StdPowerbox`]) `Clock.now` reads.
     pub virtual_clock: Option<Arc<VirtualClock>>,
+    /// Optional monotonic wall-clock hook (`() -> u64` nanoseconds) for `wasm32 +atomics` hosts
+    /// running off the browser main thread (e.g., private-memory Web Workers, `#2576`) where
+    /// blocking `Condvar::wait_timeout` (`memory.atomic.wait32`) is legal. Ignored when
+    /// [`Self::virtual_clock`] is set or under non-blocking [`CoopPump`].
+    pub wall_clock: Option<fn() -> u64>,
     /// 4 OS-neutral lifecycle hooks (default: [`NoopLifecycleHooks`]).
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
@@ -736,6 +741,7 @@ impl Default for RunConfig {
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
             virtual_clock: None,
+            wall_clock: None,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),

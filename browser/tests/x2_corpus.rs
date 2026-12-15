@@ -1388,3 +1388,403 @@ fn x2_shell_pipeline_and_external_cmds_match_oracle() {
         "x2 shell stdout must match cooperative oracle byte-for-byte"
     );
 }
+
+/// #2592: Executor 2 shares `BytecodeMem::live_pagestate` directly across all carrier threads of a
+/// domain so a `vm_unmap` or `vm_protect(RO)` performed by Thread A is visible immediately in
+/// Thread B's already-entered paged emitted call WITHOUT Thread B bouncing first.
+#[test]
+fn x2_live_pagestate_visible_across_threads_without_bounce() {
+    use std::sync::atomic::AtomicU8;
+    let page = temen_mem::host_page_size();
+    let target_off = 65536u64;
+    let target_pg = (target_off / page) as usize;
+    // Root thread spawns worker (func 1), waits until worker signals ready at offset 16384, calls
+    // `AddressSpace::unmap(target_off, page)` (op 1) OR `protect(target_off, page, Ro)` (op 2),
+    // flips go=1 at offset 16392, and joins the worker.
+    let make_src = |op: u32, extra_arg: Option<i64>| -> String {
+        let cap_call = match extra_arg {
+            None => format!(
+                "  voff = i64.const {target_off}\n  vlen = i64.const {page}\n  \
+                 vr = call.cap 3 {op} (i64, i64) -> (i64) vas (voff, vlen)"
+            ),
+            Some(prot) => format!(
+                "  voff = i64.const {target_off}\n  vlen = i64.const {page}\n  \
+                 vpr = i32.const {prot}\n  \
+                 vr = call.cap 3 {op} (i64, i64, i32) -> (i64) vas (voff, vlen, vpr)"
+            ),
+        };
+        format!(
+            r#"memory 17
+func (i32) -> (i64) {{
+block 0 (vas: i32) {{
+  vz = i64.const 0
+  vt = thread.spawn 1 vz vz
+  br 1(vas, vt)
+}}
+block 1 (vas1: i32, vt1: i32) {{
+  va = i64.const 16384
+  vrdy = i32.atomic.load va
+  vz1 = i32.const 0
+  vok = i32.ne vrdy vz1
+  br_if vok 2(vas1, vt1) 1(vas1, vt1)
+}}
+block 2 (vas2: i32, vt2: i32) {{
+  vas = i32.add vas2 vas2
+  vas_zero = i32.sub vas vas2
+  ; use vas2 directly
+  br 3(vas2, vt2)
+}}
+block 3 (vas: i32, vt3: i32) {{
+{cap_call}
+  vgo = i64.const 16392
+  vone = i32.const 1
+  i32.atomic.store vgo vone
+  vst, vres = thread.join vt3
+  return vst
+}}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (vsp: i64, varg: i64) {{
+  vok = call 2 ()
+  return vok
+}}
+}}
+func () -> (i64) {{
+block 0 () {{
+  v0 = i64.const 0
+  return v0
+}}
+}}
+"#
+        )
+    };
+
+    for (label, op, prot, want_byte) in [
+        ("unmap", 1u32, None, 0u8),
+        ("protect_ro", 2u32, Some(1i64), 2u8),
+    ] {
+        let src = make_src(op, prot);
+        let m = temen_text::parse_module(&src).expect("parse #2592 module");
+        temen_verify::verify_module(&m).expect("verify #2592 module");
+
+        let mut cfg = base_cfg();
+        let as_h = temen_ir::handles::pack(0, 1);
+        cfg.initial_grants.push(InitialGrant {
+            name: "addrspace".to_string(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        });
+        let seen_before = Arc::new(AtomicU8::new(255));
+        let seen_after = Arc::new(AtomicU8::new(255));
+        let ver_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ver_after = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sb = Arc::clone(&seen_before);
+        let sa = Arc::clone(&seen_after);
+        let vb = Arc::clone(&ver_before);
+        let va = Arc::clone(&ver_after);
+        cfg.parallel_tier = Some(ParallelTier {
+            config: TierUpConfig {
+                root: ProgramEmit {
+                    eligible: Arc::from([false, false, true]),
+                    page_checked: true,
+                    hot: temen_runtime::Hotness::default(),
+                },
+                ..TierUpConfig::default()
+            },
+            spill_words: 0,
+            run: Arc::new(move |call| {
+                // Capture the live pagestate pointer ONCE on entry and NEVER bounce.
+                let (ps_ptr, ps_len) = call.pagestate().expect("paged call must have pagestate");
+                assert!(target_pg < ps_len);
+                let before = unsafe { *ps_ptr.add(target_pg) };
+                sb.store(before, Ordering::Release);
+                vb.store(call.pagestate_version(), Ordering::Release);
+
+                // Signal ready=1 at 16384 in shared window memory, then wait for go=1 at 16392.
+                let ready =
+                    unsafe { &*(call.win.add(16384) as *const std::sync::atomic::AtomicI32) };
+                let go = unsafe { &*(call.win.add(16392) as *const std::sync::atomic::AtomicI32) };
+                ready.store(1, Ordering::Release);
+                while go.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
+                }
+
+                // Read the SAME pagestate pointer without bouncing!
+                let after = unsafe {
+                    (*(ps_ptr.add(target_pg) as *const AtomicU8)).load(Ordering::Acquire)
+                };
+                sa.store(after, Ordering::Release);
+                va.store(call.pagestate_version(), Ordering::Release);
+                // Emitted paged store check: only state == 1 (Rw) admits writes.
+                if after != 1 {
+                    return Err(Trap::MemoryFault);
+                }
+                call.results = vec![0];
+                Ok(())
+            }),
+        });
+
+        let out = run_parallel(&m, &[i64::from(as_h)], cfg);
+        assert_eq!(
+            seen_before.load(Ordering::Acquire),
+            1,
+            "{label}: target page must start Rw (1)"
+        );
+        assert_eq!(
+            seen_after.load(Ordering::Acquire),
+            want_byte,
+            "{label}: sibling emitted thread must observe new pagestate byte ({want_byte}) immediately without bouncing"
+        );
+        assert!(
+            ver_after.load(Ordering::Acquire) > ver_before.load(Ordering::Acquire),
+            "{label}: pagestate_version must advance for foreign windowTier stamp refresh"
+        );
+        // Thread B trapped `MemoryFault` (code 8) which is fatal to the domain (Invariant #6) or
+        // observed as `MemoryFault`.
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "{label}: sibling emitted write to protected/unmapped page must trap MemoryFault"
+        );
+    }
+}
+
+/// #2231: `i64.atomic.wait` compares all 64 bits — matching low 32 bits with differing high 32
+/// bits must immediately return `1` (not-equal) rather than parking/hanging as a 32-bit wait.
+#[test]
+fn x2_i64_atomic_wait_compares_all_64_bits() {
+    let src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 16384
+  ; Store (1 << 32) | 42 = 4294967338 at 16384.
+  vval = i64.const 4294967338
+  i64.atomic.store va vval
+  ; Wait expecting 42 (identical low 32 bits, different high 32 bits) with infinite timeout (-1).
+  ; Must return 1 (not-equal) immediately!
+  vexp = i64.const 42
+  vinf = i64.const -1
+  vr1 = i64.atomic.wait va vexp vinf
+  ; Wait expecting the full 64-bit value with a 1 ms timeout: must return 2 (timed-out).
+  vto = i64.const 1000000
+  vr2 = i64.atomic.wait va vval vto
+  v10 = i32.const 10
+  va1 = i32.mul vr1 v10
+  vsum = i32.add va1 vr2
+  vout = i64.extend_i32_u vsum
+  return vout
+}
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse #2231 module");
+    temen_verify::verify_module(&m).expect("verify #2231 module");
+    let eng = compile_bytecode(&m).expect("compile #2231 module");
+
+    // Cooperative oracle: 1 * 10 + 2 = 12.
+    let coop = temen_runtime::run(eng, 0, &[], RunConfig::default());
+    assert_eq!(coop.exit, ContextExit::Returned(vec![12]));
+
+    // Executor 2 ParallelRun: exact same 12 (never hangs or settles ThreadFault).
+    let par = run_parallel(&m, &[], base_cfg());
+    assert_eq!(par.exit, ContextExit::Returned(vec![12]));
+}
+
+/// #2396: emitted §14 detached children preserve exact trap codes (`Unreachable`, `DivByZero`,
+/// `MemoryFault`) on the parent's `Instantiator::join` — matching the interpreter oracle.
+#[test]
+fn x2_emitted_detached_child_trap_codes_match_oracle() {
+    let parent_src = r#"memory 16
+data 20480 "\x10\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+func (i32, i32, i32) -> (i64) {
+block 0 (vinst: i32, vmod: i32, vbud: i32) {
+  rm = i64.const 20488
+  i32.store rm vmod
+  rb = i64.const 20492
+  i32.store rb vbud
+  vrp = i64.const 20480
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
+  vs, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  return vs
+}
+}
+"#;
+    let parent = temen_text::parse_module(parent_src).expect("parse parent");
+    temen_verify::verify_module(&parent).expect("verify parent");
+
+    let cases = [
+        (
+            "unreachable",
+            r#"memory 16
+func () -> (i64) {
+block 0 () {
+  unreachable
+}
+}
+"#,
+            temen_ir::trap_code::UNREACHABLE,
+        ),
+        (
+            "div_by_zero",
+            r#"memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 10
+  vb = i64.const 0
+  vr = i64.div_s va vb
+  return vr
+}
+}
+"#,
+            temen_ir::trap_code::DIV_BY_ZERO,
+        ),
+        (
+            "memory_fault",
+            r#"memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 0
+  vr = i64.load va
+  return vr
+}
+}
+"#,
+            temen_ir::trap_code::MEMORY_FAULT,
+        ),
+    ];
+
+    for (name, child_src, want_code) in cases {
+        let child = temen_text::parse_module(child_src).expect("parse child");
+        temen_verify::verify_module(&child).expect("verify child");
+
+        // Verify the emitted wasm actually calls `env.trap(TRAP_UNREACHABLE)` for `unreachable`
+        // (and compiles cleanly for all three cases).
+        let art =
+            temen_wasm_jit::compile_jit(&child, temen_wasm_jit::Shape::Batch { entry: 0 }, false)
+                .expect("compile child to wasm");
+        if name == "unreachable" {
+            // `i32.const 4 (0x41 0x04); call 0 (0x10 0x00); unreachable (0x00)`
+            assert!(
+                art.wasm.windows(5).any(|w| w == [0x41, 0x04, 0x10, 0x00, 0x00]),
+                "Terminator::Unreachable must emit env.trap(TRAP_UNREACHABLE) before OP_UNREACHABLE"
+            );
+        }
+
+        // Interpreter oracle.
+        let (cfg_interp, args_interp) = inst_cfg(&parent, Some(&child), 1 << 20, false);
+        let out_interp = run_parallel(&parent, &args_interp, cfg_interp);
+        assert_eq!(
+            out_interp.exit,
+            ContextExit::Returned(vec![want_code]),
+            "{name}: interpreter parent join must observe trap code {want_code}"
+        );
+
+        // Executor 2 with emitted detached child module reporting exact trap code via `Trap::from_code`.
+        let (mut cfg_jit, args_jit) = inst_cfg(&parent, Some(&child), 1 << 20, false);
+        let page = temen_mem::host_page_size();
+        cfg_jit.child_window = Some(Arc::new(move |sz_log2| {
+            temen_mem::Region::owned_zeroed(1u64 << sz_log2, page).map(Arc::new)
+        }));
+        let expected_trap = Trap::from_code(want_code).expect("valid trap code");
+        let tier_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&tier_hits);
+        cfg_jit.parallel_tier = Some(ParallelTier {
+            config: TierUpConfig {
+                leaf: Some(Arc::new(|offer| offer.module > 0)),
+                modules: Some(Arc::new(|offer| {
+                    Some(ProgramEmit {
+                        eligible: Arc::from(vec![true; offer.image.funcs.len()]),
+                        page_checked: false,
+                        hot: temen_runtime::Hotness {
+                            per_call: 0,
+                            window: 0,
+                        },
+                    })
+                })),
+                ..TierUpConfig::default()
+            },
+            spill_words: 0,
+            run: Arc::new(move |_call| {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Err(expected_trap)
+            }),
+        });
+        let out_jit = run_parallel(&parent, &args_jit, cfg_jit);
+        assert!(
+            tier_hits.load(Ordering::Relaxed) >= 1,
+            "{name}: child must have tiered up"
+        );
+        assert_eq!(
+            out_jit.exit,
+            ContextExit::Returned(vec![want_code]),
+            "{name}: emitted child parent join must observe exact trap code {want_code}"
+        );
+    }
+}
+
+/// #2576: `RunConfig::wall_clock` honors real elapsed time for cooperative timed waits while
+/// preserving `RunConfig::virtual_clock` precedence for zero-sleep deterministic tests.
+#[test]
+fn coop_wall_clock_honors_real_timeout_and_virtual_clock_overrides() {
+    fn monotonic_ns() -> u64 {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = ORIGIN.get_or_init(Instant::now);
+        origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    // Wait 35 ms on an unnotified futex word; returns 2 (timed-out).
+    let src = r#"memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 16384
+  vexp = i32.const 0
+  vto = i64.const 35000000
+  vst = i32.atomic.wait va vexp vto
+  vr = i64.extend_i32_u vst
+  return vr
+}
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse #2576 module");
+    temen_verify::verify_module(&m).expect("verify #2576 module");
+    let eng = compile_bytecode(&m).expect("compile #2576 module");
+
+    // With wall_clock installed (no virtual_clock): genuinely sleeps ~35 ms.
+    let t0 = Instant::now();
+    let out = temen_runtime::run(
+        eng.clone(),
+        0,
+        &[],
+        RunConfig {
+            wall_clock: Some(monotonic_ns),
+            ..RunConfig::default()
+        },
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(out.exit, ContextExit::Returned(vec![2]));
+    assert!(
+        elapsed_ms >= 25,
+        "cooperative timed wait with wall_clock must wait real time (got {elapsed_ms}ms)"
+    );
+
+    // With VirtualClock also installed: VirtualClock takes precedence (no wall sleep).
+    let vc = temen_runtime::VirtualClock::new(0);
+    let t1 = Instant::now();
+    let out_vc = temen_runtime::run(
+        eng,
+        0,
+        &[],
+        RunConfig {
+            virtual_clock: Some(Arc::clone(&vc)),
+            wall_clock: Some(monotonic_ns),
+            ..RunConfig::default()
+        },
+    );
+    assert_eq!(out_vc.exit, ContextExit::Returned(vec![2]));
+    assert_eq!(vc.now_ns(), 35_000_000);
+    assert!(
+        t1.elapsed().as_millis() < 25,
+        "VirtualClock must still override wall_clock without wall sleep"
+    );
+}

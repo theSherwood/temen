@@ -191,6 +191,9 @@ self.onmessage = async (e) => {
     if (msg.type === 'init') {
       ({ memory } = engineMemory(null, { maxPages: msg.maxPages ?? 16384 }));
       ex = await instantiateEngine(msg.module, memory);
+      // #2576: this private-memory Worker is off the browser main thread, so run-to-completion
+      // timed waits can block on real wall-clock time via `memory.atomic.wait32`.
+      ex.temen_set_worker_wall_clock?.(1);
       self.postMessage({ type: 'ready' });
       return;
     }

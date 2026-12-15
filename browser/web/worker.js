@@ -77,6 +77,7 @@ const x2_spawn = (threadStart, memId, handOff) => {
 
 const x2Fuel = () => {
   if (Atomics.load(new BigInt64Array(memory.buffer), x2Over / 8) !== 0n) return undefined;
+  if (x2Child && ex.temen_x2_paged()) x2Child.pagestateAt();
   x2Slices++;
   return X2_SLICE;
 };
@@ -176,7 +177,11 @@ const x2ChildEnter = (mem, module, mapped, over) => {
       paged: () => ex.temen_x2_paged(),
       mapped: () => ex.temen_x2_mapped_now(),
       mappedNow: () => ex.temen_x2_mapped_now(),
-      pagestate: () => [Number(ex.temen_x2_pagestate_ptr()), ex.temen_x2_pagestate_len()],
+      pagestate: () => [
+        Number(ex.temen_x2_pagestate_ptr()),
+        ex.temen_x2_pagestate_len(),
+        ex.temen_x2_pagestate_version(),
+      ],
       deliverFaultAddr: (addr) => ex.temen_x2_deliver_fault_addr(addr),
       fuelOut: x2Fuel,
       tls: () => ex.temen_x2_tls(),

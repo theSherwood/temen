@@ -545,6 +545,90 @@ block 2 (vpid: i64) {
   } catch (e) {
     out.x2Posix = { err: e.message };
   }
+
+  // #2231: `i64.atomic.wait` compares all 64 bits on Executor 2 (matching low 32 bits, different
+  // high 32 bits returns 1 immediately instead of hanging).
+  try {
+    const wait64 = parse(`
+memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 16384
+  vval = i64.const 4294967338
+  i64.atomic.store va vval
+  vexp = i64.const 42
+  vinf = i64.const -1
+  vr = i64.atomic.wait va vexp vinf
+  vout = i64.extend_i32_u vr
+  return vout
+}
+}
+`);
+    const r = await run(wait64, { tierup: true });
+    out.wait64 = { value: r.value.toString() };
+  } catch (e) {
+    out.wait64 = { err: e.message };
+  }
+
+  // #2396: `nativeTrap` classifies RangeError stack overflow (13) and unreachable (4), and emitted
+  // `unreachable` traps with `Unreachable` (not generic fallback).
+  try {
+    const { nativeTrap } = await import('./coop-driver.js');
+    out.nativeTrap = {
+      v8Stack: nativeTrap(new RangeError('Maximum call stack size exceeded')),
+      smStack: nativeTrap(new RangeError('too much recursion')),
+      unreach: nativeTrap(new WebAssembly.RuntimeError('unreachable')),
+    };
+  } catch (e) {
+    out.nativeTrap = { err: e.message };
+  }
+
+  // #2576: private-memory `card-worker.js` enables `temen_set_worker_wall_clock(1)` so a
+  // run-to-completion 45 ms `i32.atomic.wait` sleeps real time (>= 30 ms) and returns 2, while
+  // the browser main thread still completes instantaneously without blocking.
+  try {
+    const wait45 = parse(`
+memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 16384
+  vexp = i32.const 0
+  vto = i64.const 45000000
+  vst = i32.atomic.wait va vexp vto
+  vr = i64.extend_i32_u vst
+  return vr
+}
+}
+export 0 func "_start" 0
+`);
+    const tMain = performance.now();
+    const mp = Number(ex.temen_alloc(wait45.length));
+    u8().set(wait45, mp);
+    const mainVal = Number(ex.temen_run_onramp(mp, wait45.length, 0, 0));
+    ex.temen_dealloc(mp, wait45.length);
+    const mainMs = performance.now() - tMain;
+
+    const w = new Worker('./card-worker.js', { type: 'module' });
+    const workerRes = await new Promise((resolve, reject) => {
+      let t0 = 0;
+      w.onerror = (err) => reject(new Error(err.message || 'card-worker error'));
+      w.onmessage = (ev) => {
+        const m = ev.data;
+        if (m.type === 'ready') {
+          t0 = performance.now();
+          w.postMessage({ type: 'runStream', id: 1, bytes: wait45 });
+        } else if (m.type === 'reply' && m.id === 1) {
+          resolve({ ok: m.ok, status: m.status, value: m.value, ms: performance.now() - t0 });
+        }
+      };
+      w.postMessage({ type: 'init', module: eng.module, maxPages: eng.maxPages });
+    });
+    w.terminate();
+    out.workerWait = { mainVal, mainMs, ...workerRes };
+  } catch (e) {
+    out.workerWait = { err: e.message };
+  }
+
   return out;
 }, { outputSrc: OUTPUT_SRC, spinSrc: SPIN_SRC, sleepSrc: SLEEP_SRC, fsSrc: FS_SRC });
 
@@ -572,6 +656,9 @@ const checks = {
   'x2 emits outlined fiber scheduler with futex park and cont.resume.block (#1651)': res.x2Fiber && res.x2Fiber.value === '31052' && res.x2Fiber.tierups >= 1,
   'x2 runs warm sessions with threads and fresh-per-Run isolation (#2317)': res.x2Warm && BigInt(res.x2Warm.live) > 0n && res.x2Warm.v1 === '1249' && res.x2Warm.v2 === '1249' && res.x2Warm.tierups >= 1,
   'x2 runs POSIX fork/execve/waitpid with tier-up (#2376)': res.x2Posix && res.x2Posix.exit === 0 && res.x2Posix.stdout === 'hi-x2\ndone\n' && res.x2Posix.tierups >= 1,
+  'x2 i64.atomic.wait compares all 64 bits (#2231)': res.wait64 && res.wait64.value === '1',
+  'nativeTrap classifies stack overflow and unreachable (#2396)': res.nativeTrap && res.nativeTrap.v8Stack === 13 && res.nativeTrap.smStack === 13 && res.nativeTrap.unreach === 4,
+  'card-worker honors real timed waits while main thread stays non-blocking (#2576)': res.workerWait && res.workerWait.ok && res.workerWait.status === 0 && res.workerWait.value === 2 && res.workerWait.ms >= 30 && res.workerWait.mainVal === 2,
 };
 for (const [name, ok] of Object.entries(checks)) console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`);
 const ok = errors.length === 0 && Object.values(checks).every(Boolean);

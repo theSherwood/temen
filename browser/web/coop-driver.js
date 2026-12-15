@@ -161,12 +161,17 @@ const NATIVE_TRAPS = [
   [/^(divide by zero|remainder by zero|integer divide by zero|division by zero)$/i, 1], // DIV_BY_ZERO
   [/^divide result unrepresentable$/i, 2], // INT_OVERFLOW
   [/^(float unrepresentable in integer range|invalid conversion to integer|out of bounds trunc operation)$/i, 3], // BAD_CONVERSION
+  [/^unreachable$/i, 4], // UNREACHABLE
   // #2409: V8 ("null function or function signature mismatch"), SpiderMonkey ("indirect call to
   // null" / "indirect call signature mismatch"), JSC ("call_indirect to a signature that does not
   // match" / "null function" / "call_indirect to null").
   [/^(null function or function signature mismatch|indirect call to null|indirect call signature mismatch|call_indirect to a signature that does not match|call_indirect to null|null function)$/i, 5], // INDIRECT_CALL_TYPE
 ];
+const STACK_OVERFLOW_RE = /^(maximum call stack size exceeded|too much recursion|call stack size exceeded)$/i;
 export const nativeTrap = (e) => {
+  if (e instanceof RangeError) {
+    return STACK_OVERFLOW_RE.test(e.message) ? 13 : 0; // STACK_OVERFLOW
+  }
   if (!(e instanceof WebAssembly.RuntimeError)) return 0;
   const hit = NATIVE_TRAPS.find(([re]) => re.test(e.message));
   return hit ? hit[1] : 0;
@@ -512,7 +517,9 @@ export function windowTier(ex, memory, windowMemory, x) {
   if (ctx < 0 || ctx >= h.contexts) throw new Error(`context ${ctx} out of range (${h.contexts})`);
   const env = h.context0 + ctx * h.stride;
   if (ex.temen_wasmjit_env_bytes() > h.tableOff) throw new Error('env cell does not fit the window header');
-  const tableAt = env + h.tableOff, spillAt = env + h.spillOff;
+  // #2592: every thread (context) in a domain shares one page table (`INVARIANTS.md` #6), so all
+  // contexts of this foreign `windowMemory` read the single shared table at context 0's slot.
+  const tableAt = h.context0 + h.tableOff, spillAt = env + h.spillOff;
   const scratchBytes = ex.temen_wasmjit_call_scratch_bytes();
   const spillBytes = Math.min(h.spillBytes, x.spillBytes?.() ?? 0);
   const span = (m, at, n) => new Uint8Array(m.buffer, at, n);
@@ -579,12 +586,21 @@ export function windowTier(ex, memory, windowMemory, x) {
     }
     return spills;
   };
-  let copied; // the stamp of the table the context holds
+  let copied; // the stamp of the table this context last observed
   const pagestateAt = () => {
     const [p, n, stamp] = x.pagestate();
     if (n > h.tableBytes) throw new Error('pagestate table does not fit the window header');
     if (stamp === undefined || stamp !== copied) {
-      span(windowMemory, tableAt, n).set(span(memory, p, n));
+      const src = span(memory, p, n);
+      const dst = span(windowMemory, tableAt, n);
+      if (typeof SharedArrayBuffer !== 'undefined' && dst.buffer instanceof SharedArrayBuffer) {
+        for (let i = 0; i < n; i++) {
+          const v = src[i];
+          if (Atomics.load(dst, i) !== v) Atomics.store(dst, i, v);
+        }
+      } else {
+        dst.set(src);
+      }
       copied = stamp;
     }
     return tableAt;

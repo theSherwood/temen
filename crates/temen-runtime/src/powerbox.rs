@@ -756,6 +756,8 @@ pub struct Runtime {
     freeze_drain_timeout_ms: AtomicU64,
     /// Optional injectable monotonic virtual clock for deterministic zero-sleep timer tests (#3381).
     virtual_clock: std::sync::OnceLock<Arc<VirtualClock>>,
+    /// Optional monotonic wall-clock hook (`() -> u64` ns) for blocking Worker timed waits (#2576).
+    wall_clock: std::sync::OnceLock<fn() -> u64>,
     #[cfg(target_family = "wasm")]
     pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
@@ -1048,6 +1050,7 @@ impl Runtime {
             handoff: AtomicBool::new(true),
             freeze_drain_timeout_ms: AtomicU64::new(500),
             virtual_clock: std::sync::OnceLock::new(),
+            wall_clock: std::sync::OnceLock::new(),
             #[cfg(target_family = "wasm")]
             wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
@@ -1056,6 +1059,39 @@ impl Runtime {
 
     pub(crate) fn set_virtual_clock(&self, vc: Arc<VirtualClock>) {
         let _ = self.virtual_clock.set(vc);
+    }
+
+    pub(crate) fn set_wall_clock(&self, f: fn() -> u64) {
+        let _ = self.wall_clock.set(f);
+    }
+
+    #[inline]
+    pub(crate) fn wall_clock_fn(&self) -> Option<fn() -> u64> {
+        self.parallel_platform
+            .get()
+            .map(|p| p.now_ns)
+            .or_else(|| self.wall_clock.get().copied())
+    }
+
+    /// True when this runtime has a real blocking wall-clock source (`Instant` on native, or
+    /// `wall_clock` / `parallel_platform` on `wasm32 +atomics`, `#2576`) and no `virtual_clock`.
+    #[inline]
+    pub(crate) fn has_blocking_wall_clock(&self) -> bool {
+        if self.virtual_clock.get().is_some() {
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            true
+        }
+        #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+        {
+            self.wall_clock.get().is_some() || self.parallel_platform.get().is_some()
+        }
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        {
+            false
+        }
     }
 
     #[inline]
@@ -1414,10 +1450,11 @@ impl Runtime {
     }
 
     /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
-    /// `dur` elapses.
+    /// `dur` elapses. On `wasm32 +atomics` (off the browser main thread, `#2576`), `Condvar::wait_timeout`
+    /// lowers to `memory.atomic.wait32` with a relative nanosecond timeout without calling `Instant::now`.
     pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
         flush_carrier_deferred_handoffs(&self.waits);
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), target_feature = "atomics"))]
         {
             let (lock, cv) = &*self.coop_doorbell;
             let state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1425,7 +1462,7 @@ impl Runtime {
                 let _ = cv.wait_timeout(state, dur);
             }
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
         {
             let _ = dur;
             self.wait_doorbell(seen_epoch);
@@ -1503,14 +1540,15 @@ impl Runtime {
     }
 
     /// Compute a monotonic [`crate::driver::Deadline`] `ns` nanoseconds from now. Uses
-    /// [`VirtualClock`] first when installed (`#3381`), then [`ParallelPlatform::now_ns`],
-    /// falling back to `Instant::now()` on native and the virtual `wasm_clock_ns` on clockless `wasm32`.
+    /// [`VirtualClock`] first when installed (`#3381`), then [`Self::wall_clock_fn`] (`ParallelPlatform`
+    /// or `RunConfig::wall_clock`, `#2576`), falling back to `Instant::now()` on native and the
+    /// virtual `wasm_clock_ns` on clockless `wasm32`.
     pub(crate) fn deadline_after(&self, ns: u64) -> crate::driver::Deadline {
         if let Some(vc) = self.virtual_clock.get() {
             return crate::driver::Deadline::ClockNs(vc.now_ns().saturating_add(ns));
         }
-        if let Some(p) = self.parallel_platform.get() {
-            return crate::driver::Deadline::ClockNs((p.now_ns)().saturating_add(ns));
+        if let Some(now_ns) = self.wall_clock_fn() {
+            return crate::driver::Deadline::ClockNs(now_ns().saturating_add(ns));
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -1550,8 +1588,8 @@ impl Runtime {
                 if let Some(vc) = self.virtual_clock.get() {
                     return vc.now_ns() >= abs;
                 }
-                if let Some(p) = self.parallel_platform.get() {
-                    return (p.now_ns)() >= abs;
+                if let Some(now_ns) = self.wall_clock_fn() {
+                    return now_ns() >= abs;
                 }
                 #[cfg(target_family = "wasm")]
                 {
@@ -1574,8 +1612,8 @@ impl Runtime {
                 if let Some(vc) = self.virtual_clock.get() {
                     return std::time::Duration::from_nanos(abs.saturating_sub(vc.now_ns()));
                 }
-                if let Some(p) = self.parallel_platform.get() {
-                    return std::time::Duration::from_nanos(abs.saturating_sub((p.now_ns)()));
+                if let Some(now_ns) = self.wall_clock_fn() {
+                    return std::time::Duration::from_nanos(abs.saturating_sub(now_ns()));
                 }
                 #[cfg(target_family = "wasm")]
                 {
@@ -1631,7 +1669,7 @@ impl Runtime {
         self.wait_slot_timeout(slot, rem)
     }
 
-    /// Wait on `slot` with `timeout`, using [`ParallelPlatform::now_ns`] when configured so
+    /// Wait on `slot` with `timeout`, using [`Self::wall_clock_fn`] when configured so
     /// `wasm32 + atomics` never calls `std::time::Instant::now()`.
     pub(crate) fn wait_slot_timeout(
         &self,
@@ -1639,8 +1677,8 @@ impl Runtime {
         timeout: std::time::Duration,
     ) -> Option<WakeReason> {
         flush_carrier_deferred_handoffs(&self.waits);
-        if let Some(p) = self.parallel_platform.get() {
-            return slot.wait_timeout_blocking_with_clock(timeout, p.now_ns);
+        if let Some(now_ns) = self.wall_clock_fn() {
+            return slot.wait_timeout_blocking_with_clock(timeout, now_ns);
         }
         #[cfg(not(target_family = "wasm"))]
         {
