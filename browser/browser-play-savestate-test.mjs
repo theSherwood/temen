@@ -172,7 +172,19 @@ async function round(tier, jit) {
 
   await page.click(`${sel} .stop`);
 
-  // Clear forgets it.
+  // #3424: Export the canonical v61 snapshot to a real `.temen-snap` file, Clear IndexedDB,
+  // then Import the file and verify pixel-exact thaw from the standalone file.
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click(`${sel} .save-export`),
+  ]);
+  const snapPath = await download.path();
+  const snapName = download.suggestedFilename();
+  snapPath && snapName.endsWith('.temen-snap')
+    ? ok(`exported portable v61 snapshot file: ${snapName}`)
+    : fail(`export snapshot: path=${snapPath} name=${snapName}`);
+
+  // Clear forgets the IndexedDB slot.
   await page.click(`${sel} .save-clear`);
   await page.waitForFunction((s) => document.querySelector(`${s} .save-label`).textContent === 'no saved state',
     sel, { timeout: 15_000 });
@@ -180,6 +192,16 @@ async function round(tier, jit) {
   cleared.load && cleared.clear
     ? ok('Clear forgets the save-state')
     : fail(`after clear: ${JSON.stringify(cleared)}`);
+
+  if (snapPath) {
+    await page.setInputFiles(`${sel} .save-import-input`, snapPath);
+    await page.waitForFunction((n) => (globalThis.__scrubState()?.tick ?? 0) >= n + 5, AFTER, { timeout: 60_000 });
+    const imported = await seek(page, AFTER);
+    imported.at === AFTER && imported.png === reference.png
+      ? ok(`imported portable v61 file thawed pixel-identically (frame ${AFTER} ≡ reference)`)
+      : fail(`imported file thaw mismatch: at=${imported.at} same=${imported.png === reference.png}`);
+    await page.click(`${sel} .stop`);
+  }
   await context.close();
 }
 

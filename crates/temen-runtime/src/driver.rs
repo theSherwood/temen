@@ -13430,32 +13430,43 @@ pub(crate) fn run_thawed_entry(
 /// [`DomainSession::freeze_idle`] and `RuntimeDebugSession` (`INVARIANTS.md` #13/#15), while
 /// restoring in-place in sub-millisecond time for 60 FPS interactive scrubbing.
 ///
-/// Stores `Weak<DomainWorld>` for any passive `LiveOffer` domains so holding checkpoints inside a
-/// [`crate::CheckpointLadder`] never inflates `Arc::strong_count` during [`DomainSession::freeze_idle`].
+#[derive(Clone)]
+struct SubDomainCheckpoint {
+    world: std::sync::Weak<DomainWorld>,
+    mem: Option<crate::page_image::PageImage>,
+    grown_mem_bytes: u64,
+    host_caps: Vec<(String, Vec<u8>)>,
+}
+
+/// Stores `Weak` references for all subtree domains, `SharedRegion`s, and `PipeState`s so holding
+/// checkpoints inside a [`crate::CheckpointLadder`] never inflates `Arc::strong_count` during
+/// [`DomainSession::freeze_idle`] (`#3391`, `#3424`).
 #[derive(Clone)]
 pub struct SessionCheckpoint {
     mem: Option<crate::page_image::PageImage>,
     used_fuel: u64,
     grown_mem_bytes: u64,
     host_caps: Vec<(String, Vec<u8>)>,
-    passive_mems: Vec<(
-        std::sync::Weak<DomainWorld>,
-        Option<crate::page_image::PageImage>,
-        u64,
-    )>,
+    sub_domains: Vec<SubDomainCheckpoint>,
+    shared_regions: Vec<(std::sync::Weak<crate::region::RuntimeSharedRegion>, Vec<u8>)>,
+    pipes: Vec<(std::sync::Weak<crate::region::PipeState>, Vec<u8>)>,
+    alive_domain_ids: Vec<u32>,
 }
 
 impl SessionCheckpoint {
-    /// Standalone heap payload bytes held by this checkpoint's root and passive [`crate::PageImage`]s.
+    /// Standalone heap payload bytes held by this checkpoint's root, descendant domains,
+    /// shared regions, and pipe buffers.
     pub fn held_bytes(&self) -> usize {
         let root = self.mem.as_ref().map_or(0, |m| m.held_bytes());
-        let passive: usize = self
-            .passive_mems
+        let subs: usize = self
+            .sub_domains
             .iter()
-            .filter_map(|(_, img, _)| img.as_ref())
+            .filter_map(|s| s.mem.as_ref())
             .map(|m| m.held_bytes())
             .sum();
-        root + passive
+        let regions: usize = self.shared_regions.iter().map(|(_, b)| b.len()).sum();
+        let pipes: usize = self.pipes.iter().map(|(_, b)| b.len()).sum();
+        root + subs + regions + pipes
     }
 
     /// Mapped root window byte extent `[0, mapped_bytes)` captured by this checkpoint.
@@ -13484,12 +13495,13 @@ impl crate::ladder::LadderRung for SessionCheckpoint {
         if let (Some(ref mut img), Some(ref prev)) = (&mut self.mem, &below.mem) {
             img.share_with(prev);
         }
-        for (weak, img_opt, _) in &mut self.passive_mems {
-            if let Some(ref mut img) = img_opt {
-                if let Some((_, Some(prev), _)) = below
-                    .passive_mems
+        for sub in &mut self.sub_domains {
+            if let Some(ref mut img) = sub.mem {
+                if let Some(prev) = below
+                    .sub_domains
                     .iter()
-                    .find(|(pw, _, _)| std::sync::Weak::ptr_eq(weak, pw))
+                    .find(|p| std::sync::Weak::ptr_eq(&sub.world, &p.world))
+                    .and_then(|p| p.mem.as_ref())
                 {
                     img.share_with(prev);
                 }
@@ -13502,17 +13514,23 @@ impl crate::ladder::LadderRung for SessionCheckpoint {
             Some(img) => img.unique_bytes_beyond(below.and_then(|b| b.mem.as_ref())),
             None => 0,
         };
-        for (weak, img_opt, _) in &self.passive_mems {
-            if let Some(ref img) = img_opt {
+        for sub in &self.sub_domains {
+            if let Some(ref img) = sub.mem {
                 let prev = below.and_then(|b| {
-                    b.passive_mems
+                    b.sub_domains
                         .iter()
-                        .find(|(pw, _, _)| std::sync::Weak::ptr_eq(weak, pw))
-                        .and_then(|(_, p, _)| p.as_ref())
+                        .find(|p| std::sync::Weak::ptr_eq(&sub.world, &p.world))
+                        .and_then(|p| p.mem.as_ref())
                 });
                 total += img.unique_bytes_beyond(prev);
             }
         }
+        total += self
+            .shared_regions
+            .iter()
+            .map(|(_, b)| b.len())
+            .sum::<usize>();
+        total += self.pipes.iter().map(|(_, b)| b.len()).sum::<usize>();
         total
     }
 }
@@ -13587,11 +13605,16 @@ impl DomainSession {
     /// scrubbing inside a [`crate::CheckpointLadder`] (`#3391`).
     ///
     /// Uses the same `CapHandler::{check_durable, snapshot_host_caps}` contract as
-    /// [`Self::freeze_idle`], plus captures any live passive `LiveOffer` domains' windows.
+    /// [`Self::freeze_idle`], recursively capturing every live descendant domain below the root
+    /// (both spawned §14 children and live `LiveOffer` targets in this runtime), every referenced
+    /// `SharedRegion` byte image, and every live `PipeState` buffer (`#3391`, `#3424`).
     pub fn capture_checkpoint(
         &self,
     ) -> Result<SessionCheckpoint, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use std::collections::{HashSet, VecDeque};
+        use temen_kernel::SharedBacking;
         use temen_snapshot::runtime::RuntimeSnapshotError;
+
         if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
             return Err(RuntimeSnapshotError::Malformed(
                 "cannot checkpoint a closed DomainSession",
@@ -13610,30 +13633,103 @@ impl DomainSession {
             .unwrap_or_else(|e| e.into_inner());
         let host_caps = self.world.caps.snapshot_host_caps();
 
-        // Capture any live passive `LiveOffer` domains owned by this session using `Weak` handles.
-        let mut seen_passive: std::collections::HashSet<crate::durable::WorldKey> =
-            std::collections::HashSet::new();
-        let mut passive_mems = Vec::new();
-        {
-            let pb = self.world.powerbox.lock_read();
-            for (_, entry) in pb.caps.live() {
-                if let CapKind::LiveOffer(lo) = &entry.kind {
-                    if lo.target.passive.get().is_some()
-                        && lo.target.domain.terminal_exit().is_none()
-                        && seen_passive.insert(crate::durable::world_key(&lo.target))
-                    {
-                        lo.target
-                            .caps
-                            .check_durable()
-                            .map_err(RuntimeSnapshotError::NonDurable)?;
-                        let pw_img = capture_world_page_image(&lo.target);
-                        let pw_grown = *lo
-                            .target
-                            .grown_mem_bytes
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        passive_mems.push((Arc::downgrade(&lo.target), pw_img, pw_grown));
+        let root_rt = Arc::as_ptr(&self.world.runtime) as usize;
+        let mut seen_worlds: HashSet<crate::durable::WorldKey> = HashSet::new();
+        let mut seen_regions: HashSet<u64> = HashSet::new();
+        let mut seen_pipes: HashSet<u64> = HashSet::new();
+        let mut queue: VecDeque<Arc<DomainWorld>> = VecDeque::new();
+        let mut sub_domains = Vec::new();
+        let mut shared_regions = Vec::new();
+        let mut pipes = Vec::new();
+        let mut alive_domain_ids = vec![self.world.domain.id.0];
+
+        seen_worlds.insert(crate::durable::world_key(&self.world));
+        queue.push_back(Arc::clone(&self.world));
+
+        while let Some(w) = queue.pop_front() {
+            // 1. Live §14 spawned children & fork twins owned by `w`.
+            for ch in w.ordered_live_cut_children() {
+                if ch.domain.terminal_exit().is_none()
+                    && seen_worlds.insert(crate::durable::world_key(&ch))
+                {
+                    ch.caps
+                        .check_durable()
+                        .map_err(RuntimeSnapshotError::NonDurable)?;
+                    let ch_img = capture_world_page_image(&ch);
+                    let ch_grown = *ch.grown_mem_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                    let ch_host_caps = ch.caps.snapshot_host_caps();
+                    alive_domain_ids.push(ch.domain.id.0);
+                    sub_domains.push(SubDomainCheckpoint {
+                        world: Arc::downgrade(&ch),
+                        mem: ch_img,
+                        grown_mem_bytes: ch_grown,
+                        host_caps: ch_host_caps,
+                    });
+                    queue.push_back(ch);
+                }
+            }
+
+            // 2. LiveOffer targets, SharedRegions, and PipeEnds referenced by `w`'s powerbox.
+            let (discovered_worlds, discovered_regions, discovered_pipes) = {
+                let pb = w.powerbox.lock_read();
+                let mut dw = Vec::new();
+                let mut dr = Vec::new();
+                let mut dp = Vec::new();
+                for (_, entry) in pb.caps.live() {
+                    match &entry.kind {
+                        CapKind::LiveOffer(lo) => {
+                            if Arc::as_ptr(&lo.target.runtime) as usize == root_rt
+                                && lo.target.domain.terminal_exit().is_none()
+                            {
+                                dw.push(Arc::clone(&lo.target));
+                            }
+                        }
+                        CapKind::SharedRegion { region, .. } => {
+                            dr.push(Arc::clone(region));
+                        }
+                        CapKind::PipeEnd(end) => {
+                            dp.push(Arc::clone(end.pipe()));
+                        }
+                        _ => {}
                     }
+                }
+                (dw, dr, dp)
+            };
+
+            for target in discovered_worlds {
+                if seen_worlds.insert(crate::durable::world_key(&target)) {
+                    target
+                        .caps
+                        .check_durable()
+                        .map_err(RuntimeSnapshotError::NonDurable)?;
+                    let t_img = capture_world_page_image(&target);
+                    let t_grown = *target
+                        .grown_mem_bytes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let t_host_caps = target.caps.snapshot_host_caps();
+                    alive_domain_ids.push(target.domain.id.0);
+                    sub_domains.push(SubDomainCheckpoint {
+                        world: Arc::downgrade(&target),
+                        mem: t_img,
+                        grown_mem_bytes: t_grown,
+                        host_caps: t_host_caps,
+                    });
+                    queue.push_back(target);
+                }
+            }
+
+            for reg in discovered_regions {
+                if seen_regions.insert(reg.region_id()) {
+                    let bytes = reg.snapshot_bytes();
+                    shared_regions.push((Arc::downgrade(&reg), bytes));
+                }
+            }
+
+            for pipe in discovered_pipes {
+                if seen_pipes.insert(pipe.id) {
+                    let snap = pipe.snapshot();
+                    pipes.push((Arc::downgrade(&pipe), snap.buffered));
                 }
             }
         }
@@ -13643,35 +13739,69 @@ impl DomainSession {
             used_fuel,
             grown_mem_bytes,
             host_caps,
-            passive_mems,
+            sub_domains,
+            shared_regions,
+            pipes,
+            alive_domain_ids,
         })
     }
 
-    /// Rewind this idle [`DomainSession`] in-place to `cp`, restoring guest memory, passive
-    /// `LiveOffer` domain memory, `CapHandler` host-capability states, and fuel accounting
-    /// (`#3391`).
+    /// Rewind this idle [`DomainSession`] and its entire live subtree in-place to `cp`, restoring
+    /// root & descendant domain memory, host-capability states, `SharedRegion` bytes, `PipeState`
+    /// buffers, fuel accounting, and reconciling any opt-in [`crate::observe::DomainObserver`]
+    /// (`#3391`, `#3424`).
     pub fn restore_checkpoint(
         &mut self,
         cp: &SessionCheckpoint,
     ) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+        use std::collections::HashSet;
+        use temen_kernel::SharedBacking;
         use temen_snapshot::runtime::RuntimeSnapshotError;
+
         if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
             return Err(RuntimeSnapshotError::Malformed(
                 "cannot restore checkpoint into a closed DomainSession",
             ));
         }
         restore_world_page_image(&self.world, cp.mem.as_ref())?;
-        for (weak_pw, pw_img, pw_grown) in &cp.passive_mems {
-            let Some(pw_world) = weak_pw.upgrade() else {
+        for sub in &cp.sub_domains {
+            let Some(sub_world) = sub.world.upgrade() else {
                 return Err(RuntimeSnapshotError::Malformed(
-                    "SessionCheckpoint passive domain no longer alive",
+                    "SessionCheckpoint descendant domain no longer alive",
                 ));
             };
-            restore_world_page_image(&pw_world, pw_img.as_ref())?;
-            *pw_world
+            restore_world_page_image(&sub_world, sub.mem.as_ref())?;
+            sub_world
+                .caps
+                .restore_host_caps(&sub.host_caps)
+                .map_err(RuntimeSnapshotError::Malformed)?;
+            *sub_world
                 .grown_mem_bytes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = *pw_grown;
+                .unwrap_or_else(|e| e.into_inner()) = sub.grown_mem_bytes;
+        }
+        for (weak_reg, bytes) in &cp.shared_regions {
+            if let Some(reg) = weak_reg.upgrade() {
+                if reg.len() as usize == bytes.len() {
+                    reg.write_from(0, bytes);
+                }
+            }
+        }
+        for (weak_pipe, buffered) in &cp.pipes {
+            if let Some(pipe) = weak_pipe.upgrade() {
+                pipe.restore_buffered(buffered);
+            }
+        }
+        // Terminate any child domains spawned after this checkpoint so the live subtree matches
+        // the checkpoint causally.
+        let alive_set: HashSet<u32> = cp.alive_domain_ids.iter().copied().collect();
+        for ch in self.world.ordered_live_cut_children() {
+            if !alive_set.contains(&ch.domain.id.0) {
+                ch.finish_domain(ContextExit::Exited(0));
+            }
+        }
+        if let Some(obs) = self.world.runtime.observer() {
+            obs.rewind_to_domains(&cp.alive_domain_ids);
         }
         self.world
             .caps

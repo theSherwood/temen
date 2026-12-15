@@ -578,6 +578,14 @@ impl PipeState {
             write_closed: st.writers == 0,
         }
     }
+
+    /// Replace this pipe's queued bytes in-place during a [`crate::DomainSession::restore_checkpoint`]
+    /// rewind without disturbing live [`PipeEndHandle`] refcounts (`#3424`).
+    pub fn restore_buffered(&self, buffered: &[u8]) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.buf.clear();
+        st.buf.extend(buffered.iter().copied());
+    }
 }
 
 /// RAII handle to one end (`read` or `write`) of a [`PipeState`]. Cloning increments the end's

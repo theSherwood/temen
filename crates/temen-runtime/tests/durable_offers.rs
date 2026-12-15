@@ -3416,6 +3416,128 @@ block 0 () {
     ));
 }
 
+/// `#3424`: `DomainSession::capture_checkpoint` / `restore_checkpoint` recursively snapshots and
+/// rewinds `SharedRegion` byte images and `PipeState` buffers referenced anywhere in the live
+/// subtree, without inflating `Arc::strong_count` for `freeze_idle()`.
+#[test]
+fn domain_session_checkpoint_rewinds_shared_region_and_pipe_subtree() {
+    use temen_kernel::SharedBacking;
+
+    // Root writes a byte into its `pw` pipe end on every call and bumps a counter in its own mem.
+    let root_mod = parse(
+        r#"
+memory 16
+data 20480 "pw"
+data 20496 "pr"
+export 0 func "push" 0
+export 1 func "drain" 1
+func (i64) -> (i64) {
+block 0 (val: i64) {
+  addr = i64.const 20512
+  i64.store addr val
+  np = i64.const 20480
+  nl = i64.const 2
+  hpw = self.resolve np nl
+  one = i64.const 1
+  n = call.cap 0 1 (i64, i64) -> (i64) hpw (addr, one)
+  return n
+}
+}
+func () -> (i64) {
+block 0 () {
+  np = i64.const 20496
+  nl = i64.const 2
+  hpr = self.resolve np nl
+  buf = i64.const 20520
+  cap = i64.const 8
+  n = call.cap 0 0 (i64, i64) -> (i64) hpr (buf, cap)
+  return n
+}
+}
+"#,
+    );
+
+    let region = temen_runtime::RuntimeSharedRegion::from_bytes(
+        &vec![0u8; 4096],
+        99,
+        temen_kernel::MemSpaceId(99),
+        false,
+    )
+    .expect("mint region");
+
+    let mut sess = DomainSession::new(
+        compile_bytecode(&root_mod).unwrap(),
+        RunConfig {
+            module_digest: Some(module_digest(&root_mod)),
+            observe_domains: true,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "shared".into(),
+                    kind: GrantKind::SharedRegion(Arc::clone(&region)),
+                },
+                InitialGrant {
+                    name: "pw".into(),
+                    kind: GrantKind::PipeEnd {
+                        pipe_group: 7,
+                        is_write: true,
+                        cap: 64,
+                    },
+                },
+                InitialGrant {
+                    name: "pr".into(),
+                    kind: GrantKind::PipeEnd {
+                        pipe_group: 7,
+                        is_write: false,
+                        cap: 64,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    )
+    .expect("session new");
+
+    // Tick 0: region[0] = 0x11, pipe has 1 byte ('A').
+    region.write_from(0, &[0x11]);
+    assert_eq!(
+        sess.call_func(0, &[i64::from(b'A')]).exit,
+        ContextExit::Returned(vec![1])
+    );
+    let cp0 = sess.capture_checkpoint().expect("cp0");
+    assert!(
+        cp0.held_bytes() > 4096,
+        "held_bytes must include SharedRegion and Pipe buffer: {}",
+        cp0.held_bytes()
+    );
+
+    // Tick 1: mutate SharedRegion to 0x22 and push 2 more bytes ('B', 'C') into the pipe.
+    region.write_from(0, &[0x22]);
+    assert_eq!(
+        sess.call_func(0, &[i64::from(b'B')]).exit,
+        ContextExit::Returned(vec![1])
+    );
+    assert_eq!(
+        sess.call_func(0, &[i64::from(b'C')]).exit,
+        ContextExit::Returned(vec![1])
+    );
+    let mut byte = [0u8; 1];
+    region.read_into(0, &mut byte);
+    assert_eq!(byte[0], 0x22);
+
+    // Rewind to tick 0: SharedRegion must revert to 0x11 and pipe must hold exactly 1 byte ('A').
+    sess.restore_checkpoint(&cp0).expect("restore cp0");
+    region.read_into(0, &mut byte);
+    assert_eq!(
+        byte[0], 0x11,
+        "SharedRegion byte must rewind to tick 0 value"
+    );
+    assert_eq!(
+        sess.call_func(1, &[]).exit,
+        ContextExit::Returned(vec![1]),
+        "Pipe buffer must rewind to exactly the 1 byte present at tick 0"
+    );
+}
+
 // Keep unused imports check clean on all cfg combinations.
 #[allow(dead_code)]
 fn _keep_atomic_bool(_: &AtomicBool) {}

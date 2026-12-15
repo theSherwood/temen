@@ -2470,6 +2470,8 @@ function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null
       onOpenDebug: c.el.debug ? () => c.el.debug.click() : null,
       onFocusScrub: c.el.scrub ? () => c.el.scrub.wrap.scrollIntoView({ behavior: 'smooth', block: 'center' }) : null,
       onSaveSnap: c.el.save ? () => { if (!c.el.save.save.disabled) c.el.save.save.click(); } : null,
+      onExportSnap: c.el.save ? () => saveStateExport(c) : null,
+      onImportSnap: c.el.save?.importInput ? () => c.el.save.importInput.click() : null,
     },
   });
 }
@@ -4405,14 +4407,57 @@ async function saveStateProbe(c) {
   saveStateRender(c);
 }
 
+// Export a canonical v61 snapshot artifact as a downloadable `.temen-snap` file (#3424) that can
+// be imported into another tab or thawed natively via `temen-run --thaw`.
+async function saveStateExport(c) {
+  let artifact = null;
+  if (c === activeReactorCard && c.reactorBytes) {
+    artifact = await reactorDo(() => c.reactorBytes && freezeReactor(c.reactorBytes));
+  } else {
+    const rec = await idbGet(SAVE_DB, SAVE_STORE, saveKey(c));
+    if (rec && rec.artifact) artifact = new Uint8Array(rec.artifact);
+  }
+  if (!artifact || !artifact.length) {
+    logTo(c, 'export snapshot: no live session or saved snapshot available (or freeze refused)');
+    return null;
+  }
+  const blob = new Blob([artifact], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${c.id || 'snapshot'}.temen-snap`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  logTo(c, `exported portable v61 snapshot: ${a.download} (${formatBytes(artifact.length)})`);
+  return artifact;
+}
+
+// Import a canonical v61 `.temen-snap` artifact file and immediately thaw the session (#3424).
+async function saveStateImport(c, file) {
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.length) {
+    logTo(c, 'import snapshot: file is empty');
+    return;
+  }
+  const tier = c.el.jit && c.el.jit.checked ? 'wasm-JIT' : 'interpreter';
+  logTo(c, `importing portable v61 snapshot: ${file.name} (${formatBytes(bytes.length)})…`);
+  await runSession(c, { thaw: bytes, tier });
+}
+
 // Paint the save row: Save applies to a live interpreter reactor on this card, Load/Clear to a stored
-// artifact. Called whenever either of those can have changed.
+// artifact, Export to either live or stored, and Import on any ready page (#3424).
 function saveStateRender(c) {
   const row = c && c.el.save;
   if (!row) return;
-  row.save.disabled = c !== activeReactorCard || !c.reactorBytes;
+  const isLive = c === activeReactorCard && !!c.reactorBytes;
+  row.save.disabled = !isLive;
   row.load.disabled = !c.saveState;
   row.clear.disabled = !c.saveState;
+  if (row.exportBtn) row.exportBtn.disabled = !isLive && !c.saveState;
+  if (row.importBtn) row.importBtn.disabled = broken || !engineReady;
   row.label.textContent = c.saveState
     ? `saved: ${formatBytes(c.saveState.bytes)}${c.saveState.at == null ? '' : ` · frame ${c.saveState.at}`}`
       + `${c.saveState.tier ? ` · ${c.saveState.tier}` : ''}`
@@ -6159,13 +6204,30 @@ function buildCard(name, ex) {
     const clear = el('button', 'save-btn save-clear', 'Clear');
     clear.title = 'Forget the saved state';
     clear.disabled = true;
+    const exportBtn = el('button', 'save-btn save-export', 'Export');
+    exportBtn.title = 'Download a portable canonical v61 .temen-snap artifact (thawable in another tab or temen-run --thaw)';
+    exportBtn.disabled = true;
+    const importBtn = el('button', 'save-btn save-import', 'Import');
+    importBtn.title = 'Load and thaw a portable canonical v61 .temen-snap file';
+    importBtn.disabled = true;
+    const importInput = el('input', 'save-import-input');
+    importInput.type = 'file';
+    importInput.accept = '.temen-snap,.snap,.bin,application/octet-stream';
+    importInput.hidden = true;
     const label = el('span', 'save-label', 'no saved state');
-    wrap.append(save, load, clear, label);
+    wrap.append(save, load, clear, exportBtn, importBtn, importInput, label);
     section.appendChild(wrap);
-    saveRow = { wrap, save, load, clear, label };
+    saveRow = { wrap, save, load, clear, exportBtn, importBtn, importInput, label };
     save.addEventListener('click', () => saveStateWrite(c));
     load.addEventListener('click', () => saveStateLoad(c));
     clear.addEventListener('click', () => saveStateClear(c));
+    exportBtn.addEventListener('click', () => saveStateExport(c));
+    importBtn.addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', () => {
+      const f = importInput.files && importInput.files[0];
+      importInput.value = '';
+      if (f) saveStateImport(c, f);
+    });
   }
 
   const workbenchEl = el('div', 'workbench');
@@ -6610,6 +6672,7 @@ async function main() {
     // every other debug card enables unconditionally now the engine is up.
     if (c._syncDbgBtn) c._syncDbgBtn();
     else if (c.el.debug) c.el.debug.disabled = false;
+    if (c.el.save) saveStateRender(c);
   }
   setEngineState('ready', 'engine ready');
 
