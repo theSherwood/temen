@@ -32,7 +32,10 @@
 /// (`TAG_PENDING_SVC_REQS = 15`, `TAG_PENDING_CALLS = 16`, extended `ServeHandlerSnap`),
 /// cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY = 14`), and mid-call `AnimatedOffer`
 /// frames (`TAG_PENDING_ANIMATED = 17`).
-pub const FORMAT_VERSION: u16 = 63;
+/// v64 (`#1681`): add `DurableHandleKind::RevokedOffer` (`HANDLE_REVOKED_OFFER = 13`) so
+/// dead/poisoned `LiveOffer` and `AnimatedOffer` handles preserve permanent revocation (`-EBADF`,
+/// Invariant #5) across freeze/thaw without requiring live targets or names.
+pub const FORMAT_VERSION: u16 = 64;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

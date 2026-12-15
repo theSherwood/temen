@@ -118,6 +118,7 @@ const HANDLE_LINKED_PROGRAM: u8 = 9;
 const HANDLE_EXTERNAL_OFFER: u8 = 10;
 const HANDLE_LIVE_OFFER: u8 = 11;
 const HANDLE_ANIMATED_OFFER: u8 = 12;
+const HANDLE_REVOKED_OFFER: u8 = 13;
 
 /// Canonical `OfferPolicy::Single` wire tag for `AnimatedOffer` / `AnimatedProviderSnap`.
 pub const OFFER_POLICY_SINGLE: u8 = 0;
@@ -349,6 +350,12 @@ pub enum DurableHandleKind {
         provider_idx: u32,
         export_idx: u32,
         policy: u8,
+    },
+    /// Permanently revoked offer (`LiveOffer` whose target domain exited/closed its `ServeQueue`,
+    /// or poisoned `AnimatedOffer`, `#1681`). Requires no name and restores as a revoked handle
+    /// whose valid ops return `-EBADF` (Invariant #5) and out-of-range ops trap `CapFault`.
+    RevokedOffer {
+        ops: Vec<(String, temen_ir::FuncType)>,
     },
 }
 
@@ -1209,18 +1216,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                     }
                     DurableHandleKind::ExternalOffer { ops } => {
                         b.push(HANDLE_EXTERNAL_OFFER);
-                        put_uleb(b, ops.len() as u64);
-                        for (op_name, ft) in ops {
-                            put_bytes(b, op_name.as_bytes());
-                            put_uleb(b, ft.params.len() as u64);
-                            for &t in &ft.params {
-                                b.push(valtype_to_u8(t));
-                            }
-                            put_uleb(b, ft.results.len() as u64);
-                            for &t in &ft.results {
-                                b.push(valtype_to_u8(t));
-                            }
-                        }
+                        encode_offer_ops(b, ops);
                     }
                     DurableHandleKind::LiveOffer {
                         target_domain_idx,
@@ -1241,6 +1237,10 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         put_uleb(b, u64::from(*provider_idx));
                         put_uleb(b, u64::from(*export_idx));
                         b.push(*policy);
+                    }
+                    DurableHandleKind::RevokedOffer { ops } => {
+                        b.push(HANDLE_REVOKED_OFFER);
+                        encode_offer_ops(b, ops);
                     }
                 }
             }
@@ -2076,9 +2076,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             digest.copy_from_slice(sr.take(32)?);
                             DurableHandleKind::LinkedProgram { digest }
                         }
-                        HANDLE_EXTERNAL_OFFER | HANDLE_LIVE_OFFER | HANDLE_ANIMATED_OFFER => {
-                            decode_offer_handle_kind(kind_tag, &mut sr)?
-                        }
+                        HANDLE_EXTERNAL_OFFER
+                        | HANDLE_LIVE_OFFER
+                        | HANDLE_ANIMATED_OFFER
+                        | HANDLE_REVOKED_OFFER => decode_offer_handle_kind(kind_tag, &mut sr)?,
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
                     handles.push(DurableHandleSnap { handle, name, kind });
@@ -2436,56 +2437,78 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     })
 }
 
+fn encode_offer_ops(b: &mut Vec<u8>, ops: &[(String, temen_ir::FuncType)]) {
+    put_uleb(b, ops.len() as u64);
+    for (op_name, ft) in ops {
+        put_bytes(b, op_name.as_bytes());
+        put_uleb(b, ft.params.len() as u64);
+        for &t in &ft.params {
+            b.push(valtype_to_u8(t));
+        }
+        put_uleb(b, ft.results.len() as u64);
+        for &t in &ft.results {
+            b.push(valtype_to_u8(t));
+        }
+    }
+}
+
+fn decode_offer_ops(
+    sr: &mut Reader<'_>,
+) -> Result<Vec<(String, temen_ir::FuncType)>, RuntimeSnapshotError> {
+    let nops = sr.count(3)?;
+    if nops > MAX_OFFER_OPS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "offer op count exceeds MAX_OFFER_OPS",
+        ));
+    }
+    let mut ops = Vec::with_capacity(nops);
+    for _ in 0..nops {
+        let raw_name = sr.bytes()?;
+        if raw_name.is_empty() || raw_name.len() > MAX_OP_NAME_LEN {
+            return Err(RuntimeSnapshotError::Malformed(
+                "invalid offer op name length",
+            ));
+        }
+        let op_name = core::str::from_utf8(raw_name)
+            .map_err(|_| RuntimeSnapshotError::Malformed("non-utf8 offer op name"))?
+            .to_string();
+        let nparams = sr.count(1)?;
+        if nparams > MAX_OP_SIG_LEN {
+            return Err(RuntimeSnapshotError::Malformed(
+                "offer op params exceed MAX_OP_SIG_LEN",
+            ));
+        }
+        let mut params = Vec::with_capacity(nparams);
+        for _ in 0..nparams {
+            params.push(u8_to_valtype(sr.u8()?)?);
+        }
+        let nresults = sr.count(1)?;
+        if nresults > MAX_OP_SIG_LEN {
+            return Err(RuntimeSnapshotError::Malformed(
+                "offer op results exceed MAX_OP_SIG_LEN",
+            ));
+        }
+        let mut results = Vec::with_capacity(nresults);
+        for _ in 0..nresults {
+            results.push(u8_to_valtype(sr.u8()?)?);
+        }
+        ops.push((op_name, temen_ir::FuncType { params, results }));
+    }
+    Ok(ops)
+}
+
 #[inline(never)]
 fn decode_offer_handle_kind(
     kind_tag: u8,
     sr: &mut Reader<'_>,
 ) -> Result<DurableHandleKind, RuntimeSnapshotError> {
     match kind_tag {
-        HANDLE_EXTERNAL_OFFER => {
-            let nops = sr.count(3)?;
-            if nops > MAX_OFFER_OPS {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "external offer op count exceeds MAX_OFFER_OPS",
-                ));
-            }
-            let mut ops = Vec::with_capacity(nops);
-            for _ in 0..nops {
-                let raw_name = sr.bytes()?;
-                if raw_name.is_empty() || raw_name.len() > MAX_OP_NAME_LEN {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "invalid external offer op name length",
-                    ));
-                }
-                let op_name = core::str::from_utf8(raw_name)
-                    .map_err(|_| {
-                        RuntimeSnapshotError::Malformed("non-utf8 external offer op name")
-                    })?
-                    .to_string();
-                let nparams = sr.count(1)?;
-                if nparams > MAX_OP_SIG_LEN {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "external offer op params exceed MAX_OP_SIG_LEN",
-                    ));
-                }
-                let mut params = Vec::with_capacity(nparams);
-                for _ in 0..nparams {
-                    params.push(u8_to_valtype(sr.u8()?)?);
-                }
-                let nresults = sr.count(1)?;
-                if nresults > MAX_OP_SIG_LEN {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "external offer op results exceed MAX_OP_SIG_LEN",
-                    ));
-                }
-                let mut results = Vec::with_capacity(nresults);
-                for _ in 0..nresults {
-                    results.push(u8_to_valtype(sr.u8()?)?);
-                }
-                ops.push((op_name, temen_ir::FuncType { params, results }));
-            }
-            Ok(DurableHandleKind::ExternalOffer { ops })
-        }
+        HANDLE_EXTERNAL_OFFER => Ok(DurableHandleKind::ExternalOffer {
+            ops: decode_offer_ops(sr)?,
+        }),
+        HANDLE_REVOKED_OFFER => Ok(DurableHandleKind::RevokedOffer {
+            ops: decode_offer_ops(sr)?,
+        }),
         HANDLE_LIVE_OFFER => {
             let target_domain_idx = sr.u32_uleb()?;
             let export_idx = sr.u32_uleb()?;

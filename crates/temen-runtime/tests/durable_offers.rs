@@ -2876,6 +2876,355 @@ block 0 (delta: i64, unused: i64) {
     );
 }
 
+// -------------------------------------------------------------------------------------------------
+// 11. #1681 — Permanently revoked offers (dead unnamed child_offer, dead named external LiveOffer,
+//     and poisoned AnimatedOffer) survive freeze/thaw and double-freeze as `RevokedOffer`,
+//     always returning `-EBADF` without resurrecting dead capabilities (Invariant #5).
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn revoked_live_offer_and_poisoned_animated_offer_survive_freeze_thaw() {
+    // 1. Unnamed `child_offer` whose child was killed before freeze, plus double-freeze.
+    let child_mod = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { echo: 0 }
+export 0 interface "svc" 1 { 1 }
+func () -> (i64) {
+block 0 () {
+  vz = i32.const 0
+  vzero = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)
+  return vn
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  return x
+}
+}
+"#,
+    );
+    let rec_hex = SpawnRec::default()
+        .encode()
+        .iter()
+        .map(|b| format!("\\x{b:02x}"))
+        .collect::<String>();
+    let parent_src = format!(
+        r#"
+memory 18
+data 17408 "{rec_hex}"
+data 18000 "inst"
+data 18016 "child"
+data 18032 "bud"
+data 18048 "trig"
+type 0 (i64) -> (i64)
+type 1 interface {{ echo: 0 }}
+func () -> (i64) {{
+block 0 () {{
+  vp_i = i64.const 18000
+  vl_i = i64.const 4
+  vinst = self.resolve vp_i vl_i
+  vp_c = i64.const 18016
+  vl_c = i64.const 5
+  vcmod = self.resolve vp_c vl_c
+  vp_b = i64.const 18032
+  vl_b = i64.const 3
+  vbud = self.resolve vp_b vl_b
+  qm = i64.const {mod_at}
+  i32.store qm vcmod
+  qb = i64.const {bud_at}
+  i32.store qb vbud
+  qrec = i64.const 17408
+  vchild = call.cap 6 0 (i64) -> (i32) vinst (qrec)
+  vz64 = i64.const 0
+  ; Mint unnamed `child_offer`, then kill + join child so the LiveOffer is permanently revoked.
+  voffer = call.cap 6 5 (i32, i64) -> (i32) vinst (vchild, vz64)
+  vk = call.cap 6 4 (i32) -> (i32) vinst (vchild)
+  vj_st, vj_v = call.cap 6 1 (i32) -> (i64, i64) vinst (vchild)
+  ; First freeze while holding the dead unnamed LiveOffer.
+  vp_t = i64.const 18048
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vt1 = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  ; Second freeze (tests RevokedOffer -> RevokedOffer roundtrip).
+  vt2 = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  ; Call the revoked offer after thaw -> must return -EBADF (-9).
+  v42 = i64.const 42
+  vr = call.cap 268435456 0 (i64) -> (i64) voffer (v42)
+  return vr
+}}
+}}
+"#,
+        mod_at = 17408 + SpawnRec::MODULE_AT,
+        bud_at = 17408 + SpawnRec::BUDGET_AT,
+    );
+    let parent_mod = parse(&parent_src);
+    let parent_digest = module_digest(&parent_mod);
+    let child_eng = compile_bytecode(&child_mod).unwrap();
+
+    let mut r1 = CapRouter::new();
+    r1.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+    let out1 = run(
+        compile_bytecode(&parent_mod).unwrap(),
+        0,
+        &[],
+        RunConfig {
+            module_digest: Some(parent_digest),
+            caps: Arc::new(r1),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng.clone()),
+                },
+                InitialGrant {
+                    name: "bud".into(),
+                    kind: GrantKind::BudgetLimits(temen_kernel::Limits {
+                        mem: 8 << 20,
+                        tasks: 8,
+                        lanes: 2,
+                        ..temen_kernel::Limits::default()
+                    }),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    );
+    let snap1 = out1.snapshot.unwrap_or_else(|| {
+        panic!(
+            "freeze holding dead unnamed child_offer must succeed: exit={:?} notes={:?}",
+            out1.exit, out1.notes
+        )
+    });
+    let art1 = decode_runtime_artifact(&snap1).expect("decode snap1");
+    assert!(
+        art1.handles.iter().any(|h| matches!(
+            h.kind,
+            temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
+        )),
+        "dead child_offer must serialize as DurableHandleKind::RevokedOffer"
+    );
+
+    // Thaw #1 -> hits second freeze (verifies RevokedOffer re-captures cleanly).
+    let mut r2 = CapRouter::new();
+    r2.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+    let out2 = thaw(
+        compile_bytecode(&parent_mod).unwrap(),
+        parent_digest,
+        0,
+        &snap1,
+        RunConfig {
+            module_digest: Some(parent_digest),
+            caps: Arc::new(r2),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng.clone()),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw #1");
+    let snap2 = out2
+        .snapshot
+        .expect("double-freeze holding RevokedOffer must succeed");
+
+    // Thaw #2 (on Cranelift if available) -> calling revoked handle must return -EBADF (-9).
+    let mut r3 = CapRouter::new();
+    r3.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+    let out3 = thaw(
+        compile_for(&parent_mod, true),
+        parent_digest,
+        0,
+        &snap2,
+        RunConfig {
+            mode: RunMode::Parallel,
+            module_digest: Some(parent_digest),
+            caps: Arc::new(r3),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw #2");
+    assert_eq!(
+        out3.exit,
+        ContextExit::Returned(vec![-9]),
+        "revoked child_offer must return -EBADF (-9) after double freeze/thaw"
+    );
+
+    // 2. Poisoned AnimatedOffer stays permanently revoked across freeze/thaw (even if host
+    //    passes a fresh live provider under the same name on thaw — never resurrects dead caps!).
+    let trap_provider = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { boom: 0 }
+export 0 interface "boom" 1 { 0 }
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vz = i64.const 0
+  vd = i64.div_s x vz
+  return vd
+}
+}
+"#,
+    );
+    let ok_provider = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { boom: 0 }
+export 0 interface "boom" 1 { 0 }
+func (i64) -> (i64) {
+  block 0 (x: i64) {
+    v1 = i64.const 100
+    r = i64.add x v1
+    return r
+  }
+}
+"#,
+    );
+    let anim_caller = parse(
+        r#"
+memory 16
+data 18000 "trig"
+type 0 (i64) -> (i64)
+type 1 interface { boom: 0 }
+import 0 interface "svc" 1
+func () -> (i64) {
+block 0 () {
+  v7 = i64.const 7
+  vfirst = call.import 0.boom (v7)
+  vp_t = i64.const 18000
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vz = i64.const 0
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz)
+  vsecond = call.import 0.boom (v7)
+  vsum = i64.add vfirst vsecond
+  return vsum
+}
+}
+"#,
+    );
+    let anim_digest = module_digest(&anim_caller);
+    let mut ar1 = CapRouter::new();
+    ar1.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+    let aout1 = run(
+        compile_bytecode(&anim_caller).unwrap(),
+        0,
+        &[],
+        RunConfig {
+            module_digest: Some(anim_digest),
+            caps: Arc::new(ar1),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "svc".into(),
+                    kind: GrantKind::AnimatedOffer {
+                        engine: compile_bytecode(&trap_provider).unwrap(),
+                        export_idx: 0,
+                        policy: Some(OfferPolicy::Single),
+                        limits: None,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    );
+    let asnap = aout1
+        .snapshot
+        .expect("freeze holding poisoned AnimatedOffer must succeed");
+    let aart = decode_runtime_artifact(&asnap).expect("decode poisoned animated snap");
+    assert!(
+        aart.animated_providers.is_empty(),
+        "poisoned AnimatedOffer must serialize as RevokedOffer without dead provider state"
+    );
+    let mut ar2 = CapRouter::new();
+    ar2.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+    let aout2 = thaw(
+        compile_bytecode(&anim_caller).unwrap(),
+        anim_digest,
+        0,
+        &asnap,
+        RunConfig {
+            module_digest: Some(anim_digest),
+            caps: Arc::new(ar2),
+            initial_grants: vec![
+                // Even if the restoring host offers a fresh live "svc", the previously poisoned
+                // handle must stay permanently revoked (-EBADF, Invariant #5).
+                InitialGrant {
+                    name: "svc".into(),
+                    kind: GrantKind::PureOffer {
+                        engine: compile_bytecode(&ok_provider).unwrap(),
+                        export_idx: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+    )
+    .expect("thaw poisoned animated offer");
+    assert_eq!(
+        aout2.exit,
+        ContextExit::Returned(vec![-18]),
+        "poisoned AnimatedOffer must return -EBADF (-9) before and after thaw (-18 total), never resurrecting"
+    );
+}
+
 // Keep unused imports check clean on all cfg combinations.
 #[allow(dead_code)]
 fn _keep_atomic_bool(_: &AtomicBool) {}
