@@ -158,13 +158,16 @@ try {
   const play = await browser.newPage();
   play.on('console', (m) => console.log(`  [play] ${m.text()}`));
   play.on('pageerror', (e) => console.log(`  [play pageerror] ${e.message}`));
-  await play.goto(`http://127.0.0.1:${port}/web/play.html`, { waitUntil: 'load' });
+  await play.goto(`http://127.0.0.1:${port}/web/play.html?all=1`, { waitUntil: 'load' });
   await play.waitForFunction(() => document.getElementById('engine-state').dataset.state === 'ready',
     { timeout: 30_000 });
 
   // Each demo is a self-contained card addressed by its data-demo attribute (the EXAMPLES key); its
   // Run/Stop/state/result/stdout/canvas live inside it.
   const card = (name) => `[data-demo="${name}"]`;
+  const selectPreset = async (name, preset) => {
+    await play.selectOption(`${card(name)} select.program`, preset);
+  };
   const runPlay = async (name) => {
     const sel = card(name);
     await play.click(`${sel} .run`);
@@ -191,128 +194,83 @@ try {
     return ok;
   };
 
-  check('hello (io)', await runPlay('hello'), '14', 'hello, world!\n');
-  check('threads (plain-after-io)', await runPlay('threads'), '4000');
-  check('io ticks', await runPlay('io'), '8', 'tick\n'.repeat(8));
-  check('jit (§22)', await runPlay('jit'), '1136');
-  check('inst (§14)', await runPlay('inst'), '40');
+  const TEMEN_CARD = 'Temen IR & Concurrency';
+  const ATTN_CARD = 'Capability Attenuation & Isolation';
+  await selectPreset(TEMEN_CARD, 'Hello World (Host I/O)');
+  check('hello (io)', await runPlay(TEMEN_CARD), '14', 'hello, world!\n');
+  await selectPreset(TEMEN_CARD, 'Parallel Threads (8 Web Workers + Atomics)');
+  check('threads (plain-after-io)', await runPlay(TEMEN_CARD), '4000');
+  await selectPreset(TEMEN_CARD, 'Concurrent Streaming I/O (8 Workers)');
+  check('io ticks', await runPlay(TEMEN_CARD), '8', 'tick\n'.repeat(8));
+  await selectPreset(TEMEN_CARD, 'Guest-JIT CodeGen (§22)');
+  check('jit (§22)', await runPlay(TEMEN_CARD), '1136');
+  await selectPreset(ATTN_CARD, '8 Detached Children on Web Workers');
+  check('inst (§14)', await runPlay(ATTN_CARD), '40');
 
-  // Negative: garbage source must come back as a parse error message (state 'error'). Set the hello
-  // card's CodeMirror value (it hides the underlying textarea) and run that card.
+  // Negative: garbage source must come back as a parse error message (state 'error').
+  await selectPreset(TEMEN_CARD, 'Hello World (Host I/O)');
   await play.evaluate((s) => document.querySelector(`${s} .CodeMirror`).CodeMirror.setValue('func ( this is not temen text'),
-    card('hello'));
-  const bad = await runPlay('hello');
+    card(TEMEN_CARD));
+  const bad = await runPlay(TEMEN_CARD);
   const badOk = bad.state === 'error' && bad.status.includes('parse error');
   checks.push(badOk);
   console.log(`  play/parse-reject: state=${bad.state} msg=${JSON.stringify(bad.status)} ` +
     `${badOk ? 'PASS' : 'FAIL'}`);
 
   // #2414: a card that declares more memory than the threaded runner allocates (16 MiB) is refused,
-  // not run over a smaller window. Run on the `threads` card.
+  // not run over a smaller window.
+  await selectPreset(TEMEN_CARD, 'Parallel Threads (8 Web Workers + Atomics)');
   await play.evaluate((s) => document.querySelector(`${s} .CodeMirror`).CodeMirror.setValue(
-    'memory 25\nfunc () -> (i64) {\nblock 0 () {\n  v = i64.const 7\n  return v\n  }\n}\n'), card('threads'));
-  const big = await runPlay('threads');
+    'memory 25\nfunc () -> (i64) {\nblock 0 () {\n  v = i64.const 7\n  return v\n  }\n}\n'), card(TEMEN_CARD));
+  const big = await runPlay(TEMEN_CARD);
   const bigOk = big.state === 'error' && big.status.includes('run refused');
   checks.push(bigOk);
   console.log(`  play/declared-past-window: state=${big.state} msg=${JSON.stringify(big.status)} ` +
     `${bigOk ? 'PASS' : 'FAIL'}`);
 
-  // An on-ramp module: a real C guest (`hello.c`) compiled through the LLVM on-ramp and run via
-  // `temen_run_onramp` (not the text/`temen_parse` path). Uses the committed `web/assets/hello_c.temen`.
-  const helloC = await runPlay('hello (C → Temen)');
-  check('hello (C → Temen, on-ramp module)', helloC, '0', 'hello, sandbox!\n');
-  // …and it ran on the **wasm-JIT tier, off the main thread, streaming** (#1141) — the JIT run moved to a
-  // worker so its stdout paints as the emitted `_start` writes it. The status chip names the streamed tier.
-  const jitStreamed = helloC.status.includes('wasm-JIT (streamed)');
-  checks.push(jitStreamed);
-  console.log(`  play/jit-streamed: status=${JSON.stringify(helloC.status)} ${jitStreamed ? 'PASS' : 'FAIL'}`);
-
-  // A **warm-snapshot** card (Lua): the eval runs on its snapshot worker over the restored warm image,
-  // and now streams stdout live to the pane as it writes (#1142). Type a `print`, Run, and require the
-  // output lands. Exercises the warm-eval stdout tee + the worker chunk relay end-to-end.
+  // A **warm-snapshot** card (Lua 5.4): the eval runs on its snapshot worker over the restored warm image,
+  // and streams stdout live to the pane as it writes (#1142).
   await play.evaluate((s) => document.querySelector(`${s} .CodeMirror`).CodeMirror.setValue('print("hi from lua")'),
-    card('Lua (5.4.7 — write & run)'));
-  const lua = await runPlay('Lua (5.4.7 — write & run)');
+    card('Lua 5.4'));
+  const lua = await runPlay('Lua 5.4');
   const luaOk = lua.state === 'done' && lua.stdout.includes('hi from lua');
   checks.push(luaOk);
   console.log(`  play/lua-warm-stream: state=${lua.state} stdout=${JSON.stringify(lua.stdout)} ${luaOk ? 'PASS' : 'FAIL'}`);
 
-  // The framebuffer output path (the `display` capability): the gradient guest presents a 128×128
-  // RGBA frame, which play.js blits to the canvas. Assert the canvas got the right dimensions and a
-  // pixel matching the guest's analytic gradient — R ramps across X, G down Y (top-left ≈ black).
+  // Interactive reactor + keyboard capability + editable Uxntal assembly inside the sandbox (`demo.tal`):
+  // mounts its 256×192 framebuffer canvas inside Domain #0's Visual tab, animates bouncing sprites, and
+  // handles ArrowLeft without trapping.
   {
-    const grad = await runPlay('gradient (C → framebuffer)');
-    const canvas = await play.evaluate((s) => {
+    const U = card('Uxntal Studio (Uxn / Varvara)');
+    await selectPreset('Uxntal Studio (Uxn / Varvara)', 'Bouncing Swarm (demo.tal — arrows & palette)');
+    const framePng = () => play.evaluate((s) => {
       const c = document.querySelector(`${s} .canvas`);
-      if (c.hidden || !c.width || !c.height) return null;
-      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      const px = (x, y) => Array.from(d.slice((y * c.width + x) * 4, (y * c.width + x) * 4 + 4));
-      return { w: c.width, h: c.height, topLeft: px(0, 0), bottomRight: px(c.width - 1, c.height - 1) };
-    }, card('gradient (C → framebuffer)'));
-    const gradOk = grad.state === 'done' && canvas && canvas.w === 128 && canvas.h === 128 &&
-      canvas.topLeft[0] === 0 && canvas.topLeft[1] === 0 && canvas.topLeft[3] === 255 &&
-      canvas.bottomRight[0] === 255 && canvas.bottomRight[1] === 255 && canvas.bottomRight[3] === 255;
-    checks.push(gradOk);
-    console.log(`  play/gradient-canvas: state=${grad.state} canvas=${JSON.stringify(canvas)} ` +
-      `${gradOk ? 'PASS' : 'FAIL'}`);
-    // …and it ran through the **streamed** interpreter path (`runStream` on a worker, the frame and
-    // stdout relayed to the page), not the synchronous main-thread fallback. The status chip names the
-    // tier; a fallback would read plain "interpreter".
-    const gradStreamed = grad.status.includes('streamed');
-    checks.push(gradStreamed);
-    console.log(`  play/interp-streamed: status=${JSON.stringify(grad.status)} ${gradStreamed ? 'PASS' : 'FAIL'}`);
-  }
-
-  // The reactor run model + `keyboard` capability (Doom slice 2): the bounce guest's exported tick()
-  // runs once per requestAnimationFrame — it animates (the box moves frame to frame) and accepts arrow
-  // keys through the keyboard capability without trapping. (The exact input→motion mapping is pinned
-  // deterministically by the native `reactor.rs` test; here we prove the loop runs in a real browser.)
-  {
-    const B = card('bounce (interactive — arrow keys)');
-    // Leftmost x of the amber box (255,220,40) on the card's canvas, or -1 if not found / no frame yet.
-    const boxX = () => play.evaluate((s) => {
-      const c = document.querySelector(`${s} .canvas`);
-      if (!c.width || !c.height) return -1;
-      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-      for (let x = 0; x < c.width; x++)
-        for (let y = 0; y < c.height; y++) {
-          const i = (y * c.width + x) * 4;
-          if (d[i] === 255 && d[i + 1] === 220 && d[i + 2] === 40) return x;
-        }
-      return -1;
-    }, B);
-    await play.click(`${B} .run`);
+      return (!c || !c.width || !c.height) ? '' : c.toDataURL();
+    }, U);
+    await play.click(`${U} .run`);
     await play.waitForFunction((s) => document.querySelector(`${s} .state`).dataset.state === 'running',
-      B, { timeout: 30_000 });
-    // Wait for the first frame (canvas sized to the guest's 160×120), then sample across ~200ms.
-    await play.waitForFunction((s) => document.querySelector(`${s} .canvas`).width === 160, B, { timeout: 5000 });
-    const w = await play.$eval(`${B} .canvas`, (c) => c.width);
-    const h = await play.$eval(`${B} .canvas`, (c) => c.height);
-    const a = await boxX();
+      U, { timeout: 30_000 });
+    await play.waitForFunction((s) => document.querySelector(`${s} .canvas`)?.width === 256, U, { timeout: 10_000 });
+    const w = await play.$eval(`${U} .canvas`, (c) => c.width);
+    const h = await play.$eval(`${U} .canvas`, (c) => c.height);
+    const a = await framePng();
     await play.waitForTimeout(200);
-    const b = await boxX();
-    // Deliver arrow keys — the guest must poll them and keep running (no trap).
+    const b = await framePng();
     for (let i = 0; i < 6; i++) await play.keyboard.press('ArrowLeft');
     await play.waitForTimeout(150);
-    const c = await boxX();
-    const stateRunning = await play.$eval(`${B} .state`, (e) => e.dataset.state);
-    await play.click(`${B} .stop`);
+    const stateRunning = await play.$eval(`${U} .state`, (e) => e.dataset.state);
+    await play.click(`${U} .stop`);
     await play.waitForFunction((s) => document.querySelector(`${s} .state`).dataset.state === 'stopped',
-      B, { timeout: 5000 });
-    const bounceOk = w === 160 && h === 120 && a >= 0 && b >= 0 && c >= 0 && a !== b &&
-      stateRunning === 'running';
-    checks.push(bounceOk);
-    console.log(`  play/bounce-reactor: ${w}×${h} boxX a=${a} b=${b} c=${c} (animates=${a !== b}) ` +
-      `${bounceOk ? 'PASS' : 'FAIL'}`);
+      U, { timeout: 5000 });
+    const uxnOk = w === 256 && h === 192 && a.length > 100 && a !== b && stateRunning === 'running';
+    checks.push(uxnOk);
+    console.log(`  play/uxntal-demo-reactor: ${w}×${h} animates=${a !== b} ${uxnOk ? 'PASS' : 'FAIL'}`);
   }
 
-  // Heap persistence (Doom slice 3): Conway's Game of Life runs its grid in the malloc heap above the
-  // mapped window. The glider only advances if the reactor persists the whole guest memory frame to
-  // frame — so a moving glider in the browser is the end-to-end heap-persistence proof. Sample the
-  // glider's bounding-box top-left: 5 live cells always, position advancing over generations.
+  // Heap persistence: Conway's Game of Life runs its grid in the malloc heap above the mapped window.
+  // The glider only advances if the reactor persists the whole guest memory frame to frame.
   {
-    const L = card('life (Conway — heap persistence)');
-    // {count, minX, minY} of the amber live cells (255,200,40) on the card's canvas.
+    const L = card("Conway's Life (Heap Snapshots)");
     const cells = () => play.evaluate((s) => {
       const c = document.querySelector(`${s} .canvas`);
       if (!c.width || !c.height) return null;
@@ -335,7 +293,6 @@ try {
     await play.click(`${L} .stop`);
     await play.waitForFunction((s) => document.querySelector(`${s} .state`).dataset.state === 'stopped',
       L, { timeout: 5000 });
-    // 5 live cells (a glider) throughout, and the bounding-box top-left advanced (heap persisted).
     const lifeOk = a && b && a.w === 96 && a.h === 64 && a.n === 5 && b.n === 5 &&
       (b.minx > a.minx || b.miny > a.miny);
     checks.push(lifeOk);
@@ -344,14 +301,10 @@ try {
   }
 
   // PostgreSQL in the playground — a whole `postgres --single` boots inside wasm on the same threads
-  // engine, mounts its data image on the `fs` cap, and runs SQL as a **live interactive session**
-  // (`temen_pg_open`/`_query`): the first Run boots to the prompt + runs the default batch; a second Run
-  // sends a NEW query to the *same* backend, proving state persists (the boot-once/query-many payoff).
-  // The two large artifacts are gitignored / built by the heavy demo pipeline, so this SKIPS when they
-  // aren't staged (CI without them stays green). Boot is multi-second — a generous timeout.
+  // engine, mounts its data image on the `fs` cap, and runs SQL as a **live interactive session**.
   if (existsSync(join(ROOT, 'web/assets/postgres_resolved.temen')) &&
       existsSync(join(ROOT, 'web/assets/pgdata.img'))) {
-    const P = card('PostgreSQL (17.5 — write & run SQL)');
+    const P = card('PostgreSQL 17.5');
     const pgRun = async (timeout) => {
       const t0 = Date.now();
       await play.click(`${P} .run`);

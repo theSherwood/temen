@@ -25,7 +25,7 @@ if (!existsSync(join(HERE, 'target', 'wasm32-unknown-unknown', 'release', 'temen
 // leak-check pair) with the exact stdout each should print. Only cards whose asset is committed run.
 const CARDS = [
   {
-    name: 'JavaScript (QuickJS — write & run JS)', asset: 'qjs_snapshot.temen',
+    name: 'JavaScript (QuickJS)', asset: 'qjs_snapshot.temen',
     plain: ['console.log("hi", 6 * 7);\n', 'hi 42'],
     heavy: ['let s=0;for(let i=0;i<200000;i++)s+=i;console.log("sum", s);\n', 'sum 19999900000'],
     leakSet: 'var leak = 4242; console.log("set", leak);\n',
@@ -33,11 +33,7 @@ const CARDS = [
     leakClean: (out) => out.includes('clean') && !out.includes('4242'),
   },
   {
-    // Lua reaches lua_pcall's setjmp, so the emitter declines its `eval_run` whole (InterpDriven,
-    // #1081: an emitted `luaV_execute` on a Lua-error longjmp path couldn't unwind). The pump runs the
-    // eval with its regions emitted instead (#816, #1414 S4-3c): the interpreter owns the eval and its
-    // setjmp/longjmp, and only eligible PURE leaves run on emitted wasm.
-    name: 'Lua (5.4.7 — write & run)', asset: 'lua_snapshot.temen',
+    name: 'Lua 5.4', asset: 'lua_snapshot.temen',
     plain: ['print("hi", 6 * 7)\n', 'hi\t42'],
     heavy: ['local s=0; for i=1,200000 do s=s+i end; print("sum", s)\n', 'sum\t20000100000'],
     leakSet: 'leaked = 4242; print("set", leaked)\n',
@@ -45,10 +41,7 @@ const CARDS = [
     leakClean: (out) => out.includes('nil') && !out.includes('4242'),
   },
   {
-    // Tcl now runs BOTH warm tiers (#865: warm+JIT drives the emitted `eval_run` export, not the cold
-    // `_start`). The `tcl_snapshot.temen` asset is deploy-built, so this entry is filtered out (skipped)
-    // in the committed-asset CI job.
-    name: 'Tcl (8.6 — write & run)', asset: 'tcl_snapshot.temen',
+    name: 'Tcl 8.6', asset: 'tcl_snapshot.temen',
     plain: ['puts [expr 6*7]\n', '42'],
     heavy: ['proc fib {n} {expr {$n<2?$n:[fib [expr $n-1]]+[fib [expr $n-2]]}}; puts [fib 20]\n', '6765'],
     leakSet: 'set leaked 4242; puts "set $leaked"\n',
@@ -68,7 +61,7 @@ try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => fail(`pageerror: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' && !benignAssetMiss(m)) fail(`console.error: ${m.text()}`); });
-  await page.goto(`http://127.0.0.1:${port}/web/play.html`, { waitUntil: 'load' });
+  await page.goto(`http://127.0.0.1:${port}/web/play.html?all=1`, { waitUntil: 'load' });
   await page.waitForFunction(() => document.getElementById('engine-state').dataset.state === 'ready', { timeout: 30_000 });
 
   const sel = (c) => `[data-demo="${c.name}"]`;

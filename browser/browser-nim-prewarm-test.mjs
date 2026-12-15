@@ -26,13 +26,12 @@ const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-await page.goto(`http://127.0.0.1:${port}/web/play.html`, { waitUntil: 'load' });
+await page.goto(`http://127.0.0.1:${port}/web/play.html?all=1`, { waitUntil: 'load' });
 await page.waitForFunction(() => !!globalThis.__snapshotClient, null, { timeout: 30000 }).catch(() => {});
 
-// Scroll the nim card into view — the pre-warm trigger (IntersectionObserver). Find its section by the
-// nimc card's compile-a-whole-program section id (`demo-nim-compile…`).
+// Scroll the nim card into view — the pre-warm trigger (IntersectionObserver).
 const scrolled = await page.evaluate(() => {
-  const sec = document.querySelector('[id^="demo-nim-compile"]');
+  const sec = document.querySelector('[data-demo="Nim Studio (Nimony)"]');
   if (sec) { sec.scrollIntoView(); return true; }
   return false;
 });

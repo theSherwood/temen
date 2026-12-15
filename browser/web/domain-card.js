@@ -619,8 +619,13 @@ function renderPerfTab(domain, telemetry, delta) {
     }
   }
 
-  // Automatic vs-previous run delta.
+  // Automatic vs-previous run delta & Interpreter → wasm-JIT speedup highlight (#3425).
   if (delta) {
+    if (delta.speedup && delta.speedup >= 1.15 && delta.prev_backend && delta.curr_backend && delta.prev_backend !== delta.curr_backend) {
+      const badge = el('div', 'wb-speedup-banner');
+      badge.textContent = `⚡ ${delta.speedup.toFixed(1)}× faster (${delta.prev_backend} → ${delta.curr_backend})`;
+      wrap.appendChild(badge);
+    }
     const dRow = el('div', 'wb-delta-row');
     const sign = delta.total_ms_delta > 0 ? '+' : '';
     const ratio = delta.total_ms_ratio != null ? ` (${delta.total_ms_ratio.toFixed(2)}×)` : '';
@@ -784,6 +789,11 @@ export function createWorkbenchController(mountEl) {
 
   function defaultTabFor(d, domains, ctx) {
     if (d.has_visual || (d.id === 0 && ctx.hasVisual)) return 'visual';
+    if (d.state?.kind === 'ready') {
+      if (domains.length > 1 && d.id > 0) return 'authority';
+      if (ctx.domainSources && ctx.domainSources[d.id]) return 'code';
+      return 'io';
+    }
     if (domains.length > 1 || (d.stdout_bytes || 0) > 0 || (d.id === 0 && ctx.rootStdout)) return 'io';
     return 'perf';
   }
@@ -866,7 +876,7 @@ export function createWorkbenchController(mountEl) {
     const visible = visibleDomainsForLayout(domains, state.focusedId, state.pinnedIds, effectiveMode);
     const rootVisTab = visible.length === 1 && visible[0].id === 0
       && (state.activeTabs.get(0) || defaultTabFor(visible[0], domains, ctx)) === 'visual';
-    const sig = `rep:${visible.map((d) => `${d.id}:${state.activeTabs.get(d.id) || defaultTabFor(d, domains, ctx)}`).join(',')}:${effectiveMode}:${ctx.dapTimeTravel?.active ? 1 : 0}`;
+    const sig = `rep:${visible.map((d) => `${d.id}:${d.state?.kind || ''}:${state.activeTabs.get(d.id) || defaultTabFor(d, domains, ctx)}`).join(',')}:${effectiveMode}:${ctx.dapTimeTravel?.active ? 1 : 0}`;
     if (!force && sig === lastRenderSig && rootVisTab) {
       const metaEl = cardsEl.querySelector('.wb-visual-meta');
       if (metaEl) metaEl.textContent = formatVisualMeta({ ...ctx, telemetry });

@@ -26,7 +26,7 @@ if (missing.length) {
   process.exit(0);
 }
 
-const PG = 'PostgreSQL (17.5 — write & run SQL)';
+const PG = 'PostgreSQL 17.5';
 const KEY = './assets/postgres_resolved.temen'; // play.js keys the saved image by the module URL
 const sel = `[data-demo="${PG}"]`;
 
@@ -168,7 +168,7 @@ try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => fail(`pageerror: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' && !benignAssetMiss(m)) fail(`console.error: ${m.text()}`); });
-  await page.goto(`http://127.0.0.1:${port}/web/play.html`, { waitUntil: 'load' });
+  await page.goto(`http://127.0.0.1:${port}/web/play.html#demo=postgresql-17-5`, { waitUntil: 'load' });
   await waitEngine(page);
 
   // 1) First Run: boot the backend (pristine), create a table, insert a sentinel row.
