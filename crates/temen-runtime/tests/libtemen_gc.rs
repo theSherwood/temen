@@ -1392,3 +1392,111 @@ block 0 (vseed: i64) {
         assert_eq!(cache.compiled_libraries(), 2);
     }
 }
+
+/// 9. Medium size classes (`4 KiB .. 64 KiB` packed inside standard 256 KiB segments) and
+///    `TEMEN_GC_FLAG_NO_GC` (defers collection to caller, returning NULL on threshold/exhaustion
+///    so M:N fiber schedulers can drive STW quiesce from bare worker threads).
+#[test]
+fn libtemen_gc_no_gc_flag_and_medium_classes() {
+    let app_ir = r#"
+memory 20
+type 0 func (i64, i32, i32, i32) -> (i64)
+type 1 func (i64) -> (i64)
+import 0 func "temen_gc_alloc" 0
+import 1 func "temen_gc_collect" 1
+import 2 func "temen_gc_mapped_bytes" 1
+import 3 func "temen_gc_live_count" 1
+export 0 func "main" 0
+
+func () -> (i64) {
+block 0 () {
+  vsp = data.top
+  vi0 = i32.const 0
+  vnulls0 = i32.const 0
+  br 1 (vsp, vi0, vnulls0)
+}
+block 1 in 0 (vsp: i64, vi: i32, vnulls: i32) {
+  ; Allocate 80 x 4000-byte medium objects with TEMEN_GC_FLAG_NO_GC | TEMEN_GC_FLAG_LEAF (0x0c).
+  ; At ~64 objects (256 KiB), NO_GC must return NULL so we explicitly collect and retry.
+  vlim = i32.const 80
+  vdone = i32.ge_s vi vlim
+  br_if vdone 6 (vsp, vnulls) 2 (vsp, vi, vnulls)
+}
+block 2 in 1 (vsp: i64, vi: i32, vnulls: i32) {
+  vd = i32.const 0
+  vsz = i32.const 4000
+  vtag = i32.const 2
+  vflags = i32.const 12
+  vp = call.sym 0 vd (vsp, vsz, vtag, vflags)
+  vz = i64.const 0
+  vis_null = i64.eq vp vz
+  br_if vis_null 3 (vsp, vi, vnulls) 5 (vsp, vi, vnulls)
+}
+block 3 in 2 (vsp: i64, vi: i32, vnulls: i32) {
+  ; Caller-driven GC on NULL return, then retry allocation!
+  vd = i32.const 0
+  vrec = call.sym 1 vd (vsp)
+  vsz = i32.const 4000
+  vtag = i32.const 2
+  vflags = i32.const 12
+  vp2 = call.sym 0 vd (vsp, vsz, vtag, vflags)
+  vz = i64.const 0
+  vbad = i64.eq vp2 vz
+  br_if vbad 8 () 4 (vsp, vi, vnulls)
+}
+block 4 in 3 (vsp: i64, vi: i32, vnulls: i32) {
+  v1 = i32.const 1
+  vn2 = i32.add vnulls v1
+  br 5 (vsp, vi, vn2)
+}
+block 5 in 2 (vsp: i64, vi: i32, vnulls: i32) {
+  v1 = i32.const 1
+  vi2 = i32.add vi v1
+  br 1 (vsp, vi2, vnulls)
+}
+block 6 in 1 (vsp: i64, vnulls: i32) {
+  ; Verify NO_GC triggered at least once AND mapped_bytes stayed at 1 standard segment (256 KiB)!
+  vd = i32.const 0
+  vmapped = call.sym 2 vd (vsp)
+  v256k = i64.const 262144
+  vok_map = i64.eq vmapped v256k
+  v0 = i32.const 0
+  vok_null = i32.gt_s vnulls v0
+  vok = i32.and vok_map vok_null
+  br_if vok 7 () 9 (vmapped, vnulls)
+}
+block 7 in 6 () {
+  vok = i64.const 99
+  return vok
+}
+block 8 in 3 () {
+  ve = i64.const -1
+  return ve
+}
+block 9 in 6 (vmapped: i64, vnulls: i32) {
+  ve = i64.const -2
+  return ve
+}
+}
+"#;
+
+    let outcomes = run_with_gc_all_engines(app_ir, "main", &[], false, |mode| RunConfig {
+        mode,
+        reserved_size_log2: Some(24),
+        limits: Limits {
+            fuel: 100_000_000,
+            mem: 4 * 1024 * 1024,
+            ..Limits::default()
+        },
+        initial_grants: vec![memory_grant(0, 1u64 << 24)],
+        ..RunConfig::default()
+    });
+    for (label, out) in outcomes {
+        assert_eq!(
+            exit_values(&out.exit),
+            Some(&[99][..]),
+            "{label}: unexpected exit {:?}",
+            out.exit
+        );
+    }
+}

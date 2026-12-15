@@ -30,24 +30,28 @@
 extern long __vm_map(long off, long len, int prot);
 extern long __vm_unmap(long off, long len);
 extern long __vm_page_size(void);
-extern int  __vm_wait32(volatile int *addr, int expected, long timeout_ns);
-extern int  __vm_notify(volatile int *addr, int count);
+extern int  __vm_wait32(void *addr, int expected, long timeout_ns);
+extern int  __vm_notify(void *addr, int count);
 extern long __vm_vcpu_tls_get(void);
 
 /* Linker/GOT-resolved initial mapped window boundary (same convention as `libtemen_alloc`). */
+#ifndef TEMEN_GC_NO_HEAP_BASE_SYM
 extern char __heap_base[];
+#endif
 
 #define TEMEN_EEXIST         (-17L)
 #define TEMEN_PROT_RW        3
 #define TEMEN_VA_MAX_SKIPS   65536u
 #define TEMEN_GC_GRANULE     16u
 #define TEMEN_GC_SEG_BYTES   (256u * 1024u)  /* 256 KiB standard segment (4 × 64 KiB pages) */
-#define TEMEN_GC_MAX_SEGS    1024u           /* up to 256 MiB of standard segments */
-#define TEMEN_GC_NCLASS      128u            /* 1..128 granules = 16..2048 bytes */
+#define TEMEN_GC_MAX_SEGS    4096u           /* up to 1 GiB of segments */
+#define TEMEN_GC_SMALL_MAX   2048u           /* 1..128 exact 16-byte classes */
+#define TEMEN_GC_MED_MAX     65536u          /* 129..133 power-of-two classes (4K..64K) */
+#define TEMEN_GC_NCLASS      133u            /* 128 small + 5 medium size classes */
 #define TEMEN_GC_MAX_WORKERS 64
-#define TEMEN_GC_PIN_CAP     64u
+#define TEMEN_GC_PIN_CAP     256u
 #define TEMEN_GC_MARK_CAP    4096u           /* overflow triggers heap rescan (never drops gray) */
-#define TEMEN_GC_BACKSCAN    8192u           /* max granules to backscan for interior pointers */
+#define TEMEN_GC_BACKSCAN    8192u           /* max granules to backscan for interior pointers (128 KiB) */
 #define TEMEN_TAG_MASK56     0x00ffffffffffffffULL
 
 /* 16-byte object cell header (payload starts at `obj + 1`, 16-byte aligned). */
@@ -170,7 +174,25 @@ static uint32_t gc_round_cell(uint32_t payload_bytes) {
   /* Minimum payload of 16 bytes guarantees free-list link fits and payload stays 16-byte aligned. */
   uint32_t p = payload_bytes < TEMEN_GC_GRANULE ? TEMEN_GC_GRANULE : payload_bytes;
   uint32_t tot = (uint32_t)sizeof(TemenGcObj) + p;
-  return (tot + TEMEN_GC_GRANULE - 1u) & ~(TEMEN_GC_GRANULE - 1u);
+  tot = (tot + TEMEN_GC_GRANULE - 1u) & ~(TEMEN_GC_GRANULE - 1u);
+  if (tot > TEMEN_GC_SMALL_MAX && tot <= TEMEN_GC_MED_MAX) {
+    uint32_t b = 4096u;
+    while (b < tot) b <<= 1;
+    return b;
+  }
+  return tot;
+}
+
+/* Map a rounded cell size to its free-list class (1..TEMEN_GC_NCLASS), or 0 for dedicated large. */
+static uint32_t gc_size_class(uint32_t cell) {
+  if (cell == 0) return 0;
+  if (cell <= TEMEN_GC_SMALL_MAX) return cell / TEMEN_GC_GRANULE;
+  if (cell <= 4096u) return 129u;
+  if (cell <= 8192u) return 130u;
+  if (cell <= 16384u) return 131u;
+  if (cell <= 32768u) return 132u;
+  if (cell <= 65536u) return 133u;
+  return 0;
 }
 
 static void gc_zero_mem(void *dst, size_t n) {
@@ -207,6 +229,9 @@ static inline void seg_bit_clear(TemenGcSeg *seg, uint32_t obj_off) {
 /* ---- Initialization & AddressSpace segment mapping ---- */
 static int gc_ensure_inited_locked(void) {
   if (gc_inited) return 1;
+#ifdef TEMEN_GC_NO_HEAP_BASE_SYM
+  return 0;
+#else
   size_t page = gc_page_size();
   size_t raw = (size_t)(uintptr_t)__heap_base;
   if (raw == 0) return 0;
@@ -223,6 +248,7 @@ static int gc_ensure_inited_locked(void) {
   }
 #endif
   return 1;
+#endif
 }
 
 int temen_gc_init(size_t base, size_t limit) {
@@ -233,8 +259,8 @@ int temen_gc_init(size_t base, size_t limit) {
   }
   size_t page = gc_page_size();
   size_t aligned_base = gc_align_up(base, page);
-  size_t aligned_limit = limit & ~(page - 1u);
-  if (aligned_base == 0 || aligned_limit <= aligned_base) {
+  size_t aligned_limit = limit == 0 ? 0 : (limit & ~(page - 1u));
+  if (aligned_base == 0 || (limit != 0 && aligned_limit <= aligned_base)) {
     gc_spin_unlock(&gc_alloc_lock);
     return -1;
   }
@@ -311,6 +337,10 @@ static TemenGcSeg *gc_new_segment_locked(uint32_t min_cell_bytes, int is_large) 
     seg_bytes = gc_align_up((size_t)data_off + (size_t)min_cell_bytes, page);
   } else {
     seg_bytes = gc_align_up(TEMEN_GC_SEG_BYTES, page);
+    if (gc_va_limit != 0 && gc_va_limit > gc_va_base) {
+      size_t max_span = (gc_va_limit - gc_va_base) & ~(page - 1u);
+      if (max_span >= page && seg_bytes > max_span) seg_bytes = max_span;
+    }
     uint32_t max_granules = (uint32_t)(seg_bytes / TEMEN_GC_GRANULE);
     bitmap_bytes = (uint32_t)gc_align_up((size_t)(max_granules + 7u) / 8u, TEMEN_GC_GRANULE);
     data_off = bitmap_off + bitmap_bytes;
@@ -597,7 +627,7 @@ static long gc_collect_stw_locked(void) {
         if (off >= seg->bump) break;
         TemenGcObj *o = (TemenGcObj *)((uint8_t *)seg + off);
         if (o->tag != 0) continue;
-        uint32_t cls = o->size / TEMEN_GC_GRANULE;
+        uint32_t cls = gc_size_class(o->size);
         if (cls > 0 && cls <= TEMEN_GC_NCLASS) {
           ((TemenGcFreeLink *)(o + 1))->next = gc_freelist[cls];
           gc_freelist[cls] = o;
@@ -608,8 +638,13 @@ static long gc_collect_stw_locked(void) {
   }
 
   gc_bytes_since_gc = 0;
+  size_t min_thresh = TEMEN_GC_SEG_BYTES;
+  if (gc_va_limit != 0 && gc_va_limit > gc_va_base && (gc_va_limit - gc_va_base) < min_thresh) {
+    min_thresh = (gc_va_limit - gc_va_base) / 2u;
+    if (min_thresh < 4096u) min_thresh = 4096u;
+  }
   size_t next_thresh = live_bytes * 2u;
-  if (next_thresh < TEMEN_GC_SEG_BYTES) next_thresh = TEMEN_GC_SEG_BYTES;
+  if (next_thresh < min_thresh) next_thresh = min_thresh;
   gc_next_gc_threshold = next_thresh;
   return swept + unmapped;
 }
@@ -622,7 +657,10 @@ void temen_gc_park_if_requested(void) {}
 void temen_gc_safepoint(void) {}
 
 long temen_gc_collect(void) {
-  return gc_collect_stw_locked();
+  gc_stopped = 1;
+  long reclaimed = gc_collect_stw_locked();
+  gc_stopped = 0;
+  return reclaimed;
 }
 #else
 void temen_gc_worker_register(void) {
@@ -638,7 +676,7 @@ void temen_gc_worker_unregister(void) {
     __sync_fetch_and_sub(&gc_active_count, 1);
     int e = __sync_fetch_and_add(&gc_epoch, 0);
     __sync_lock_test_and_set(&gc_worker_parked[w], e);
-    (void)__vm_notify(&gc_worker_parked[w], TEMEN_GC_MAX_WORKERS);
+    (void)__vm_notify((void *)(uintptr_t)&gc_worker_parked[w], TEMEN_GC_MAX_WORKERS);
   }
 }
 
@@ -649,11 +687,11 @@ void temen_gc_park_if_requested(void) {
   int w = gc_self_worker();
   if (__sync_fetch_and_add(&gc_collector, 0) == w) return;
   __sync_lock_test_and_set(&gc_worker_parked[w], e);
-  (void)__vm_notify(&gc_worker_parked[w], 1);
+  (void)__vm_notify((void *)(uintptr_t)&gc_worker_parked[w], 1);
   for (;;) {
     int cur_done = __sync_fetch_and_add(&gc_done, 0);
     if (cur_done >= e) break;
-    (void)__vm_wait32(&gc_done, cur_done, -1);
+    (void)__vm_wait32((void *)(uintptr_t)&gc_done, cur_done, -1);
   }
 }
 
@@ -680,7 +718,7 @@ long temen_gc_collect(void) {
         if (!__sync_fetch_and_add(&gc_worker_active[i], 0)) break;
         int pe = __sync_fetch_and_add(&gc_worker_parked[i], 0);
         if (pe >= e) break;
-        (void)__vm_wait32(&gc_worker_parked[i], pe, -1);
+        (void)__vm_wait32((void *)(uintptr_t)&gc_worker_parked[i], pe, -1);
       }
     }
   }
@@ -693,7 +731,7 @@ long temen_gc_collect(void) {
 
   __sync_lock_test_and_set(&gc_collector, -1);
   __sync_lock_test_and_set(&gc_done, e);
-  (void)__vm_notify(&gc_done, TEMEN_GC_MAX_WORKERS);
+  (void)__vm_notify((void *)(uintptr_t)&gc_done, TEMEN_GC_MAX_WORKERS);
   __sync_lock_release(&gc_stw_lock);
   return reclaimed;
 }
@@ -717,8 +755,8 @@ int temen_gc_trim(void) {
 
 /* ---- Allocation fast & slow paths ---- */
 static TemenGcObj *gc_try_alloc_locked(uint32_t cell) {
-  uint32_t cls = cell / TEMEN_GC_GRANULE;
-  if (cls <= TEMEN_GC_NCLASS) {
+  uint32_t cls = gc_size_class(cell);
+  if (cls > 0 && cls <= TEMEN_GC_NCLASS) {
     /* 1. Try size-class free list. */
     TemenGcObj *f = gc_freelist[cls];
     if (f) {
@@ -744,7 +782,7 @@ static TemenGcObj *gc_try_alloc_locked(uint32_t cell) {
     seg_bit_set(seg, off);
     return (TemenGcObj *)((uint8_t *)seg + off);
   }
-  /* Large object (> 2048 B): dedicated page-aligned segment (unmaps on sweep). */
+  /* Large object (> 64 KiB): dedicated page-aligned segment (unmaps on sweep). */
   TemenGcSeg *seg = gc_new_segment_locked(cell, 1);
   if (!seg) return 0;
   uint32_t off = seg->bump;
@@ -761,10 +799,14 @@ void *temen_gc_alloc(uint32_t payload_bytes, uint16_t tag, uint32_t flags) {
 
   if (gc_hooks.budget_charge && !gc_hooks.budget_charge(cell)) return 0;
 
-  temen_gc_safepoint();
+  int no_gc = (flags & TEMEN_GC_FLAG_NO_GC) != 0;
+  if (!no_gc) temen_gc_safepoint();
 
-  /* Trigger automatic GC when allocations cross the adaptive threshold. */
-  if (gc_bytes_since_gc + cell > gc_next_gc_threshold && gc_seg_count > 0) {
+  /* Trigger automatic GC when allocations cross the adaptive threshold (only if something
+   * has been allocated since the last collection so a single large alloc right after GC
+   * proceeds without looping). */
+  if (gc_bytes_since_gc > 0 && gc_bytes_since_gc + cell > gc_next_gc_threshold && gc_seg_count > 0) {
+    if (no_gc) return 0;
     (void)temen_gc_collect();
   }
 
@@ -776,6 +818,7 @@ void *temen_gc_alloc(uint32_t payload_bytes, uint16_t tag, uint32_t flags) {
   TemenGcObj *o = gc_try_alloc_locked(cell);
   if (!o) {
     gc_spin_unlock(&gc_alloc_lock);
+    if (no_gc) return 0;
     /* Out of room (Budget.mem or explicit arena limit): collect and retry once. */
     (void)temen_gc_collect();
     gc_spin_lock(&gc_alloc_lock);
@@ -843,27 +886,30 @@ void temen_gc_pin_reset(void) {
 
 void temen_gc_mark_secret(void *ptr) {
   if (!ptr) return;
-  gc_spin_lock(&gc_alloc_lock);
+  int lock = !gc_stopped;
+  if (lock) gc_spin_lock(&gc_alloc_lock);
   TemenGcObj *o = gc_resolve_obj((uintptr_t)ptr, 0);
   if (o) o->flags |= TEMEN_GC_FLAG_SECRET;
-  gc_spin_unlock(&gc_alloc_lock);
+  if (lock) gc_spin_unlock(&gc_alloc_lock);
 }
 
 uint16_t temen_gc_obj_tag(void *ptr) {
   if (!ptr) return 0;
-  gc_spin_lock(&gc_alloc_lock);
+  int lock = !gc_stopped;
+  if (lock) gc_spin_lock(&gc_alloc_lock);
   TemenGcObj *o = gc_resolve_obj((uintptr_t)ptr, 0);
   uint16_t t = o ? o->tag : 0;
-  gc_spin_unlock(&gc_alloc_lock);
+  if (lock) gc_spin_unlock(&gc_alloc_lock);
   return t;
 }
 
 uint32_t temen_gc_obj_size(void *ptr) {
   if (!ptr) return 0;
-  gc_spin_lock(&gc_alloc_lock);
+  int lock = !gc_stopped;
+  if (lock) gc_spin_lock(&gc_alloc_lock);
   TemenGcObj *o = gc_resolve_obj((uintptr_t)ptr, 0);
   uint32_t sz = o ? (o->size - (uint32_t)sizeof(TemenGcObj)) : 0;
-  gc_spin_unlock(&gc_alloc_lock);
+  if (lock) gc_spin_unlock(&gc_alloc_lock);
   return sz;
 }
 

@@ -14,10 +14,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Object header flags (stored in TemenGcObj.flags). */
+/* Object header & allocation flags. */
 #define TEMEN_GC_FLAG_MARK   0x01u /* Internal GC reachability mark bit. */
 #define TEMEN_GC_FLAG_SECRET 0x02u /* Volatile-zero payload bytes on sweep/unmap. */
 #define TEMEN_GC_FLAG_LEAF   0x04u /* Pointer-free blob: mark object, never trace payload. */
+#define TEMEN_GC_FLAG_NO_GC  0x08u /* Alloc-only flag: never auto-collect; return NULL when GC is due. */
 
 /* In-window shadow-root frame (16-byte header + `count` 8-byte slots immediately following).
  * Matches JACL's `JaclRootFrame` layout so guests can share one shadow-stack convention. */
@@ -41,17 +42,20 @@ typedef struct TemenGcHooks {
   int   (*budget_charge)(uint32_t cell_bytes);
 } TemenGcHooks;
 
-/* Optional explicit arena bounds (`[base, limit)`). Must be called before the first allocation;
- * returns 0 on success, -1 if already initialized or invalid. If omitted, the collector lazily
- * starts at the GOT-resolved `__heap_base` and grows via `__vm_map` (skipping `-EEXIST`). */
+/* Optional explicit arena bounds (`[base, limit)`, or unbounded above `base` when `limit == 0`).
+ * Must be called before the first allocation; returns 0 on success, -1 if already initialized or
+ * invalid. If omitted, the collector lazily starts at the GOT-resolved `__heap_base` and grows
+ * via `__vm_map` (skipping `-EEXIST`). */
 int temen_gc_init(size_t base, size_t limit);
 
 /* Install or replace language callbacks (passing NULL resets all hooks to defaults). */
 void temen_gc_set_hooks(const TemenGcHooks *hooks);
 
 /* Allocate a zeroed, 16-byte-aligned payload of at least `payload_bytes` with language `tag`
- * (1..65535; 0 is normalized to 1) and `flags` (`TEMEN_GC_FLAG_LEAF` / `TEMEN_GC_FLAG_SECRET`).
- * Triggers GC and/or segment growth if needed; returns NULL on OOM or `budget_charge` refusal. */
+ * (1..65535; 0 is normalized to 1) and `flags` (`TEMEN_GC_FLAG_LEAF` / `TEMEN_GC_FLAG_SECRET` /
+ * `TEMEN_GC_FLAG_NO_GC`). Triggers GC and/or segment growth if needed (unless `TEMEN_GC_FLAG_NO_GC`
+ * is set, for runtimes that drive STW quiesce externally over M:N fibers); returns NULL on OOM,
+ * `budget_charge` refusal, or deferred GC under `TEMEN_GC_FLAG_NO_GC`. */
 void *temen_gc_alloc(uint32_t payload_bytes, uint16_t tag, uint32_t flags);
 
 /* Stop-the-world non-moving mark-sweep collection. Returns cells swept + segments unmapped,
