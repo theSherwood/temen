@@ -154,3 +154,43 @@ fn virtual_clock_manual_advance_wakes_blocked_waiter_on_all_backends() {
         assert_eq!(vc.now_ns(), start_ns + wait_ns as u64);
     }
 }
+
+#[test]
+fn virtual_clock_multi_waiter_shared_clock_does_not_livelock() {
+    let wait_ns: i64 = 10_000_000_000;
+    let start_ns: u64 = 1_000;
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let vc = VirtualClock::manual(start_ns);
+        let module = atomic_wait_module(wait_ns);
+        let vc_driver = Arc::clone(&vc);
+        let driver = std::thread::spawn(move || {
+            let blocked = vc_driver.wait_for_waiters(4, Duration::from_secs(10));
+            vc_driver.advance_by(wait_ns as u64);
+            assert!(blocked, "{backend:?}: not all 4 guests blocked");
+        });
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let m = module.clone();
+                let vc = Arc::clone(&vc);
+                std::thread::spawn(move || {
+                    let inst = instantiate(m).expect("instantiate");
+                    let cfg = RunConfig {
+                        virtual_clock: Some(vc),
+                        ..RunConfig::default()
+                    };
+                    extract_i64(inst.run(backend, &cfg).expect("run").outcome, backend)
+                })
+            })
+            .collect();
+        driver.join().expect("driver");
+        for h in handles {
+            assert_eq!(h.join().expect("guest"), TIMED_OUT);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "{backend:?}: 4-way shared manual virtual wait took {elapsed:?}"
+        );
+    }
+}
