@@ -19,7 +19,7 @@ import { createEditor, setVimAll, refreshAll } from './editor.js';
 import { formatPgOutput } from './pg-format.js';
 import { definePowerbox } from './powerbox.js';
 import { runPlan, validatePlan } from './plan.js';
-import { createRunTelemetry, createRunHistory, readRunReport, formatTelemetrySummary } from './telemetry.js';
+import { createRunTelemetry, createRunHistory, readRunReport, formatTelemetrySummary, formatBytes } from './telemetry.js';
 import { createWorkbenchController, mutatePlanJson } from './domain-card.js';
 
 const $ = (id) => document.getElementById(id);
@@ -2317,7 +2317,7 @@ function mapStageKey(stage) {
   return 'exec';
 }
 
-function updateCardWorkbench(c, { report, telemetry, delta }) {
+function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null }) {
   if (!c || !c.workbench) return;
   let planDoc = null;
   if (c.ex.kind === 'plan' && c.editor) {
@@ -2344,7 +2344,8 @@ function updateCardWorkbench(c, { report, telemetry, delta }) {
       hasVisual: hasCanvas,
       canvasDims,
       hasEditor: !!c.editor,
-      canTimeTravel: !!(c.el.debug || c.el.scrub || c.el.save),
+      canTimeTravel: !!(dapTimeTravel?.active || c.el.debug || c.el.scrub || c.el.save),
+      dapTimeTravel,
       scrubInfo,
       rootStdout: c.el.stdout ? c.el.stdout.textContent : '',
       planDoc,
@@ -4104,6 +4105,14 @@ async function scrubSeek(target) {
   }
   // target 0 with no picture: the guest has presented nothing yet, so there is nothing to draw.
   scrubRender();
+  if (scrub && scrub.card && reactorRun?.rec?.telemetry) {
+    const rep = readRunReport(eng.ex, eng.memory) || scrub.card.lastReport || null;
+    updateCardWorkbench(scrub.card, {
+      report: rep,
+      telemetry: reactorRun.rec.telemetry.snapshot(),
+      delta: null,
+    });
+  }
   return target;
 }
 
@@ -4213,14 +4222,6 @@ const SAVE_STORE = 'reactors';
 // fiction). One slot per demo — a Doom save-state is tens of MiB, so a ladder of them is a later call.
 const saveKey = (c) => c.ex.url;
 
-// Artifact sizes span four orders of magnitude here — a bounce save-state is a few KiB, a Doom one tens
-// of MiB — so the row says which, rather than printing a seven-digit byte count.
-function fmtBytes(n) {
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${n} B`;
-}
-
 // Freeze the live reactor over `bytes` (the module it was opened over — the artifact binds its digest).
 // Returns the artifact, or null if the engine refused. The bytes are copied straight out of the
 // cdylib-managed buffer; a view would alias memory the next freeze reclaims. Called inside `reactorDo`
@@ -4261,7 +4262,7 @@ async function saveStateWrite(c) {
   try {
     await idbPut(SAVE_DB, SAVE_STORE, saveKey(c), record);
     c.saveState = { bytes: artifact.length, at, tier };
-    logTo(c, `save-state written: ${fmtBytes(artifact.length)} artifact (frame ${at}, ${tier})`);
+    logTo(c, `save-state written: ${formatBytes(artifact.length)} artifact (frame ${at}, ${tier})`);
   } catch (e) {
     logTo(c, `save-state: could not persist (${e && e.message}) — the artifact was frozen but not stored`);
   }
@@ -4308,7 +4309,7 @@ function saveStateRender(c) {
   row.load.disabled = !c.saveState;
   row.clear.disabled = !c.saveState;
   row.label.textContent = c.saveState
-    ? `saved: ${fmtBytes(c.saveState.bytes)}${c.saveState.at == null ? '' : ` · frame ${c.saveState.at}`}`
+    ? `saved: ${formatBytes(c.saveState.bytes)}${c.saveState.at == null ? '' : ` · frame ${c.saveState.at}`}`
       + `${c.saveState.tier ? ` · ${c.saveState.tier}` : ''}`
     : 'no saved state';
 }
@@ -4441,7 +4442,7 @@ async function runSession(c, opts = {}) {
   reactorJit = useJit;
   const which = useJit ? 'wasm-JIT session' : 'session';
   logTo(c, thaw
-    ? `${which} thawed from a ${fmtBytes(thaw.length)} save-state: ${ex.url} — resuming where it was frozen`
+    ? `${which} thawed from a ${formatBytes(thaw.length)} save-state: ${ex.url} — resuming where it was frozen`
     : `${which} opened: ${ex.url} (${bytes.length}B) — arrow keys steer, Stop ends`);
   // Hold the module (and its served file) beside the run: a save-state freezes against exactly the
   // module the guest was opened over, and this is where that is known.
@@ -4469,6 +4470,7 @@ async function runSession(c, opts = {}) {
   const paused = () => scrub !== null && scrub.viewing != null;
   const loop = () => reactorDo(async () => {
     if (gen !== reactorGen || paused()) return; // stopped or paused before this frame began
+    const frameT0 = performance.now();
     scrubBeginTick(); // the engine takes a keyframe if one is due and feeds this tick's input
     const counts = {};
     const status = await reactorFrame(counts);
@@ -4492,9 +4494,17 @@ async function runSession(c, opts = {}) {
     if (reactorRun) reactorRun.frames = frames;
     fpsFrames++;
     const now = performance.now();
+    rec.telemetry?.recordFrame(now - frameT0);
     if (now - fpsT0 >= 1000) {
       const fps = (fpsFrames * 1000 / (now - fpsT0)).toFixed(1);
       setState(c, 'running', `running (${tier}) — ${fps} fps · arrow keys to steer, Stop to end`);
+      const rep = readRunReport(eng.ex, eng.memory) || c.lastReport || null;
+      if (rep) rec.telemetry?.setReport(rep);
+      updateCardWorkbench(c, {
+        report: rep,
+        telemetry: rec.telemetry?.snapshot() || null,
+        delta: null,
+      });
       fpsFrames = 0;
       fpsT0 = now;
     }
@@ -4863,6 +4873,8 @@ let dapSource = 'source.temt'; // editor breakpoint target path (debug.file or a
 let dapDisasmCache = new Map(); // sourceReference -> IR disassembly string
 let dapDisasmBps = new Map(); // sourceReference -> Set<1-based line>
 let dapResumeTier = null; // non-null ('wasm-JIT' | 'interpreter') when attached from a live reactor
+let dapTurn = 0; // current seekable turn coordinate reported by temen/domainTree
+let dapMaxTurn = 0; // high-water turn observed during this debug session
 let dapOp = Promise.resolve(); // FIFO queue serializing async worker DAP operations
 
 function queueDapOp(fn) {
@@ -5035,6 +5047,50 @@ async function dapShowStop(c, wantedFrameIdx = 0) {
     : '';
   c.el.dbgVars.innerHTML = `${bar}<div>${escHtml(frame.name)} · line ${frame.line}</div>${rows}`;
   await dapArmWatches();
+  await dapSyncDomainTree(c);
+}
+
+// Fetch the live point-in-time `DomainTreeReport` + seekable `turn` from `temen-dap` and sync
+// the Domain Tree strip and every DomainCard tab (I/O, Visual, Authority, Time Travel, Perf) (#3409).
+async function dapSyncDomainTree(c) {
+  if (!dapClient || dapCard !== c) return;
+  try {
+    const dt = await dapClient.send('temen/domainTree', {});
+    if (!dapClient || dapCard !== c || !dt.response?.success) return;
+    const report = dt.response.body;
+    if (!report || !Array.isArray(report.domains)) return;
+    const turn = Number(report.turn ?? dapTurn);
+    if (Number.isFinite(turn) && turn >= 0) {
+      dapTurn = turn;
+      if (turn > dapMaxTurn) dapMaxTurn = turn;
+    }
+    const tel = createRunTelemetry({
+      demoId: c.name,
+      mode: 'dap-time-travel',
+      executor: 'dap',
+      backend: 'bytecode',
+    });
+    tel.setReport(report);
+    const snap = tel.snapshot({ turn: dapTurn, maxTurn: dapMaxTurn });
+    c.lastReport = report;
+    c.lastTelemetry = snap;
+    updateCardWorkbench(c, {
+      report,
+      telemetry: snap,
+      delta: null,
+      dapTimeTravel: {
+        active: true,
+        turn: dapTurn,
+        maxTurn: dapMaxTurn,
+        onStepBack: () => debugStep(c, 'stepBack'),
+        onStepIn: () => debugStep(c, 'stepIn'),
+        onReverseContinue: () => debugStep(c, 'reverseContinue'),
+        onContinue: () => debugStep(c, 'continue'),
+        onSeek: (t) => dapSeek(c, t),
+        onResumeFast: dapResumeTier ? () => debugResumeFast(c) : null,
+      },
+    });
+  } catch { /* best-effort; never interrupt stepping if custom request unavailable */ }
 }
 
 // Focus a different thread's stack (multithreaded sessions) and re-render — no resume.
@@ -5295,7 +5351,7 @@ async function startDebug(c, opts = null) {
     c.el.dbg.classList.add('active');
     c.el.run.disabled = true;
     logTo(c, isAttach
-      ? `attached debugger to frozen v61 artifact (${fmtBytes(artifact.length)}) in worker`
+      ? `attached debugger to frozen v61 artifact (${formatBytes(artifact.length)}) in worker`
       : 'debug session started (bytecode engine in worker) — running to the first breakpoint');
     const done = await dapClient.send('configurationDone', {});
     await dapHandle(c, done);
@@ -5325,6 +5381,25 @@ function debugStep(c, command) {
   });
 }
 
+// Seek the live time-travel DAP session to an arbitrary deterministic turn `targetTurn` (#3409),
+// updating the Domain Tree, source stop line, variables, Visual, Authority, and Perf in lockstep.
+function dapSeek(c, targetTurn) {
+  if (dapCard !== c || !dapClient) return;
+  const t = Math.max(0, Math.floor(Number(targetTurn) || 0));
+  if (c.editor) c.editor.clearStopLine();
+  setState(c, 'running', `seeking to turn ${t}…`);
+  return queueDapOp(async () => {
+    if (dapCard !== c || !dapClient) return;
+    try {
+      const reply = await dapClient.send('seek', { t });
+      await dapHandle(c, reply);
+    } catch (e) {
+      setState(c, 'error', `debug seek failed: ${e.message}`);
+      logTo(c, `debug seek failed: ${e.message}`);
+    }
+  });
+}
+
 // End the session: clear the stop highlight and restore the editor synchronously, then disconnect.
 async function endDebug(c, message) {
   if (!dapClient || dapCard !== c) {
@@ -5338,6 +5413,8 @@ async function endDebug(c, message) {
   dapDisasmCache = new Map();
   dapDisasmBps = new Map();
   dapResumeTier = null;
+  dapTurn = 0;
+  dapMaxTurn = 0;
   if (c.editor) {
     c.editor.clearStopLine();
     c.editor.setReadOnly(false);
@@ -5347,6 +5424,9 @@ async function endDebug(c, message) {
   if (c.el.dbgResumeFast) c.el.dbgResumeFast.hidden = true;
   c.el.dbg.classList.remove('active');
   c.el.run.disabled = broken;
+  if (c.lastReport || c.lastTelemetry) {
+    updateCardWorkbench(c, { report: c.lastReport, telemetry: c.lastTelemetry, delta: null, dapTimeTravel: null });
+  }
   if (message) setState(c, 'done', message);
   try {
     await client.send('disconnect', {});

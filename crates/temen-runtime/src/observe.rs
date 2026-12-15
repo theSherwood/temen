@@ -333,6 +333,30 @@ impl DomainObserver {
         }
     }
 
+    /// Reconcile observer state after a time-travel debug rewind (`#3409`): prune domains/edges
+    /// created after the restored checkpoint and clear `final_state` on revived domains so
+    /// subsequent `snapshot()` queries reflect their live restored powerbox/budget/memory.
+    pub fn rewind_to_domains(&self, alive_ids: &[u32]) {
+        let alive: BTreeSet<u32> = alive_ids.iter().copied().collect();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.domains.retain(|id, _| alive.contains(id));
+        for dom in st.domains.values_mut() {
+            dom.final_state = None;
+            dom.final_budget = None;
+        }
+        st.pipes.retain(|_, p| {
+            p.writers.retain(|(d, _)| alive.contains(d));
+            p.readers.retain(|(d, _)| alive.contains(d));
+            !p.writers.is_empty() || !p.readers.is_empty()
+        });
+        st.regions.retain(|_, r| {
+            r.endpoints.retain(|(d, _, _)| alive.contains(d));
+            !r.endpoints.is_empty()
+        });
+        st.offers
+            .retain(|(p, _, c, _), _| alive.contains(p) && alive.contains(c));
+    }
+
     /// Build a point-in-time [`DomainTreeReport`] across all finished and live domains.
     pub fn snapshot(&self, budgets: &BudgetTree) -> DomainTreeReport {
         // First collect live worlds without holding the observer lock while locking powerboxes
