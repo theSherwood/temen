@@ -3572,7 +3572,9 @@ pub(crate) fn dispatch_cap_call(
                 args,
                 mem,
             );
-            observe_stream_write_if_enabled(world, inner_handle, host_tid, eff_op, args, mem, &res);
+            if world.observe_stats.is_some() {
+                observe_stream_write_cold(world, inner_handle, host_tid, eff_op, args, mem, &res);
+            }
             return deliver_cap_result(world, res, nresults, out);
         }
     }
@@ -3986,8 +3988,9 @@ fn dispatch_host_cap(
 
 /// When `observe_domains` is enabled, attribute successful host `Stream::write` (`op == 1`) bytes
 /// to the calling domain (`stdout` vs `stderr`) so every `DomainCard` shows its own output (#3423).
-#[inline]
-fn observe_stream_write_if_enabled(
+#[cold]
+#[inline(never)]
+fn observe_stream_write_cold(
     world: &Arc<DomainWorld>,
     inner_handle: i32,
     type_id: u32,
@@ -4055,7 +4058,9 @@ fn call_host_cap(
     let res = world
         .caps
         .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
-    observe_stream_write_if_enabled(world, handle, type_id, op, args, mem, &res);
+    if world.observe_stats.is_some() {
+        observe_stream_write_cold(world, handle, type_id, op, args, mem, &res);
+    }
     finish_host_cap_result(world, res)
 }
 
