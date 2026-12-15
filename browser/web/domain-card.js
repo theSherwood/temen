@@ -563,6 +563,18 @@ function renderTimeTravelTab(domain, ctx) {
     btn.addEventListener('click', () => ctx.onSaveSnap());
     actions.appendChild(btn);
   }
+  if (typeof ctx.onExportSnap === 'function') {
+    const btn = el('button', 'wb-action', 'Export v61 file');
+    btn.type = 'button';
+    btn.addEventListener('click', () => ctx.onExportSnap());
+    actions.appendChild(btn);
+  }
+  if (typeof ctx.onImportSnap === 'function') {
+    const btn = el('button', 'wb-action', 'Import v61 file');
+    btn.type = 'button';
+    btn.addEventListener('click', () => ctx.onImportSnap());
+    actions.appendChild(btn);
+  }
   wrap.appendChild(actions);
   return wrap;
 }
