@@ -69,8 +69,9 @@ pub use parallel::{
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub use pic_link::compile_library_cranelift;
 pub use pic_link::{
-    alloc_library_unit, compile_library_bytecode, link_libraries, link_libraries_closed,
-    link_unit_digest, CompiledLibrary, LibraryLinkError, LinkedProgram, LIBTEMEN_ALLOC_BYTES,
+    alloc_library_unit, compile_library_bytecode, gc_library_unit, link_libraries,
+    link_libraries_closed, link_unit_digest, CompiledLibrary, LibraryLinkError, LinkedProgram,
+    LIBTEMEN_ALLOC_BYTES, LIBTEMEN_GC_BYTES,
 };
 pub use powerbox::{
     CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
@@ -1135,6 +1136,19 @@ impl CodeCache {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub fn get_or_compile_alloc_library_cranelift(&self) -> Result<CompiledLibrary, BuildError> {
         self.get_or_compile_library_cranelift(alloc_library_unit())
+    }
+
+    /// Look up or compile the standard Stage 4 PIC non-moving guest GC (`libtemen_gc`, `#3427`) to
+    /// `Engine::Bytecode`, sharing one compiled artifact across every domain on this cache.
+    pub fn get_or_compile_gc_library_bytecode(&self) -> Result<CompiledLibrary, BuildError> {
+        self.get_or_compile_library_bytecode(gc_library_unit())
+    }
+
+    /// Look up or compile the standard Stage 4 PIC non-moving guest GC (`libtemen_gc`, `#3427`) to
+    /// `Engine::Cranelift`, sharing one compiled artifact across every domain on this cache.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_gc_library_cranelift(&self) -> Result<CompiledLibrary, BuildError> {
+        self.get_or_compile_library_cranelift(gc_library_unit())
     }
 
     fn get_or_compile(

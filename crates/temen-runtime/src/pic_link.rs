@@ -32,6 +32,31 @@ use crate::{BuildError, Engine};
 /// `browser/web/assets/pg_heap.temeno`) via `scripts/rebuild-assets.sh` (`ONLY=libtemen_alloc`).
 pub const LIBTEMEN_ALLOC_BYTES: &[u8] = include_bytes!("../assets/libtemen_alloc.temeno");
 
+/// Prebuilt encoded `.temeno` link unit for `libtemen_gc` (`#3427`), the standard compile-once
+/// Stage 4 PIC non-moving guest GC library over `AddressSpace` (`vm_map` / `vm_unmap` /
+/// `vm_page_size`).
+///
+/// Built from `crates/temen-llvm/gc/libtemen_gc.c` via `scripts/rebuild-assets.sh`
+/// (`ONLY=libtemen_gc`).
+pub const LIBTEMEN_GC_BYTES: &[u8] = include_bytes!("../assets/libtemen_gc.temeno");
+
+fn decode_embedded_library_unit(bytes: &[u8], asset_name: &str) -> LinkUnit {
+    let module = decode_unit(bytes).unwrap_or_else(|e| {
+        panic!("decode embedded {asset_name} — stale asset? run scripts/rebuild-assets.sh: {e:?}")
+    });
+    let exports = module
+        .exports
+        .iter()
+        .map(|e| (e.name.clone(), e.func))
+        .collect();
+    let data_exports = module.data_exports.clone();
+    LinkUnit {
+        module,
+        exports,
+        data_exports,
+    }
+}
+
 /// Decoded [`LinkUnit`] for the standard Stage 4 PIC guest allocator (`libtemen_alloc`, `#3271`).
 ///
 /// Exports strictly mechanism-level C allocation entry points (`malloc`, `free`, `calloc`,
@@ -40,22 +65,18 @@ pub const LIBTEMEN_ALLOC_BYTES: &[u8] = include_bytes!("../assets/libtemen_alloc
 /// across [`compile_library_bytecode`], [`compile_library_cranelift`], and [`crate::CodeCache`].
 pub fn alloc_library_unit() -> &'static LinkUnit {
     static UNIT: OnceLock<LinkUnit> = OnceLock::new();
-    UNIT.get_or_init(|| {
-        let module = decode_unit(LIBTEMEN_ALLOC_BYTES).expect(
-            "decode embedded libtemen_alloc.temeno — stale asset? run scripts/rebuild-assets.sh",
-        );
-        let exports = module
-            .exports
-            .iter()
-            .map(|e| (e.name.clone(), e.func))
-            .collect();
-        let data_exports = module.data_exports.clone();
-        LinkUnit {
-            module,
-            exports,
-            data_exports,
-        }
-    })
+    UNIT.get_or_init(|| decode_embedded_library_unit(LIBTEMEN_ALLOC_BYTES, "libtemen_alloc.temeno"))
+}
+
+/// Decoded [`LinkUnit`] for the standard Stage 4 PIC non-moving guest GC (`libtemen_gc`, `#3427`).
+///
+/// Companion to [`alloc_library_unit`]: runs entirely in guest space with zero host TCB cost
+/// (INVARIANTS #1), importing only `vm_map`, `vm_unmap`, and `vm_page_size` and exporting
+/// language-agnostic non-moving mark-sweep allocation, shadow-root, pin, hook, and STW quiesce
+/// entry points (`temen_gc_*`). Decoded once per process and cached for reuse.
+pub fn gc_library_unit() -> &'static LinkUnit {
+    static UNIT: OnceLock<LinkUnit> = OnceLock::new();
+    UNIT.get_or_init(|| decode_embedded_library_unit(LIBTEMEN_GC_BYTES, "libtemen_gc.temeno"))
 }
 
 /// Canonical 32-byte content digest of a [`LinkUnit`] (module + function/data export surfaces),

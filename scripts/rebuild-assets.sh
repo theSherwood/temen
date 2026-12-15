@@ -17,10 +17,10 @@
 #
 #   Usage:  bash scripts/rebuild-assets.sh              # rebuild everything the toolchain allows
 #           ONLY=leng,nim_card bash scripts/...         # rebuild a subset (comma-separated step names)
-#   Steps:  leng chibicc pg_libc pg_heap libtemen_alloc coop_grow onramp shell coreutils forth
+#   Steps:  leng chibicc pg_libc pg_heap libtemen_alloc libtemen_gc coop_grow onramp shell coreutils forth
 #           fixtures uxn nim_card lua_snapshot
 #
-# Toolchains, per step: leng needs rustc (+rust-src) & llvm; chibicc/onramp/pg_heap/libtemen_alloc/fixtures need
+# Toolchains, per step: leng needs rustc (+rust-src) & llvm; chibicc/onramp/pg_heap/libtemen_alloc/libtemen_gc/fixtures need
 # clang & llvm-link (onramp also fetches QuickJS/SQLite/Lua sources — skipped offline); shell and
 # fixtures need the in-tree chibicc; nim_card needs the nimony toolchain (Nim + nimony/bin, as
 # scripts/ci/provision-nimony.sh builds it).
@@ -124,11 +124,11 @@ fi
 # `validate`: `browser/tests/pg_libc_asset.rs` and `crates/temen-runtime/tests/libtemen_alloc.rs`
 # decode, verify, compile, link, and run them.
 build_alloc_unit() {
-  local src="$1" out="$2" label="$3"
+  local src="$1" out="$2" label="$3" inc="${4:-crates/temen-llvm/dlmalloc}"
   local t
   t="$(mktemp -d)"
   mkdir -p "$(dirname "$out")"
-  if clang -O2 -g0 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize -Icrates/temen-llvm/dlmalloc \
+  if clang -O2 -g0 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize "-I$inc" \
        -emit-llvm -S "$src" -o "$t/unit.ll" \
      && crates/temen-llvm/target/release/temen-llvm-translate "$t/unit.ll" --link-unit \
        --host-page 65536 -o "$out"; then
@@ -147,6 +147,11 @@ fi
 if want libtemen_alloc; then
   echo "=== [libtemen_alloc] clang + temen-llvm-translate --link-unit (crates/temen-llvm/dlmalloc/libtemen_alloc.c) ==="
   build_alloc_unit crates/temen-llvm/dlmalloc/libtemen_alloc.c crates/temen-runtime/assets/libtemen_alloc.temeno libtemen_alloc
+fi
+
+if want libtemen_gc; then
+  echo "=== [libtemen_gc] clang + temen-llvm-translate --link-unit (crates/temen-llvm/gc/libtemen_gc.c) ==="
+  build_alloc_unit crates/temen-llvm/gc/libtemen_gc.c crates/temen-runtime/assets/libtemen_gc.temeno libtemen_gc crates/temen-llvm/gc
 fi
 
 # --- 2c) coop_grow_past_window.temen (the #1312 coop-grow JS gate's guest, generated text IR) ---------
