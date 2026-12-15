@@ -12949,10 +12949,20 @@ block 2 (n: i64, f: f64, vv: v128) {
             ));
         }
         let m = temen_text::parse_module(&src).expect("parse");
-        let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
+
+        let km_plain =
+            compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, false).expect("compile");
+        let unique_plain: std::collections::HashSet<usize> =
+            km_plain.trampolines.iter().map(|&p| p as usize).collect();
+        assert_eq!(
+            unique_plain.len(),
+            2,
+            "20 functions across 2 signatures must share exactly 2 entry trampolines"
+        );
 
         #[cfg(unix)]
         {
+            let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
             let path =
                 std::env::temp_dir().join(format!("temen-jit-sig-tramps-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
@@ -12996,7 +13006,7 @@ block 2 (n: i64, f: f64, vv: v128) {
                 for i in 0..10u32 {
                     let mut fuel = FuelCell::unlimited();
                     let mut tls = 0i64;
-                    let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+                    let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
                     let out = km
                         .run_entry(i, &[100], &mem, &poll, &mut fuel, &mut tls, br)
                         .expect("run unary");
@@ -13005,7 +13015,7 @@ block 2 (n: i64, f: f64, vv: v128) {
                 for i in 0..10u32 {
                     let mut fuel = FuelCell::unlimited();
                     let mut tls = 0i64;
-                    let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+                    let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
                     let out = km
                         .run_entry(10 + i, &[40, 2], &mem, &poll, &mut fuel, &mut tls, br)
                         .expect("run binary");
@@ -13054,7 +13064,7 @@ block 0 (v0: i64) {
             // Normal return: `100 / 4 + 1 == 26` and metered fuel decrements by 3 function entries.
             let mut fuel = FuelCell::metered(10);
             let mut tls = 0i64;
-            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
             let out = km
                 .run_entry(0, &[4], &mem, &poll, &mut fuel, &mut tls, br)
                 .expect("normal return");
@@ -13064,7 +13074,7 @@ block 0 (v0: i64) {
             // Exact zero fuel on return (fuel == 3 for 3 entries) must still succeed cleanly!
             let mut fuel_exact = FuelCell::metered(3);
             let mut tls = 0i64;
-            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
             let out_exact = km
                 .run_entry(0, &[5], &mem, &poll, &mut fuel_exact, &mut tls, br)
                 .expect("exact zero fuel return must not trip negative sentinel");
@@ -13074,7 +13084,7 @@ block 0 (v0: i64) {
             // Trap propagation: v0 == 0 traps DivByZero through both CallIndirect and Call.
             let mut fuel_trap = FuelCell::metered(10);
             let mut tls = 0i64;
-            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
             let err = km
                 .run_entry(0, &[0], &mem, &poll, &mut fuel_trap, &mut tls, br)
                 .expect_err("div by zero must propagate through sentinel");
