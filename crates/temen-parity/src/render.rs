@@ -114,6 +114,284 @@ pub fn render_markdown() -> String {
     s
 }
 
+fn val_type_name(ty: temen_ir::ValType) -> &'static str {
+    match ty {
+        temen_ir::ValType::I32 => "i32",
+        temen_ir::ValType::I64 => "i64",
+        temen_ir::ValType::F32 => "f32",
+        temen_ir::ValType::F64 => "f64",
+        temen_ir::ValType::V128 => "v128",
+        temen_ir::ValType::Ref => "ref",
+        temen_ir::ValType::Cap => "cap",
+    }
+}
+
+/// Mechanically format an op's SSA type signature (`(param, ...) -> result`) from its verified
+/// catalog module entry, or canonical form for terminators and host/concurrency ops whose catalog
+/// row carries a placeholder module.
+fn op_signature(op: &crate::Op) -> String {
+    use temen_ir::*;
+    match &op.focus {
+        crate::Focus::Term(t) => match t {
+            Terminator::Br { .. } => "(args...) -> !".to_string(),
+            Terminator::BrIf { .. } => "(i32, args...) -> !".to_string(),
+            Terminator::BrTable { .. } => "(i32) -> !".to_string(),
+            Terminator::Return(_) => "(results...) -> !".to_string(),
+            Terminator::ReturnCall { .. } => "(args...) -> !".to_string(),
+            Terminator::ReturnCallIndirect { .. } => "(i32, args...) -> !".to_string(),
+            Terminator::Unreachable => "() -> !".to_string(),
+        },
+        crate::Focus::Inst(inst) => {
+            if let Some(f) = op.module.funcs.get(op.entry as usize) {
+                let params: Vec<&str> = f.params.iter().copied().map(val_type_name).collect();
+                let results: Vec<&str> = f.results.iter().copied().map(val_type_name).collect();
+                let lhs = format!("({})", params.join(", "));
+                let rhs = match results.as_slice() {
+                    [] => "()".to_string(),
+                    [one] => (*one).to_string(),
+                    many => format!("({})", many.join(", ")),
+                };
+                return format!("{lhs} -> {rhs}");
+            }
+            match inst {
+                Inst::ExportHandle { .. } => "() -> i32".to_string(),
+                Inst::ImportAttach { .. } => "(i32) -> ()".to_string(),
+                Inst::CapSelfTypeId { .. } => "() -> i64".to_string(),
+                Inst::CapSelfCovers { .. } => "(i32) -> i32".to_string(),
+                Inst::CallImport(_) => "(args...) -> results...".to_string(),
+                Inst::CallImportDyn(_) => "(i32, args...) -> results...".to_string(),
+                Inst::CallSym(_) => "(i32, args...) -> results...".to_string(),
+                Inst::CapCall(c) => {
+                    let self_ty = CAP_SELF_TYPE_ID;
+                    match (c.type_id, c.op) {
+                        (crate::capcall::INSTANTIATOR, 0) => "(i32, i64, i64) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 1) => "(i32, i32) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 2) => "(i32, i32) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 3) => "(i32, i32) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 4) => "(i32, i32) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 5) => "(i32, i32, i32) -> i64".to_string(),
+                        (crate::capcall::INSTANTIATOR, 6) => {
+                            "(i32, i32, i32, i64, i64) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::SVC_WAIT => {
+                            "(i32, i64) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::CLONE_CALLER => {
+                            "(i32) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::REAP => {
+                            "(i32, i64, i64) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::FUEL_REMAINING => {
+                            "(i32) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::EXEC => {
+                            "(i32, i32, i64, i64) -> i64".to_string()
+                        }
+                        (t, o) if t == self_ty && o == crate::capcall::PARALLELISM => {
+                            "(i32) -> i64".to_string()
+                        }
+                        _ => "(i32, args...) -> results...".to_string(),
+                    }
+                }
+                Inst::ContNew { .. } => "(i32, i64) -> i32".to_string(),
+                Inst::ContResume { .. } => "(i32, i64) -> (i32, i64)".to_string(),
+                Inst::Suspend { .. } => "(i64) -> i64".to_string(),
+                Inst::ThreadSpawn { .. } => "(i32, i64, i64) -> i32".to_string(),
+                Inst::ThreadJoin { .. } => "(i32) -> i64".to_string(),
+                Inst::SetJmp { .. } => "(i64) -> i32".to_string(),
+                Inst::LongJmp { .. } => "(i64, i32) -> !".to_string(),
+                _ => "(...) -> (...)".to_string(),
+            }
+        }
+    }
+}
+
+/// Concise, exhaustive one-line summary for every `temen_ir::Inst` and `Terminator` variant.
+fn op_summary(focus: &crate::Focus) -> &'static str {
+    use temen_ir::*;
+    match focus {
+        crate::Focus::Inst(inst) => match inst {
+            Inst::ConstI32(_) => "32-bit integer constant",
+            Inst::ConstI64(_) => "64-bit integer constant",
+            Inst::ConstF32(_) => "32-bit IEEE-754 float constant",
+            Inst::ConstF64(_) => "64-bit IEEE-754 float constant",
+            Inst::ConstV128(_) => "128-bit SIMD vector constant",
+            Inst::IntBin { op, .. } => match op {
+                BinOp::Add => "wrapping integer addition",
+                BinOp::Sub => "wrapping integer subtraction",
+                BinOp::Mul => "wrapping integer multiplication",
+                BinOp::DivS => "signed integer division (traps on /0 or overflow)",
+                BinOp::DivU => "unsigned integer division (traps on /0)",
+                BinOp::RemS => "signed integer remainder (traps on /0)",
+                BinOp::RemU => "unsigned integer remainder (traps on /0)",
+                BinOp::And => "bitwise AND",
+                BinOp::Or => "bitwise OR",
+                BinOp::Xor => "bitwise XOR",
+                BinOp::Shl => "shift left (shift count masked to width)",
+                BinOp::ShrS => "arithmetic shift right (sign-extending)",
+                BinOp::ShrU => "logical shift right (zero-filling)",
+                BinOp::Rotl => "rotate bits left",
+                BinOp::Rotr => "rotate bits right",
+            },
+            Inst::IntBinImm { .. } => "integer binary op with inline immediate",
+            Inst::IntCmp { .. } => "integer comparison (returns i32 0 or 1)",
+            Inst::IntCmpImm { .. } => "integer comparison against inline immediate",
+            Inst::IntUn { op, .. } => match op {
+                IntUnOp::Clz => "count leading zero bits",
+                IntUnOp::Ctz => "count trailing zero bits",
+                IntUnOp::Popcnt => "count set bits (population count)",
+                IntUnOp::Extend8S => "sign-extend low 8 bits",
+                IntUnOp::Extend16S => "sign-extend low 16 bits",
+                IntUnOp::Extend32S => "sign-extend low 32 bits",
+            },
+            Inst::Eqz { .. } => "test equal to zero (returns i32 0 or 1)",
+            Inst::Convert { op, .. } => match op {
+                ConvOp::WrapI64 => "truncate i64 to low 32 bits",
+                ConvOp::ExtendI32S => "sign-extend i32 to i64",
+                ConvOp::ExtendI32U => "zero-extend i32 to i64",
+            },
+            Inst::Select { .. } => "branchless conditional select (cond != 0 ? a : b)",
+            Inst::FBin { op, .. } => match op {
+                FBinOp::Add => "IEEE-754 float addition",
+                FBinOp::Sub => "IEEE-754 float subtraction",
+                FBinOp::Mul => "IEEE-754 float multiplication",
+                FBinOp::Div => "IEEE-754 float division",
+                FBinOp::Min => "IEEE-754 minimum (propagates NaN)",
+                FBinOp::Max => "IEEE-754 maximum (propagates NaN)",
+                FBinOp::Copysign => "copy sign bit from second operand",
+            },
+            Inst::FUn { op, .. } => match op {
+                FUnOp::Abs => "floating-point absolute value",
+                FUnOp::Neg => "floating-point negation",
+                FUnOp::Sqrt => "floating-point square root",
+                FUnOp::Ceil => "round toward +infinity",
+                FUnOp::Floor => "round toward -infinity",
+                FUnOp::Trunc => "round toward zero",
+                FUnOp::Nearest => "round to nearest, ties to even",
+            },
+            Inst::FCmp { .. } => "IEEE-754 floating-point comparison",
+            Inst::Fma { .. } => "fused multiply-add (a * b + c, single rounding)",
+            Inst::FToISat { .. } => "saturating float-to-integer conversion (never traps)",
+            Inst::FToITrap { .. } => "trapping float-to-integer conversion (traps on NaN/overflow)",
+            Inst::IToFConv { .. } => "integer-to-float or float-width conversion",
+            Inst::Cast { .. } => "raw bit-preserving reinterpret between int and float",
+            Inst::Load { .. } => "confined load from guest linear memory",
+            Inst::Store { .. } => "confined store to guest linear memory",
+            Inst::MemCopy { .. } => "bulk copy bytes within confined linear memory",
+            Inst::MemMove { .. } => "overlap-safe bulk move within confined linear memory",
+            Inst::MemFill { .. } => "bulk fill byte range in confined linear memory",
+            Inst::AtomicLoad { .. } => "atomic load from guest memory",
+            Inst::AtomicStore { .. } => "atomic store to guest memory",
+            Inst::AtomicRmw { .. } => "atomic read-modify-write returning prior value",
+            Inst::AtomicCmpxchg { .. } => "atomic compare-and-exchange returning prior value",
+            Inst::AtomicFence { .. } => "memory ordering fence",
+            Inst::Call { .. } => "direct function call within module",
+            Inst::CallIndirect(_) => "indirect call through function table",
+            Inst::RefFunc { .. } => "materialise function reference index",
+            Inst::CapCall(c) => {
+                let self_ty = CAP_SELF_TYPE_ID;
+                match (c.type_id, c.op) {
+                    (crate::capcall::INSTANTIATOR, 0) => "§14 spawn isolated child domain",
+                    (crate::capcall::INSTANTIATOR, 1) => "§14 join child domain and collect result",
+                    (crate::capcall::INSTANTIATOR, 2) => "§14 non-blocking poll of child domain",
+                    (crate::capcall::INSTANTIATOR, 3) => "§14 detach child domain",
+                    (crate::capcall::INSTANTIATOR, 4) => "§14 forcibly terminate child domain",
+                    (crate::capcall::INSTANTIATOR, 5) => {
+                        "§14 obtain handle to child-exported offer"
+                    }
+                    (crate::capcall::INSTANTIATOR, 6) => {
+                        "§14 dynamically grant capability to child"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::SVC_WAIT => {
+                        "§3.6 wait for / poll incoming offer call (timeout=0 polls)"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::CLONE_CALLER => {
+                        "POSIX fork: clone caller domain with COW memory"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::REAP => {
+                        "POSIX waitpid: reap exited cloned child domain"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::FUEL_REMAINING => {
+                        "read remaining instruction fuel in current budget"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::EXEC => {
+                        "POSIX execve: replace current domain image in place"
+                    }
+                    (t, o) if t == self_ty && o == crate::capcall::PARALLELISM => {
+                        "query available hardware worker threads for this domain"
+                    }
+                    _ => "typed capability invocation across domain/host boundary",
+                }
+            }
+            Inst::CallImport(_) => "call statically declared imported capability op",
+            Inst::CallImportDyn(_) => "call capability op via dynamic handle register",
+            Inst::CallSym(_) => "call linked external symbol (PIC / shared unit)",
+            Inst::DataSym(_) => "resolve address of linked data symbol",
+            Inst::DataSelf { .. } => "resolve offset relative to module data base",
+            Inst::DataTop => "read end-of-static-data address",
+            Inst::RefSym { .. } => "resolve function reference to linked external symbol",
+            Inst::ExportHandle { .. } => "obtain handle to module-exported interface",
+            Inst::ImportAttach { .. } => "attach runtime capability handle to import slot",
+            Inst::CapSelfTypeId { .. } => "§3.5 inspect interface type_id of a capability handle",
+            Inst::CapSelfCovers { .. } => "§3.5 check whether handle satisfies required type_id",
+            Inst::VcpuTlsGet => "read per-vCPU thread-local word",
+            Inst::VcpuTlsSet { .. } => "write per-vCPU thread-local word",
+            Inst::ContNew { .. } => "§12 allocate new stackful fiber/continuation",
+            Inst::ContResume { .. } => "§12 resume suspended fiber until yield or return",
+            Inst::Suspend { .. } => "§12 suspend current fiber and yield values to resumer",
+            Inst::ThreadSpawn { .. } => "§12 spawn OS/scheduled guest thread in same domain",
+            Inst::ThreadJoin { .. } => "§12 join guest thread and receive its result",
+            Inst::MemoryWait { .. } => "§12 futex wait while memory word equals expected",
+            Inst::MemoryNotify { .. } => "§12 futex wake up to N waiters on memory address",
+            Inst::SetJmp { .. } => "save non-local jump state (C setjmp)",
+            Inst::LongJmp { .. } => "restore non-local jump state (C longjmp)",
+            Inst::V128Load { .. } => "SIMD 128-bit vector load (full, extend, splat, or lane)",
+            Inst::V128Store { .. } => "SIMD 128-bit vector or lane store",
+            Inst::Splat { .. } => "broadcast scalar value to all SIMD lanes",
+            Inst::ExtractLane { .. } => "extract scalar lane from v128 vector",
+            Inst::ReplaceLane { .. } => "replace single lane in v128 vector",
+            Inst::VIntBin { .. } => "lane-wise SIMD integer arithmetic / min / max",
+            Inst::VIntCmp { .. } => "lane-wise SIMD integer comparison (mask of 0 / -1)",
+            Inst::VFloatCmp { .. } => "lane-wise SIMD float comparison (mask of 0 / -1)",
+            Inst::VShift { .. } => "lane-wise SIMD integer shift",
+            Inst::VIntUn { .. } => "lane-wise SIMD integer unary op (abs / neg)",
+            Inst::VSatBin { .. } => "lane-wise saturating SIMD integer add/sub",
+            Inst::VWiden { .. } => "widen half of SIMD integer lanes to 2× width",
+            Inst::VNarrow { .. } => "saturating narrow of two SIMD vectors into half-width lanes",
+            Inst::VConvert { .. } => "lane-wise SIMD int↔float or float-width conversion",
+            Inst::VPMinMax { .. } => "lane-wise pseudo-min / pseudo-max (a < b ? a : b)",
+            Inst::VPopcnt { .. } => "lane-wise i8x16 population count",
+            Inst::VAvgr { .. } => "lane-wise unsigned rounding average ((a + b + 1) >> 1)",
+            Inst::VDot { .. } => "pairwise i16x8 signed multiply-add into i32x4",
+            Inst::VExtMul { .. } => "widening lane-wise SIMD integer multiply",
+            Inst::VExtAddPairwise { .. } => "pairwise widening adjacent-lane sum",
+            Inst::VQ15MulrSat { .. } => "saturating Q15 fixed-point rounding multiply",
+            Inst::VAnyTrue { .. } => "return 1 if any bit in v128 is non-zero",
+            Inst::VAllTrue { .. } => "return 1 if every lane in v128 is non-zero",
+            Inst::VBitmask { .. } => "pack top sign bit of each SIMD lane into an i32",
+            Inst::VFloatBin { .. } => "lane-wise SIMD floating-point binary op",
+            Inst::VFloatUn { .. } => "lane-wise SIMD floating-point unary op",
+            Inst::VBitBin { .. } => "128-bit bitwise vector op (and / andnot / or / xor)",
+            Inst::VNot { .. } => "128-bit bitwise NOT",
+            Inst::Bitselect { .. } => "per-bit conditional select using mask vector",
+            Inst::Shuffle { .. } => "permute 16 bytes from two v128 vectors via constant indices",
+            Inst::Swizzle { .. } => "dynamic byte-lane permute (out-of-range index → 0)",
+            Inst::VFma { .. } => "relaxed-SIMD fused multiply-add across float lanes",
+            Inst::VDotI8 { .. } => "relaxed-SIMD i8x16 dot product into i16x8 / i32x4",
+        },
+        crate::Focus::Term(term) => match term {
+            Terminator::Br { .. } => "unconditional branch to target block with SSA args",
+            Terminator::BrIf { .. } => "conditional branch on non-zero i32 condition",
+            Terminator::BrTable { .. } => "indexed jump table branch (out-of-range → default)",
+            Terminator::Return(_) => "return values from current function",
+            Terminator::ReturnCall { .. } => "guaranteed direct tail call",
+            Terminator::ReturnCallIndirect { .. } => "guaranteed indirect tail call via table",
+            Terminator::Unreachable => "unconditional trap (unreachable control flow)",
+        },
+    }
+}
+
 /// Render `browser/web/assets/ops_parity.json` (pinned by `tests/golden.rs`).
 pub fn render_json() -> String {
     let ops = catalog();
@@ -133,10 +411,16 @@ pub fn render_json() -> String {
     s.push_str("  \"ops\": [\n");
     for (i, op) in ops.iter().enumerate() {
         let cells = op.cells();
+        let sig = op_signature(op);
+        let summary = op_summary(&op.focus);
         s.push_str("    { \"op\": ");
         json_str(&mut s, &op.mnemonic);
         s.push_str(", \"family\": ");
         json_str(&mut s, op.family);
+        s.push_str(", \"sig\": ");
+        json_str(&mut s, &sig);
+        s.push_str(", \"summary\": ");
+        json_str(&mut s, summary);
         s.push_str(", \"cells\": [");
         for (j, c) in cells.iter().enumerate() {
             if j > 0 {

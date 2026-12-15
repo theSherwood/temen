@@ -1090,6 +1090,12 @@ variable arr   variable lim
   #1f5b .System/g DEO2
   #1f3f .System/b DEO2
   #02 .color STZ
+  ( draw 3 starter color swatches in the top-left corner so the canvas is visibly live )
+  ;brush .Screen/addr DEO2
+  #0010 .Screen/y DEO2
+  #0010 .Screen/x DEO2 #01 .Screen/sprite DEO
+  #001e .Screen/x DEO2 #02 .Screen/sprite DEO
+  #002c .Screen/x DEO2 #03 .Screen/sprite DEO
   ;on-mouse .Mouse/vector DEO2
   ;on-key .Controller/vector DEO2
   ( say hello on the console — it shows in the stdout pane )
@@ -4082,7 +4088,11 @@ async function scrubSeek(target) {
   }
   scrub.viewing = target;
   const pic = scrub.pics.get(target);
-  const live = () => presentFrame(scrub.card, eng.ex.temen_framebuffer_width(), eng.ex.temen_framebuffer_height());
+  const live = () => {
+    const fw = eng.ex.temen_framebuffer_width();
+    const fh = eng.ex.temen_framebuffer_height();
+    if (fw > 0 && fh > 0) presentFrame(scrub.card, fw, fh);
+  };
   if (ran > 0) {
     live(); // the frames just re-run left frame `target - 1` in the framebuffer, which is this one
   } else if (pic) {
@@ -4483,7 +4493,11 @@ async function runSession(c, opts = {}) {
       runNote(rec, { jitFallbackReason: 'tick not emittable' });
       runTier(rec, tier);
     }
-    presentFrame(c, eng.ex.temen_framebuffer_width(), eng.ex.temen_framebuffer_height());
+    const fw = eng.ex.temen_framebuffer_width();
+    const fh = eng.ex.temen_framebuffer_height();
+    // Retained-mode / event-driven guests (e.g. Uxntal paint.tal) only present when dirty; keep the
+    // last presented frame visible on idle ticks rather than hiding the canvas (#3422).
+    if (fw > 0 && fh > 0) presentFrame(c, fw, fh);
     // The tick's stdout (a guest's console output; the Uxntal card's assembly error) — appended live.
     const outLen = eng.ex.temen_stdout_len();
     if (outLen > 0) {
