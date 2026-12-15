@@ -41,7 +41,7 @@ const seek = (page, target) => page.evaluate(async (t) => {
   const row = document.querySelector('.scrub:not([hidden]) .scrub-range');
   row.value = String(t);
   row.dispatchEvent(new Event('input', { bubbles: true }));
-  await globalThis.__reactorIdle();
+  await globalThis.__sessionIdle();
   const canvas = document.querySelector('.demo .canvas:not([hidden])');
   return { at: globalThis.__scrubState().viewing, png: canvas.toDataURL() };
 }, target);
@@ -103,7 +103,7 @@ async function round(tier, jit) {
   await page.click(`${sel} .run`);
   await page.waitForFunction(() => (globalThis.__scrubState()?.tick ?? 0) >= 75, { timeout: 60_000 });
   const ran = await page.evaluate((s) => document.querySelector(`${s} .log`).textContent, sel);
-  ran.includes(jit ? 'wasm-JIT reactor opened' : 'reactor opened')
+  ran.includes(jit ? 'wasm-JIT session opened' : 'session opened')
     ? ok(`running on the ${tier} tier`)
     : fail(`wrong tier: ${ran.split('\n').slice(-2).join(' | ')}`);
 
@@ -155,7 +155,7 @@ async function round(tier, jit) {
   await page.click(`${sel} .save-load`);
   await page.waitForFunction((n) => (globalThis.__scrubState()?.tick ?? 0) >= n + 5, AFTER, { timeout: 60_000 });
   const thawLog = await page.evaluate((s) => document.querySelector(`${s} .log`).textContent, sel);
-  thawLog.includes(jit ? 'wasm-JIT reactor thawed' : 'reactor thawed')
+  thawLog.includes(jit ? 'wasm-JIT session thawed' : 'session thawed')
     ? ok(`thawed back onto the ${tier} tier despite the toggle`)
     : fail(`thaw tier: ${thawLog.split('\n').slice(-2).join(' | ')}`);
 

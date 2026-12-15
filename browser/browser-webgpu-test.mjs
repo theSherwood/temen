@@ -42,7 +42,7 @@ await page.goto(`http://127.0.0.1:${port}/web/play.html`);
 const res = await page.evaluate(async () => {
   const par = await import('./par.js');
   const wg = await import('./webgpu.js');
-  const { openReactor } = await import('./reactor.js');
+  const { openSession } = await import('./session.js');
   if (!wg.webgpuAvailable()) return { error: 'no navigator.gpu' };
   const eng = await par.loadEngine();
   const text = () => {
@@ -65,7 +65,7 @@ const res = await page.evaluate(async () => {
 
   // 1. The exact-pixel program, a tick at a time: the readback and WebGPU's errors arrive between ticks.
   await wg.initWebGPU(canvas(64, 64));
-  const r = openReactor(eng.ex, eng.memory, await asset('render.temen'));
+  const r = openSession(eng.ex, eng.memory, await asset('render.temen'));
   if (!r) return { error: `render.temen did not open: status ${eng.ex.temen_status()}: ${trap()}` };
   let out = text();
   let ticks = 0;
@@ -81,7 +81,7 @@ const res = await page.evaluate(async () => {
 
   // 2. The playground's card.
   await wg.initWebGPU(canvas(640, 480));
-  const g = openReactor(eng.ex, eng.memory, await asset('gpu_shader.temen'));
+  const g = openSession(eng.ex, eng.memory, await asset('gpu_shader.temen'));
   if (!g) return { error: `gpu_shader.temen did not open: status ${eng.ex.temen_status()}: ${trap()}`, out };
   const statuses = [];
   for (let i = 0; i < 12; i++) {

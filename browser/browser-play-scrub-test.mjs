@@ -73,7 +73,7 @@ try {
     const row = document.querySelector('.scrub:not([hidden]) .scrub-range');
     row.value = String(target);
     row.dispatchEvent(new Event('input', { bubbles: true }));
-    await globalThis.__reactorIdle();
+    await globalThis.__sessionIdle();
     const canvas = document.querySelector('.demo .canvas:not([hidden])');
     return { at: globalThis.__scrubState().viewing, png: canvas.toDataURL() };
   }, t);
@@ -89,7 +89,7 @@ try {
   // agree on what frame 61 is.
   const stepped = await page.evaluate(async (s) => {
     document.querySelector(`${s} .scrub .scrub-fwd`).click();
-    await globalThis.__reactorIdle();
+    await globalThis.__sessionIdle();
     const canvas = document.querySelector('.demo .canvas:not([hidden])');
     return { at: globalThis.__scrubState().viewing, png: canvas.toDataURL() };
   }, sel);

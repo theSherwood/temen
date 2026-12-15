@@ -6,7 +6,7 @@
 // authority either way — all of it is Rust-side, in shared linear memory.
 
 import { loadEngine, makeRunner, packBlob, readParStdout } from './par.js';
-import { openReactor } from './reactor.js';
+import { openSession } from './session.js';
 import {
   runJitModule, runWarmCoop, runJitCompiler, runJitSelfhost, nimToolchain, nimCompileRun,
   nimCompileRunParallel,
@@ -964,7 +964,7 @@ variable arr   variable lim
       'right. This is the framebuffer output path the graphical demos (Doom) ride.',
   },
   'bounce (interactive — arrow keys)': {
-    kind: 'reactor',
+    kind: 'session',
     jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
     url: './assets/bounce.temen',
     jit: true, // tick() emits after cap-call outlining — toggle "wasm-JIT" to run it near-natively
@@ -977,7 +977,7 @@ variable arr   variable lim
       'on emitted wasm instead of the interpreter. Click Stop to end the loop.',
   },
   'life (Conway — heap persistence)': {
-    kind: 'reactor',
+    kind: 'session',
     jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
     url: './assets/life.temen',
     jit: true, // tick() emits after cap-call outlining — toggle "wasm-JIT" to run it near-natively
@@ -990,7 +990,7 @@ variable arr   variable lim
       'emitted wasm instead of the interpreter. This is the heap-persistence proof Doom needs.',
   },
   'Mandelbrot zoom (interactive — arrow keys)': {
-    kind: 'reactor',
+    kind: 'session',
     jit: true, // tick() is wasm-JIT-emittable (proven byte-identical by browser-jit-reactor-test)
     url: './assets/mandelzoom.temen',
     jit: true, // f64 tick() emits after cap-call outlining — toggle "wasm-JIT" for a ~24× speedup
@@ -1005,7 +1005,7 @@ variable arr   variable lim
       'is all guest code; only the finished frame crosses the capability boundary. Click Stop to end.',
   },
   'GPU: Mandelbrot zoom (WebGPU shader)': {
-    kind: 'reactor',
+    kind: 'session',
     url: './assets/gpu_shader.temen',
     mode: 'io',
     webgpu: true,
@@ -1018,7 +1018,7 @@ variable arr   variable lim
       'Needs a WebGPU-capable browser (Chrome/Edge, recent Firefox). Click Stop to end.',
   },
   'DOOM (1993 — arrow keys, Ctrl fires)': {
-    kind: 'reactor',
+    kind: 'session',
     url: './assets/doom.temen',
     file: './assets/doom1.wad', // served to the guest through the `fs` capability as `fileName`
     fileName: 'doom1.wad',
@@ -1035,7 +1035,7 @@ variable arr   variable lim
       'frame rate (shown live). Click Stop to end.',
   },
   'Uxn (Varvara — arrow keys, letters cycle the palette)': {
-    kind: 'reactor',
+    kind: 'session',
     url: './assets/uxn.temen',
     file: './assets/uxn_demo.rom',
     fileName: 'boot.rom',
@@ -1056,7 +1056,7 @@ variable arr   variable lim
       'guest byte-exact to a native build of the same C. Click Stop to end.',
   },
   'Uxntal (write & run — assembled in the sandbox)': {
-    kind: 'reactor',
+    kind: 'session',
     editable: true,
     lang: 'tal',
     url: './assets/uxn.temen',
@@ -1775,6 +1775,64 @@ export 0 func "_start" 0
   "pipes": [
     { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" },
     { "from": 1, "from_name": "stdout", "to": 2, "to_name": "stdin" }
+  ]
+}
+`,
+  },
+  'Compiled C Workspace Pipeline (Plan v1 — fs | upper.temen)': {
+    kind: 'plan',
+    editable: true,
+    lang: 'js',
+    mode: 'io',
+    desc: 'Real compiled-C asset + shared temen-fs workspace in a declarative version-1 Plan (#1721): ' +
+      'edit the workspace files or plan below and click Run. Node 0 reads "fruits.txt" from the ' +
+      'mounted temen-fs workspace ("fs" capability) and pipes it over a §14 Pipe into Module 1 ' +
+      '(the real compiled-C upper.temen binary fetched from ./assets/upper.temen).',
+    modules: [
+      // Module 0: reads "fruits.txt" via `fs` (op 0 = open O_READ, op 1 = read) and writes to `stdout`.
+      `memory 16
+data 20480 "fs"
+data 20496 "stdout"
+data 20512 "fruits.txt"
+func () -> (i64) {
+block 0 () {
+  vfnp = i64.const 20480
+  vfnl = i64.const 2
+  vfs = self.resolve vfnp vfnl
+  vonp = i64.const 20496
+  vonl = i64.const 6
+  vout = self.resolve vonp vonl
+  vpp = i64.const 20512
+  vpl = i64.const 10
+  vfl = i64.const 1
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
+  vbuf = i64.const 24576
+  vcap = i64.const 256
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vw = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
+  return vw
+  }
+}
+export 0 func "_start" 0
+`,
+      // Module 1: real compiled-C `upper.temen` asset fetched by runPlanCard.
+      { url: './assets/upper.temen' },
+    ],
+    src: `{
+  "version": 1,
+  "caps": ["fs", "stdout"],
+  "workspace": {
+    "dirs": ["tmp"],
+    "files": {
+      "fruits.txt": "apple\\nbanana\\ncherry\\n"
+    }
+  },
+  "nodes": [
+    { "module": 0, "window_log2": 16, "grants": ["fs"] },
+    { "module": 1, "window_log2": 18, "argv": ["upper"], "grants": ["stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
   ]
 }
 `,
@@ -2560,9 +2618,25 @@ async function runPlanCard(c) {
     return;
   }
   logTo(c, `validated version-1 plan → generated ${check.rootIr.length}B verified root IR`);
+  const resolvedMods = [];
+  for (const mod of c.ex.modules || []) {
+    if (mod && typeof mod === 'object' && typeof mod.url === 'string') {
+      setState(c, 'running', `fetching ${mod.url}…`);
+      try {
+        resolvedMods.push(await fetchTimed(rec, c, mod.url));
+      } catch (e) {
+        setState(c, 'error', `fetch ${mod.url} failed: ${e.message}`);
+        logTo(c, `fetch ${mod.url} failed: ${e.message}`);
+        runEnd(rec, { ok: false });
+        return;
+      }
+    } else {
+      resolvedMods.push(mod);
+    }
+  }
   setState(c, 'running', 'running plan…');
   const t0 = performance.now();
-  const out = runPlan(eng, c.ex.modules || [], docText, null);
+  const out = runPlan(eng, resolvedMods, docText, null);
   const ms = runStage(rec, 'run:plan', performance.now() - t0).toFixed(0);
   c.el.stdout.textContent = out.stdout;
   c.el.result.textContent = `${out.value}`;
@@ -3684,7 +3758,7 @@ async function runPg(c) {
 // Open a reactor module once, then drive it one `tick` per requestAnimationFrame. Only one reactor
 // runs at a time; `activeReactorCard` is the card it belongs to (for teardown + the GPU canvas).
 let reactorRAF = null; // the pending requestAnimationFrame id while a reactor loop runs (else null)
-// The open reactor (`openReactor`) and its tier: whether its frames offer `tick` to the emitted tier.
+// The open reactor (`openSession`) and its tier: whether its frames offer `tick` to the emitted tier.
 let reactor = null;
 let reactorJit = false;
 let activeReactorCard = null;
@@ -3917,7 +3991,7 @@ globalThis.__scrubState = () => scrub && {
 };
 // …and a promise that settles once the reactor work queued so far has run: a seek, say, whose frames
 // are runs the page pumps, so it lands after the event that asked for it has returned.
-globalThis.__reactorIdle = () => reactorQueue;
+globalThis.__sessionIdle = () => reactorQueue;
 
 // Paint the scrub row from the live state: range bounds, the frame label, and which controls apply.
 function scrubRender() {
@@ -4062,7 +4136,7 @@ async function saveStateLoad(c) {
     saveStateRender(c);
     return;
   }
-  await runReactor(c, { thaw: new Uint8Array(rec.artifact), tier: rec.tier });
+  await runSession(c, { thaw: new Uint8Array(rec.artifact), tier: rec.tier });
 }
 
 // Forget this card's save-state.
@@ -4137,7 +4211,7 @@ function closeReactorCard() {
 // scrub ladder — is identical. One run path with the first window as its parameter, not a second one
 // (INVARIANTS #15). `opts.tier` ('interpreter' | 'wasm-JIT') is the tier a thaw comes back on, the one
 // its save was taken on, in place of the toggle.
-async function runReactor(c, opts = {}) {
+async function runSession(c, opts = {}) {
   const ex = c.ex;
   const thaw = opts.thaw || null;
   await stopReactor();
@@ -4211,7 +4285,7 @@ async function runReactor(c, opts = {}) {
         : 'running…');
   const tOpen = performance.now();
   const opened = await reactorDo(() => {
-    reactor = openReactor(eng.ex, eng.memory, bytes, file, thaw);
+    reactor = openSession(eng.ex, eng.memory, bytes, file, thaw);
     return reactor !== null;
   });
   if (!opened) {
@@ -4223,7 +4297,7 @@ async function runReactor(c, opts = {}) {
     return;
   }
   reactorJit = useJit;
-  const which = useJit ? 'wasm-JIT reactor' : 'reactor';
+  const which = useJit ? 'wasm-JIT session' : 'session';
   logTo(c, thaw
     ? `${which} thawed from a ${fmtBytes(thaw.length)} save-state: ${ex.url} — resuming where it was frozen`
     : `${which} opened: ${ex.url} (${bytes.length}B) — arrow keys steer, Stop ends`);
@@ -4337,7 +4411,7 @@ function hashFB() {
 // the open is refused, or when `jit` and the engine could not emit `tick`: a parity run that compared
 // the interpreter with itself would prove nothing.
 async function framesOn(bytes, file, n, jit) {
-  const r = await reactorDo(() => openReactor(eng.ex, eng.memory, bytes, file));
+  const r = await reactorDo(() => openSession(eng.ex, eng.memory, bytes, file));
   if (!r) throw new Error(`reactor open failed: status ${eng.ex.temen_status()}`);
   const hs = [];
   try {
@@ -4960,7 +5034,7 @@ async function inspectReactorInDebugger(c) {
 
 // Fine DAP Debugger → Coarse 60 fps `wasm-JIT` bridge (#3363): export an idle canonical `v61`
 // artifact from the debugged reactor (finishing the current `tick` if mid-frame) and thaw it right
-// back into `runReactor`.
+// back into `runSession`.
 function debugResumeFast(c) {
   if (!dapClient || dapCard !== c || !dapResumeTier) return;
   const tier = dapResumeTier;
@@ -4970,7 +5044,7 @@ function debugResumeFast(c) {
     try {
       const artifact = await dapClient.freezeArtifact(true);
       await endDebug(c, null);
-      await runReactor(c, { thaw: artifact, tier });
+      await runSession(c, { thaw: artifact, tier });
     } catch (e) {
       setState(c, 'error', `resume fast failed: ${e.message}`);
       logTo(c, `resume fast failed: ${e.message}`);
@@ -5344,7 +5418,7 @@ async function runDemo(c) {
   if (dapCard) await endDebug(dapCard, null); // a fresh Run supersedes any debug session
   await stopReactor(); // a fresh Run supersedes any running reactor loop
   const ex = c.ex;
-  if (ex.kind === 'reactor') return runReactor(c);
+  if (ex.kind === 'session') return runSession(c);
   if (ex.kind === 'pg') return runPg(c);
   if (ex.kind === 'chibicc') return runChibicc(c);
   if (ex.kind === 'selfhost') return runSelfhost(c);
@@ -5529,7 +5603,7 @@ function buildCard(name, ex) {
     section.appendChild(el('pre', 'note',
       ex.kind === 'bash-i' || ex.kind === 'bash-i-coop'
         ? `Real GNU bash, interactive (${ex.url}). Click Run to start the session, then type at the prompt in the input below — every key goes to the terminal (readline line editing, arrows, Ctrl+C / Ctrl+D / Ctrl+Z). Stop tears the session down.`
-        : ex.kind === 'reactor'
+        : ex.kind === 'session'
         ? `Pre-built on-ramp reactor module (${ex.url}). Click Run — the page calls tick() once per animation frame; the arrow keys steer it through the keyboard capability.`
         : ex.kind === 'selfhost'
         ? `chibicc compiling its own source. Pick one of chibicc’s cc1 translation units and click Run — chibicc.temen compiles that file to a linkable TEMEN-IR object, reading its ~96-file glibc header closure from the seeded in-memory filesystem, entirely in your browser. The emitted object appears below; "Prove interp ≡ JIT" recompiles it on both engines and checks they’re byte-identical.`
@@ -5604,7 +5678,7 @@ function buildCard(name, ex) {
   }
   // A debug-capable card gets a Debug button (starts a worker-hosted DAP session on the bytecode
   // engine — source-level for Temen/-g C, automatic on-demand IR disassembly for binary `.temen`).
-  const hasDbgPanel = !!(ex.debug || ex.kind === 'reactor' || (ex.kind === 'module' && ex.url));
+  const hasDbgPanel = !!(ex.debug || ex.kind === 'session' || (ex.kind === 'module' && ex.url));
   let debugBtn = null;
   if (ex.debug || (ex.kind === 'module' && ex.url)) {
     debugBtn = el('button', 'debug', 'Debug');
@@ -5684,7 +5758,7 @@ function buildCard(name, ex) {
   // newest keyframe at or before the target, then re-run forward over the taped input; Resume plays on
   // from wherever you stopped, abandoning the future you scrubbed past.
   let scrubRow = null;
-  if (ex.kind === 'reactor') {
+  if (ex.kind === 'session') {
     const wrap = el('div', 'scrub');
     wrap.hidden = true;
     const back = el('button', 'scrub-step scrub-back', '◀');
@@ -5740,7 +5814,7 @@ function buildCard(name, ex) {
   // to it later — after a Stop, after a reload, after closing the tab. Unlike the scrub row this one is
   // always visible, because Load is exactly what you want on a cold page where nothing is running.
   let saveRow = null;
-  if (ex.kind === 'reactor') {
+  if (ex.kind === 'session') {
     const wrap = el('div', 'savestate');
     const save = el('button', 'save-btn save-write', 'Save state');
     save.title = 'Freeze this guest where it stands (works while scrubbed back, too)';
@@ -5775,7 +5849,7 @@ function buildCard(name, ex) {
   // On-screen dpad for the interactive reactors: arrows steer, plus the action keys Doom's menus/play
   // use. Only rendered for reactor cards; CSS shows it on touch / narrow screens. Each button dispatches
   // the same keyboard-cap event as the physical key (pressed on pointerdown, released on up/leave).
-  if (ex.kind === 'reactor') {
+  if (ex.kind === 'session') {
     const pad = el('div', 'dpad');
     // [label, JS keyCode] — arrows (37/38/40/39), fire (Ctrl 17), use (Space 32), enter (13), esc (27).
     for (const [label, code] of [['←', 37], ['↑', 38], ['↓', 40], ['→', 39], ['fire', 17], ['use', 32], ['↵', 13], ['esc', 27]]) {
@@ -5795,7 +5869,7 @@ function buildCard(name, ex) {
   // card's Varvara Mouse device). Coordinates map from the CSS-scaled canvas to frame pixels; JS
   // `buttons` (1 left, 2 right, 4 middle) are remapped to Varvara's (1 left, 2 middle, 4 right). Only
   // while this card's loop runs, so an idle canvas never queues events.
-  if (ex.kind === 'reactor' && ex.mouse) {
+  if (ex.kind === 'session' && ex.mouse) {
     const pointer = (e) => {
       if (reactorRAF === null || activeReactorCard !== c) return;
       const r = canvas.getBoundingClientRect();

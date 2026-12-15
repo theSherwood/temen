@@ -1,4 +1,4 @@
-// Runs on the **emitted tier** — the run-to-completion cards (`reactor.js` runs a reactor's frames).
+// Runs on the **emitted tier** — the run-to-completion cards (`session.js` runs an interactive session's frames).
 // `runJitModule` (a stdin guest), `runJitCompiler` and `runJitSelfhost` (chibicc over
 // a seeded memfs + argv) open the pump, which runs the root whole as a leaf (#1414 S4-3), and drive it
 // with `driveCoopTierupRun`. Each returns the run status (0 = returned, 5 = exited) or throws when the

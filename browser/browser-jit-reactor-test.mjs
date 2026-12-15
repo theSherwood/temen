@@ -31,7 +31,7 @@ await page.goto(`http://127.0.0.1:${port}/web/play.html`);
 const talSource = readFileSync(join(ROOT, '..', 'crates', 'temen-run', 'demos', 'uxn', 'demo.tal'), 'utf8');
 const res = await page.evaluate(async ({ talSource }) => {
   const par = await import('./par.js');
-  const { openReactor } = await import('./reactor.js');
+  const { openSession } = await import('./session.js');
   const eng = await par.loadEngine();
   const NFRAMES = 30;
   // FNV-1a over the presented framebuffer (copied out of the shared memory — a plain view would be a
@@ -46,7 +46,7 @@ const res = await page.evaluate(async ({ talSource }) => {
   };
   // Open `bytes`, serving `file` = { name, data } through the `fs` capability (the Uxn ROM) or nothing.
   const open = (bytes, file) => {
-    const r = openReactor(eng.ex, eng.memory, bytes, file);
+    const r = openSession(eng.ex, eng.memory, bytes, file);
     if (!r) throw new Error(`open failed: status ${eng.ex.temen_status()}`);
     return r;
   };
