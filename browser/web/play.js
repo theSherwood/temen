@@ -19,6 +19,8 @@ import { createEditor, setVimAll, refreshAll } from './editor.js';
 import { formatPgOutput } from './pg-format.js';
 import { definePowerbox } from './powerbox.js';
 import { runPlan, validatePlan } from './plan.js';
+import { createRunTelemetry, createRunHistory, readRunReport, formatTelemetrySummary } from './telemetry.js';
+import { createWorkbenchController, mutatePlanJson } from './domain-card.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -2303,11 +2305,85 @@ const baseName = (url) => url.split('/').pop();
 // interpreter fallback called out), status, and result. This is pure UI — it touches no authority and no
 // sandbox surface — so it stays well outside the TCB the verifier guards.
 const clockNow = () => performance.now();
+const runHistory = createRunHistory(10);
+
+function mapStageKey(stage) {
+  const s = String(stage || '').toLowerCase();
+  if (s.startsWith('fetch') || s.includes('download')) return 'fetch';
+  if (s.includes('decode') || s.includes('parse') || s.includes('gunzip')) return 'decode';
+  if (s.includes('verify') || s.includes('validate')) return 'verify';
+  if (s.includes('compile') || s.includes('bytecode')) return 'compile_bc';
+  if (s.includes('emit') || s.includes('jit')) return 'emit_jit';
+  return 'exec';
+}
+
+function updateCardWorkbench(c, { report, telemetry, delta }) {
+  if (!c || !c.workbench) return;
+  let planDoc = null;
+  if (c.ex.kind === 'plan' && c.editor) {
+    try {
+      const parsed = JSON.parse(c.editor.getValue());
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.nodes)) planDoc = parsed;
+    } catch { /* user is mid-edit */ }
+  }
+  const hasCanvas = !!(c.el.canvas && !c.el.canvas.hidden) || !!(c.el.gpucanvas && !c.el.gpucanvas.hidden) || c.ex.kind === 'session';
+  const canvasDims = c.el.canvas && !c.el.canvas.hidden && c.el.canvas.width
+    ? `${c.el.canvas.width}×${c.el.canvas.height} framebuffer`
+    : (c.el.gpucanvas && !c.el.gpucanvas.hidden && c.el.gpucanvas.width
+      ? `${c.el.gpucanvas.width}×${c.el.gpucanvas.height} WebGPU`
+      : null);
+  const scrubInfo = c.el.scrub && !c.el.scrub.wrap.hidden
+    ? c.el.scrub.label.textContent
+    : (c.el.save ? c.el.save.label.textContent : null);
+
+  c.workbench.update({
+    report,
+    telemetry,
+    delta,
+    ctx: {
+      hasVisual: hasCanvas,
+      canvasDims,
+      hasEditor: !!c.editor,
+      canTimeTravel: !!(c.el.debug || c.el.scrub || c.el.save),
+      scrubInfo,
+      rootStdout: c.el.stdout ? c.el.stdout.textContent : '',
+      planDoc,
+      onPlanMutate: planDoc ? (action) => {
+        const res = mutatePlanJson(c.editor.getValue(), action);
+        if (!res.ok) {
+          logTo(c, `plan quick-edit refused: ${res.error}`);
+          return;
+        }
+        c.editor.setValue(res.json);
+        logTo(c, `plan quick-edit (${action.type}) updated Plan JSON`);
+        if (engineReady) runDemo(c);
+      } : null,
+      onFocusVisual: () => {
+        const target = (c.el.gpucanvas && !c.el.gpucanvas.hidden) ? c.el.gpucanvas : c.el.canvas;
+        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      },
+      onFocusEditor: () => {
+        c.el.section.querySelector('.CodeMirror')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      },
+      onOpenDebug: c.el.debug ? () => c.el.debug.click() : null,
+      onFocusScrub: c.el.scrub ? () => c.el.scrub.wrap.scrollIntoView({ behavior: 'smooth', block: 'center' }) : null,
+      onSaveSnap: c.el.save ? () => { if (!c.el.save.save.disabled) c.el.save.save.click(); } : null,
+    },
+  });
+}
 
 // Begin a run record. `fields` carries whatever is known up front (`tier`, `mode`). Logs the start line
 // (so the console shows a run *beginning* even if it later hangs) and returns the recorder to thread on.
 function runStart(c, fields = {}) {
+  const tier = fields.tier || 'interpreter';
+  const telemetry = createRunTelemetry({
+    demoId: c.name,
+    mode: fields.mode || c.ex.kind || 'temen-text',
+    executor: tier.includes('parallel') || tier.includes('x2') ? 'x2' : 'x1',
+    backend: tier.includes('JIT') || tier.includes('jit') ? 'wasm-jit' : 'bytecode',
+  });
   const rec = {
+    card: c,
     demo: c.name,
     kind: c.ex.kind || 'temen-text',
     t0: clockNow(),
@@ -2315,6 +2391,7 @@ function runStart(c, fields = {}) {
     stages: [],   // [{ stage, ms }] — the split we print so "where the time went" is visible
     assets: [],   // [{ name, bytes, cached }] — every fetched .temen + whether it was a cache hit
     notes: {},    // free-form extras merged into the summary (workers, frames, sizes, …)
+    telemetry,
     ...fields,
   };
   console.info(
@@ -2330,6 +2407,7 @@ function runStage(rec, stage, ms) {
   const dur = ms == null ? clockNow() - rec.last : ms;
   rec.last = clockNow();
   rec.stages.push({ stage, ms: +Number(dur).toFixed(1) });
+  rec.telemetry?.addStage(mapStageKey(stage), dur);
   return dur;
 }
 
@@ -2341,18 +2419,41 @@ function runTier(rec, tier) {
   if (!rec) return rec;
   if (rec.tier && rec.tier !== tier) rec.notes.fallback = `${rec.tier} → ${tier}`;
   rec.tier = tier;
+  if (rec.telemetry) {
+    if (String(tier).includes('parallel') || String(tier).includes('x2')) rec.telemetry.setExecutor('x2');
+    if (String(tier).includes('JIT') || String(tier).includes('jit')) rec.telemetry.setBackend('wasm-jit');
+    else rec.telemetry.setBackend('bytecode');
+  }
   return rec;
 }
 
 // Finish a run: emit the grouped console summary in one place — total time, the per-stage split, cache
-// hits, the tier (+ any fallback), asset sizes, status, and result. `ok` picks the ✓/✗ glyph and whether
-// the group starts collapsed (success) or open (failure, so it's visible without a click).
-function runEnd(rec, { ok = true, status, result } = {}) {
+// hits, the tier (+ any fallback), asset sizes, status, and result. Also updates the card's
+// Domain-Tree Workbench with the canonical `RunTelemetry` + `DomainTreeReport` (#3408).
+function runEnd(rec, { ok = true, status, result, report } = {}) {
   if (!rec) return 0;
   const total = clockNow() - rec.t0;
+  let domReport = report || rec.notes.report || null;
+  if (!domReport && eng && eng.ex) {
+    domReport = readRunReport(eng.ex, eng.memory);
+  }
+  let tel = null;
+  let delta = null;
+  if (rec.telemetry) {
+    if (!rec.stages.length && total > 0) rec.telemetry.addStage('exec', total);
+    if (domReport) rec.telemetry.setReport(domReport);
+    tel = rec.telemetry.finish({ ok, status, result });
+    delta = runHistory.push(tel);
+    if (rec.card) {
+      rec.card.lastTelemetry = tel;
+      rec.card.lastReport = domReport;
+      updateCardWorkbench(rec.card, { report: domReport, telemetry: tel, delta });
+    }
+  }
   const label =
     `${ok ? '✓' : '✗'} [Temen playground] ${rec.demo} — ${ok ? 'done' : 'FAILED'}` +
-    ` · ${rec.tier || 'interpreter'}${rec.notes.fallback ? ' (fallback)' : ''} · ${total.toFixed(1)}ms`;
+    ` · ${rec.tier || 'interpreter'}${rec.notes.fallback ? ' (fallback)' : ''} · ${total.toFixed(1)}ms` +
+    (tel ? ` · ${formatTelemetrySummary(tel)}` : '');
   (ok ? console.groupCollapsed : console.group).call(console, label);
   console.log('demo:', rec.demo, '· kind:', rec.kind, rec.mode ? `· mode: ${rec.mode}` : '');
   console.log('tier:', rec.tier || 'interpreter', rec.notes.fallback ? `· fallback: ${rec.notes.fallback}` : '');
@@ -2361,7 +2462,7 @@ function runEnd(rec, { ok = true, status, result } = {}) {
   if (rec.stages.length) { console.log(`stage split (total ${total.toFixed(1)}ms):`); console.table(rec.stages); }
   else console.log('total:', `${total.toFixed(1)}ms`);
   if (rec.assets.length) { console.log('assets:'); console.table(rec.assets); }
-  const extra = { ...rec.notes }; delete extra.fallback;
+  const extra = { ...rec.notes }; delete extra.fallback; delete extra.report;
   if (Object.keys(extra).length) console.log('detail:', extra);
   console.groupEnd();
   return total;
@@ -2682,13 +2783,13 @@ async function runPlanCard(c) {
   if (out.status === 0 || out.status === 5) {
     setState(c, 'done', `done (plan v1) · ${ms}ms`);
     logTo(c, `plan run → ${out.value} (${out.stdout.length}B stdout) in ${ms}ms`);
-    runEnd(rec, { ok: true, status: out.status, result: out.value });
+    runEnd(rec, { ok: true, status: out.status, result: out.value, report: out.report });
   } else {
     const msg = out.stderr.trim() || `plan failed: status ${out.status}`;
     setState(c, 'error', msg);
     logTo(c, msg);
     runNote(rec, { planError: msg });
-    runEnd(rec, { ok: false, status: out.status });
+    runEnd(rec, { ok: false, status: out.status, report: out.report });
   }
 }
 
@@ -2928,6 +3029,7 @@ async function runModule(c) {
           (chunk) => { c.el.stdout.textContent += jdec.decode(chunk, { stream: true }); });
         if (r.ok) {
           rv = r.value; status = r.status; stdout = r.stdout; tier = 'wasm-JIT (streamed)';
+          if (r.report) runNote(rec, { report: r.report });
         } else {
           logTo(c, `wasm-JIT worker: ${r.error}; falling back`);
         }
@@ -2984,6 +3086,7 @@ async function runModule(c) {
       if (r.ok) {
         rv = r.value; status = r.status; stdout = r.stdout; tier = 'interpreter (streamed)';
         if (r.fb) presentFrameData(c, r.fb.w, r.fb.h, r.fb.rgba);
+        if (r.report) runNote(rec, { report: r.report });
       } else {
         logTo(c, `stream worker: ${r.error}; falling back to the main thread`);
       }
@@ -5561,7 +5664,7 @@ async function shareCard(c) {
 }
 
 // Apply a shared editor state from the URL hash (`#demo=<slug>&src=<b64url>`) once at startup: seed the
-// target card's editor and scroll it into view. A bare `#demo=<slug>` (no src) just scrolls to it.
+// target card's editor and open it in focused Workbench view.
 function applyHash() {
   if (!location.hash) return;
   let params;
@@ -5574,7 +5677,7 @@ function applyHash() {
   if (src != null && c.editor) {
     try { c.editor.setValue(fromB64Url(src)); } catch { /* malformed payload — leave the default */ }
   }
-  c.el.section.scrollIntoView({ block: 'start' });
+  selectWorkbenchDemo(c, { focus: true, updateHash: false });
 }
 
 const POWERBOX_MODES = [
@@ -5873,6 +5976,10 @@ function buildCard(name, ex) {
     clear.addEventListener('click', () => saveStateClear(c));
   }
 
+  const workbenchEl = el('div', 'workbench');
+  workbenchEl.hidden = true;
+  section.appendChild(workbenchEl);
+
   const out = el('div', 'output');
   const result = el('pre', 'result');
   const canvas = el('canvas', 'canvas');
@@ -5967,9 +6074,10 @@ function buildCard(name, ex) {
     section.appendChild(dbg);
   }
 
+  const workbench = createWorkbenchController(workbenchEl);
   const c = {
-    name, ex, editor, jsEditor, id,
-    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
+    name, ex, editor, jsEditor, id, workbench,
+    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, workbench: workbenchEl, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
   };
   // `pickFile` cards: a file input + the canvas as a drop target. The picked file replaces the card's
   // served file (`c.userFile`, under the same guest-visible name) for every later Run; a running loop
@@ -6048,19 +6156,130 @@ function buildCard(name, ex) {
   return c;
 }
 
-// The sidebar: one link per demo, scroll-spied so the in-view demo is highlighted, and a global Vim
-// toggle. Clicking a link scrolls its card into view.
+function demoCategory(c) {
+  const k = c.ex.kind || '';
+  if (k === 'plan') return 'Plans';
+  if (k === 'session') return 'Interactive';
+  if (k === 'chibicc' || k === 'selfhost' || k === 'nimc') return 'Compilers';
+  if (k === 'shell' || k === 'bash' || k === 'bash-i' || k === 'bash-i-coop') return 'Shell';
+  if (k === 'pg' || (k === 'module' && /Lua|SQLite|JavaScript|Tcl|MicroPython/i.test(c.name))) return 'Languages';
+  return 'Temen';
+}
+
+let activeWorkbenchCard = null;
+
+function setWorkbenchFocusMode(on, focusCard = null) {
+  document.body.classList.toggle('workbench-focus', !!on);
+  const toggle = $('workbench-focus');
+  if (toggle) toggle.checked = !!on;
+  if (on) {
+    const target = focusCard || activeWorkbenchCard || cards[0] || null;
+    if (target) {
+      activeWorkbenchCard = target;
+      for (const card of cards) {
+        card.el.section.classList.toggle('workbench-active', card === target);
+      }
+      const lbl = $('workbench-banner-label');
+      if (lbl) lbl.textContent = `Workbench · ${target.name}`;
+      const nav = $('nav-list');
+      if (nav) {
+        for (const a of nav.querySelectorAll('.nav-link')) {
+          a.classList.toggle('active', a.dataset.target === target.el.section.id);
+        }
+      }
+      refreshAll();
+    }
+  } else {
+    for (const card of cards) card.el.section.classList.remove('workbench-active');
+    refreshAll();
+  }
+}
+
+function selectWorkbenchDemo(c, { focus = true, updateHash = true } = {}) {
+  if (!c) return;
+  activeWorkbenchCard = c;
+  if (focus) {
+    setWorkbenchFocusMode(true, c);
+  } else {
+    c.el.section.scrollIntoView({ block: 'start' });
+  }
+  if (updateHash) {
+    try {
+      history.replaceState(null, '', `#demo=${encodeURIComponent(c.id)}`);
+    } catch { /* best-effort */ }
+  }
+}
+
+// The sidebar: searchable demo picker with category chips, Workbench focus mode (choice 3a),
+// scroll-spy in all-demos mode, and global Vim / theme toggles.
 function buildSidebar() {
   const nav = $('nav-list');
+  const searchEl = $('demo-search');
+  const catsEl = $('demo-cats');
+  const focusToggle = $('workbench-focus');
+  const showAllBtn = $('workbench-show-all');
+
+  const navItems = [];
   for (const c of cards) {
+    const cat = demoCategory(c);
     const a = el('a', 'nav-link', c.name);
-    a.href = '#' + c.el.section.id;
+    a.href = `#demo=${encodeURIComponent(c.id)}`;
     a.dataset.target = c.el.section.id;
+    a.dataset.demo = c.name;
+    a.dataset.category = cat;
+    a.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      selectWorkbenchDemo(c, { focus: true, updateHash: true });
+    });
     nav.appendChild(a);
+    navItems.push({ c, a, cat, hay: `${c.name} ${c.ex.desc || ''} ${cat}`.toLowerCase() });
   }
-  // Scroll-spy: highlight the link whose card is nearest the top of the viewport.
-  const links = new Map([...nav.querySelectorAll('.nav-link')].map((a) => [a.dataset.target, a]));
+
+  let activeCat = 'All';
+  const applyFilter = () => {
+    const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    for (const item of navItems) {
+      const catOk = activeCat === 'All' || item.cat === activeCat;
+      const qOk = !q || item.hay.includes(q);
+      item.a.classList.toggle('filtered-out', !(catOk && qOk));
+    }
+  };
+
+  if (catsEl) {
+    const order = ['All', 'Plans', 'Temen', 'Compilers', 'Languages', 'Interactive', 'Shell'];
+    const present = new Set(navItems.map((i) => i.cat));
+    for (const cat of order) {
+      if (cat !== 'All' && !present.has(cat)) continue;
+      const chip = el('button', `demo-cat${cat === 'All' ? ' active' : ''}`, cat);
+      chip.type = 'button';
+      chip.dataset.cat = cat;
+      chip.addEventListener('click', () => {
+        activeCat = cat;
+        for (const b of catsEl.querySelectorAll('.demo-cat')) {
+          b.classList.toggle('active', b.dataset.cat === cat);
+        }
+        applyFilter();
+      });
+      catsEl.appendChild(chip);
+    }
+  }
+  if (searchEl) {
+    searchEl.addEventListener('input', applyFilter);
+  }
+  if (focusToggle) {
+    focusToggle.addEventListener('change', () => setWorkbenchFocusMode(focusToggle.checked));
+  }
+  if (showAllBtn) {
+    showAllBtn.addEventListener('click', () => {
+      setWorkbenchFocusMode(false);
+      try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+    });
+  }
+
+  // Scroll-spy (when browsing all demos): highlight the link whose card is nearest the viewport center.
+  const links = new Map(navItems.map(({ a }) => [a.dataset.target, a]));
   const observer = new IntersectionObserver((entries) => {
+    if (document.body.classList.contains('workbench-focus')) return;
     for (const entry of entries) {
       const a = links.get(entry.target.id);
       if (a) a.classList.toggle('active', entry.isIntersecting);
@@ -6179,6 +6398,7 @@ async function main() {
   }
   try {
     eng = await loadEngine();
+    eng.ex.temen_set_observe_domains?.(1);
   } catch (e) {
     setEngineState('error', `engine load failed: ${e.message}`);
     return;

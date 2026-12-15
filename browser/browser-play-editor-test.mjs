@@ -1024,6 +1024,96 @@ try {
     ftCard, { timeout: 10_000 });
   ok('fibers+threads card: the run finished (50) after both workers');
 
+  // #3408: Domain-Tree Workbench — multi-domain Plan v1 renders Domain Tree strip, side-by-side
+  // tabbed DomainCards (choice 1b), tapped Pipe preview, Authority quick-edit mutating Plan JSON
+  // (choice 2a), regular Perf tab + vs-previous delta, and searchable demo picker + focus mode (3a).
+  const planName = 'Compiled C Workspace Pipeline (Plan v1 — hello_c.temen | fs + upper)';
+  const planSel = card(planName);
+  await runCard(page, planName, 30_000);
+  const wb1 = await page.evaluate((sel) => {
+    const wb = document.querySelector(`${sel} .workbench`);
+    const nodes = [...document.querySelectorAll(`${sel} .wb-node`)];
+    const cards = [...document.querySelectorAll(`${sel} .wb-card`)];
+    const pipeEdge = document.querySelector(`${sel} .wb-edge-pipe`)?.textContent || '';
+    const previews = [...document.querySelectorAll(`${sel} .wb-pipe-preview`)].map((p) => p.textContent);
+    return {
+      visible: !!wb && !wb.hidden,
+      nodes: nodes.length,
+      cards: cards.length,
+      pipeEdge,
+      hasTapPreview: previews.some((t) => t.includes('hello, sandbox!')),
+    };
+  }, planSel);
+  wb1.visible && wb1.nodes === 3 && wb1.cards === 3 && wb1.pipeEdge.includes('16 B') && wb1.hasTapPreview
+    ? ok(`workbench: 3-domain tree + side-by-side DomainCards + tapped Pipe preview (${wb1.pipeEdge})`)
+    : fail(`workbench plan run: ${JSON.stringify(wb1)}`);
+
+  // Switch child #2 (fs_upper) to Authority tab and verify grants + budget + structured Plan JSON quick-edit.
+  await page.click(`${planSel} [data-domain-card="2"] .wb-tab[data-tab="authority"]`);
+  const authBefore = await page.evaluate((sel) => ({
+    grants: [...document.querySelectorAll(`${sel} [data-domain-card="2"] .wb-grant-name`)].map((e) => e.textContent),
+    budgets: document.querySelectorAll(`${sel} [data-domain-card="2"] .wb-budget-row`).length,
+    hasRevokeFs: !!document.querySelector(`${sel} [data-domain-card="2"] button[data-revoke-grant="fs"]`),
+  }), planSel);
+  authBefore.grants.includes('fs') && authBefore.budgets >= 2 && authBefore.hasRevokeFs
+    ? ok(`workbench Authority tab: grants [${authBefore.grants.join(', ')}], ${authBefore.budgets} budget bars, quick-edit buttons`)
+    : fail(`workbench Authority tab: ${JSON.stringify(authBefore)}`);
+
+  // Click quick-edit Revoke on "fs" → mutates canonical Plan JSON cleanly and re-runs.
+  await page.click(`${planSel} [data-domain-card="2"] button[data-revoke-grant="fs"]`);
+  await page.waitForFunction((sel) => {
+    const cm = document.querySelector(`${sel} .CodeMirror`)?.CodeMirror;
+    if (!cm) return false;
+    try {
+      const doc = JSON.parse(cm.getValue());
+      const st = document.querySelector(`${sel} .state`)?.dataset.state;
+      return !doc.nodes[1]?.grants?.includes('fs') && ['done', 'error', 'stopped'].includes(st);
+    } catch { return false; }
+  }, planSel, { timeout: 20_000 });
+  const mutatedPlan = await page.evaluate((sel) => {
+    const cm = document.querySelector(`${sel} .CodeMirror`).CodeMirror;
+    const doc = JSON.parse(cm.getValue());
+    return { node1Grants: doc.nodes[1]?.grants || [] };
+  }, planSel);
+  !mutatedPlan.node1Grants.includes('fs')
+    ? ok('workbench quick-edit: Revoke mutated canonical Plan JSON cleanly (removed "fs")')
+    : fail(`workbench quick-edit: ${JSON.stringify(mutatedPlan)}`);
+
+  // Switch root DomainCard to Perf tab and verify regular stage bar + counter grid + vs-previous delta.
+  await page.click(`${planSel} [data-domain-card="0"] .wb-tab[data-tab="perf"]`);
+  const perfTab = await page.evaluate((sel) => ({
+    stageSegs: document.querySelectorAll(`${sel} [data-domain-card="0"] .wb-stage-seg`).length,
+    stats: document.querySelectorAll(`${sel} [data-domain-card="0"] .wb-stat`).length,
+    delta: document.querySelector(`${sel} [data-domain-card="0"] .wb-delta-row`)?.textContent || '',
+  }), planSel);
+  perfTab.stageSegs >= 1 && perfTab.stats >= 6 && perfTab.delta.includes('vs previous run')
+    ? ok(`workbench Perf tab: stage bar + ${perfTab.stats} counters + ${perfTab.delta}`)
+    : fail(`workbench Perf tab: ${JSON.stringify(perfTab)}`);
+
+  // Searchable demo picker + Workbench focus mode (choice 3a).
+  await page.click('#demo-cats .demo-cat[data-cat="Plans"]');
+  await page.fill('#demo-search', 'Workspace');
+  const filtered = await page.evaluate(() => ({
+    visibleLinks: [...document.querySelectorAll('#nav-list .nav-link:not(.filtered-out)')].map((a) => a.dataset.demo),
+  }));
+  filtered.visibleLinks.length === 1 && filtered.visibleLinks[0] === planName
+    ? ok('searchable demo picker: category chip + search filters sidebar cleanly')
+    : fail(`demo picker filter: ${JSON.stringify(filtered)}`);
+  await page.click(`#nav-list .nav-link[data-demo="${planName}"]`);
+  const focused = await page.evaluate(() => ({
+    focusMode: document.body.classList.contains('workbench-focus'),
+    activeCount: document.querySelectorAll('main#demos .demo.workbench-active').length,
+    hash: location.hash,
+  }));
+  focused.focusMode && focused.activeCount === 1 && focused.hash.startsWith('#demo=')
+    ? ok(`workbench focus mode: single active demo (${focused.hash})`)
+    : fail(`workbench focus mode: ${JSON.stringify(focused)}`);
+  await page.click('#workbench-show-all');
+  await page.fill('#demo-search', '');
+  await page.click('#demo-cats .demo-cat[data-cat="All"]');
+  const restored = await page.evaluate(() => !document.body.classList.contains('workbench-focus'));
+  restored ? ok('workbench Show all demos restores full catalog view') : fail('Show all demos did not exit focus mode');
+
   // Theme picker: selecting "dark" forces <html data-theme="dark"> and persists; a reload keeps it.
   await page.selectOption('#theme', 'dark');
   const themed = await page.evaluate(() => ({

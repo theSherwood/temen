@@ -16,6 +16,7 @@
 import { instantiateEngine } from './engine-imports.js';
 import { engineMemory } from './engine-mem.js';
 import { runWarmCoop, primeWarmJit, jitCacheStats, runJitModule, nimToolchain, nimCompileRun } from './wasmjit-module.js';
+import { readRunReport } from './telemetry.js';
 
 let ex = null; // the worker's own engine exports
 let memory = null; // the worker's own private WebAssembly.Memory
@@ -241,13 +242,16 @@ self.onmessage = async (e) => {
       view.set(mod, mp);
       if (sp) view.set(stdin, sp);
       relay(msg.id);
+      ex.temen_set_observe_domains?.(1);
       let value;
       try {
         value = Number(ex.temen_run_onramp(mp, mod.length, sp, stdin ? stdin.length : 0));
       } finally {
+        ex.temen_set_observe_domains?.(0);
         unrelay();
       }
       const status = ex.temen_status();
+      const report = readRunReport(ex, memory);
       const fbw = Number(ex.temen_framebuffer_width());
       const fbh = Number(ex.temen_framebuffer_height());
       let fb = null;
@@ -259,7 +263,7 @@ self.onmessage = async (e) => {
       ex.temen_dealloc(mp, mod.length);
       if (sp) ex.temen_dealloc(sp, stdin.length);
       self.postMessage(
-        { type: 'reply', id: msg.id, ok: true, status, value, stdout: readStdout(), stderr: readStderr(), fb },
+        { type: 'reply', id: msg.id, ok: true, status, value, stdout: readStdout(), stderr: readStderr(), fb, report },
         fb ? [fb.rgba.buffer] : [],
       );
       return;
@@ -268,6 +272,7 @@ self.onmessage = async (e) => {
       const mod = msg.bytes;
       const stdin = msg.stdin && msg.stdin.length ? msg.stdin : null;
       relay(msg.id);
+      ex.temen_set_observe_domains?.(1);
       let status;
       try {
         status = await runJitModule(ex, memory, mod, stdin, msg.cacheKey);
@@ -275,10 +280,12 @@ self.onmessage = async (e) => {
         self.postMessage({ type: 'reply', id: msg.id, ok: false, error: String((err && err.message) || err) });
         return;
       } finally {
+        ex.temen_set_observe_domains?.(0);
         unrelay();
       }
       const value = Number(ex.temen_run_value());
-      self.postMessage({ type: 'reply', id: msg.id, ok: true, status, value, stdout: readStdout(), stderr: readStderr() });
+      const report = readRunReport(ex, memory);
+      self.postMessage({ type: 'reply', id: msg.id, ok: true, status, value, stdout: readStdout(), stderr: readStderr(), report });
       return;
     }
 
