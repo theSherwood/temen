@@ -1597,34 +1597,50 @@ pub(crate) mod x86 {
     };
 
     impl Ctx<'_> {
-        /// Whether a relocation patches any of the bytes `[at, at + len)`.
+        /// Whether a relocation patches any of the bytes `[at, at + len)`. Requires `self.relocs`
+        /// sorted by `r.at` (guaranteed by [`check`]; `Reloc::len()` is at most 8).
         fn patched(&self, at: usize, len: usize) -> bool {
-            len != 0
-                && self.relocs.iter().any(|r| {
-                    let start = r.at as usize;
-                    start < at + len && at < start + r.len()
-                })
+            if len == 0 || self.relocs.is_empty() {
+                return false;
+            }
+            let end = at.saturating_add(len);
+            let first = self
+                .relocs
+                .partition_point(|r| (r.at as usize).saturating_add(8) <= at);
+            for r in &self.relocs[first..] {
+                let start = r.at as usize;
+                if start >= end {
+                    break;
+                }
+                if at < start + r.len() {
+                    return true;
+                }
+            }
+            false
         }
         /// The relocation on the `rel32` of the 5-byte `call`/`jmp` `d` at `pos`, if it is the one
         /// a call or tail call carries (PC-relative to the field's end, addend −4).
         fn call_reloc(&self, pos: usize, d: &Decoded) -> Option<&Reloc> {
             use cranelift_codegen::binemit::Reloc as R;
             (d.len == 5).then_some(())?;
-            self.relocs.iter().find(|r| {
-                r.at as usize == pos + 1
-                    && matches!(r.kind, R::X86CallPCRel4 | R::X86CallPLTRel4)
-                    && r.addend == -4
-            })
+            let want = pos + 1;
+            let i = self.relocs.partition_point(|r| (r.at as usize) < want);
+            self.relocs[i..]
+                .iter()
+                .take_while(|r| r.at as usize == want)
+                .find(|r| matches!(r.kind, R::X86CallPCRel4 | R::X86CallPLTRel4) && r.addend == -4)
         }
         /// The relocation on the `imm64` of the `movabs` `d` at `pos`, if it is the absolute address
         /// of a symbol (`Abs8`, addend 0).
         fn abs_reloc(&self, pos: usize, d: &Decoded) -> Option<&Reloc> {
             use cranelift_codegen::binemit::Reloc as R;
             (matches!(d.eff, Eff::MovImm { .. }) && d.imm_len == 8).then_some(())?;
-            let at = pos + d.len - 8;
-            self.relocs
+            let want = pos + d.len - 8;
+            let i = self.relocs.partition_point(|r| (r.at as usize) < want);
+            self.relocs[i..]
                 .iter()
-                .find(|r| r.at as usize == at && r.kind == R::Abs8 && r.addend == 0)
+                .take_while(|r| r.at as usize == want)
+                .find(|r| r.kind == R::Abs8 && r.addend == 0)
         }
         /// The relocation on an instruction's operand field the validator recognizes: a call's or tail
         /// call's `rel32`, or a `movabs`'s `imm64`.
@@ -1756,12 +1772,19 @@ pub(crate) mod x86 {
         let mut claimed = vec![false; ctx.relocs.len()];
         for &(pos, d) in blocks.iter().flatten() {
             let field = ctx.field_reloc(pos, &d).map(|r| r.at);
-            for (i, r) in ctx.relocs.iter().enumerate() {
+            let end = pos + d.len;
+            let first = ctx
+                .relocs
+                .partition_point(|r| (r.at as usize).saturating_add(8) <= pos);
+            for (off, r) in ctx.relocs[first..].iter().enumerate() {
                 let start = r.at as usize;
-                if !(start < pos + d.len && pos < start + r.len()) {
+                if start >= end {
+                    break;
+                }
+                if pos >= start + r.len() {
                     continue;
                 }
-                claimed[i] = true;
+                claimed[first + off] = true;
                 let why = if field != Some(r.at) {
                     "patches this instruction outside a call target or a movabs immediate"
                 } else if r.callee.is_none() {
@@ -2047,6 +2070,15 @@ pub(crate) mod x86 {
             Entry::Guest(g) => *g,
             Entry::Host => NO_GUEST,
         };
+        let sorted_buf;
+        let relocs = if relocs.is_sorted_by_key(|r| r.at) {
+            relocs
+        } else {
+            let mut v = relocs.to_vec();
+            v.sort_by_key(|r| r.at);
+            sorted_buf = v;
+            &sorted_buf
+        };
         let ctx = Ctx {
             bytes,
             relocs,
@@ -2174,49 +2206,60 @@ pub(crate) mod x86 {
         }
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
-        for _ in 0..nb * 4 + 8 {
-            let mut changed = false;
-            for i in 0..nb {
-                let mut cur = (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi));
-                for &p in &preds[i] {
-                    if let Some(e) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
-                        cur = Some(match cur {
-                            None => e,
-                            Some(s) => s.meet(&e),
-                        });
-                    }
+        let mut in_work = vec![false; nb];
+        let mut work: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+            std::collections::BinaryHeap::new();
+        if nb > 0 {
+            in_work[0] = true;
+            work.push(std::cmp::Reverse(0));
+        }
+        let mut budget = nb.saturating_mul(16).saturating_add(64);
+        while let Some(std::cmp::Reverse(i)) = work.pop() {
+            in_work[i] = false;
+            let mut cur = (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi));
+            for &p in &preds[i] {
+                if let Some(e) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
+                    cur = Some(match cur {
+                        None => e,
+                        Some(s) => s.meet(&e),
+                    });
                 }
-                if let Some(cur) = cur {
-                    // Enforce monotonicity: `in_st[i]` can only move down the lattice (meeting
-                    // with `prev` also keeps `prev`'s slot order and prevents a widened header
-                    // from bouncing back up to a narrower fact and oscillating).
-                    let mut s = match &in_st[i] {
-                        Some(prev) => prev.meet(&cur),
-                        None => cur,
-                    };
-                    if is_header[i] {
-                        s.widen_against(in_st[i].as_ref());
-                    }
-                    // A block's out-state is a function of its in-state (`transfer_block` is pure),
-                    // so only a block whose in-state moved is re-run: the same fixpoint, without
-                    // re-transferring every settled block each round.
-                    if in_st[i].as_ref() != Some(&s) {
-                        out_st[i] = Some(transfer_block(
-                            &cfg.blocks[i],
-                            s.clone(),
-                            None,
-                            ctx,
-                            false,
-                            None,
-                        ));
-                        in_st[i] = Some(s);
-                        changed = true;
+            }
+            if let Some(cur) = cur {
+                // Enforce monotonicity: `in_st[i]` can only move down the lattice (meeting
+                // with `prev` also keeps `prev`'s slot order and prevents a widened header
+                // from bouncing back up to a narrower fact and oscillating).
+                let mut s = match &in_st[i] {
+                    Some(prev) => prev.meet(&cur),
+                    None => cur,
+                };
+                if is_header[i] {
+                    s.widen_against(in_st[i].as_ref());
+                }
+                // A block's out-state is a function of its in-state (`transfer_block` is pure),
+                // so only a block whose in-state moved is re-run and queues its successors.
+                if in_st[i].as_ref() != Some(&s) {
+                    out_st[i] = Some(transfer_block(
+                        &cfg.blocks[i],
+                        s.clone(),
+                        None,
+                        ctx,
+                        false,
+                        None,
+                    ));
+                    in_st[i] = Some(s);
+                    for &succ in &cfg.succs[i] {
+                        if !in_work[succ] {
+                            in_work[succ] = true;
+                            work.push(std::cmp::Reverse(succ));
+                        }
                     }
                 }
             }
-            if !changed {
+            if budget == 0 {
                 break;
             }
+            budget -= 1;
         }
         in_st
     }
@@ -2437,57 +2480,62 @@ pub(crate) mod x86 {
     /// bounded by the code size, so it terminates). The walk stops at a non-fall-through terminator,
     /// so inter-block island/table data is never decoded.
     fn recover_leaders(ctx: Ctx) -> Vec<usize> {
+        use std::ops::Bound;
         let bytes = ctx.bytes;
         let len = bytes.len();
         let mut leaders: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut work: Vec<usize> = Vec::new();
         leaders.insert(0);
-        loop {
-            let before = leaders.len();
-            let cur: Vec<usize> = leaders.iter().copied().collect();
-            for (i, &ld) in cur.iter().enumerate() {
-                let limit = cur.get(i + 1).copied().unwrap_or(len);
-                let mut pos = ld;
-                let mut run = Vec::new();
-                while pos < limit {
-                    let d = decode(bytes, pos);
-                    if d.len == 0 {
-                        break; // undecodable (flagged in decode_block)
-                    }
-                    let next = pos + d.len;
-                    run.push((pos, d));
-                    match d.kind {
-                        Kind::DirectJmp { target } => {
-                            if target < len && !tail_call(&d, pos, ctx) {
-                                leaders.insert(target);
-                            }
-                            break;
-                        }
-                        Kind::DirectJcc { target, .. } => {
-                            if target < len {
-                                leaders.insert(target);
-                            }
-                            if next < len {
-                                leaders.insert(next); // the fall-through is its own block
-                            }
-                            break;
-                        }
-                        // A table this run computes adds its targets; one that doesn't is flagged in
-                        // `Cfg::build`, from the block the leaders end up delimiting.
-                        Kind::IndirectJmp => {
-                            leaders.extend(table_targets(&run, ctx).unwrap_or_default());
-                            break;
-                        }
-                        Kind::Ret | Kind::Ud2 => break,
-                        _ => {}
-                    }
-                    if next > limit {
-                        break; // overrun (flagged in decode_block)
-                    }
-                    pos = next;
+        work.push(0);
+        let mut run = Vec::new();
+        while let Some(ld) = work.pop() {
+            let limit = leaders
+                .range((Bound::Excluded(ld), Bound::Unbounded))
+                .next()
+                .copied()
+                .unwrap_or(len);
+            let mut pos = ld;
+            run.clear();
+            while pos < limit {
+                let d = decode(bytes, pos);
+                if d.len == 0 {
+                    break; // undecodable (flagged in decode_block)
                 }
-            }
-            if leaders.len() == before {
-                break;
+                let next = pos + d.len;
+                run.push((pos, d));
+                match d.kind {
+                    Kind::DirectJmp { target } => {
+                        if target < len && !tail_call(&d, pos, ctx) && leaders.insert(target) {
+                            work.push(target);
+                        }
+                        break;
+                    }
+                    Kind::DirectJcc { target, .. } => {
+                        if target < len && leaders.insert(target) {
+                            work.push(target);
+                        }
+                        if next < len && leaders.insert(next) {
+                            work.push(next); // the fall-through is its own block
+                        }
+                        break;
+                    }
+                    // A table this run computes adds its targets; one that doesn't is flagged in
+                    // `Cfg::build`, from the block the leaders end up delimiting.
+                    Kind::IndirectJmp => {
+                        for t in table_targets(&run, ctx).unwrap_or_default() {
+                            if leaders.insert(t) {
+                                work.push(t);
+                            }
+                        }
+                        break;
+                    }
+                    Kind::Ret | Kind::Ud2 => break,
+                    _ => {}
+                }
+                if next > limit {
+                    break; // overrun (flagged in decode_block)
+                }
+                pos = next;
             }
         }
         leaders.into_iter().collect()
@@ -11255,6 +11303,50 @@ pub(crate) mod x86 {
             assert!(
                 !f.is_empty(),
                 "unconfined dereference of GOT data_base was accepted!"
+            );
+        }
+
+        /// `#3392`: validating a function with thousands of conditional-branch blocks and call
+        /// relocations (as emitted by per-safepoint `TRAP_FREEZE` capture stubs) must scale
+        /// linearly rather than $O(B^2 \cdot R)$, and must handle unsorted input relocations.
+        #[test]
+        fn many_blocks_and_relocs_validate_linearly_3392() {
+            use cranelift_codegen::binemit::Reloc as R;
+            const N: usize = 2_500;
+            // Each step is:
+            //   je +7        (0x74, 0x07) -> skips `call rel32; jmp next`
+            //   call rel32   (0xe8, 0,0,0,0) with relocation at pos + 3
+            //   jmp +0       (0xeb, 0x00) -> falls to next step
+            // Total 9 bytes per step, followed by `ret` (0xc3).
+            let mut bytes = Vec::with_capacity(N * 9 + 1);
+            let mut relocs = Vec::with_capacity(N);
+            let callee = Some(Contract {
+                clobbers: SYSV_CLOBBERS,
+                pops: Some(0),
+                args: &[],
+                safepoint: true,
+                ret: Ret::Unknown,
+            });
+            for i in 0..N {
+                let base = i * 9;
+                bytes.extend_from_slice(&[0x74, 0x07, 0xe8, 0, 0, 0, 0, 0xeb, 0x00]);
+                relocs.push(Reloc {
+                    at: (base + 3) as u32,
+                    kind: R::X86CallPCRel4,
+                    addend: -4,
+                    callee,
+                });
+            }
+            bytes.push(0xc3);
+            // Reverse relocs to also exercise x86::check's sort path.
+            relocs.reverse();
+            let t0 = std::time::Instant::now();
+            let f = check(&bytes, &relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            let elapsed = t0.elapsed();
+            assert!(f.is_empty(), "unexpected findings: {f:?}");
+            assert!(
+                elapsed.as_secs() < 5,
+                "validate::x86 took {elapsed:?} for {N} blocks + relocs (expected << 5s)"
             );
         }
     }
