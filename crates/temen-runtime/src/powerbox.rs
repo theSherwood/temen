@@ -3572,6 +3572,9 @@ pub(crate) fn dispatch_cap_call(
                 args,
                 mem,
             );
+            if world.observe_stats.is_some() {
+                observe_stream_write_cold(world, inner_handle, host_tid, eff_op, args, mem, &res);
+            }
             return deliver_cap_result(world, res, nresults, out);
         }
     }
@@ -3983,6 +3986,64 @@ fn dispatch_host_cap(
     res
 }
 
+/// When `observe_domains` is enabled, attribute successful host `Stream::write` (`op == 1`) bytes
+/// to the calling domain (`stdout` vs `stderr`) so every `DomainCard` shows its own output (#3423).
+#[cold]
+#[inline(never)]
+fn observe_stream_write_cold(
+    world: &Arc<DomainWorld>,
+    inner_handle: i32,
+    type_id: u32,
+    op: u32,
+    args: &[i64],
+    mem: Option<&dyn GuestMem>,
+    res: &CapResult,
+) {
+    if type_id != cap_id::STREAM || op != 1 {
+        return;
+    }
+    let Some(obs) = world.runtime.observer() else {
+        return;
+    };
+    let written = match res {
+        CapResult::Ready1(n) | CapResult::Ready2(n, _) if *n > 0 => *n as usize,
+        CapResult::Kernel(CapOutcome::Ready(v)) => match v.first().copied() {
+            Some(n) if n > 0 => n as usize,
+            _ => return,
+        },
+        _ => return,
+    };
+    let Some(&ptr_raw) = args.first() else {
+        return;
+    };
+    if ptr_raw < 0 {
+        return;
+    }
+    let count = written.min(crate::observe::DOMAIN_IO_TAP_LIMIT);
+    let mut buf = vec![0u8; count];
+    let ok = if let Some(m) = mem {
+        m.read_bytes(ptr_raw as u64, &mut buf).is_ok()
+    } else if let Some(m) = world.guest_mem_arc() {
+        m.read_bytes(ptr_raw as u64, &mut buf).is_ok()
+    } else {
+        false
+    };
+    if !ok {
+        return;
+    }
+    let is_stderr = {
+        let pb = world.powerbox.lock_read();
+        let found = pb.caps.live().find_map(|(_, entry)| match &entry.kind {
+            CapKind::Host {
+                inner_handle: h, ..
+            } if *h == inner_handle => Some(entry.label.as_deref() == Some("stderr")),
+            _ => None,
+        });
+        found.unwrap_or(inner_handle == 2)
+    };
+    obs.record_stream_write(world.domain.id.0, is_stderr, &buf);
+}
+
 /// Invoke `world.caps.call_ex` and finish any host-side powerbox mutation results.
 #[inline]
 fn call_host_cap(
@@ -3997,6 +4058,9 @@ fn call_host_cap(
     let res = world
         .caps
         .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
+    if world.observe_stats.is_some() {
+        observe_stream_write_cold(world, handle, type_id, op, args, mem, &res);
+    }
     finish_host_cap_result(world, res)
 }
 

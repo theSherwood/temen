@@ -1152,8 +1152,31 @@ try {
   const restored = await page.evaluate(() => !document.body.classList.contains('workbench-focus'));
   restored ? ok('workbench Show all demos restores full catalog view') : fail('Show all demos did not exit focus mode');
 
-  // #3422: Uxntal retained-mode canvas must remain visible across idle frames (not hidden on frame 2)
-  // and print its console greeting to stdout.
+  // #3423: Child DomainCard Code tab renders that specific child's own source code directly inside the card.
+  await page.click(`${planSel} [data-domain-card="2"] .wb-tab[data-tab="code"]`);
+  const childCode = await page.evaluate((sel) => ({
+    codeText: document.querySelector(`${sel} [data-domain-card="2"] .wb-code-view`)?.textContent || '',
+    legacyClosed: !document.querySelector(`${sel} .legacy-out`)?.open,
+  }), planSel);
+  childCode.codeText.includes('note.txt') && childCode.legacyClosed
+    ? ok('child DomainCard Code tab shows that child’s own source + legacy output collapsed')
+    : fail(`child DomainCard Code tab: ${JSON.stringify(childCode)}`);
+
+  // #3423: Per-domain stdout attribution inside each child's I/O tab on §14 attenuation (child #1 granted, #2 ungranted).
+  const attName = '§14 attenuation: two children, two powerboxes (Temen)';
+  const attSel = card(attName);
+  await runCard(page, attName, 25_000);
+  const attIo = await page.evaluate((sel) => ({
+    c1Out: document.querySelector(`${sel} [data-domain-card="1"] .wb-dom-stdout`)?.textContent || '',
+    c2Out: document.querySelector(`${sel} [data-domain-card="2"] .wb-dom-stdout`)?.textContent || '',
+  }), attSel);
+  attIo.c1Out.includes('granted') && attIo.c2Out === ''
+    ? ok('per-domain I/O attribution: granted child #1 shows "granted", ungranted child #2 shows none')
+    : fail(`per-domain I/O attribution: ${JSON.stringify(attIo)}`);
+
+  // #3422 & #3423: Uxntal retained-mode canvas mounts directly inside Domain #0's Visual tab, stays
+  // visible across idle frames (not hidden on frame 2), docks .scrub/.savestate inside Domain #0,
+  // and prints its console greeting to stdout.
   const uxnSel = card('Uxntal (write & run — assembled in the sandbox)');
   await page.click(`${uxnSel} .run`);
   await page.waitForFunction(
@@ -1163,17 +1186,20 @@ try {
   // Wait ~20 animation frames past frame 2 so idle ticks definitely run.
   await page.waitForTimeout(350);
   const uxnState = await page.evaluate((sel) => {
-    const cv = document.querySelector(`${sel} .canvas`);
+    const cv = document.querySelector(`${sel} [data-domain-card="0"] .wb-visual-stage .canvas`);
+    const dockScrub = !!document.querySelector(`${sel} [data-domain-card="0"] .wb-session-dock .scrub-range`);
     return {
+      inCard: !!cv,
       hidden: cv?.hidden ?? true,
       w: cv?.width || 0,
       h: cv?.height || 0,
+      dockScrub,
       stdout: document.querySelector(`${sel} .stdout`)?.textContent || '',
     };
   }, uxnSel);
-  !uxnState.hidden && uxnState.w === 384 && uxnState.h === 240
-    ? ok(`Uxntal retained canvas stays visible across idle frames (${uxnState.w}×${uxnState.h}) + stdout`)
-    : fail(`Uxntal retained canvas: ${JSON.stringify(uxnState)}`);
+  uxnState.inCard && !uxnState.hidden && uxnState.w === 384 && uxnState.h === 240 && uxnState.dockScrub
+    ? ok(`Uxntal canvas mounted inside Domain #0 Visual tab (${uxnState.w}×${uxnState.h}) + session dock + stdout`)
+    : fail(`Uxntal DomainCard visual mount: ${JSON.stringify(uxnState)}`);
   await page.click(`${uxnSel} .stop`);
   await page.waitForFunction((sel) => document.querySelector(`${sel} .stop`).disabled, uxnSel, { timeout: 10_000 });
 
