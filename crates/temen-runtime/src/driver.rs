@@ -1060,13 +1060,16 @@ impl DomainWorld {
         prog: &crate::pic_link::LinkedProgram,
         entry_lib: usize,
         entry_func: u32,
-        cfg: RunConfig,
+        mut cfg: RunConfig,
     ) -> Result<Arc<DomainWorld>, Trap> {
         let mut table_log2 = cfg.jit_table_log2;
         for g in &cfg.initial_grants {
             if let crate::GrantKind::Jit(jc) = &g.kind {
                 table_log2 = table_log2.max(jc.table_log2);
             }
+        }
+        if cfg.module_digest.is_none() {
+            cfg.module_digest = Some(prog.digest());
         }
         let seed = prog
             .materialize_domain_seed(entry_lib, entry_func, table_log2)
