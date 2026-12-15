@@ -93,8 +93,8 @@ pub(crate) enum RuntimeGrant {
         export_idx: u32,
         op: u32,
     },
-    /// Stateful animated guest offer (`HostCap::offer_proc` / `offer_proc_threaded`).
-    AnimatedOffer {
+    /// Stateful caller-driven passive guest offer (`HostCap::offer_proc` / `offer_proc_threaded`).
+    PassiveOffer {
         provider: Arc<Module>,
         export_idx: u32,
         op: u32,
@@ -575,7 +575,7 @@ fn wire_host_cap(
             });
             Some(rule)
         }
-        RuntimeGrant::AnimatedOffer {
+        RuntimeGrant::PassiveOffer {
             provider,
             export_idx,
             op,
@@ -584,7 +584,7 @@ fn wire_host_cap(
             let eng = compile_for_backend(backend, provider, code_cache)?;
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: eng,
                     export_idx: *export_idx,
                     policy: *policy,

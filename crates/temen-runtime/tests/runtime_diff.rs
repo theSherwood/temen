@@ -2437,7 +2437,7 @@ block 0 () {
                 },
                 InitialGrant {
                     name: "anim".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: compile_engine(&provider, clif),
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),
@@ -2501,7 +2501,7 @@ block 0 (va: i64, vb: i64) {
             mode,
             initial_grants: vec![InitialGrant {
                 name: "anim".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_engine(&provider, clif),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Single),
@@ -2564,7 +2564,7 @@ block 3 in 1 () {
             mode,
             initial_grants: vec![InitialGrant {
                 name: "tanim".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_engine(&provider, clif),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Threaded),
@@ -2611,7 +2611,7 @@ block 1 (vi: i64) {
             fuel_chunk: 16,
             initial_grants: vec![InitialGrant {
                 name: "anim".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_engine(&provider, clif),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Single),
@@ -3039,7 +3039,7 @@ block 0 (va: i64, vb: i64) {
                 caps: barrier,
                 initial_grants: vec![InitialGrant {
                     name: "busy".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: compile_engine(&busy_provider, false),
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),
@@ -3067,7 +3067,7 @@ block 0 (va: i64, vb: i64) {
                 caps: barrier,
                 initial_grants: vec![InitialGrant {
                     name: "busy".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: compile_engine(&busy_provider, true),
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),

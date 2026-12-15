@@ -44,11 +44,11 @@ fn minimal_artifact() -> RuntimeArtifact {
         host_caps: vec![],
         context_frames: vec![],
         delta_base: None,
-        animated_providers: vec![],
+        passive_domains: vec![],
         svc_notify: None,
         pending_svc_reqs: vec![],
         pending_calls: vec![],
-        pending_animated: vec![],
+        pending_passive: vec![],
     }
 }
 
@@ -648,11 +648,9 @@ fn context_frames_roundtrip_and_fail_closed() {
 }
 
 #[test]
-fn durable_offers_v62_roundtrip_and_fail_closed() {
+fn durable_offers_v65_roundtrip_and_fail_closed() {
     use temen_ir::{FuncType, ValType};
-    use temen_snapshot::runtime::{
-        AnimatedProviderSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
-    };
+    use temen_snapshot::runtime::{PassiveDomainSnap, OFFER_POLICY_SINGLE};
 
     let mut child = minimal_child_artifact();
     child.handles.push(DurableHandleSnap {
@@ -683,12 +681,11 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         artifact: Some(Box::new(child)),
         module_ir: None,
     });
-    art.animated_providers.push(AnimatedProviderSnap {
-        export_idx: 1,
+    // Cut domains: 0 = root, 1 = detached child, 2 = passive_domains[0].
+    art.passive_domains.push(PassiveDomainSnap {
         policy: OFFER_POLICY_SINGLE,
-        poisoned: false,
         artifact: Box::new(minimal_child_artifact()),
-        module_ir: Some(b"anim-ir".to_vec()),
+        module_ir: Some(b"passive-ir".to_vec()),
     });
     art.handles = vec![
         DurableHandleSnap {
@@ -733,17 +730,17 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         },
         DurableHandleSnap {
             handle: 13,
-            name: Some("anim".into()),
-            kind: DurableHandleKind::AnimatedOffer {
-                provider_idx: 0,
+            name: Some("passive_svc".into()),
+            kind: DurableHandleKind::LiveOffer {
+                target_domain_idx: 2,
                 export_idx: 1,
-                policy: OFFER_POLICY_SINGLE,
+                inline_self: false,
             },
         },
     ];
 
     let bytes = encode_runtime_artifact(&art);
-    let dec = decode_runtime_artifact(&bytes).expect("decode v62 durable offers");
+    let dec = decode_runtime_artifact(&bytes).expect("decode v65 durable offers");
     assert_eq!(dec, art);
     assert_eq!(encode_runtime_artifact(&dec), bytes);
 
@@ -761,10 +758,10 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 2. LiveOffer target_domain_idx OOB must fail closed (cut has 2 domains: 0 and 1).
+    // 2. LiveOffer target_domain_idx OOB must fail closed (cut has 3 domains: 0, 1, 2).
     let mut oob_dom = art.clone();
     oob_dom.handles[1].kind = DurableHandleKind::LiveOffer {
-        target_domain_idx: 2,
+        target_domain_idx: 3,
         export_idx: 0,
         inline_self: false,
     };
@@ -773,7 +770,7 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 3. Cross-domain inline_self LiveOffer must fail closed.
+    // 3. Cross-domain inline_self LiveOffer must fail closed (both active and passive targets).
     let mut bad_inline = art.clone();
     bad_inline.handles[2].kind = DurableHandleKind::LiveOffer {
         target_domain_idx: 1,
@@ -784,42 +781,47 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
         decode_runtime_artifact(&encode_runtime_artifact(&bad_inline)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
-
-    // 4. AnimatedOffer provider_idx OOB must fail closed.
-    let mut oob_prov = art.clone();
-    oob_prov.handles[3].kind = DurableHandleKind::AnimatedOffer {
-        provider_idx: 1,
+    let mut bad_inline_passive = art.clone();
+    bad_inline_passive.handles[3].kind = DurableHandleKind::LiveOffer {
+        target_domain_idx: 2,
         export_idx: 1,
-        policy: OFFER_POLICY_SINGLE,
+        inline_self: true,
     };
     assert!(matches!(
-        decode_runtime_artifact(&encode_runtime_artifact(&oob_prov)),
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_inline_passive)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 5. AnimatedOffer policy mismatch against AnimatedProviderSnap must fail closed.
-    let mut bad_pol = art.clone();
-    bad_pol.handles[3].kind = DurableHandleKind::AnimatedOffer {
-        provider_idx: 0,
-        export_idx: 1,
-        policy: OFFER_POLICY_THREADED,
-    };
+    // 4. Nested passive->passive LiveOffer inside a passive domain must fail closed.
+    let mut nested_passive = art.clone();
+    nested_passive.passive_domains[0]
+        .artifact
+        .handles
+        .push(DurableHandleSnap {
+            handle: 1,
+            name: Some("nested".into()),
+            kind: DurableHandleKind::LiveOffer {
+                target_domain_idx: 2,
+                export_idx: 0,
+                inline_self: false,
+            },
+        });
     assert!(matches!(
-        decode_runtime_artifact(&encode_runtime_artifact(&bad_pol)),
+        decode_runtime_artifact(&encode_runtime_artifact(&nested_passive)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 6. Invalid policy byte (> OFFER_POLICY_THREADED) must fail closed.
+    // 5. Invalid policy byte (> OFFER_POLICY_THREADED) must fail closed.
     let mut bad_pol_byte = art.clone();
-    bad_pol_byte.animated_providers[0].policy = 9;
+    bad_pol_byte.passive_domains[0].policy = 9;
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&bad_pol_byte)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 7. Non-idle AnimatedProviderSnap (with live thread) must fail closed.
+    // 6. Non-idle PassiveDomainSnap (with live thread) must fail closed.
     let mut non_idle = art;
-    non_idle.animated_providers[0]
+    non_idle.passive_domains[0]
         .artifact
         .threads
         .push(ThreadSnap {
@@ -837,9 +839,9 @@ fn durable_offers_v62_roundtrip_and_fail_closed() {
 }
 
 #[test]
-fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed() {
+fn v65_inflight_rpcs_svc_notify_and_pending_passive_roundtrip_and_fail_closed() {
     use temen_snapshot::runtime::{
-        AnimatedProviderSnap, PendingAnimatedCallSnap, PendingLiveCallSnap, PendingSvcReqSnap,
+        PassiveDomainSnap, PendingLiveCallSnap, PendingPassiveCallSnap, PendingSvcReqSnap,
         SvcNotifySnap, OFFER_POLICY_SINGLE,
     };
 
@@ -873,10 +875,8 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
         bytes: vec![0u8; PAGE],
         sealed_write: true,
     });
-    art.animated_providers.push(AnimatedProviderSnap {
-        export_idx: 0,
+    art.passive_domains.push(PassiveDomainSnap {
         policy: OFFER_POLICY_SINGLE,
-        poisoned: false,
         artifact: Box::new(minimal_child_artifact()),
         module_ir: None,
     });
@@ -884,7 +884,7 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
     // Root (domain 0) has Root + Thread(1) + Thread(2):
     // - Root awaits child (domain 1) active ServeHandler(10).
     // - Thread(1) awaits child (domain 1) queued PendingSvcReq(11).
-    // - Thread(2) is parked inside AnimatedProvider(0).
+    // - Thread(2) is parked inside PassiveDomain(domain 2).
     art.threads.push(ThreadSnap {
         ctx_id: 1,
         entry_func: 1,
@@ -920,9 +920,9 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
             settled_reply: None,
         },
     ];
-    art.pending_animated = vec![PendingAnimatedCallSnap {
+    art.pending_passive = vec![PendingPassiveCallSnap {
         caller_ctx_kind: ContextFramesKind::Thread(2),
-        provider_idx: 0,
+        target_domain_idx: 2,
         frames: make_ctx_frames(ContextFramesKind::Root),
     }];
 
@@ -963,7 +963,7 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
     });
 
     let bytes = encode_runtime_artifact(&art);
-    let dec = decode_runtime_artifact(&bytes).expect("decode v63 in-flight offers");
+    let dec = decode_runtime_artifact(&bytes).expect("decode v65 in-flight offers");
     assert_eq!(dec, art);
     assert_eq!(encode_runtime_artifact(&dec), bytes);
 
@@ -1004,9 +1004,9 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 5. Context simultaneously parked in pending_calls and pending_animated.
+    // 5. Context simultaneously parked in pending_calls and pending_passive.
     let mut double_park = art.clone();
-    double_park.pending_animated[0].caller_ctx_kind = ContextFramesKind::Root;
+    double_park.pending_passive[0].caller_ctx_kind = ContextFramesKind::Root;
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&double_park)),
         Err(RuntimeSnapshotError::Malformed(_))
@@ -1043,9 +1043,17 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 
-    // 7. pending_animated provider_idx OOB.
+    // 7. pending_passive targeting an active domain (< active_domain_count) must fail closed.
+    let mut active_target_pa = art.clone();
+    active_target_pa.pending_passive[0].target_domain_idx = 1;
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&active_target_pa)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // 8. pending_passive target_domain_idx OOB (>= total_domain_count) must fail closed.
     let mut oob_pa = art;
-    oob_pa.pending_animated[0].provider_idx = 3;
+    oob_pa.pending_passive[0].target_domain_idx = 3;
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&oob_pa)),
         Err(RuntimeSnapshotError::Malformed(_))

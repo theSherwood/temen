@@ -259,7 +259,7 @@ impl ProbeBox {
     ) -> i32 {
         self.push_grant(
             name,
-            GrantKind::AnimatedOffer {
+            GrantKind::PassiveOffer {
                 engine,
                 export_idx,
                 policy: None,

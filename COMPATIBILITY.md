@@ -99,7 +99,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 - *Nesting* 🔶 — only a forkable HostIface (carrying a fork factory) crosses into a child
 
 **`Offer`**
-- *Freeze/Thaw* 🔶 — durable for cut-internal exclusive AnimatedOffer (including mid-call parked callees, #3374) and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373)
+- *Freeze/Thaw* 🔶 — durable for cut-internal exclusive passive LiveOffer (including mid-call parked callees, #3374/#3375) and named cut-external PureOffer/passive LiveOffer re-supplied on thaw (#3373)
 
 **`LiveImpl`**
 - *Freeze/Thaw* 🔶 — durable for cut-internal LiveOffer (including mid-call RPCs, FIFO ServeQueue requests, and cut-internal svc_notify, #3374) and named cut-external LiveOffer re-supplied on thaw (#3373)

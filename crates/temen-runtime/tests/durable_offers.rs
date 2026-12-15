@@ -1349,7 +1349,7 @@ block 1 (va: i64, vt: i64) {
             initial_grants: vec![
                 InitialGrant {
                     name: "counter".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: peng,
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),
@@ -1369,27 +1369,27 @@ block 1 (va: i64, vt: i64) {
         let out = run(ceng, 0, &[], cfg);
         let snap = out.snapshot.unwrap_or_else(|| {
             panic!(
-                "{label}: expected AnimatedOffer freeze snapshot, exit={:?}",
+                "{label}: expected PassiveOffer freeze snapshot, exit={:?}",
                 out.exit
             )
         });
 
-        let art = decode_runtime_artifact(&snap).expect("decode animated snap");
+        let art = decode_runtime_artifact(&snap).expect("decode passive snap");
         assert_eq!(
-            art.animated_providers.len(),
+            art.passive_domains.len(),
             1,
-            "{label}: exclusive AnimatedOffer must be captured in TAG_ANIMATED_PROVIDERS"
+            "{label}: exclusive passive LiveOffer must be captured in TAG_PASSIVE_DOMAINS"
         );
         assert!(
             art.handles.iter().any(|h| matches!(
                 h.kind,
-                DurableHandleKind::AnimatedOffer {
-                    provider_idx: 0,
+                DurableHandleKind::LiveOffer {
+                    target_domain_idx: 1,
                     export_idx: 0,
-                    ..
+                    inline_self: false,
                 }
             )),
-            "{label}: expected AnimatedOffer handle, got {:?}",
+            "{label}: expected unified LiveOffer handle targeting passive domain 1, got {:?}",
             art.handles
         );
 
@@ -1446,7 +1446,7 @@ block 0 (d: i64) {
             module_digest: Some(s_digest),
             initial_grants: vec![InitialGrant {
                 name: "counter".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_bytecode(&provider_mod).unwrap(),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Single),
@@ -1461,8 +1461,14 @@ block 0 (d: i64) {
         sess.call_func(0, &[10]).exit,
         ContextExit::Returned(vec![10])
     );
-    let idle_snap = sess.freeze_idle().expect("freeze_idle with AnimatedOffer");
+    let idle_snap = sess.freeze_idle().expect("freeze_idle with PassiveOffer");
     let idle_art = decode_runtime_artifact(&idle_snap).expect("decode idle_snap");
+    assert_eq!(
+        idle_art.passive_domains.len(),
+        1,
+        "idle_art.handles={:?}",
+        idle_art.handles
+    );
     let mut sess2 = DomainSession::from_artifact(
         compile_bytecode(&session_mod).unwrap(),
         &idle_art,
@@ -1471,10 +1477,29 @@ block 0 (d: i64) {
             ..RunConfig::default()
         },
     )
-    .expect("from_artifact with AnimatedOffer");
+    .expect("from_artifact with PassiveOffer");
     assert_eq!(
         sess2.call_func(0, &[5]).exit,
         ContextExit::Returned(vec![15])
+    );
+    // Double-freeze: restored passive domain must remain cut-internal exclusive (`#3375`).
+    let idle_snap2 = sess2
+        .freeze_idle()
+        .expect("double freeze_idle with PassiveOffer");
+    let idle_art2 = decode_runtime_artifact(&idle_snap2).expect("decode idle_snap2");
+    assert_eq!(idle_art2.passive_domains.len(), 1);
+    let mut sess3 = DomainSession::from_artifact(
+        compile_bytecode(&session_mod).unwrap(),
+        &idle_art2,
+        RunConfig {
+            module_digest: Some(s_digest),
+            ..RunConfig::default()
+        },
+    )
+    .expect("second from_artifact with PassiveOffer");
+    assert_eq!(
+        sess3.call_func(0, &[7]).exit,
+        ContextExit::Returned(vec![22])
     );
 }
 
@@ -1619,7 +1644,7 @@ block 0 (a: i64, b: i64) {
             module_digest: Some(digest),
             initial_grants: vec![InitialGrant {
                 name: "svc".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_bytecode(&provider_mod).unwrap(),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Single),
@@ -2671,7 +2696,7 @@ block 1 (r: i64) {
             initial_grants: vec![
                 InitialGrant {
                     name: "anim".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: compile_bytecode(&provider_mod).unwrap(),
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),
@@ -2691,16 +2716,20 @@ block 1 (r: i64) {
         let out = run(compile_for(&caller_mod, freeze_jit), 0, &[], cfg);
         let snap = out.snapshot.unwrap_or_else(|| {
             panic!(
-                "{label}: mid-call AnimatedOffer freeze failed, exit={:?}",
+                "{label}: mid-call PassiveOffer freeze failed, exit={:?}",
                 out.exit
             )
         });
-        let art = decode_runtime_artifact(&snap).expect("decode v63 pending_animated snapshot");
-        assert_eq!(art.animated_providers.len(), 1);
+        let art = decode_runtime_artifact(&snap).expect("decode v65 pending_passive snapshot");
+        assert_eq!(art.passive_domains.len(), 1);
         assert_eq!(
-            art.pending_animated.len(),
+            art.pending_passive.len(),
             1,
-            "{label}: must capture 1 PendingAnimatedCallSnap"
+            "{label}: must capture 1 PendingPassiveCallSnap"
+        );
+        assert_eq!(
+            art.pending_passive[0].target_domain_idx, 1,
+            "{label}: pending_passive must target unified passive domain idx 1"
         );
 
         let thaw_eng = compile_for(&caller_mod, thaw_jit);
@@ -2724,14 +2753,14 @@ block 1 (r: i64) {
         assert_eq!(
             out2.exit,
             ContextExit::Returned(vec![1421]),
-            "{label}: mid-call AnimatedOffer must resume and return 142 with call_count == 1 (1421)"
+            "{label}: mid-call PassiveOffer must resume and return 142 with call_count == 1 (1421)"
         );
     }
 }
 
 // -------------------------------------------------------------------------------------------------
-// 10. #3374 PR B — Hostile v63 snapshot thaw fail-closed checks (dangling call_id, OOB
-//     caller_domain_idx, duplicate call_id, sealed svc_notify, tampered pending_animated frame).
+// 10. #3374 PR B — Hostile v65 snapshot thaw fail-closed checks (dangling call_id, OOB
+//     caller_domain_idx, duplicate call_id, sealed svc_notify, tampered pending_passive frame).
 // -------------------------------------------------------------------------------------------------
 
 #[test]
@@ -2823,7 +2852,7 @@ block 0 (delta: i64, unused: i64) {
         initial_grants: vec![
             InitialGrant {
                 name: "anim".into(),
-                kind: GrantKind::AnimatedOffer {
+                kind: GrantKind::PassiveOffer {
                     engine: compile_bytecode(&provider_mod).unwrap(),
                     export_idx: 0,
                     policy: Some(OfferPolicy::Single),
@@ -2842,13 +2871,13 @@ block 0 (delta: i64, unused: i64) {
     };
     let snap = run(compile_bytecode(&caller_mod).unwrap(), 0, &[], cfg)
         .snapshot
-        .expect("capture pending_animated seed");
+        .expect("capture pending_passive seed");
     let base_art = decode_runtime_artifact(&snap).expect("decode seed");
-    assert_eq!(base_art.pending_animated.len(), 1);
+    assert_eq!(base_art.pending_passive.len(), 1);
 
-    // Tamper `pending_animated[0].frames.frames[0].block` out of bounds -> thaw MUST fail closed!
+    // Tamper `pending_passive[0].frames.frames[0].block` out of bounds -> thaw MUST fail closed!
     let mut bad_pa_frame = base_art;
-    bad_pa_frame.pending_animated[0].frames.frames[0].block = 999;
+    bad_pa_frame.pending_passive[0].frames.frames[0].block = 999;
     let bad_bytes = encode_runtime_artifact(&bad_pa_frame);
     let mut trouter = CapRouter::new();
     trouter.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
@@ -2872,7 +2901,7 @@ block 0 (delta: i64, unused: i64) {
     );
     assert!(
         matches!(res, Err(RuntimeSnapshotError::Malformed(_))),
-        "tampered pending_animated callee block must fail closed on thaw"
+        "tampered pending_passive callee block must fail closed on thaw"
     );
 }
 
@@ -3160,7 +3189,7 @@ block 0 () {
             initial_grants: vec![
                 InitialGrant {
                     name: "svc".into(),
-                    kind: GrantKind::AnimatedOffer {
+                    kind: GrantKind::PassiveOffer {
                         engine: compile_bytecode(&trap_provider).unwrap(),
                         export_idx: 0,
                         policy: Some(OfferPolicy::Single),
@@ -3180,11 +3209,11 @@ block 0 () {
     );
     let asnap = aout1
         .snapshot
-        .expect("freeze holding poisoned AnimatedOffer must succeed");
-    let aart = decode_runtime_artifact(&asnap).expect("decode poisoned animated snap");
+        .expect("freeze holding poisoned PassiveOffer must succeed");
+    let aart = decode_runtime_artifact(&asnap).expect("decode poisoned passive snap");
     assert!(
-        aart.animated_providers.is_empty(),
-        "poisoned AnimatedOffer must serialize as RevokedOffer without dead provider state"
+        aart.passive_domains.is_empty(),
+        "poisoned passive LiveOffer must serialize as RevokedOffer without dead passive domain state"
     );
     let mut ar2 = CapRouter::new();
     ar2.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));

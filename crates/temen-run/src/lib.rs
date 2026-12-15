@@ -1714,7 +1714,7 @@ impl HostCap {
             type_id: 0,
             op,
             unbound: false,
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::AnimatedOffer {
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::PassiveOffer {
                 provider: prov_arc,
                 export_idx,
                 op,
@@ -2050,7 +2050,7 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
             cap.runtime_grant,
             Some(
                 runtime_bridge::RuntimeGrant::PureOffer { .. }
-                    | runtime_bridge::RuntimeGrant::AnimatedOffer { .. }
+                    | runtime_bridge::RuntimeGrant::PassiveOffer { .. }
             )
         ) || cap.iface_shape().is_some()
     };
@@ -2088,7 +2088,7 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
                 export_idx,
                 op,
             })
-            | Some(runtime_bridge::RuntimeGrant::AnimatedOffer {
+            | Some(runtime_bridge::RuntimeGrant::PassiveOffer {
                 provider,
                 export_idx,
                 op,

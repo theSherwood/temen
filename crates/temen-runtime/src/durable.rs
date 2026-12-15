@@ -16,9 +16,9 @@ use temen_kernel::{
     BudgetId, BudgetSnapshot, BudgetTree, DomainId, GuestMem, Limits, SharedBacking, SvcReply,
 };
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, AnimatedProviderSnap, BudgetNodeSnap,
-    ContextFramesKind, ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap,
-    FiberSnap, PageSnap, PendingAnimatedCallSnap, PendingLiveCallSnap, PendingSvcReqSnap,
+    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, ContextFramesKind,
+    ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap,
+    PageSnap, PassiveDomainSnap, PendingLiveCallSnap, PendingPassiveCallSnap, PendingSvcReqSnap,
     RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, SettledSvcReplySnap,
     SvcNotifySnap, ThreadSnap, TwinSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
 };
@@ -26,7 +26,7 @@ use temen_snapshot::PAGE;
 
 use crate::driver::{run_thawed_entry, DomainWorld, InlineParkKind, RunOutput};
 use crate::page_image::PageImage;
-use crate::powerbox::{AnimatedProvider, CapKind, LiveOffer, OfferPolicy, PendingLiveCall};
+use crate::powerbox::{CapKind, LiveOffer, OfferPolicy, PendingLiveCall};
 use crate::region::RuntimeSharedRegion;
 use crate::{Engine, RunConfig};
 
@@ -50,7 +50,7 @@ pub(crate) fn offer_policy_from_u8(b: u8) -> Result<OfferPolicy, RuntimeSnapshot
     match b {
         OFFER_POLICY_SINGLE => Ok(OfferPolicy::Single),
         OFFER_POLICY_THREADED => Ok(OfferPolicy::Threaded),
-        _ => Err(RuntimeSnapshotError::Malformed("bad animated offer policy")),
+        _ => Err(RuntimeSnapshotError::Malformed("bad passive offer policy")),
     }
 }
 
@@ -65,14 +65,15 @@ pub(crate) fn world_key(w: &DomainWorld) -> WorldKey {
 }
 
 /// Deterministic cut-wide index map produced by [`validate_durable_cut_with_internal_powerboxes`]
-/// and consumed by [`capture_domain_artifact`] (`#3373`).
+/// and consumed by [`capture_domain_artifact`] (`#3373`, `#3375`).
 pub(crate) struct CutPlan {
-    /// Deterministic DFS pre-order domain index within `Cut` (root = `0`).
+    /// Deterministic cut-wide domain index map:
+    /// - `0..active_count`: root + live detached children + fork twins in DFS pre-order;
+    /// - `active_count..`: exclusive cut-internal passive domains in first-encounter order.
     pub domain_indices: HashMap<WorldKey, u32>,
-    /// Exclusive cut-internal `AnimatedProvider`s in deterministic first-encounter order.
-    pub animated_providers: Vec<Arc<AnimatedProvider>>,
-    /// Map from `Arc::as_ptr(&ap) as usize` to index in `animated_providers`.
-    pub animated_indices: HashMap<usize, u32>,
+    /// Exclusive cut-internal passive domains `(world, policy)` in deterministic first-encounter
+    /// order, matching `RuntimeArtifact::passive_domains`.
+    pub passive_domains: Vec<(Arc<DomainWorld>, OfferPolicy)>,
 }
 
 /// Canonical 32-byte digest of a verified [`Module`], bound into durable snapshot artifacts so
@@ -195,14 +196,14 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
 
 /// Like [`validate_durable_cut`], additionally crediting read-only internal [`Powerbox`] copies
 /// (such as [`crate::debug::RuntimeDebugSession`]'s internal checkpoint ladder) that hold cloned
-/// `Arc` references to cut-local `SharedRegion`/`PipeEnd`/`AnimatedProvider` handles without
+/// `Arc` references to cut-local `SharedRegion`/`PipeEnd`/`LiveOffer` handles without
 /// exposing them outside the session, and returning the deterministic [`CutPlan`].
 pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     world: &DomainWorld,
     extra_pbs: &[&crate::powerbox::Powerbox],
 ) -> Result<CutPlan, RuntimeSnapshotError> {
-    // Pass 1: enumerate the exact DFS pre-order of live domains in `Cut` (root = 0), matching
-    // `DomainWorld::capture_world_artifact_with_frames` 1-to-1.
+    // Pass 1: enumerate the exact DFS pre-order of live active domains in `Cut` (root = 0),
+    // matching `DomainWorld::capture_world_artifact_with_frames` 1-to-1.
     let mut domain_indices: HashMap<WorldKey, u32> = HashMap::new();
     let mut child_worlds: Vec<Arc<DomainWorld>> = Vec::new();
     let mut visited: HashSet<WorldKey> = HashSet::new();
@@ -228,26 +229,39 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
 
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
     let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
-    // Keyed by `Arc::as_ptr(ap) as usize`: `(ap, cut_ref_count, all_handles_named)`.
-    let mut animated_refs: HashMap<usize, (Arc<AnimatedProvider>, usize, bool)> = HashMap::new();
-    let mut animated_order: Vec<usize> = Vec::new();
+    // Passive domains referenced by cut `LiveOffer` handles or `PendingPassiveCall`s:
+    // keyed by `WorldKey` -> `(world, policy, cut_world_refs, all_handles_named)`.
+    let mut passive_worlds: HashMap<WorldKey, (Arc<DomainWorld>, OfferPolicy, usize, bool)> =
+        HashMap::new();
+    let mut passive_order: Vec<WorldKey> = Vec::new();
+    // Unique `Arc<LiveOffer>` instances targeting passive domains:
+    // keyed by `Arc::as_ptr(lo) as usize` -> `(lo, target_wk, cut_lo_refs)`.
+    // Each unique `LiveOffer` owns exactly one `Arc<DomainWorld>` on its target; crediting
+    // `cut_world_refs` once per unique `LiveOffer` and checking `Arc::strong_count(lo)` per
+    // `LiveOffer` handles both cloned handles and distinct handles targeting the same passive
+    // domain accurately (`#3375`).
+    let mut passive_lo_refs: HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)> = HashMap::new();
 
     #[allow(clippy::type_complexity)]
     let inspect_world = |w: &DomainWorld,
-                         is_animated_inner: bool,
+                         is_passive_inner: bool,
                          regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
                          pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
-                         anim_refs: &mut HashMap<usize, (Arc<AnimatedProvider>, usize, bool)>,
-                         anim_order: &mut Vec<usize>|
+                         pw_map: &mut HashMap<
+        WorldKey,
+        (Arc<DomainWorld>, OfferPolicy, usize, bool),
+    >,
+                         pw_order: &mut Vec<WorldKey>,
+                         lo_map: &mut HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)>|
      -> Result<(), RuntimeSnapshotError> {
         let w_rt = Arc::as_ptr(&w.runtime) as usize;
-        // Cut-internal `self.svc_notify` doorbell (`#3374`): allowed when backed by a cut-internal,
-        // non-sealed `RegionPostNotifier` whose `SharedRegion` has no outside writers; external or
-        // opaque hooks still fail closed.
+        // Cut-internal `self.svc_notify` doorbell (`#3374`): allowed when backed by a
+        // cut-internal, non-sealed `RegionPostNotifier` whose `SharedRegion` has no outside
+        // writers; external or opaque hooks still fail closed.
         if w.serve.has_notifier() {
-            if is_animated_inner {
+            if is_passive_inner {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "live svc_notify hook inside AnimatedProvider",
+                    "live svc_notify hook inside passive domain",
                 ));
             }
             let post_guard = w.svc_notify_post.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,24 +278,24 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     "svc_notify on sealed region",
                 ));
             }
-            // `w.svc_notify_post` and `w.serve` share the single `Arc<RegionPostNotifier>` which
-            // owns one `Arc<RuntimeSharedRegion>`.
+            // `w.svc_notify_post` and `w.serve` share the single `Arc<RegionPostNotifier>`
+            // which owns one `Arc<RuntimeSharedRegion>`.
             let e = regs
                 .entry(notifier.region.region_id())
                 .or_insert_with(|| (Arc::clone(&notifier.region), 0));
             e.1 += 1;
         }
         // Check caller-side `pending_live_calls`: cut-internal `AwaitingReply` with a live
-        // `ServeQueue` `CallId` is durable (`#3374`); external targets, held-domain deferred calls,
-        // and fork-twin handoffs/reaps fail closed.
+        // `ServeQueue` `CallId` is durable (`#3374`); external targets, held-domain deferred
+        // calls, and fork-twin handoffs/reaps fail closed.
         {
             let pending = w
                 .pending_live_calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if is_animated_inner && !pending.is_empty() {
+            if is_passive_inner && !pending.is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "in-flight Offer call inside AnimatedProvider",
+                    "in-flight Offer call inside passive domain",
                 ));
             }
             for plc in pending.values() {
@@ -324,9 +338,9 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 .active_serve_reqs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if is_animated_inner && !active.is_empty() {
+            if is_passive_inner && !active.is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "in-flight Offer call inside AnimatedProvider",
+                    "in-flight Offer call inside passive domain",
                 ));
             }
             for req in active.values() {
@@ -350,9 +364,9 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     "in-flight demand-pager fault in ServeQueue",
                 ));
             }
-            if is_animated_inner && !in_flight.is_empty() {
+            if is_passive_inner && !in_flight.is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "in-flight Offer call inside AnimatedProvider",
+                    "in-flight Offer call inside passive domain",
                 ));
             }
             for (_, caller_dom, is_cross_runtime) in in_flight {
@@ -370,9 +384,9 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
             let queued = w.serve.snapshot_queued();
-            if is_animated_inner && !queued.is_empty() {
+            if is_passive_inner && !queued.is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "queued Offer call inside AnimatedProvider",
+                    "queued Offer call inside passive domain",
                 ));
             }
             for q in queued {
@@ -395,23 +409,28 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
         }
-        // Credit cut-internal `PendingAnimatedCall` `Arc<AnimatedProvider>` references so Pass 4
-        // accurately classifies exclusive providers; Pass 4b verifies every parked animated call
-        // targets an exclusive cut-internal provider (`#3374`).
+        // Credit cut-internal `PendingPassiveCall` `Arc<DomainWorld>` references so Pass 4
+        // accurately classifies exclusive passive domains; Pass 4b verifies every parked
+        // passive call targets an exclusive cut-internal passive domain (`#3374`, `#3375`).
         {
-            let pa_map = w.pending_animated.lock().unwrap_or_else(|e| e.into_inner());
-            if is_animated_inner && !pa_map.is_empty() {
+            let pa_map = w.pending_passive.lock().unwrap_or_else(|e| e.into_inner());
+            if is_passive_inner && !pa_map.is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "nested parked AnimatedOffer inside AnimatedProvider",
+                    "nested parked passive offer inside passive domain",
                 ));
             }
             for pa in pa_map.values() {
-                let ptr = Arc::as_ptr(&pa.provider) as usize;
-                let rec = anim_refs.entry(ptr).or_insert_with(|| {
-                    anim_order.push(ptr);
-                    (Arc::clone(&pa.provider), 0, true)
+                let Some(passive) = pa.target.passive.get() else {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "pending passive call targets non-passive domain",
+                    ));
+                };
+                let wk = world_key(&pa.target);
+                let rec = pw_map.entry(wk).or_insert_with(|| {
+                    pw_order.push(wk);
+                    (Arc::clone(&pa.target), passive.policy, 0, true)
                 });
-                rec.1 += 1;
+                rec.2 += 1;
             }
         }
 
@@ -440,33 +459,36 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     }
                 }
                 CapKind::LiveOffer(lo) => {
-                    if !live_offer_is_revoked(lo)
-                        && !domain_indices.contains_key(&world_key(&lo.target))
+                    if live_offer_is_revoked(lo) {
+                        // Permanently dead/trapped target returns `-EBADF` forever
+                        // (Invariant #5); serializes as `DurableHandleKind::RevokedOffer`.
+                    } else if let Some(passive) = lo.target.passive.get() {
+                        if is_passive_inner {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "nested passive LiveOffer inside passive domain",
+                            ));
+                        }
+                        let wk = world_key(&lo.target);
+                        let named = entry.label.as_deref().is_some_and(|s| !s.is_empty());
+                        let pw = pw_map.entry(wk).or_insert_with(|| {
+                            pw_order.push(wk);
+                            (Arc::clone(&lo.target), passive.policy, 0, true)
+                        });
+                        pw.3 &= named;
+                        let lo_ptr = Arc::as_ptr(lo) as usize;
+                        match lo_map.get_mut(&lo_ptr) {
+                            Some(rec) => rec.2 += 1,
+                            None => {
+                                lo_map.insert(lo_ptr, (Arc::clone(lo), wk, 1));
+                                pw.2 += 1;
+                            }
+                        }
+                    } else if !domain_indices.contains_key(&world_key(&lo.target))
                         && entry.label.as_deref().is_none_or(str::is_empty)
                     {
                         return Err(RuntimeSnapshotError::NonDurable(
                             "unnamed external Offer handle",
                         ));
-                    }
-                }
-                CapKind::AnimatedOffer(ap) => {
-                    if ap.poisoned.load(std::sync::atomic::Ordering::Acquire) {
-                        // Permanently poisoned provider returns `-EBADF` forever (Invariant #5);
-                        // serializes as `DurableHandleKind::RevokedOffer` without live state.
-                    } else {
-                        if is_animated_inner {
-                            return Err(RuntimeSnapshotError::NonDurable(
-                                "nested AnimatedOffer inside AnimatedProvider",
-                            ));
-                        }
-                        let ptr = Arc::as_ptr(ap) as usize;
-                        let named = entry.label.as_deref().is_some_and(|s| !s.is_empty());
-                        let rec = anim_refs.entry(ptr).or_insert_with(|| {
-                            anim_order.push(ptr);
-                            (Arc::clone(ap), 0, true)
-                        });
-                        rec.1 += 1;
-                        rec.2 &= named;
                     }
                 }
                 CapKind::RevokedOffer(_) => {}
@@ -514,14 +536,15 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
         Ok(())
     };
 
-    // Pass 2: inspect root + all live descendant domains in DFS pre-order.
+    // Pass 2: inspect root + all live active descendant domains in DFS pre-order.
     inspect_world(
         world,
         false,
         &mut regions,
         &mut pipes,
-        &mut animated_refs,
-        &mut animated_order,
+        &mut passive_worlds,
+        &mut passive_order,
+        &mut passive_lo_refs,
     )?;
     for ch in &child_worlds {
         inspect_world(
@@ -529,8 +552,9 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             false,
             &mut regions,
             &mut pipes,
-            &mut animated_refs,
-            &mut animated_order,
+            &mut passive_worlds,
+            &mut passive_order,
+            &mut passive_lo_refs,
         )?;
     }
 
@@ -548,10 +572,19 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                         e.1 += 1;
                     }
                 }
-                CapKind::AnimatedOffer(ap) => {
-                    let ptr = Arc::as_ptr(ap) as usize;
-                    if let Some(e) = animated_refs.get_mut(&ptr) {
-                        e.1 += 1;
+                CapKind::LiveOffer(lo)
+                    if !live_offer_is_revoked(lo) && lo.target.passive.get().is_some() =>
+                {
+                    let wk = world_key(&lo.target);
+                    if let Some(pw) = passive_worlds.get_mut(&wk) {
+                        let lo_ptr = Arc::as_ptr(lo) as usize;
+                        match passive_lo_refs.get_mut(&lo_ptr) {
+                            Some(rec) => rec.2 += 1,
+                            None => {
+                                passive_lo_refs.insert(lo_ptr, (Arc::clone(lo), wk, 1));
+                                pw.2 += 1;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -559,35 +592,50 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
         }
     }
 
-    // Pass 4: classify AnimatedProviders as exclusive (Cut-Internal) vs shared (Cut-External).
-    let mut animated_providers = Vec::new();
-    let mut animated_indices = HashMap::new();
-    for ptr in animated_order {
-        let (ap, cut_refs, all_named) = &animated_refs[&ptr];
-        // `+ 1` accounts for our own temporary `Arc` stored inside `animated_refs`.
-        if Arc::strong_count(ap) <= *cut_refs + 1 {
-            // Exclusive to `Cut` — verify its inner idle `DomainWorld` is durable & cut-closed.
-            if ap.busy.load(std::sync::atomic::Ordering::Acquire) {
+    // Pass 4: classify passive domains as exclusive (Cut-Internal, appended to `domain_indices`
+    // at `active_count..`) vs shared (Cut-External, serialized as `ExternalOffer`).
+    let mut shared_outside_lo: HashSet<WorldKey> = HashSet::new();
+    for (lo, wk, cut_lo_refs) in passive_lo_refs.values() {
+        // `+ 1` accounts for our own temporary `Arc` stored inside `passive_lo_refs`.
+        if Arc::strong_count(lo) > *cut_lo_refs + 1 {
+            shared_outside_lo.insert(*wk);
+        }
+    }
+
+    let mut passive_domains = Vec::new();
+    let mut exclusive_passive_keys: HashSet<WorldKey> = HashSet::new();
+    for wk in passive_order {
+        let (pw_world, policy, cut_world_refs, all_named) = &passive_worlds[&wk];
+        // `+ 1` accounts for our own temporary `Arc` stored inside `passive_worlds`.
+        let is_exclusive =
+            !shared_outside_lo.contains(&wk) && Arc::strong_count(pw_world) <= *cut_world_refs + 1;
+        if is_exclusive {
+            // Exclusive to `Cut` — verify its inner idle passive `DomainWorld` is durable & closed.
+            if pw_world
+                .passive
+                .get()
+                .is_some_and(|p| p.busy.load(std::sync::atomic::Ordering::Acquire))
+            {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "in-flight AnimatedOffer call",
+                    "in-flight passive LiveOffer call",
                 ));
             }
-            if !ap.world.ordered_live_cut_children().is_empty() {
+            if !pw_world.ordered_live_cut_children().is_empty() {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "AnimatedProvider owns live child domains",
+                    "passive domain owns live child domains",
                 ));
             }
             inspect_world(
-                &ap.world,
+                pw_world,
                 true,
                 &mut regions,
                 &mut pipes,
                 &mut HashMap::new(),
                 &mut Vec::new(),
+                &mut HashMap::new(),
             )?;
-            let idx = animated_providers.len() as u32;
-            animated_providers.push(Arc::clone(ap));
-            animated_indices.insert(ptr, idx);
+            exclusive_passive_keys.insert(wk);
+            passive_domains.push((Arc::clone(pw_world), *policy));
         } else if !*all_named {
             // Shared outside `Cut` -> serialized as `ExternalOffer`, which requires a grant name.
             return Err(RuntimeSnapshotError::NonDurable(
@@ -595,16 +643,19 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
             ));
         }
     }
+    for (pw_world, _) in &passive_domains {
+        let idx = domain_indices.len() as u32;
+        domain_indices.insert(world_key(pw_world), idx);
+    }
 
-    // Pass 4b: verify every parked `PendingAnimatedCall` in `Cut` targets an exclusive
-    // cut-internal `AnimatedProvider` (externally shared providers fail closed, `#3374`).
+    // Pass 4b: verify every parked `PendingPassiveCall` in `Cut` targets an exclusive
+    // cut-internal passive domain (externally shared passive domains fail closed, `#3374`).
     for w in std::iter::once(world).chain(child_worlds.iter().map(Arc::as_ref)) {
-        let pa_map = w.pending_animated.lock().unwrap_or_else(|e| e.into_inner());
+        let pa_map = w.pending_passive.lock().unwrap_or_else(|e| e.into_inner());
         for pa in pa_map.values() {
-            let ptr = Arc::as_ptr(&pa.provider) as usize;
-            if !animated_indices.contains_key(&ptr) {
+            if !exclusive_passive_keys.contains(&world_key(&pa.target)) {
                 return Err(RuntimeSnapshotError::NonDurable(
-                    "in-flight external AnimatedOffer call",
+                    "in-flight external passive Offer call",
                 ));
             }
         }
@@ -629,8 +680,7 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
     }
     Ok(CutPlan {
         domain_indices,
-        animated_providers,
-        animated_indices,
+        passive_domains,
     })
 }
 
@@ -827,26 +877,6 @@ pub(crate) fn capture_domain_artifact(
                         }
                     }
                 }
-                CapKind::AnimatedOffer(ap) => {
-                    if ap.poisoned.load(std::sync::atomic::Ordering::Acquire) {
-                        DurableHandleKind::RevokedOffer {
-                            ops: ap.ops.clone(),
-                        }
-                    } else {
-                        let ptr = Arc::as_ptr(ap) as usize;
-                        if let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) {
-                            DurableHandleKind::AnimatedOffer {
-                                provider_idx,
-                                export_idx: ap.export_idx,
-                                policy: offer_policy_to_u8(ap.policy),
-                            }
-                        } else {
-                            DurableHandleKind::ExternalOffer {
-                                ops: ap.ops.clone(),
-                            }
-                        }
-                    }
-                }
                 CapKind::RevokedOffer(ops) => DurableHandleKind::RevokedOffer { ops: ops.to_vec() },
                 _ => continue,
             };
@@ -899,11 +929,11 @@ pub(crate) fn capture_domain_artifact(
         .module_digest
         .or_else(|| world.image().engine.source_module().map(module_digest))
         .unwrap_or([0u8; 32]);
-    let animated_providers = if is_root && !cut_plan.animated_providers.is_empty() {
-        let mut snaps = Vec::with_capacity(cut_plan.animated_providers.len());
-        for ap in &cut_plan.animated_providers {
-            let ap_art = capture_domain_artifact(
-                &ap.world,
+    let passive_domains = if is_root && !cut_plan.passive_domains.is_empty() {
+        let mut snaps = Vec::with_capacity(cut_plan.passive_domains.len());
+        for (pw_world, policy) in &cut_plan.passive_domains {
+            let pd_art = capture_domain_artifact(
+                pw_world,
                 0,
                 Vec::new(),
                 Vec::new(),
@@ -916,16 +946,14 @@ pub(crate) fn capture_domain_artifact(
                 cut_plan,
                 false,
             );
-            let module_ir = if ap_art.module_digest != root_digest {
-                ap.world.image().engine.source_module().map(encode_module)
+            let module_ir = if pd_art.module_digest != root_digest {
+                pw_world.image().engine.source_module().map(encode_module)
             } else {
                 None
             };
-            snaps.push(AnimatedProviderSnap {
-                export_idx: ap.export_idx,
-                policy: offer_policy_to_u8(ap.policy),
-                poisoned: ap.poisoned.load(std::sync::atomic::Ordering::Acquire),
-                artifact: Box::new(ap_art),
+            snaps.push(PassiveDomainSnap {
+                policy: offer_policy_to_u8(*policy),
+                artifact: Box::new(pd_art),
                 module_ir,
             });
         }
@@ -935,7 +963,7 @@ pub(crate) fn capture_domain_artifact(
     };
 
     // Capture cut-internal `self.svc_notify` doorbell, unread queued `ServeQueue` requests,
-    // caller-side `PendingLiveCall` links, and parked `PendingAnimatedCall` frames (`#3374`).
+    // caller-side `PendingLiveCall` links, and parked `PendingPassiveCall` frames (`#3374`, `#3375`).
     let svc_notify = world
         .svc_notify_post
         .lock()
@@ -1008,9 +1036,9 @@ pub(crate) fn capture_domain_artifact(
     };
     pending_calls.sort_by_key(|pc| pc.ctx_kind);
 
-    let mut pending_animated: Vec<PendingAnimatedCallSnap> = {
+    let mut pending_passive: Vec<PendingPassiveCallSnap> = {
         let pa_map = world
-            .pending_animated
+            .pending_passive
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(pa_map.len());
@@ -1018,20 +1046,20 @@ pub(crate) fn capture_domain_artifact(
             let Some(caller_ctx_kind) = world.ctx_to_frames_kind(ctx) else {
                 continue;
             };
-            let ptr = Arc::as_ptr(&pa.provider) as usize;
-            let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) else {
+            let Some(&target_domain_idx) = cut_plan.domain_indices.get(&world_key(&pa.target))
+            else {
                 continue;
             };
             let mut exec_clone = pa.exec.clone();
             if matches!(pa.park_kind, InlineParkKind::Futex) {
                 exec_clone.rewind_for_reexec();
             }
-            let img = pa.provider.world.image();
+            let img = pa.target.image();
             if let Some(code) = img.thaw_bytecode_code() {
                 if let Ok(frames) = exec_clone.capture_frames(code, ContextFramesKind::Root) {
-                    out.push(PendingAnimatedCallSnap {
+                    out.push(PendingPassiveCallSnap {
                         caller_ctx_kind,
-                        provider_idx,
+                        target_domain_idx,
                         frames,
                     });
                 }
@@ -1039,10 +1067,10 @@ pub(crate) fn capture_domain_artifact(
         }
         out
     };
-    pending_animated.sort_by_key(|pa| pa.caller_ctx_kind);
+    pending_passive.sort_by_key(|pa| pa.caller_ctx_kind);
 
-    // Clone `cut_regions` AFTER capturing `animated_providers` so any regions referenced by
-    // exclusive animated providers are included in the root `TAG_REGIONS` table!
+    // Clone `cut_regions` AFTER capturing `passive_domains` so any regions referenced by
+    // exclusive passive domains are included in the root `TAG_REGIONS` table!
     let regions = if is_root {
         cut_regions.clone()
     } else {
@@ -1069,11 +1097,11 @@ pub(crate) fn capture_domain_artifact(
         host_caps,
         context_frames,
         delta_base: None,
-        animated_providers,
+        passive_domains,
         svc_notify,
         pending_svc_reqs,
         pending_calls,
-        pending_animated,
+        pending_passive,
     }
 }
 
@@ -1194,9 +1222,9 @@ pub(crate) fn account_snapshot_cut(
                 acc,
             )?;
         }
-        for ap in &art.animated_providers {
+        for pd in &art.passive_domains {
             walk(
-                &ap.artifact,
+                &pd.artifact,
                 depth + 1,
                 root_declared_bytes,
                 false,

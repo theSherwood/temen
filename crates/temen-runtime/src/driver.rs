@@ -18,8 +18,8 @@ use crate::jit::{DomainJitState, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
-    materialize_grant, CapEntry, CapKind, CoopSpawn, DispatchOutcome, PendingAnimatedCall,
-    PendingLiveCall, Powerbox, Runtime, SlowDispatchOutcome, WaitCheck,
+    materialize_grant, CapEntry, CapKind, CoopSpawn, DispatchOutcome, PassiveServeState,
+    PendingLiveCall, PendingPassiveCall, Powerbox, Runtime, SlowDispatchOutcome, WaitCheck,
 };
 use crate::{CapHandler, CapResult, Engine, RunConfig, RunMode};
 use temen_bytecode::{
@@ -836,7 +836,9 @@ pub struct DomainWorld {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) has_kernel_fn_table: AtomicBool,
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
-    pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
+    pub(crate) pending_passive: Mutex<HashMap<ContextId, PendingPassiveCall>>,
+    /// Present for caller-driven passive library domains (`GrantKind::PassiveOffer`, `#3375`).
+    pub(crate) passive: std::sync::OnceLock<PassiveServeState>,
     join_waitable: Mutex<Option<WaitableId>>,
     /// #1936 — optional child end post (`grant name == "end"`), held outside the child's powerbox
     /// and signalled once when the child domain finishes.
@@ -1846,7 +1848,8 @@ impl DomainWorld {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             has_kernel_fn_table: AtomicBool::new(has_kernel_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
-            pending_animated: Mutex::new(HashMap::new()),
+            pending_passive: Mutex::new(HashMap::new()),
+            passive: std::sync::OnceLock::new(),
             join_waitable: Mutex::new(None),
             end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
@@ -1976,7 +1979,8 @@ impl DomainWorld {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             has_kernel_fn_table: AtomicBool::new(has_kernel_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
-            pending_animated: Mutex::new(HashMap::new()),
+            pending_passive: Mutex::new(HashMap::new()),
+            passive: std::sync::OnceLock::new(),
             join_waitable: Mutex::new(None),
             end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
@@ -2028,6 +2032,14 @@ impl DomainWorld {
         });
         world.runtime.register_world(&world);
         world
+    }
+
+    /// Mark this newly constructed domain as a caller-driven passive library domain (`#3375`).
+    pub(crate) fn set_passive(&self, policy: crate::powerbox::OfferPolicy) {
+        let _ = self.passive.set(PassiveServeState {
+            policy,
+            busy: Arc::new(AtomicBool::new(false)),
+        });
     }
 
     #[inline]
@@ -3208,9 +3220,9 @@ impl DomainWorld {
             .unwrap_or(root_tls);
         let mut cut_regions = Vec::new();
         let mut region_id_to_idx = std::collections::BTreeMap::new();
-        for ap in &cut_plan.animated_providers {
+        for (pw_world, _) in &cut_plan.passive_domains {
             crate::durable::collect_world_regions(
-                &ap.world,
+                pw_world,
                 &mut cut_regions,
                 &mut region_id_to_idx,
             );
@@ -10314,7 +10326,7 @@ pub(crate) fn resume_inline_bytecode(
                     target_world.runtime.register_wait_check(
                         key,
                         WaitCheck::FutexEq {
-                            world: Arc::clone(target_world),
+                            world: Arc::downgrade(target_world),
                             addr,
                             expected,
                             width64,
@@ -11278,7 +11290,7 @@ struct PendingClifThread {
 
 struct DeferredLiveOffer {
     owner_world: Arc<DomainWorld>,
-    owner_cut_idx: Option<usize>,
+    owner_cut_idx: usize,
     handle: i32,
     name: Option<String>,
     target_domain_idx: u32,
@@ -11312,9 +11324,8 @@ struct ThawCutContext {
     /// used to re-bind `DurableHandleKind::ExternalOffer` via structural superset matching
     /// (`entry_covers_ops`, `#3373`).
     host_external_grants: HashMap<String, crate::powerbox::CapEntry>,
-    /// Cut-internal `AnimatedProvider`s restored from root `TAG_ANIMATED_PROVIDERS` (`#3373`).
-    live_animated_providers: Vec<Arc<crate::powerbox::AnimatedProvider>>,
-    /// Restored domains in exact DFS pre-order matching `CutPlan::domain_indices` (`#3373`).
+    /// Restored domains matching `CutPlan::domain_indices` (`0..active_count` in DFS pre-order,
+    /// followed by `active_count..` passive domains from `TAG_PASSIVE_DOMAINS`, `#3373`, `#3375`).
     domains: Vec<Arc<DomainWorld>>,
     /// Per-domain mapping from snapshot `ContextFramesKind` to restored `ContextId` (`#3374`).
     domain_ctxs: Vec<HashMap<temen_snapshot::runtime::ContextFramesKind, ContextId>>,
@@ -11326,14 +11337,14 @@ struct ThawCutContext {
     deferred_serve_handlers: Vec<DeferredServeHandler>,
     /// Deferred caller `PendingLiveCall` links wired in Phase 2b (`#3374`).
     deferred_pending_calls: Vec<(usize, temen_snapshot::runtime::PendingLiveCallSnap)>,
-    /// Deferred caller `PendingAnimatedCall` frames restored in Phase 2b (`#3374`).
-    deferred_pending_animated: Vec<(usize, temen_snapshot::runtime::PendingAnimatedCallSnap)>,
+    /// Deferred caller `PendingPassiveCall` frames restored in Phase 2b (`#3374`, `#3375`).
+    deferred_pending_passive: Vec<(usize, temen_snapshot::runtime::PendingPassiveCallSnap)>,
     /// Host-supplied `RunConfig::initial_svc_requests` enqueued after Phase 2a (`#3374`).
     deferred_initial_svc_requests: Vec<(Arc<DomainWorld>, crate::InitialSvcRequest)>,
     /// Domains awaiting Phase 2 `bind_imports_with_rules` after `deferred_live_offers` are wired.
     domains_to_bind: Vec<(Arc<DomainWorld>, Vec<Option<crate::ImportSlotRule>>, bool)>,
-    /// Pre-reserved `DomainId(0)` for the thawed root domain so Phase 0b `AnimatedProvider`s
-    /// never steal `DomainId(0)` from root (`#3373`).
+    /// Pre-reserved `DomainId(0)` for the thawed root domain so host-supplied initial grants
+    /// (e.g. `GrantKind::PassiveOffer`) never steal `DomainId(0)` from root (`#3373`).
     root_domain_id: Option<temen_kernel::DomainId>,
     attestation: Option<temen_kernel::Attestation>,
     on_domain_created: Option<Arc<dyn Fn(temen_kernel::DomainId, DomainControl) + Send + Sync>>,
@@ -11526,14 +11537,13 @@ pub(crate) fn restore_cut_from_artifact(
         host_pic_libs,
         host_pic_progs,
         host_external_grants,
-        live_animated_providers: Vec::with_capacity(art.animated_providers.len()),
         domains: Vec::new(),
         domain_ctxs: Vec::new(),
         deferred_live_offers: Vec::new(),
         deferred_pending_svc_reqs: Vec::new(),
         deferred_serve_handlers: Vec::new(),
         deferred_pending_calls: Vec::new(),
-        deferred_pending_animated: Vec::new(),
+        deferred_pending_passive: Vec::new(),
         deferred_initial_svc_requests: Vec::new(),
         domains_to_bind: Vec::new(),
         root_domain_id: Some(root_domain_id),
@@ -11542,82 +11552,63 @@ pub(crate) fn restore_cut_from_artifact(
         external_region: cfg.external_region.clone(),
     };
 
-    // Phase 0b: Restore cut-internal exclusive `AnimatedProvider` worlds from
-    // `TAG_ANIMATED_PROVIDERS` before root so `DurableHandleKind::AnimatedOffer` resolves
-    // directly in Phase 1 (`#3373`).
     let root_digest = cfg
         .module_digest
         .or_else(|| (art.module_digest != [0u8; 32]).then_some(art.module_digest))
         .unwrap_or([0u8; 32]);
-    for ap_snap in &art.animated_providers {
-        let policy = crate::durable::offer_policy_from_u8(ap_snap.policy)?;
-        let prov_engine = resolve_nested_engine(
-            &engine,
-            root_digest,
-            ap_snap.artifact.module_digest,
-            ap_snap.module_ir.as_deref(),
-        )?;
-        let imp = prov_engine
-            .impl_exports()
-            .get(ap_snap.export_idx as usize)
-            .ok_or(RuntimeSnapshotError::Malformed(
-                "animated provider export_idx OOB",
-            ))?;
-        let ops = prov_engine.interface_named_ops(imp.interface).ok_or(
-            RuntimeSnapshotError::Malformed("animated provider interface OOB"),
-        )?;
-        let func_indices = imp.ops.clone();
-        let type_id = cut.runtime.intern_iface(&ops);
-        let prov_restored = restore_domain_from_artifact(
-            prov_engine,
-            0,
-            &[],
-            &ap_snap.artifact,
-            BudgetId::ROOT,
-            1,
-            true,
-            false,
-            &mut cut,
-            None,
-            None,
-        )?;
-        cut.live_animated_providers
-            .push(Arc::new(crate::powerbox::AnimatedProvider {
-                world: prov_restored.world,
-                export_idx: ap_snap.export_idx,
-                type_id,
-                policy,
-                ops,
-                func_indices,
-                busy: Arc::new(AtomicBool::new(false)),
-                poisoned: AtomicBool::new(ap_snap.poisoned),
-            }));
-    }
 
-    // Phase 1: Recursively build root + live detached children + live fork twins in DFS pre-order.
+    // Phase 1: Recursively build root + live detached children + live fork twins in DFS pre-order
+    // (`cut.domains[0..active_domain_count]`).
     let restored = restore_domain_from_artifact(
-        engine,
+        engine.clone(),
         entry_func,
         entry_args,
         art,
         BudgetId::ROOT,
         0,
         allow_idle,
-        true,
         &mut cut,
         Some(cfg),
         Some(root_grants),
     )?;
 
-    // Phase 2: Wire all deferred cut-internal `LiveOffer` handles once `cut.domains` is complete,
-    // then run `bind_imports_with_rules` on every domain in the cut (`#3373`).
+    // Phase 1b: Restore cut-internal exclusive passive domains from `TAG_PASSIVE_DOMAINS` right
+    // after active domains (`cut.domains[active_domain_count..]`, `#3375`).
+    for pd_snap in &art.passive_domains {
+        let policy = crate::durable::offer_policy_from_u8(pd_snap.policy)?;
+        let prov_engine = resolve_nested_engine(
+            &engine,
+            root_digest,
+            pd_snap.artifact.module_digest,
+            pd_snap.module_ir.as_deref(),
+        )?;
+        let prov_restored = restore_domain_from_artifact(
+            prov_engine,
+            0,
+            &[],
+            &pd_snap.artifact,
+            BudgetId::ROOT,
+            1,
+            true,
+            &mut cut,
+            None,
+            None,
+        )?;
+        prov_restored.world.set_passive(policy);
+    }
+
+    // Phase 2: Wire all deferred cut-internal `LiveOffer` handles (active and passive) once
+    // `cut.domains` is complete, then run `bind_imports_with_rules` on every domain (`#3373`, `#3375`).
     for def in cut.deferred_live_offers {
         let target_world = cut.domains.get(def.target_domain_idx as usize).ok_or(
             RuntimeSnapshotError::Malformed("live offer target_domain_idx OOB"),
         )?;
-        if def.inline_self && def.owner_cut_idx != Some(def.target_domain_idx as usize) {
+        if def.inline_self
+            && (def.owner_cut_idx != def.target_domain_idx as usize
+                || target_world.passive.get().is_some())
+        {
             return Err(RuntimeSnapshotError::Malformed(
-                "inline_self live offer targets different domain",
+                "inline_self live offer targets different or passive domain",
             ));
         }
         let entry = crate::powerbox::make_live_offer_entry_inner(
@@ -11834,22 +11825,24 @@ pub(crate) fn restore_cut_from_artifact(
             "orphaned open serve request without caller pending_call on thaw",
         ));
     }
-    for (caller_idx, pa) in cut.deferred_pending_animated {
+    for (caller_idx, pa) in cut.deferred_pending_passive {
         let caller_world = &cut.domains[caller_idx];
         let caller_ctx = *cut.domain_ctxs[caller_idx].get(&pa.caller_ctx_kind).ok_or(
             RuntimeSnapshotError::Malformed(
-                "pending_animated caller_ctx_kind missing restored context",
+                "pending_passive caller_ctx_kind missing restored context",
             ),
         )?;
-        let prov = cut
-            .live_animated_providers
-            .get(pa.provider_idx as usize)
-            .ok_or(RuntimeSnapshotError::Malformed(
-                "pending_animated provider_idx OOB",
-            ))?;
-        let Some((bc_code, bc_table)) = prov.world.thaw_bytecode_code_and_table() else {
+        let target_world = cut.domains.get(pa.target_domain_idx as usize).ok_or(
+            RuntimeSnapshotError::Malformed("pending_passive target_domain_idx OOB"),
+        )?;
+        if target_world.passive.get().is_none() {
             return Err(RuntimeSnapshotError::Malformed(
-                "animated provider lacks bytecode code for FrameSnap thaw",
+                "pending_passive target_domain_idx does not refer to a passive domain",
+            ));
+        }
+        let Some((bc_code, bc_table)) = target_world.thaw_bytecode_code_and_table() else {
+            return Err(RuntimeSnapshotError::Malformed(
+                "passive domain lacks bytecode code for FrameSnap thaw",
             ));
         };
         let exec = ExecState::restore_frames(
@@ -11858,15 +11851,15 @@ pub(crate) fn restore_cut_from_artifact(
             &pa.frames,
             temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
         )
-        .map_err(|_| RuntimeSnapshotError::Malformed("invalid pending_animated frames"))?;
+        .map_err(|_| RuntimeSnapshotError::Malformed("invalid pending_passive frames"))?;
         caller_world
-            .pending_animated
+            .pending_passive
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 caller_ctx,
-                PendingAnimatedCall {
-                    provider: Arc::clone(prov),
+                PendingPassiveCall {
+                    target: Arc::clone(target_world),
                     exec,
                     key: WaitKey::Object(caller_world.serve.inbox_waitable()),
                     park_kind: InlineParkKind::Reexec,
@@ -11886,7 +11879,6 @@ fn restore_domain_from_artifact(
     budget_id: BudgetId,
     depth: usize,
     allow_idle: bool,
-    register_in_cut_domains: bool,
     cut: &mut ThawCutContext,
     root_cfg: Option<RunConfig>,
     root_grants: Option<Vec<(String, crate::powerbox::CapEntry)>>,
@@ -12271,7 +12263,6 @@ fn restore_domain_from_artifact(
                     dh.kind,
                     temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
                         | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
-                        | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. }
                         | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
                 );
                 if is_offer {
@@ -12339,36 +12330,6 @@ fn restore_domain_from_artifact(
                     *export_idx,
                     *inline_self,
                 ));
-                continue;
-            }
-            temen_snapshot::runtime::DurableHandleKind::AnimatedOffer {
-                provider_idx,
-                export_idx,
-                policy,
-            } => {
-                let want_policy = crate::durable::offer_policy_from_u8(*policy)?;
-                let prov = cut
-                    .live_animated_providers
-                    .get(*provider_idx as usize)
-                    .ok_or(RuntimeSnapshotError::Malformed(
-                        "animated offer provider_idx OOB",
-                    ))?;
-                if prov.export_idx != *export_idx || prov.policy != want_policy {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "animated offer metadata mismatch",
-                    ));
-                }
-                let entry = crate::powerbox::CapEntry {
-                    type_id: prov.type_id,
-                    label: dh.name.clone(),
-                    kind: crate::powerbox::CapKind::AnimatedOffer(Arc::clone(prov)),
-                    trust: temen_kernel::trust::TrustLabel::Untrusted,
-                };
-                powerbox
-                    .pin_exact(dh.handle, entry, dh.name.as_deref())
-                    .map_err(|_| {
-                        RuntimeSnapshotError::Malformed("failed to pin animated offer handle")
-                    })?;
                 continue;
             }
             temen_snapshot::runtime::DurableHandleKind::RevokedOffer { ops } => {
@@ -12520,7 +12481,6 @@ fn restore_domain_from_artifact(
             }
             temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
             | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
-            | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. }
             | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. } => unreachable!(),
         };
         if let Some(ref name) = dh.name {
@@ -12658,7 +12618,7 @@ fn restore_domain_from_artifact(
 
     // 4. Construct thawed `DomainWorld` with host-recomputed `Attestation` (never trusting
     //    `art.attestation` — `#3263`, Invariant #3).
-    let domain_id = if depth == 0 && register_in_cut_domains {
+    let domain_id = if depth == 0 {
         cut.root_domain_id
             .take()
             .unwrap_or_else(|| cut.runtime.alloc_domain_id())
@@ -12706,16 +12666,11 @@ fn restore_domain_from_artifact(
     if let Some(jit_state) = restored_jit {
         world.replace_jit_state(jit_state);
     }
-    let owner_cut_idx = if register_in_cut_domains {
-        let idx = cut.domains.len();
-        cut.domains.push(Arc::clone(&world));
-        let mut init_ctxs = HashMap::new();
-        init_ctxs.insert(ContextFramesKind::Root, ContextId(0));
-        cut.domain_ctxs.push(init_ctxs);
-        Some(idx)
-    } else {
-        None
-    };
+    let owner_cut_idx = cut.domains.len();
+    cut.domains.push(Arc::clone(&world));
+    let mut init_ctxs = HashMap::new();
+    init_ctxs.insert(ContextFramesKind::Root, ContextId(0));
+    cut.domain_ctxs.push(init_ctxs);
     // Restore cut-internal `self.svc_notify` doorbell if present (`#3374`).
     if let Some(ref sn) = art.svc_notify {
         let region = cut
@@ -12745,16 +12700,16 @@ fn restore_domain_from_artifact(
             Some(notifier as Arc<dyn temen_kernel::SvcNotifier>),
         );
     }
-    if let Some(my_idx) = owner_cut_idx {
-        for req in &art.pending_svc_reqs {
-            cut.deferred_pending_svc_reqs.push((my_idx, req.clone()));
-        }
-        for pc in &art.pending_calls {
-            cut.deferred_pending_calls.push((my_idx, pc.clone()));
-        }
-        for pa in &art.pending_animated {
-            cut.deferred_pending_animated.push((my_idx, pa.clone()));
-        }
+    for req in &art.pending_svc_reqs {
+        cut.deferred_pending_svc_reqs
+            .push((owner_cut_idx, req.clone()));
+    }
+    for pc in &art.pending_calls {
+        cut.deferred_pending_calls.push((owner_cut_idx, pc.clone()));
+    }
+    for pa in &art.pending_passive {
+        cut.deferred_pending_passive
+            .push((owner_cut_idx, pa.clone()));
     }
     for (handle, name, target_domain_idx, export_idx, inline_self) in local_deferred_live_offers {
         cut.deferred_live_offers.push(DeferredLiveOffer {
@@ -12767,12 +12722,9 @@ fn restore_domain_from_artifact(
             inline_self,
         });
     }
-    cut.domains_to_bind.push((
-        Arc::clone(&world),
-        import_slot_rules,
-        depth == 0 && register_in_cut_domains,
-    ));
-    if depth == 0 && register_in_cut_domains {
+    cut.domains_to_bind
+        .push((Arc::clone(&world), import_slot_rules, depth == 0));
+    if depth == 0 {
         // Restore host-capability state blobs (`TAG_HOST_CAPS`) fail-closed before launching any
         // carrier (`#3318`).
         world
@@ -12820,9 +12772,7 @@ fn restore_domain_from_artifact(
                 "duplicate or invalid fiber handle",
             ));
         };
-        if let Some(my_idx) = owner_cut_idx {
-            cut.domain_ctxs[my_idx].insert(ContextFramesKind::Fiber(f.slot), fctx);
-        }
+        cut.domain_ctxs[owner_cut_idx].insert(ContextFramesKind::Fiber(f.slot), fctx);
         let fe =
             prevalidated_fiber_execs
                 .remove(&f.slot)
@@ -12872,15 +12822,13 @@ fn restore_domain_from_artifact(
                 .ok_or(RuntimeSnapshotError::Malformed(
                     "missing prevalidated serve_handler ExecState",
                 ))?;
-        if let Some(my_idx) = owner_cut_idx {
-            cut.domain_ctxs[my_idx].insert(ContextFramesKind::ServeHandler(h.ticket), hctx);
-            cut.deferred_serve_handlers.push(DeferredServeHandler {
-                server_idx: my_idx,
-                snap: h.clone(),
-                handler_ctx: hctx,
-                exec: hexec,
-            });
-        }
+        cut.domain_ctxs[owner_cut_idx].insert(ContextFramesKind::ServeHandler(h.ticket), hctx);
+        cut.deferred_serve_handlers.push(DeferredServeHandler {
+            server_idx: owner_cut_idx,
+            snap: h.clone(),
+            handler_ctx: hctx,
+            exec: hexec,
+        });
     }
 
     // 7. Restore all captured `Thread`s (completed-unjoined and live), §14 children, and fork twins.
@@ -12911,9 +12859,7 @@ fn restore_domain_from_artifact(
             continue;
         }
         let tctx = domain.register_context(ContextKind::Thread);
-        if let Some(my_idx) = owner_cut_idx {
-            cut.domain_ctxs[my_idx].insert(ContextFramesKind::Thread(t.ctx_id), tctx);
-        }
+        cut.domain_ctxs[owner_cut_idx].insert(ContextFramesKind::Thread(t.ctx_id), tctx);
         let waitable = world.alloc_waitable();
         let thandle = t.ctx_id as i32;
         let (tslot, task_id) = {
@@ -12996,7 +12942,6 @@ fn restore_domain_from_artifact(
             BudgetId(ch.budget_id),
             depth + 1,
             false,
-            true,
             cut,
             None,
             None,
@@ -13070,7 +13015,6 @@ fn restore_domain_from_artifact(
             budget_id,
             depth + 1,
             false,
-            true,
             cut,
             None,
             None,

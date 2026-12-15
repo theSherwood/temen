@@ -35,7 +35,11 @@
 /// v64 (`#1681`): add `DurableHandleKind::RevokedOffer` (`HANDLE_REVOKED_OFFER = 13`) so
 /// dead/poisoned `LiveOffer` and `AnimatedOffer` handles preserve permanent revocation (`-EBADF`,
 /// Invariant #5) across freeze/thaw without requiring live targets or names.
-pub const FORMAT_VERSION: u16 = 64;
+/// v65 (`#3375`): fold `AnimatedOffer` into caller-driven passive `LiveOffer` — retire
+/// `DurableHandleKind::AnimatedOffer` (`HANDLE_ANIMATED_OFFER`), replace `TAG_ANIMATED_PROVIDERS`
+/// with unified cut-indexed `TAG_PASSIVE_DOMAINS = 13` (`PassiveDomainSnap`), and point
+/// `TAG_PENDING_PASSIVE = 17` (`PendingPassiveCallSnap`) at unified `target_domain_idx`.
+pub const FORMAT_VERSION: u16 = 65;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;
