@@ -1074,6 +1074,10 @@ pub(crate) fn try_run_instance_native_with_stdio(
         )?;
         setup.cfg.attestation = config.attestation;
         setup.cfg.handoff = config.handoff;
+        if let Some(ref vc) = config.virtual_clock {
+            setup.outputs.std_pb.set_virtual_clock(Arc::clone(vc));
+            setup.cfg.virtual_clock = Some(Arc::clone(vc));
+        }
         let engine = compile_for_backend(b, module, code_cache)?;
         Some((engine, setup))
     };
@@ -1221,6 +1225,10 @@ impl RuntimeSession {
                 code_cache,
             )?;
             setup.cfg.handoff = config.handoff;
+            if let Some(ref vc) = config.virtual_clock {
+                setup.outputs.std_pb.set_virtual_clock(Arc::clone(vc));
+                setup.cfg.virtual_clock = Some(Arc::clone(vc));
+            }
             let engine = compile_for_backend(b, module, code_cache)?;
             Some((engine, setup))
         };
@@ -1457,6 +1465,10 @@ impl RuntimeCoopSession {
                 .to_string()
         })?;
         apply_stdio_hooks(&setup.outputs.std_pb, config);
+        if let Some(ref vc) = config.virtual_clock {
+            setup.outputs.std_pb.set_virtual_clock(Arc::clone(vc));
+            setup.cfg.virtual_clock = Some(Arc::clone(vc));
+        }
         setup.cfg.external_wake = true;
         setup.cfg.handoff = config.handoff;
         let hub = setup.cfg.declared_caps.clone();

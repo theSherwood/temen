@@ -72,6 +72,7 @@ pub use pic_link::{
 };
 pub use powerbox::{
     CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
+    VirtualClock,
 };
 pub use region::{PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{
@@ -581,6 +582,9 @@ pub struct RunConfig {
     /// Optional wall-clock deadline enforced via `DomainControl::kill()` on native targets.
     #[cfg(not(target_family = "wasm"))]
     pub deadline: Option<std::time::Duration>,
+    /// Optional injectable monotonic virtual clock (`#3381`) replacing real OS time for guest
+    /// deadlines and (when attached to [`StdPowerbox`]) `Clock.now` reads.
+    pub virtual_clock: Option<Arc<VirtualClock>>,
     /// 4 OS-neutral lifecycle hooks (default: [`NoopLifecycleHooks`]).
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
@@ -727,6 +731,7 @@ impl Default for RunConfig {
             child_window_contexts: 1,
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
+            virtual_clock: None,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),

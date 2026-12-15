@@ -368,6 +368,7 @@ pub struct StdPowerbox {
     fixed_clock_ns: AtomicI64,
     clock_step_ns: AtomicU64,
     clock_pinned: AtomicBool,
+    virtual_clock: std::sync::OnceLock<Arc<crate::powerbox::VirtualClock>>,
 }
 
 impl StdPowerbox {
@@ -400,6 +401,7 @@ impl StdPowerbox {
             fixed_clock_ns: AtomicI64::new(0),
             clock_step_ns: AtomicU64::new(0),
             clock_pinned: AtomicBool::new(false),
+            virtual_clock: std::sync::OnceLock::new(),
         })
     }
 
@@ -508,8 +510,17 @@ impl StdPowerbox {
         self.clock_pinned.store(true, Ordering::Release);
     }
 
+    /// Attach an injectable [`crate::powerbox::VirtualClock`] so guest `Clock.now` reads stay in
+    /// lockstep with virtual timer deadlines (`#3381`).
+    pub fn set_virtual_clock(&self, vc: Arc<crate::powerbox::VirtualClock>) {
+        let _ = self.virtual_clock.set(vc);
+    }
+
     /// Read the current deterministic clock value without advancing it.
     pub fn current_clock_ns(&self) -> i64 {
+        if let Some(vc) = self.virtual_clock.get() {
+            return vc.now_ns().min(i64::MAX as u64) as i64;
+        }
         let off = self.clock_offset_ns.load(Ordering::Acquire);
         if self.clock_pinned.load(Ordering::Acquire) {
             let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
@@ -666,6 +677,9 @@ impl StdPowerbox {
     }
 
     fn read_clock_ns(&self) -> i64 {
+        if let Some(vc) = self.virtual_clock.get() {
+            return vc.now_ns().min(i64::MAX as u64) as i64;
+        }
         let step = self.clock_step_ns.load(Ordering::Acquire);
         let off = if step != 0 {
             self.clock_offset_ns.fetch_add(step, Ordering::AcqRel)

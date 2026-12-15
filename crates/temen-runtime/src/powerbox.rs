@@ -748,9 +748,133 @@ pub struct Runtime {
     /// Bounded timeout (milliseconds) for draining already-in-flight external `LiveOffer` RPCs
     /// during a `DrainingExternal` freeze barrier (`#3373`).
     freeze_drain_timeout_ms: AtomicU64,
+    /// Optional injectable monotonic virtual clock for deterministic zero-sleep timer tests (#3381).
+    virtual_clock: std::sync::OnceLock<Arc<VirtualClock>>,
     #[cfg(target_family = "wasm")]
     pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
+}
+
+/// Injectable monotonic virtual clock for deterministic, zero-wall-sleep timer/timeout testing
+/// (`#3381`).
+///
+/// Share one `Arc<VirtualClock>` via [`crate::RunConfig::virtual_clock`] across a single run
+/// (auto-advancing whenever all contexts are parked on timers) or across multiple cooperating
+/// domains/machines (manual host-driven advancement via [`VirtualClock::advance_by`] /
+/// [`VirtualClock::advance_to`]).
+#[derive(Debug)]
+pub struct VirtualClock {
+    now_ns: AtomicU64,
+    auto_advance: AtomicBool,
+    waiters: std::sync::atomic::AtomicUsize,
+    gate: Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl VirtualClock {
+    /// Construct an auto-advancing virtual clock starting at `initial_ns`.
+    pub fn new(initial_ns: u64) -> Arc<Self> {
+        Arc::new(Self {
+            now_ns: AtomicU64::new(initial_ns),
+            auto_advance: AtomicBool::new(true),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            gate: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Construct a host-driven (non-auto-advancing) virtual clock starting at `initial_ns`.
+    pub fn manual(initial_ns: u64) -> Arc<Self> {
+        Arc::new(Self {
+            now_ns: AtomicU64::new(initial_ns),
+            auto_advance: AtomicBool::new(false),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            gate: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Current virtual timestamp in nanoseconds.
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns.load(Ordering::Acquire)
+    }
+
+    /// Number of runtime carriers currently blocked on a deadline against this virtual clock.
+    #[inline]
+    pub fn waiters(&self) -> usize {
+        self.waiters.load(Ordering::Acquire)
+    }
+
+    /// Whether the runtime auto-advances this clock to the earliest pending deadline when idle.
+    #[inline]
+    pub fn auto_advance(&self) -> bool {
+        self.auto_advance.load(Ordering::Acquire)
+    }
+
+    /// Toggle automatic idle deadline advancement.
+    pub fn set_auto_advance(&self, on: bool) {
+        self.auto_advance.store(on, Ordering::Release);
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    /// Advance the virtual clock by `delta_ns` nanoseconds, returning the new timestamp.
+    pub fn advance_by(&self, delta_ns: u64) -> u64 {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let next = self
+            .now_ns
+            .fetch_add(delta_ns, Ordering::AcqRel)
+            .saturating_add(delta_ns);
+        self.cv.notify_all();
+        next
+    }
+
+    /// Monotonically advance the virtual clock to at least `abs_ns`, returning the resulting time.
+    pub fn advance_to(&self, abs_ns: u64) -> u64 {
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.now_ns.fetch_max(abs_ns, Ordering::AcqRel);
+        let now = prev.max(abs_ns);
+        self.cv.notify_all();
+        now
+    }
+
+    /// Block until at least `min_waiters` carriers are waiting on deadlines against this clock, or
+    /// `timeout` elapses. Lets host-driven test drivers advance a [`Self::manual`] clock
+    /// deterministically without wall-clock sleeps.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn wait_for_waiters(&self, min_waiters: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        while self.waiters.load(Ordering::Acquire) < min_waiters {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (ng, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() && self.waiters.load(Ordering::Acquire) < min_waiters {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Block briefly until either the clock reaches `abs_ns` or `step_timeout` elapses so a
+    /// waiting carrier can re-poll its [`temen_kernel::WaitSlot`].
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn wait_until_or_poll(&self, abs_ns: u64, step_timeout: std::time::Duration) {
+        let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.now_ns.load(Ordering::Acquire) >= abs_ns {
+            return;
+        }
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        self.cv.notify_all();
+        let _g = self.cv.wait_timeout(g, step_timeout);
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -873,10 +997,20 @@ impl Runtime {
             has_deadline: AtomicBool::new(false),
             handoff: AtomicBool::new(true),
             freeze_drain_timeout_ms: AtomicU64::new(500),
+            virtual_clock: std::sync::OnceLock::new(),
             #[cfg(target_family = "wasm")]
             wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_virtual_clock(&self, vc: Arc<VirtualClock>) {
+        let _ = self.virtual_clock.set(vc);
+    }
+
+    #[inline]
+    pub(crate) fn virtual_clock(&self) -> Option<&Arc<VirtualClock>> {
+        self.virtual_clock.get()
     }
 
     pub(crate) fn set_handoff(&self, on: bool) {
@@ -1319,9 +1453,12 @@ impl Runtime {
     }
 
     /// Compute a monotonic [`crate::driver::Deadline`] `ns` nanoseconds from now. Uses
-    /// [`ParallelPlatform::now_ns`] whenever installed (same code path on native and `wasm32`),
+    /// [`VirtualClock`] first when installed (`#3381`), then [`ParallelPlatform::now_ns`],
     /// falling back to `Instant::now()` on native and the virtual `wasm_clock_ns` on clockless `wasm32`.
     pub(crate) fn deadline_after(&self, ns: u64) -> crate::driver::Deadline {
+        if let Some(vc) = self.virtual_clock.get() {
+            return crate::driver::Deadline::ClockNs(vc.now_ns().saturating_add(ns));
+        }
         if let Some(p) = self.parallel_platform.get() {
             return crate::driver::Deadline::ClockNs((p.now_ns)().saturating_add(ns));
         }
@@ -1360,6 +1497,9 @@ impl Runtime {
     pub(crate) fn deadline_expired(&self, dl: crate::driver::Deadline) -> bool {
         match dl {
             crate::driver::Deadline::ClockNs(abs) => {
+                if let Some(vc) = self.virtual_clock.get() {
+                    return vc.now_ns() >= abs;
+                }
                 if let Some(p) = self.parallel_platform.get() {
                     return (p.now_ns)() >= abs;
                 }
@@ -1381,6 +1521,9 @@ impl Runtime {
     pub(crate) fn deadline_remaining(&self, dl: crate::driver::Deadline) -> std::time::Duration {
         match dl {
             crate::driver::Deadline::ClockNs(abs) => {
+                if let Some(vc) = self.virtual_clock.get() {
+                    return std::time::Duration::from_nanos(abs.saturating_sub(vc.now_ns()));
+                }
                 if let Some(p) = self.parallel_platform.get() {
                     return std::time::Duration::from_nanos(abs.saturating_sub((p.now_ns)()));
                 }
@@ -1399,6 +1542,40 @@ impl Runtime {
                 t.saturating_duration_since(std::time::Instant::now())
             }
         }
+    }
+
+    /// Wait on `slot` until woken or `dl` elapses. When a [`VirtualClock`] is installed (#3381),
+    /// avoids wall-clock sleeping: single-carrier auto-advancing runs jump directly to `dl`, while
+    /// manual/multi-carrier runs poll until either `slot` wakes or `vc.now_ns() >= abs`.
+    pub(crate) fn wait_slot_deadline(
+        &self,
+        slot: &temen_kernel::WaitSlot,
+        dl: crate::driver::Deadline,
+    ) -> Option<WakeReason> {
+        if let (Some(vc), crate::driver::Deadline::ClockNs(abs)) = (self.virtual_clock.get(), dl) {
+            flush_carrier_deferred_handoffs(&self.waits);
+            loop {
+                if let Some(r) = slot.poll() {
+                    return Some(r);
+                }
+                if vc.now_ns() >= abs {
+                    return None;
+                }
+                if vc.auto_advance() {
+                    let live = (self.carrier_state.load(Ordering::Acquire) >> 32) as u32;
+                    if live <= 1 {
+                        vc.advance_to(abs);
+                        return slot.poll();
+                    }
+                }
+                #[cfg(not(target_family = "wasm"))]
+                vc.wait_until_or_poll(abs, std::time::Duration::from_millis(1));
+                #[cfg(target_family = "wasm")]
+                return slot.poll();
+            }
+        }
+        let rem = self.deadline_remaining(dl);
+        self.wait_slot_timeout(slot, rem)
     }
 
     /// Wait on `slot` with `timeout`, using [`ParallelPlatform::now_ns`] when configured so

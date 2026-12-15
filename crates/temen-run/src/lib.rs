@@ -56,6 +56,7 @@ pub use runtime_bridge::{last_twin_traps, JitCodeCache};
 use temen_jit::TrapKind;
 pub use temen_kernel::{DomainControl, DomainId};
 pub use temen_peval::{SpecArg, SpecConfig};
+pub use temen_runtime::VirtualClock;
 
 /// Options for the CLI `--specialize` path — the §20c first Futamura projection driven from the
 /// command line.
@@ -1298,6 +1299,9 @@ pub struct RunConfig {
     /// Optional explicit root domain [`temen_runtime::Attestation`] stamped before entry (`None`
     /// keeps the default attestation).
     pub attestation: Option<temen_runtime::Attestation>,
+    /// Optional injectable [`VirtualClock`] (#3381) overriding `Clock.now` and timer deadlines
+    /// (`atomic.wait`, `svc.wait`, cooperative sleep) without sleeping wall time.
+    pub virtual_clock: Option<Arc<VirtualClock>>,
 }
 
 impl Default for RunConfig {
@@ -1314,6 +1318,7 @@ impl Default for RunConfig {
             jit_code: None,
             parallel: false,
             attestation: None,
+            virtual_clock: None,
         }
     }
 }

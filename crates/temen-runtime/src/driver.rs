@@ -10,9 +10,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::jit::{DomainJitState, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
@@ -1153,6 +1152,9 @@ impl DomainWorld {
         }
         if let Some(hub) = cfg.declared_caps.clone() {
             runtime.set_declared_caps(hub);
+        }
+        if let Some(vc) = cfg.virtual_clock.clone() {
+            runtime.set_virtual_clock(vc);
         }
         if let Some(p) = cfg.parallel_platform {
             runtime.set_parallel_platform(p);
@@ -4438,7 +4440,6 @@ impl DomainWorld {
         }
     }
 
-    #[cfg(target_family = "wasm")]
     pub(crate) fn earliest_fiber_deadline(&self) -> Option<Deadline> {
         let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
         fibers
@@ -8673,9 +8674,8 @@ fn drive_parallel_loop(
                 if let Some(ref mut lg) = lane_guard {
                     let _ = lg.take();
                 }
-                let timed: Option<Duration> = deadline
-                    .map(|dl| world.runtime.deadline_remaining(dl))
-                    .or_else(|| timeout_ns.map(Duration::from_nanos));
+                let timed_dl =
+                    deadline.or_else(|| timeout_ns.map(|ns| world.runtime.deadline_after(ns)));
                 let reason = if matches!(kind, ParkKind::ServeWait) {
                     loop {
                         if let Some(r) = slot.poll() {
@@ -8715,8 +8715,8 @@ fn drive_parallel_loop(
                         }
                     }
                 } else {
-                    match timed {
-                        Some(rem) => match world.runtime.wait_slot_timeout(&slot, rem) {
+                    match timed_dl {
+                        Some(dl) => match world.runtime.wait_slot_deadline(&slot, dl) {
                             Some(r) => r,
                             None => {
                                 if world.waits.cancel(key, task.ctx, WakeReason::Timeout) {
@@ -9735,8 +9735,37 @@ fn drive_cooperative_ex(
             {
                 continue;
             }
+            if let Some(vc) = runtime.virtual_clock() {
+                let mut earliest: Option<u64> = None;
+                for p in &parked {
+                    if let Some(Deadline::ClockNs(abs)) = p.deadline {
+                        earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                    }
+                    if let Some(Deadline::ClockNs(abs)) = p.entry.world.earliest_fiber_deadline() {
+                        earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                    }
+                }
+                if let Some(Deadline::ClockNs(abs)) = root_world.earliest_fiber_deadline() {
+                    earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                }
+                if let Some(abs) = earliest {
+                    if vc.auto_advance() {
+                        vc.advance_to(abs);
+                        root_world.expire_fiber_if_timed_out(0);
+                        for p in &parked {
+                            p.entry.world.expire_fiber_if_timed_out(0);
+                        }
+                        continue;
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        vc.wait_until_or_poll(abs, std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                }
+            }
             #[cfg(not(target_family = "wasm"))]
-            {
+            if runtime.virtual_clock().is_none() {
                 let earliest = parked.iter().filter_map(|p| p.deadline).min();
                 if let Some(dl) = earliest {
                     let rem = runtime.deadline_remaining(dl);
@@ -10069,22 +10098,22 @@ fn wait_inline_slot_blocking(
         busy.store(false, Ordering::Release);
     }
     let reason = match timeout_ns {
-        Some(ns) => match target_world
-            .runtime
-            .wait_slot_timeout(slot, Duration::from_nanos(ns))
-        {
-            Some(r) => r,
-            None => {
-                if target_world
-                    .waits
-                    .cancel(key, inline_ctx, WakeReason::Timeout)
-                {
-                    WakeReason::Timeout
-                } else {
-                    slot.poll().unwrap_or(WakeReason::Timeout)
+        Some(ns) => {
+            let dl = target_world.runtime.deadline_after(ns);
+            match target_world.runtime.wait_slot_deadline(slot, dl) {
+                Some(r) => r,
+                None => {
+                    if target_world
+                        .waits
+                        .cancel(key, inline_ctx, WakeReason::Timeout)
+                    {
+                        WakeReason::Timeout
+                    } else {
+                        slot.poll().unwrap_or(WakeReason::Timeout)
+                    }
                 }
             }
-        },
+        }
         None => slot.wait_blocking(),
     };
     if let Some(busy) = single_busy {
@@ -11453,6 +11482,9 @@ pub(crate) fn restore_cut_from_artifact(
     }
     if let Some(hub) = cfg.declared_caps.clone() {
         runtime.set_declared_caps(hub);
+    }
+    if let Some(vc) = cfg.virtual_clock.clone() {
+        runtime.set_virtual_clock(vc);
     }
 
     let mut host_pic_libs: HashMap<[u8; 32], crate::pic_link::CompiledLibrary> = HashMap::new();
