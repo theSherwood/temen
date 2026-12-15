@@ -28,7 +28,9 @@ pub const GEN_BITS: u32 = 31 - SLOT_BITS;
 /// `2^GEN_BITS` (~2M) issues of one slot; a handle that aliases after a full wrap names one of the
 /// same domain's own entries, never another domain's.
 pub const GEN_MASK: u32 = (1 << GEN_BITS) - 1;
-const _: () = assert!(SLOT_BITS + GEN_BITS == 31);
+const _: () = {
+    assert!(SLOT_BITS + GEN_BITS == 31);
+};
 
 /// The handle of `slot` at `generation`. Every handle is packed here, so the layout lives in one
 /// place.

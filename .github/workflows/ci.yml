@@ -68,9 +68,9 @@ permissions:
 jobs:
 
   # Fast transitive change detector (#3380): on `pull_request`, lets heavy capstone jobs
-  # (`nim-e2e`, `webgpu`, `browser-real`, `browser-real-nim`) skip when none of their transitive
-  # inputs changed, saving ~25 min of PR latency and concurrency slots. On `push` to `main`,
-  # `schedule`, and `workflow_dispatch`, every flag is unconditionally `true`.
+  # (`nim-e2e`, `webgpu`, `browser-real`, `browser-real-runtime`, `browser-real-nim`) skip when
+  # none of their transitive inputs changed, saving ~25 min of PR latency and concurrency slots. On
+  # `push` to `main`, `schedule`, and `workflow_dispatch`, every flag is unconditionally `true`.
   changes:
     name: detect changed subsystems
     runs-on: ubuntu-latest
@@ -625,19 +625,25 @@ jobs:
 
   kani:
     name: kani (formal proofs · temen-mask & temen-verify)
-    # #3382: bounded model checking proofs over the confinement hinge (temen-mask) and D74
+    # #3382 / #3403: bounded model checking proofs over the confinement hinge (temen-mask) and D74
     # dominance / Invariant 11 handle packing (temen-verify). Nightly + manual dispatch so PR
     # latency stays unaffected by kani-verifier installation.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Kani drives its own nightly rustc and injects `#![feature(register_tool)]` + rewritten
+      # assertion macros; override workspace `-D warnings` with a non-empty flag because Kani
+      # passes empty RUSTFLAGS as a stray `''` filename to kani-compiler (#3403).
+      RUSTFLAGS: "-A warnings"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with: { toolchain: "${{ env.RUST_STABLE }}" }
-      - uses: model-checking/kani-github-action@v1
-      - name: Kani proofs (temen-mask)
-        run: cargo kani -p temen-mask
+      - name: Install Kani + verify temen-mask
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: "-p temen-mask"
       - name: Kani proofs (temen-verify)
         run: cargo kani -p temen-verify
 
@@ -1210,56 +1216,56 @@ jobs:
             /tmp/temen_pg_cache/postgres_shimmed.bc
             /tmp/temen_pg_cache/pgdata
           key: pg-inputs-v1-${{ env.TEMEN_PG_VER }}-${{ hashFiles('crates/temen-run/demos/postgres/**') }}
-      # TEMEN_PG_VER comes from the workflow env above — the same value that keyed the cache.
-      - name: build + stage Postgres artifacts
-        working-directory: browser
-        env:
-          TEMEN_PG_CACHE: /tmp/temen_pg_cache
-        run: node build-pg-assets.mjs
-      # Stage chibicc.temen for the playground C-compiler card so browser-play-editor-test.mjs runs its
-      # compile-and-run assertion (rather than SKIPping). Uses the same LLVM-18/clang installed above;
-      # fail-soft so a build hiccup degrades to a SKIP, never a red build (the test guards on the asset).
-      - name: build + stage chibicc asset
-        working-directory: browser
-        # Block scalar: the inline JS contains a colon-space ("skipped: "+e.message) which is invalid
-        # as a YAML plain scalar (GHA rejects the whole file). This pending step was never valid to
-        # copy over as-is; `|` makes the body literal. Fixed here so the workflows-in-sync guard's
-        # copy-over can't break CI parsing.
-        run: |
-          node -e "try{require('child_process').execFileSync('bash',['../crates/temen-run/demos/chibicc_selfhost/build_chibicc_temen.sh'],{stdio:'inherit'});require('fs').copyFileSync('/tmp/temen_chibicc_cache/chibicc.temen','web/assets/chibicc.temen');console.log('staged chibicc.temen')}catch(e){console.log('chibicc asset skipped: '+e.message)}"
       # Stage the GNU bash card's assets (#1080) so browser-bash-test.mjs RUNS instead of SKIPping —
       # the drift guard for real-bash pipelines on the bytecode engine (fork/exec/wait/CorePipe through
       # the wasm FFI). The cached input (bash_linked.ll) is code-independent (keyed on the bash demo
       # sources — shim/build script/version); the translate half regenerates from current code every
-      # run, exactly like the Postgres split. Fail-soft: an ftp.gnu.org outage degrades to a SKIP
-      # (bash.temen is GPLv3 — fetched-and-built, never committed), never a red gate.
+      # run, exactly like the Postgres split. Note: `build-bash-assets.mjs` defaults to the readline
+      # variant (`TEMEN_BASH_READLINE=1`), whose cache lives at `/tmp/temen_bash_cache_rl` (#3402).
       - name: cache bash build inputs
         uses: actions/cache@v4
         with:
-          path: /tmp/temen_bash_cache/bash_linked.ll
-          key: bash-inputs-v1-${{ hashFiles('crates/temen-run/demos/bash/**') }}
-      - name: build + stage bash artifacts
+          path: /tmp/temen_bash_cache_rl/bash_linked.ll
+          key: bash-inputs-rl-v1-${{ hashFiles('crates/temen-run/demos/bash/**') }}
+      # Overlap the two disjoint Cargo workspaces: `gencorpus` + the wasm32 threads cdylib build only
+      # under `browser/target`, while Postgres/chibicc/bash/self-host staging builds under
+      # `crates/temen-llvm/target` and the root `./target` (#3402).
+      - name: stage assets + build threads module (parallel)
         working-directory: browser
-        run: node build-bash-assets.mjs || echo "bash assets skipped (fetch/toolchain hiccup — browser-bash-test will SKIP)"
-      # The self-host closure image (chibicc_selfhost.img) for the "chibicc compiles its own source" card:
-      # chibicc's own cc1 TU sources + the glibc header closure, seeded so browser-play-editor-test.mjs can
-      # run chibicc.temen --emit-object over them and diff the object against native chibicc (which this step
-      # also builds, for `-M` closure discovery + the byte-identity oracle). Fail-soft → the test SKIPs.
-      - name: build + stage self-host closure image
-        working-directory: browser
-        run: node build-selfhost-assets.mjs || echo "self-host image skipped"
-      # gencorpus (native) writes the corpus; build the wasm32 THREADS module (shared memory + atomics,
-      # so it needs -Z build-std); then drive it in real Chromium under COOP/COEP.
-      - name: Build threads module + run in Chromium (powerbox + multi-Worker → 4000)
+        env:
+          TEMEN_PG_CACHE: /tmp/temen_pg_cache
+          TEMEN_BASH_CACHE: /tmp/temen_bash_cache_rl
+        run: |
+          wasm_log="$(mktemp)"
+          (
+            cargo run --bin gencorpus
+            RUSTFLAGS="-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals \
+              -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 \
+              -Clink-arg=--export=__stack_pointer -Clink-arg=--export=__tls_base \
+              -Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align \
+              -Clink-arg=--export=__wasm_init_tls" \
+              cargo +"$RUST_NIGHTLY" build -Z build-std=std,panic_abort --release --lib --target wasm32-unknown-unknown
+          ) >"$wasm_log" 2>&1 &
+          wasm_pid=$!
+
+          # Stage Postgres (required), chibicc + bash + self-host (fail-soft).
+          node build-pg-assets.mjs
+          node -e "try{require('child_process').execFileSync('bash',['../crates/temen-run/demos/chibicc_selfhost/build_chibicc_temen.sh'],{stdio:'inherit'});require('fs').copyFileSync('/tmp/temen_chibicc_cache/chibicc.temen','web/assets/chibicc.temen');console.log('staged chibicc.temen')}catch(e){console.log('chibicc asset skipped: '+e.message)}"
+          node build-bash-assets.mjs || echo "bash assets skipped (fetch/toolchain hiccup — browser-bash-test will SKIP)"
+          node build-selfhost-assets.mjs || echo "self-host image skipped"
+
+          wasm_rc=0
+          wait "$wasm_pid" || wasm_rc=$?
+          echo "=== gencorpus + threads wasm build ==="
+          cat "$wasm_log"
+          rm -f "$wasm_log"
+          exit "$wasm_rc"
+      # Drive the staged-asset batteries (Postgres, WebGPU, chibicc, bash) in real Chromium under COOP/COEP.
+      # The 23 pure-runtime / snapshot / JIT / scrub / shell / DAP scripts run in parallel in
+      # `browser-real-runtime` on the pre-baked GHCR image (#3402).
+      - name: Run staged-asset batteries in Chromium (Postgres + WebGPU + chibicc + bash)
         working-directory: browser
         run: |
-          cargo run --bin gencorpus
-          RUSTFLAGS="-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals \
-            -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 \
-            -Clink-arg=--export=__stack_pointer -Clink-arg=--export=__tls_base \
-            -Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align \
-            -Clink-arg=--export=__wasm_init_tls" \
-            cargo +"$RUST_NIGHTLY" build -Z build-std=std,panic_abort --release --lib --target wasm32-unknown-unknown
           node browser-test.mjs
           # The `webgpu` capability in real Chromium (#2665): the engine serves the protocol temen
           # serves natively, against `navigator.gpu`. `render.temen`, the exact-pixel program the native
@@ -1267,6 +1273,161 @@ jobs:
           # must run. Only those two on-ramp assets are built (a PR builds no others).
           ONLY=gpu_shader,render node build-onramp-assets.mjs
           node browser-webgpu-test.mjs
+          node browser-play-editor-test.mjs
+          # #1392 — the chibicc card's separate-compilation path in the *wasm* cdylib: the committed
+          # prebuilt libc unit (`web/assets/pg_libc.temeno`) goes resident, the user's C compiles as a
+          # small program unit against libc declarations only, `temen_link_encode_lib` links it straight
+          # to runnable module bytes, and it runs — asserted against the whole-program path's output, so
+          # the two agree. Also prints the in-engine win (measured here: 5.4 s → 0.47 s, 11.6x; IR
+          # 511 KB → 2.7 KB). SKIPs without the wasm build or either asset.
+          node browser-pg-libc-test.mjs
+          # chibicc compile-time on V8 (bytecode vs wasm-JIT) — prints the speedup and asserts the two
+          # tiers emit byte-identical IR (a second guard alongside coop_tierup_driver.rs's chibicc root
+          # leaf). Uses the committed/
+          # staged chibicc.temen; SKIPs if it's absent. Timing is informational — it only FAILs on IR
+          # divergence. See SELFHOST_C.md §7 (wasm-JIT tier) / PR #483.
+          node bench_chibicc_jit.mjs
+          node pg-reload-test.mjs
+          # The real-GNU-bash card (#1080): drive `temen_run_bash` in Chromium — fork per pipeline
+          # stage, execve image-replace per /bin coreutil, CorePipe parks, blocking waitpid — and
+          # assert the script's stdout. SKIPs cleanly when the deploy-built bash.temen is absent
+          # (the fail-soft staging step above), so it reds only on a real engine/card regression.
+          node browser-bash-test.mjs
+          # The interactive bash card (#1122): drive the play-page UI — Run starts a live `bash -i`
+          # session (a session Worker blocked in temen_bash_session + a control Worker feeding the
+          # #797 line discipline / draining output), type a builtin and a fork+exec'd coreutil at
+          # the prompt, ^D exits. SKIPs with the batch test when bash.temen is absent.
+          node browser-bash-interactive-test.mjs
+          # The interactive bash card's JOB TABLE with several jobs (#798 multiple concurrent jobs):
+          # ^Z two `cat`s so both sit stopped, `jobs` lists them with the [1]-/[2]+ previous/current
+          # markers, `fg %1`/`fg %2` resume each by spec. SKIPs with the batch when bash.temen is absent.
+          node browser-bash-jobs-test.mjs
+          # Background job launch (#798 bg/&): `seq 3 &` runs in its own pgroup without a terminal
+          # handoff or a blocking wait — bash prints `[1] pid`, the prompt stays usable, and the async
+          # `[1]+ Done` posts on the next prompt. SKIPs with the batch when bash.temen is absent.
+          node browser-bash-bg-test.mjs
+          # Background terminal-read stop (#1198): `cat &` reads the terminal from a background pgroup,
+          # so SIGTTIN stops it (`[1]+ Stopped cat`) — the exec'd reader is benched at its syscall
+          # boundary instead of spinning on -ERESTART, and the prompt stays usable with no input steal;
+          # `fg %1` + ^D resumes and ends it. SKIPs with the batch when bash.temen/bin_cat.temen is absent.
+          node browser-bash-bg-tty-test.mjs
+          # Kill of a stopped job (#1215): `kill -9 %1` on a SIGTTIN-stopped `cat &` really terminates
+          # it — the cooperative driver's loop-top kill sweep finalizes the benched domain (retired
+          # WIFSIGNALED) — the job leaves the table (`[1]+ Killed/Signal`) and `^D` exits cleanly with no
+          # "There are stopped jobs" hold. SKIPs with the batch when bash.temen/bin_cat.temen is absent.
+          node browser-bash-kill-stopped-test.mjs
+          # `bg` of a stopped terminal reader (#1198 tail): after `cat &` SIGTTIN-stops, `bg %1` resumes
+          # it — and the resumed `cat`, still a background reader, SIGTTIN-RE-stops on its re-issued read
+          # rather than STEALING the shell's input (the original ping-pong). The next command RUNS (its
+          # output prints) and `cat` bounces back to `[1]+ Stopped`. SKIPs with the batch when
+          # bash.temen/bin_cat.temen/bin_echo.temen is absent.
+          node browser-bash-bg-resume-test.mjs
+          # Interactive ^C of a foreground job (#1262): a foreground `cat` blocks reading the terminal;
+          # ^C (VINTR→SIGINT at the fg group) TERMINATES it (default action) and the shell returns to a
+          # usable prompt — `$?` is 130 (128+SIGINT) and a following command runs. Before #1262 the coop
+          # pump slept through the terminate of a parked twin (no `set_kill` bell ring) and deadlocked.
+          # SKIPs with the batch when bash.temen/bin_cat.temen is absent.
+          node browser-bash-ctrl-c-test.mjs
+          # Readline line editing (#802 readline rung): the staged bash.temen is the READLINE variant
+          # (build-bash-assets.mjs default), keystrokes reach the terminal one key at a time, and the
+          # pane is a terminal model — Backspace edits the composed line (`\b \b` rendered as an
+          # erase), ArrowUp recalls the previous command, ^D exits. SKIPs when bash.temen is absent.
+          node browser-bash-readline-test.mjs
+          # The cooperative SUSPEND/RESUME session card (#1122 route (a)): one Worker owns a resumable
+          # run, `temen_bash_coop_pump` returns idle at the prompt instead of blocking on a doorbell, keys
+          # are fed and the run pumped again — the interactive E2E's whole script (builtin, ^C, exec'd
+          # seq, ^Z/fg, ^D) on that driver. SKIPs when bash.temen is absent.
+          node browser-bash-coop-session-test.mjs
+
+      # ---- Pages deploy (main push only): assemble the site this job already built, then upload it as a
+      # Pages artifact for the `deploy-pages` job. FAIL-SOFT by construction — the step never exits
+      # nonzero, so a Pages-asset hiccup can't red this required gate; a missing REQUIRED asset just sets
+      # `ok=false` and the deploy is skipped (the scheduled `pages.yml` fallback catches it later, via its
+      # DEPLOYED_SHA gate). Mirrors `pages.yml`'s assemble+verify (same working-directory + commands).
+      - name: assemble + verify playground site
+        id: pages_site
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        working-directory: browser
+        run: |
+          # The on-ramp module assets the site references but this job doesn't otherwise build
+          # (sqlite/lua/tcl/doom/gpu_shader + the shell command chain). Fail-soft: a MAY_BE_ABSENT card
+          # (doom/tcl) degrades to a hint; a required-asset miss is caught by check-play-assets below.
+          node build-onramp-assets.mjs || echo "on-ramp assets: some skipped"
+          SITE="$GITHUB_WORKSPACE/_site"
+          mkdir -p "$SITE/web/assets" "$SITE/target/wasm32-unknown-unknown/release"
+          cp -r web/. "$SITE/web/"
+          cp target/wasm32-unknown-unknown/release/temen_browser.wasm "$SITE/target/wasm32-unknown-unknown/release/"
+          cat > "$SITE/index.html" <<'HTML'
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8" />
+          <meta http-equiv="refresh" content="0; url=web/play.html" />
+          <title>Temen playground</title></head>
+          <body><p>Redirecting to the <a href="web/play.html">Temen playground</a>…</p></body></html>
+          HTML
+          # Marker the scheduled pages.yml gate reads to know the site is already at HEAD (skip its build).
+          echo "$GITHUB_SHA" > "$SITE/DEPLOYED_SHA"
+          echo "assembled:"; find "$SITE" -type f | sed "s|$SITE|_site|"
+          # Reachability gate (ISSUES.md I26/I42/I49): a required asset missing ⇒ skip the deploy rather
+          # than ship a 404 — but never fail this required job over it.
+          if node check-play-assets.mjs --site "$SITE"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "playground site incomplete — skipping Pages deploy (see check-play-assets)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/configure-pages@v5
+        if: steps.pages_site.outputs.ok == 'true'
+        with: { enablement: true }
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.pages_site.outputs.ok == 'true'
+        with: { path: _site }
+
+  # Pure-runtime, snapshot, JIT, scrub, shell, and DAP Chromium batteries split out of `browser-real`
+  # (#3402). None of these scripts need LLVM, Postgres, chibicc, or GNU bash staging — only the
+  # committed `web/assets` + `tests/fixtures` and the threads wasm module — so this job runs directly
+  # inside the pre-baked `ghcr.io/thesherwood/temen-ci:latest` container (zero Playwright download,
+  # single `browser` rust-cache workspace) in parallel with `browser-real` (same pattern as
+  # `browser-real-nim`). `browser-real` keeps the `site_ok` deploy gate and non-root Postgres build.
+  browser-real-runtime:
+    name: real-browser runtime & snapshots
+    needs: [changes]
+    if: needs.changes.outputs.browser == 'true'
+    runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/temen-ci:latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /root/.cache/ms-playwright
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # nightly
+        with: { toolchain: "${{ env.RUST_NIGHTLY }}", components: rust-src }
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with: { workspaces: browser }
+      - name: Link pre-baked Playwright module
+        working-directory: browser
+        run: |
+          for d in /usr/lib/node_modules /usr/local/lib/node_modules "$(npm root -g)"; do
+            if [ -d "$d/playwright" ]; then
+              ln -sfn "$d" node_modules
+              break
+            fi
+          done
+          test -d node_modules/playwright
+      - name: Build threads module
+        working-directory: browser
+        run: |
+          RUSTFLAGS="-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals \
+            -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 \
+            -Clink-arg=--export=__stack_pointer -Clink-arg=--export=__tls_base \
+            -Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align \
+            -Clink-arg=--export=__wasm_init_tls" \
+            cargo +"$RUST_NIGHTLY" build -Z build-std=std,panic_abort --release --lib --target wasm32-unknown-unknown
+      - name: runtime · snapshots · JIT · scrub · shell · DAP
+        working-directory: browser
+        run: |
           # Region::Foreign (#1284): the engine addresses a second, JS-owned WebAssembly.Memory through an
           # accessor instance's functions in its own table (#1414 5d) — 20k-op differential vs the safe Paged
           # reference, with and without multi-memory, + the per-access cost ratio the decline path is gated on.
@@ -1323,8 +1484,8 @@ jobs:
           # restored snapshot must match the cold _start (interp + warm+JIT) byte-for-byte, and isolation
           # must hold. Uses the committed lua_snapshot.temen; skips cleanly if absent.
           node lua-warm-snapshot-test.mjs
-          # Tcl warm snapshot (issue #805 follow-on): the two-phase tcl_snapshot driver — warm eval_run over
-          # the restored snapshot must match the cold _start byte-for-byte, and isolation must hold (Tcl's
+          # Tcl warm snapshot (issue #805 follow-on): the two-phase tcl_snapshot driver — warm eval_run over the
+          # restored snapshot must match the cold _start byte-for-byte, and isolation must hold (Tcl's
           # warm+JIT declines, so interpreter-only). The tcl_snapshot.temen is deploy-built (Tcl fetch +
           # toolchain isn't in this job), so this SKIPs cleanly when it's absent.
           node tcl-warm-snapshot-test.mjs
@@ -1361,7 +1522,6 @@ jobs:
           # completion (temen_durable_thaw_resume), with the grown-page content surviving the reload.
           # No assets — parses in-page via temen_parse; benign resource 404s (deploy-built cards) don't gate it.
           node browser-durable-persist-reload-test.mjs
-          node browser-play-editor-test.mjs
           # #1457 (the #1454 moment design): the playground's reactor **scrub bar** — time travel over a
           # running guest. Drives the real page: the keyframe ladder builds as the run goes, input is
           # taped, the DOM controls seek through the engine's moments reproducibly, Resume abandons the
@@ -1376,127 +1536,15 @@ jobs:
           # that a save comes back on the tier it was taken on, whatever the wasm-JIT toggle says. Uses
           # the committed `bounce.temen` — no built asset.
           node browser-play-savestate-test.mjs
-          # #1392 — the chibicc card's separate-compilation path in the *wasm* cdylib: the committed
-          # prebuilt libc unit (`web/assets/pg_libc.temeno`) goes resident, the user's C compiles as a
-          # small program unit against libc declarations only, `temen_link_encode_lib` links it straight
-          # to runnable module bytes, and it runs — asserted against the whole-program path's output, so
-          # the two agree. Also prints the in-engine win (measured here: 5.4 s → 0.47 s, 11.6x; IR
-          # 511 KB → 2.7 KB). SKIPs without the wasm build or either asset.
-          node browser-pg-libc-test.mjs
-          # chibicc compile-time on V8 (bytecode vs wasm-JIT) — prints the speedup and asserts the two
-          # tiers emit byte-identical IR (a second guard alongside coop_tierup_driver.rs's chibicc root
-          # leaf). Uses the committed/
-          # staged chibicc.temen; SKIPs if it's absent. Timing is informational — it only FAILs on IR
-          # divergence. See SELFHOST_C.md §7 (wasm-JIT tier) / PR #483.
-          node bench_chibicc_jit.mjs
-          node pg-reload-test.mjs
           # The temen-posix shell card (STAGE1.md): stage the committed shell fixture into web/assets,
           # then drive `temen_run_shell` in real Chromium and assert the script's stdout. The test
           # skips cleanly if the asset is absent, so the copy is what makes it actually run.
-          # ALL FOUR of the test's gate assets — it SKIPs (exit 0) when any is absent, and copying
-          # only shell.temen left it silently skipping on every PR (stage_runner/primes/upper are
-          # otherwise staged by build-onramp-assets.mjs, which runs later and only on a main push).
-          # That silent skip is how the wasm32 personality-clock panic (Instant::now in
-          # temen_posix::grant) went unnoticed until the #1080 bash card hit it.
           cp tests/fixtures/shell.temen tests/fixtures/stage_runner.temen \
              tests/fixtures/primes.temen tests/fixtures/upper.temen web/assets/
           node browser-shell-test.mjs
-          # The real-GNU-bash card (#1080): drive `temen_run_bash` in Chromium — fork per pipeline
-          # stage, execve image-replace per /bin coreutil, CorePipe parks, blocking waitpid — and
-          # assert the script's stdout. SKIPs cleanly when the deploy-built bash.temen is absent
-          # (the fail-soft staging step above), so it reds only on a real engine/card regression.
-          node browser-bash-test.mjs
-          # The interactive bash card (#1122): drive the play-page UI — Run starts a live `bash -i`
-          # session (a session Worker blocked in temen_bash_session + a control Worker feeding the
-          # #797 line discipline / draining output), type a builtin and a fork+exec'd coreutil at
-          # the prompt, ^D exits. SKIPs with the batch test when bash.temen is absent.
-          node browser-bash-interactive-test.mjs
-          # The interactive bash card's JOB TABLE with several jobs (#798 multiple concurrent jobs):
-          # ^Z two `cat`s so both sit stopped, `jobs` lists them with the [1]-/[2]+ previous/current
-          # markers, `fg %1`/`fg %2` resume each by spec. SKIPs with the batch when bash.temen is absent.
-          node browser-bash-jobs-test.mjs
-          # Background job launch (#798 bg/&): `seq 3 &` runs in its own pgroup without a terminal
-          # handoff or a blocking wait — bash prints `[1] pid`, the prompt stays usable, and the async
-          # `[1]+ Done` posts on the next prompt. SKIPs with the batch when bash.temen is absent.
-          node browser-bash-bg-test.mjs
-          # Background terminal-read stop (#1198): `cat &` reads the terminal from a background pgroup,
-          # so SIGTTIN stops it (`[1]+ Stopped cat`) — the exec'd reader is benched at its syscall
-          # boundary instead of spinning on -ERESTART, and the prompt stays usable with no input steal;
-          # `fg %1` + ^D resumes and ends it. SKIPs with the batch when bash.temen/bin_cat.temen is absent.
-          node browser-bash-bg-tty-test.mjs
-          # Kill of a stopped job (#1215): `kill -9 %1` on a SIGTTIN-stopped `cat &` really terminates
-          # it — the cooperative driver's loop-top kill sweep finalizes the benched domain (retired
-          # WIFSIGNALED) — the job leaves the table (`[1]+ Killed/Signal`) and `^D` exits cleanly with no
-          # "There are stopped jobs" hold. SKIPs with the batch when bash.temen/bin_cat.temen is absent.
-          node browser-bash-kill-stopped-test.mjs
-          # `bg` of a stopped terminal reader (#1198 tail): after `cat &` SIGTTIN-stops, `bg %1` resumes
-          # it — and the resumed `cat`, still a background reader, SIGTTIN-RE-stops on its re-issued read
-          # rather than STEALING the shell's input (the original ping-pong). The next command RUNS (its
-          # output prints) and `cat` bounces back to `[1]+ Stopped`. SKIPs with the batch when
-          # bash.temen/bin_cat.temen/bin_echo.temen is absent.
-          node browser-bash-bg-resume-test.mjs
-          # Interactive ^C of a foreground job (#1262): a foreground `cat` blocks reading the terminal;
-          # ^C (VINTR→SIGINT at the fg group) TERMINATES it (default action) and the shell returns to a
-          # usable prompt — `$?` is 130 (128+SIGINT) and a following command runs. Before #1262 the coop
-          # pump slept through the terminate of a parked twin (no `set_kill` bell ring) and deadlocked.
-          # SKIPs with the batch when bash.temen/bin_cat.temen is absent.
-          node browser-bash-ctrl-c-test.mjs
-          # Readline line editing (#802 readline rung): the staged bash.temen is the READLINE variant
-          # (build-bash-assets.mjs default), keystrokes reach the terminal one key at a time, and the
-          # pane is a terminal model — Backspace edits the composed line (`\b \b` rendered as an
-          # erase), ArrowUp recalls the previous command, ^D exits. SKIPs when bash.temen is absent.
-          node browser-bash-readline-test.mjs
-          # The cooperative SUSPEND/RESUME session card (#1122 route (a)): one Worker owns a resumable
-          # run, `temen_bash_coop_pump` returns idle at the prompt instead of blocking on a doorbell, keys
-          # are fed and the run pumped again — the interactive E2E's whole script (builtin, ^C, exec'd
-          # seq, ^Z/fg, ^D) on that driver. SKIPs when bash.temen is absent.
-          node browser-bash-coop-session-test.mjs
           # DAP-over-bytecode debugger through the wasm FFI: drive a full initialize→launch→breakpoint→
           # variables→terminate conversation in Chromium on the bytecode engine (DEBUGGING.md).
           node browser-dap-test.mjs
-
-      # ---- Pages deploy (main push only): assemble the site this job already built, then upload it as a
-      # Pages artifact for the `deploy-pages` job. FAIL-SOFT by construction — the step never exits
-      # nonzero, so a Pages-asset hiccup can't red this required gate; a missing REQUIRED asset just sets
-      # `ok=false` and the deploy is skipped (the scheduled `pages.yml` fallback catches it later, via its
-      # DEPLOYED_SHA gate). Mirrors `pages.yml`'s assemble+verify (same working-directory + commands).
-      - name: assemble + verify playground site
-        id: pages_site
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        working-directory: browser
-        run: |
-          # The on-ramp module assets the site references but this job doesn't otherwise build
-          # (sqlite/lua/tcl/doom/gpu_shader + the shell command chain). Fail-soft: a MAY_BE_ABSENT card
-          # (doom/tcl) degrades to a hint; a required-asset miss is caught by check-play-assets below.
-          node build-onramp-assets.mjs || echo "on-ramp assets: some skipped"
-          SITE="$GITHUB_WORKSPACE/_site"
-          mkdir -p "$SITE/web/assets" "$SITE/target/wasm32-unknown-unknown/release"
-          cp -r web/. "$SITE/web/"
-          cp target/wasm32-unknown-unknown/release/temen_browser.wasm "$SITE/target/wasm32-unknown-unknown/release/"
-          cat > "$SITE/index.html" <<'HTML'
-          <!doctype html>
-          <html lang="en"><head><meta charset="utf-8" />
-          <meta http-equiv="refresh" content="0; url=web/play.html" />
-          <title>Temen playground</title></head>
-          <body><p>Redirecting to the <a href="web/play.html">Temen playground</a>…</p></body></html>
-          HTML
-          # Marker the scheduled pages.yml gate reads to know the site is already at HEAD (skip its build).
-          echo "$GITHUB_SHA" > "$SITE/DEPLOYED_SHA"
-          echo "assembled:"; find "$SITE" -type f | sed "s|$SITE|_site|"
-          # Reachability gate (ISSUES.md I26/I42/I49): a required asset missing ⇒ skip the deploy rather
-          # than ship a 404 — but never fail this required job over it.
-          if node check-play-assets.mjs --site "$SITE"; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "playground site incomplete — skipping Pages deploy (see check-play-assets)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/configure-pages@v5
-        if: steps.pages_site.outputs.ok == 'true'
-        with: { enablement: true }
-      - uses: actions/upload-pages-artifact@v3
-        if: steps.pages_site.outputs.ok == 'true'
-        with: { path: _site }
 
   # The nim card battery, split out of `browser-real`, whose critical path it used to be. Every script
   # here needs only the *committed* `web/assets` (`nimony.blob`) plus the threads wasm module. So this

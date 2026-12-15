@@ -2814,7 +2814,9 @@ pub enum Inst {
 // verify, every compile and the tree-walker walk them, so a variant whose fields would make it larger
 // boxes them: the call variants below, and `DataSym`.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Inst>() == 24);
+const _: () = {
+    assert!(core::mem::size_of::<Inst>() == 24);
+};
 
 /// [`Inst::CallIndirect`]'s fields.
 #[derive(Clone, PartialEq, Debug)]
