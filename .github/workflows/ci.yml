@@ -61,6 +61,10 @@ env:
   # version's cached bitcode + cluster, skip the rebuild, and ship the old Postgres — silently.
   TEMEN_PG_VER: "17.5"
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
 
   # Fast transitive change detector (#3380): on `pull_request`, lets heavy capstone jobs
@@ -106,6 +110,10 @@ jobs:
   check:
     name: build · test · fmt · clippy
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/temen-ci:latest
+    defaults:
+      run:
+        shell: bash
     # Backstop for an unforeseen liveness hang (e.g. ISSUES.md I7): bound the job to minutes, not
     # GitHub's 6 h default, so a wedged test fails the run instead of sitting stuck for hours.
     timeout-minutes: 30
@@ -124,19 +132,6 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - name: cache cargo-nextest archive
-        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4
-        with:
-          path: ~/.cache/temen-ci/nextest
-          key: nextest-${{ runner.os }}-${{ hashFiles('scripts/ci/install-nextest.sh') }}
-      - name: install cargo-nextest
-        timeout-minutes: 5
-        run: bash scripts/ci/install-nextest.sh
-      # Install mingw cross toolchain + mold fast linker (#3378) through the single apt-install seam.
-      - name: install mingw cross toolchain and mold
-        timeout-minutes: 15
-        uses: ./.github/actions/apt-install
-        with: { packages: "gcc-mingw-w64-x86-64 mold" }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # #3378 / #2595: integration test binary consolidation + mold eliminate the parallel-link
@@ -520,17 +515,16 @@ jobs:
     # re-records the baseline with `--update`, which puts the change in its diff.
     name: instruction-count guard
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/temen-ci:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with: { toolchain: "${{ env.RUST_STABLE }}" }
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      # From the cached debs (#2947): a run reaches Ubuntu's archive only when the cache is empty.
-      - name: install valgrind
-        timeout-minutes: 15
-        uses: ./.github/actions/apt-install
-        with: { packages: valgrind }
       # The runner's CPU and valgrind, in the log: the gated counts must not depend on either.
       - run: valgrind --version && grep -m1 'model name' /proc/cpuinfo
       - run: bash scripts/ci/ir-guard.sh
@@ -1492,8 +1486,15 @@ jobs:
     name: real-browser nim cards
     needs: [changes]
     if: needs.changes.outputs.browser == 'true' || needs.changes.outputs.nim == 'true'
-    # Pinned for the same reason as `browser-real`: Playwright 1.56.1 refuses Ubuntu 26.04.
-    runs-on: ubuntu-24.04
+    # Pre-baked container (#3380) bundles Playwright 1.56.1 + Chromium on Ubuntu 24.04 so this job
+    # never downloads Playwright or Chromium from npm/CDN per run.
+    runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/temen-ci:latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /root/.cache/ms-playwright
     # Same #1175 backstop as `browser-real`: these are the multi-Worker batteries, and a lost wakeup
     # must red in minutes rather than run to GitHub's 6-hour default. The job is ~8 min cold.
     timeout-minutes: 30
@@ -1505,13 +1506,9 @@ jobs:
       # root and `crates/temen-llvm` caches that job restores would be dead weight in this one.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { workspaces: browser }
-      # Same I34 stall bound, and the same no-`--with-deps` install (#1788), as `browser-real`'s copy.
-      - name: Install Playwright + Chromium
-        timeout-minutes: 10
+      - name: Link pre-baked Playwright module
         working-directory: browser
-        run: |
-          npm install playwright@1.56.1
-          npx playwright install chromium
+        run: ln -sfn "$(npm root -g)" node_modules
       - name: Build threads module
         working-directory: browser
         run: |
