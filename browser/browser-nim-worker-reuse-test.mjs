@@ -10,7 +10,12 @@ import { dirname } from 'node:path';
 import { existsSync } from 'node:fs';
 const ROOT = dirname(fileURLToPath(import.meta.url));
 async function loadChromium() {
-  for (const s of ['playwright', '/opt/node22/lib/node_modules/playwright/index.js']) {
+  for (const s of [
+    'playwright',
+    '/opt/node22/lib/node_modules/playwright/index.js',
+    '/usr/lib/node_modules/playwright/index.js',
+    '/usr/local/lib/node_modules/playwright/index.js',
+  ]) {
     try { const m = await import(s); return m.chromium ?? m.default?.chromium; } catch {}
   }
   throw new Error('playwright not found');
