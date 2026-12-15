@@ -17,6 +17,9 @@ temen-ir.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle = "0.8"
+
 [lints.rust]
-# `--cfg loom` is set manually for loom model-checking runs; tell rustc it's expected.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+# `--cfg loom` and `--cfg shuttle` are set manually for model-checking runs; tell rustc they're expected.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)'] }

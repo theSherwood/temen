@@ -132,7 +132,7 @@ impl WaitSlot {
     /// Non-blocking twin of [`Self::wake`] for callers that must never block on a mutex (e.g. a
     /// browser main thread calling `RunDoor::stop()`). Returns `None` if the slot lock is busy,
     /// or `Some(woke)` once updated.
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn try_wake(&self, reason: WakeReason) -> Option<bool> {
         let mut g = match self.state.try_lock() {
             Ok(g) => g,
@@ -197,7 +197,7 @@ impl WaitSlot {
     }
 
     /// Block the current OS thread until woken or `timeout` elapses (real builds only).
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn wait_timeout_blocking(&self, timeout: std::time::Duration) -> Option<WakeReason> {
         let deadline = std::time::Instant::now() + timeout;
         let mut g = lock_unpoisoned(&self.state);
@@ -222,7 +222,7 @@ impl WaitSlot {
 
     /// Like [`Self::wait_timeout_blocking`], reading monotonic nanoseconds from `now_ns` instead of
     /// `std::time::Instant::now()` (which panics on `wasm32`).
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn wait_timeout_blocking_with_clock(
         &self,
         timeout: std::time::Duration,
@@ -1218,7 +1218,7 @@ impl WaitIndex {
     /// Non-blocking wake of every queued waiter across all domains (for a browser main thread
     /// calling `RunDoor::stop()`, which cannot block on any mutex). Returns `true` once every
     /// queued waiter has been woken, or `false` if any lock was busy (caller retries).
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn try_wake_all(&self, reason: WakeReason) -> bool {
         let mut st = match self.state.try_lock() {
             Ok(g) => g,
@@ -1315,7 +1315,7 @@ impl WaitIndex {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
     use crate::types::{MemSpaceId, WaitableId};

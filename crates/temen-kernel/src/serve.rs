@@ -794,7 +794,7 @@ impl ServeQueue {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
     use crate::types::{ContextId, ContextKind, DomainId};

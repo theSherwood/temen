@@ -439,3 +439,88 @@ mod tests {
         assert_eq!(w.span_checked(u64::MAX, 2), None); // ptr+len overflow faults (no wrap)
     }
 }
+
+/// Bounded model checking proofs for the trap-confinement security hinge (`DESIGN.md` §4 / #3382).
+/// Proves exact equivalence against a non-overflowing `u128` oracle across the entire input space
+/// of `u64`/`u32`/`u8` inputs (`cargo kani -p temen-mask`).
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn window_constructors_maintain_invariants() {
+        let log2: u8 = kani::any();
+        let mapped: u64 = kani::any();
+        let w_full = Window::new(log2);
+        assert!(w_full.reserved().is_power_of_two());
+        assert_eq!(w_full.mapped(), w_full.reserved());
+
+        let w = Window::with_mapped(log2, mapped);
+        assert!(w.reserved().is_power_of_two());
+        assert!(w.mapped() <= w.reserved());
+    }
+
+    #[kani::proof]
+    fn window_checked_exact_confinement() {
+        let log2: u8 = kani::any();
+        let mapped: u64 = kani::any();
+        let addr: u64 = kani::any();
+        let offset: u64 = kani::any();
+        let width: u32 = kani::any();
+
+        let w = Window::with_mapped(log2, mapped);
+        let end_u128 = (addr as u128) + (offset as u128) + (width as u128);
+        let in_bounds = end_u128 <= (w.mapped() as u128);
+
+        match w.checked(addr, offset, width) {
+            Some(eff) => {
+                assert!(in_bounds);
+                assert_eq!(eff as u128, (addr as u128) + (offset as u128));
+                assert!((eff as u128) + (width as u128) <= (w.mapped() as u128));
+                assert!((eff as u128) + (width as u128) <= (w.reserved() as u128));
+            }
+            None => assert!(!in_bounds),
+        }
+    }
+
+    #[kani::proof]
+    fn window_checked_reserved_exact_confinement() {
+        let log2: u8 = kani::any();
+        let mapped: u64 = kani::any();
+        let addr: u64 = kani::any();
+        let offset: u64 = kani::any();
+        let width: u32 = kani::any();
+
+        let w = Window::with_mapped(log2, mapped);
+        let end_u128 = (addr as u128) + (offset as u128) + (width as u128);
+        let in_reserved = end_u128 <= (w.reserved() as u128);
+
+        match w.checked_reserved(addr, offset, width) {
+            Some(eff) => {
+                assert!(in_reserved);
+                assert_eq!(eff as u128, (addr as u128) + (offset as u128));
+                assert!((eff as u128) + (width as u128) <= (w.reserved() as u128));
+            }
+            None => assert!(!in_reserved),
+        }
+    }
+
+    #[kani::proof]
+    fn window_span_checked_exact_confinement() {
+        let log2: u8 = kani::any();
+        let mapped: u64 = kani::any();
+        let ptr: u64 = kani::any();
+        let len: u64 = kani::any();
+
+        let w = Window::with_mapped(log2, mapped);
+        let in_bounds = len == 0 || ((ptr as u128) + (len as u128)) <= (w.reserved() as u128);
+
+        match w.span_checked(ptr, len) {
+            Some(a) => {
+                assert!(in_bounds);
+                assert_eq!(a, ptr);
+            }
+            None => assert!(!in_bounds),
+        }
+    }
+}

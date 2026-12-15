@@ -634,7 +634,7 @@ pub trait LifecycleHooks: Send + Sync {
     fn on_domain_exit(&self, _domain: DomainId, _exit: &ContextExit) {}
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
 
