@@ -1684,7 +1684,15 @@ impl DomainWorld {
                         return Err(Trap::MemoryFault);
                     }
                     initial_mem_bytes = bytes;
-                    let res_log2 = reserved_size_log2.unwrap_or(size_log2).max(size_log2);
+                    let min_res_log2 = if compiled.min_reserved > 0 {
+                        compiled.min_reserved.trailing_zeros() as u8
+                    } else {
+                        0
+                    };
+                    let res_log2 = reserved_size_log2
+                        .unwrap_or(size_log2)
+                        .max(size_log2)
+                        .max(min_res_log2);
                     if charge_child_va {
                         let reserved = 1u64.checked_shl(u32::from(res_log2)).ok_or_else(|| {
                             runtime.budgets.refund_mem(budget, bytes);

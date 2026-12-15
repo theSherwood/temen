@@ -1199,15 +1199,20 @@ mod leaf {
                 return Err(JitError::Malformed);
             };
             let n_params = entry_fn.params.len();
+            let mem_size_log2 = m.memory.map(|mc| mc.size_log2);
+            let min_reserved_log2 = mem_size_log2.map(|sz| reserved_log2.max(sz));
             let compiled = Arc::new(
-                crate::kernel_engine::compile_kernel_module_freezable(
+                crate::kernel_engine::compile_kernel_module_with_opts(
                     m,
-                    BoundMode::DynamicVmCtx,
-                    false,
+                    crate::kernel_engine::KernelCompileOpts {
+                        bound_mode: BoundMode::DynamicVmCtx,
+                        freezable: false,
+                        min_reserved_log2,
+                        ..Default::default()
+                    },
                 )
                 .map_err(map_compile_err)?,
             );
-            let mem_size_log2 = m.memory.map(|mc| mc.size_log2);
             let initial_data = m
                 .data
                 .iter()

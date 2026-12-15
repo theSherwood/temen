@@ -74,15 +74,36 @@ pub const PIC_SLOT_UNIT_ID: u32 = u32::MAX;
 /// immutable and live for the table's lifetime, concurrent `Jit.install` / `Jit.uninstall` on
 /// another thread can never pair one install's `type_id`, `code_ptr`, and `got`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct KernelFnRecord {
     pub type_id: u64,
-    pub code_ptr: *const u8,
+    pub code_ptr: AtomicPtr<u8>,
     pub got: *const c_void,
 }
 
-// SAFETY: `code_ptr` points into immutable finalized JIT memory; `got` points into immutable
-// `KernelGot` storage owned by `KernelFnTable`; `type_id` is plain data.
+impl KernelFnRecord {
+    #[inline]
+    pub(crate) fn new(type_id: u64, code_ptr: *const u8, got: *const c_void) -> Self {
+        Self {
+            type_id,
+            code_ptr: AtomicPtr::new(code_ptr as *mut u8),
+            got,
+        }
+    }
+
+    #[inline]
+    pub fn load_code(&self) -> *const u8 {
+        self.code_ptr.load(Ordering::Acquire) as *const u8
+    }
+
+    #[inline]
+    pub(crate) fn store_code(&self, p: *const u8) {
+        self.code_ptr.store(p as *mut u8, Ordering::Release);
+    }
+}
+
+// SAFETY: `code_ptr` points into immutable finalized JIT memory (or null before D76 lazy compile);
+// `got` points into immutable `KernelGot` storage owned by `KernelFnTable`; `type_id` is plain data.
 unsafe impl Send for KernelFnRecord {}
 unsafe impl Sync for KernelFnRecord {}
 
@@ -91,7 +112,7 @@ unsafe impl Sync for KernelFnRecord {}
 /// `Trap::IndirectCallType` before reading `code_ptr`.
 static KERNEL_PADDING_RECORD: KernelFnRecord = KernelFnRecord {
     type_id: TypeId::PADDING.0,
-    code_ptr: core::ptr::null(),
+    code_ptr: AtomicPtr::new(core::ptr::null_mut()),
     got: core::ptr::null(),
 };
 
@@ -279,7 +300,7 @@ impl KernelFnTable {
                         lib_idx: dst_lib,
                         func_idx,
                     } => (
-                        libs[dst_lib].own_records[func_idx as usize].code_ptr,
+                        libs[dst_lib].own_records[func_idx as usize].load_code(),
                         got_ptrs[dst_lib],
                     ),
                     LinkedCallTarget::CapThunk { call_sym_idx } => {
@@ -313,12 +334,8 @@ impl KernelFnTable {
         for (lib_idx, lib) in libs.iter().enumerate() {
             let lib_got = linked_gots[lib_idx].words.as_ptr() as *const c_void;
             let fbase = fbases[lib_idx] as usize;
-            for (fi, &orig) in lib.own_records.iter().enumerate() {
-                let boxed = Box::new(KernelFnRecord {
-                    type_id: orig.type_id,
-                    code_ptr: orig.code_ptr,
-                    got: lib_got,
-                });
+            for (fi, orig) in lib.own_records.iter().enumerate() {
+                let boxed = Box::new(KernelFnRecord::new(orig.type_id, orig.load_code(), lib_got));
                 let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
                 installed_records.push(boxed);
                 slots_vec[fbase + fi] = AtomicPtr::new(ptr);
@@ -428,12 +445,13 @@ impl KernelFnTable {
             let rec_ptr = self.slots[idx].load(Ordering::Acquire);
             // SAFETY: slots `< n_own` point to immutable `base.own_records` or pinned
             // `installed_records` living for the entire lifetime of `self`.
-            let rec = unsafe { *rec_ptr };
-            if rec.type_id == TypeId::PADDING.0 || rec.code_ptr.is_null() {
+            let rec = unsafe { &*rec_ptr };
+            let code_ptr = rec.load_code();
+            if rec.type_id == TypeId::PADDING.0 || code_ptr.is_null() {
                 return None;
             }
             let w = pic.layout.call_sym_word(ci);
-            boxed[w] = rec.code_ptr as usize as u64;
+            boxed[w] = code_ptr as usize as u64;
             boxed[w + 1] = rec.got as usize as u64;
         }
         let handle = KernelGotHandle(boxed.as_ptr() as *const c_void);
@@ -466,8 +484,9 @@ impl KernelFnTable {
         func_idx: u32,
         got: KernelGotHandle,
     ) -> Option<u32> {
-        let mut rec = *module.own_records.get(func_idx as usize)?;
-        rec.got = got.0;
+        let orig = module.own_records.get(func_idx as usize)?;
+        let code_ptr = module.ensure_func_compiled(func_idx as usize).ok()?;
+        let rec = KernelFnRecord::new(orig.type_id, code_ptr, got.0);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let slot = (self.n_own..self.slots.len()).find(|&i| st.slot_meta[i].is_none())?;
         let boxed = Box::new(rec);
@@ -500,15 +519,17 @@ impl KernelFnTable {
         if idx < self.n_own || idx >= self.slots.len() {
             return false;
         }
-        let Some(&orig) = module.own_records.get(func_idx as usize) else {
+        let Some(orig) = module.own_records.get(func_idx as usize) else {
+            return false;
+        };
+        let Ok(code_ptr) = module.ensure_func_compiled(func_idx as usize) else {
             return false;
         };
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.slot_meta[idx].is_some() {
             return false;
         }
-        let mut rec = orig;
-        rec.got = got.0;
+        let rec = KernelFnRecord::new(orig.type_id, code_ptr, got.0);
         let boxed = Box::new(rec);
         let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
         st.installed_records.push(boxed);
@@ -619,9 +640,11 @@ impl KernelFnTable {
         for (fi, &s) in slots.iter().enumerate() {
             let idx = s as usize;
             if idx >= self.n_own && idx < self.slots.len() {
-                if let Some(&orig) = module.own_records.get(fi) {
-                    let mut rec = orig;
-                    rec.got = got.0;
+                if let Some(orig) = module.own_records.get(fi) {
+                    let Ok(code_ptr) = module.ensure_func_compiled(fi) else {
+                        continue;
+                    };
+                    let rec = KernelFnRecord::new(orig.type_id, code_ptr, got.0);
                     let boxed = Box::new(rec);
                     let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
                     st.installed_records.push(boxed);
@@ -735,6 +758,9 @@ pub struct KernelVmCtx {
     /// Host-only concrete `&B` pointer paired with `cap_fast_tramp` (valid for the lifetime of
     /// `KernelBridgeHolder.bridge`).
     pub cap_fast_data: *const c_void,
+    /// Host-only pointer to the owning [`CompiledKernelModule`] for D76 lazy per-function
+    /// compilation (`krt_lazy_compile`, `#3411`). Strictly host-only; inaccessible to guest code.
+    pub lazy_owner: *const c_void,
 }
 
 /// Signature of a host-only `krt_cap_call_r` fast-path trampoline stored in `KernelVmCtx`.
@@ -2714,9 +2740,44 @@ struct UnitInvokeTarget {
 unsafe impl Send for UnitInvokeTarget {}
 unsafe impl Sync for UnitInvokeTarget {}
 
+struct LazyCompileInner {
+    jit: crate::code_ranges::NewModule,
+    compiled_count: usize,
+    code_bytes: usize,
+}
+
+/// On-demand per-function Cranelift compilation state for lazy [`CompiledKernelModule`]s
+/// (D76 / `#3411`). Only locked on a function's first-ever invocation; steady-state calls read
+/// `own_records[idx].code_ptr` lock-free with `Acquire` ordering.
+struct LazyCompileState {
+    inner: Mutex<LazyCompileInner>,
+    module: Arc<IrModule>,
+    func_ids: Vec<FuncId>,
+    host: HostThunks,
+    bound_mode: BoundMode,
+    baked_reserved: u64,
+    min_reserved: u64,
+    demand_pages: u64,
+    freezable: bool,
+    table_len: u64,
+    contracts: Vec<Option<crate::validate::Contract>>,
+    type_contracts: KernelTypeContracts,
+    window: Option<crate::validate::WindowLayout>,
+}
+
+// SAFETY: `LazyCompileInner::jit` is protected by `inner: Mutex<_>`, and all remaining fields
+// are immutable compile metadata shared across threads.
+unsafe impl Send for LazyCompileState {}
+unsafe impl Sync for LazyCompileState {}
+
+enum ModuleJit {
+    Eager(#[allow(dead_code)] Box<crate::code_ranges::NewModule>),
+    Lazy(Box<LazyCompileState>),
+}
+
 /// Immutable finalized Cranelift native code artifact for `Engine::Cranelift`.
 pub struct CompiledKernelModule {
-    _jit: crate::code_ranges::NewModule,
+    _jit: ModuleJit,
     /// Immutable dispatch records for this module's own functions (`0..m.funcs.len()`).
     pub own_records: Box<[KernelFnRecord]>,
     /// Default immutable 8-byte atomic slot table (used when no per-domain `KernelFnTable` is
@@ -2780,7 +2841,123 @@ unsafe impl Sync for CompiledKernelModule {}
 impl CompiledKernelModule {
     /// Total emitted machine-code bytes (guest functions + trampolines) owned by this module.
     pub fn code_bytes(&self) -> usize {
-        self.code_bytes
+        match &self._jit {
+            ModuleJit::Eager(_) => self.code_bytes,
+            ModuleJit::Lazy(state) => self.code_bytes.saturating_add(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .code_bytes,
+            ),
+        }
+    }
+
+    /// True if this module compiles guest functions lazily on first call (D76 / `#3411`).
+    pub fn is_lazy(&self) -> bool {
+        matches!(self._jit, ModuleJit::Lazy(_))
+    }
+
+    /// Number of guest functions compiled so far (`own_records.len()` for eager modules).
+    pub fn lazy_compiled_count(&self) -> usize {
+        match &self._jit {
+            ModuleJit::Eager(_) => self.own_records.len(),
+            ModuleJit::Lazy(state) => {
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .compiled_count
+            }
+        }
+    }
+
+    /// Ensure guest function `idx` has finalized native code, compiling and validating it on
+    /// demand for lazy modules (D76 / `#3411`). Lock-free on the steady-state hit path.
+    pub fn ensure_func_compiled(&self, idx: usize) -> Result<*const u8, Trap> {
+        let Some(rec) = self.own_records.get(idx) else {
+            return Err(Trap::IndirectCallType);
+        };
+        let ptr = rec.load_code();
+        if !ptr.is_null() {
+            return Ok(ptr);
+        }
+        let ModuleJit::Lazy(ref state) = self._jit else {
+            return Err(Trap::IndirectCallType);
+        };
+        let compile_on_current_stack = || -> Result<usize, Trap> {
+            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ptr = rec.load_code();
+            if !ptr.is_null() {
+                return Ok(ptr as usize);
+            }
+            let guest = crate::validate::Guest {
+                abi: crate::validate::Abi::Kernel {
+                    dynamic_window: state.bound_mode == BoundMode::DynamicVmCtx,
+                },
+                window: state.window,
+                table: state.table_len,
+                types: &state.type_contracts.contracts,
+                own: &state.type_contracts.own,
+                type_hashes: &state.type_contracts.hashes,
+                got: None,
+            };
+            let callee = |id: u32| state.contracts.get(id as usize).copied().flatten();
+            let mut ctx = cranelift_codegen::Context::new();
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let checked = {
+                let decls = inner.jit.declarations();
+                let isa = inner.jit.isa();
+                compile_one_guest_func(
+                    &state.module,
+                    idx,
+                    &state.func_ids,
+                    &state.host,
+                    state.bound_mode,
+                    state.baked_reserved,
+                    state.min_reserved,
+                    state.demand_pages,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    state.freezable,
+                    true,
+                    &guest,
+                    &callee,
+                    &mut ctx,
+                    &mut fb_ctx,
+                    decls,
+                    isa,
+                )
+                .map_err(|_| Trap::IndirectCallType)?
+            };
+            let code_len = checked.bytes().len();
+            crate::validate::define_checked(&mut inner.jit, state.func_ids[idx], &checked)
+                .map_err(|_| Trap::IndirectCallType)?;
+            inner
+                .jit
+                .finalize_definitions()
+                .map_err(|_| Trap::IndirectCallType)?;
+            let ptr = inner.jit.get_finalized_function(state.func_ids[idx]);
+            inner.compiled_count += 1;
+            inner.code_bytes = inner.code_bytes.saturating_add(code_len);
+            rec.store_code(ptr);
+            Ok(ptr as usize)
+        };
+        // Avoid running Cranelift inside a 256 KiB `KernelFiber` stack (where debug builds can
+        // exceed 256 KiB): hop onto a full OS stack only on the cold first-call miss.
+        #[cfg(all(fiber_rt, not(loom)))]
+        if in_kernel_fiber() {
+            return std::thread::scope(|s| {
+                s.spawn(compile_on_current_stack)
+                    .join()
+                    .unwrap_or(Err(Trap::IndirectCallType))
+            })
+            .map(|a| a as *const u8);
+        }
+        compile_on_current_stack().map(|a| a as *const u8)
     }
 
     /// Tight `[lo, hi)` virtual address span covering all finalized executable code in this module.
@@ -3033,7 +3210,10 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
-        let callee_ptr = self.own_records[idx].code_ptr;
+        let callee_ptr = match self.ensure_func_compiled(idx) {
+            Ok(p) => p,
+            Err(t) => return KernelRunOutcome::Trapped(t),
+        };
         self.run_entry_with_tramp(
             tramp,
             callee_ptr,
@@ -3083,7 +3263,10 @@ impl CompiledKernelModule {
         if args.len() != expected_args {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
-        let callee_ptr = self.own_records[idx].code_ptr;
+        let callee_ptr = match self.ensure_func_compiled(idx) {
+            Ok(p) => p,
+            Err(t) => return KernelRunOutcome::Trapped(t),
+        };
         self.run_entry_with_tramp(
             tramp,
             callee_ptr,
@@ -3161,6 +3344,7 @@ impl CompiledKernelModule {
             trampolines_len: tramp_len,
             cap_fast_tramp,
             cap_fast_data,
+            lazy_owner: (self as *const CompiledKernelModule) as *const c_void,
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -3286,7 +3470,7 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
-        let callee_ptr = self.own_records[idx].code_ptr;
+        let callee_ptr = self.ensure_func_compiled(idx)?;
         if self.min_reserved > 0 && memory.reserved() < self.min_reserved {
             return Err(Trap::MemoryFault);
         }
@@ -3330,6 +3514,7 @@ impl CompiledKernelModule {
             trampolines_len: tramp_len,
             cap_fast_tramp,
             cap_fast_data,
+            lazy_owner: (self as *const CompiledKernelModule) as *const c_void,
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -3379,6 +3564,7 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        let callee_ptr = self.ensure_func_compiled(idx)?;
         let args = [arg0, arg1];
         let mut results = [0i64; 1];
         let f: unsafe extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64) =
@@ -3388,7 +3574,7 @@ impl CompiledKernelModule {
             args.as_ptr(),
             results.as_mut_ptr(),
             ctx.mem_base,
-            entry.code_ptr as *const c_void,
+            callee_ptr as *const c_void,
             vmctx as *mut i64,
         );
         if let Some(t) = ctx.take_trap() {
@@ -3861,6 +4047,7 @@ impl KernelFiberInner {
                 trampolines_len: 0,
                 cap_fast_tramp: krt_cap_call_r_dyn,
                 cap_fast_data: core::ptr::null(),
+                lazy_owner: core::ptr::null(),
             },
             bridge_holder: core::mem::MaybeUninit::uninit(),
             bridge_init: false,
@@ -3937,6 +4124,7 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw).vmctx.upcall_depth.store(0, Ordering::Relaxed);
     (*raw).vmctx.trampolines = core::ptr::null();
     (*raw).vmctx.trampolines_len = 0;
+    (*raw).vmctx.lazy_owner = core::ptr::null();
     (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
     (*raw).yield_slot.yielder.set(core::ptr::null());
 
@@ -4048,6 +4236,7 @@ impl KernelFiber {
                 initial_got.0,
             ),
         };
+        let lazy_owner = Arc::as_ptr(&module) as *const c_void;
         let raw = alloc_fiber_inner();
         let (vmctx_addr, slot_addr) = unsafe {
             (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
@@ -4077,6 +4266,7 @@ impl KernelFiber {
                 trampolines_len: tramp_len,
                 cap_fast_tramp,
                 cap_fast_data,
+                lazy_owner,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -4151,7 +4341,7 @@ impl KernelFiber {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
-        let callee_addr = module.own_records[idx].code_ptr as usize;
+        let callee_addr = module.ensure_func_compiled(idx)? as usize;
         if module.min_reserved > 0 && memory.reserved() < module.min_reserved {
             return Err(Trap::MemoryFault);
         }
@@ -4171,6 +4361,7 @@ impl KernelFiber {
                 core::ptr::null(),
             ),
         };
+        let lazy_owner = Arc::as_ptr(&module) as *const c_void;
         let raw = alloc_fiber_inner();
         let mem_base_addr = memory.base() as usize;
         let (vmctx_addr, slot_addr, res_addr) = unsafe {
@@ -4203,6 +4394,7 @@ impl KernelFiber {
                 trampolines_len: tramp_len,
                 cap_fast_tramp,
                 cap_fast_data,
+                lazy_owner,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -4584,9 +4776,20 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         return;
     }
     let rec_ptr = (*ctx.fn_table.add(idx)).load(Ordering::Acquire);
-    let entry = *rec_ptr;
+    let entry = &*rec_ptr;
     let tramp = *ctx.trampolines.add(idx);
-    if entry.code_ptr.is_null() || tramp.is_null() || entry.type_id != want_ty {
+    if tramp.is_null() || entry.type_id != want_ty {
+        bridge_of(ctx).on_upcall_finished();
+        return;
+    }
+    let mut callee_ptr = entry.load_code();
+    if callee_ptr.is_null() && !ctx.lazy_owner.is_null() {
+        let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
+        if let Ok(p) = owner.ensure_func_compiled(idx) {
+            callee_ptr = p;
+        }
+    }
+    if callee_ptr.is_null() {
         bridge_of(ctx).on_upcall_finished();
         return;
     }
@@ -4613,7 +4816,7 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         args.as_ptr(),
         results.as_mut_ptr(),
         ctx.mem_base,
-        entry.code_ptr as *const c_void,
+        callee_ptr as *const c_void,
         vmctx as *mut i64,
     );
     // Normal return (did not longjmp): restore GOT, pop upcall depth, notify personality.
@@ -4627,6 +4830,20 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         return;
     }
     bridge_of(&*vmctx).on_upcall_finished();
+}
+
+/// Cold D76 lazy-compilation host thunk (`"krt_lazy_compile"`, `#3411`): compiles and validates
+/// `owner.own_records[func_idx]` on its first invocation and publishes `code_ptr` with `Release`.
+unsafe extern "C" fn krt_lazy_compile(vmctx: *mut KernelVmCtx, func_idx: u32) {
+    let ctx = &*vmctx;
+    if ctx.lazy_owner.is_null() {
+        ctx.raise_trap(Trap::IndirectCallType);
+        return;
+    }
+    let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
+    if let Err(t) = owner.ensure_func_compiled(func_idx as usize) {
+        ctx.raise_trap(t);
+    }
 }
 
 /// Cold unified safepoint slow path (`CallConv::PreserveAll` trampoline target `"krt_fuel_refill"`,
@@ -5638,6 +5855,7 @@ struct HostThunks {
     mem_copy: FuncId,
     mem_fill: FuncId,
     page_miss: FuncId,
+    lazy_compile: FuncId,
     #[cfg(setjmp_rt)]
     setjmp_slot: FuncId,
     #[cfg(setjmp_rt)]
@@ -5665,6 +5883,7 @@ struct LocalThunks {
     mem_copy: FuncRef,
     mem_fill: FuncRef,
     page_miss: FuncRef,
+    lazy_compile: FuncRef,
     #[cfg(setjmp_rt)]
     setjmp_slot: FuncRef,
     #[cfg(setjmp_rt)]
@@ -5686,12 +5905,155 @@ pub fn compile_kernel_module(
 
 /// Compile a verified [`IrModule`] with explicit `freezable` toggle (used by benchmarks to compare
 /// cold-path `TRAP_FREEZE` frame-capture stubs against non-freezable codegen, `#3319`).
+/// Power-of-two virtual reservation (`8 GiB`, `1 << 33`) guaranteed to cover any `ExtendI32U`
+/// (`0..=u32::MAX`) plus any 32-bit static offset + width (`<= 16`), allowing `in_window` elision
+/// of 100% of wasm32-style memory checks with zero `validate::x86` changes (`#3412`).
+pub const GUARDED_U32_RESERVED_LOG2: u8 = 33;
+
+/// Consolidated compile options for [`compile_kernel_module_with_opts`] (Invariant 15).
+#[derive(Clone, Copy)]
+pub struct KernelCompileOpts<'a> {
+    pub bound_mode: BoundMode,
+    pub demand_paged: bool,
+    pub freezable: bool,
+    /// When `true` (and no debug info / PIC / guest-JIT unit / `CodeDir` hit applies), defer
+    /// lowering and compiling each guest function until its first invocation (D76 / `#3411`).
+    pub lazy: bool,
+    /// Optional guaranteed minimum runtime virtual reservation (`log2`, clamped to `>= size_log2`
+    /// and `<= 40`). When `>= 33` (8 GiB), `in_window` elides all `ExtendI32U` accesses (`#3412`).
+    pub min_reserved_log2: Option<u8>,
+    pub code_dir: Option<&'a crate::CodeDir>,
+    pub precomputed_digest: Option<[u8; 32]>,
+}
+
+impl Default for KernelCompileOpts<'_> {
+    fn default() -> Self {
+        Self {
+            bound_mode: BoundMode::DynamicVmCtx,
+            demand_paged: false,
+            freezable: true,
+            lazy: false,
+            min_reserved_log2: None,
+            code_dir: None,
+            precomputed_digest: None,
+        }
+    }
+}
+
+/// Returns `true` when `m` declares linear memory (`size_log2 <= 32`) and contains at least one
+/// memory access whose address operand is directly zero-extended from `i32` (`ExtendI32U`,
+/// typical of wasm32 modules), so raising `min_reserved` to [`GUARDED_U32_RESERVED_LOG2`] elides
+/// its bounds checks (`#3412`).
+pub fn module_uses_u32_mem_addrs(m: &IrModule) -> bool {
+    let Some(mem) = m.memory.as_ref() else {
+        return false;
+    };
+    if mem.size_log2 > 32 {
+        return false;
+    }
+    for f in &m.funcs {
+        let mut blk_u32: Vec<Vec<bool>> = Vec::with_capacity(f.blocks.len());
+        for blk in &f.blocks {
+            let mut flags =
+                Vec::with_capacity(blk.params.len() + blk.captures.len() + blk.insts.len());
+            flags.resize(blk.params.len(), false);
+            for &(anc_blk, anc_val) in &blk.captures {
+                let is_u32 = blk_u32
+                    .get(anc_blk as usize)
+                    .and_then(|v| v.get(anc_val as usize))
+                    .copied()
+                    .unwrap_or(false);
+                flags.push(is_u32);
+            }
+            for inst in &blk.insts {
+                let addr_idx = match inst {
+                    Inst::Load { addr, .. }
+                    | Inst::Store { addr, .. }
+                    | Inst::V128Load { addr, .. }
+                    | Inst::V128Store { addr, .. }
+                    | Inst::AtomicLoad { addr, .. }
+                    | Inst::AtomicStore { addr, .. }
+                    | Inst::AtomicRmw { addr, .. }
+                    | Inst::AtomicCmpxchg { addr, .. } => Some(*addr),
+                    _ => None,
+                };
+                if let Some(a) = addr_idx {
+                    if flags.get(a as usize).copied().unwrap_or(false) {
+                        return true;
+                    }
+                }
+                let nres = temen_verify::inst_result_count(inst, m);
+                let produces_u32 = matches!(
+                    inst,
+                    Inst::Convert {
+                        op: ConvOp::ExtendI32U,
+                        ..
+                    }
+                );
+                for _ in 0..nres {
+                    flags.push(produces_u32);
+                }
+            }
+            blk_u32.push(flags);
+        }
+    }
+    false
+}
+
+/// Compile a verified [`IrModule`] using consolidated [`KernelCompileOpts`] (Invariant 15).
+pub fn compile_kernel_module_with_opts(
+    m: &IrModule,
+    opts: KernelCompileOpts<'_>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, replayed) = compile_kernel_unit_inner(
+        m,
+        opts.bound_mode,
+        0,
+        None,
+        opts.demand_paged,
+        opts.code_dir,
+        opts.precomputed_digest,
+        None,
+        opts.freezable,
+        opts.min_reserved_log2,
+        opts.lazy,
+    )?;
+    if !replayed {
+        crate::record_module_compile();
+    }
+    Ok(compiled)
+}
+
+/// Compile a verified [`IrModule`] lazily (D76 / `#3411`): guest functions are lowered,
+/// compiled, and validated on first invocation rather than upfront.
+pub fn compile_kernel_module_lazy(
+    m: &IrModule,
+    bound_mode: BoundMode,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_module_with_opts(
+        m,
+        KernelCompileOpts {
+            bound_mode,
+            lazy: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Like [`compile_kernel_module`], with an explicit `freezable` toggle (`#3411`).
 pub fn compile_kernel_module_freezable(
     m: &IrModule,
     bound_mode: BoundMode,
     freezable: bool,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_module_cached_with_opts(m, bound_mode, false, freezable, None, None)
+    compile_kernel_module_with_opts(
+        m,
+        KernelCompileOpts {
+            bound_mode,
+            freezable,
+            ..Default::default()
+        },
+    )
 }
 
 /// Compile a verified [`IrModule`] with optional §2.2 `demand_paged` inline access-table checks
@@ -5701,7 +6063,14 @@ pub fn compile_kernel_module_opts(
     bound_mode: BoundMode,
     demand_paged: bool,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_module_cached(m, bound_mode, demand_paged, None)
+    compile_kernel_module_with_opts(
+        m,
+        KernelCompileOpts {
+            bound_mode,
+            demand_paged,
+            ..Default::default()
+        },
+    )
 }
 
 /// Like [`compile_kernel_module_opts`], additionally reading/writing validated machine code from
@@ -5714,7 +6083,15 @@ pub fn compile_kernel_module_cached(
     demand_paged: bool,
     code_dir: Option<&crate::CodeDir>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_module_cached_with_opts(m, bound_mode, demand_paged, true, code_dir, None)
+    compile_kernel_module_with_opts(
+        m,
+        KernelCompileOpts {
+            bound_mode,
+            demand_paged,
+            code_dir,
+            ..Default::default()
+        },
+    )
 }
 
 /// Like [`compile_kernel_module_cached`], accepting an explicit `freezable` toggle (`#3411`) and
@@ -5728,21 +6105,18 @@ pub fn compile_kernel_module_cached_with_opts(
     code_dir: Option<&crate::CodeDir>,
     precomputed_digest: Option<[u8; 32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, replayed) = compile_kernel_unit_inner(
+    compile_kernel_module_with_opts(
         m,
-        bound_mode,
-        0,
-        None,
-        demand_paged,
-        code_dir,
-        precomputed_digest,
-        None,
-        freezable,
-    )?;
-    if !replayed {
-        crate::record_module_compile();
-    }
-    Ok(compiled)
+        KernelCompileOpts {
+            bound_mode,
+            demand_paged,
+            freezable,
+            lazy: false,
+            min_reserved_log2: None,
+            code_dir,
+            precomputed_digest,
+        },
+    )
 }
 
 /// Compile a verified object-dialect [`temen_ir::LinkUnit`] **once** into a position-independent
@@ -5763,6 +6137,8 @@ pub fn compile_kernel_library(
         None,
         Some(unit),
         true,
+        None,
+        false,
     )?;
     crate::record_module_compile();
     Ok(compiled)
@@ -5789,6 +6165,8 @@ pub fn compile_kernel_unit(
         None,
         None,
         true,
+        None,
+        false,
     )?;
     Ok(compiled)
 }
@@ -5816,6 +6194,7 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
         "krt_mem_copy" => (c_cc, &[I64, I64, I64, I64], &[]),
         "krt_mem_fill" => (c_cc, &[I64, I64, I32, I64], &[]),
         "krt_page_miss" => (c_cc, &[I64, I64, I64, I64], &[]),
+        "krt_lazy_compile" => (c_cc, &[I64, I32], &[]),
         #[cfg(setjmp_rt)]
         "krt_setjmp_slot" => (c_cc, &[I64, I64, I64], &[I64]),
         #[cfg(setjmp_rt)]
@@ -5991,7 +6370,9 @@ impl PicLowerInfo {
 
 /// Conservative code-arena size estimate for `m` so tiny modules reserve 256 KiB rather than
 /// 256 MiB (`#3414`, `#3006`) while large modules scale smoothly up to `code_ranges::ARENA`.
-fn estimate_arena_bytes(m: &IrModule, freezable: bool) -> usize {
+/// Lazy modules add one page per function because Cranelift's `ArenaMemoryProvider` freezes a
+/// page-aligned segment on each incremental `finalize_definitions()` call (`#3411`).
+fn estimate_arena_bytes(m: &IrModule, freezable: bool, lazy: bool) -> usize {
     let mut total_insts: usize = 0;
     let mut table_arms: usize = 0;
     for f in &m.funcs {
@@ -6003,14 +6384,127 @@ fn estimate_arena_bytes(m: &IrModule, freezable: bool) -> usize {
         }
     }
     let per_inst = if freezable { 768 } else { 320 };
+    let lazy_pad = if lazy {
+        m.funcs.len().saturating_mul(mem::page_size())
+    } else {
+        0
+    };
     let est = (256usize << 10)
         .saturating_add(total_insts.saturating_mul(per_inst))
         .saturating_add(table_arms.saturating_mul(64))
-        .saturating_add(m.funcs.len().saturating_mul(4096));
+        .saturating_add(m.funcs.len().saturating_mul(4096))
+        .saturating_add(lazy_pad);
     let capped = est.min(crate::code_ranges::ARENA);
     capped
         .next_power_of_two()
         .clamp(256 << 10, crate::code_ranges::ARENA)
+}
+
+/// Shared single-function lowering + validation helper used by both eager compilation and D76
+/// lazy per-function compilation (Invariant 15, `#3411`).
+#[allow(clippy::too_many_arguments)]
+fn compile_one_guest_func(
+    m: &IrModule,
+    idx: usize,
+    func_ids: &[FuncId],
+    host: &HostThunks,
+    bound_mode: BoundMode,
+    baked_reserved: u64,
+    min_reserved: u64,
+    demand_pages: u64,
+    unit_id: u32,
+    ref_func_slots: Option<&[u32]>,
+    pic_info: Option<&PicLowerInfo>,
+    srcloc_map: Option<&SrcLocsMap>,
+    var_labels: Option<&VarLabelsMap>,
+    freezable: bool,
+    lazy: bool,
+    guest: &crate::validate::Guest<'_>,
+    callee: &(impl Fn(u32) -> Option<crate::validate::Contract> + Sync),
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    decls: &cranelift_module::ModuleDeclarations,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+) -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
+    let f = &m.funcs[idx];
+    ctx.clear();
+    ctx.func.signature = kernel_sig(&f.params, &f.results)?;
+    if var_labels.is_some() {
+        ctx.func.collect_debug_info();
+    }
+
+    let local_thunks = LocalThunks {
+        fuel_refill: declare_func_in_func_ro(decls, host.fuel_refill, &mut ctx.func),
+        freeze_begin_frame: declare_func_in_func_ro(decls, host.freeze_begin_frame, &mut ctx.func),
+        freeze_push_val: declare_func_in_func_ro(decls, host.freeze_push_val, &mut ctx.func),
+        futex_wait: declare_func_in_func_ro(decls, host.futex_wait, &mut ctx.func),
+        futex_notify: declare_func_in_func_ro(decls, host.futex_notify, &mut ctx.func),
+        thread_spawn: declare_func_in_func_ro(decls, host.thread_spawn, &mut ctx.func),
+        thread_join: declare_func_in_func_ro(decls, host.thread_join, &mut ctx.func),
+        fiber_new: declare_func_in_func_ro(decls, host.fiber_new, &mut ctx.func),
+        fiber_resume: declare_func_in_func_ro(decls, host.fiber_resume, &mut ctx.func),
+        fiber_suspend: declare_func_in_func_ro(decls, host.fiber_suspend, &mut ctx.func),
+        cap_call: declare_func_in_func_ro(decls, host.cap_call, &mut ctx.func),
+        cap_call_r: declare_func_in_func_ro(decls, host.cap_call_r, &mut ctx.func),
+        mem_copy: declare_func_in_func_ro(decls, host.mem_copy, &mut ctx.func),
+        mem_fill: declare_func_in_func_ro(decls, host.mem_fill, &mut ctx.func),
+        page_miss: declare_func_in_func_ro(decls, host.page_miss, &mut ctx.func),
+        lazy_compile: declare_func_in_func_ro(decls, host.lazy_compile, &mut ctx.func),
+        #[cfg(setjmp_rt)]
+        setjmp_slot: declare_func_in_func_ro(decls, host.setjmp_slot, &mut ctx.func),
+        #[cfg(setjmp_rt)]
+        setjmp_leave: declare_func_in_func_ro(decls, host.setjmp_leave, &mut ctx.func),
+        #[cfg(setjmp_rt)]
+        longjmp: declare_func_in_func_ro(decls, host.longjmp, &mut ctx.func),
+        #[cfg(setjmp_rt)]
+        setjmp: declare_func_in_func_ro(decls, host.setjmp, &mut ctx.func),
+        trap_capture: host
+            .trap_capture
+            .map(|id| declare_func_in_func_ro(decls, id, &mut ctx.func)),
+    };
+    let local_funcs = declare_direct_callees(
+        decls,
+        f,
+        func_ids,
+        &mut ctx.func,
+        lazy.then_some(idx as u32),
+    );
+
+    lower_func(
+        m,
+        idx as u32,
+        f,
+        &local_funcs,
+        &local_thunks,
+        bound_mode,
+        baked_reserved,
+        min_reserved,
+        demand_pages,
+        unit_id,
+        ref_func_slots,
+        pic_info,
+        srcloc_map,
+        var_labels,
+        freezable,
+        lazy,
+        &mut ctx.func,
+        fb_ctx,
+    )?;
+
+    let sret_n = uses_sret(&f.results).then_some(f.results.len() as u32);
+    crate::validate::compile_verified(
+        isa,
+        ctx,
+        func_ids[idx],
+        crate::validate::Entry::Guest(guest),
+        callee,
+        sret_n,
+    )
+    .map_err(|e| match e {
+        crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
+        crate::JitError::Backend(msg) => KernelCompileError::Backend(msg),
+        other => KernelCompileError::Backend(format!("{other:?}")),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6024,6 +6518,8 @@ fn compile_kernel_unit_inner(
     precomputed_digest: Option<[u8; 32]>,
     pic_unit: Option<&temen_ir::LinkUnit>,
     freezable: bool,
+    min_reserved_log2: Option<u8>,
+    lazy: bool,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let (fuel_refill_tramp, freeze_begin_tramp, freeze_push_tramp) = preserve_all_trampolines()?;
@@ -6047,6 +6543,7 @@ fn compile_kernel_unit_inner(
     builder.symbol("krt_mem_copy", krt_mem_copy as *const u8);
     builder.symbol("krt_mem_fill", krt_mem_fill as *const u8);
     builder.symbol("krt_page_miss", krt_page_miss as *const u8);
+    builder.symbol("krt_lazy_compile", krt_lazy_compile as *const u8);
     #[cfg(setjmp_rt)]
     {
         builder.symbol("krt_setjmp_slot", ksetjmp::krt_setjmp_slot as *const u8);
@@ -6059,7 +6556,7 @@ fn compile_kernel_unit_inner(
     }
 
     let mut jit =
-        crate::code_ranges::arena_module_sized(builder, estimate_arena_bytes(m, freezable))
+        crate::code_ranges::arena_module_sized(builder, estimate_arena_bytes(m, freezable, lazy))
             .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
 
@@ -6094,6 +6591,7 @@ fn compile_kernel_unit_inner(
         mem_copy: decl_host(&mut jit, "krt_mem_copy")?,
         mem_fill: decl_host(&mut jit, "krt_mem_fill")?,
         page_miss: decl_host(&mut jit, "krt_page_miss")?,
+        lazy_compile: decl_host(&mut jit, "krt_lazy_compile")?,
         #[cfg(setjmp_rt)]
         setjmp_slot: decl_host(&mut jit, "krt_setjmp_slot")?,
         #[cfg(setjmp_rt)]
@@ -6182,7 +6680,11 @@ fn compile_kernel_unit_inner(
         Vec::new()
     };
     let min_reserved = if unit_id == 0 && pic_unit.is_none() {
-        baked_reserved
+        let override_bytes = min_reserved_log2
+            .filter(|_| m.memory.is_some())
+            .map(|l| 1u64 << l.min(40))
+            .unwrap_or(0);
+        baked_reserved.max(override_bytes)
     } else {
         0
     };
@@ -6318,8 +6820,14 @@ fn compile_kernel_unit_inner(
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
         } | if freezable { 2 } else { 0 };
-        let key =
-            crate::code_dir::kernel_key(&digest, mode_tag, demand_paged, mem::page_size() as u64);
+        let key = crate::code_dir::kernel_key(
+            &digest,
+            mode_tag,
+            demand_paged,
+            mem::page_size() as u64,
+            mem::trailing_guard() as u64,
+            min_reserved,
+        );
         Some((dir, key))
     });
 
@@ -6367,188 +6875,139 @@ fn compile_kernel_unit_inner(
         false
     };
 
+    let lazy_active = !replayed
+        && lazy
+        && unit_id == 0
+        && pic_unit.is_none()
+        && ref_func_slots.is_none()
+        && srcloc_map.is_none()
+        && var_labels.is_none()
+        && !m.funcs.is_empty();
+
     if !replayed {
-        let compile_one =
-            |idx: usize,
-             ctx: &mut cranelift_codegen::Context,
-             fb_ctx: &mut FunctionBuilderContext,
-             decls: &cranelift_module::ModuleDeclarations,
-             isa: &dyn cranelift_codegen::isa::TargetIsa|
-             -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
-                let f = &m.funcs[idx];
-                ctx.clear();
-                ctx.func.signature = kernel_sig(&f.params, &f.results)?;
-                if var_labels.is_some() {
-                    ctx.func.collect_debug_info();
-                }
+        let mut keep_code = (!lazy_active)
+            .then_some(kept_slot)
+            .flatten()
+            .map(|_| crate::code_dir::EmittedCode::default());
 
-                let local_thunks = LocalThunks {
-                    fuel_refill: declare_func_in_func_ro(decls, host.fuel_refill, &mut ctx.func),
-                    freeze_begin_frame: declare_func_in_func_ro(
-                        decls,
-                        host.freeze_begin_frame,
-                        &mut ctx.func,
-                    ),
-                    freeze_push_val: declare_func_in_func_ro(
-                        decls,
-                        host.freeze_push_val,
-                        &mut ctx.func,
-                    ),
-                    futex_wait: declare_func_in_func_ro(decls, host.futex_wait, &mut ctx.func),
-                    futex_notify: declare_func_in_func_ro(decls, host.futex_notify, &mut ctx.func),
-                    thread_spawn: declare_func_in_func_ro(decls, host.thread_spawn, &mut ctx.func),
-                    thread_join: declare_func_in_func_ro(decls, host.thread_join, &mut ctx.func),
-                    fiber_new: declare_func_in_func_ro(decls, host.fiber_new, &mut ctx.func),
-                    fiber_resume: declare_func_in_func_ro(decls, host.fiber_resume, &mut ctx.func),
-                    fiber_suspend: declare_func_in_func_ro(
-                        decls,
-                        host.fiber_suspend,
-                        &mut ctx.func,
-                    ),
-                    cap_call: declare_func_in_func_ro(decls, host.cap_call, &mut ctx.func),
-                    cap_call_r: declare_func_in_func_ro(decls, host.cap_call_r, &mut ctx.func),
-                    mem_copy: declare_func_in_func_ro(decls, host.mem_copy, &mut ctx.func),
-                    mem_fill: declare_func_in_func_ro(decls, host.mem_fill, &mut ctx.func),
-                    page_miss: declare_func_in_func_ro(decls, host.page_miss, &mut ctx.func),
-                    #[cfg(setjmp_rt)]
-                    setjmp_slot: declare_func_in_func_ro(decls, host.setjmp_slot, &mut ctx.func),
-                    #[cfg(setjmp_rt)]
-                    setjmp_leave: declare_func_in_func_ro(decls, host.setjmp_leave, &mut ctx.func),
-                    #[cfg(setjmp_rt)]
-                    longjmp: declare_func_in_func_ro(decls, host.longjmp, &mut ctx.func),
-                    #[cfg(setjmp_rt)]
-                    setjmp: declare_func_in_func_ro(decls, host.setjmp, &mut ctx.func),
-                    trap_capture: host
-                        .trap_capture
-                        .map(|id| declare_func_in_func_ro(decls, id, &mut ctx.func)),
-                };
-                let local_funcs = declare_direct_callees(decls, f, &func_ids, &mut ctx.func);
-
-                lower_func(
-                    m,
-                    idx as u32,
-                    f,
-                    &local_funcs,
-                    &local_thunks,
-                    bound_mode,
-                    baked_reserved,
-                    min_reserved,
-                    demand_pages,
-                    unit_id,
-                    ref_func_slots,
-                    pic_info.as_ref(),
-                    srcloc_map.as_ref(),
-                    var_labels,
-                    freezable,
-                    &mut ctx.func,
-                    fb_ctx,
-                )?;
-
-                let sret_n = sret_for(idx);
-                crate::validate::compile_verified(
-                    isa,
-                    ctx,
-                    func_ids[idx],
-                    crate::validate::Entry::Guest(&guest),
-                    &callee,
-                    sret_n,
-                )
-                .map_err(map_jit_err)
+        if !lazy_active {
+            let compiled_funcs = {
+                let decls = jit.declarations();
+                let isa = jit.isa();
+                crate::par_try_map(
+                    m.funcs.len(),
+                    || {
+                        (
+                            cranelift_codegen::Context::new(),
+                            FunctionBuilderContext::new(),
+                        )
+                    },
+                    |idx, (ctx, w_fb_ctx)| {
+                        compile_one_guest_func(
+                            m,
+                            idx,
+                            &func_ids,
+                            &host,
+                            bound_mode,
+                            baked_reserved,
+                            min_reserved,
+                            demand_pages,
+                            unit_id,
+                            ref_func_slots,
+                            pic_info.as_ref(),
+                            srcloc_map.as_ref(),
+                            var_labels,
+                            freezable,
+                            false,
+                            &guest,
+                            &callee,
+                            ctx,
+                            w_fb_ctx,
+                            decls,
+                            isa,
+                        )
+                    },
+                )?
             };
 
-        let compiled_funcs = {
-            let decls = jit.declarations();
-            let isa = jit.isa();
-            crate::par_try_map(
-                m.funcs.len(),
-                || {
-                    (
-                        cranelift_codegen::Context::new(),
-                        FunctionBuilderContext::new(),
-                    )
-                },
-                |idx, (ctx, w_fb_ctx)| compile_one(idx, ctx, w_fb_ctx, decls, isa),
-            )?
-        };
-
-        let mut keep_code = kept_slot.map(|_| crate::code_dir::EmittedCode::default());
-        for (idx, checked) in compiled_funcs.into_iter().enumerate() {
-            #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
-            crate::validate::capture_code(|| crate::validate::CapturedFn {
-                code: checked.bytes().to_vec(),
-                relocs: crate::validate::relocs(
-                    checked.relocs(),
-                    &callee,
-                    jit.isa().default_call_conv(),
-                ),
-                abi: guest.abi,
-                window: guest.window,
-                table: guest.table,
-                types: guest.types.to_vec(),
-                own: guest.own.to_vec(),
-                type_hashes: guest.type_hashes.to_vec(),
-                contract: callee(func_ids[idx].as_u32()),
-                sret_results: sret_for(idx),
-            });
-            code_bytes = code_bytes.saturating_add(checked.bytes().len());
-            defined_spans.push((func_ids[idx], checked.bytes().len()));
-            if let Some(ref mut emitted) = keep_code {
-                if !emitted.push(
-                    &jit,
-                    &func_ids,
-                    checked.align(),
-                    checked.bytes(),
-                    checked.relocs(),
-                ) {
-                    keep_code = None;
-                }
-            }
-            crate::validate::define_checked(&mut jit, func_ids[idx], &checked)
-                .map_err(map_jit_err)?;
-
-            if srcloc_map.is_some() {
-                if let Some(cc) = checked.compiled() {
-                    let ranges: Vec<(u32, u32, u32)> = cc
-                        .buffer
-                        .get_srclocs_sorted()
-                        .iter()
-                        .filter(|s| !s.loc.is_default())
-                        .map(|s| (s.start, s.end, s.loc.bits()))
-                        .collect();
-                    if !ranges.is_empty() {
-                        raw_srclocs.push((idx as u32, ranges));
+            for (idx, checked) in compiled_funcs.into_iter().enumerate() {
+                #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+                crate::validate::capture_code(|| crate::validate::CapturedFn {
+                    code: checked.bytes().to_vec(),
+                    relocs: crate::validate::relocs(
+                        checked.relocs(),
+                        &callee,
+                        jit.isa().default_call_conv(),
+                    ),
+                    abi: guest.abi,
+                    window: guest.window,
+                    table: guest.table,
+                    types: guest.types.to_vec(),
+                    own: guest.own.to_vec(),
+                    type_hashes: guest.type_hashes.to_vec(),
+                    contract: callee(func_ids[idx].as_u32()),
+                    sret_results: sret_for(idx),
+                });
+                code_bytes = code_bytes.saturating_add(checked.bytes().len());
+                defined_spans.push((func_ids[idx], checked.bytes().len()));
+                if let Some(ref mut emitted) = keep_code {
+                    if !emitted.push(
+                        &jit,
+                        &func_ids,
+                        checked.align(),
+                        checked.bytes(),
+                        checked.relocs(),
+                    ) {
+                        keep_code = None;
                     }
                 }
-            }
-            if var_labels.is_some() {
-                if let Some(cc) = checked.compiled() {
-                    let isa = jit.isa();
-                    let mut per_label: Vec<(u32, VarLocRanges)> = Vec::new();
-                    for (label, ranges) in &cc.value_labels_ranges {
-                        let mut out: VarLocRanges = Vec::new();
-                        for r in ranges {
-                            if r.end <= r.start {
-                                continue;
-                            }
-                            let loc = match r.loc {
-                                cranelift_codegen::LabelValueLoc::Reg(reg) => {
-                                    match isa.map_regalloc_reg_to_dwarf(reg) {
-                                        Ok(d) => crate::VarMachineLoc::Reg(d),
-                                        Err(_) => continue,
+                crate::validate::define_checked(&mut jit, func_ids[idx], &checked)
+                    .map_err(map_jit_err)?;
+
+                if srcloc_map.is_some() {
+                    if let Some(cc) = checked.compiled() {
+                        let ranges: Vec<(u32, u32, u32)> = cc
+                            .buffer
+                            .get_srclocs_sorted()
+                            .iter()
+                            .filter(|s| !s.loc.is_default())
+                            .map(|s| (s.start, s.end, s.loc.bits()))
+                            .collect();
+                        if !ranges.is_empty() {
+                            raw_srclocs.push((idx as u32, ranges));
+                        }
+                    }
+                }
+                if var_labels.is_some() {
+                    if let Some(cc) = checked.compiled() {
+                        let isa = jit.isa();
+                        let mut per_label: Vec<(u32, VarLocRanges)> = Vec::new();
+                        for (label, ranges) in &cc.value_labels_ranges {
+                            let mut out: VarLocRanges = Vec::new();
+                            for r in ranges {
+                                if r.end <= r.start {
+                                    continue;
+                                }
+                                let loc = match r.loc {
+                                    cranelift_codegen::LabelValueLoc::Reg(reg) => {
+                                        match isa.map_regalloc_reg_to_dwarf(reg) {
+                                            Ok(d) => crate::VarMachineLoc::Reg(d),
+                                            Err(_) => continue,
+                                        }
                                     }
-                                }
-                                cranelift_codegen::LabelValueLoc::CFAOffset(off) => {
-                                    crate::VarMachineLoc::CfaOffset(off)
-                                }
-                            };
-                            out.push((r.start, r.end, loc));
+                                    cranelift_codegen::LabelValueLoc::CFAOffset(off) => {
+                                        crate::VarMachineLoc::CfaOffset(off)
+                                    }
+                                };
+                                out.push((r.start, r.end, loc));
+                            }
+                            if !out.is_empty() {
+                                per_label.push((label.as_u32(), out));
+                            }
                         }
-                        if !out.is_empty() {
-                            per_label.push((label.as_u32(), out));
+                        if !per_label.is_empty() {
+                            raw_var_locs.push((idx as u32, per_label));
                         }
-                    }
-                    if !per_label.is_empty() {
-                        raw_var_locs.push((idx as u32, per_label));
                     }
                 }
             }
@@ -6737,7 +7196,7 @@ fn compile_kernel_unit_inner(
             code_hi = end;
         }
     }
-    let emitted_code_range = if code_lo < code_hi {
+    let emitted_code_range = if !lazy_active && code_lo < code_hi {
         (code_lo, code_hi)
     } else {
         jit.range()
@@ -6813,10 +7272,13 @@ fn compile_kernel_unit_inner(
 
     let fn_table_mask = (table_len - 1) as u64;
     let own_records: Box<[KernelFnRecord]> = (0..m.funcs.len())
-        .map(|idx| KernelFnRecord {
-            type_id: type_ids[idx].0,
-            code_ptr: jit.get_finalized_function(func_ids[idx]),
-            got: core::ptr::null(),
+        .map(|idx| {
+            let code_ptr = if lazy_active {
+                core::ptr::null()
+            } else {
+                jit.get_finalized_function(func_ids[idx])
+            };
+            KernelFnRecord::new(type_ids[idx].0, code_ptr, core::ptr::null())
         })
         .collect();
     let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
@@ -6888,18 +7350,45 @@ fn compile_kernel_unit_inner(
     };
 
     let entry_target = match (trampolines.first().copied(), own_records.first()) {
-        (Some(tramp), Some(rec)) if !tramp.is_null() && !rec.code_ptr.is_null() => {
-            Some(Box::new(UnitInvokeTarget {
-                tramp,
-                callee: rec.code_ptr,
-            }))
+        (Some(tramp), Some(rec)) => {
+            let callee = rec.load_code();
+            if !tramp.is_null() && !callee.is_null() {
+                Some(Box::new(UnitInvokeTarget { tramp, callee }))
+            } else {
+                None
+            }
         }
         _ => None,
     };
 
+    let source_arc = Arc::new(m.clone());
+    let module_jit = if lazy_active {
+        ModuleJit::Lazy(Box::new(LazyCompileState {
+            inner: Mutex::new(LazyCompileInner {
+                jit,
+                compiled_count: 0,
+                code_bytes: 0,
+            }),
+            module: Arc::clone(&source_arc),
+            func_ids,
+            host,
+            bound_mode,
+            baked_reserved,
+            min_reserved,
+            demand_pages,
+            freezable,
+            table_len: table_len as u64,
+            contracts,
+            type_contracts,
+            window,
+        }))
+    } else {
+        ModuleJit::Eager(Box::new(jit))
+    };
+
     Ok((
         CompiledKernelModule {
-            _jit: jit,
+            _jit: module_jit,
             own_records,
             default_slots,
             fn_table_mask,
@@ -6923,7 +7412,7 @@ fn compile_kernel_unit_inner(
             child_entry_ok,
             demand_paged,
             freezable,
-            source_module: Some(Arc::new(m.clone())),
+            source_module: Some(source_arc),
             replayed_from_disk: replayed,
             code_bytes,
             emitted_code_range,
@@ -6966,7 +7455,8 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                     | "krt_cap_call_r"
                     | "krt_mem_copy"
                     | "krt_mem_fill"
-                    | "krt_page_miss" => &[ArgTag::Vmctx],
+                    | "krt_page_miss"
+                    | "krt_lazy_compile" => &[ArgTag::Vmctx],
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
                     "krt_fiber_resume" => {
                         &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
@@ -7096,20 +7586,26 @@ fn declare_direct_callees(
     f: &Func,
     func_ids: &[FuncId],
     clif_func: &mut cranelift_codegen::ir::Function,
+    lazy_self: Option<u32>,
 ) -> std::collections::HashMap<u32, FuncRef> {
     let mut map = std::collections::HashMap::new();
+    let allow = |func: u32| lazy_self.is_none_or(|me| me == func);
     for blk in &f.blocks {
         for inst in &blk.insts {
             if let Inst::Call { func, .. } = inst {
+                if allow(*func) {
+                    map.entry(*func).or_insert_with(|| {
+                        declare_func_in_func_ro(decls, func_ids[*func as usize], clif_func)
+                    });
+                }
+            }
+        }
+        if let Terminator::ReturnCall { func, .. } = &blk.term {
+            if allow(*func) {
                 map.entry(*func).or_insert_with(|| {
                     declare_func_in_func_ro(decls, func_ids[*func as usize], clif_func)
                 });
             }
-        }
-        if let Terminator::ReturnCall { func, .. } = &blk.term {
-            map.entry(*func).or_insert_with(|| {
-                declare_func_in_func_ro(decls, func_ids[*func as usize], clif_func)
-            });
         }
     }
     map
@@ -7337,6 +7833,8 @@ enum FreezeSite<'a> {
 
 struct LowerCtx<'a> {
     m: &'a IrModule,
+    func_idx: u32,
+    lazy: bool,
     local_funcs: &'a std::collections::HashMap<u32, FuncRef>,
     thunks: &'a LocalThunks,
     bound_mode: BoundMode,
@@ -7375,10 +7873,36 @@ struct LowerCtx<'a> {
     pic: Option<&'a PicLowerInfo>,
     /// Stage 4 (`#3192`): entry-hoisted `vmctx.got` (`Fact::Got`) when `pic.is_some()`.
     got_var: Option<Variable>,
+    /// True when `call.dyn` / `return_call.dyn` targets may carry a non-zero `KernelFnRecord.got`
+    /// (PIC libraries, or base modules that may dynamically install PIC libraries via `cap_id::JIT`
+    /// or `CAP_DYN_TYPE_ID`). Standalone non-PIC modules omit the `rec_got` load and swap branch
+    /// completely (`#3413`).
+    has_pic_callees: bool,
     /// Phase 3 (`#3319`): cold-path `TRAP_FREEZE` frame capture context (`Some` when `freezable`).
     freeze: Option<FreezeCtx<'a>>,
     trap_blk: ClifBlock,
     unwind_blk: ClifBlock,
+}
+
+/// Conservative check for whether a module's `fn_table` may ever hold a PIC `KernelFnRecord` with
+/// `got != 0` (`#3413`).
+fn module_may_have_pic_callees(m: &IrModule, is_pic: bool) -> bool {
+    if is_pic {
+        return true;
+    }
+    for f in &m.funcs {
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let Inst::CapCall(c) = inst {
+                    if c.type_id == temen_ir::cap_id::JIT || c.type_id == temen_ir::CAP_DYN_TYPE_ID
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Collect whether `f` has any memory op at all, plus every distinct limit key so `DynamicVmCtx`
@@ -7388,13 +7912,13 @@ struct LowerCtx<'a> {
 /// For `offset != 0 && width + offset > page`, `emit_confine` adds `offset` with overflow
 /// saturation first and bounds against `width` directly.
 fn collect_mem_needs(f: &Func) -> (bool, Vec<u64>) {
-    let page = mem::page_size() as u64;
+    let guard = mem::trailing_guard() as u64;
     let mut has_mem = false;
     let mut needs = Vec::new();
     let mut add = |offset: u64, width: u32| {
         has_mem = true;
         if let Some(n) = (width as u64).checked_add(offset) {
-            let key = if offset != 0 && n > page {
+            let key = if offset != 0 && n > guard {
                 width as u64
             } else {
                 n
@@ -7579,6 +8103,7 @@ fn lower_func(
     srclocs: Option<&SrcLocsMap>,
     var_labels: Option<&VarLabelsMap>,
     freezable: bool,
+    lazy: bool,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -7748,6 +8273,8 @@ fn lower_func(
 
     let lctx = LowerCtx {
         m,
+        func_idx,
+        lazy,
         local_funcs,
         thunks,
         bound_mode,
@@ -7769,6 +8296,7 @@ fn lower_func(
         fp_var,
         pic,
         got_var,
+        has_pic_callees: module_may_have_pic_callees(m, pic.is_some()),
         freeze,
         trap_blk,
         unwind_blk,
@@ -8669,7 +9197,8 @@ fn emit_confine(
         return b.ins().iadd(base, guard);
     };
     let page = mem::page_size() as u64;
-    let post_offset = offset != 0 && need <= page;
+    let guard_size = mem::trailing_guard() as u64;
+    let post_offset = offset != 0 && need <= guard_size;
 
     let ptr = match lctx.bound_mode {
         BoundMode::BakedImmediate => {
@@ -9555,7 +10084,8 @@ fn lower_inst(
 
         // ---- Calls & capabilities ----
         Inst::Call { func, args } => {
-            let callee_results = &lctx.m.funcs[*func as usize].results;
+            let callee = &lctx.m.funcs[*func as usize];
+            let callee_results = &callee.results;
             let sret = uses_sret(callee_results);
             let vm = b.use_var(lctx.vmctx);
             let fuel = b.use_var(lctx.fuel_rem);
@@ -9576,7 +10106,13 @@ fn lower_inst(
             for &a in args.iter() {
                 call_args.push(v(a));
             }
-            let call = b.ins().call(lctx.local_funcs[func], &call_args);
+            let call = if lctx.lazy && *func != lctx.func_idx {
+                let (code_ptr, sig_ref) =
+                    emit_lazy_direct_resolve(b, lctx, *func, &callee.params, callee_results)?;
+                b.ins().call_indirect(sig_ref, code_ptr, &call_args)
+            } else {
+                b.ins().call(lctx.local_funcs[func], &call_args)
+            };
             let raw: Vec<Value> = b.inst_results(call).to_vec();
             emit_check_trap_fuel(b, lctx, raw[0], Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
@@ -9617,55 +10153,61 @@ fn lower_inst(
             for &a in c.args.iter() {
                 call_args.push(v(a));
             }
-            // GOT fast path (#3288): non-PIC callers execute with `vmctx.got == 0` and PIC callers
-            // carry their own `got_var`, so same-GOT / non-PIC calls skip all `OFF_GOT` memory ops.
-            let need_swap = match lctx.got_var {
-                Some(gv) => {
-                    let sg = b.use_var(gv);
-                    b.ins().icmp(IntCC::NotEqual, rec_got, sg)
+            let raw: Vec<Value> = if let Some(rec_got) = rec_got {
+                // GOT fast path (#3288): non-PIC callers execute with `vmctx.got == 0` and PIC
+                // callers carry their own `got_var`, so same-GOT calls skip `OFF_GOT` writes.
+                let need_swap = match lctx.got_var {
+                    Some(gv) => {
+                        let sg = b.use_var(gv);
+                        b.ins().icmp(IntCC::NotEqual, rec_got, sg)
+                    }
+                    None => b.ins().icmp_imm(IntCC::NotEqual, rec_got, 0),
+                };
+                let fast_blk = b.create_block();
+                let swap_blk = b.create_block();
+                let join_blk = b.create_block();
+                b.set_cold_block(swap_blk);
+                b.append_block_param(join_blk, I64); // returned fuel_rem
+                if !sret {
+                    for &rt in &ft.results {
+                        b.append_block_param(join_blk, clif_ty(rt)?);
+                    }
                 }
-                None => b.ins().icmp_imm(IntCC::NotEqual, rec_got, 0),
+                b.ins().brif(need_swap, swap_blk, &[], fast_blk, &[]);
+
+                b.switch_to_block(fast_blk);
+                let call_fast = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+                let fast_args: Vec<BlockArg> = b
+                    .inst_results(call_fast)
+                    .iter()
+                    .copied()
+                    .map(BlockArg::Value)
+                    .collect();
+                b.ins().jump(join_blk, &fast_args);
+
+                b.switch_to_block(swap_blk);
+                let saved_got = match lctx.got_var {
+                    Some(gv) => b.use_var(gv),
+                    None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+                };
+                b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
+                let call_swap = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+                b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
+                let swap_args: Vec<BlockArg> = b
+                    .inst_results(call_swap)
+                    .iter()
+                    .copied()
+                    .map(BlockArg::Value)
+                    .collect();
+                b.ins().jump(join_blk, &swap_args);
+
+                b.switch_to_block(join_blk);
+                b.block_params(join_blk).to_vec()
+            } else {
+                // Standalone non-PIC module (#3413): every fn_table slot has `got == 0`.
+                let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+                b.inst_results(call).to_vec()
             };
-            let fast_blk = b.create_block();
-            let swap_blk = b.create_block();
-            let join_blk = b.create_block();
-            b.set_cold_block(swap_blk);
-            b.append_block_param(join_blk, I64); // returned fuel_rem
-            if !sret {
-                for &rt in &ft.results {
-                    b.append_block_param(join_blk, clif_ty(rt)?);
-                }
-            }
-            b.ins().brif(need_swap, swap_blk, &[], fast_blk, &[]);
-
-            b.switch_to_block(fast_blk);
-            let call_fast = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
-            let fast_args: Vec<BlockArg> = b
-                .inst_results(call_fast)
-                .iter()
-                .copied()
-                .map(BlockArg::Value)
-                .collect();
-            b.ins().jump(join_blk, &fast_args);
-
-            b.switch_to_block(swap_blk);
-            let saved_got = match lctx.got_var {
-                Some(gv) => b.use_var(gv),
-                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
-            };
-            b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
-            let call_swap = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
-            b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
-            let swap_args: Vec<BlockArg> = b
-                .inst_results(call_swap)
-                .iter()
-                .copied()
-                .map(BlockArg::Value)
-                .collect();
-            b.ins().jump(join_blk, &swap_args);
-
-            b.switch_to_block(join_blk);
-            let raw: Vec<Value> = b.block_params(join_blk).to_vec();
             emit_check_trap_fuel(b, lctx, raw[0], Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
@@ -10814,17 +11356,65 @@ fn narrow_from_i64(
     })
 }
 
+/// D76 lazy direct-call resolver (`#3411`): reads `own_records[func].code_ptr` via static
+/// `fn_table` slot offset (`TableReach::Fixed` -> `Fact::Record(Some(sig))` -> `Fact::FnPtr(sig)`
+/// in `validate::x86`), invoking cold `krt_lazy_compile(vmctx, func)` only when `code_ptr == 0`.
+fn emit_lazy_direct_resolve(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    func: u32,
+    params: &[ValType],
+    results: &[ValType],
+) -> Result<(Value, SigRef), KernelCompileError> {
+    let ro = MemFlags::trusted().with_readonly();
+    let vm = b.use_var(lctx.vmctx);
+    let tbl = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
+    let disp = i32::try_from(u64::from(func) * 8)
+        .map_err(|_| KernelCompileError::Unsupported("lazy fn_table offset > i32::MAX"))?;
+    let rec_ptr = b.ins().load(I64, ro, tbl, disp);
+    let code0 = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
+    let is_null = b.ins().icmp_imm(IntCC::Equal, code0, 0);
+    let compile_blk = b.create_block();
+    let ready_blk = b.create_block();
+    b.set_cold_block(compile_blk);
+    b.append_block_param(ready_blk, I64);
+    b.ins().brif(
+        is_null,
+        compile_blk,
+        &[],
+        ready_blk,
+        &[BlockArg::Value(code0)],
+    );
+
+    b.switch_to_block(compile_blk);
+    emit_fuel_flush(b, lctx);
+    let fidx = b.ins().iconst(I32, i64::from(func));
+    b.ins().call(lctx.thunks.lazy_compile, &[vm, fidx]);
+    emit_check_trap_cold(b, lctx, None);
+    // Reload `tbl -> rec_ptr` fresh on the cold path so `rec_ptr` dies before the call and never
+    // adds callee-saved register pressure to the hot path.
+    let tbl2 = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
+    let rec2 = b.ins().load(I64, ro, tbl2, disp);
+    let code1 = b.ins().load(I64, MemFlags::trusted(), rec2, 8);
+    b.ins().jump(ready_blk, &[BlockArg::Value(code1)]);
+
+    b.switch_to_block(ready_blk);
+    let code_ptr = b.block_params(ready_blk)[0];
+    let sig = kernel_sig(params, results)?;
+    let sig_ref = b.import_signature(sig);
+    Ok((code_ptr, sig_ref))
+}
+
 fn emit_indirect_resolve(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
     idx: Value,
     ft: &FuncType,
-) -> Result<(Value, Value, SigRef), KernelCompileError> {
+) -> Result<(Value, Option<Value>, SigRef), KernelCompileError> {
+    let ro = MemFlags::trusted().with_readonly();
     let vm = b.use_var(lctx.vmctx);
-    let tbl = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FN_TABLE);
-    let mask = b
-        .ins()
-        .load(I64, MemFlags::trusted(), vm, OFF_FN_TABLE_MASK);
+    let tbl = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
+    let mask = b.ins().load(I64, ro, vm, OFF_FN_TABLE_MASK);
     let idx64 = b.ins().uextend(I64, idx);
     let slot = b.ins().band(idx64, mask);
     // `#2680` + Stage 4 `#3192`: each slot holds an `AtomicPtr<KernelFnRecord>` (8 bytes). One
@@ -10833,7 +11423,7 @@ fn emit_indirect_resolve(
     let byte_off = b.ins().imul_imm(slot, 8);
     let slot_ptr = b.ins().iadd(tbl, byte_off);
     let rec_ptr = b.ins().load(I64, MemFlags::trusted(), slot_ptr, 0);
-    let got_tid = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 0);
+    let got_tid = b.ins().load(I64, ro, rec_ptr, 0);
     let want_tid = b.ins().iconst(I64, TypeId::of_func_type(ft).0 as i64);
     let ok = b.ins().icmp(IntCC::Equal, got_tid, want_tid);
     let good_blk = b.create_block();
@@ -10847,7 +11437,36 @@ fn emit_indirect_resolve(
 
     b.switch_to_block(good_blk);
     let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
-    let rec_got = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 16);
+    let code_ptr = if lctx.lazy {
+        let is_null = b.ins().icmp_imm(IntCC::Equal, code_ptr, 0);
+        let compile_blk = b.create_block();
+        let ready_blk = b.create_block();
+        b.set_cold_block(compile_blk);
+        b.append_block_param(ready_blk, I64);
+        b.ins().brif(
+            is_null,
+            compile_blk,
+            &[],
+            ready_blk,
+            &[BlockArg::Value(code_ptr)],
+        );
+
+        b.switch_to_block(compile_blk);
+        emit_fuel_flush(b, lctx);
+        let slot32 = b.ins().ireduce(I32, slot);
+        b.ins().call(lctx.thunks.lazy_compile, &[vm, slot32]);
+        emit_check_trap_cold(b, lctx, None);
+        let reloaded = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
+        b.ins().jump(ready_blk, &[BlockArg::Value(reloaded)]);
+
+        b.switch_to_block(ready_blk);
+        b.block_params(ready_blk)[0]
+    } else {
+        code_ptr
+    };
+    let rec_got = lctx
+        .has_pic_callees
+        .then(|| b.ins().load(I64, ro, rec_ptr, 16));
     let sig = kernel_sig(&ft.params, &ft.results)?;
     let sig_ref = b.import_signature(sig);
     Ok((code_ptr, rec_got, sig_ref))
@@ -11013,6 +11632,18 @@ fn lower_term(
             }
         }
         Terminator::ReturnCall { func, args } => {
+            let lazy_target = if lctx.lazy && *func != lctx.func_idx {
+                let callee = &lctx.m.funcs[*func as usize];
+                Some(emit_lazy_direct_resolve(
+                    b,
+                    lctx,
+                    *func,
+                    &callee.params,
+                    &callee.results,
+                )?)
+            } else {
+                None
+            };
             emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let fuel = b.use_var(lctx.fuel_rem);
@@ -11026,7 +11657,11 @@ fn lower_term(
             for &a in args {
                 call_args.push(v(a));
             }
-            b.ins().return_call(lctx.local_funcs[func], &call_args);
+            if let Some((code_ptr, sig_ref)) = lazy_target {
+                b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
+            } else {
+                b.ins().return_call(lctx.local_funcs[func], &call_args);
+            }
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             let ft = func_sig(lctx.m, *ty)?;
@@ -11044,32 +11679,36 @@ fn lower_term(
             for &a in args {
                 call_args.push(v(a));
             }
-            // Same-library tail calls keep O(1) stack via hardware `return_call_indirect`;
-            // cross-library tail calls swap & restore `vmctx.got` so intra-library callers never
-            // observe a clobbered `vmctx.got`.
-            let same_got = match lctx.got_var {
-                Some(gv) => {
-                    let sg = b.use_var(gv);
-                    b.ins().icmp(IntCC::Equal, rec_got, sg)
-                }
-                None => b.ins().icmp_imm(IntCC::Equal, rec_got, 0),
-            };
-            let tail_blk = b.create_block();
-            let cross_blk = b.create_block();
-            b.set_cold_block(cross_blk);
-            b.ins().brif(same_got, tail_blk, &[], cross_blk, &[]);
-            b.switch_to_block(tail_blk);
-            b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
-            b.switch_to_block(cross_blk);
-            let saved_got = match lctx.got_var {
-                Some(gv) => b.use_var(gv),
-                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
-            };
-            b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
-            let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
-            b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
-            let rv: Vec<Value> = b.inst_results(call).to_vec();
-            b.ins().return_(&rv);
+            if let Some(rec_got) = rec_got {
+                // Same-library tail calls keep O(1) stack via hardware `return_call_indirect`;
+                // cross-library tail calls swap & restore `vmctx.got` so intra-library callers never
+                // observe a clobbered `vmctx.got`.
+                let same_got = match lctx.got_var {
+                    Some(gv) => {
+                        let sg = b.use_var(gv);
+                        b.ins().icmp(IntCC::Equal, rec_got, sg)
+                    }
+                    None => b.ins().icmp_imm(IntCC::Equal, rec_got, 0),
+                };
+                let tail_blk = b.create_block();
+                let cross_blk = b.create_block();
+                b.set_cold_block(cross_blk);
+                b.ins().brif(same_got, tail_blk, &[], cross_blk, &[]);
+                b.switch_to_block(tail_blk);
+                b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
+                b.switch_to_block(cross_blk);
+                let saved_got = match lctx.got_var {
+                    Some(gv) => b.use_var(gv),
+                    None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+                };
+                b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
+                let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+                b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
+                let rv: Vec<Value> = b.inst_results(call).to_vec();
+                b.ins().return_(&rv);
+            } else {
+                b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
+            }
         }
         Terminator::Unreachable => {
             let tc = b.ins().iconst(I64, Trap::Unreachable.code());
@@ -11507,6 +12146,8 @@ block 0 (va: i64) {
             None,
             None,
             true,
+            None,
+            false,
         )
         .expect("first compile");
         assert!(!replayed1, "first compile must populate CodeDir");
@@ -11521,6 +12162,8 @@ block 0 (va: i64) {
             None,
             None,
             true,
+            None,
+            false,
         )
         .expect("second compile (replay)");
         assert!(
@@ -11598,6 +12241,8 @@ block 0 (va: i64) {
             None,
             None,
             true,
+            None,
+            false,
         )
         .expect("parallel compile");
         assert!(!replayed1);
@@ -11612,6 +12257,8 @@ block 0 (va: i64) {
             None,
             None,
             true,
+            None,
+            false,
         )
         .expect("parallel replay");
         assert!(replayed2);
@@ -13090,6 +13737,330 @@ block 0 (v0: i64) {
                 .expect_err("div by zero must propagate through sentinel");
             assert_eq!(err, Trap::DivByZero);
             assert_eq!(fuel_trap.remaining, 7);
+        }
+    }
+
+    #[test]
+    fn lazy_compiles_only_called_functions_direct_indirect_and_tail() {
+        // func 0: calls func 1 (direct), func 2 (call.dyn), tail-calls func 3 (return_call).
+        // func 1: self-recursive countdown (tests direct self-call in lazy mode).
+        // func 2: leaf helper called via call.dyn.
+        // func 3: tail-call target.
+        // func 4, func 5: uncalled (func 5 also has incompatible signature for bad call.dyn test).
+        let src = "\
+func (i64, i32) -> (i64) {
+block 0 (vx: i64, vidx: i32) {
+  v1 = call 1(vx)
+  v2 = call.dyn (i64) -> (i64) vidx (v1)
+  return_call 3(v2)
+}
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  vz = i64.const 0
+  vdone = i64.le_s vn vz
+  br_if vdone 1 () 2 (vn)
+}
+block 1 () {
+  vr = i64.const 0
+  return vr
+}
+block 2 (vk: i64) {
+  v1 = i64.const 1
+  vdec = i64.sub vk v1
+  vsub = call 1(vdec)
+  vsum = i64.add vsub vk
+  return vsum
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 2
+  vr = i64.mul vx vk
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 7
+  vr = i64.add vx vk
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 999
+  vr = i64.add vx vk
+  return vr
+}
+}
+func (i32) -> (i32) {
+block 0 (vx: i32) {
+  return vx
+}
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+
+        for bound_mode in [BoundMode::DynamicVmCtx, BoundMode::BakedImmediate] {
+            for freezable in [false, true] {
+                let km = compile_kernel_module_with_opts(
+                    &m,
+                    KernelCompileOpts {
+                        bound_mode,
+                        freezable,
+                        lazy: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("lazy compile");
+                assert!(km.is_lazy());
+                assert_eq!(km.lazy_compiled_count(), 0);
+                for rec in km.own_records.iter() {
+                    assert!(rec.load_code().is_null());
+                }
+
+                let mem = KernelMemory::empty();
+                let poll = AtomicU64::new(0);
+
+                // First call: sum(1..=5)=15 -> *2=30 -> +7=37; compiles only funcs 0, 1, 2, 3.
+                let mut fuel = FuelCell::metered(1_000);
+                let mut tls = 0i64;
+                let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
+                let out = km
+                    .run_entry(0, &[5, 2], &mem, &poll, &mut fuel, &mut tls, br)
+                    .expect("first lazy run");
+                assert_eq!(out, vec![37]);
+                assert_eq!(km.lazy_compiled_count(), 4);
+                assert!(km.own_records[4].load_code().is_null());
+                assert!(km.own_records[5].load_code().is_null());
+
+                // Second call: steady-state hit, zero additional compiles.
+                let mut fuel2 = FuelCell::metered(1_000);
+                let mut tls2 = 0i64;
+                let br2: Arc<dyn KernelBridge> = Arc::new(StubBridge);
+                let out2 = km
+                    .run_entry(0, &[6, 2], &mem, &poll, &mut fuel2, &mut tls2, br2)
+                    .expect("second lazy run");
+                assert_eq!(out2, vec![49]);
+                assert_eq!(km.lazy_compiled_count(), 4);
+
+                // Wrong signature on call.dyn (func 5 is (i32)->(i32)): must trap without compiling func 5.
+                let mut fuel3 = FuelCell::metered(1_000);
+                let mut tls3 = 0i64;
+                let br3: Arc<dyn KernelBridge> = Arc::new(StubBridge);
+                let err = km
+                    .run_entry(0, &[3, 5], &mem, &poll, &mut fuel3, &mut tls3, br3)
+                    .expect_err("wrong sig must trap");
+                assert_eq!(err, Trap::IndirectCallType);
+                assert_eq!(km.lazy_compiled_count(), 4);
+                assert!(km.own_records[5].load_code().is_null());
+            }
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn lazy_concurrent_multi_thread_compilation() {
+        const CHAIN: usize = 16;
+        let mut src = String::new();
+        for i in 0..CHAIN {
+            if i + 1 == CHAIN {
+                src.push_str(
+                    "func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  v1 = i64.const 1\n  vr = i64.add vx v1\n  return vr\n}\n}\n",
+                );
+            } else {
+                src.push_str(&format!(
+                    "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  v1 = i64.const 1\n  vn = i64.add vx v1\n  vr = call {}(vn)\n  return vr\n}}\n}}\n",
+                    i + 1
+                ));
+            }
+        }
+        // Uncalled tail function.
+        src.push_str("func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  return vx\n}\n}\n");
+
+        let m = temen_text::parse_module(&src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let km = Arc::new(compile_kernel_module_lazy(&m, BoundMode::DynamicVmCtx).expect("lazy"));
+        assert_eq!(km.lazy_compiled_count(), 0);
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4i64 {
+            let km = Arc::clone(&km);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mem = KernelMemory::empty();
+                let poll = AtomicU64::new(0);
+                let mut fuel = FuelCell::metered(10_000);
+                let mut tls = 0i64;
+                let br: Arc<dyn KernelBridge> = Arc::new(StubBridge);
+                barrier.wait();
+                let out = km
+                    .run_entry(0, &[t * 10], &mem, &poll, &mut fuel, &mut tls, br)
+                    .expect("concurrent lazy run");
+                assert_eq!(out, vec![t * 10 + CHAIN as i64]);
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        assert_eq!(km.lazy_compiled_count(), CHAIN);
+        assert!(km.own_records[CHAIN].load_code().is_null());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn trailing_guard_64k_and_u32_8gib_elision_validate_and_run() {
+        assert!(
+            mem::trailing_guard() >= 64 << 10,
+            "64-bit trailing guard must cover 64 KiB offsets (#3412)"
+        );
+        // Wasm32-style module: ExtendI32U addresses with static offsets inside (40_000) and above
+        // (100_000) the 64 KiB trailing guard.
+        let src = "\
+memory 17
+func (i32, i64) -> (i64) {
+block 0 (vi: i32, vv: i64) {
+  va = i64.extend_i32_u vi
+  i64.store va vv offset=40000
+  v1 = i64.load va offset=40000
+  i64.store va v1 offset=100000
+  v2 = i64.load va offset=100000
+  return v2
+}
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        assert!(module_uses_u32_mem_addrs(&m));
+
+        let km = compile_kernel_module_with_opts(
+            &m,
+            KernelCompileOpts {
+                bound_mode: BoundMode::DynamicVmCtx,
+                freezable: false,
+                min_reserved_log2: Some(GUARDED_U32_RESERVED_LOG2),
+                ..Default::default()
+            },
+        )
+        .expect("compile with 8 GiB guarded reservation");
+        assert_eq!(km.min_reserved, 1u64 << GUARDED_U32_RESERVED_LOG2);
+
+        let poll = AtomicU64::new(0);
+        // Fail-closed: a window with smaller reservation (< 8 GiB) is rejected at entry.
+        let small_mem = KernelMemory::try_new(17, &[]).expect("small mem");
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        let err = km
+            .run_entry(
+                0,
+                &[0, 42],
+                &small_mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect_err("must reject undersized reservation");
+        assert_eq!(err, Trap::MemoryFault);
+
+        // With 8 GiB reservation: in-bounds access succeeds, OOB access faults via guard page.
+        let big_mem =
+            KernelMemory::try_new_growable(17, GUARDED_U32_RESERVED_LOG2, &[]).expect("8 GiB");
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        let out = km
+            .run_entry(
+                0,
+                &[64, 0x1234_5678],
+                &big_mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect("in-bounds u32 elided access");
+        assert_eq!(out, vec![0x1234_5678]);
+
+        // OOB: 200_000 + 100_000 > 131_072 (1 << 17) must fault into guard region.
+        let mut fuel = FuelCell::metered(1_000);
+        let mut tls = 0i64;
+        let oob = km
+            .run_entry(
+                0,
+                &[200_000, 1],
+                &big_mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect_err("OOB u32 elided access must fault");
+        assert_eq!(oob, Trap::MemoryFault);
+    }
+
+    #[test]
+    fn flat_call_dyn_standalone_module_runs_and_traps_on_mismatch() {
+        let src = "\
+func (i32, i64) -> (i64) {
+block 0 (vidx: i32, vx: i64) {
+  vr = call.dyn (i64) -> (i64) vidx (vx)
+  return vr
+}
+}
+func (i32, i64) -> (i64) {
+block 0 (vidx: i32, vx: i64) {
+  return_call.dyn (i64) -> (i64) vidx (vx)
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 11
+  vr = i64.add vx vk
+  return vr
+}
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        assert!(!module_may_have_pic_callees(&m, false));
+        let km = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, false)
+            .expect("compile standalone flat call.dyn");
+        let mem = KernelMemory::empty();
+        let poll = AtomicU64::new(0);
+
+        for entry in [0u32, 1u32] {
+            let mut fuel = FuelCell::metered(1_000);
+            let mut tls = 0i64;
+            let out = km
+                .run_entry(
+                    entry,
+                    &[2, 31],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("flat call.dyn");
+            assert_eq!(out, vec![42]);
+
+            let mut fuel_bad = FuelCell::metered(1_000);
+            let mut tls_bad = 0i64;
+            let err = km
+                .run_entry(
+                    entry,
+                    &[0, 31],
+                    &mem,
+                    &poll,
+                    &mut fuel_bad,
+                    &mut tls_bad,
+                    Arc::new(StubBridge),
+                )
+                .expect_err("type mismatch must trap");
+            assert_eq!(err, Trap::IndirectCallType);
         }
     }
 }
