@@ -33,6 +33,8 @@ pub mod wait;
 
 #[cfg(all(test, loom))]
 mod loom_tests;
+#[cfg(all(test, shuttle, not(loom)))]
+mod shuttle_tests;
 
 pub use budget::{
     maps_pool, pool_workers, BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, HostBuffer,

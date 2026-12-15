@@ -1916,3 +1916,79 @@ impl Cx<'_> {
         Ok(())
     }
 }
+
+/// Bounded model checking proofs for verifier core invariants (`#3382`):
+/// 1. D74 dominance-certificate (`DomCert`) Euler-tour `is_ancestor` soundness & completeness.
+/// 2. Invariant 11 handle-table generation masking (`temen_ir::handles::pack`/`slot_of`/`generation_of`).
+/// Run with: `cargo kani -p temen-verify`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Brute-force reference: walk parent pointers from `b` up to root `0`.
+    fn walk_is_ancestor(parents: &[u32; 5], a: u32, mut cur: u32) -> bool {
+        if a >= 5 || cur >= 5 {
+            return false;
+        }
+        for _ in 0..5 {
+            if cur == a {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            cur = parents[cur as usize];
+        }
+        false
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn dom_cert_is_ancestor_matches_parent_walk_for_all_5_node_trees() {
+        let parents: [u32; 5] = kani::any();
+        let blocks: Vec<Block> = parents
+            .iter()
+            .map(|&p| Block {
+                parent: p,
+                params: Vec::new(),
+                captures: Vec::new(),
+                insts: Vec::new(),
+                term: Terminator::Return(Vec::new()),
+            })
+            .collect();
+        let func = Func {
+            params: Vec::new(),
+            results: Vec::new(),
+            blocks,
+        };
+        let valid =
+            parents[0] == 0 && parents[1] < 1 && parents[2] < 2 && parents[3] < 3 && parents[4] < 4;
+
+        let mut dom = DomCert::default();
+        match dom.build(0, &func) {
+            Ok(()) => {
+                assert!(valid);
+                let a: u32 = kani::any();
+                let b: u32 = kani::any();
+                kani::assume(a < 5 && b < 5);
+                assert_eq!(dom.is_ancestor(a, b), walk_is_ancestor(&parents, a, b));
+            }
+            Err(_) => assert!(!valid),
+        }
+    }
+
+    #[kani::proof]
+    fn handle_generation_packing_non_negative_and_bijective() {
+        let slot: u32 = kani::any();
+        let gen: u32 = kani::any();
+        kani::assume((slot as usize) < temen_ir::handles::SLOTS);
+        let h = temen_ir::handles::pack(slot, gen);
+        // Bit 31 is always clear so a live handle never collides with a negative `-errno`.
+        assert!(h >= 0);
+        assert_eq!(temen_ir::handles::slot_of(h), slot as usize);
+        assert_eq!(
+            temen_ir::handles::generation_of(h),
+            gen & temen_ir::handles::GEN_MASK
+        );
+    }
+}

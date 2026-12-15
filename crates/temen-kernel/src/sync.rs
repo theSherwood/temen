@@ -9,9 +9,14 @@ pub use loom::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(loom)]
 pub use loom::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-#[cfg(not(loom))]
+#[cfg(all(shuttle, not(loom)))]
+pub use shuttle::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(all(shuttle, not(loom)))]
+pub use shuttle::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+#[cfg(not(any(loom, shuttle)))]
 pub use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 pub use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Lock a mutex, recovering its inner data if a previous holder panicked (no poison cascade).
@@ -32,8 +37,8 @@ pub fn wait_unpoisoned<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<
     }
 }
 
-/// Wait on a condvar with a timeout (real builds only; loom does not model wall clocks).
-#[cfg(not(loom))]
+/// Wait on a condvar with a timeout (real builds only; loom/shuttle do not model wall clocks).
+#[cfg(not(any(loom, shuttle)))]
 #[inline]
 pub fn wait_timeout_unpoisoned<'a, T>(
     cv: &Condvar,
@@ -51,7 +56,7 @@ pub fn wait_timeout_unpoisoned<'a, T>(
 
 /// Globally unique ID source for [`EpochLock`] instances (`0` is reserved as an empty-cache
 /// sentinel so a freshly initialized cache slot never collides with a live lock).
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 static NEXT_EPOCH_LOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Mutex-protected state paired with a globally unique `id` and a monotonic even/odd `epoch`
@@ -80,7 +85,7 @@ pub struct EpochLock<T> {
 
 impl<T> EpochLock<T> {
     /// Create a new [`EpochLock`] with a fresh globally unique non-zero ID.
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn new(value: T) -> Self {
         let id = NEXT_EPOCH_LOCK_ID.fetch_add(1, Ordering::Relaxed);
         Self::new_with_id(id, value)

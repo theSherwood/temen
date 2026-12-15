@@ -623,7 +623,7 @@ impl Domain {
     /// Non-blocking twin of [`Self::record_terminal`] for callers that must never block on a mutex
     /// (e.g. a browser main thread calling `RunDoor::stop()`). Returns `None` if the table lock is
     /// busy, or `Some(first)` once recorded and `PollFlags::ENDED` is set.
-    #[cfg(not(loom))]
+    #[cfg(not(any(loom, shuttle)))]
     pub fn try_record_terminal(&self, exit: ContextExit) -> Option<bool> {
         let first = {
             let mut t = match self.table.try_lock() {
@@ -900,7 +900,7 @@ impl DomainControl {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
     use crate::types::MemSpaceId;
