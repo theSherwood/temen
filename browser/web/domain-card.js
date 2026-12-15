@@ -54,7 +54,8 @@ export function availableTabsForDomain(domain, ctx = {}) {
   if (domain?.has_visual || (domain?.id === 0 && ctx.hasVisual)) {
     tabs.push({ id: 'visual', label: 'Visual' });
   }
-  if (ctx.hasEditor || (domain?.exported_offers && domain.exported_offers.length > 0)) {
+  const hasDomainSrc = !!(ctx.domainSources && ctx.domainSources[domain?.id]);
+  if (hasDomainSrc || ctx.hasEditor || (domain?.exported_offers && domain.exported_offers.length > 0) || ctx.onOpenDebug) {
     tabs.push({ id: 'code', label: 'Code' });
   }
   tabs.push({ id: 'authority', label: 'Authority' });
@@ -186,6 +187,36 @@ function renderIoTab(domain, report, ctx) {
     }
   }
 
+  // Per-domain attributed stdout / stderr from DomainObserver (#3423).
+  const domStdoutBytes = Number(domain.stdout_bytes || 0);
+  const domStdout = typeof domain.stdout_preview === 'string' ? domain.stdout_preview : '';
+  const domStderrBytes = Number(domain.stderr_bytes || 0);
+  const domStderr = typeof domain.stderr_preview === 'string' ? domain.stderr_preview : '';
+
+  if (domStdoutBytes > 0 || domStdout.length > 0) {
+    const label = `stdout (${formatBytes(domStdoutBytes || domStdout.length)}${domain.stdout_truncated ? ', truncated' : ''})`;
+    wrap.appendChild(el('div', 'wb-subhead', label));
+    const pre = el('pre', 'wb-pre wb-dom-stdout');
+    pre.textContent = domStdout;
+    wrap.appendChild(pre);
+  } else if (domain.id === 0 && ctx.rootStdout) {
+    // Fallback for host-captured runners (POSIX/bash/nimc/chibicc) that write outside cap_id::STREAM.
+    wrap.appendChild(el('div', 'wb-subhead', `stdout (${formatBytes(ctx.rootStdout.length)})`));
+    const pre = el('pre', 'wb-pre wb-dom-stdout');
+    pre.textContent = ctx.rootStdout.length > 6000
+      ? `${ctx.rootStdout.slice(0, 6000)}\n… (${formatBytes(ctx.rootStdout.length)} total)`
+      : ctx.rootStdout;
+    wrap.appendChild(pre);
+  }
+
+  if (domStderrBytes > 0 || domStderr.length > 0) {
+    const label = `stderr (${formatBytes(domStderrBytes || domStderr.length)}${domain.stderr_truncated ? ', truncated' : ''})`;
+    wrap.appendChild(el('div', 'wb-subhead', label));
+    const pre = el('pre', 'wb-pre wb-pre-err wb-dom-stderr');
+    pre.textContent = domStderr;
+    wrap.appendChild(pre);
+  }
+
   // Connected Pipe tap previews (inbound & outbound).
   const pipes = Array.isArray(report?.pipes) ? report.pipes : [];
   const connected = [];
@@ -218,48 +249,62 @@ function renderIoTab(domain, report, ctx) {
     }
   }
 
-  // Root stdout mirror when present (so root DomainCard shows host stdout in one place too).
-  if (domain.id === 0 && ctx.rootStdout) {
-    wrap.appendChild(el('div', 'wb-subhead', 'Host stdout'));
-    const pre = el('pre', 'wb-pre');
-    pre.textContent = ctx.rootStdout.length > 4000
-      ? `${ctx.rootStdout.slice(0, 4000)}\n… (${formatBytes(ctx.rootStdout.length)} total)`
-      : ctx.rootStdout;
-    wrap.appendChild(pre);
-  }
-
   return wrap;
+}
+
+function formatVisualMeta(ctx) {
+  const parts = [];
+  if (ctx.canvasDims) parts.push(ctx.canvasDims);
+  if (ctx.telemetry?.frames && ctx.telemetry.frames.count > 0) {
+    const f = ctx.telemetry.frames;
+    parts.push(`${f.fps.toFixed(1)} fps · avg ${formatMs(f.avg_ms)} · p95 ${formatMs(f.p95_ms)}`);
+  }
+  return parts.join(' · ') || 'live display / WebGPU surface';
 }
 
 function renderVisualTab(domain, ctx) {
   const wrap = el('div', 'wb-pane wb-pane-visual');
-  const dims = ctx.canvasDims || 'live display / WebGPU surface';
-  const row = el('div', 'wb-kv-row');
-  row.append(
+  const meta = el('div', 'wb-kv-row wb-visual-meta-row');
+  meta.append(
     el('span', 'wb-k', 'Surface'),
-    el('span', 'wb-v', dims),
+    el('span', 'wb-v wb-mono wb-visual-meta', formatVisualMeta(ctx)),
   );
-  wrap.appendChild(row);
-  if (ctx.telemetry?.frames) {
-    const f = ctx.telemetry.frames;
-    const fRow = el('div', 'wb-kv-row');
-    fRow.append(
-      el('span', 'wb-k', 'Frame rate'),
-      el('span', 'wb-v', `${f.fps.toFixed(1)} fps · avg ${formatMs(f.avg_ms)} · p95 ${formatMs(f.p95_ms)} (${f.count} frames)`),
-    );
-    wrap.appendChild(fRow);
-  }
-  if (typeof ctx.onFocusVisual === 'function') {
-    const btn = el('button', 'wb-action', 'Jump to canvas');
-    btn.type = 'button';
-    btn.addEventListener('click', () => ctx.onFocusVisual());
-    wrap.appendChild(btn);
+  wrap.appendChild(meta);
+
+  // Mount the live <canvas> / WebGPU <canvas> directly inside this domain's Visual tab (#3423).
+  const vh = ctx.visualHost;
+  if (vh && domain.id === 0) {
+    const stage = el('div', 'wb-visual-stage');
+    if (vh.canvas) stage.appendChild(vh.canvas);
+    if (vh.gpucanvas) stage.appendChild(vh.gpucanvas);
+    if (vh.dpad) stage.appendChild(vh.dpad);
+    wrap.appendChild(stage);
+  } else {
+    wrap.appendChild(el('div', 'wb-empty', 'Display / WebGPU capability granted to this domain.'));
   }
   return wrap;
 }
 
 function renderCodeTab(domain, ctx) {
   const wrap = el('div', 'wb-pane wb-pane-code');
+  const domSrc = ctx.domainSources ? ctx.domainSources[domain.id] : null;
+  if (domSrc) {
+    const head = el('div', 'wb-subhead-row');
+    head.appendChild(el('span', 'wb-subhead', domSrc.title || `Domain #${domain.id} source`));
+    if (domSrc.lang) head.appendChild(el('span', 'wb-pill wb-tone-muted', domSrc.lang));
+    wrap.appendChild(head);
+    if (domSrc.code) {
+      const pre = el('pre', 'wb-pre wb-code-view');
+      pre.textContent = domSrc.code.length > 16000
+        ? `${domSrc.code.slice(0, 16000)}\n… (${formatBytes(domSrc.code.length)} total)`
+        : domSrc.code;
+      wrap.appendChild(pre);
+    }
+    if (domSrc.note) {
+      wrap.appendChild(el('div', 'wb-empty', domSrc.note));
+    }
+  }
+
   const exported = Array.isArray(domain.exported_offers) ? domain.exported_offers : [];
   if (exported.length) {
     wrap.appendChild(el('div', 'wb-subhead', 'Exported interfaces'));
@@ -272,15 +317,24 @@ function renderCodeTab(domain, ctx) {
       wrap.appendChild(row);
     }
   }
+
+  const actions = el('div', 'wb-code-actions');
   if (ctx.hasEditor && typeof ctx.onFocusEditor === 'function') {
-    const row = el('div', 'wb-code-actions');
-    const btn = el('button', 'wb-action', 'Jump to source editor');
+    const btn = el('button', 'wb-action', 'Edit source');
     btn.type = 'button';
     btn.addEventListener('click', () => ctx.onFocusEditor());
-    row.appendChild(btn);
-    wrap.appendChild(row);
-  } else if (!exported.length) {
-    wrap.appendChild(el('div', 'wb-empty', 'Pre-built binary module (use Debug to view on-demand IR disassembly).'));
+    actions.appendChild(btn);
+  }
+  if (typeof ctx.onOpenDebug === 'function') {
+    const dbgBtn = el('button', 'wb-action', 'Disassemble / Debug');
+    dbgBtn.type = 'button';
+    dbgBtn.addEventListener('click', () => ctx.onOpenDebug());
+    actions.appendChild(dbgBtn);
+  }
+  if (actions.childNodes.length) {
+    wrap.appendChild(actions);
+  } else if (!domSrc && !exported.length) {
+    wrap.appendChild(el('div', 'wb-empty', 'Compiled binary module (no inline source attached).'));
   }
   return wrap;
 }
@@ -651,6 +705,16 @@ export function renderDomainCard(domain, report, opts = {}) {
   else if (activeTab === 'perf') body.appendChild(renderPerfTab(domain, ctx.telemetry, ctx.delta));
   card.appendChild(body);
 
+  // For interactive sessions, dock the live scrub bar + save-state controls right beneath Domain #0's
+  // pane so users can scrub the timeline while watching the Visual canvas / Authority / Perf (#3423).
+  const dock = ctx.sessionDock;
+  if (domain.id === 0 && dock && (dock.scrubWrap || dock.saveWrap)) {
+    const dockEl = el('div', 'wb-session-dock');
+    if (dock.scrubWrap) dockEl.appendChild(dock.scrubWrap);
+    if (dock.saveWrap) dockEl.appendChild(dock.saveWrap);
+    card.appendChild(dockEl);
+  }
+
   return card;
 }
 
@@ -669,24 +733,61 @@ export function createWorkbenchController(mountEl) {
     layoutMode: null, // null = auto (1–4 grid, 5+ focus)
     activeTabs: new Map(), // domainId -> tabId
   };
+  let lastRenderSig = null;
 
   const treeEl = el('div', 'wb-tree');
   const cardsEl = el('div', 'wb-cards');
   mountEl.append(treeEl, cardsEl);
 
-  function render() {
+  function setMountedClass(mounted) {
+    const demo = mountEl.closest('.demo');
+    if (!demo) return;
+    demo.classList.toggle('wb-mounted', !!mounted);
+    if (mounted && !demo.dataset.wbLegacyAutoCollapsed) {
+      demo.dataset.wbLegacyAutoCollapsed = '1';
+      const det = demo.querySelector('.legacy-out');
+      if (det) det.open = false;
+    }
+  }
+
+  // Park any live DOM nodes (canvas, gpucanvas, dpad, scrub/save controls) back to their fallback
+  // parent before tearing down cardsEl so they are never orphaned from the document (#3423).
+  function parkLiveNodes() {
+    const vh = state.ctx?.visualHost;
+    if (vh?.fallbackParent) {
+      if (vh.canvas && vh.canvas.parentNode !== vh.fallbackParent) vh.fallbackParent.appendChild(vh.canvas);
+      if (vh.gpucanvas && vh.gpucanvas.parentNode !== vh.fallbackParent) vh.fallbackParent.appendChild(vh.gpucanvas);
+      if (vh.dpad && vh.dpad.parentNode !== vh.fallbackParent) vh.fallbackParent.appendChild(vh.dpad);
+    }
+    const dock = state.ctx?.sessionDock;
+    if (dock?.fallbackParent) {
+      if (dock.scrubWrap && dock.scrubWrap.parentNode !== dock.fallbackParent) {
+        dock.fallbackParent.insertBefore(dock.scrubWrap, mountEl);
+      }
+      if (dock.saveWrap && dock.saveWrap.parentNode !== dock.fallbackParent) {
+        dock.fallbackParent.insertBefore(dock.saveWrap, mountEl);
+      }
+    }
+  }
+
+  function defaultTabFor(d, domains, ctx) {
+    if (d.has_visual || (d.id === 0 && ctx.hasVisual)) return 'visual';
+    if (domains.length > 1 || (d.stdout_bytes || 0) > 0 || (d.id === 0 && ctx.rootStdout)) return 'io';
+    return 'perf';
+  }
+
+  function render({ force = false } = {}) {
     const { report, telemetry, delta, ctx } = state;
     if (!report || !Array.isArray(report.domains) || !report.domains.length) {
       // Fallback: if we have telemetry without a DomainTreeReport (e.g. a refused compile or legacy worker),
-      // still render a synthetic root card with the regular Perf tab!
+      // still render a synthetic root card with the regular Visual/I/O/Perf tabs!
       if (!telemetry) {
+        parkLiveNodes();
         mountEl.hidden = true;
+        setMountedClass(false);
+        lastRenderSig = null;
         return;
       }
-      mountEl.hidden = false;
-      treeEl.textContent = '';
-      cardsEl.textContent = '';
-      cardsEl.dataset.cols = '1';
       const synthetic = {
         id: 0,
         parent_id: null,
@@ -706,9 +807,29 @@ export function createWorkbenchController(mountEl) {
         tierups: 0,
         bounces: 0,
         has_visual: !!ctx.hasVisual,
+        stdout_bytes: 0,
+        stdout_preview: '',
+        stdout_truncated: false,
+        stderr_bytes: 0,
+        stderr_preview: '',
+        stderr_truncated: false,
       };
+      const tab = state.activeTabs.get(0) || defaultTabFor(synthetic, [synthetic], ctx);
+      const sig = `syn:0:${tab}:${ctx.dapTimeTravel?.active ? 1 : 0}`;
+      // On 1 Hz interactive visual refreshes where nothing structural changed, patch visual meta
+      // in place so pointer capture on <canvas> and range drags on .scrub-range never drop (#3423).
+      if (!force && sig === lastRenderSig && tab === 'visual') {
+        const metaEl = cardsEl.querySelector('.wb-visual-meta');
+        if (metaEl) metaEl.textContent = formatVisualMeta({ ...ctx, telemetry });
+        return;
+      }
+      parkLiveNodes();
+      mountEl.hidden = false;
+      setMountedClass(true);
+      treeEl.textContent = '';
+      cardsEl.textContent = '';
+      cardsEl.dataset.cols = '1';
       const synReport = { version: 1, domains: [synthetic], pipes: [], regions: [], offers: [] };
-      const tab = state.activeTabs.get(0) || 'perf';
       cardsEl.appendChild(
         renderDomainCard(synthetic, synReport, {
           activeTab: tab,
@@ -717,19 +838,32 @@ export function createWorkbenchController(mountEl) {
           ctx: { ...ctx, telemetry, delta },
           onSelectTab: (id, tabId) => {
             state.activeTabs.set(id, tabId);
-            render();
+            render({ force: true });
           },
         }),
       );
+      lastRenderSig = sig;
       return;
     }
 
-    mountEl.hidden = false;
     const domains = report.domains;
     if (!domains.some((d) => d.id === state.focusedId)) {
       state.focusedId = domains[0].id;
     }
     const effectiveMode = state.layoutMode || (domains.length <= 4 ? 'grid' : 'focus');
+    const visible = visibleDomainsForLayout(domains, state.focusedId, state.pinnedIds, effectiveMode);
+    const rootVisTab = visible.length === 1 && visible[0].id === 0
+      && (state.activeTabs.get(0) || defaultTabFor(visible[0], domains, ctx)) === 'visual';
+    const sig = `rep:${visible.map((d) => `${d.id}:${state.activeTabs.get(d.id) || defaultTabFor(d, domains, ctx)}`).join(',')}:${effectiveMode}:${ctx.dapTimeTravel?.active ? 1 : 0}`;
+    if (!force && sig === lastRenderSig && rootVisTab) {
+      const metaEl = cardsEl.querySelector('.wb-visual-meta');
+      if (metaEl) metaEl.textContent = formatVisualMeta({ ...ctx, telemetry });
+      return;
+    }
+
+    parkLiveNodes();
+    mountEl.hidden = false;
+    setMountedClass(true);
 
     renderDomainTree(treeEl, report, {
       focusedId: state.focusedId,
@@ -737,26 +871,23 @@ export function createWorkbenchController(mountEl) {
       layoutMode: effectiveMode,
       onFocus: (id) => {
         state.focusedId = id;
-        render();
+        render({ force: true });
       },
       onTogglePin: (id) => {
         if (state.pinnedIds.has(id)) state.pinnedIds.delete(id);
         else state.pinnedIds.add(id);
-        render();
+        render({ force: true });
       },
       onLayoutMode: (m) => {
         state.layoutMode = m;
-        render();
+        render({ force: true });
       },
     });
 
-    const visible = visibleDomainsForLayout(domains, state.focusedId, state.pinnedIds, effectiveMode);
     cardsEl.textContent = '';
     cardsEl.dataset.cols = String(Math.min(visible.length, 3));
     for (const d of visible) {
-      // Default tab: multi-domain child cards with pipe/offer edges open on I/O, single-domain runs
-      // keep user's last picked tab or open on Perf/I/O cleanly.
-      const defaultTab = domains.length > 1 ? 'io' : 'perf';
+      const defaultTab = defaultTabFor(d, domains, ctx);
       const activeTab = state.activeTabs.get(d.id) || defaultTab;
       cardsEl.appendChild(
         renderDomainCard(d, report, {
@@ -766,16 +897,17 @@ export function createWorkbenchController(mountEl) {
           ctx: { ...ctx, telemetry, delta },
           onSelectTab: (id, tabId) => {
             state.activeTabs.set(id, tabId);
-            render();
+            render({ force: true });
           },
           onTogglePin: (id) => {
             if (state.pinnedIds.has(id)) state.pinnedIds.delete(id);
             else state.pinnedIds.add(id);
-            render();
+            render({ force: true });
           },
         }),
       );
     }
+    lastRenderSig = sig;
   }
 
   return {
@@ -788,22 +920,25 @@ export function createWorkbenchController(mountEl) {
     },
     focusDomain(id) {
       state.focusedId = id;
-      render();
+      render({ force: true });
     },
     selectTab(domainId, tabId) {
       state.activeTabs.set(domainId, tabId);
-      render();
+      render({ force: true });
     },
     getState() {
       return state;
     },
     clear() {
+      parkLiveNodes();
       state.report = null;
       state.telemetry = null;
       state.delta = null;
       mountEl.hidden = true;
+      setMountedClass(false);
       treeEl.textContent = '';
       cardsEl.textContent = '';
+      lastRenderSig = null;
     },
   };
 }

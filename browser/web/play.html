@@ -405,6 +405,24 @@
       :root[data-theme="dark"] .cm-stop-line { background: #3d3a1e; }
       :root[data-theme="dark"] .cm-bp-marker { color: #ff7b72; }
       :root[data-theme="dark"] .cm-error-widget { background: #2d1417; color: #ffb4ac; border-left-color: #f85149; }
+      .wb-visual-stage { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+      .wb-visual-stage .canvas, .wb-visual-stage .gpucanvas { margin: 0; max-width: 100%; }
+      .wb-code-view { max-height: 260px; font-size: 11.5px; line-height: 1.45; }
+      .wb-session-dock {
+        border-top: 1px solid var(--border); padding: 8px 10px;
+        background: var(--surface); display: flex; flex-direction: column; gap: 6px;
+      }
+      .wb-session-dock .scrub, .wb-session-dock .savestate { margin: 0; }
+      .legacy-out { margin-top: 8px; }
+      .legacy-out > summary {
+        cursor: pointer; font-size: 11.5px; color: var(--muted); user-select: none;
+        list-style: none; padding: 2px 0;
+      }
+      .legacy-out > summary::before { content: "▸ "; }
+      .legacy-out[open] > summary::before { content: "▾ "; }
+      .demo:not(.wb-mounted) .legacy-out > summary { display: none; }
+      .demo.wb-mounted .output { margin-top: 4px; }
+      .demo.wb-mounted .legacy-out:not([open]) > :not(summary) { display: none; }
     </style>
   </head>
   <body>

@@ -21,6 +21,8 @@ use crate::region::PipeState;
 
 /// Default bounded byte preview captured per tapped `PipeState` when `observe_domains` is enabled.
 pub const PIPE_TAP_LIMIT: usize = 16 * 1024;
+/// Default bounded byte preview captured per domain's host `stdout`/`stderr` stream (`#3423`).
+pub const DOMAIN_IO_TAP_LIMIT: usize = 16 * 1024;
 
 /// Lock-free per-domain telemetry counters attached to [`DomainWorld`] only when `observe_domains`
 /// is enabled (`#3407`).
@@ -123,6 +125,12 @@ pub struct DomainReport {
     pub tierups: u64,
     pub bounces: u64,
     pub has_visual: bool,
+    pub stdout_bytes: u64,
+    pub stdout_preview: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_bytes: u64,
+    pub stderr_preview: Vec<u8>,
+    pub stderr_truncated: bool,
 }
 
 /// Inter-domain `Pipe` edge with opt-in tapped byte preview.
@@ -182,6 +190,12 @@ struct ObservedDomain {
     final_budget: Option<BudgetNodeReport>,
     final_window: (u64, u64),
     final_vcpus: u64,
+    stdout_bytes: u64,
+    stdout_preview: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_bytes: u64,
+    stderr_preview: Vec<u8>,
+    stderr_truncated: bool,
 }
 
 struct ObservedPipe {
@@ -279,8 +293,49 @@ impl DomainObserver {
                 final_budget: None,
                 final_window: window,
                 final_vcpus: vcpus,
+                stdout_bytes: 0,
+                stdout_preview: Vec::new(),
+                stdout_truncated: false,
+                stderr_bytes: 0,
+                stderr_preview: Vec::new(),
+                stderr_truncated: false,
             },
         );
+    }
+
+    /// Record bytes written by `domain_id` to its host `stdout` (`is_stderr = false`) or
+    /// `stderr` (`is_stderr = true`) stream (`#3423`). Bounded by [`DOMAIN_IO_TAP_LIMIT`].
+    pub fn record_stream_write(&self, domain_id: u32, is_stderr: bool, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dom) = st.domains.get_mut(&domain_id) else {
+            return;
+        };
+        let (total, buf, truncated) = if is_stderr {
+            (
+                &mut dom.stderr_bytes,
+                &mut dom.stderr_preview,
+                &mut dom.stderr_truncated,
+            )
+        } else {
+            (
+                &mut dom.stdout_bytes,
+                &mut dom.stdout_preview,
+                &mut dom.stdout_truncated,
+            )
+        };
+        *total = total.saturating_add(bytes.len() as u64);
+        let rem = DOMAIN_IO_TAP_LIMIT.saturating_sub(buf.len());
+        if rem >= bytes.len() {
+            buf.extend_from_slice(bytes);
+        } else {
+            if rem > 0 {
+                buf.extend_from_slice(&bytes[..rem]);
+            }
+            *truncated = true;
+        }
     }
 
     /// Snapshot final grants, edges, budget, memory, and exit/trap right before `finish_domain`
@@ -431,6 +486,12 @@ impl DomainObserver {
                 tierups: dom.stats.tierups.load(Ordering::Relaxed),
                 bounces: dom.stats.bounces.load(Ordering::Relaxed),
                 has_visual,
+                stdout_bytes: dom.stdout_bytes,
+                stdout_preview: dom.stdout_preview.clone(),
+                stdout_truncated: dom.stdout_truncated,
+                stderr_bytes: dom.stderr_bytes,
+                stderr_preview: dom.stderr_preview.clone(),
+                stderr_truncated: dom.stderr_truncated,
             });
         }
 
@@ -891,7 +952,7 @@ impl DomainTreeReport {
                 out,
                 "}},\"window_mapped\":{},\"window_reserved\":{},\"fuel_burned\":{},\
                  \"vcpus_spawned\":{},\"fibers_created\":{},\"cap_calls\":{},\
-                 \"tierups\":{},\"bounces\":{},\"has_visual\":{}}}",
+                 \"tierups\":{},\"bounces\":{},\"has_visual\":{},\"stdout_bytes\":{},\"stdout_preview\":",
                 d.window_mapped,
                 d.window_reserved,
                 d.fuel_burned,
@@ -901,7 +962,18 @@ impl DomainTreeReport {
                 d.tierups,
                 d.bounces,
                 d.has_visual,
+                d.stdout_bytes,
             );
+            let stdout_str = String::from_utf8_lossy(&d.stdout_preview);
+            push_json_str(&mut out, &stdout_str);
+            let _ = write!(
+                out,
+                ",\"stdout_truncated\":{},\"stderr_bytes\":{},\"stderr_preview\":",
+                d.stdout_truncated, d.stderr_bytes
+            );
+            let stderr_str = String::from_utf8_lossy(&d.stderr_preview);
+            push_json_str(&mut out, &stderr_str);
+            let _ = write!(out, ",\"stderr_truncated\":{}}}", d.stderr_truncated);
         }
 
         out.push_str("],\"pipes\":[");
@@ -1146,5 +1218,54 @@ block 0 () {
         assert!(json.contains("\"calls\":1"));
         assert!(json.contains("\"writable\":false"));
         let _ = cap_id::STREAM;
+    }
+
+    #[test]
+    fn observe_domains_attributes_stdout_and_stderr_per_domain() {
+        let eng = parse_and_compile(
+            r#"memory 16
+data 16384 "stdout"
+data 16400 "stderr"
+data 16416 "root-out\n"
+data 16432 "root-err\n"
+func () -> (i64) {
+block 0 () {
+  vso_p = i64.const 16384
+  vso_l = i64.const 6
+  h_out = self.resolve vso_p vso_l
+  vse_p = i64.const 16400
+  vse_l = i64.const 6
+  h_err = self.resolve vse_p vse_l
+  p1 = i64.const 16416
+  l1 = i64.const 9
+  n1 = call.cap 0 1 (i64, i64) -> (i64) h_out (p1, l1)
+  p2 = i64.const 16432
+  l2 = i64.const 9
+  n2 = call.cap 0 1 (i64, i64) -> (i64) h_err (p2, l2)
+  sum = i64.add n1 n2
+  return sum
+}
+}
+"#,
+        );
+        let pb = StdPowerbox::new(Vec::new());
+        let mut cfg = RunConfig {
+            observe_domains: true,
+            ..RunConfig::default()
+        };
+        pb.configure_run(&mut cfg);
+        let out = run(eng, 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![18]));
+        let report = out.domain_tree.expect("domain_tree");
+        let root = &report.domains[0];
+        assert_eq!(root.stdout_preview, b"root-out\n");
+        assert_eq!(root.stdout_bytes, 9);
+        assert!(!root.stdout_truncated);
+        assert_eq!(root.stderr_preview, b"root-err\n");
+        assert_eq!(root.stderr_bytes, 9);
+        assert!(!root.stderr_truncated);
+        let json = report.to_json_string();
+        assert!(json.contains("\"stdout_preview\":\"root-out\\n\""));
+        assert!(json.contains("\"stderr_preview\":\"root-err\\n\""));
     }
 }

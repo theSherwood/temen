@@ -2323,6 +2323,92 @@ function mapStageKey(stage) {
   return 'exec';
 }
 
+function extractDomainSources(c, report, planDoc) {
+  const out = {};
+  const domains = Array.isArray(report?.domains) && report.domains.length
+    ? report.domains
+    : [{ id: 0, name: c.name }];
+  const editorText = c.editor ? c.editor.getValue() : '';
+  const lang = c.ex.lang || (c.ex.kind === 'plan' ? 'json' : 'temen');
+
+  if (c.ex.kind === 'plan' && planDoc && Array.isArray(planDoc.nodes)) {
+    out[0] = { title: 'Plan v1 graph manifest', lang: 'json', code: editorText };
+    const mods = Array.isArray(c.ex.modules) ? c.ex.modules : [];
+    for (const d of domains) {
+      if (d.id < 1 || d.id - 1 >= planDoc.nodes.length) continue;
+      const node = planDoc.nodes[d.id - 1];
+      const modIdx = Number(node.module);
+      const rawMod = Number.isInteger(modIdx) ? mods[modIdx] : null;
+      if (typeof rawMod === 'string') {
+        out[d.id] = {
+          title: `${d.name || `node-${d.id - 1}`} (module #${modIdx})`,
+          lang: 'temen',
+          code: rawMod,
+        };
+      } else if (rawMod && typeof rawMod === 'object' && typeof rawMod.url === 'string') {
+        out[d.id] = {
+          title: `${d.name || `node-${d.id - 1}`} (compiled asset)`,
+          lang: 'binary',
+          code: JSON.stringify(
+            { module: rawMod.url, argv: node.argv || [], grants: node.grants || [], budget: node.budget || null },
+            null,
+            2,
+          ),
+          note: `Pre-compiled binary module (${rawMod.url}).`,
+        };
+      } else {
+        out[d.id] = {
+          title: `${d.name || `node-${d.id - 1}`} spec`,
+          lang: 'json',
+          code: JSON.stringify(node, null, 2),
+        };
+      }
+    }
+    return out;
+  }
+
+  if (editorText) {
+    const split = splitChildren(editorText);
+    if (split.children.length > 0) {
+      out[0] = { title: 'Parent source', lang, code: split.parent };
+      for (const d of domains) {
+        if (d.id === 0) continue;
+        const byName = split.children.find((ch) => ch.name && d.name && d.name.includes(ch.name));
+        const picked = byName || split.children[d.id - 1] || split.children[0];
+        if (picked) {
+          out[d.id] = {
+            title: `Child source (${picked.name || `domain-${d.id}`})`,
+            lang,
+            code: picked.src,
+          };
+        }
+      }
+      return out;
+    }
+
+    out[0] = { title: c.ex.kind === 'jspb' ? 'Guest Temen source' : 'Source', lang, code: editorText };
+    for (const d of domains) {
+      if (d.id === 0) continue;
+      out[d.id] = {
+        title: `Shared module source (spawned from #0)`,
+        lang,
+        code: editorText,
+      };
+    }
+    return out;
+  }
+
+  if (c.ex.url) {
+    out[0] = {
+      title: 'Pre-built module',
+      lang: 'binary',
+      code: '',
+      note: `Compiled binary (${c.ex.url}). Use Disassemble / Debug to inspect Temen IR.`,
+    };
+  }
+  return out;
+}
+
 function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null }) {
   if (!c || !c.workbench) return;
   let planDoc = null;
@@ -2341,6 +2427,7 @@ function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null
   const scrubInfo = c.el.scrub && !c.el.scrub.wrap.hidden
     ? c.el.scrub.label.textContent
     : (c.el.save ? c.el.save.label.textContent : null);
+  const domainSources = extractDomainSources(c, report, planDoc);
 
   c.workbench.update({
     report,
@@ -2349,6 +2436,18 @@ function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null
     ctx: {
       hasVisual: hasCanvas,
       canvasDims,
+      visualHost: {
+        canvas: c.el.canvas,
+        gpucanvas: c.el.gpucanvas,
+        dpad: c.el.dpad || null,
+        fallbackParent: c.el.out,
+      },
+      sessionDock: (c.el.scrub || c.el.save) ? {
+        scrubWrap: c.el.scrub ? c.el.scrub.wrap : null,
+        saveWrap: c.el.save ? c.el.save.wrap : null,
+        fallbackParent: c.el.section,
+      } : null,
+      domainSources,
       hasEditor: !!c.editor,
       canTimeTravel: !!(dapTimeTravel?.active || c.el.debug || c.el.scrub || c.el.save),
       dapTimeTravel,
@@ -2365,10 +2464,6 @@ function updateCardWorkbench(c, { report, telemetry, delta, dapTimeTravel = null
         logTo(c, `plan quick-edit (${action.type}) updated Plan JSON`);
         if (engineReady) runDemo(c);
       } : null,
-      onFocusVisual: () => {
-        const target = (c.el.gpucanvas && !c.el.gpucanvas.hidden) ? c.el.gpucanvas : c.el.canvas;
-        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      },
       onFocusEditor: () => {
         c.el.section.querySelector('.CodeMirror')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       },
@@ -4504,14 +4599,19 @@ async function runSession(c, opts = {}) {
       const p = eng.ex.temen_stdout_ptr();
       c.el.stdout.textContent += new TextDecoder().decode(new Uint8Array(eng.memory.buffer).slice(p, p + outLen));
     }
+    const shouldSyncWb = frames === 0;
     frames++;
     if (reactorRun) reactorRun.frames = frames;
     fpsFrames++;
     const now = performance.now();
     rec.telemetry?.recordFrame(now - frameT0);
-    if (now - fpsT0 >= 1000) {
-      const fps = (fpsFrames * 1000 / (now - fpsT0)).toFixed(1);
-      setState(c, 'running', `running (${tier}) — ${fps} fps · arrow keys to steer, Stop to end`);
+    if (shouldSyncWb || now - fpsT0 >= 1000) {
+      if (now - fpsT0 >= 1000) {
+        const fps = (fpsFrames * 1000 / (now - fpsT0)).toFixed(1);
+        setState(c, 'running', `running (${tier}) — ${fps} fps · arrow keys to steer, Stop to end`);
+        fpsFrames = 0;
+        fpsT0 = now;
+      }
       const rep = readRunReport(eng.ex, eng.memory) || c.lastReport || null;
       if (rep) rec.telemetry?.setReport(rep);
       updateCardWorkbench(c, {
@@ -4519,8 +4619,6 @@ async function runSession(c, opts = {}) {
         telemetry: rec.telemetry?.snapshot() || null,
         delta: null,
       });
-      fpsFrames = 0;
-      fpsT0 = now;
     }
     if (status === 0) {
       if (!paused()) reactorRAF = requestAnimationFrame(loop); // a pause holds until Resume re-arms it
@@ -6075,22 +6173,29 @@ function buildCard(name, ex) {
   section.appendChild(workbenchEl);
 
   const out = el('div', 'output');
-  const result = el('pre', 'result');
   const canvas = el('canvas', 'canvas');
   canvas.hidden = true;
   const gpucanvas = el('canvas', 'gpucanvas');
   gpucanvas.hidden = true;
+  const legacyDetails = document.createElement('details');
+  legacyDetails.className = 'legacy-out';
+  legacyDetails.open = true;
+  const legacySummary = document.createElement('summary');
+  legacySummary.textContent = 'Raw result & run log';
+  const result = el('pre', 'result');
   const stdout = el('pre', 'stdout');
   const logEl = el('pre', 'log');
-  out.append(el('strong', null, 'result'), result, canvas, gpucanvas,
+  legacyDetails.append(legacySummary, el('strong', null, 'result'), result,
     el('strong', null, 'stdout'), stdout, el('strong', null, 'log'), logEl);
+  out.append(canvas, gpucanvas, legacyDetails);
   section.appendChild(out);
 
   // On-screen dpad for the interactive reactors: arrows steer, plus the action keys Doom's menus/play
   // use. Only rendered for reactor cards; CSS shows it on touch / narrow screens. Each button dispatches
   // the same keyboard-cap event as the physical key (pressed on pointerdown, released on up/leave).
+  let dpad = null;
   if (ex.kind === 'session') {
-    const pad = el('div', 'dpad');
+    dpad = el('div', 'dpad');
     // [label, JS keyCode] — arrows (37/38/40/39), fire (Ctrl 17), use (Space 32), enter (13), esc (27).
     for (const [label, code] of [['←', 37], ['↑', 38], ['↓', 40], ['→', 39], ['fire', 17], ['use', 32], ['↵', 13], ['esc', 27]]) {
       const b = el('button', 'dkey', label);
@@ -6101,9 +6206,9 @@ function buildCard(name, ex) {
       b.addEventListener('pointerup', press(false));
       b.addEventListener('pointerleave', press(false));
       b.addEventListener('pointercancel', press(false));
-      pad.appendChild(b);
+      dpad.appendChild(b);
     }
-    section.appendChild(pad);
+    section.appendChild(dpad);
   }
   // Pointer + wheel over the canvas → the `mouse` capability, for cards that declare `mouse` (the Uxn
   // card's Varvara Mouse device). Coordinates map from the CSS-scaled canvas to frame pixels; JS
@@ -6171,7 +6276,7 @@ function buildCard(name, ex) {
   const workbench = createWorkbenchController(workbenchEl);
   const c = {
     name, ex, editor, jsEditor, id, workbench,
-    el: { section, state, result, stdout, log: logEl, canvas, gpucanvas, workbench: workbenchEl, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
+    el: { section, out, legacyDetails, dpad, state, result, stdout, log: logEl, canvas, gpucanvas, workbench: workbenchEl, scrub: scrubRow, save: saveRow, run: runBtn, stop: stopBtn, mode: modeSel, tu: tuSel, jit, parallel, gflag, prove: proveBtn, reset: resetBtn, share: shareBtn, debug: debugBtn, dbg, dbgVars, dbgStack, dbgSource, dbgResumeFast, term },
   };
   // `pickFile` cards: a file input + the canvas as a drop target. The picked file replaces the card's
   // served file (`c.userFile`, under the same guest-visible name) for every later Run; a running loop
