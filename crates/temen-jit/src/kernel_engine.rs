@@ -7884,20 +7884,38 @@ struct LowerCtx<'a> {
     unwind_blk: ClifBlock,
 }
 
-/// Conservative check for whether a module's `fn_table` may ever hold a PIC `KernelFnRecord` with
-/// `got != 0` (`#3413`).
-fn module_may_have_pic_callees(m: &IrModule, is_pic: bool) -> bool {
-    if is_pic {
+/// Fail-closed check for whether a module's `fn_table` may ever hold a PIC `KernelFnRecord` with
+/// `got != 0` (`#3413`). Returns `false` only for standalone base modules (`!is_pic && unit_id == 0`)
+/// that cannot invoke `Jit` / `dlopen` / dynamic imports.
+fn module_may_have_pic_callees(m: &IrModule, is_pic: bool, unit_id: u32) -> bool {
+    if is_pic || unit_id != 0 || !m.imports.is_empty() {
         return true;
     }
     for f in &m.funcs {
         for blk in &f.blocks {
             for inst in &blk.insts {
-                if let Inst::CapCall(c) = inst {
-                    if c.type_id == temen_ir::cap_id::JIT || c.type_id == temen_ir::CAP_DYN_TYPE_ID
-                    {
-                        return true;
+                match inst {
+                    Inst::CallImport(_) | Inst::CallImportDyn(_) | Inst::CallSym(_) => return true,
+                    Inst::CapCall(c) => {
+                        let safe = matches!(
+                            c.type_id,
+                            temen_ir::CAP_SELF_TYPE_ID
+                                | temen_ir::CAP_ATTEST_TYPE_ID
+                                | temen_ir::cap_id::STREAM
+                                | temen_ir::cap_id::EXIT
+                                | temen_ir::cap_id::CLOCK
+                                | temen_ir::cap_id::ADDRESS_SPACE
+                                | temen_ir::cap_id::SHARED_REGION
+                                | temen_ir::cap_id::POST
+                                | temen_ir::cap_id::BUDGET
+                                | temen_ir::cap_id::FREEZE_AUTHORITY
+                                | temen_ir::cap_id::ATTESTER
+                        );
+                        if !safe {
+                            return true;
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -8296,7 +8314,7 @@ fn lower_func(
         fp_var,
         pic,
         got_var,
-        has_pic_callees: module_may_have_pic_callees(m, pic.is_some()),
+        has_pic_callees: module_may_have_pic_callees(m, pic.is_some(), unit_id),
         freeze,
         trap_blk,
         unwind_blk,
@@ -14025,7 +14043,8 @@ block 0 (vx: i64) {
 ";
         let m = temen_text::parse_module(src).expect("parse");
         temen_verify::verify_module(&m).expect("verify");
-        assert!(!module_may_have_pic_callees(&m, false));
+        assert!(!module_may_have_pic_callees(&m, false, 0));
+        assert!(module_may_have_pic_callees(&m, false, 1));
         let km = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, false)
             .expect("compile standalone flat call.dyn");
         let mem = KernelMemory::empty();
