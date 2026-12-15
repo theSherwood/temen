@@ -995,6 +995,7 @@ export 0 func "_start" 0
 
 #[test]
 fn plan_run_observe_domains_emits_full_domain_tree_and_pipe_tap() {
+    let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let read_report = || -> Option<String> {
         let len = temen_browser::temen_run_report_len();
         if len == 0 {
