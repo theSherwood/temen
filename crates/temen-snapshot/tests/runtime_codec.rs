@@ -1051,3 +1051,57 @@ fn v63_inflight_rpcs_svc_notify_and_pending_animated_roundtrip_and_fail_closed()
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 }
+
+#[test]
+fn v64_revoked_offer_roundtrip_and_fail_closed() {
+    use temen_ir::{FuncType, ValType};
+
+    let mut art = minimal_child_artifact();
+    art.handles.push(DurableHandleSnap {
+        handle: 1024,
+        name: None,
+        kind: DurableHandleKind::RevokedOffer {
+            ops: vec![(
+                "ping".into(),
+                FuncType {
+                    params: vec![ValType::I64],
+                    results: vec![ValType::I64],
+                },
+            )],
+        },
+    });
+    art.handles.push(DurableHandleSnap {
+        handle: 1025,
+        name: Some("dead_svc".into()),
+        kind: DurableHandleKind::RevokedOffer {
+            ops: vec![(
+                "add".into(),
+                FuncType {
+                    params: vec![ValType::I64, ValType::I64],
+                    results: vec![ValType::I64],
+                },
+            )],
+        },
+    });
+
+    let bytes = encode_runtime_artifact(&art);
+    let dec = decode_runtime_artifact(&bytes).expect("decode v64 revoked offers");
+    assert_eq!(dec, art);
+    assert_eq!(encode_runtime_artifact(&dec), bytes);
+
+    // Empty op name inside RevokedOffer must fail closed on decode.
+    let mut bad_name = art.clone();
+    bad_name.handles[0].kind = DurableHandleKind::RevokedOffer {
+        ops: vec![(
+            String::new(),
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            },
+        )],
+    };
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_name)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+}

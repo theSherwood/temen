@@ -12269,6 +12269,7 @@ fn restore_domain_from_artifact(
                     temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
                         | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
                         | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. }
+                        | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. }
                 );
                 if is_offer {
                     if let Some(ref n) = dh.name {
@@ -12364,6 +12365,21 @@ fn restore_domain_from_artifact(
                     .pin_exact(dh.handle, entry, dh.name.as_deref())
                     .map_err(|_| {
                         RuntimeSnapshotError::Malformed("failed to pin animated offer handle")
+                    })?;
+                continue;
+            }
+            temen_snapshot::runtime::DurableHandleKind::RevokedOffer { ops } => {
+                let type_id = cut.runtime.intern_iface(ops);
+                let entry = crate::powerbox::CapEntry {
+                    type_id,
+                    label: dh.name.clone(),
+                    kind: crate::powerbox::CapKind::RevokedOffer(Arc::from(ops.as_slice())),
+                    trust: temen_kernel::trust::TrustLabel::Untrusted,
+                };
+                powerbox
+                    .pin_exact(dh.handle, entry, dh.name.as_deref())
+                    .map_err(|_| {
+                        RuntimeSnapshotError::Malformed("failed to pin revoked offer handle")
                     })?;
                 continue;
             }
@@ -12501,7 +12517,8 @@ fn restore_domain_from_artifact(
             }
             temen_snapshot::runtime::DurableHandleKind::ExternalOffer { .. }
             | temen_snapshot::runtime::DurableHandleKind::LiveOffer { .. }
-            | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. } => unreachable!(),
+            | temen_snapshot::runtime::DurableHandleKind::AnimatedOffer { .. }
+            | temen_snapshot::runtime::DurableHandleKind::RevokedOffer { .. } => unreachable!(),
         };
         if let Some(ref name) = dh.name {
             if let Some(&existing_h) = powerbox.names.get(name) {

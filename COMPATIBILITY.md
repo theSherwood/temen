@@ -4,7 +4,7 @@
 
 This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` split with one canonical view over `temen-runtime` (`INVARIANTS.md` #14, #15). Pure-ISA op lowering lives in [`OPS_PARITY.md`](OPS_PARITY.md).
 
-**356 of 356 cells audited** (278 ✅ Full · 41 🔶 Conditional · 27 ⛔ Declines · 10 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
+**356 of 356 cells audited** (278 ✅ Full · 42 🔶 Conditional · 27 ⛔ Declines · 9 🚧 Not-yet · 0 ❔ Unaudited — enforced across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 Node/Chromium). Every 🚧 cell cites its open issue.
 
 ## Legend
 
@@ -111,7 +111,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 | spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
 | runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
 | spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
-| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🚧 | ✅ | ✅ | 🔶 |
+| forks itself (clone_caller) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | 🔶 | ✅ | ✅ | 🔶 |
 | execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ⛔ | ✅ |
 | makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | 🔶 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | makes a call a pool thread answers | ✅ | ✅ | ✅ | ⛔ | ⛔ | ✅ | 🔶 | ✅ | ✅ | 🔶 |
@@ -139,7 +139,7 @@ This matrix replaces the pre-consolidation `FRONTIER.md` and `RUN_MODES.md` spli
 
 **forks itself (clone_caller)**
 - *Cranelift* 🔶 — Cranelift JIT: Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
-- *Freeze/Thaw* 🚧 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Reactor DomainSession): fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681)
+- *Freeze/Thaw* 🔶 — Freeze/Thaw (Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; Freeze/Thaw (Cross-Engine Bytecode↔Cranelift): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere
 
 **execs another image (exec_module)**
 - *Freeze/Thaw* 🔶 — Freeze/Thaw (Reactor DomainSession): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature
@@ -164,7 +164,7 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 | Freeze → Thaw · Cross-Engine (Bytecode ↔ Cranelift) | 🔶 | 14/14 | spawns threads, runs fibers, spawns a child domain (§14), forks itself (clone_caller): Full on unix x86-64 / unix aarch64 / Windows x86-64 (fiber_rt); Declines elsewhere; maps a shared region (§13): Full for OS shared-memory objects (new_runtime_shared_region); software-only regions answer -EINVAL on Cranelift |
 | Freeze → Thaw · Held (CoopPump) | ✅ | 14/14 |  |
 | Freeze → Thaw · Debugger (RuntimeDebugSession) | ✅ | 14/14 |  |
-| Freeze → Thaw · Reactor (DomainSession) | 🚧 | 12/14 | forks itself (clone_caller): fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681); execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
+| Freeze → Thaw · Reactor (DomainSession) | 🔶 | 13/14 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
 | Freeze → Thaw · Browser + wasm-JIT | 🔶 | 13/14 | makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
 | Debugger (Forward + Reverse) · Bytecode Coop | ✅ | 14/14 |  |
 | Debugger (Live-Attach) · Frozen Cranelift → Bytecode | ✅ | 1/1 | Cranelift freezes mid-run → RuntimeDebugSession::from_artifact_bytes attaches, steps backward, and resumes (#3344) |
@@ -173,7 +173,7 @@ Explicit orthogonal mode combinations, with `passed / total` probe counts derive
 | Held (CoopPump) · Browser & wasm-JIT | 🔶 | 26/28 | makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers; runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3) (13 mechanics) |
 | Reactor (DomainSession) · One-shot & Held | 🔶 | 26/28 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature |
 | Reactor · Bytecode Parallel & Cranelift | 🚧 | — | DomainSession general-powerbox reactor currently runs on Bytecode Coop; Parallel & Cranelift reactors tracked in #2662 |
-| Warm Snapshot · Browser & wasm-JIT | 🚧 | 11/14 | forks itself (clone_caller): fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681); execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
+| Warm Snapshot · Browser & wasm-JIT | 🔶 | 12/14 | execs another image (exec_module): exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature; makes a call a pool thread answers: single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers |
 
 ## Conformance runners
 

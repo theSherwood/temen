@@ -343,6 +343,8 @@ pub enum CapKind {
     PureOffer(Arc<PureOffer>),
     AnimatedOffer(Arc<AnimatedProvider>),
     LiveOffer(Arc<LiveOffer>),
+    /// Permanently revoked guest offer (dead `LiveOffer` or poisoned `AnimatedOffer`, `#1681`).
+    RevokedOffer(Arc<[(String, FuncType)]>),
     Host {
         type_id: u32,
         inner_handle: i32,
@@ -2148,6 +2150,7 @@ fn entry_offer_ops(entry: &CapEntry) -> Option<&[(String, FuncType)]> {
         CapKind::PureOffer(p) => Some(&p.ops),
         CapKind::AnimatedOffer(a) => Some(&a.ops),
         CapKind::LiveOffer(l) => Some(&l.ops),
+        CapKind::RevokedOffer(ops) => Some(ops),
         _ => None,
     }
 }
@@ -5078,11 +5081,12 @@ fn dispatch_powerbox_entry(
             );
             SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
         }
-        CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
-            invoke_offer_entry(
-                world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
-            )
-        }
+        CapKind::PureOffer(_)
+        | CapKind::AnimatedOffer(_)
+        | CapKind::LiveOffer(_)
+        | CapKind::RevokedOffer(_) => invoke_offer_entry(
+            world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
+        ),
     }
 }
 
@@ -7743,6 +7747,19 @@ fn invoke_offer_entry(
             tls,
             parallel,
         ),
+
+        CapKind::RevokedOffer(ops) => {
+            let Some((_, ft)) = ops.get(mapped_op as usize) else {
+                return SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            };
+            SlowDispatchOutcome::Result(CapResult::Kernel(live_offer_err(
+                Some(ft),
+                nresults,
+                errno::EBADF,
+            )))
+        }
 
         _ => SlowDispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
     }

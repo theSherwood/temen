@@ -15,6 +15,7 @@ mod cap_dispatch_perf;
 mod debug_dap_parity;
 mod delta_checkpoints;
 mod direct_handoff;
+mod durable_offers;
 mod libtemen_alloc;
 mod pic_libraries;
 mod runtime_caps;

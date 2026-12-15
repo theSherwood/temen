@@ -26,9 +26,16 @@ use temen_snapshot::PAGE;
 
 use crate::driver::{run_thawed_entry, DomainWorld, InlineParkKind, RunOutput};
 use crate::page_image::PageImage;
-use crate::powerbox::{AnimatedProvider, CapKind, OfferPolicy, PendingLiveCall};
+use crate::powerbox::{AnimatedProvider, CapKind, LiveOffer, OfferPolicy, PendingLiveCall};
 use crate::region::RuntimeSharedRegion;
 use crate::{Engine, RunConfig};
+
+/// Returns `true` when `lo`'s target domain has already permanently ended or closed its
+/// `ServeQueue` (Invariant #5: death is permanent revocation; calls return `-EBADF` forever).
+#[inline]
+fn live_offer_is_revoked(lo: &LiveOffer) -> bool {
+    lo.target.domain.terminal_exit().is_some() || lo.target.serve.is_closed()
+}
 
 #[inline]
 pub(crate) fn offer_policy_to_u8(p: OfferPolicy) -> u8 {
@@ -433,7 +440,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     }
                 }
                 CapKind::LiveOffer(lo) => {
-                    if !domain_indices.contains_key(&world_key(&lo.target))
+                    if !live_offer_is_revoked(lo)
+                        && !domain_indices.contains_key(&world_key(&lo.target))
                         && entry.label.as_deref().is_none_or(str::is_empty)
                     {
                         return Err(RuntimeSnapshotError::NonDurable(
@@ -442,20 +450,26 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                     }
                 }
                 CapKind::AnimatedOffer(ap) => {
-                    if is_animated_inner {
-                        return Err(RuntimeSnapshotError::NonDurable(
-                            "nested AnimatedOffer inside AnimatedProvider",
-                        ));
+                    if ap.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+                        // Permanently poisoned provider returns `-EBADF` forever (Invariant #5);
+                        // serializes as `DurableHandleKind::RevokedOffer` without live state.
+                    } else {
+                        if is_animated_inner {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "nested AnimatedOffer inside AnimatedProvider",
+                            ));
+                        }
+                        let ptr = Arc::as_ptr(ap) as usize;
+                        let named = entry.label.as_deref().is_some_and(|s| !s.is_empty());
+                        let rec = anim_refs.entry(ptr).or_insert_with(|| {
+                            anim_order.push(ptr);
+                            (Arc::clone(ap), 0, true)
+                        });
+                        rec.1 += 1;
+                        rec.2 &= named;
                     }
-                    let ptr = Arc::as_ptr(ap) as usize;
-                    let named = entry.label.as_deref().is_some_and(|s| !s.is_empty());
-                    let rec = anim_refs.entry(ptr).or_insert_with(|| {
-                        anim_order.push(ptr);
-                        (Arc::clone(ap), 0, true)
-                    });
-                    rec.1 += 1;
-                    rec.2 &= named;
                 }
+                CapKind::RevokedOffer(_) => {}
                 CapKind::Host { type_id, .. }
                     if temen_ir::is_non_builtin_iface(*type_id)
                         && entry.label.as_deref().is_none_or(str::is_empty) =>
@@ -795,7 +809,11 @@ pub(crate) fn capture_domain_artifact(
                     ops: po.ops.clone(),
                 },
                 CapKind::LiveOffer(lo) => {
-                    if let Some(&target_domain_idx) =
+                    if live_offer_is_revoked(lo) {
+                        DurableHandleKind::RevokedOffer {
+                            ops: lo.ops.clone(),
+                        }
+                    } else if let Some(&target_domain_idx) =
                         cut_plan.domain_indices.get(&world_key(&lo.target))
                     {
                         DurableHandleKind::LiveOffer {
@@ -810,19 +828,26 @@ pub(crate) fn capture_domain_artifact(
                     }
                 }
                 CapKind::AnimatedOffer(ap) => {
-                    let ptr = Arc::as_ptr(ap) as usize;
-                    if let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) {
-                        DurableHandleKind::AnimatedOffer {
-                            provider_idx,
-                            export_idx: ap.export_idx,
-                            policy: offer_policy_to_u8(ap.policy),
+                    if ap.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+                        DurableHandleKind::RevokedOffer {
+                            ops: ap.ops.clone(),
                         }
                     } else {
-                        DurableHandleKind::ExternalOffer {
-                            ops: ap.ops.clone(),
+                        let ptr = Arc::as_ptr(ap) as usize;
+                        if let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) {
+                            DurableHandleKind::AnimatedOffer {
+                                provider_idx,
+                                export_idx: ap.export_idx,
+                                policy: offer_policy_to_u8(ap.policy),
+                            }
+                        } else {
+                            DurableHandleKind::ExternalOffer {
+                                ops: ap.ops.clone(),
+                            }
                         }
                     }
                 }
+                CapKind::RevokedOffer(ops) => DurableHandleKind::RevokedOffer { ops: ops.to_vec() },
                 _ => continue,
             };
             out.push(DurableHandleSnap {

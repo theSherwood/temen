@@ -332,7 +332,6 @@ const LEAF_DECLINE: &str =
 const WASMJIT_LEAF_FOLD: &str = "runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
 const BROWSER_NO_OS_POOL: &str = "single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers";
 const EXEC_REACTOR: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
-const FORK_FREEZE_REACTOR: &str = "fork leaves a live server child Offer/LiveImpl handle in the root powerbox across frames, which blocks freeze_idle (#1681)";
 
 // ---- Mechanic × Runner Exception Tables (THE single source of truth) -----------------------------
 
@@ -351,10 +350,6 @@ pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
         // frame 0's signature with the original arguments.
         (Exec, ReactorOneShot | ReactorHeld | FreezeReactor) => declines(EXEC_REACTOR),
 
-        // Fork spawns a persistent server child and holds a LiveImpl handle across frames, which
-        // blocks DomainSession::freeze_idle (#1681).
-        (Fork, FreezeReactor) => not_yet(FORK_FREEZE_REACTOR),
-
         _ => return None,
     })
 }
@@ -372,10 +367,6 @@ pub fn browser_mechanic_exception(m: Mechanic, r: BrowserRunner) -> Option<Cell>
         // Exec inside a warm DomainSession replaces the image during frame 0 so frame 1 cannot
         // re-enter frame 0's signature.
         (Exec, BrowserWarm) => declines(EXEC_REACTOR),
-
-        // Fork leaves a live server child Offer/LiveImpl handle across frames, blocking freeze_idle
-        // (#1681) — identical to native `FreezeReactor`.
-        (Fork, BrowserWarm) => not_yet(FORK_FREEZE_REACTOR),
 
         // Under wasm-JIT (`BrowserWasmJit`), every mechanic probe uses cap/concurrency/dynamic-code
         // ops which cleanly leaf-fold to `Engine::Bytecode` while compute leaves execute emitted.
