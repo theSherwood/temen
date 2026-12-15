@@ -7,7 +7,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 /// A threaded guest under the powerbox: the root spawns a worker (which just returns), joins it,

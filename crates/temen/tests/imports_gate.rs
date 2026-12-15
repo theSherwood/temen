@@ -7,8 +7,8 @@
 //! Scope: `.rs`/`.c`/`.h` sources under `crates/`, `browser/`, and `frontend/chibicc` (skipping
 //! `target/` build output and this file, which necessarily names the banned symbols).
 
-#[path = "support/repo_root.rs"]
-mod repo_root_mod;
+#[allow(unused_imports)]
+use crate::repo_root_mod;
 use repo_root_mod::repo_root;
 
 use std::path::{Path, PathBuf};

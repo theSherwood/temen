@@ -1,10 +1,8 @@
 //! DESIGN.md §22: incremental unit compilation (`compile_kernel_unit`) and `KernelFnTable`
 //! installation over a live `CompiledKernelModule` domain.
 
-mod support {
-    #[path = "kernel_unit.rs"]
-    pub mod kernel_unit;
-}
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

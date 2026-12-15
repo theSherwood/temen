@@ -9,8 +9,8 @@
 //! byte-identically up to the function's body, which follows its length (wire v17). Past the
 //! length, the first byte at which the bodies differ IS the opcode ([`opcode_pin`]).
 
-#[path = "support/opcode_pin.rs"]
-mod opcode_pin;
+#[allow(unused_imports)]
+use crate::opcode_pin;
 
 use temen::encode::{decode_module, encode_module};
 use temen_ir::{Inst, Module};

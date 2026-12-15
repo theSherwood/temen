@@ -7,8 +7,8 @@
 //! replies and asserts the bytecode cooperative-drive run matches the tree-walk oracle (return value +
 //! sorted stdout multiset). A regression in the bytecode twin/reap machinery surfaces here.
 
-#[path = "support/fork_fuzz.rs"]
-mod fork_fuzz;
+#[allow(unused_imports)]
+use crate::fork_fuzz;
 
 /// Tiny deterministic PRNG (xorshift64*) — mirrors `fiber_fuzz`/`fuzz_smoke`, no external deps.
 struct Rng(u64);

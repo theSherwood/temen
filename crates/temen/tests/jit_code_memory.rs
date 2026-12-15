@@ -14,8 +14,8 @@
 //! trip `-D unused-imports`.)
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-#[path = "support/irgen.rs"]
-mod irgen;
+#[allow(unused_imports)]
+use crate::irgen;
 
 use irgen::{detached_probe, fuzz_one, Gen};
 

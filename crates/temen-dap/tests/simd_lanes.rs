@@ -12,7 +12,7 @@ use std::process::Command;
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 fn repo_root() -> PathBuf {
@@ -22,8 +22,7 @@ fn repo_root() -> PathBuf {
         .unwrap()
 }
 
-#[path = "../../temen/tests/support/chibicc.rs"]
-mod chibicc_mod;
+use crate::chibicc_mod;
 use chibicc_mod::chibicc;
 
 /// Compile C to `-g` text IR (attached `-I` — cc1 only accepts `-Ipath`).

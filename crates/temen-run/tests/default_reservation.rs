@@ -5,8 +5,7 @@
 //! Under the default 128 GiB, both maps past it would fit. Its own binary: the choice is the
 //! process's, and its first read fixes it.
 
-#[path = "support/detached.rs"]
-mod detached;
+use crate::detached;
 
 use detached::{grant, module, returned_i64, run_on_reserved, BackendKind};
 use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};

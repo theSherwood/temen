@@ -12,8 +12,8 @@
 //! NaN policy (D58): a computed float lane's NaN bit pattern is unpinned — rows carry
 //! `nan_lanes`, and those lanes compare as "is a NaN"; everything else is bit-exact.
 
-#[path = "support/opcode_pin.rs"]
-mod opcode_pin;
+#[allow(unused_imports)]
+use crate::opcode_pin;
 
 use temen_ir::{Block, Func, Inst, Memory, Module, Terminator, VShape, ValType};
 use temen_jit::{compile, JitOutcome, TrapKind};

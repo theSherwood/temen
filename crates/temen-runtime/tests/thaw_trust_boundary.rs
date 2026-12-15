@@ -14,8 +14,7 @@
 //! - `#3114`: unresumed thaw-seeded fiber re-freeze preserving its continuation across two cuts.
 //! - `#3108`: guest-JIT unit thread freeze/thaw across Bytecode and Cranelift via dispatch table.
 
-#[path = "support/thaw_fuzz.rs"]
-mod thaw_fuzz;
+use crate::thaw_fuzz;
 
 use std::sync::{Arc, Mutex};
 

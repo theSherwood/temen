@@ -55,7 +55,7 @@ env:
   # which rebuilds every dependency, still restores the old cache as a full match, and a full match
   # never saves: every job rebuilds its dependencies on every run, indefinitely. Bump this with any
   # root-profile change (`Cargo.toml` says so beside the profiles).
-  RUST_CACHE_EPOCH: "1"
+  RUST_CACHE_EPOCH: "2"
   # The Postgres the playground ships. One source of truth on purpose: it keys the build-input cache
   # *and* is read by build-pg-assets.mjs. If those two ever disagree, a bump would hit the old
   # version's cached bitcode + cluster, skip the rebuild, and ship the old Postgres — silently.
@@ -63,23 +63,60 @@ env:
 
 jobs:
 
+  # Fast transitive change detector (#3380): on `pull_request`, lets heavy capstone jobs
+  # (`nim-e2e`, `webgpu`, `browser-real`, `browser-real-nim`) skip when none of their transitive
+  # inputs changed, saving ~25 min of PR latency and concurrency slots. On `push` to `main`,
+  # `schedule`, and `workflow_dispatch`, every flag is unconditionally `true`.
+  changes:
+    name: detect changed subsystems
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      nim: ${{ steps.filter.outputs.nim }}
+      webgpu: ${{ steps.filter.outputs.webgpu }}
+      browser: ${{ steps.filter.outputs.browser }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "nim=true" >> "$GITHUB_OUTPUT"
+            echo "webgpu=true" >> "$GITHUB_OUTPUT"
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="origin/${{ github.base_ref }}"
+          changed="$(git diff --name-only "$base"...HEAD)"
+          echo "Changed files:"
+          echo "$changed"
+          match() { printf '%s\n' "$changed" | grep -qE "$1" && echo "true" || echo "false"; }
+          # Core shared crates whose edits affect nearly every capstone lane.
+          core='^(Cargo\.(toml|lock)|\.github/(workflows|actions)/|crates/temen-(ir|mask|mem|encode|verify|opt|peval|interp|kernel|bytecode|runtime|jit|run|fs|posix|posix-abi|snapshot|fiber|exec)/)'
+          nim="$(match "$core|^crates/temen-leng/|^crates/temen-llvm/|^nimony/|^nativenif/|^patches/|^scripts/(nim-toolchain|ci/nim-selfhost-lane|ci/provision-nimony)\.sh")"
+          webgpu="$(match "$core|^crates/temen-(webgpu|gpu)/")"
+          browser="$(match "$core|^browser/|^crates/temen-(wasm|wasm-jit|dap|llvm|parity)/")"
+          echo "nim=$nim" >> "$GITHUB_OUTPUT"
+          echo "webgpu=$webgpu" >> "$GITHUB_OUTPUT"
+          echo "browser=$browser" >> "$GITHUB_OUTPUT"
+          echo "outputs: nim=$nim webgpu=$webgpu browser=$browser"
+
   check:
     name: build · test · fmt · clippy
     runs-on: ubuntu-latest
     # Backstop for an unforeseen liveness hang (e.g. ISSUES.md I7): bound the job to minutes, not
-    # GitHub's 6 h default, so a wedged `cargo test --workspace` fails the run instead of sitting
-    # stuck for hours. The named work-stealing demos already fail-fast in-test (run.rs); this covers
-    # anything else. Generous vs. a healthy cold-cache run (fmt + clippy + build + test + windows
-    # cross-check), tight vs. a hang.
+    # GitHub's 6 h default, so a wedged test fails the run instead of sitting stuck for hours.
     timeout-minutes: 30
-    # ISSUES.md I30, sightings 4-5 (2026-07-24, both PR #427 runs — WITH the -j 2 cap): the test
-    # link phase still OOM-kills the runner (~55 s in, agent lost, no logs). The dominant term in
-    # each heavy link is DEBUG INFO for the Cranelift/Wasmtime-sized dep graph, so drop it from
-    # the test profile on this job: symbol names (and thus panic backtraces) survive — only line
-    # tables go — while per-link memory falls by multiples. The dedicated debug/sanitizer lanes
-    # keep their own profiles.
+    # Drop debug info from test builds so links stay fast and memory-bounded, and apply mold
+    # consistently across clippy + nextest + lazy-JIT via target-scoped flags so Cargo never
+    # recompiles deps between steps while keeping x86_64-pc-windows-gnu unaffected.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: ""
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -87,31 +124,36 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # ISSUES.md I30 durable mitigation (three sightings: a rust-lld SIGBUS, then two runner
-      # losses ~50 s into this step on 2026-07-23): the test build's parallel LINK phase is the
-      # memory peak — several temen-jit test binaries (each pulling the large Cranelift + Wasmtime
-      # rlibs) linking concurrently can OOM a 16 GB runner under neighbor pressure, which kills
-      # the runner agent (no logs, step frozen "in_progress"). Cap build parallelism to bound
-      # concurrent links; the step is warm-cache dominated, so the wall-clock cost is small.
-      - run: cargo test --workspace -j 2
-      # #2594 — the Cranelift JIT compiles a module of 64 functions or more at its functions' first
-      # calls (D76), so most of the suites' modules compile whole. Run the JIT's own tests and the
-      # temen differential suites again with every module compiled lazily. `-p` unifies features
-      # over fewer crates than `--workspace`, so seven crates rebuild (about a minute).
-      - run: cargo test -p temen-jit -p temen -j 2
-        env:
-          TEMEN_JIT_LAZY: "on"
-      - run: rustup target add x86_64-pc-windows-gnu
-      # The §5 W3 trap-capture C shim (trap_capture.c) is compiled for windows targets too, so the
-      # windows-gnu cross-check needs the mingw cross-compiler. (The MSVC build runs on windows-latest.)
-      # ISSUES.md I34: fetch steps carry their own timeout so a wedged mirror fails fast into a
-      # re-run instead of eating the whole job budget (a 29 min apt stall burned one 2026-07-23).
-      - name: install mingw cross toolchain
+      - name: cache cargo-nextest archive
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4
+        with:
+          path: ~/.cache/temen-ci/nextest
+          key: nextest-${{ runner.os }}-${{ hashFiles('scripts/ci/install-nextest.sh') }}
+      - name: install cargo-nextest
+        timeout-minutes: 5
+        run: bash scripts/ci/install-nextest.sh
+      # Install mingw cross toolchain + mold fast linker (#3378) through the single apt-install seam.
+      - name: install mingw cross toolchain and mold
         timeout-minutes: 15
         uses: ./.github/actions/apt-install
-        with: { packages: gcc-mingw-w64-x86-64 }
+        with: { packages: "gcc-mingw-w64-x86-64 mold" }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # #3378 / #2595: integration test binary consolidation + mold eliminate the parallel-link
+      # OOM that forced `-j 2`; run the workspace suite through `cargo nextest` across all cores.
+      - name: Run cargo nextest --workspace
+        run: |
+          cargo nextest run --workspace
+          cargo test --doc --workspace
+      # #2594 / #3378: run `temen-jit` and `temen` again with every module compiled lazily,
+      # reusing the `--workspace` feature unification (zero 7-crate rebuild) and skipping
+      # `jit_validate` (178s static validator pass) and `futex_guest_deadline` (12s wall sleep)
+      # which do not exercise lazy JIT compilation.
+      - name: Run lazy-JIT suite (TEMEN_JIT_LAZY=on)
+        env:
+          TEMEN_JIT_LAZY: "on"
+        run: cargo nextest run --workspace -E 'package(temen-jit) | (package(temen) & not binary(jit_validate) & not binary(futex_guest_deadline))'
+      - run: rustup target add x86_64-pc-windows-gnu
       - run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
       - run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
   # Two parts on two runners, one definition. The self-hosted lane is ~11 min (release build, then
@@ -125,6 +167,8 @@ jobs:
   # broke a carried patch, temen-leng or the POSIX layer while that change is one commit old.
   nim-e2e:
     name: nim end-to-end · ${{ matrix.part }} (real toolchain → temen)
+    needs: [changes]
+    if: needs.changes.outputs.nim == 'true'
     runs-on: ubuntu-latest
     # `upstream` does both parts' work on one runner, with nothing cached.
     timeout-minutes: ${{ matrix.part == 'upstream' && 75 || 45 }}
@@ -542,6 +586,8 @@ jobs:
 
   webgpu:
     name: webgpu (the GPU capability on lavapipe, all three engines)
+    needs: [changes]
+    if: needs.changes.outputs.webgpu == 'true'
     # `crates/temen-webgpu`'s tests run guest programs through the `webgpu` capability on a real
     # adapter: compute, a pixel-exact render, a Mandelbrot to PNG, and guest errors as values (#2665,
     # #2330 A). They fail on a host with no adapter rather than skip, so this lane gives them one:
@@ -578,12 +624,14 @@ jobs:
           RUSTFLAGS: "--cfg loom"
 
   temen-llvm:
-    name: temen-llvm (LLVM→IR on-ramp · Linux-only)
+    name: temen-llvm · shard ${{ matrix.part }}/3 (LLVM→IR on-ramp · Linux-only)
     runs-on: ubuntu-latest
-    # Normal lane time is ~20 min. Without a timeout, one wedged fixture compile burns the 6-hour
-    # GitHub default before reporting — seen once as a rustc hang inside std_guest's build-std
-    # fixture (issue #906).
-    timeout-minutes: 45
+    # Sharded 3-way via nextest (#3379) alongside `[profile.test.package.temen-llvm] opt-level = 2`.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -594,21 +642,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { workspaces: crates/temen-llvm }
       - name: install LLVM/clang (out-of-process build tools, no dev headers)
-        # The on-ramp now reads **textual `.ll`** via an in-house parser — it no longer links
-        # libLLVM, so the `-dev` headers/lib are gone. The test harness still shells out to two
-        # ordinary build-time tools: `clang` (compile the C/C++ corpus to bitcode) and `llvm-dis`
-        # (disassemble it to `.ll` for the reader), plus the `llvm-link`/`opt` the peval probe uses.
-        # The version lives in `scripts/ci/install-llvm.sh` — pinned to the stable rustc's LLVM major
-        # so the peval probe can feed default-`rustc` IR straight to `llvm-link`/`opt` (no second
-        # rustc toolchain); `ci_tool_canary` asserts the two agree.
         uses: ./.github/actions/install-llvm
-      # This job's cost is test *execution*, not compilation — 8.7 min of it against 2.0 min of
-      # fmt+clippy+compile — and `cargo test` runs the 99 integration-test binaries one at a time, so
-      # three of the runner's four cores sat idle for most of it. See the script for the pin and the
-      # numbers.
-      # #1605 — install-nextest.sh keeps its verified archive here; restoring it spares the job a
-      # fetch from get.nexte.st, whose outages turned runs red before a line compiled. Keyed on the
-      # script, where the pinned version and checksums live.
       - name: cache cargo-nextest archive
         uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4
         with:
@@ -617,18 +651,16 @@ jobs:
       - name: install cargo-nextest
         timeout-minutes: 5
         run: bash scripts/ci/install-nextest.sh
-      - name: fmt · clippy · test
+      - name: fmt · clippy (shard 1 only)
+        if: matrix.part == 1
         working-directory: crates/temen-llvm
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets -- -D warnings
-          # One pool across every binary: measured 8.7 min -> ~3.8 min for the identical set
-          # (562 passed / 27 skipped either way). `--test-threads` is left at the default (one per
-          # core); 6 and 8 measured within noise of it, so there is nothing to tune yet.
-          cargo nextest run
-          # nextest does not run doctests. This crate has none, so the line costs nothing today —
-          # it is here so that adding one later starts running it instead of silently not.
           cargo test --doc
+      - name: nextest (shard ${{ matrix.part }}/3)
+        working-directory: crates/temen-llvm
+        run: cargo nextest run --partition count:${{ matrix.part }}/3
 
   std-guest:
     name: rust-temen std lane (build-std · lean + threads · nightly)
@@ -1090,6 +1122,8 @@ jobs:
 
   browser-real:
     name: real-browser (Chromium via Playwright)
+    needs: [changes]
+    if: needs.changes.outputs.browser == 'true'
     # Pinned, not `ubuntu-latest`: that moved to Ubuntu 26.04 between 2026-10-29 and 2026-11-02, and
     # Playwright 1.56.1 refuses it ("Playwright does not support chromium on ubuntu26.04-x64"). The
     # no-`--with-deps` install below (#1788) also leans on the image's own Chromium libraries, so the
@@ -1456,6 +1490,8 @@ jobs:
   # are last-writer-wins, which is fine here because it carries no deploy gate.
   browser-real-nim:
     name: real-browser nim cards
+    needs: [changes]
+    if: needs.changes.outputs.browser == 'true' || needs.changes.outputs.nim == 'true'
     # Pinned for the same reason as `browser-real`: Playwright 1.56.1 refuses Ubuntu 26.04.
     runs-on: ubuntu-24.04
     # Same #1175 backstop as `browser-real`: these are the multi-Worker batteries, and a lost wakeup

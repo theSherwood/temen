@@ -5,8 +5,8 @@
 //! `Instantiator`: `0..=6`), retired positional spawn (op 15) and unknown `Code` op 2 trap
 //! `CapFault` on Cooperative Bytecode, Parallel Bytecode, and the Cranelift JIT alike (INVARIANTS #9).
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits, Trap};

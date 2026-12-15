@@ -4,8 +4,7 @@
 //! Run the compile-free marginal-latency probe in release mode:
 //! `cargo test -p temen-runtime --release --test direct_handoff -- --ignored --nocapture`
 
-#[path = "support/rec.rs"]
-mod rec;
+use crate::rec;
 
 use std::time::Instant;
 

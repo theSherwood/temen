@@ -33,12 +33,12 @@ use temen_runtime::{
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
-#[path = "support/chibicc.rs"]
-mod chibicc_mod;
+#[allow(unused_imports)]
+use crate::chibicc_mod;
 use chibicc_mod::chibicc;
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 /// Native `temen-runtime` host builder for the manager-topology fork tests.
 struct ForkHost {

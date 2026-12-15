@@ -15,8 +15,8 @@
 
 // The structural mutations the coverage-guided `spec_verify` target applies, shared, and the program
 // generator they ride on.
-#[path = "support/specfuzz.rs"]
-mod specfuzz;
+#[allow(unused_imports)]
+use crate::specfuzz;
 
 use specfuzz::irgen::{self, Gen};
 use temen::verify::{verify_module, VerifyError};

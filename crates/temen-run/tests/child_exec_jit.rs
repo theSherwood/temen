@@ -12,8 +12,7 @@
 //! The interpreter (whose lanes landed in slice 4) is the oracle where its scheduling is
 //! deterministic for the program; the executor's own guarantees are pinned directly.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 use std::sync::Arc;
 use temen_ir::{handles, SpawnRec};

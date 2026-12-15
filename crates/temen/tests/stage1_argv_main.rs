@@ -12,8 +12,8 @@ use std::process::Command;
 
 use temen_run::{Backend, Outcome, RunConfig, Value};
 
-#[path = "support/chibicc.rs"]
-mod chibicc_mod;
+#[allow(unused_imports)]
+use crate::chibicc_mod;
 use chibicc_mod::chibicc;
 
 fn c_to_ir(src: &str) -> String {

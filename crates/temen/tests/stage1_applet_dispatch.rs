@@ -11,8 +11,8 @@
 //! Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 #![cfg(unix)]
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{cap_id, child_image_at, handles, module_args_base, SpawnRec};
 use temen_kernel::{ContextExit, Limits};

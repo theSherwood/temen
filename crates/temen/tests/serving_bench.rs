@@ -24,8 +24,8 @@
 //! so this file doubles as an N-round serial-serve correctness pin — the existing svc parity tests
 //! only serve a single request.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::time::Instant;
 

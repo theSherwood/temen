@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "temen"
 version = "0.0.0"
 edition.workspace = true
@@ -71,3 +72,36 @@ temen-wasm-jit = { path = "../temen-wasm-jit" }
 # `simd` enables wasmi's §17 v128 proposal (`Config::wasm_simd`), needed by the generative wasm-JIT
 # differential (`wasm_diff.rs`) since the core v128 lane ops are in the emitter's integer subset.
 wasmi = { version = "0.47", features = ["simd"] }
+
+# Consolidated integration test targets (#2595, #3378).
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "c_frontend"
+path = "tests/c_frontend.rs"
+
+[[test]]
+name = "c_link"
+path = "tests/c_link.rs"
+
+[[test]]
+name = "c_shell"
+path = "tests/c_shell.rs"
+
+[[test]]
+name = "futex_guest_deadline"
+path = "tests/futex_guest_deadline.rs"
+
+[[test]]
+name = "jit_cap"
+path = "tests/jit_cap.rs"
+
+[[test]]
+name = "jit_fuel"
+path = "tests/jit_fuel.rs"
+
+[[test]]
+name = "jit_validate"
+path = "tests/jit_validate.rs"

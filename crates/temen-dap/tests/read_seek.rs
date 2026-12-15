@@ -5,7 +5,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 /// Loads the i64 at window address 16392 (cell 8, above the #1094 NULL guard) and returns it.

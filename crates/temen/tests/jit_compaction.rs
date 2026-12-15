@@ -7,10 +7,8 @@
 //! `DomainSession::compact_jit`) drop superseded units and reclaim their code memory immediately,
 //! while keeping live slots and live handles intact.
 
-mod support {
-    #[path = "kernel_unit.rs"]
-    pub mod kernel_unit;
-}
+#[allow(unused_imports)]
+use crate::support;
 
 use std::sync::Arc;
 use support::kernel_unit::KernelDomain;

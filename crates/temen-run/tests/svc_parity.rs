@@ -14,8 +14,7 @@ use temen_runtime::{
 };
 use temen_text::parse_module;
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 /// `_start`: resolve the granted `"vm"` Instantiator, `"budget"` and `"child"` by name, spawn the
 /// serving child (the image of func 1) detached through a spawn record, mint

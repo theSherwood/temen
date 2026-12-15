@@ -20,8 +20,8 @@
 //! A durable spawner's refusals are pinned beside its freezes (`durable_detached_jit.rs`), and a
 //! pre-mapped region's in `crates/temen-interp/tests/detached_premap.rs`.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, Module, SpawnRec, SpawnRefusal};
 use temen_kernel::{ContextExit, Limits, Trap};

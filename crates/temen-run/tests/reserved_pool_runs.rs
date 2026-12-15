@@ -4,8 +4,7 @@
 //! `-EINVAL`, its budget charged nothing. Once the runs that held the pool end, both go through. Its
 //! own binary: the pool is the process's.
 
-#[path = "support/detached.rs"]
-mod detached;
+use crate::detached;
 
 use detached::{
     grants, module, parent_room_after_refusal, returned_i64, run_on_reserved, BackendKind,

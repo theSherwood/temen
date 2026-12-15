@@ -32,8 +32,8 @@ use temen_runtime::{
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
-#[path = "support/chibicc.rs"]
-mod chibicc_mod;
+#[allow(unused_imports)]
+use crate::chibicc_mod;
 use chibicc_mod::chibicc;
 
 struct ShellStdoutCap {

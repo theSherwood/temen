@@ -5,7 +5,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::req;
 
 /// `_start` shape: call the `exit` capability with 42 (what the frontend synthesizes for

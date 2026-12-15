@@ -7,8 +7,8 @@
 //! — and checks Cooperative Bytecode, Parallel Bytecode, and Cranelift all finish cleanly before
 //! `DEADLINE`.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::sync::mpsc;
 use std::time::Duration;

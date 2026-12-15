@@ -6,7 +6,7 @@
 
 use temen_dap::{DapServer, Json};
 
-mod support;
+use crate::support;
 use support::{req, response};
 
 /// A global `int counter` at window address 8, initialized to 42 (little-endian `2a 00 00 00`) by a

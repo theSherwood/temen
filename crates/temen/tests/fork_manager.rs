@@ -25,8 +25,8 @@
 //! Interp only: the serve-loop / caller-parking substrate `fork()` rides is eval-loop-only (as for
 //! every `clone_caller` test).
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, SpawnRec};
 use temen_kernel::{ContextExit, Limits};

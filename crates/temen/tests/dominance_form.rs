@@ -2,8 +2,8 @@
 //! certified by a parent per block. Pins the verifier's two rules, the wire and text forms, and the
 //! passes between the forms ([`Func::raise`], [`Func::localize`]) over generated programs.
 
-#[path = "support/irgen.rs"]
-mod irgen;
+#[allow(unused_imports)]
+use crate::irgen;
 
 use irgen::{gen_args, gen_module, run_differential, Gen};
 use temen::ir::{Func, Module};

@@ -3,8 +3,8 @@
 //! a §14 child's root among them, and its threads at 1, 2, … in the order the domain spawns them,
 //! whatever other domains spawned in between.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits};

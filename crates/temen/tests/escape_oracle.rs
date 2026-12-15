@@ -10,8 +10,8 @@
 use temen_interp::{run_capture, run_capture_reserved, Value};
 use temen_jit::{compile, compile_and_run_capture, compile_and_run_capture_reserved, JitOutcome};
 
-#[path = "support/detached_probe.rs"]
-mod detached_probe;
+#[allow(unused_imports)]
+use crate::detached_probe;
 
 use detached_probe::Report;
 

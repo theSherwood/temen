@@ -17,8 +17,7 @@ use temen_runtime::{
     RunMode,
 };
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 /// Splits and closes past the table's 1,024 slots (#2365).
 const SPLITS: u64 = 1100;

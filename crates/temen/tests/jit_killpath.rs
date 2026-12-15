@@ -5,8 +5,8 @@
 //! agree on the outcome for a non-terminating program: it terminates as `Trap::OutOfFuel` rather
 //! than hanging the host thread.
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use std::sync::Arc;
 use std::time::Duration;

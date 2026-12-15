@@ -2,8 +2,8 @@
 //! same `fuzz_one` the `cap_abi` fuzz target runs, so the test suite keeps what the fuzzer finds
 //! fixed, and checks that the generated guests reach every capability in the powerbox.
 
-#[path = "support/cap_abi.rs"]
-mod cap_abi;
+#[allow(unused_imports)]
+use crate::cap_abi;
 
 #[global_allocator]
 static ALLOC: cap_abi::Bounded = cap_abi::Bounded;

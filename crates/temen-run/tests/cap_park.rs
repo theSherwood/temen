@@ -37,8 +37,7 @@ use temen_runtime::{
     GrantKind, InitialGrant, OpParks, RunConfig, RunMode,
 };
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+use crate::rec;
 
 /// How many ticks a wait waits for.
 const TICKS: u64 = 5;

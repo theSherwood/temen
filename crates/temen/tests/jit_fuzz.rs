@@ -8,8 +8,8 @@
 //! Stable-toolchain (deterministic seeds, runs in CI). The libFuzzer `diff` target drives
 //! the *same* generator (`fuzz_one`) from coverage-guided input for unbounded exploration.
 
-#[path = "support/irgen.rs"]
-mod irgen;
+#[allow(unused_imports)]
+use crate::irgen;
 
 use irgen::{fuzz_one, Gen};
 

@@ -11,8 +11,8 @@
 //! contract (may return FIBER_PARKED; loop for completion). The composite reads only the final
 //! `(status, value)`, never the poll count, so idle-vs-spin is invisible to it.
 
-#[path = "support/kernel_lane.rs"]
-mod kernel_lane;
+#[allow(unused_imports)]
+use crate::kernel_lane;
 
 use temen_run::{instantiate, Backend, Outcome, RunConfig, Value};
 

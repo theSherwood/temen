@@ -12,8 +12,8 @@
 //! clock: every wait is timed at 10 s, which no row reaches, and every loop ends on a flag a waiter
 //! sets once it is woken.
 
-#[path = "support/kernel_lane.rs"]
-mod kernel_lane;
+#[allow(unused_imports)]
+use crate::kernel_lane;
 
 use temen_kernel::ContextExit;
 use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};

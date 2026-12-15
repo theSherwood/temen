@@ -3,8 +3,8 @@
 //! parallelism in `RunMode::Parallel`, and 1 in `RunMode::Cooperative`), bounded by its D66 lane
 //! cap (`Limits::lanes`).
 
-#[path = "../../temen-runtime/tests/support/rec.rs"]
-mod rec;
+#[allow(unused_imports)]
+use crate::rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Limits};

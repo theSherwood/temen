@@ -13,8 +13,8 @@
 //! `not(windows)`, until that lands.
 #![cfg(all(target_arch = "x86_64", not(windows)))]
 
-#[path = "support/irgen.rs"]
-mod irgen;
+#[allow(unused_imports)]
+use crate::irgen;
 
 use std::collections::BTreeMap;
 

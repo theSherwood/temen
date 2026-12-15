@@ -25,8 +25,8 @@
 //! arrives), so it is additionally pinned on the explorer; the poll-shaped kernels
 //! (`IMMEDIATE_REPOLL` / `ONE_RESUME`) are Real-scheduler contracts and are not run there.
 
-#[path = "support/kernel_lane.rs"]
-mod kernel_lane;
+#[allow(unused_imports)]
+use crate::kernel_lane;
 
 use temen_run::{instantiate, Backend, Outcome, RunConfig, Value};
 
