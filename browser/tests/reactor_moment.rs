@@ -1,28 +1,26 @@
-//! **Reactor moments** — capture a frame boundary, restore it, and prove the guest replays the same
-//! future (#1457, the first cell of the #1454 moment design).
+//! **Session checkpoints & frame timeline** — capture a frame boundary, restore it, and prove the
+//! guest replays the same future (#1457, unified onto `DomainSession::capture_checkpoint` /
+//! `restore_checkpoint` in #3391).
 //!
-//! A reactor's `tick` returns to the host every frame, so between frames there is no guest stack to
-//! capture: a *moment* is the window image (bytes + page-protection map) plus the host-side capability
-//! state (undrained input queues, `fs` cursors). That is the whole of it — no `temen-durable`
-//! instrumentation, no handle-table codec.
+//! A session's `tick` returns to the host every frame, so between frames there is no guest stack to
+//! capture: a checkpoint is the window image (`PageImage`) plus the host-side capability state
+//! (undrained input queues, `fs` cursors) and any passive `LiveOffer` domain pages.
 //!
-//! The gate these tests are: **warm ≡ cold**, in reactor form. Run a guest forward over a scripted
-//! input sequence, recording each presented frame; take a moment part-way; rewind to it and replay the
-//! *same* input; the frames after the moment must be identical, frame for frame. That is the same
-//! oracle `crates/temen/tests/debug_checkpoints.rs` uses for the time-travel checkpoint ladder, and
-//! `crates/temen-run/demos/doom/doom_diff.c` uses for the Doom renderer — a frame hash stream.
+//! The gate these tests are: **warm ≡ cold**, in frame-session form. Run a guest forward over a
+//! scripted input sequence, recording each presented frame; take a checkpoint part-way; rewind to
+//! it and replay the *same* input; the frames after the checkpoint must be identical, frame for
+//! frame. That is the same oracle `crates/temen/tests/debug_checkpoints.rs` uses for the
+//! time-travel checkpoint ladder, and `crates/temen-run/demos/doom/doom_diff.c` uses for the Doom
+//! renderer — a frame hash stream.
 //!
-//! The cases run on `OnrampReactor`, the one reactor; `coop_tierup_driver.rs` runs its frames on the
-//! emitted tier too. Fixtures are the reactor suite's own, so no built asset is needed:
-//! `bounce` (state in globals), `life` (state in a **malloc heap above the mapped window** — the
-//! grown-page case Doom's zone heap is), and `fsread` (state behind the `fs` capability).
+//! The cases run on `OnrampSession`; `coop_tierup_driver.rs` runs its frames on the emitted tier
+//! too. Fixtures are the session suite's own, so no built asset is needed: `bounce` (state in
+//! globals), `life` (state in a **malloc heap above the mapped window** — the grown-page case
+//! Doom's zone heap is), and `fsread` (state behind the `fs` capability).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use temen_browser::{
-    Frame, Moment, MomentReactor, OnrampReactor, ReactorTimeline, Refusal, SteppableReactor,
-    STATUS_OK,
-};
+use temen_browser::{Frame, FrameTimeline, OnrampSession, STATUS_OK};
 
 /// Keyframe stride / ring / byte budget for the timeline cases. The budget is off (0) except where a
 /// case is about it — these fixtures' windows are small enough that a count bound is the only one that
@@ -34,31 +32,15 @@ const RING: usize = 4;
 const LEFT: i32 = 37;
 const RIGHT: i32 = 39;
 
-/// Opening one reactor under test from a fixture — the only part of the surface these cases need
-/// that the library's [`MomentReactor`] does not carry (that trait is about *driving* a reactor, not
-/// building one). Every case below is written once against this: the reactor implements it, and so
-/// does [`Counting`], which wraps it to count its ticks.
-trait Fixture: SteppableReactor + Sized {
-    fn open_fixture(bytes: &[u8]) -> Self;
-    /// The frame the last tick presented. Not on [`MomentReactor`]: that trait drives ticks, and what
-    /// a reactor *presents* is its own business.
-    fn presented(&self) -> Option<Frame>;
+fn open_fixture(bytes: &[u8]) -> OnrampSession {
+    let m = temen_encode::decode_module(bytes).expect("decode fixture");
+    OnrampSession::open(&m).expect("open the session")
 }
 
-impl Fixture for OnrampReactor {
-    fn open_fixture(bytes: &[u8]) -> Self {
-        let m = temen_encode::decode_module(bytes).expect("decode fixture");
-        OnrampReactor::open(&m).expect("open the reactor")
-    }
-    fn presented(&self) -> Option<Frame> {
-        self.take_frame()
-    }
-}
-
-/// Run one tick and take the frame it presented, asserting the reactor kept going.
-fn stepped<R: Fixture>(r: &mut R) -> Frame {
-    assert_eq!(r.step(), STATUS_OK, "tick should keep going");
-    r.presented().expect("tick presented a frame")
+/// Run one tick and take the frame it presented, asserting the session kept going.
+fn stepped(r: &mut OnrampSession) -> Frame {
+    assert_eq!(r.frame().0, STATUS_OK, "tick should keep going");
+    r.take_frame().expect("tick presented a frame")
 }
 
 const BOUNCE: &[u8] = include_bytes!("fixtures/bounce.temen");
@@ -78,7 +60,7 @@ fn frame_hash(f: &Frame) -> u64 {
 /// The scripted input for frame `i` of a run: a key press/release schedule that actually steers the
 /// guest, so the recorded frames differ from an idle run (a rewind that replayed *nothing* would pass
 /// a test whose input never mattered).
-fn drive<R: Fixture>(r: &R, i: usize) {
+fn drive(r: &OnrampSession, i: usize) {
     match i % 6 {
         0 => r.push_key(RIGHT, 1),
         2 => r.push_key(RIGHT, 0),
@@ -90,7 +72,7 @@ fn drive<R: Fixture>(r: &R, i: usize) {
 
 /// Run `frames` frames from the current state, feeding the scripted input for each (offset by
 /// `from` so a replay presents the *same* schedule the recorded run saw), returning the frame hashes.
-fn run_scripted<R: Fixture>(r: &mut R, from: usize, frames: usize) -> Vec<u64> {
+fn run_scripted(r: &mut OnrampSession, from: usize, frames: usize) -> Vec<u64> {
     (from..from + frames)
         .map(|i| {
             drive(r, i);
@@ -99,27 +81,30 @@ fn run_scripted<R: Fixture>(r: &mut R, from: usize, frames: usize) -> Vec<u64> {
         .collect()
 }
 
-/// The core gate, run against one fixture on one reactor: a rewound reactor replays the recorded
-/// future frame for frame.
-fn rewind_replays_the_recorded_future<R: Fixture>(fixture: &[u8]) {
-    const WARMUP: usize = 7; // frames before the moment (so it is mid-animation, not at init)
+/// The core gate, run against one fixture: a rewound session replays the recorded future frame for
+/// frame.
+fn rewind_replays_the_recorded_future(fixture: &[u8]) {
+    const WARMUP: usize = 7; // frames before the checkpoint (so it is mid-animation, not at init)
     const TAIL: usize = 11; // frames recorded after it
 
-    let mut r = R::open_fixture(fixture);
+    let mut r = open_fixture(fixture);
     let warm = run_scripted(&mut r, 0, WARMUP);
-    let moment = r.moment().expect("a reactor window is capturable");
+    let checkpoint = r.checkpoint().expect("a session window is capturable");
     let recorded = run_scripted(&mut r, WARMUP, TAIL);
 
-    assert!(r.restore(&moment), "restore into a live reactor");
+    assert!(
+        r.restore_checkpoint(&checkpoint),
+        "restore into a live session"
+    );
     let replayed = run_scripted(&mut r, WARMUP, TAIL);
     assert_eq!(
         recorded, replayed,
-        "a rewound reactor must replay the recorded frames exactly"
+        "a rewound session must replay the recorded frames exactly"
     );
 
-    // And the moment is *reusable* — restoring twice replays the same future twice, so a ladder can
-    // seek back to the same keyframe repeatedly rather than consuming it.
-    assert!(r.restore(&moment));
+    // And the checkpoint is *reusable* — restoring twice replays the same future twice, so a ladder
+    // can seek back to the same keyframe repeatedly rather than consuming it.
+    assert!(r.restore_checkpoint(&checkpoint));
     assert_eq!(recorded, run_scripted(&mut r, WARMUP, TAIL));
 
     // The recorded tail must actually depend on the run — a fixture whose frames never change would
@@ -135,130 +120,135 @@ fn rewind_replays_the_recorded_future<R: Fixture>(fixture: &[u8]) {
     assert_ne!(
         warm.last(),
         recorded.last(),
-        "the tail differs from the warm-up, so the moment is mid-run"
+        "the tail differs from the warm-up, so the checkpoint is mid-run"
     );
 }
 
 #[test]
 fn rewind_replays_the_recorded_future_bounce() {
-    rewind_replays_the_recorded_future::<OnrampReactor>(BOUNCE);
+    rewind_replays_the_recorded_future(BOUNCE);
 }
 
 /// The Doom-shaped case: `life` keeps its grids in a **malloc heap above the mapped window**, so its
-/// state lives in `vm_map`-grown pages. Those ride the moment only because the capture carries the
-/// page-protection map alongside the bytes (`MemLayout`) — a bytes-only image would restore a window
-/// whose grown pages are no longer addressable.
+/// state lives in `vm_map`-grown pages. Those ride the checkpoint only because the capture carries
+/// the page-protection map alongside the bytes (`MemLayout`) — a bytes-only image would restore a
+/// window whose grown pages are no longer addressable.
 #[test]
 fn rewind_carries_a_heap_grown_above_the_window() {
-    rewind_replays_the_recorded_future::<OnrampReactor>(LIFE);
+    rewind_replays_the_recorded_future(LIFE);
 }
 
-/// A moment is a **branch point**: two different input sequences from the same moment produce two
-/// different futures, and each is reproducible by restoring again. This is the property a scrub UI
-/// needs when the user rewinds and then plays differently — and the one `fork` would build on.
+/// A checkpoint is a **branch point**: two different input sequences from the same checkpoint
+/// produce two different futures, and each is reproducible by restoring again. This is the property
+/// a scrub UI needs when the user rewinds and then plays differently — and the one `fork` would
+/// build on.
 #[test]
 fn a_moment_branches_into_reproducible_timelines() {
-    let mut r = OnrampReactor::open_fixture(BOUNCE);
+    let mut r = open_fixture(BOUNCE);
     let _ = run_scripted(&mut r, 0, 5);
-    let moment = r.moment().expect("capturable");
+    let checkpoint = r.checkpoint().expect("capturable");
 
     // Timeline A: hold RIGHT. Timeline B: hold LEFT. The box steers opposite ways, so the frames differ.
-    let timeline = |r: &mut OnrampReactor, key: i32| -> Vec<u64> {
+    let timeline = |r: &mut OnrampSession, key: i32| -> Vec<u64> {
         r.push_key(key, 1);
         (0..6).map(|_| frame_hash(&stepped(r))).collect()
     };
 
     let a = timeline(&mut r, RIGHT);
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     let b = timeline(&mut r, LEFT);
     assert_ne!(
         a, b,
-        "different input from one moment ⇒ different timelines"
+        "different input from one checkpoint ⇒ different timelines"
     );
 
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     assert_eq!(a, timeline(&mut r, RIGHT), "timeline A reproduces");
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     assert_eq!(b, timeline(&mut r, LEFT), "timeline B reproduces");
 }
 
 /// **Inertness pin** (INVARIANTS #9b — observation never perturbs semantics): a run that captures a
-/// moment at every frame boundary presents exactly the frames a run that captures none does. Capture
-/// is a read of the window; nothing about it is visible to the guest.
+/// checkpoint at every frame boundary presents exactly the frames a run that captures none does.
+/// Capture is a read of the window; nothing about it is visible to the guest.
 #[test]
 fn capturing_moments_does_not_perturb_the_run() {
-    let mut plain = OnrampReactor::open_fixture(LIFE);
-    let mut captured = OnrampReactor::open_fixture(LIFE);
+    let mut plain = open_fixture(LIFE);
+    let mut captured = open_fixture(LIFE);
 
     let mut held = Vec::new();
     for i in 0..12 {
         drive(&plain, i);
         drive(&captured, i);
         let a = frame_hash(&stepped(&mut plain));
-        held.push(captured.moment().expect("capturable"));
+        held.push(captured.checkpoint().expect("capturable"));
         let b = frame_hash(&stepped(&mut captured));
-        assert_eq!(a, b, "frame {i} is unchanged by capturing moments");
+        assert_eq!(a, b, "frame {i} is unchanged by capturing checkpoints");
     }
-    assert!(held[0].byte_len() > 0, "a moment carries the window image");
+    assert!(
+        held[0].held_bytes() > 0,
+        "a checkpoint carries the window image"
+    );
 }
 
 /// The `fs` capability's cursors are **host-side guest state**: they live in the capability, not the
-/// window, so a moment that carried only the window would rewind the guest's memory while leaving its
-/// open file mid-stream. Capture them and a restored guest re-reads exactly what it read before.
+/// window, so a checkpoint that carried only the window would rewind the guest's memory while
+/// leaving its open file mid-stream. Capture them and a restored guest re-reads exactly what it
+/// read before.
 #[test]
 fn restore_rewinds_the_fs_cursors() {
     let blob: Vec<u8> = (0..=255u8).collect();
     let m = temen_encode::decode_module(FSREAD).expect("decode fsread.temen");
-    let mut r = OnrampReactor::open_with_fs(&m, "data.bin".to_string(), blob)
-        .expect("open the fsread reactor");
+    let mut r = OnrampSession::open_with_fs(&m, "data.bin".to_string(), blob)
+        .expect("open the fsread session");
 
     // `_start` has opened and read the file, so the cursors are live state by the first frame.
     let first = frame_hash(&stepped(&mut r));
-    let moment = r.moment().expect("capturable");
+    let checkpoint = r.checkpoint().expect("capturable");
     let after = frame_hash(&stepped(&mut r));
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     assert_eq!(after, frame_hash(&stepped(&mut r)), "the file view replays");
     assert_eq!(
         first, after,
         "fsread renders the same bytes each frame (the fixture's own property)"
     );
 
-    // The cursors really are in the moment: a restore reinstates the captured vector wholesale, so a
-    // reactor whose guest had re-opened the file (growing the cursor list) is rewound to the
+    // The cursors really are in the checkpoint: a restore reinstates the captured vector wholesale,
+    // so a session whose guest had re-opened the file (growing the cursor list) is rewound to the
     // captured list — asserted through the frame, which is what the guest can see.
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     assert_eq!(after, frame_hash(&stepped(&mut r)));
 }
 
-/// Input the host has accepted but the guest has not yet polled is part of the moment. Without it a
-/// rewind would replay a *different* input stream than the one it recorded — the queue would be empty
-/// where the recording had a keypress pending.
+/// Input the host has accepted but the guest has not yet polled is part of the checkpoint. Without
+/// it a rewind would replay a *different* input stream than the one it recorded — the queue would
+/// be empty where the recording had a keypress pending.
 #[test]
 fn undrained_input_rides_the_moment() {
-    let mut r = OnrampReactor::open_fixture(BOUNCE);
+    let mut r = open_fixture(BOUNCE);
     let _ = run_scripted(&mut r, 0, 3);
 
     // Enqueue a steer the guest has NOT drained yet, then capture. LEFT, because the scripted warm-up
     // leaves the box heading +x — a RIGHT here would be a no-op and the test would prove nothing.
     r.push_key(LEFT, 1);
-    let moment = r.moment().expect("capturable");
+    let checkpoint = r.checkpoint().expect("capturable");
     let with_pending: Vec<u64> = (0..5).map(|_| frame_hash(&stepped(&mut r))).collect();
 
     // Rewind: the pending keypress must be back in the queue, so the same frames follow without the
     // driver re-sending it.
-    assert!(r.restore(&moment));
+    assert!(r.restore_checkpoint(&checkpoint));
     let replayed: Vec<u64> = (0..5).map(|_| frame_hash(&stepped(&mut r))).collect();
     assert_eq!(
         with_pending, replayed,
-        "the undrained keypress rides the moment"
+        "the undrained keypress rides the checkpoint"
     );
 
-    // And the converse: a moment taken *without* a pending key does not resurrect one. Rewinding to
-    // it and stepping must differ from the sequence that had the steer queued.
-    let mut fresh = OnrampReactor::open_fixture(BOUNCE);
+    // And the converse: a checkpoint taken *without* a pending key does not resurrect one.
+    // Rewinding to it and stepping must differ from the sequence that had the steer queued.
+    let mut fresh = open_fixture(BOUNCE);
     let _ = run_scripted(&mut fresh, 0, 3);
-    let idle = fresh.moment().expect("capturable");
-    assert!(fresh.restore(&idle));
+    let idle = fresh.checkpoint().expect("capturable");
+    assert!(fresh.restore_checkpoint(&idle));
     let without: Vec<u64> = (0..5).map(|_| frame_hash(&stepped(&mut fresh))).collect();
     assert_ne!(
         with_pending, without,
@@ -283,7 +273,7 @@ fn undrained_input_rides_the_moment() {
 #[test]
 fn a_reactor_freezes_to_an_artifact_and_thaws_playing() {
     let m = temen_encode::decode_module(BOUNCE).expect("decode bounce.temen");
-    let mut live = OnrampReactor::open(&m).expect("open");
+    let mut live = OnrampSession::open(&m).expect("open");
     let _ = run_scripted(&mut live, 0, 9);
 
     let artifact = live
@@ -291,7 +281,7 @@ fn a_reactor_freezes_to_an_artifact_and_thaws_playing() {
         .expect("a reactor at a frame boundary is freezable");
     let expected = run_scripted(&mut live, 9, 7);
 
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, None).expect("thaw");
+    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw");
     assert_eq!(
         expected,
         run_scripted(&mut thawed, 9, 7),
@@ -299,7 +289,7 @@ fn a_reactor_freezes_to_an_artifact_and_thaws_playing() {
     );
 
     // And the artifact is reusable — a save-state is loaded more than once.
-    let mut again = OnrampReactor::thaw(&artifact, &m, None).expect("thaw again");
+    let mut again = OnrampSession::thaw(&artifact, &m, None).expect("thaw again");
     assert_eq!(expected, run_scripted(&mut again, 9, 7));
 }
 
@@ -310,13 +300,13 @@ fn a_reactor_freezes_to_an_artifact_and_thaws_playing() {
 #[test]
 fn a_grown_heap_rides_the_artifact() {
     let m = temen_encode::decode_module(LIFE).expect("decode life.temen");
-    let mut live = OnrampReactor::open(&m).expect("open");
+    let mut live = OnrampSession::open(&m).expect("open");
     let _ = run_scripted(&mut live, 0, 7);
 
     let artifact = live.freeze(&m).expect("freeze a grown window");
     let expected = run_scripted(&mut live, 7, 5);
 
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, None).expect("thaw");
+    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw");
     assert_eq!(
         expected,
         run_scripted(&mut thawed, 7, 5),
@@ -331,14 +321,14 @@ fn a_grown_heap_rides_the_artifact() {
 fn a_thawed_reactor_keeps_its_fs_cursors() {
     let blob: Vec<u8> = (0..=255u8).collect();
     let m = temen_encode::decode_module(FSREAD).expect("decode fsread.temen");
-    let mut live = OnrampReactor::open_with_fs(&m, "data.bin".to_string(), blob.clone())
+    let mut live = OnrampSession::open_with_fs(&m, "data.bin".to_string(), blob.clone())
         .expect("open the fsread reactor");
     let before = frame_hash(&stepped(&mut live));
 
     let artifact = live.freeze(&m).expect("freeze a cap-using reactor");
     // The capability table is what used to make this impossible: `display` + `keyboard` + `fs` are all
     // host capabilities, and before #1455 any one of them refused the freeze outright.
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, Some(("data.bin".to_string(), blob)))
+    let mut thawed = OnrampSession::thaw(&artifact, &m, Some(("data.bin".to_string(), blob)))
         .expect("thaw re-grants display/keyboard/fs by name");
     assert_eq!(
         before,
@@ -352,14 +342,14 @@ fn a_thawed_reactor_keeps_its_fs_cursors() {
 #[test]
 fn a_thawed_reactor_keeps_undrained_input() {
     let m = temen_encode::decode_module(BOUNCE).expect("decode bounce.temen");
-    let mut live = OnrampReactor::open(&m).expect("open");
+    let mut live = OnrampSession::open(&m).expect("open");
     let _ = run_scripted(&mut live, 0, 3);
     live.push_key(LEFT, 1); // queued, not yet polled
 
     let artifact = live.freeze(&m).expect("freeze");
     let steered: Vec<u64> = (0..5).map(|_| frame_hash(&stepped(&mut live))).collect();
 
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, None).expect("thaw");
+    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw");
     assert_eq!(
         steered,
         (0..5)
@@ -375,12 +365,12 @@ fn a_thawed_reactor_keeps_undrained_input() {
 fn a_save_state_refuses_a_different_module() {
     let bounce = temen_encode::decode_module(BOUNCE).expect("decode");
     let life = temen_encode::decode_module(LIFE).expect("decode");
-    let mut r = OnrampReactor::open(&bounce).expect("open");
+    let mut r = OnrampSession::open(&bounce).expect("open");
     let _ = run_scripted(&mut r, 0, 3);
     let artifact = r.freeze(&bounce).expect("freeze");
 
     assert!(
-        OnrampReactor::thaw(&artifact, &life, None).is_err(),
+        OnrampSession::thaw(&artifact, &life, None).is_err(),
         "one guest's save-state must not restore under another's code"
     );
 }
@@ -393,16 +383,16 @@ fn a_save_state_refuses_a_different_module() {
 #[test]
 fn a_thawed_reactor_can_be_frozen_again() {
     let m = temen_encode::decode_module(BOUNCE).expect("decode bounce.temen");
-    let mut live = OnrampReactor::open(&m).expect("open");
+    let mut live = OnrampSession::open(&m).expect("open");
     let _ = run_scripted(&mut live, 0, 5);
     let first = live.freeze(&m).expect("freeze");
 
-    let mut thawed = OnrampReactor::thaw(&first, &m, None).expect("thaw");
+    let mut thawed = OnrampSession::thaw(&first, &m, None).expect("thaw");
     let expected = run_scripted(&mut thawed, 5, 4);
     thawed.push_key(LEFT, 1); // queued, not yet polled — rides the second artifact only via the hooks
     let second = thawed.freeze(&m).expect("a thawed reactor freezes again");
 
-    let mut twice = OnrampReactor::thaw(&second, &m, None).expect("thaw the second artifact");
+    let mut twice = OnrampSession::thaw(&second, &m, None).expect("thaw the second artifact");
     assert_eq!(
         run_scripted(&mut twice, 9, 4),
         run_scripted(&mut thawed, 9, 4),
@@ -575,17 +565,17 @@ fn read_child() -> String {
 fn regrant_tick(
     m: &temen_ir::Module,
     file: Option<(String, Vec<u8>)>,
-    input: fn(&OnrampReactor),
+    input: fn(&OnrampSession),
     start: Start,
 ) -> (Vec<u8>, Option<Frame>) {
     let mut r = match &file {
-        Some((name, bytes)) => OnrampReactor::open_with_fs(m, name.clone(), bytes.clone()),
-        None => OnrampReactor::open(m),
+        Some((name, bytes)) => OnrampSession::open_with_fs(m, name.clone(), bytes.clone()),
+        None => OnrampSession::open(m),
     }
     .expect("open");
     if let Start::Thawed = start {
         let artifact = r.freeze(m).expect("freeze");
-        r = OnrampReactor::thaw(&artifact, m, file).expect("thaw");
+        r = OnrampSession::thaw(&artifact, m, file).expect("thaw");
     }
     input(&r);
     let (status, stdout) = r.frame();
@@ -609,7 +599,7 @@ fn every_powerbox_capability_re_grants_into_a_child_fresh_and_thawed() {
         &'static str,
         String,
         Option<(String, Vec<u8>)>,
-        fn(&OnrampReactor),
+        fn(&OnrampSession),
         &'static [u8],
     );
     let cases: [Case; 4] = [
@@ -650,65 +640,24 @@ fn every_powerbox_capability_re_grants_into_a_child_fresh_and_thawed() {
 
 // ---- #1457 items 3–4: the input tape and the keyframe ladder ---------------------------------
 //
-// A moment alone only goes *back* to a point you thought to save. A `ReactorTimeline` adds the two
-// things that make that a scrub: it records what the driver fed the guest each tick, and it keeps a
-// ring of keyframes, so **any** recorded tick can be reconstructed — restore the nearest rung at or
-// before it, re-feed the tape forward.
+// A checkpoint alone only goes *back* to a point you thought to save. A `FrameTimeline` adds the
+// two things that make that a scrub: it records what the driver fed the guest each tick, and it
+// keeps a ring of keyframes (`CheckpointLadder<OnrampCheckpoint>`), so **any** recorded tick can
+// be reconstructed — restore the nearest rung at or before it, re-feed the tape forward.
 //
-// The tape records the *driver*, not the guest. A reactor replays against its live powerbox, and
-// everything those capabilities read from is already inside the moment (the input queues, the `fs`
-// cursors, the window) — the on-ramp powerbox grants no wall clock and no entropy — so the guest's
-// crossings recompute rather than needing to be served from a recording. What is left outside the
-// moment is exactly what the host injects from the outside world, and that is what rides the tape.
+// The tape records the *driver*, not the guest. A session replays against its live powerbox, and
+// everything those capabilities read from is already inside the checkpoint (the input queues, the
+// `fs` cursors, the window) — the on-ramp powerbox grants no wall clock and no entropy — so the
+// guest's crossings recompute rather than needing to be served from a recording. What is left
+// outside the checkpoint is exactly what the host injects from the outside world, and that is what
+// rides the tape.
 //
-// The timeline does not own the reactor: an embedder keeps its reactors in its own storage, and the
+// The timeline does not own the session: an embedder keeps its session in its own storage, and the
 // wasm-JIT tier's tick is run by the embedder rather than by Rust. So every helper here takes both.
 
-/// A reactor that counts the ticks run through it. Landing on the right frame does not by itself
-/// prove the ladder did anything — a `seek` that silently re-ran from tick 0 lands there too. This is
-/// the instrument that tells the two apart.
-struct Counting<R> {
-    inner: R,
-    steps: usize,
-}
-
-impl<R: SteppableReactor> SteppableReactor for Counting<R> {
-    fn step(&mut self) -> i32 {
-        self.steps += 1;
-        self.inner.step()
-    }
-}
-
-impl<R: MomentReactor> MomentReactor for Counting<R> {
-    fn push_key(&self, keycode: i32, pressed: i32) {
-        self.inner.push_key(keycode, pressed);
-    }
-    fn push_mouse(&self, kind: i32, payload: i32) {
-        self.inner.push_mouse(kind, payload);
-    }
-    fn moment(&self) -> Result<Moment, Refusal> {
-        self.inner.moment()
-    }
-    fn restore(&mut self, m: &Moment) -> bool {
-        self.inner.restore(m)
-    }
-}
-
-impl<R: Fixture> Fixture for Counting<R> {
-    fn open_fixture(bytes: &[u8]) -> Self {
-        Counting {
-            inner: R::open_fixture(bytes),
-            steps: 0,
-        }
-    }
-    fn presented(&self) -> Option<Frame> {
-        self.inner.presented()
-    }
-}
-
 /// [`drive`], addressed to a timeline so the input lands on its tape. Keyed on the timeline's own
-/// position, so a recording carries the same schedule the reactor-level cases use.
-fn drive_timeline(t: &mut ReactorTimeline, i: usize) {
+/// position, so a recording carries the same schedule the session-level cases use.
+fn drive_timeline(t: &mut FrameTimeline, i: usize) {
     match i % 6 {
         0 => t.push_key(RIGHT, 1),
         2 => t.push_key(RIGHT, 0),
@@ -719,13 +668,13 @@ fn drive_timeline(t: &mut ReactorTimeline, i: usize) {
 }
 
 /// Run one tick through the timeline and take the frame it presented.
-fn tl_frame<R: Fixture>(t: &mut ReactorTimeline, r: &mut R) -> Frame {
+fn tl_frame(t: &mut FrameTimeline, r: &mut OnrampSession) -> Frame {
     assert_eq!(t.frame(r), STATUS_OK, "tick should keep going");
-    r.presented().expect("tick presented a frame")
+    r.take_frame().expect("tick presented a frame")
 }
 
 /// Extend the recording by `frames` frames, feeding the scripted input for each.
-fn record<R: Fixture>(t: &mut ReactorTimeline, r: &mut R, frames: usize) -> Vec<u64> {
+fn record(t: &mut FrameTimeline, r: &mut OnrampSession, frames: usize) -> Vec<u64> {
     (0..frames)
         .map(|_| {
             let i = t.tick();
@@ -737,17 +686,34 @@ fn record<R: Fixture>(t: &mut ReactorTimeline, r: &mut R, frames: usize) -> Vec<
 
 /// Play `frames` frames from wherever the timeline stands, replaying the tape — no new input, so the
 /// recording is followed rather than branched.
-fn play<R: Fixture>(t: &mut ReactorTimeline, r: &mut R, frames: usize) -> Vec<u64> {
+fn play(t: &mut FrameTimeline, r: &mut OnrampSession, frames: usize) -> Vec<u64> {
     (0..frames).map(|_| frame_hash(&tl_frame(t, r))).collect()
+}
+
+/// Seek `t` to `target` via the split form and return how many ticks had to be replayed. Landing on
+/// the right frame does not by itself prove the ladder did anything — a seek that silently re-ran
+/// from tick 0 lands there too.
+fn seek_counting(t: &mut FrameTimeline, r: &mut OnrampSession, target: usize) -> Option<usize> {
+    if !t.seek_begin(r, target) {
+        return None;
+    }
+    let mut steps = 0;
+    while t.tick() < target {
+        t.begin_tick(r);
+        assert_eq!(r.frame().0, STATUS_OK);
+        t.end_tick();
+        steps += 1;
+    }
+    Some(steps)
 }
 
 /// The gate for the pair: **every** recorded tick is reachable, in any order, repeatedly, and each
 /// one replays the frame it originally produced. This is warm ≡ cold again, now over a whole
 /// recording rather than a single saved point.
-fn a_timeline_seeks_to_any_recorded_tick<R: Fixture>(fixture: &[u8]) {
+fn a_timeline_seeks_to_any_recorded_tick(fixture: &[u8]) {
     const N: usize = 40;
-    let mut r = R::open_fixture(fixture);
-    let mut t = ReactorTimeline::new(STRIDE, RING, 0);
+    let mut r = open_fixture(fixture);
+    let mut t = FrameTimeline::new(STRIDE, RING, 0);
     let recorded = record(&mut t, &mut r, N);
     assert_eq!((t.tick(), t.len()), (N, N));
 
@@ -777,14 +743,14 @@ fn a_timeline_seeks_to_any_recorded_tick<R: Fixture>(fixture: &[u8]) {
 
 #[test]
 fn a_timeline_seeks_to_any_recorded_tick_bounce() {
-    a_timeline_seeks_to_any_recorded_tick::<OnrampReactor>(BOUNCE);
+    a_timeline_seeks_to_any_recorded_tick(BOUNCE);
 }
 
 /// The grown-heap case again, now through the ladder: `life`'s grids live in `vm_map`-grown pages
 /// above the mapped window, so every rung is imaging that tail and every replay depends on it.
 #[test]
 fn a_timeline_seeks_over_a_heap_grown_above_the_window() {
-    a_timeline_seeks_to_any_recorded_tick::<OnrampReactor>(LIFE);
+    a_timeline_seeks_to_any_recorded_tick(LIFE);
 }
 
 /// What the ladder is *for*: a backward seek costs the tail after the nearest rung, not the whole run.
@@ -793,8 +759,8 @@ fn a_timeline_seeks_over_a_heap_grown_above_the_window() {
 #[test]
 fn the_ladder_bounds_a_backward_seek() {
     const N: usize = 40;
-    let mut r = Counting::<OnrampReactor>::open_fixture(BOUNCE);
-    let mut t = ReactorTimeline::new(STRIDE, 8, 0);
+    let mut r = open_fixture(BOUNCE);
+    let mut t = FrameTimeline::new(STRIDE, 8, 0);
     let recorded = record(&mut t, &mut r, N);
     assert_eq!(
         t.keyframe_ticks(),
@@ -802,22 +768,19 @@ fn the_ladder_bounds_a_backward_seek() {
         "a rung every stride"
     );
 
-    r.steps = 0;
-    assert!(t.seek(&mut r, 39));
+    let steps = seek_counting(&mut t, &mut r, 39).expect("seek to 39");
     assert!(
-        r.steps <= STRIDE,
-        "a seek to 39 replays from the rung at 32, not from 0 (ran {} ticks)",
-        r.steps
+        steps <= STRIDE,
+        "a seek to 39 replays from the rung at 32, not from 0 (ran {steps} ticks)",
     );
     assert_eq!(play(&mut t, &mut r, 1), vec![recorded[39]]);
 
     // And a seek *forward* inside the recording needs no rewind at all — it just keeps replaying from
-    // where the reactor already stands, so dragging a scrub bar forward costs the frames it crosses.
+    // where the session already stands, so dragging a scrub bar forward costs the frames it crosses.
     assert!(t.seek(&mut r, 4));
-    r.steps = 0;
-    assert!(t.seek(&mut r, 20));
+    let forward_steps = seek_counting(&mut t, &mut r, 20).expect("seek forward to 20");
     assert_eq!(
-        r.steps, 16,
+        forward_steps, 16,
         "a forward seek replays only the frames between here and there"
     );
     assert_eq!(play(&mut t, &mut r, 1), vec![recorded[20]]);
@@ -828,8 +791,8 @@ fn the_ladder_bounds_a_backward_seek() {
 /// rewinds and then plays — without it the timeline would claim a future that cannot happen.
 #[test]
 fn new_input_in_the_past_branches_the_timeline() {
-    let mut r = OnrampReactor::open_fixture(BOUNCE);
-    let mut t = ReactorTimeline::new(4, 8, 0);
+    let mut r = open_fixture(BOUNCE);
+    let mut t = FrameTimeline::new(4, 8, 0);
     let recorded = record(&mut t, &mut r, 24);
     assert_eq!(t.len(), 24);
 
@@ -869,8 +832,8 @@ fn new_input_in_the_past_branches_the_timeline() {
 #[test]
 fn the_ring_is_bounded_and_pins_the_start() {
     const SMALL: usize = 3;
-    let mut r = OnrampReactor::open_fixture(LIFE);
-    let mut t = ReactorTimeline::new(4, SMALL, 0);
+    let mut r = open_fixture(LIFE);
+    let mut t = FrameTimeline::new(4, SMALL, 0);
     let recorded = record(&mut t, &mut r, 40);
 
     let rungs = t.keyframe_ticks();
@@ -882,7 +845,7 @@ fn the_ring_is_bounded_and_pins_the_start() {
         rungs[0], 0,
         "tick 0 is pinned, so the start of the run stays reachable"
     );
-    let one = r.moment().expect("capturable").byte_len();
+    let one = r.checkpoint().expect("capturable").held_bytes();
     assert!(t.held_bytes() > 0 && t.held_bytes() <= SMALL * one);
 
     // The pin earning its keep: a tick the ring passed long ago is still reachable, by replaying from
@@ -899,11 +862,11 @@ fn the_ring_is_bounded_and_pins_the_start() {
 /// does — never dropping below the pin.
 #[test]
 fn the_ring_honours_a_byte_budget_under_the_count() {
-    let mut r = OnrampReactor::open_fixture(LIFE);
-    let one = r.moment().expect("capturable").byte_len();
+    let mut r = open_fixture(LIFE);
+    let one = r.checkpoint().expect("capturable").held_bytes();
     // Room for the first rung's whole window and a page more, against a count of sixteen.
     let budget = one + 4096;
-    let mut t = ReactorTimeline::new(4, 16, budget);
+    let mut t = FrameTimeline::new(4, 16, budget);
     let recorded = record(&mut t, &mut r, 40);
 
     let rungs = t.keyframe_ticks();
@@ -925,10 +888,10 @@ fn the_ring_honours_a_byte_budget_under_the_count() {
 /// each still replays its frame.
 #[test]
 fn rungs_hold_only_the_pages_the_guest_changed() {
-    let mut r = OnrampReactor::open_fixture(LIFE);
-    let one = r.moment().expect("capturable").mapped_bytes() as usize;
+    let mut r = open_fixture(LIFE);
+    let one = r.checkpoint().expect("capturable").mapped_bytes() as usize;
     let budget = one * 2 + one / 2;
-    let mut t = ReactorTimeline::new(4, 16, budget);
+    let mut t = FrameTimeline::new(4, 16, budget);
     let recorded = record(&mut t, &mut r, 40);
 
     let rungs = t.keyframe_ticks();
@@ -949,9 +912,9 @@ fn rungs_hold_only_the_pages_the_guest_changed() {
 /// neither is visible to the guest.
 #[test]
 fn recording_a_timeline_does_not_perturb_the_run() {
-    let mut plain = OnrampReactor::open_fixture(LIFE);
-    let mut taped = OnrampReactor::open_fixture(LIFE);
-    let mut t = ReactorTimeline::new(3, 4, 0);
+    let mut plain = open_fixture(LIFE);
+    let mut taped = open_fixture(LIFE);
+    let mut t = FrameTimeline::new(3, 4, 0);
     for i in 0..15 {
         drive(&plain, i);
         drive_timeline(&mut t, i);
@@ -961,16 +924,16 @@ fn recording_a_timeline_does_not_perturb_the_run() {
     }
 }
 
-/// The seam where the tape and the moment meet, and the one place they could overlap: a keyframe is
-/// taken **before** the tick's input reaches the queues. Taken after, that input would sit in both the
-/// rung *and* the tape, and every replay from that rung would feed it twice.
+/// The seam where the tape and the checkpoint meet, and the one place they could overlap: a
+/// keyframe is taken **before** the tick's input reaches the queues. Taken after, that input would
+/// sit in both the rung *and* the tape, and every replay from that rung would feed it twice.
 ///
 /// The fixtures cannot witness that through their frames. `bounce` and `life` drain their whole queue
 /// every tick and fold it into a direction, so a duplicated event is invisible to them — whereas the
 /// `keyboard` ABI explicitly allows a guest to take one event per tick (`poll` "dequeues one packed
 /// event, or -1", which is how Doom's `DG_GetKey` is pumped), and such a guest would drift a frame per
 /// rung. So this asserts it where it *is* visible: a rung, restored and frozen, must be byte-identical
-/// to a reactor driven the same way that was never handed that tick's input — and the first assertion
+/// to a session driven the same way that was never handed that tick's input — and the first assertion
 /// pins that the two states are distinguishable at all, so passing means something.
 #[test]
 fn a_keyframe_holds_the_state_before_its_tick_of_input() {
@@ -979,18 +942,18 @@ fn a_keyframe_holds_the_state_before_its_tick_of_input() {
 
     // The two states the rung at tick 6 could be in: driven to that boundary, frozen once before tick
     // 6's input is offered and once after.
-    let mut plain = OnrampReactor::open(&m).expect("open");
+    let mut plain = OnrampSession::open(&m).expect("open");
     let _ = run_scripted(&mut plain, 0, AT);
     let before = plain.freeze(&m).expect("freeze at the boundary");
     drive(&plain, AT); // tick 6's input: queued, not yet polled
     let after = plain.freeze(&m).expect("freeze with it queued");
     assert_ne!(
         before, after,
-        "queued input is visible in a frozen reactor, so this gate can tell the two apart"
+        "queued input is visible in a frozen session, so this gate can tell the two apart"
     );
 
-    let mut r = OnrampReactor::open(&m).expect("open");
-    let mut t = ReactorTimeline::new(AT, 8, 0);
+    let mut r = OnrampSession::open(&m).expect("open");
+    let mut t = FrameTimeline::new(AT, 8, 0);
     let _ = record(&mut t, &mut r, 18);
     assert!(t.keyframe_ticks().contains(&AT), "there is a rung at {AT}");
     assert!(
@@ -1011,20 +974,20 @@ fn a_keyframe_holds_the_state_before_its_tick_of_input() {
 /// produce the same recording the self-driving `frame` does.
 #[test]
 fn the_split_form_records_and_seeks_like_the_self_driving_one() {
-    let mut whole = OnrampReactor::open_fixture(BOUNCE);
-    let mut tw = ReactorTimeline::new(STRIDE, RING, 0);
+    let mut whole = open_fixture(BOUNCE);
+    let mut tw = FrameTimeline::new(STRIDE, RING, 0);
     let expected = record(&mut tw, &mut whole, 24);
 
-    let mut split = OnrampReactor::open_fixture(BOUNCE);
-    let mut ts = ReactorTimeline::new(STRIDE, RING, 0);
+    let mut split = open_fixture(BOUNCE);
+    let mut ts = FrameTimeline::new(STRIDE, RING, 0);
     let mut got = Vec::new();
     for _ in 0..24 {
         let i = ts.tick();
         drive_timeline(&mut ts, i);
         ts.begin_tick(&mut split);
-        assert_eq!(split.step(), STATUS_OK); // the embedder's own tick
+        assert_eq!(split.frame().0, STATUS_OK); // the embedder's own tick
         ts.end_tick();
-        got.push(frame_hash(&split.presented().expect("a frame")));
+        got.push(frame_hash(&split.take_frame().expect("a frame")));
     }
     assert_eq!(got, expected, "hand-driven ticks record the same run");
     assert_eq!(
@@ -1037,7 +1000,7 @@ fn the_split_form_records_and_seeks_like_the_self_driving_one() {
     assert!(ts.seek_begin(&mut split, 9));
     while ts.tick() < 9 {
         ts.begin_tick(&mut split);
-        assert_eq!(split.step(), STATUS_OK);
+        assert_eq!(split.frame().0, STATUS_OK);
         ts.end_tick();
     }
     assert_eq!(ts.tick(), 9);
@@ -1048,8 +1011,8 @@ fn the_split_form_records_and_seeks_like_the_self_driving_one() {
     );
 }
 
-/// A reactor over `vm_fs` (#1697): `_start` writes "hi" to a scratch file and rewinds it; each `tick`
-/// reads one byte and writes it to stdout.
+/// A session over `vm_fs` (#1697): `_start` writes "hi" to a scratch file and rewinds it; each
+/// `tick` reads one byte and writes it to stdout.
 fn vm_fs_reactor() -> temen_ir::Module {
     let stdout = temen_ir::handles::pack(0, 1);
     let src = format!(
@@ -1096,7 +1059,7 @@ export 0 func "_start" 0
 export 1 func "tick" 1
 "#
     );
-    temen_text::parse_module(&src).expect("parse the vm_fs reactor")
+    temen_text::parse_module(&src).expect("parse the vm_fs session")
 }
 
 /// The scratch file a guest wrote through `vm_fs` rides the artifact, cursor and all, and the on-ramp
@@ -1104,13 +1067,13 @@ export 1 func "tick" 1
 #[test]
 fn a_thawed_reactor_reads_on_from_its_vm_fs_file() {
     let m = vm_fs_reactor();
-    let mut live = OnrampReactor::open(&m).expect("open the vm_fs reactor");
+    let mut live = OnrampSession::open(&m).expect("open the vm_fs session");
     assert_eq!(live.frame(), (STATUS_OK, b"h".to_vec()));
 
-    let artifact = live.freeze(&m).expect("freeze a vm_fs reactor");
+    let artifact = live.freeze(&m).expect("freeze a vm_fs session");
     assert_eq!(live.frame(), (STATUS_OK, b"i".to_vec()));
 
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, None).expect("thaw re-grants vm_fs");
+    let mut thawed = OnrampSession::thaw(&artifact, &m, None).expect("thaw re-grants vm_fs");
     assert_eq!(
         thawed.frame(),
         (STATUS_OK, b"i".to_vec()),
@@ -1119,7 +1082,7 @@ fn a_thawed_reactor_reads_on_from_its_vm_fs_file() {
 }
 
 /// `#1719`: `OnrampCaps::fs` runs on `temen_fs::MemFsHandle::with_base_file`, so freezing a
-/// reactor serving a large immutable asset (like DOOM's WAD) omits the base bytes from the
+/// session serving a large immutable asset (like DOOM's WAD) omits the base bytes from the
 /// artifact, thaws cleanly when the same base file is re-supplied, and refuses thaw when absent.
 #[test]
 fn base_fs_overlay_omits_large_base_file_from_artifact_and_fails_closed_when_absent() {
@@ -1128,13 +1091,13 @@ fn base_fs_overlay_omits_large_base_file_from_artifact_and_fails_closed_when_abs
         *b = i as u8;
     }
     let m = temen_encode::decode_module(FSREAD).expect("decode fsread.temen");
-    let mut live = OnrampReactor::open_with_fs(&m, "data.bin".to_string(), blob.clone())
+    let mut live = OnrampSession::open_with_fs(&m, "data.bin".to_string(), blob.clone())
         .expect("open fsread with 256 KiB base file");
     let first = frame_hash(&stepped(&mut live));
 
     let artifact = live
         .freeze(&m)
-        .expect("freeze reactor with 256 KiB base file");
+        .expect("freeze session with 256 KiB base file");
     assert!(
         artifact.len() < 128 * 1024,
         "artifact ({} B) must omit the 256 KiB immutable base file (#1719)",
@@ -1143,20 +1106,20 @@ fn base_fs_overlay_omits_large_base_file_from_artifact_and_fails_closed_when_abs
 
     // Omitting the base file (or supplying the wrong filename) on thaw must fail closed.
     assert!(
-        OnrampReactor::thaw(&artifact, &m, None).is_err(),
+        OnrampSession::thaw(&artifact, &m, None).is_err(),
         "thaw without re-supplying the base file must fail closed"
     );
     assert!(
-        OnrampReactor::thaw(&artifact, &m, Some(("other.bin".to_string(), blob.clone()))).is_err(),
+        OnrampSession::thaw(&artifact, &m, Some(("other.bin".to_string(), blob.clone()))).is_err(),
         "thaw with a mismatched base filename must fail closed"
     );
 
     // Re-supplying the base file thaws cleanly and continues identically.
-    let mut thawed = OnrampReactor::thaw(&artifact, &m, Some(("data.bin".to_string(), blob)))
+    let mut thawed = OnrampSession::thaw(&artifact, &m, Some(("data.bin".to_string(), blob)))
         .expect("thaw with re-supplied base file");
     assert_eq!(
         frame_hash(&stepped(&mut thawed)),
         first,
-        "thawed reactor renders identically with re-supplied base file"
+        "thawed session renders identically with re-supplied base file"
     );
 }

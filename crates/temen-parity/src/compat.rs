@@ -60,8 +60,8 @@ pub enum Axis {
     FreezeThaw,
     /// `RuntimeDebugSession` (forward + reverse stepping + live-attach).
     Debugger,
-    /// `DomainSession` multi-frame re-entry.
-    Reactor,
+    /// `DomainSession` persistent multi-call re-entry.
+    Session,
     /// Re-granted into and executed inside a `§14` child domain.
     Nesting,
     /// Executed from a `§22` guest-JIT unit (installed & invoked) or Stage 4 PIC library.
@@ -80,7 +80,7 @@ impl Axis {
         Axis::Held,
         Axis::FreezeThaw,
         Axis::Debugger,
-        Axis::Reactor,
+        Axis::Session,
         Axis::Nesting,
         Axis::CodeOrigin,
         Axis::Targets,
@@ -97,7 +97,7 @@ impl Axis {
         Axis::Held,
         Axis::FreezeThaw,
         Axis::Debugger,
-        Axis::Reactor,
+        Axis::Session,
         Axis::Targets,
     ];
 
@@ -111,7 +111,7 @@ impl Axis {
             Axis::Held => "held",
             Axis::FreezeThaw => "freeze_thaw",
             Axis::Debugger => "debugger",
-            Axis::Reactor => "reactor",
+            Axis::Session => "session",
             Axis::Nesting => "nesting",
             Axis::CodeOrigin => "code_origin",
             Axis::Targets => "targets",
@@ -128,7 +128,7 @@ impl Axis {
             Axis::Held => "Held",
             Axis::FreezeThaw => "Freeze/Thaw",
             Axis::Debugger => "Debugger",
-            Axis::Reactor => "Reactor",
+            Axis::Session => "Session",
             Axis::Nesting => "Nesting",
             Axis::CodeOrigin => "Code Origin",
             Axis::Targets => "Targets",
@@ -150,12 +150,12 @@ impl Axis {
             }
             Axis::Held => "embedder-held stepping via CoopPump (Cooperative and Parallel)",
             Axis::FreezeThaw => {
-                "canonical v61 FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, Reactor, and Browser"
+                "canonical FrameSnap freeze + thaw across Coop, Parallel, Cranelift, cross-engine Bytecode↔Cranelift, Held, Debugger, DomainSession, and Browser"
             }
             Axis::Debugger => {
                 "RuntimeDebugSession forward + reverse stepping and live-attach from frozen artifacts"
             }
-            Axis::Reactor => "DomainSession multi-frame re-entry (one-shot call_func and held begin_pump)",
+            Axis::Session => "DomainSession persistent multi-call re-entry (one-shot call_func and held begin_pump)",
             Axis::Nesting => "re-grantable into a §14 child domain via Instantiator op 0",
             Axis::CodeOrigin => "identical answers from a §22 guest-JIT unit (install + invoke) and base module",
             Axis::Targets => "CI parity across Linux x86-64, macOS aarch64, Windows x86-64, and wasm32 (Node + Chromium)",
@@ -227,14 +227,14 @@ pub enum Runner {
     FreezeHeld,
     /// Freeze + live-attach debug (`RuntimeDebugSession::from_artifact_bytes` → step/continue + `freeze()` → thaw).
     FreezeDebugger,
-    /// Freeze between/during `DomainSession` frames + thaw.
-    FreezeReactor,
+    /// Freeze between/during `DomainSession` calls + thaw.
+    FreezeSession,
     /// `RuntimeDebugSession` forward execution (plus reverse step smoke).
     Debugger,
-    /// `DomainSession::call_func` (2 frames over one window and powerbox).
-    ReactorOneShot,
-    /// `DomainSession::begin_pump` (2 held frames over one window and powerbox).
-    ReactorHeld,
+    /// `DomainSession::call_func` (2 calls over one window and powerbox).
+    SessionOneShot,
+    /// `DomainSession::begin_pump` (2 held calls over one window and powerbox).
+    SessionHeld,
 }
 
 impl Runner {
@@ -250,10 +250,10 @@ impl Runner {
         Runner::FreezeCrossEngine,
         Runner::FreezeHeld,
         Runner::FreezeDebugger,
-        Runner::FreezeReactor,
+        Runner::FreezeSession,
         Runner::Debugger,
-        Runner::ReactorOneShot,
-        Runner::ReactorHeld,
+        Runner::SessionOneShot,
+        Runner::SessionHeld,
     ];
 
     pub fn label(self) -> &'static str {
@@ -269,10 +269,10 @@ impl Runner {
             Runner::FreezeCrossEngine => "Freeze/Thaw (Cross-Engine Bytecode↔Cranelift)",
             Runner::FreezeHeld => "Freeze/Thaw (Held CoopPump)",
             Runner::FreezeDebugger => "Freeze/Thaw (Debugger Live-Attach)",
-            Runner::FreezeReactor => "Freeze/Thaw (Reactor DomainSession)",
+            Runner::FreezeSession => "Freeze/Thaw (DomainSession)",
             Runner::Debugger => "Debugger (RuntimeDebugSession)",
-            Runner::ReactorOneShot => "Reactor (DomainSession::call_func)",
-            Runner::ReactorHeld => "Reactor (DomainSession::begin_pump)",
+            Runner::SessionOneShot => "DomainSession (call_func)",
+            Runner::SessionHeld => "DomainSession (begin_pump)",
         }
     }
 
@@ -293,8 +293,8 @@ impl Runner {
                 | Runner::FreezeParallel
                 | Runner::FreezeCranelift
                 | Runner::FreezeCrossEngine
-                | Runner::FreezeReactor
-                | Runner::ReactorOneShot
+                | Runner::FreezeSession
+                | Runner::SessionOneShot
         )
     }
 }
@@ -313,10 +313,10 @@ pub fn runners_for_axis(axis: Axis) -> &'static [Runner] {
             Runner::FreezeCrossEngine,
             Runner::FreezeHeld,
             Runner::FreezeDebugger,
-            Runner::FreezeReactor,
+            Runner::FreezeSession,
         ],
         Axis::Debugger => &[Runner::Debugger],
-        Axis::Reactor => &[Runner::ReactorOneShot, Runner::ReactorHeld],
+        Axis::Session => &[Runner::SessionOneShot, Runner::SessionHeld],
         Axis::Targets => &[Runner::Coop, Runner::Parallel, Runner::Cranelift],
         Axis::Browser | Axis::WasmJit | Axis::Nesting | Axis::CodeOrigin => &[],
     }
@@ -331,7 +331,7 @@ const LEAF_DECLINE: &str =
     "leaf accelerator: cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
 const WASMJIT_LEAF_FOLD: &str = "runs identically with wasm-JIT armed; non-leaf cap/concurrency ops fold to Engine::Bytecode (DESIGN §3)";
 const BROWSER_NO_OS_POOL: &str = "single-threaded wasm32 has no OS thread pool; browser async host work uses HostAnswered (DeclaredCapHub) or Web Workers";
-const EXEC_REACTOR: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
+const EXEC_SESSION: &str = "exec_module replaces the session image during frame 0 so frame 1 cannot re-enter the pre-exec entry signature";
 
 // ---- Mechanic × Runner Exception Tables (THE single source of truth) -----------------------------
 
@@ -346,9 +346,9 @@ pub fn mechanic_exception(m: Mechanic, r: Runner) -> Option<Cell> {
         // SharedRegion on Cranelift needs an OS shmem backing (probe supplies one on native).
         (SharedRegion, r) if r.uses_cranelift() => conditional(OS_SHMEM_JIT),
 
-        // Exec inside a multi-frame Reactor replaces the image on frame 0 so frame 1 cannot re-enter
-        // frame 0's signature with the original arguments.
-        (Exec, ReactorOneShot | ReactorHeld | FreezeReactor) => declines(EXEC_REACTOR),
+        // Exec inside a multi-call DomainSession replaces the image on call 0 so call 1 cannot
+        // re-enter call 0's signature with the original arguments.
+        (Exec, SessionOneShot | SessionHeld | FreezeSession) => declines(EXEC_SESSION),
 
         _ => return None,
     })
@@ -366,7 +366,7 @@ pub fn browser_mechanic_exception(m: Mechanic, r: BrowserRunner) -> Option<Cell>
 
         // Exec inside a warm DomainSession replaces the image during frame 0 so frame 1 cannot
         // re-enter frame 0's signature.
-        (Exec, BrowserWarm) => declines(EXEC_REACTOR),
+        (Exec, BrowserWarm) => declines(EXEC_SESSION),
 
         // Under wasm-JIT (`BrowserWasmJit`), every mechanic probe uses cap/concurrency/dynamic-code
         // ops which cleanly leaf-fold to `Engine::Bytecode` while compute leaves execute emitted.
@@ -617,7 +617,7 @@ impl Capability {
 /// **Exhaustive capability manifest** across all 12 [`Axis`] columns.
 ///
 /// Order matches [`Axis::ALL`]:
-/// `[Coop, Parallel, Cranelift, Browser, WasmJit, Held, FreezeThaw, Debugger, Reactor, Nesting, CodeOrigin, Targets]`.
+/// `[Coop, Parallel, Cranelift, Browser, WasmJit, Held, FreezeThaw, Debugger, Session, Nesting, CodeOrigin, Targets]`.
 pub fn capability_axes(cap: Capability) -> [Cell; 12] {
     let leaf = declines(LEAF_DECLINE);
     let nat_targets = F;
@@ -844,15 +844,15 @@ pub enum Composition {
     FreezeCrossEngine,
     FreezeHeld,
     FreezeDebugger,
-    FreezeReactor,
+    FreezeSession,
     FreezeBrowserWasmJit,
     DebuggerForwardReverse,
     DebuggerLiveAttachCranelift,
     HeldNative,
     HeldCranelift,
     HeldBrowser,
-    ReactorNative,
-    ReactorParallelAndCranelift,
+    SessionNative,
+    SessionParallelAndCranelift,
     WarmBrowser,
 }
 
@@ -864,15 +864,15 @@ impl Composition {
         Composition::FreezeCrossEngine,
         Composition::FreezeHeld,
         Composition::FreezeDebugger,
-        Composition::FreezeReactor,
+        Composition::FreezeSession,
         Composition::FreezeBrowserWasmJit,
         Composition::DebuggerForwardReverse,
         Composition::DebuggerLiveAttachCranelift,
         Composition::HeldNative,
         Composition::HeldCranelift,
         Composition::HeldBrowser,
-        Composition::ReactorNative,
-        Composition::ReactorParallelAndCranelift,
+        Composition::SessionNative,
+        Composition::SessionParallelAndCranelift,
         Composition::WarmBrowser,
     ];
 
@@ -884,15 +884,15 @@ impl Composition {
             Composition::FreezeCrossEngine => "freeze_cross_engine",
             Composition::FreezeHeld => "freeze_held",
             Composition::FreezeDebugger => "freeze_debugger",
-            Composition::FreezeReactor => "freeze_reactor",
+            Composition::FreezeSession => "freeze_session",
             Composition::FreezeBrowserWasmJit => "freeze_browser_wasm_jit",
             Composition::DebuggerForwardReverse => "debugger_forward_reverse",
             Composition::DebuggerLiveAttachCranelift => "debugger_live_attach_cranelift",
             Composition::HeldNative => "held_native",
             Composition::HeldCranelift => "held_cranelift",
             Composition::HeldBrowser => "held_browser",
-            Composition::ReactorNative => "reactor_native",
-            Composition::ReactorParallelAndCranelift => "reactor_parallel_cranelift",
+            Composition::SessionNative => "session_native",
+            Composition::SessionParallelAndCranelift => "session_parallel_cranelift",
             Composition::WarmBrowser => "warm_browser",
         }
     }
@@ -905,7 +905,7 @@ impl Composition {
             Composition::FreezeCrossEngine => "Freeze → Thaw · Cross-Engine (Bytecode ↔ Cranelift)",
             Composition::FreezeHeld => "Freeze → Thaw · Held (CoopPump)",
             Composition::FreezeDebugger => "Freeze → Thaw · Debugger (RuntimeDebugSession)",
-            Composition::FreezeReactor => "Freeze → Thaw · Reactor (DomainSession)",
+            Composition::FreezeSession => "Freeze → Thaw · DomainSession",
             Composition::FreezeBrowserWasmJit => "Freeze → Thaw · Browser + wasm-JIT",
             Composition::DebuggerForwardReverse => "Debugger (Forward + Reverse) · Bytecode Coop",
             Composition::DebuggerLiveAttachCranelift => {
@@ -914,8 +914,10 @@ impl Composition {
             Composition::HeldNative => "Held (CoopPump) · Bytecode Coop & Parallel",
             Composition::HeldCranelift => "Held · Cranelift",
             Composition::HeldBrowser => "Held (CoopPump) · Browser & wasm-JIT",
-            Composition::ReactorNative => "Reactor (DomainSession) · One-shot & Held",
-            Composition::ReactorParallelAndCranelift => "Reactor · Bytecode Parallel & Cranelift",
+            Composition::SessionNative => "DomainSession · One-shot & Held",
+            Composition::SessionParallelAndCranelift => {
+                "DomainSession · Bytecode Parallel & Cranelift"
+            }
             Composition::WarmBrowser => "Warm Snapshot · Browser & wasm-JIT",
         }
     }
@@ -930,17 +932,17 @@ impl Composition {
             Composition::FreezeCrossEngine => &[Runner::FreezeCrossEngine],
             Composition::FreezeHeld => &[Runner::FreezeHeld],
             Composition::FreezeDebugger => &[Runner::FreezeDebugger],
-            Composition::FreezeReactor => &[Runner::FreezeReactor],
+            Composition::FreezeSession => &[Runner::FreezeSession],
             Composition::DebuggerForwardReverse => &[Runner::Debugger],
             Composition::HeldNative => &[Runner::HeldCoop, Runner::HeldParallel],
-            Composition::ReactorNative => &[Runner::ReactorOneShot, Runner::ReactorHeld],
+            Composition::SessionNative => &[Runner::SessionOneShot, Runner::SessionHeld],
             // Dedicated scenario test (not all 14 mechanics): pinned directly in compat_conformance.
             Composition::DebuggerLiveAttachCranelift => &[],
             // Open native gaps / browser-only (#3357).
             Composition::FreezeBrowserWasmJit
             | Composition::HeldCranelift
             | Composition::HeldBrowser
-            | Composition::ReactorParallelAndCranelift
+            | Composition::SessionParallelAndCranelift
             | Composition::WarmBrowser => &[],
         }
     }
@@ -1075,11 +1077,11 @@ pub fn composition_row(comp: Composition) -> CompositionRow {
             counts: None,
             note: "embedder-held stepping is currently Bytecode-only; holding Cranelift is tracked in #2561".into(),
         },
-        Composition::ReactorParallelAndCranelift => CompositionRow {
+        Composition::SessionParallelAndCranelift => CompositionRow {
             composition: comp,
             status: Status::NotYet,
             counts: None,
-            note: "DomainSession general-powerbox reactor currently runs on Bytecode Coop; Parallel & Cranelift reactors tracked in #2662".into(),
+            note: "DomainSession currently runs on Bytecode Coop; Parallel & Cranelift DomainSessions tracked in #2662".into(),
         },
         _ => unreachable!("all runner-backed compositions handled above"),
     }

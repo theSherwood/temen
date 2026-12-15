@@ -254,6 +254,9 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                          pw_order: &mut Vec<WorldKey>,
                          lo_map: &mut HashMap<usize, (Arc<LiveOffer>, WorldKey, usize)>|
      -> Result<(), RuntimeSnapshotError> {
+        w.caps
+            .check_durable()
+            .map_err(RuntimeSnapshotError::NonDurable)?;
         let w_rt = Arc::as_ptr(&w.runtime) as usize;
         // Cut-internal `self.svc_notify` doorbell (`#3374`): allowed when backed by a
         // cut-internal, non-sealed `RegionPostNotifier` whose `SharedRegion` has no outside

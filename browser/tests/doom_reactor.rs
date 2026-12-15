@@ -1,5 +1,5 @@
 //! **Doom boots + renders in the browser reactor** (Doom slice 4) — the end-to-end proof that the
-//! playground's run model (the wasm `temen_onramp_open_fs` → [`OnrampReactor::open_with_fs`] path)
+//! playground's run model (the wasm `temen_onramp_open_fs` → [`OnrampSession::open_with_fs`] path)
 //! drives real Doom: `_start` (`doomgeneric_Create`) reads the shareware IWAD through the reactor's
 //! `fs` capability, then each `tick` (`doomgeneric_Tick`) renders one frame (at `build.sh`'s compiled-in
 //! resolution — Doom's native 320×200 by default) over the
@@ -14,7 +14,7 @@
 //!   sh crates/temen-run/demos/doom/fetch.sh && sh crates/temen-run/demos/doom/build.sh
 //!   cargo test -p temen-browser --test doom_reactor -- --ignored --nocapture
 
-use temen_browser::{OnrampReactor, STATUS_OK};
+use temen_browser::{OnrampSession, STATUS_OK};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -32,7 +32,7 @@ fn doom_boots_and_renders_in_the_reactor() {
     let m = temen_encode::decode_module(&temen).expect("decode doom.temen");
     // Open the reactor with the WAD served behind `fs` (the wasm `temen_onramp_open_fs` path). `_start`
     // runs Doom's whole init here — Z_Init, W_Init (reads the WAD through `fs`), R_Init, the lot.
-    let mut r = OnrampReactor::open_with_fs(&m, "doom1.wad".to_string(), wad)
+    let mut r = OnrampSession::open_with_fs(&m, "doom1.wad".to_string(), wad)
         .expect("Doom's _start (doomgeneric_Create) runs to completion over the fs-served WAD");
 
     // The frame size is the resolution `build.sh` compiled in — Doom's native 320x200 by default,

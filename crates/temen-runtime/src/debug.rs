@@ -32,8 +32,8 @@ use crate::driver::{
     CarrierPause, CarrierTask, CoopEntry, CoopQueueObserver, Deadline, DomainWorld,
     ExtraDomainFrames, FiberRecord, ParkKind, ParkedCoop, RestoredCut, StepObserver, ThreadTable,
 };
+use crate::ladder::{CheckpointLadder, LadderRung};
 use crate::mem::BytecodeMem;
-use crate::moment::{CheckpointLadder, LadderRung};
 use crate::page_image::PageImage;
 use crate::powerbox::{classify_cap_for_replay, Powerbox};
 use crate::{Engine, RunConfig, RunMode};

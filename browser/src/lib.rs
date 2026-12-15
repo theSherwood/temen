@@ -3634,6 +3634,14 @@ impl temen_runtime::CapHandler for OnrampCapsRuntimeHandler {
         temen_kernel::CapOutcome::Ready(vec![res])
     }
 
+    fn check_durable(&self) -> Result<(), &'static str> {
+        if self.caps.has_gpu() {
+            Err("webgpu")
+        } else {
+            Ok(())
+        }
+    }
+
     fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         for name in ["keyboard", "mouse"] {
@@ -3682,24 +3690,6 @@ fn attach_browser_stream_tees(pb: &temen_runtime::StdPowerbox) {
     pb.set_stderr_tee(move |b| emit(2, &s2, b));
 }
 
-// The capability-side half of a moment is **each capability's own state**, declared once by the
-// provider that owns it (its `CapState`) and read two ways: an in-session
-// rewind puts it straight back into the live handler, and a freeze writes it into the artifact's
-// named-capability section (#1455). Before that pairing existed, a moment hand-rolled its own idea of
-// "the cap state" — which would have become a second, drifting definition the moment a reactor could
-// also be frozen.
-//
-// What each capability declares, and why:
-//   * `keyboard` / `mouse` — the **undrained** queue. Input the host has accepted but the guest has
-//     not polled yet; a rewind that dropped it would replay a different input stream than it recorded.
-//   * `fs` — the per-`open` cursors. An `fs` read is a `seek` then a `read` on these, so a guest
-//     restored without them resumes with its open file silently rewound.
-//   * `display` — nothing. The presented frame is *output*: no guest reads it back, so it is no part
-//     of putting the guest back where it was. (A driver that restores and runs no frames still needs a
-//     picture to draw; `web/play.js` caches one beside each keyframe. Capturing it here would instead
-//     cost a framebuffer copy on every frame, armed or not — the always-on observation cost
-//     INVARIANTS #9(b) exists to refuse.)
-
 /// Serialize a queue of `i64`-packed events (the `keyboard`/`mouse` state form): little-endian, in
 /// queue order. Paired with [`decode_events`].
 fn encode_events<T: Copy + Into<i64>>(q: &std::collections::VecDeque<T>) -> Vec<u8> {
@@ -3715,38 +3705,175 @@ fn decode_events(bytes: &[u8]) -> Vec<i64> {
         .collect()
 }
 
-// The moment / timeline types live in `temen_runtime::moment` (#1457 item 6): one ladder has to be
-// reachable by every reactor there is — these two and a native driver — or
-// the ones that cannot reach it grow their own, which is how a behaviour ends up with two
-// implementations (INVARIANTS #15; the page had exactly that before this). Re-exported here so the
-// cdylib's consumers and the reactor tests keep one name for them.
-pub use temen_runtime::moment::{
-    Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
-};
+/// Canonical frame-boundary checkpoint for an interactive [`OnrampSession`] (`#3391`).
+///
+/// Pairs `temen_runtime::SessionCheckpoint` (4 KiB page-deduped `PageImage` + unified
+/// `CapHandler::snapshot_host_caps` + fuel + passive `LiveOffer` domains) with captured
+/// stdout/stderr stream state, implementing [`temen_runtime::LadderRung`] so browser scrubbing
+/// shares the exact same [`temen_runtime::CheckpointLadder`] as `RuntimeDebugSession`.
+#[derive(Clone)]
+pub struct OnrampCheckpoint {
+    session: temen_runtime::SessionCheckpoint,
+    streams: temen_runtime::StdStreamSnapshot,
+}
 
-// The capability-side half of a moment is **each capability's own state**, declared once by the
-// provider that owns it and read two ways: an in-session rewind puts it straight back into the live
-// handler, and a freeze writes it into the artifact's named-capability section (#1455).
+impl OnrampCheckpoint {
+    /// Standalone heap payload bytes held by this checkpoint's `PageImage`s.
+    pub fn held_bytes(&self) -> usize {
+        self.session.held_bytes()
+    }
 
-impl SteppableReactor for OnrampReactor {
-    fn step(&mut self) -> i32 {
-        let (status, _stdout) = self.frame();
-        status
+    /// Mapped root window byte extent `[0, mapped_bytes)` captured by this checkpoint.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.session.mapped_bytes()
     }
 }
 
-impl MomentReactor for OnrampReactor {
-    fn push_key(&self, keycode: i32, pressed: i32) {
-        OnrampReactor::push_key(self, keycode, pressed);
+impl temen_runtime::LadderRung for OnrampCheckpoint {
+    fn share_with(&mut self, below: &Self) {
+        self.session.share_with(&below.session);
     }
-    fn push_mouse(&self, kind: i32, payload: i32) {
-        OnrampReactor::push_mouse(self, kind, payload);
+
+    fn unique_bytes_beyond(&self, below: Option<&Self>) -> usize {
+        self.session.unique_bytes_beyond(below.map(|b| &b.session))
     }
-    fn moment(&self) -> Result<Moment, Refusal> {
-        OnrampReactor::moment(self)
+}
+
+/// One frame's worth of browser keyboard/pointer input recorded on a [`FrameTimeline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameInput {
+    Key { keycode: i32, pressed: i32 },
+    Mouse { kind: i32, payload: i32 },
+}
+
+/// Frame-boundary input tape + unified [`temen_runtime::CheckpointLadder<OnrampCheckpoint>`] for
+/// 60 FPS interactive playground scrubbing (`#1457`, `#3391`).
+pub struct FrameTimeline {
+    tick: usize,
+    tape: Vec<Vec<FrameInput>>,
+    pending: Vec<FrameInput>,
+    ladder: temen_runtime::CheckpointLadder<OnrampCheckpoint>,
+}
+
+impl FrameTimeline {
+    pub fn new(stride: usize, ring: usize, budget: usize) -> FrameTimeline {
+        FrameTimeline {
+            tick: 0,
+            tape: Vec::new(),
+            pending: Vec::new(),
+            ladder: temen_runtime::CheckpointLadder::new(stride as u64, ring.max(1), budget),
+        }
     }
-    fn restore(&mut self, m: &Moment) -> bool {
-        OnrampReactor::restore(self, m)
+
+    pub fn tick(&self) -> usize {
+        self.tick
+    }
+
+    pub fn len(&self) -> usize {
+        self.tape.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tape.is_empty()
+    }
+
+    pub fn keyframe_ticks(&self) -> Vec<usize> {
+        self.ladder
+            .coords()
+            .into_iter()
+            .map(|c| c as usize)
+            .collect()
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.ladder.held_bytes()
+    }
+
+    pub fn taped_ticks(&self) -> Vec<usize> {
+        self.tape
+            .iter()
+            .enumerate()
+            .filter(|(_, evs)| !evs.is_empty())
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    pub fn push_key(&mut self, keycode: i32, pressed: i32) {
+        self.offer(FrameInput::Key { keycode, pressed });
+    }
+
+    pub fn push_mouse(&mut self, kind: i32, payload: i32) {
+        self.offer(FrameInput::Mouse { kind, payload });
+    }
+
+    fn offer(&mut self, ev: FrameInput) {
+        self.truncate();
+        self.pending.push(ev);
+    }
+
+    pub fn truncate(&mut self) {
+        if self.tick >= self.tape.len() {
+            return;
+        }
+        self.tape.truncate(self.tick);
+        self.ladder.truncate_after(self.tick as u64);
+    }
+
+    pub fn begin_tick(&mut self, s: &mut OnrampSession) {
+        let coord = self.tick as u64;
+        if self.ladder.is_due(coord) {
+            if let Ok(cp) = s.checkpoint() {
+                self.ladder.take(coord, cp);
+            }
+        }
+        if self.tick == self.tape.len() {
+            self.tape.push(std::mem::take(&mut self.pending));
+        }
+        for &ev in &self.tape[self.tick] {
+            match ev {
+                FrameInput::Key { keycode, pressed } => s.push_key(keycode, pressed),
+                FrameInput::Mouse { kind, payload } => s.push_mouse(kind, payload),
+            }
+        }
+    }
+
+    pub fn end_tick(&mut self) {
+        self.tick += 1;
+    }
+
+    pub fn frame(&mut self, s: &mut OnrampSession) -> i32 {
+        self.begin_tick(s);
+        let (status, _stdout) = s.frame();
+        self.end_tick();
+        status
+    }
+
+    pub fn seek_begin(&mut self, s: &mut OnrampSession, target: usize) -> bool {
+        if target > self.tape.len() {
+            return false;
+        }
+        self.pending.clear();
+        if target >= self.tick {
+            return true;
+        }
+        let Some((at, cp)) = self.ladder.nearest_at_or_before(target as u64) else {
+            return false;
+        };
+        if !s.restore_checkpoint(cp) {
+            return false;
+        }
+        self.tick = at as usize;
+        true
+    }
+
+    pub fn seek(&mut self, s: &mut OnrampSession, target: usize) -> bool {
+        if !self.seek_begin(s, target) {
+            return false;
+        }
+        while self.tick < target {
+            self.frame(s);
+        }
+        true
     }
 }
 
@@ -5597,7 +5724,7 @@ pub extern "C" fn temen_pg_close() {
 /// A frame is interpreted, or offered whole to the emitted tier ([`begin_frame`](Self::begin_frame)):
 /// the tier is a parameter of the frame, so both tiers run one guest and share its moments and
 /// save-states.
-pub struct OnrampReactor {
+pub struct OnrampSession {
     /// The module both tiers run: the guest with its inline capability calls hoisted into wrapper
     /// functions (`outline_cap_calls`), so a hot `tick` that calls `display` once a frame still emits.
     /// Outlining only appends functions, so `_start` and `tick` keep their indices.
@@ -5608,32 +5735,32 @@ pub struct OnrampReactor {
     back: std::sync::Arc<temen_mem::Region>,
     /// Captured stdout/stderr/streams powerbox kept across frames.
     pb: std::sync::Arc<temen_runtime::StdPowerbox>,
-    /// The reactor calling convention's data-stack base (`powerbox_entry_sp`), passed to each `tick`.
+    /// The session calling convention's data-stack base (`powerbox_entry_sp`), passed to each `tick`.
     entry_sp: u64,
     tick: temen_ir::FuncIdx,
-    /// The stateful host capabilities this reactor granted — the half of its state that is not the
+    /// The stateful host capabilities this session granted — the half of its state that is not the
     /// window (see [`OnrampCaps`]).
     caps: OnrampCaps,
-    /// Optional `vm_fs` handle when the reactor imports `vm_fs`.
+    /// Optional `vm_fs` handle when the session imports `vm_fs`.
     vm_fs: Option<temen_fs::MemFsHandle>,
     /// The `Debug` string of the last frame's trap (diagnostic; `None` until a `tick` traps).
     last_trap: Option<String>,
 }
 
-/// `m` with its inline capability calls outlined: the module a reactor runs on both tiers.
-fn reactor_module(m: &temen_ir::Module) -> temen_ir::Module {
+/// `m` with its inline capability calls outlined: the module an interactive session runs on both tiers.
+fn session_module(m: &temen_ir::Module) -> temen_ir::Module {
     let mut module = m.clone();
     temen_wasm_jit::outline_cap_calls(&mut module);
     module
 }
 
-impl OnrampReactor {
-    /// Open a reactor over `m`: grant the powerbox (prefix + `display`/`keyboard`), bind its
-    /// manifest import slots, and run the entry once (init) over a **live** window kept for the
-    /// per-frame `tick` calls. `Err(status)` if an import-bearing module lacks the manifest entry
-    /// shape (fail-closed, IMPORTS.md phase 4), there is no exported `tick`, the module is outside
-    /// the engine's subset, or the entry traps.
-    pub fn open(m: &temen_ir::Module) -> Result<OnrampReactor, i32> {
+impl OnrampSession {
+    /// Open an interactive session over `m`: grant the powerbox (prefix + `display`/`keyboard`),
+    /// bind its manifest import slots, and run the entry once (init) over a **live** window kept
+    /// for per-frame `tick` calls. `Err(status)` if an import-bearing module lacks the manifest
+    /// entry shape (fail-closed, IMPORTS.md phase 4), there is no exported `tick`, the module is
+    /// outside the engine's subset, or the entry traps.
+    pub fn open(m: &temen_ir::Module) -> Result<OnrampSession, i32> {
         Self::open_inner(m, None)
     }
 
@@ -5646,7 +5773,7 @@ impl OnrampReactor {
         m: &temen_ir::Module,
         name: String,
         data: Vec<u8>,
-    ) -> Result<OnrampReactor, i32> {
+    ) -> Result<OnrampSession, i32> {
         Self::open_inner(m, Some((name, data)))
     }
 
@@ -5655,9 +5782,9 @@ impl OnrampReactor {
         fs: Option<(String, Vec<u8>)>,
         min_len: u64,
         seed_data: bool,
-    ) -> Result<OnrampReactor, i32> {
+    ) -> Result<OnrampSession, i32> {
         onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
-        let module = reactor_module(m);
+        let module = session_module(m);
         let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
         let entry_sp = temen_ir::powerbox_entry_sp(&module);
         let eng = temen_runtime::compile_bytecode(&module).map_err(|_| STATUS_UNSUPPORTED)?;
@@ -5676,7 +5803,7 @@ impl OnrampReactor {
         cfg.module_digest = Some(temen_runtime::module_digest(m));
         let session =
             temen_runtime::DomainSession::new(eng, cfg).map_err(|_| STATUS_UNSUPPORTED)?;
-        Ok(OnrampReactor {
+        Ok(OnrampSession {
             module,
             session,
             back,
@@ -5692,10 +5819,10 @@ impl OnrampReactor {
     fn open_inner(
         m: &temen_ir::Module,
         fs: Option<(String, Vec<u8>)>,
-    ) -> Result<OnrampReactor, i32> {
+    ) -> Result<OnrampSession, i32> {
         let mut r = Self::build_session(m, fs, 0, true)?;
         // Run the entry (func 0) once on the live window to run the C initializer. A synthesized
-        // `_start` takes nothing; an entry-less reactor's `main` takes its data stack pointer.
+        // `_start` takes nothing; an entry-less session's `main` takes its data stack pointer.
         let sp = [r.entry_sp as i64];
         let takes_sp = r.module.funcs.first().is_some_and(|f| !f.params.is_empty());
         r.call(0, if takes_sp { &sp } else { &[] })
@@ -5703,49 +5830,20 @@ impl OnrampReactor {
         Ok(r)
     }
 
-    /// Capture canonical named host-capability state blobs (`keyboard`, `mouse`, `fs`, `vm_fs`).
-    fn capture_host_caps(&self) -> Vec<(String, Vec<u8>)> {
-        let mut out = Vec::new();
-        for name in OnrampCaps::NAMES {
-            if let Some(bytes) = self.caps.get_state(name) {
-                out.push((name.to_string(), bytes));
-            }
-        }
-        if let Some(ref vm_fs) = self.vm_fs {
-            out.push(("vm_fs".to_string(), vm_fs.capture_state()));
-        }
-        out
-    }
-
-    /// Restore named host-capability state blobs captured by [`Self::capture_host_caps`].
-    fn restore_host_caps(&self, host_caps: &[(String, Vec<u8>)]) {
-        for (name, bytes) in host_caps {
-            if name == "vm_fs" {
-                if let Some(ref vm_fs) = self.vm_fs {
-                    let _ = vm_fs.restore_state(bytes);
-                }
-            } else {
-                self.caps.set_state(name, bytes);
-            }
-        }
-    }
-
-    /// Freeze this reactor into a canonical `v61` **§12 artifact** — a save-state (`#1458`,
-    /// `#3361`): delegates directly to [`temen_runtime::DomainSession::freeze_idle`], which
-    /// captures guest memory, page protections, powerbox handles, budgets, §22 JIT tables, and
-    /// `TAG_HOST_CAPS` (`keyboard`, `mouse`, `fs` overlay cursors, `vm_fs`).
+    /// Freeze this session into a canonical **§12 artifact** — a save-state (`#1458`, `#3361`,
+    /// `#3391`): delegates directly to [`temen_runtime::DomainSession::freeze_idle`], which checks
+    /// `CapHandler::check_durable` (refusing WebGPU) and captures guest memory, page protections,
+    /// powerbox handles, budgets, §22 JIT tables, and `TAG_HOST_CAPS` (`keyboard`, `mouse`, `fs`
+    /// overlay cursors, `vm_fs`).
     pub fn freeze(
         &self,
         module: &temen_ir::Module,
     ) -> Result<Vec<u8>, temen_runtime::RuntimeSnapshotError> {
-        if self.caps.has_gpu() {
-            return Err(temen_runtime::RuntimeSnapshotError::NonDurable("webgpu"));
-        }
         let _ = module; // module_digest is pinned on `DomainSession` at open/thaw.
         self.session.freeze_idle()
     }
 
-    /// Rebuild a reactor from a [`freeze`](Self::freeze) artifact via canonical
+    /// Rebuild a session from a [`freeze`](Self::freeze) artifact via canonical
     /// [`temen_runtime::DomainSession::from_artifact`] (`#3361`, Invariant #15): the guest resumes
     /// at the frame it was frozen on without re-running `_start`, with its flat `root_window`
     /// mounted for emitted `wasm-JIT` frames and all host-capability states restored automatically.
@@ -5753,7 +5851,7 @@ impl OnrampReactor {
         artifact: &[u8],
         m: &temen_ir::Module,
         fs: Option<(String, Vec<u8>)>,
-    ) -> Result<OnrampReactor, i32> {
+    ) -> Result<OnrampSession, i32> {
         onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
         let art = temen_snapshot::runtime::decode_runtime_artifact(artifact)
             .map_err(|_| STATUS_UNSUPPORTED)?;
@@ -5761,7 +5859,7 @@ impl OnrampReactor {
         if art.module_digest != want_digest {
             return Err(STATUS_UNSUPPORTED);
         }
-        let module = reactor_module(m);
+        let module = session_module(m);
         let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
         let entry_sp = temen_ir::powerbox_entry_sp(&module);
         let eng = temen_runtime::compile_bytecode(&module).map_err(|_| STATUS_UNSUPPORTED)?;
@@ -5781,7 +5879,7 @@ impl OnrampReactor {
         cfg.module_digest = Some(want_digest);
         let session = temen_runtime::DomainSession::from_artifact(eng, &art, cfg)
             .map_err(|_| STATUS_UNSUPPORTED)?;
-        Ok(OnrampReactor {
+        Ok(OnrampSession {
             module,
             session,
             back,
@@ -5883,38 +5981,24 @@ impl OnrampReactor {
         self.caps.push_mouse(kind, payload);
     }
 
-    /// Capture a [`Moment`] — this reactor's whole state at the current frame boundary, so a
-    /// later [`restore`](Self::restore) puts the guest back here.
-    pub fn moment(&self) -> Result<Moment, Refusal> {
-        if self.caps.has_gpu() {
-            return Err(Refusal::HostProc);
-        }
-        let mem = self.session.bytecode_mem().ok_or(Refusal::NoWindow)?;
-        Moment::capture_mem(
-            mem.as_ref(),
-            Some(self.pb.snapshot_streams()),
-            self.capture_host_caps(),
-        )
-        .map(|m| m.with_used_fuel(self.session.fuel_used()))
+    /// Capture an [`OnrampCheckpoint`] at the current idle frame boundary via
+    /// [`temen_runtime::DomainSession::capture_checkpoint`] (`#3391`), sharing the same
+    /// `CapHandler::{check_durable, snapshot_host_caps}` contract as [`Self::freeze`].
+    pub fn checkpoint(&self) -> Result<OnrampCheckpoint, temen_runtime::RuntimeSnapshotError> {
+        Ok(OnrampCheckpoint {
+            session: self.session.capture_checkpoint()?,
+            streams: self.pb.snapshot_streams(),
+        })
     }
 
-    /// Put the guest back at `moment`: the window image and the capability state are reinstated, so the
-    /// next [`frame`](Self::frame) runs as the frame that followed the one the moment was taken at.
-    /// `false` if this reactor has no window to restore into (a memory-less module).
-    pub fn restore(&mut self, moment: &Moment) -> bool {
-        let Some(mem) = self.session.bytecode_mem() else {
-            return false;
-        };
-        if !moment.restore_mem(mem.as_ref()) {
+    /// Rewind this session in-place to `cp` via
+    /// [`temen_runtime::DomainSession::restore_checkpoint`], restoring guest memory, host
+    /// capability states, fuel, passive `LiveOffer` domains, and captured streams.
+    pub fn restore_checkpoint(&mut self, cp: &OnrampCheckpoint) -> bool {
+        if self.session.restore_checkpoint(&cp.session).is_err() {
             return false;
         }
-        if let Some(streams) = moment.streams() {
-            self.pb.restore_streams(streams);
-        }
-        if let Some(fuel) = moment.used_fuel() {
-            self.session.set_fuel_used(fuel);
-        }
-        self.restore_host_caps(moment.host_caps());
+        self.pb.restore_streams(&cp.streams);
         true
     }
 }
@@ -8098,31 +8182,32 @@ pub extern "C" fn temen_framebuffer_height() -> u32 {
     unsafe { FB_H }
 }
 
-/// The live per-frame [`OnrampReactor`] (interactive/graphical guests: bounce, eventually Doom).
+/// The live per-frame [`OnrampSession`] (interactive/graphical guests: bounce, Doom, Uxn, WebGPU).
 /// `None` until [`temen_onramp_open`]; single-threaded wasm, so a plain static is sound.
-static mut REACTOR: Option<OnrampReactor> = None;
+static mut SESSION: Option<OnrampSession> = None;
 
-/// Make `r` the open reactor, or close it with `None`. A frame of the reactor it replaces that is
-/// still in flight goes first: its run holds that reactor's window and powerbox, and its end would
-/// hand them to whichever reactor is open then.
-fn set_reactor(r: Option<OnrampReactor>) {
-    // SAFETY: single-threaded wasm; exclusive access to the session and reactor statics.
+/// Make `s` the open session, or close it with `None`. A frame of the session it replaces that is
+/// still in flight goes first: its run holds that session's window and powerbox, and its end would
+/// hand them to whichever session is open then.
+fn set_session(s: Option<OnrampSession>) {
+    // SAFETY: single-threaded wasm; exclusive access to the coop and session statics.
     unsafe {
         if (*core::ptr::addr_of!(COOP_RUN))
             .as_ref()
-            .is_some_and(|s| s.owner.is_reactor())
+            .is_some_and(|c| c.owner.is_reactor())
         {
             close_coop_session();
         }
-        *core::ptr::addr_of_mut!(REACTOR) = r;
+        *core::ptr::addr_of_mut!(SESSION) = s;
     }
 }
 
-/// Open a per-frame **reactor** over the on-ramp module at `[mod_ptr, mod_len)` (an interactive guest
-/// exporting `tick`): decode, grant the powerbox, run `_start`. Returns `0` on success, else a
-/// negative `STATUS_*`; also sets [`LAST_STATUS`]. Replaces any prior reactor. Start each frame with
-/// [`temen_onramp_frame_begin`] and pump it (`web/reactor.js`), feed input with [`temen_onramp_key`],
-/// and read each frame via the `temen_framebuffer_*` exports; close with [`temen_onramp_close`].
+/// Open a per-frame interactive [`OnrampSession`] over the module at `[mod_ptr, mod_len)` (an
+/// interactive guest exporting `tick`): decode, grant the powerbox, run `_start`. Returns `0` on
+/// success, else a negative `STATUS_*`; also sets [`LAST_STATUS`]. Replaces any prior session.
+/// Start each frame with [`temen_onramp_frame_begin`] and pump it (`web/reactor.js`), feed input
+/// with [`temen_onramp_key`], and read each frame via `temen_framebuffer_*`; close with
+/// [`temen_onramp_close`].
 #[no_mangle]
 pub extern "C" fn temen_onramp_open(mod_ptr: *const u8, mod_len: usize) -> i32 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
@@ -8135,9 +8220,9 @@ pub extern "C" fn temen_onramp_open(mod_ptr: *const u8, mod_len: usize) -> i32 {
             return -STATUS_DECODE_ERR;
         }
     };
-    match OnrampReactor::open(&m) {
+    match OnrampSession::open(&m) {
         Ok(r) => {
-            set_reactor(Some(r));
+            set_session(Some(r));
             set(STATUS_OK);
             0
         }
@@ -8151,8 +8236,8 @@ pub extern "C" fn temen_onramp_open(mod_ptr: *const u8, mod_len: usize) -> i32 {
 /// Like [`temen_onramp_open`] but also grant an `fs` capability serving one read-only file — the bytes
 /// at `[data_ptr, data_len)` under the name at `[name_ptr, name_len)` (the WAD read path Doom needs:
 /// its `_start` reads the IWAD through `fs`). The host `temen_alloc`s and fills both buffers before the
-/// call and frees them after (the file bytes are copied into the reactor's `fs` server). Returns `0`
-/// on success, else a negative `STATUS_*`; also sets [`LAST_STATUS`]. Replaces any prior reactor.
+/// call and frees them after (the file bytes are copied into the session's `fs` server). Returns `0`
+/// on success, else a negative `STATUS_*`; also sets [`LAST_STATUS`]. Replaces any prior session.
 #[no_mangle]
 pub extern "C" fn temen_onramp_open_fs(
     mod_ptr: *const u8,
@@ -8175,9 +8260,9 @@ pub extern "C" fn temen_onramp_open_fs(
         }
     };
     let name = String::from_utf8_lossy(name).into_owned();
-    match OnrampReactor::open_with_fs(&m, name, data.to_vec()) {
+    match OnrampSession::open_with_fs(&m, name, data.to_vec()) {
         Ok(r) => {
-            set_reactor(Some(r));
+            set_session(Some(r));
             set(STATUS_OK);
             0
         }
@@ -8188,204 +8273,91 @@ pub extern "C" fn temen_onramp_open_fs(
     }
 }
 
-/// Start the open reactor's next frame (#1414 S4-4): a pump run of the guest's `tick` over its live
+/// Start the open session's next frame (#1414 S4-4): a pump run of the guest's `tick` over its live
 /// window, which the caller pumps to its end with the `temen_coop_*` session — `driveCoopTierupRun`
 /// in the browser. With `jit`, `tick` is offered whole to the emitted tier over a `shared` memory or
 /// not; a `tick` the emitter declines runs interpreted, as every frame without `jit` does. When the
 /// run ends, the frame's status (`0` = keep going, [`STATUS_EXIT`] = the guest exited, else a trap)
 /// is [`temen_status`], the frame it presented is in the `temen_framebuffer_*` slots and what it
-/// wrote in `temen_stdout_*`, as after any run, and the reactor has its window and powerbox back.
-/// Returns `0` with the run armed, else a negative `STATUS_*`: no reactor is open, or a frame of it
+/// wrote in `temen_stdout_*`, as after any run, and the session has its window and powerbox back.
+/// Returns `0` with the run armed, else a negative `STATUS_*`: no session is open, or a frame of it
 /// could not start.
 #[no_mangle]
 pub extern "C" fn temen_onramp_frame_begin(jit: i32, shared: i32) -> i32 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
     close_coop_session();
-    // SAFETY: single-threaded wasm; exclusive access to the reactor for this call.
-    let Some(reactor) = (unsafe { (*core::ptr::addr_of_mut!(REACTOR)).as_mut() }) else {
+    // SAFETY: single-threaded wasm; exclusive access to the session for this call.
+    let Some(session) = (unsafe { (*core::ptr::addr_of_mut!(SESSION)).as_mut() }) else {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
-    match reactor.begin_frame((jit != 0).then_some(shared != 0)) {
+    match session.begin_frame((jit != 0).then_some(shared != 0)) {
         Ok((run, programs)) => {
             install_coop_session(CoopTierupRun {
-                owner: Owner::Reactor(reactor.back.clone()),
-                pb: Some(std::sync::Arc::clone(&reactor.pb)),
-                vm_fs: reactor.vm_fs.clone(),
+                owner: Owner::Reactor(session.back.clone()),
+                pb: Some(std::sync::Arc::clone(&session.pb)),
+                vm_fs: session.vm_fs.clone(),
                 programs,
                 shared: shared != 0,
-                frame: reactor.caps.frame.clone(),
+                frame: session.caps.frame.clone(),
                 ..CoopTierupRun::over(run)
             });
             set(STATUS_OK);
             0
         }
         Err(t) => {
-            reactor.last_trap = Some(format!("{t:?}"));
+            session.last_trap = Some(format!("{t:?}"));
             set(STATUS_TRAP);
             -STATUS_TRAP
         }
     }
 }
 
-/// Enqueue a key event for the open reactor's guest to `poll` next frame (`pressed`: 1 = down,
-/// 0 = up; `keycode`: the platform key id, e.g. a JS `keyCode`). No-op if no reactor is open.
+/// Enqueue a key event for the open session's guest to `poll` next frame (`pressed`: 1 = down,
+/// 0 = up; `keycode`: the platform key id, e.g. a JS `keyCode`). No-op if no session is open.
 #[no_mangle]
 pub extern "C" fn temen_onramp_key(keycode: i32, pressed: i32) {
-    // SAFETY: single-threaded wasm; shared read of the reactor's key queue.
-    if let Some(reactor) = unsafe { (*core::ptr::addr_of!(REACTOR)).as_ref() } {
-        reactor.push_key(keycode, pressed);
+    // SAFETY: single-threaded wasm; shared read of the session's key queue.
+    if let Some(session) = unsafe { (*core::ptr::addr_of!(SESSION)).as_ref() } {
+        session.push_key(keycode, pressed);
     }
 }
 
-/// Enqueue a mouse event for the open reactor's guest to `poll` next frame (`kind` 0 = pointer, 1 =
-/// wheel; `payload` per [`MouseQueue`]). No-op if no reactor is open.
+/// Enqueue a mouse event for the open session's guest to `poll` next frame (`kind` 0 = pointer, 1 =
+/// wheel; `payload` per [`MouseQueue`]). No-op if no session is open.
 #[no_mangle]
 pub extern "C" fn temen_onramp_mouse(kind: i32, payload: i32) {
-    // SAFETY: single-threaded wasm; shared read of the reactor's mouse queue.
-    if let Some(reactor) = unsafe { (*core::ptr::addr_of!(REACTOR)).as_ref() } {
-        reactor.push_mouse(kind, payload);
+    // SAFETY: single-threaded wasm; shared read of the session's mouse queue.
+    if let Some(session) = unsafe { (*core::ptr::addr_of!(SESSION)).as_ref() } {
+        session.push_mouse(kind, payload);
     }
 }
 
-/// Close the open reactor, freeing its instance. Idempotent.
+/// Close the open session, freeing its instance. Idempotent.
 #[no_mangle]
 pub extern "C" fn temen_onramp_close() {
-    set_reactor(None);
+    set_session(None);
 }
 
-// ---- reactor moments: the keyframe store behind the page's scrub bar (#1457) ---------------------
-//
-// A [`Moment`] is a whole window image (16 MiB for the Doom reactor), so it stays **here**, in
-// the engine's own memory: the page holds an `i32` slot and never sees the bytes. Copying an image
-// across the FFI to hold it in JS would double the cost of every keyframe for nothing.
-//
-// Policy — how often to lay one down, how many to keep, what to do with them — is deliberately *not*
-// here. The page drives the frame loop and sees every input event, so it owns the ladder (keyframe
-// stride, ring size, eviction) and the input tape; this side ships the mechanism: take, restore, free.
-// That split is why the same four exports serve a scrub bar, a save-state, and a branch.
+// ---- frame-boundary timeline: unified `CheckpointLadder<OnrampCheckpoint>` (`#1457`, `#3391`) ----
 
-/// The live moment slots (single-threaded wasm ⇒ a plain static). A freed slot is `None` and is
-/// reused by the next take, so a ladder that evicts as it goes does not grow this vector.
-static mut MOMENTS: Vec<Option<Moment>> = Vec::new();
+/// The live frame timeline, or `None` when nothing is being recorded (single-threaded wasm ⇒ a
+/// plain static, like `SESSION` beside it).
+static mut TIMELINE: Option<FrameTimeline> = None;
 
-/// Store `moment` in a free slot (or a fresh one) and return its index; `-1` if there was nothing to
-/// capture — no reactor open, or a window that cannot be faithfully imaged.
-fn moment_store(moment: Option<Moment>) -> i32 {
-    let Some(moment) = moment else { return -1 };
-    // SAFETY: single-threaded wasm; the slot table is touched only by these accessors.
-    let slots = unsafe { &mut *core::ptr::addr_of_mut!(MOMENTS) };
-    let slot = match slots.iter().position(|s| s.is_none()) {
-        Some(i) => i,
-        None => {
-            slots.push(None);
-            slots.len() - 1
-        }
-    };
-    slots[slot] = Some(moment);
-    slot as i32
-}
-
-/// Run `f` against the moment in `slot`. `-1` for an empty or out-of-range slot, else `f`'s verdict as
-/// `0` (applied) / `-1` (refused) — a restore refuses rather than half-applying (INVARIANTS #9c).
-fn moment_with(slot: i32, f: impl FnOnce(&Moment) -> bool) -> i32 {
-    // SAFETY: single-threaded wasm; shared read of the slot table for this call.
-    let slots = unsafe { &*core::ptr::addr_of!(MOMENTS) };
-    let Some(m) = usize::try_from(slot)
-        .ok()
-        .and_then(|i| slots.get(i))
-        .and_then(|s| s.as_ref())
-    else {
-        return -1;
-    };
-    if f(m) {
-        0
-    } else {
-        -1
-    }
-}
-
-/// Capture a **moment** of the open reactor — the window image plus the host-side
-/// capability state at this frame boundary — and return the slot holding it, or `-1` if there is no
-/// open reactor (or its window cannot be imaged). Restore it with [`temen_onramp_moment_restore`];
-/// release it with [`temen_onramp_moment_free`].
-#[no_mangle]
-pub extern "C" fn temen_onramp_moment_take() -> i32 {
-    // SAFETY: single-threaded wasm; shared read of the reactor.
-    let m = unsafe { (*core::ptr::addr_of!(REACTOR)).as_ref() }.and_then(|r| r.moment().ok());
-    moment_store(m)
-}
-
-/// Put the open reactor back at the moment in `slot`, so its next frame runs as the frame that
-/// followed it, on either tier. `0` on success; `-1` if the slot is empty or no reactor is open.
-/// The moment stays in its slot — a ladder seeks back to the same keyframe repeatedly.
-#[no_mangle]
-pub extern "C" fn temen_onramp_moment_restore(slot: i32) -> i32 {
-    moment_with(slot, |m| {
-        // SAFETY: single-threaded wasm; exclusive access to the reactor for this call.
-        match unsafe { (*core::ptr::addr_of_mut!(REACTOR)).as_mut() } {
-            Some(r) => r.restore(m),
-            None => false,
-        }
-    })
-}
-
-/// Release the moment in `slot`, freeing its window image for reuse. Idempotent; an out-of-range slot
-/// is ignored. Both tiers' moments live in the one table, so this frees either.
-#[no_mangle]
-pub extern "C" fn temen_onramp_moment_free(slot: i32) {
-    // SAFETY: single-threaded wasm; exclusive access to the slot table for this call.
-    let slots = unsafe { &mut *core::ptr::addr_of_mut!(MOMENTS) };
-    if let Some(s) = usize::try_from(slot).ok().and_then(|i| slots.get_mut(i)) {
-        *s = None;
-    }
-}
-
-// ---- the reactor timeline: one ladder, driven from the page (#1457 items 3-5) -------------------
-//
-// The page used to carry its own keyframe ladder and input tape in JS, because when the save-state
-// FFI landed the engine shipped only take/restore/free. It is one ladder now, in `temen-runtime`,
-// because a second one is a second thing to keep correct and the two had already drifted apart on
-// eviction policy and on whether the start of a run stays reachable (INVARIANTS #15, #13).
-//
-// What stayed on the page is what is genuinely the page's: the frame loop, the DOM, and the cached
-// picture beside each rung (the presented frame is *output* — no guest reads it back, so it is no part
-// of a moment; but a scrub landing exactly on a rung runs no frames, so something has to repaint).
-//
-// Only the **split** form is exported. The page runs a tick as a pump run its JS driver drives
-// ([`temen_onramp_frame_begin`], then `driveCoopTierupRun`), on the emitted tier with `tick` in JS,
-// and the run's end stashes the framebuffer for the page to read. So the timeline brackets that frame
-// rather than replacing it: `begin_tick`, the page's frame, `end_tick`.
-
-/// The live timeline, or `None` when nothing is being recorded (single-threaded wasm ⇒ a plain
-/// static, like `REACTOR` beside it).
-static mut TIMELINE: Option<ReactorTimeline> = None;
-
-/// The open reactor, as the recording surface a timeline needs. This is `dyn MomentReactor` and not
-/// `dyn SteppableReactor` on purpose: a frame is a run the page pumps, maybe on the emitted tier, so
-/// the only operations this hands out are capture, restore and feed.
-fn live_reactor() -> Option<&'static mut dyn MomentReactor> {
-    // SAFETY: single-threaded wasm; exclusive access to the reactor static for this call.
-    unsafe {
-        (*core::ptr::addr_of_mut!(REACTOR))
-            .as_mut()
-            .map(|r| r as &mut dyn MomentReactor)
-    }
-}
-
-/// Run `f` against the live timeline and reactor, or return `-1` if either is missing.
-fn with_timeline(f: impl FnOnce(&mut ReactorTimeline, &mut dyn MomentReactor) -> i32) -> i32 {
-    // SAFETY: single-threaded wasm; exclusive access to the timeline for this call.
+/// Run `f` against the live timeline and session, or return `-1` if either is missing.
+fn with_timeline(f: impl FnOnce(&mut FrameTimeline, &mut OnrampSession) -> i32) -> i32 {
+    // SAFETY: single-threaded wasm; exclusive access to the timeline and session for this call.
     let Some(t) = (unsafe { (*core::ptr::addr_of_mut!(TIMELINE)).as_mut() }) else {
         return -1;
     };
-    match live_reactor() {
-        Some(r) => f(t, r),
+    match unsafe { (*core::ptr::addr_of_mut!(SESSION)).as_mut() } {
+        Some(s) => f(t, s),
         None => -1,
     }
 }
 
-/// Start recording the open reactor from tick 0.
+/// Start recording the open session from tick 0.
 ///
 /// `stride` is how often a keyframe is taken, `ring` how many are held, and `budget_bytes` a ceiling
 /// on their total size — a rung costs a window image, which is a few KiB for `bounce` and 16 MiB for
@@ -8393,7 +8365,7 @@ fn with_timeline(f: impl FnOnce(&mut ReactorTimeline, &mut dyn MomentReactor) ->
 /// pinned inside the ring, so the start of a run stays reachable however long it goes on.
 #[no_mangle]
 pub extern "C" fn temen_onramp_timeline_open(stride: i32, ring: i32, budget_bytes: i32) -> i32 {
-    let t = ReactorTimeline::new(
+    let t = FrameTimeline::new(
         stride.max(1) as usize,
         ring.max(1) as usize,
         budget_bytes.max(0) as usize,
@@ -8578,12 +8550,12 @@ pub extern "C" fn temen_onramp_freeze(mod_ptr: *const u8, mod_len: usize) -> usi
         set(STATUS_DECODE_ERR);
         return 0;
     };
-    // SAFETY: single-threaded wasm; shared read of the reactor for this call.
-    let Some(reactor) = (unsafe { (*core::ptr::addr_of!(REACTOR)).as_ref() }) else {
+    // SAFETY: single-threaded wasm; shared read of the session for this call.
+    let Some(session) = (unsafe { (*core::ptr::addr_of!(SESSION)).as_ref() }) else {
         set(STATUS_UNSUPPORTED);
         return 0;
     };
-    let artifact = match reactor.freeze(&m) {
+    let artifact = match session.freeze(&m) {
         Ok(a) => a,
         Err(e) => {
             // Say *which* refusal: a `FreezeError` names the non-durable handle or the bad geometry,
@@ -8613,10 +8585,10 @@ pub extern "C" fn temen_onramp_artifact_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(ARTIFACT)).0 }
 }
 
-/// Open a reactor from a [`temen_onramp_freeze`] artifact instead of from `_start`: the guest comes
+/// Open a session from a [`temen_onramp_freeze`] artifact instead of from `_start`: the guest comes
 /// back at the frame it was frozen on, and its next frame, on either tier, is the frame that would
 /// have come next. Returns `0` on success, else a negative `STATUS_*`; also sets [`temen_status`].
-/// Replaces any prior reactor (and, like an open, leaves the caller to clear held moments).
+/// Replaces any prior session.
 ///
 /// `[art_ptr, art_len)` is the artifact, `[mod_ptr, mod_len)` the module it was frozen over — a
 /// different module refuses. `[name_ptr, name_len)` / `[data_ptr, data_len)` re-serve the file the
@@ -8654,9 +8626,9 @@ pub extern "C" fn temen_onramp_thaw(
         let data = unsafe { host_slice(data_ptr, data_len) };
         Some((String::from_utf8_lossy(name).into_owned(), data.to_vec()))
     };
-    match OnrampReactor::thaw(artifact, &m, fs) {
+    match OnrampSession::thaw(artifact, &m, fs) {
         Ok(r) => {
-            set_reactor(Some(r));
+            set_session(Some(r));
             set(STATUS_OK);
             0
         }
@@ -8667,13 +8639,13 @@ pub extern "C" fn temen_onramp_thaw(
     }
 }
 
-/// Diagnostic: stash the open reactor's last-trap `Debug` string into [`OUT`] and return its length
-/// (`0` if no reactor / no trap). Read the bytes via [`temen_stdout_ptr`]. Lets the page surface *why* a
-/// reactor `tick` trapped (the `Trap` variant), not just the `STATUS_TRAP` code.
+/// Diagnostic: stash the open session's last-trap `Debug` string into [`OUT`] and return its length
+/// (`0` if no session / no trap). Read the bytes via [`temen_stdout_ptr`]. Lets the page surface *why* a
+/// frame `tick` trapped (the `Trap` variant), not just the `STATUS_TRAP` code.
 #[no_mangle]
 pub extern "C" fn temen_onramp_trap_len() -> usize {
-    // SAFETY: single-threaded wasm; shared read of the reactor.
-    let s = unsafe { (*core::ptr::addr_of!(REACTOR)).as_ref() }.map_or("", |r| r.last_trap());
+    // SAFETY: single-threaded wasm; shared read of the session.
+    let s = unsafe { (*core::ptr::addr_of!(SESSION)).as_ref() }.map_or("", |r| r.last_trap());
     let bytes = s.as_bytes().to_vec();
     let len = bytes.len();
     // SAFETY: single-threaded wasm; the stash is read back only via `temen_stdout_ptr`.
@@ -10391,7 +10363,7 @@ enum Owner {
     Own(Option<std::sync::Arc<temen_mem::Region>>),
     /// Borrowed from `WARM_SESSION` (`temen_warm_coop_prepare`).
     Warm(std::sync::Arc<temen_mem::Region>),
-    /// Borrowed from `REACTOR` (`temen_onramp_frame_begin`).
+    /// Borrowed from `SESSION` (`temen_onramp_frame_begin`).
     Reactor(std::sync::Arc<temen_mem::Region>),
     /// Nimony build session (`nimony.rs`).
     Nim(Option<nimony::NimSession>),
@@ -10759,8 +10731,8 @@ impl CoopTierupRun {
                 }
             }
             Owner::Reactor(_) => {
-                // SAFETY: single-threaded wasm; `set_reactor` closes any live reactor frame first.
-                if let Some(r) = unsafe { (*core::ptr::addr_of_mut!(REACTOR)).as_mut() } {
+                // SAFETY: single-threaded wasm; `set_session` closes any live session frame first.
+                if let Some(r) = unsafe { (*core::ptr::addr_of_mut!(SESSION)).as_mut() } {
                     r.end_frame(trap_for_reactor);
                 }
             }

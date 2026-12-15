@@ -1,6 +1,6 @@
 //! The reactor's **`fs` capability** (Doom slice 4) — the WAD read path. Unlike a single-shot
 //! on-ramp guest (which reads its input from stdin), a graphical reactor guest reads a served file:
-//! Doom's `_start` (`doomgeneric_Create`) opens its IWAD through `fs` during init. [`OnrampReactor::
+//! Doom's `_start` (`doomgeneric_Create`) opens its IWAD through `fs` during init. [`OnrampSession::
 //! open_with_fs`] serves one read-only in-memory file behind that cap, using the same open/read/seek
 //! op protocol as the native `doom_diff` differential's WAD server.
 //!
@@ -10,20 +10,20 @@
 //! end). So a served blob round-trips through the `fs` cap into guest memory and back out as pixels —
 //! the differential anchor for the reactor's file-serving plumbing.
 
-use temen_browser::{Frame, OnrampReactor, STATUS_OK};
+use temen_browser::{Frame, OnrampSession, STATUS_OK};
 
 const W: u32 = 16;
 const H: u32 = 16;
 
 /// Open the fsread reactor with `blob` served as "data.bin" through the `fs` capability.
-fn open_with(blob: Vec<u8>) -> OnrampReactor {
+fn open_with(blob: Vec<u8>) -> OnrampSession {
     let bytes = include_bytes!("fixtures/fsread.temen");
     let m = temen_encode::decode_module(bytes).expect("decode fsread.temen");
-    OnrampReactor::open_with_fs(&m, "data.bin".to_string(), blob).expect("open the fsread reactor")
+    OnrampSession::open_with_fs(&m, "data.bin".to_string(), blob).expect("open the fsread reactor")
 }
 
 /// Run one frame and return the presented frame (panicking if the guest presented none or errored).
-fn step(r: &mut OnrampReactor) -> Frame {
+fn step(r: &mut OnrampSession) -> Frame {
     let (status, _stdout) = r.frame();
     assert_eq!(status, STATUS_OK, "tick should keep going");
     r.take_frame().expect("tick presented a frame")
@@ -84,7 +84,7 @@ fn reactor_without_fs_open_still_works() {
     // file is not a trap — and every pixel is 0.
     let bytes = include_bytes!("fixtures/fsread.temen");
     let m = temen_encode::decode_module(bytes).expect("decode fsread.temen");
-    let mut r = OnrampReactor::open_with_fs(&m, "other.bin".to_string(), vec![1, 2, 3])
+    let mut r = OnrampSession::open_with_fs(&m, "other.bin".to_string(), vec![1, 2, 3])
         .expect("open the fsread reactor");
     let f = step(&mut r);
     for i in 0..(W * H) as usize {

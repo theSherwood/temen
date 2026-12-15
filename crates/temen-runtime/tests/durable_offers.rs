@@ -3254,6 +3254,168 @@ block 0 () {
     );
 }
 
+/// `#3391`: `DomainSession::capture_checkpoint` / `restore_checkpoint` inside `CheckpointLadder`
+/// rewinds both root memory and stateful passive `LiveOffer` domains together, stores only `Weak`
+/// refs to passive domains so `freeze_idle()` still succeeds while checkpoints sit in the ladder,
+/// and shares `CapHandler::check_durable` fail-closed semantics with `freeze_idle()`.
+#[test]
+fn session_checkpoint_ladder_rewinds_passive_offer_and_allows_freeze_idle() {
+    use temen_runtime::{CapHandler, CheckpointLadder, SessionCheckpoint};
+
+    let provider_mod = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { inc: 0 }
+export 0 interface "svc" 1 { 0 }
+func (i64) -> (i64) {
+block 0 (vd: i64) {
+  vp = i64.const 32768
+  vold = i64.load vp
+  vnew = i64.add vold vd
+  i64.store vp vnew
+  return vnew
+}
+}
+"#,
+    );
+    let session_mod = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { inc: 0 }
+import 0 interface "svc" 1
+export 0 func "step" 0
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vp = i64.const 32768
+  vlocal = i64.load vp
+  vlocal2 = i64.add vlocal x
+  i64.store vp vlocal2
+  vsvc = call.import 0.inc (x)
+  vsum = i64.add vlocal2 vsvc
+  return vsum
+}
+}
+"#,
+    );
+    let s_digest = module_digest(&session_mod);
+    let mut sess = DomainSession::new(
+        compile_bytecode(&session_mod).unwrap(),
+        RunConfig {
+            module_digest: Some(s_digest),
+            initial_grants: vec![InitialGrant {
+                name: "svc".into(),
+                kind: GrantKind::PassiveOffer {
+                    engine: compile_bytecode(&provider_mod).unwrap(),
+                    export_idx: 0,
+                    policy: Some(OfferPolicy::Single),
+                    limits: None,
+                },
+            }],
+            ..RunConfig::default()
+        },
+    )
+    .expect("session new");
+
+    let mut ladder: CheckpointLadder<SessionCheckpoint> = CheckpointLadder::new(1, 8, 0);
+    // Tick 0: root=0, svc=0
+    ladder.take(0, sess.capture_checkpoint().expect("cp 0"));
+    assert_eq!(
+        sess.call_func(0, &[10]).exit,
+        ContextExit::Returned(vec![20])
+    );
+    // Tick 1: root=10, svc=10
+    ladder.take(1, sess.capture_checkpoint().expect("cp 1"));
+    assert_eq!(
+        sess.call_func(0, &[5]).exit,
+        ContextExit::Returned(vec![30])
+    );
+    // Tick 2: root=15, svc=15
+    ladder.take(2, sess.capture_checkpoint().expect("cp 2"));
+    assert_eq!(
+        sess.call_func(0, &[7]).exit,
+        ContextExit::Returned(vec![44])
+    );
+
+    // Holding checkpoints in the ladder must NOT inflate passive-domain Arc strong_counts or
+    // block `freeze_idle()`.
+    let snap = sess
+        .freeze_idle()
+        .expect("freeze_idle succeeds while checkpoints sit in the ladder");
+    let art = decode_runtime_artifact(&snap).expect("decode artifact");
+    assert_eq!(art.passive_domains.len(), 1);
+
+    // Rewind to tick 1: both root memory (10) and passive offer memory (10) rewind together.
+    let (at, cp1) = ladder.nearest_at_or_before(1).expect("rung 1");
+    assert_eq!(at, 1);
+    sess.restore_checkpoint(cp1).expect("restore cp 1");
+    assert_eq!(
+        sess.call_func(0, &[5]).exit,
+        ContextExit::Returned(vec![30]),
+        "rewound session replays tick 1 -> 2 identically across root + passive LiveOffer"
+    );
+
+    // Rewind to tick 0: both reset cleanly to 0.
+    let (at0, cp0) = ladder.nearest_at_or_before(0).expect("rung 0");
+    assert_eq!(at0, 0);
+    sess.restore_checkpoint(cp0).expect("restore cp 0");
+    assert_eq!(
+        sess.call_func(0, &[1]).exit,
+        ContextExit::Returned(vec![2]),
+        "rewound session replays from tick 0 cleanly"
+    );
+
+    // Non-durable CapHandler refuses both `capture_checkpoint()` and `freeze_idle()` identically.
+    struct NonDurableCap;
+    impl CapHandler for NonDurableCap {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            temen_kernel::CapOutcome::Ready(vec![0])
+        }
+        fn check_durable(&self) -> Result<(), &'static str> {
+            Err("webgpu")
+        }
+    }
+    let nondurable_mod = parse(
+        r#"
+memory 16
+export 0 func "step" 0
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  return v0
+}
+}
+"#,
+    );
+    let nd_sess = DomainSession::new(
+        compile_bytecode(&nondurable_mod).unwrap(),
+        RunConfig {
+            module_digest: Some(module_digest(&nondurable_mod)),
+            caps: Arc::new(NonDurableCap),
+            ..RunConfig::default()
+        },
+    )
+    .expect("nd session");
+    assert!(matches!(
+        nd_sess.capture_checkpoint(),
+        Err(RuntimeSnapshotError::NonDurable("webgpu"))
+    ));
+    assert!(matches!(
+        nd_sess.freeze_idle(),
+        Err(RuntimeSnapshotError::NonDurable("webgpu"))
+    ));
+}
+
 // Keep unused imports check clean on all cfg combinations.
 #[allow(dead_code)]
 fn _keep_atomic_bool(_: &AtomicBool) {}

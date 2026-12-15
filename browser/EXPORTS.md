@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**306 exports** in 38 families — 273 referenced from JS, 33 referenced by nothing, 65 behind a `cfg`.
+**303 exports** in 38 families — 273 referenced from JS, 30 referenced by nothing, 65 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -26,7 +26,7 @@
 | `module` | 3 | 0 | 0 |
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
-| `onramp` | 32 | 28 | 0 |
+| `onramp` | 29 | 28 | 0 |
 | `par` | 21 | 21 | 18 |
 | `parse` | 3 | 3 | 0 |
 | `pg` | 9 | 9 | 0 |
@@ -269,9 +269,6 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_onramp_frame_begin`
 - `temen_onramp_freeze`
 - `temen_onramp_key`
-- `temen_onramp_moment_free` — *unreferenced*
-- `temen_onramp_moment_restore` — *unreferenced*
-- `temen_onramp_moment_take` — *unreferenced*
 - `temen_onramp_mouse`
 - `temen_onramp_open`
 - `temen_onramp_open_fs`

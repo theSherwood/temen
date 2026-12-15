@@ -29,16 +29,15 @@ use temen_browser::{
     temen_coop_value, temen_coop_wasm_len, temen_coop_wasm_ptr, temen_coop_win_len,
     temen_coop_win_ptr, temen_framebuffer_height, temen_framebuffer_len, temen_framebuffer_ptr,
     temen_framebuffer_width, temen_onramp_artifact_ptr, temen_onramp_close,
-    temen_onramp_frame_begin, temen_onramp_freeze, temen_onramp_key, temen_onramp_moment_free,
-    temen_onramp_moment_restore, temen_onramp_moment_take, temen_onramp_open, temen_onramp_open_fs,
-    temen_onramp_set_grant_instantiator, temen_onramp_thaw, temen_onramp_timeline_begin_tick,
-    temen_onramp_timeline_close, temen_onramp_timeline_end_tick, temen_onramp_timeline_key,
-    temen_onramp_timeline_open, temen_onramp_timeline_seek_begin, temen_onramp_timeline_tick,
-    temen_run_onramp_fs, temen_run_value, temen_status, temen_stdout_len, temen_stdout_ptr,
-    temen_trap_len, temen_trap_ptr, temen_warm_close, temen_warm_coop_open,
-    temen_warm_coop_prepare, temen_warm_eval, temen_warm_open, temen_wasmjit_spill_sp_off,
-    temen_wasmjit_tls_off, COOP_RUN_DONE, COOP_RUN_JIT_INVOKE, COOP_RUN_TIERUP, COOP_RUN_TRAP,
-    STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
+    temen_onramp_frame_begin, temen_onramp_freeze, temen_onramp_key, temen_onramp_open,
+    temen_onramp_open_fs, temen_onramp_set_grant_instantiator, temen_onramp_thaw,
+    temen_onramp_timeline_begin_tick, temen_onramp_timeline_close, temen_onramp_timeline_end_tick,
+    temen_onramp_timeline_key, temen_onramp_timeline_open, temen_onramp_timeline_seek_begin,
+    temen_onramp_timeline_tick, temen_run_onramp_fs, temen_run_value, temen_status,
+    temen_stdout_len, temen_stdout_ptr, temen_trap_len, temen_trap_ptr, temen_warm_close,
+    temen_warm_coop_open, temen_warm_coop_prepare, temen_warm_eval, temen_warm_open,
+    temen_wasmjit_spill_sp_off, temen_wasmjit_tls_off, COOP_RUN_DONE, COOP_RUN_JIT_INVOKE,
+    COOP_RUN_TIERUP, COOP_RUN_TRAP, STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
 };
 use temen_browser::{
     stage_child_program, temen_alloc, temen_coop_cap_len, temen_coop_cap_ptr,
@@ -7027,24 +7026,41 @@ fn doom_frames_on_the_emitted_tier_match_the_interpreter() {
     assert_eq!(on(true), on(false), "the tiers present the same frames");
 }
 
-/// **A moment taken between emitted frames replays on either tier** (#1457): the window is the whole
-/// of the guest on the emitted tier too — the env cell and the globals emitted code reads outside it
-/// are rewritten every frame — so a rewound reactor presents the recorded frames again, emitted or
-/// interpreted. A keypress queued before the moment and not yet drained rides it.
+/// **A checkpoint taken between emitted frames replays on either tier** (#1457, #3391): the window
+/// is the whole of the guest on the emitted tier too — the env cell and the globals emitted code
+/// reads outside it are rewritten every frame — so a rewound session presents the recorded frames
+/// again, emitted or interpreted. A keypress queued before the checkpoint and not yet drained rides
+/// it.
 #[test]
 fn a_moment_between_emitted_frames_replays_on_either_tier() {
     let _g = ffi_guard();
     reactor_open(BOUNCE);
-    reactor_frames(true, 4);
-    temen_onramp_key(LEFT, 1);
-    let slot = temen_onramp_moment_take();
-    assert!(slot >= 0, "the reactor's window is capturable");
-    let recorded = reactor_frames(true, 8);
-    for jit in [true, false] {
-        assert_eq!(temen_onramp_moment_restore(slot), 0, "restore (jit {jit})");
-        assert_eq!(reactor_frames(jit, 8), recorded, "replayed (jit {jit})");
+    assert_eq!(temen_onramp_timeline_open(4, 4, 0), 0);
+    let step = |jit: bool| {
+        assert_eq!(temen_onramp_timeline_begin_tick(), 0);
+        let (status, hash) = reactor_frame(jit);
+        assert_eq!(status, STATUS_OK);
+        temen_onramp_timeline_end_tick();
+        hash
+    };
+    for _ in 0..4 {
+        step(true);
     }
-    temen_onramp_moment_free(slot);
+    // Queue LEFT directly on the session before tick 4's rung is captured so the undrained
+    // keypress rides inside the checkpoint itself (not the timeline tape).
+    temen_onramp_key(LEFT, 1);
+    let recorded: Vec<u64> = (0..8).map(|_| step(true)).collect();
+    for jit in [true, false] {
+        assert_eq!(
+            temen_onramp_timeline_seek_begin(4),
+            0,
+            "restore tick 4 (jit {jit})"
+        );
+        assert_eq!(temen_onramp_timeline_tick(), 4);
+        let replayed: Vec<u64> = (0..8).map(|_| step(jit)).collect();
+        assert_eq!(replayed, recorded, "replayed (jit {jit})");
+    }
+    temen_onramp_timeline_close();
     temen_onramp_close();
 }
 

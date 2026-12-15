@@ -1,7 +1,7 @@
 //! **Uxn runs in the browser reactor** — the playground's Uxn card (`crates/temen-run/demos/uxn`)
 //! exercised natively over the exact Rust the wasm exports wrap: the committed `web/assets/uxn.temen`
 //! guest opened with the committed demo ROM served as `boot.rom` through the `fs` capability
-//! (`OnrampReactor::open_with_fs`, the `temen_onramp_open_fs` path), then driven one `tick` per frame
+//! (`OnrampSession::open_with_fs`, the `temen_onramp_open_fs` path), then driven one `tick` per frame
 //! with key events pushed through `keyboard`. The pixels themselves are pinned byte-exact to a native
 //! build of the same C by `crates/temen-llvm/tests/uxn_diff.rs`; this proves the *reactor wiring*: the
 //! ROM arrives, the Screen vector runs each frame, the swarm animates, and key events reach the
@@ -11,20 +11,20 @@
 //! Both assets are code-coupled: rebuild them with `ONLY=uxn bash scripts/rebuild-assets.sh` after an
 //! IR/wire change (they decode as `BadOpcode` otherwise) or a change to the demo sources.
 
-use temen_browser::{Frame, OnrampReactor, STATUS_OK};
+use temen_browser::{Frame, OnrampSession, STATUS_OK};
 
 const W: u32 = 256;
 const H: u32 = 192;
 
-fn open() -> OnrampReactor {
+fn open() -> OnrampSession {
     let temen = include_bytes!("../web/assets/uxn.temen");
     let rom = include_bytes!("../web/assets/uxn_demo.rom");
     let m = temen_encode::decode_module(temen).expect("decode uxn.temen");
-    OnrampReactor::open_with_fs(&m, "boot.rom".to_string(), rom.to_vec())
+    OnrampSession::open_with_fs(&m, "boot.rom".to_string(), rom.to_vec())
         .expect("_start reads boot.rom through fs and runs the reset vector")
 }
 
-fn step(r: &mut OnrampReactor) -> Frame {
+fn step(r: &mut OnrampSession) -> Frame {
     let (status, _stdout) = r.frame();
     assert_eq!(status, STATUS_OK, "tick keeps going");
     r.take_frame()
@@ -145,7 +145,7 @@ fn tal_source_assembles_in_the_guest() {
     let temen = include_bytes!("../web/assets/uxn.temen");
     let tal = include_bytes!("../../crates/temen-run/demos/uxn/demo.tal");
     let m = temen_encode::decode_module(temen).expect("decode uxn.temen");
-    let mut from_tal = OnrampReactor::open_with_fs(&m, "boot.tal".to_string(), tal.to_vec())
+    let mut from_tal = OnrampSession::open_with_fs(&m, "boot.tal".to_string(), tal.to_vec())
         .expect("_start assembles boot.tal");
     let mut from_rom = open();
     let (a, b) = (step(&mut from_tal), step(&mut from_rom));
@@ -163,7 +163,7 @@ fn bad_tal_reports_the_error_and_exits() {
     let temen = include_bytes!("../web/assets/uxn.temen");
     let m = temen_encode::decode_module(temen).expect("decode uxn.temen");
     let src = b"|0100 #01 #02 ADD\n,&nope JMP BRK\n".to_vec();
-    let mut r = OnrampReactor::open_with_fs(&m, "boot.tal".to_string(), src)
+    let mut r = OnrampSession::open_with_fs(&m, "boot.tal".to_string(), src)
         .expect("_start survives a bad source (the error is reported by the first tick)");
     let (status, stdout) = r.frame();
     assert_eq!(

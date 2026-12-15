@@ -1144,7 +1144,6 @@ impl PageImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::moment::Moment;
     use temen_mem::{host_page_size, Region, RmwOp};
 
     fn make_mem(initial_log2: u8, reserved_log2: u8, growable: bool) -> Arc<BytecodeMem> {
@@ -1418,14 +1417,14 @@ mod tests {
         mem.write_bytes(alias_off, b"region-before")
             .expect("write alias");
 
-        // Moment::capture_mem must succeed even with a live SharedRegion alias (no Refusal::Region).
-        let m = Moment::capture_mem(&mem, None, Vec::new()).expect("moment with SharedRegion");
+        // PageImage::capture_bytecode_mem must preserve live SharedRegion aliases.
+        let img = PageImage::capture_bytecode_mem(&mem, None);
 
         mem.write_bytes(anon_off, b"anon-MUTATE")
             .expect("mutate anon");
         mem.write_bytes(alias_off, b"region-MUTATE")
             .expect("mutate alias");
-        assert!(m.restore_mem(&mem));
+        assert!(img.restore_bytecode_mem(&mem));
 
         let mut got_anon = [0u8; 11];
         let mut got_alias = [0u8; 13];
