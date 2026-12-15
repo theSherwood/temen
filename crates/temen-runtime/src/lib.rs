@@ -420,6 +420,23 @@ pub trait CapHandler: Send + Sync {
         None
     }
 
+    /// Optional pure-scalar direct function pointer (`(a0, a1) -> i64`, never traps, never parks,
+    /// never mutates guest memory or fuel) for hot synchronous ops (`#3413`, D45).
+    ///
+    /// When returned for a verified host-terminated capability resolution (and no external
+    /// powerbox interposition is active), `CraneliftBridge` caches it inline keyed by
+    /// `(powerbox_epoch, handle, type_id, op)` so subsequent calls bypass both TLS MRU lookup and
+    /// `dyn CapHandler` virtual dispatch.
+    #[inline]
+    fn direct_scalar_fn(
+        &self,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+    ) -> Option<fn(i64, i64) -> i64> {
+        None
+    }
+
     /// Re-check whether a [`CapOutcome::Park`] wait on `key` is still unmet. Invoked under the
     /// `WaitIndex` shard lock before parking so a concurrent wake cannot be lost.
     fn still_waiting(&self, _key: temen_kernel::WaitKey) -> bool {
@@ -892,6 +909,18 @@ pub fn compile_cranelift_with_opts_cached(
     compile_cranelift_with_full_opts(module, mode, demand_paged, true, code_dir, None)
 }
 
+/// Verify and compile `module` to `Engine::Cranelift` with consolidated [`KernelCompileOpts`].
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_with_kernel_opts(
+    module: &Module,
+    opts: temen_jit::kernel_engine::KernelCompileOpts<'_>,
+) -> Result<Engine, BuildError> {
+    verify_module(module).map_err(BuildError::Verify)?;
+    let compiled = temen_jit::kernel_engine::compile_kernel_module_with_opts(module, opts)
+        .map_err(BuildError::Cranelift)?;
+    Ok(Engine::Cranelift(Arc::new(compiled)))
+}
+
 /// Like [`compile_cranelift_with_opts_cached`], accepting an explicit `freezable` toggle (`#3411`)
 /// and an optional `precomputed_digest` (`#3415`) so callers that already hashed `module` skip
 /// re-encoding it on `CodeDir` lookups.
@@ -904,17 +933,18 @@ pub fn compile_cranelift_with_full_opts(
     code_dir: Option<&temen_jit::CodeDir>,
     precomputed_digest: Option<[u8; 32]>,
 ) -> Result<Engine, BuildError> {
-    verify_module(module).map_err(BuildError::Verify)?;
-    let compiled = temen_jit::kernel_engine::compile_kernel_module_cached_with_opts(
+    compile_cranelift_with_kernel_opts(
         module,
-        mode,
-        demand_paged,
-        freezable,
-        code_dir,
-        precomputed_digest,
+        temen_jit::kernel_engine::KernelCompileOpts {
+            bound_mode: mode,
+            demand_paged,
+            freezable,
+            lazy: false,
+            min_reserved_log2: None,
+            code_dir,
+            precomputed_digest,
+        },
     )
-    .map_err(BuildError::Cranelift)?;
-    Ok(Engine::Cranelift(Arc::new(compiled)))
 }
 
 /// Fail-closed predicate determining whether a Cranelift compile of `module` under `cfg` needs
@@ -976,6 +1006,7 @@ enum CodeFlavor {
         mode: u8,
         demand_paged: bool,
         freezable: bool,
+        min_reserved_log2: Option<u8>,
     },
 }
 
@@ -1172,21 +1203,38 @@ impl CodeCache {
         demand_paged: bool,
         freezable: bool,
     ) -> Result<Engine, BuildError> {
+        self.get_or_compile_cranelift_opts(module, mode, demand_paged, freezable, None)
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn get_or_compile_cranelift_opts(
+        &self,
+        module: &Module,
+        mode: temen_jit::kernel_engine::BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+        min_reserved_log2: Option<u8>,
+    ) -> Result<Engine, BuildError> {
         self.get_or_compile(
             module,
             CodeFlavor::Cranelift {
                 mode: bound_mode_tag(mode),
                 demand_paged,
                 freezable,
+                min_reserved_log2,
             },
             |digest| {
-                compile_cranelift_with_full_opts(
+                compile_cranelift_with_kernel_opts(
                     module,
-                    mode,
-                    demand_paged,
-                    freezable,
-                    self.disk_dir.as_ref(),
-                    Some(digest),
+                    temen_jit::kernel_engine::KernelCompileOpts {
+                        bound_mode: mode,
+                        demand_paged,
+                        freezable,
+                        lazy: false,
+                        min_reserved_log2,
+                        code_dir: self.disk_dir.as_ref(),
+                        precomputed_digest: Some(digest),
+                    },
                 )
             },
         )
@@ -1285,6 +1333,25 @@ pub fn run_module(
     Ok(run(engine, entry_func, args, cfg))
 }
 
+/// Best-effort minimum reservation (`log2`) for `run_cranelift` (`#3412`): honors an explicit
+/// `cfg.reserved_size_log2`, or upgrades `ExtendI32U` (wasm32-style) modules to an 8 GiB virtual
+/// reservation (`GUARDED_U32_RESERVED_LOG2`) when the host has `>= 4 TiB` of VA headroom (`va_pool`),
+/// silently falling back to `None` on VA-constrained targets (e.g. 39-bit ARM64).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn preferred_min_reserved_log2(module: &Module, cfg: &RunConfig) -> Option<u8> {
+    let mem = module.memory.as_ref()?;
+    if let Some(res) = cfg.reserved_size_log2 {
+        return (res > mem.size_log2).then_some(res);
+    }
+    if cfg.memory_size_log2.is_none()
+        && temen_mem::va_pool::limit() >= (1u64 << 42)
+        && temen_jit::kernel_engine::module_uses_u32_mem_addrs(module)
+    {
+        return Some(temen_jit::kernel_engine::GUARDED_U32_RESERVED_LOG2);
+    }
+    None
+}
+
 /// Verify, compile to `Engine::Cranelift`, and run `entry_func(args)` with `cfg`.
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn run_cranelift(
@@ -1294,20 +1361,26 @@ pub fn run_cranelift(
     cfg: RunConfig,
 ) -> Result<RunOutput, BuildError> {
     let freezable = module_needs_freeze_stubs(module, &cfg);
+    let min_reserved_log2 = preferred_min_reserved_log2(module, &cfg);
     let engine = match cfg.code_cache.as_ref() {
-        Some(cache) => cache.get_or_compile_cranelift_with_freezable(
+        Some(cache) => cache.get_or_compile_cranelift_opts(
             module,
             temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
             false,
             freezable,
+            min_reserved_log2,
         )?,
-        None => compile_cranelift_with_full_opts(
+        None => compile_cranelift_with_kernel_opts(
             module,
-            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
-            false,
-            freezable,
-            None,
-            None,
+            temen_jit::kernel_engine::KernelCompileOpts {
+                bound_mode: temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+                demand_paged: false,
+                freezable,
+                lazy: false,
+                min_reserved_log2,
+                code_dir: None,
+                precomputed_digest: None,
+            },
         )?,
     };
     Ok(run(engine, entry_func, args, cfg))
@@ -1393,5 +1466,151 @@ mod freezable_gate_tests {
                 args: Box::new([]),
             })));
         assert!(module_needs_freeze_stubs(&with_host_cap, &non_durable));
+    }
+
+    #[cfg(feature = "cranelift")]
+    #[test]
+    fn direct_scalar_fn_bypasses_virtual_dispatch_and_handles_misses() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+        fn direct_add(a: i64, b: i64) -> i64 {
+            DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            a + b + 100
+        }
+
+        struct DirectTestCap {
+            op0_fast_hits: AtomicU64,
+            op1_fast_hits: AtomicU64,
+            slow_hits: AtomicU64,
+        }
+
+        impl CapHandler for DirectTestCap {
+            fn call(
+                &self,
+                _domain: DomainId,
+                _ctx: ContextId,
+                _handle: i32,
+                _type_id: u32,
+                op: u32,
+                args: &[i64],
+                _mem: Option<&dyn GuestMem>,
+            ) -> CapOutcome {
+                self.slow_hits.fetch_add(1, Ordering::Relaxed);
+                let a = args.first().copied().unwrap_or(0);
+                let b = args.get(1).copied().unwrap_or(0);
+                if op == 0 {
+                    CapOutcome::Ready(vec![a + b + 100])
+                } else {
+                    CapOutcome::Ready(vec![a - b])
+                }
+            }
+
+            fn supports_call_fast(&self) -> bool {
+                true
+            }
+
+            fn call_fast(
+                &self,
+                _handle: i32,
+                _type_id: u32,
+                op: u32,
+                a0: i64,
+                a1: i64,
+            ) -> Option<i64> {
+                if op == 0 {
+                    self.op0_fast_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(a0 + a1 + 100)
+                } else {
+                    self.op1_fast_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(a0 - a1)
+                }
+            }
+
+            fn direct_scalar_fn(
+                &self,
+                _handle: i32,
+                type_id: u32,
+                op: u32,
+            ) -> Option<fn(i64, i64) -> i64> {
+                if type_id == 500 && op == 0 {
+                    Some(direct_add)
+                } else {
+                    None
+                }
+            }
+        }
+
+        // Loop 10 times calling op 0 (hits direct_scalar_fn), then call op 1 once (must miss
+        // fast_mru and dispatch through op 1 cleanly).
+        let src = "\
+func (i32) -> (i64) {
+block 0 (vh: i32) {
+  vz = i64.const 0
+  br 1 (vh, vz, vz)
+}
+block 1 (vh1: i32, vi: i64, vacc: i64) {
+  vn = i64.const 10
+  vdone = i64.ge_s vi vn
+  br_if vdone 3 (vh1, vacc) 2 (vh1, vi, vacc)
+}
+block 2 (vh2: i32, vi2: i64, vacc2: i64) {
+  vc = i64.const 1
+  vr = call.cap 500 0 (i64, i64) -> (i64) vh2 (vi2, vc)
+  vnacc = i64.add vacc2 vr
+  vni = i64.add vi2 vc
+  br 1 (vh2, vni, vnacc)
+}
+block 3 (vh3: i32, vsum: i64) {
+  vk = i64.const 5
+  vsub = call.cap 500 1 (i64, i64) -> (i64) vh3 (vsum, vk)
+  return vsub
+}
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let cap = Arc::new(DirectTestCap {
+            op0_fast_hits: AtomicU64::new(0),
+            op1_fast_hits: AtomicU64::new(0),
+            slow_hits: AtomicU64::new(0),
+        });
+        DIRECT_HITS.store(0, Ordering::Relaxed);
+
+        let eng = compile_cranelift(&m).expect("compile");
+        let cfg = RunConfig {
+            caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
+            initial_grants: vec![InitialGrant {
+                name: "direct".into(),
+                kind: GrantKind::Host {
+                    type_id: 500,
+                    inner_handle: 1,
+                },
+            }],
+            durable_run: Some(false),
+            ..RunConfig::default()
+        };
+        let handle = temen_ir::handles::pack(0, 1);
+        let out = run(eng, 0, &[i64::from(handle)], cfg);
+        // sum_{i=0..10} (i + 1 + 100) - 5 = (45 + 10 + 1000) - 5 = 1050.
+        assert_eq!(out.exit, ContextExit::Returned(vec![1050]));
+        assert!(
+            DIRECT_HITS.load(Ordering::Relaxed) >= 8,
+            "expected direct_scalar_fn hits >= 8, got {}",
+            DIRECT_HITS.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            cap.op0_fast_hits.load(Ordering::Relaxed),
+            0,
+            "direct_scalar_fn must bypass virtual call_fast on op 0"
+        );
+        assert!(
+            cap.slow_hits.load(Ordering::Relaxed) >= 1,
+            "initial call populates MRU"
+        );
+        assert!(
+            cap.op1_fast_hits.load(Ordering::Relaxed) <= 1,
+            "op 1 called at most once"
+        );
     }
 }

@@ -942,12 +942,22 @@ pub(crate) fn region_granularity() -> usize {
     }
 }
 
-/// The inaccessible guard a window reserves past `round_up(reserved, page)`: one page. An access
-/// that reaches up to this far past the reservation still faults, which the JIT leans on to let
+/// The inaccessible guard a window reserves past `round_up(reserved, page)`: at least 64 KiB on
+/// 64-bit targets (`#3412`, matching Windows 64 KiB allocation granularity and giving D74
+/// `CheckedBases` and `post_offset` 16× wider guard reach at zero RSS cost). An access that
+/// reaches up to this far past the reservation still faults, which the JIT leans on to let
 /// accesses near a checked base skip their own check (`trusted_reach ≤ guard_size`, DESIGN.md
-/// D61/D67): it reads its reach from here, so the guard cannot shrink under it.
+/// D61/D67): both lowering and `validate::x86` read their reach from here, so the guard cannot
+/// shrink under them.
 pub(crate) fn trailing_guard() -> usize {
-    page_size()
+    #[cfg(target_pointer_width = "64")]
+    {
+        page_size().max(64 << 10)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        page_size()
+    }
 }
 
 /// Windows-only: make `[base, base+len)` committed read/write across this window's **placeholder**

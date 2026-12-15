@@ -121,6 +121,12 @@ impl CapHandler for CapRouter {
             .call_fast(handle, type_id, op, a0, a1)
     }
 
+    #[inline]
+    fn direct_scalar_fn(&self, handle: i32, type_id: u32, op: u32) -> Option<fn(i64, i64) -> i64> {
+        self.resolve(type_id, handle)?
+            .direct_scalar_fn(handle, type_id, op)
+    }
+
     fn still_waiting(&self, key: WaitKey) -> bool {
         // Any registered handler that tracks `key` keeps it pending; if none explicitly claim
         // completion, check handlers conservatively.

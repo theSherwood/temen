@@ -284,6 +284,28 @@ pub(crate) struct CraneliftBridge {
     pb_id: u64,
     domain_id: temen_kernel::DomainId,
     caps_has_fast: bool,
+    /// Inline lock-free 1-entry hot-cap cache (`#3413`, D45): keyed by `(powerbox_epoch,
+    /// handle_counts, tid_op)` so repeated hot scalar host calls skip both TLS MRU lookup and
+    /// (when `CapHandler::direct_scalar_fn` returns `Some`) `dyn CapHandler` virtual dispatch.
+    fast_mru: std::sync::OnceLock<FastMruEntry>,
+}
+
+#[derive(Clone, Copy)]
+enum FastMruTarget {
+    Direct(fn(i64, i64) -> i64),
+    Resolved {
+        inner_handle: i32,
+        host_tid: u32,
+        eff_op: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct FastMruEntry {
+    epoch: u64,
+    handle_counts: u64,
+    tid_op: u64,
+    target: FastMruTarget,
 }
 
 struct DeferredHandoffFlushGuard<'a>(&'a temen_kernel::WaitIndex);
@@ -328,6 +350,7 @@ impl CraneliftBridge {
             pb_id,
             domain_id,
             caps_has_fast,
+            fast_mru: std::sync::OnceLock::new(),
         }
     }
 
@@ -1661,6 +1684,30 @@ impl KernelBridge for CraneliftBridge {
         use temen_jit::kernel_engine::{
             unpack_cap_handle_counts, unpack_cap_tid_op, FastCapOutcome,
         };
+        if let Some(mru) = self.fast_mru.get() {
+            if ((mru.handle_counts ^ handle_counts)
+                | (mru.tid_op ^ tid_op)
+                | (mru.epoch ^ self.world.powerbox.epoch()))
+                == 0
+            {
+                match mru.target {
+                    FastMruTarget::Direct(f) => return FastCapOutcome::Ready(f(a0, a1)),
+                    FastMruTarget::Resolved {
+                        inner_handle,
+                        host_tid,
+                        eff_op,
+                    } => {
+                        if let Some(v) =
+                            self.world
+                                .caps
+                                .call_fast(inner_handle, host_tid, eff_op, a0, a1)
+                        {
+                            return FastCapOutcome::Ready(v);
+                        }
+                    }
+                }
+            }
+        }
         let (handle, nargs, _nresults) = unpack_cap_handle_counts(handle_counts);
         if !self.caps_has_fast || nargs > 2 {
             return self.cap_call_fast_miss(handle_counts, tid_op, a0, a1, a2);
@@ -1670,11 +1717,34 @@ impl KernelBridge for CraneliftBridge {
         if let Some((inner_handle, host_tid, eff_op)) =
             crate::powerbox::resolve_host_cap_mru_only(self.pb_id, cur_epoch, handle, type_id, op)
         {
+            if let Some(f) = self
+                .world
+                .caps
+                .direct_scalar_fn(inner_handle, host_tid, eff_op)
+            {
+                let _ = self.fast_mru.set(FastMruEntry {
+                    epoch: cur_epoch,
+                    handle_counts,
+                    tid_op,
+                    target: FastMruTarget::Direct(f),
+                });
+                return FastCapOutcome::Ready(f(a0, a1));
+            }
             if let Some(v) = self
                 .world
                 .caps
                 .call_fast(inner_handle, host_tid, eff_op, a0, a1)
             {
+                let _ = self.fast_mru.set(FastMruEntry {
+                    epoch: cur_epoch,
+                    handle_counts,
+                    tid_op,
+                    target: FastMruTarget::Resolved {
+                        inner_handle,
+                        host_tid,
+                        eff_op,
+                    },
+                });
                 return FastCapOutcome::Ready(v);
             }
         }

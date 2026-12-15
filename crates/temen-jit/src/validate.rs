@@ -9880,10 +9880,11 @@ pub(crate) mod x86 {
         #[test]
         fn policy_reproves_elided_access_against_reservation() {
             let bytes = [
-                0x48, 0x8b, 0x87, 0x40, 0x9c, 0x00, 0x00, // mov rax, [rdi + 0x9C40 (=40000)]
+                0x48, 0x8b, 0x87, 0x00, 0x00, 0x02,
+                0x00, // mov rax, [rdi + 0x20000 (=128 KiB)]
                 0xc3, // ret
             ];
-            // A large reservation easily holds offset 40000 → no finding.
+            // A large reservation easily holds offset 128 KiB → no finding.
             let big = Some(WindowLayout {
                 mask: (1u64 << 37) - 1,
                 guard_offset: 1u64 << 37,

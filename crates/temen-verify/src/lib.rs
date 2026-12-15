@@ -699,6 +699,28 @@ pub fn block_value_types(
     type_insts(b, b.params.clone(), funcs, type_section, has_memory)
 }
 
+/// Number of SSA result values produced by `inst` in `m`, derived from the single [`type_inst`]
+/// dispatch (`check = false`, zero allocation).
+pub fn inst_result_count(inst: &Inst, m: &Module) -> usize {
+    match type_inst(
+        0,
+        0,
+        inst,
+        &[],
+        m.memory.is_some(),
+        &m.funcs,
+        &m.imports,
+        &m.types,
+        m.impl_exports.len(),
+        false,
+    ) {
+        Ok(InstResults::None) | Err(_) => 0,
+        Ok(InstResults::One(_)) => 1,
+        Ok(InstResults::Two(_, _)) => 2,
+        Ok(InstResults::Row(row)) => row.len(),
+    }
+}
+
 /// Extend a block's types (`types`: its params' and captures') with its instructions' results.
 fn type_insts(
     b: &Block,

@@ -1646,6 +1646,19 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
                 None
             }
         }
+
+        #[inline]
+        fn direct_scalar_fn(
+            &self,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+        ) -> Option<fn(i64, i64) -> i64> {
+            fn inc(a0: i64, _a1: i64) -> i64 {
+                a0.wrapping_add(1)
+            }
+            (op == 0).then_some(inc)
+        }
     }
     let handle = dispatch_host_handle();
     assert_eq!(lead, [handle as i64], "a fresh host's first grant");

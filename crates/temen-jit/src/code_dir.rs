@@ -416,12 +416,16 @@ pub(crate) fn kernel_key(
     bound_mode: u8,
     demand_paged: bool,
     page_size: u64,
+    trailing_guard: u64,
+    min_reserved: u64,
 ) -> [u8; 32] {
     let mut k = b"temen-jit kernel\0".to_vec();
     k.extend(digest);
     k.push(bound_mode);
     k.push(u8::from(demand_paged));
     k.extend(page_size.to_le_bytes());
+    k.extend(trailing_guard.to_le_bytes());
+    k.extend(min_reserved.to_le_bytes());
     temen_encode::digest256(&k)
 }
 
@@ -739,7 +743,14 @@ mod tests {
         .expect("parse");
         let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
         // `compile_kernel_module_cached` compiles with `freezable = true` (`mode_tag = 0 | 2`).
-        let key = kernel_key(&digest, 2, false, crate::mem::page_size() as u64);
+        let key = kernel_key(
+            &digest,
+            2,
+            false,
+            crate::mem::page_size() as u64,
+            crate::mem::trailing_guard() as u64,
+            0,
+        );
 
         let compile =
             || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, Some(&dir));
