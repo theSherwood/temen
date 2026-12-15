@@ -2181,6 +2181,7 @@ pub(crate) mod x86 {
         // `slow -> done`, which Cranelift places after `done` in byte order). Every cycle contains
         // at least one DFS back-edge, and `verify` independently checks the resulting fixpoint.
         let mut is_header = vec![false; nb];
+        let mut postorder = Vec::with_capacity(nb);
         if nb > 0 {
             let mut color = vec![0u8; nb]; // 0 = unvisited, 1 = on stack, 2 = done
             let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
@@ -2200,21 +2201,29 @@ pub(crate) mod x86 {
                     }
                 } else {
                     color[u] = 2;
+                    postorder.push(u);
                     stack.pop();
                 }
             }
         }
+        // Reverse postorder (RPO) visits every acyclic predecessor before its rejoin, even when
+        // Cranelift places cold slow-path blocks (`emit_safepoint`, `emit_kernel_page_check`) at
+        // the end of a large function (#3399).
+        let mut rpo = vec![usize::MAX; nb];
+        for (idx, &u) in postorder.iter().rev().enumerate() {
+            rpo[u] = idx;
+        }
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
         let mut in_work = vec![false; nb];
-        let mut work: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        let mut work: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>> =
             std::collections::BinaryHeap::new();
         if nb > 0 {
             in_work[0] = true;
-            work.push(std::cmp::Reverse(0));
+            work.push(std::cmp::Reverse((rpo[0], 0)));
         }
-        let mut budget = nb.saturating_mul(16).saturating_add(64);
-        while let Some(std::cmp::Reverse(i)) = work.pop() {
+        let mut budget = nb.saturating_mul(64).saturating_add(64);
+        while let Some(std::cmp::Reverse((_, i))) = work.pop() {
             in_work[i] = false;
             let mut cur = (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi));
             for &p in &preds[i] {
@@ -2251,7 +2260,7 @@ pub(crate) mod x86 {
                     for &succ in &cfg.succs[i] {
                         if !in_work[succ] {
                             in_work[succ] = true;
-                            work.push(std::cmp::Reverse(succ));
+                            work.push(std::cmp::Reverse((rpo[succ], succ)));
                         }
                     }
                 }
@@ -11347,6 +11356,47 @@ pub(crate) mod x86 {
             assert!(
                 elapsed.as_secs() < 5,
                 "validate::x86 took {elapsed:?} for {N} blocks + relocs (expected << 5s)"
+            );
+        }
+
+        /// `#3399`: cold slow-path blocks placed at high byte offsets that rejoin earlier hot
+        /// blocks must converge cleanly via reverse-postorder traversal instead of exhausting the
+        /// worklist budget on repeated byte-order re-propagations.
+        #[test]
+        fn propose_converges_with_high_offset_cold_rejoins_3399() {
+            // Build N hot blocks (`mov rax, rdi; test r8d, r8d; je cold_i; <next>`) followed by
+            // `ret`, followed by N cold blocks (`xor eax, eax; jmp hot_{i+1}`) at the end of the
+            // function. Every cold block lowers `rax` from MemBase to Unknown at its rejoin, so a
+            // byte-order worklist re-propagates the suffix O(N^2) times and runs out of budget,
+            // whereas RPO converges in a single pass.
+            const N: usize = 80;
+            const HOT_SZ: usize = 12; // 3 (mov rax,rdi) + 3 (test r8d,r8d) + 6 (je rel32)
+            const RET_AT: usize = N * HOT_SZ;
+            const COLD_BASE: usize = RET_AT + 1;
+            const COLD_SZ: usize = 7; // 2 (xor eax,eax) + 5 (jmp rel32)
+            let mut bytes = Vec::with_capacity(COLD_BASE + N * COLD_SZ);
+            for i in 0..N {
+                let next_ip = (i + 1) * HOT_SZ;
+                let cold_at = COLD_BASE + i * COLD_SZ;
+                let rel = (cold_at as isize - next_ip as isize) as i32;
+                bytes.extend_from_slice(&[0x48, 0x89, 0xf8]); // mov rax, rdi
+                bytes.extend_from_slice(&[0x45, 0x85, 0xc0]); // test r8d, r8d
+                bytes.extend_from_slice(&[0x0f, 0x84]); // je rel32
+                bytes.extend_from_slice(&rel.to_le_bytes());
+            }
+            bytes.push(0xc3); // ret
+            for i in 0..N {
+                let rejoin_at = if i + 1 < N { (i + 1) * HOT_SZ } else { RET_AT };
+                let cold_end = COLD_BASE + (i + 1) * COLD_SZ;
+                let rel = (rejoin_at as isize - cold_end as isize) as i32;
+                bytes.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+                bytes.push(0xe9); // jmp rel32
+                bytes.extend_from_slice(&rel.to_le_bytes());
+            }
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "high-offset cold-block rejoins failed validation: {f:?}"
             );
         }
     }
