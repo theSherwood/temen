@@ -198,6 +198,104 @@ pub enum VerifyError {
     ExportHandleOutOfRange { func: u32, block: u32, export: u32 },
 }
 
+/// Error returned by zero-AST streaming wire verification ([`verify_encoded_module`] /
+/// [`verify_scanned_module`], `#3416`): either wire decoding or structural/type verification failed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EncodedVerifyError {
+    Decode(temen_encode::DecodeError),
+    Verify(VerifyError),
+}
+
+impl From<temen_encode::DecodeError> for EncodedVerifyError {
+    fn from(e: temen_encode::DecodeError) -> Self {
+        Self::Decode(e)
+    }
+}
+
+impl From<VerifyError> for EncodedVerifyError {
+    fn from(e: VerifyError) -> Self {
+        Self::Verify(e)
+    }
+}
+
+/// Uniform view over either decoded `&[Func]` or scanned `&[temen_ir::FuncType]` so `type_inst`,
+/// `check_terminator`, and module metadata checks share one single implementation (Invariant 15).
+trait FuncSigTable {
+    fn len(&self) -> usize;
+    fn sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])>;
+}
+
+impl FuncSigTable for [Func] {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])> {
+        let f = self.get(idx)?;
+        Some((&f.params, &f.results))
+    }
+}
+
+impl FuncSigTable for [temen_ir::FuncType] {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])> {
+        let f = self.get(idx)?;
+        Some((&f.params, &f.results))
+    }
+}
+
+/// Scan and eagerly verify a wire-encoded runnable module directly off `&[u8]` in parallel without
+/// materializing `Vec<Func>` / `Vec<Block>` / `Vec<Inst>` ASTs (`#3416`).
+///
+/// Enforces the exact same fail-closed acceptance predicate as `temen_encode::decode_module`
+/// followed by [`verify_module`], returning the verified [`temen_encode::ScannedModule`] so callers
+/// (e.g. lazy JITs) can decode individual function bodies on demand.
+pub fn verify_encoded_module(
+    bytes: &[u8],
+) -> Result<temen_encode::ScannedModule<'_>, EncodedVerifyError> {
+    let scanned = temen_encode::scan_module(bytes)?;
+    verify_scanned_module(&scanned)?;
+    Ok(scanned)
+}
+
+/// Eagerly verify an already-scanned [`temen_encode::ScannedModule`] in parallel across v17 body
+/// slices with zero AST materialization (`#3416`).
+pub fn verify_scanned_module(
+    m: &temen_encode::ScannedModule<'_>,
+) -> Result<(), EncodedVerifyError> {
+    let threads = temen_ir::par::threads(m.body_bytes() >= 1 << 16);
+    verify_scanned_module_on(m, threads)
+}
+
+/// Like [`verify_scanned_module`], bounding body verification to `threads` threads.
+pub fn verify_scanned_module_on(
+    m: &temen_encode::ScannedModule<'_>,
+    threads: usize,
+) -> Result<(), EncodedVerifyError> {
+    verify_pre_body_meta(
+        m.memory.as_ref(),
+        &m.data,
+        &m.data_funcref_slots,
+        &m.data_ptrs,
+        &m.data_funcrefs,
+        &m.tls,
+        &m.data_exports,
+        &m.imports,
+        &m.types,
+        m.func_sigs.len(),
+        m.object,
+    )?;
+    verify_scanned_funcs(m, threads)?;
+    verify_post_body_meta(
+        &m.exports,
+        &m.impl_exports,
+        &m.types,
+        m.func_sigs.as_slice(),
+    )?;
+    Ok(())
+}
+
 /// Verify an entire module. `Ok(())` is the only "accept".
 pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
     verify_module_on(m, threads_for(m))
@@ -221,9 +319,40 @@ pub fn verify_module_on(m: &Module, threads: usize) -> Result<(), VerifyError> {
 }
 
 fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(), VerifyError> {
+    verify_pre_body_meta(
+        m.memory.as_ref(),
+        &m.data,
+        &m.data_funcref_slots,
+        &m.data_ptrs,
+        &m.data_funcrefs,
+        &m.tls,
+        &m.data_exports,
+        &m.imports,
+        &m.types,
+        m.funcs.len(),
+        object_unit,
+    )?;
+    verify_funcs(m, threads)?;
+    verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m.funcs.as_slice())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_pre_body_meta(
+    memory: Option<&temen_ir::Memory>,
+    data: &[temen_ir::Data],
+    slots: &[u64],
+    data_ptrs: &[temen_ir::DataPtr],
+    data_funcrefs: &[temen_ir::DataFuncref],
+    tls: &[temen_ir::Data],
+    data_exports: &[temen_ir::DataExport],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+    n_funcs: usize,
+    object_unit: bool,
+) -> Result<(), VerifyError> {
     // A declared window must have a representable size (`1 << size_log2`, with the
     // mask `size - 1` well-defined). `size_log2 == 63` is the largest window.
-    if let Some(mem) = &m.memory {
+    if let Some(mem) = memory {
         if mem.size_log2 >= 64 {
             return Err(VerifyError::MemorySizeTooLarge {
                 size_log2: mem.size_log2,
@@ -233,9 +362,9 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
     // Data segments must fit within the declared window `[0, size)` (§3a / D40). The runtime
     // copies them in (and protects `readonly` ones) at instantiation, so an out-of-window or
     // memory-less segment is rejected here, fail-closed.
-    for (i, d) in m.data.iter().enumerate() {
+    for (i, d) in data.iter().enumerate() {
         let seg = i as u32;
-        let Some(mem) = &m.memory else {
+        let Some(mem) = memory else {
             return Err(VerifyError::DataWithoutMemory { seg });
         };
         // Reject if `offset + len` overflows (`None`) or exceeds the window. Written as an explicit
@@ -255,34 +384,36 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
         // image and clears the list. A survivor means the module was never linked; its placeholder
         // bytes would be read unpatched, so it is fail-closed here (a data pointer has no execution
         // site to trap at, unlike the `data.sym`/`data.self` instruction forms).
-        if let Some(p) = m.data_ptrs.first() {
+        if let Some(p) = data_ptrs.first() {
             return Err(VerifyError::UnlinkedDataPtr { at: p.at });
         }
         // Likewise a runnable module carries no `data.funcref` relocations — `link` resolves each
         // into a baked function index and clears the list. A survivor was never linked; its
         // placeholder bytes would be loaded and dispatched unpatched.
-        if let Some(r) = m.data_funcrefs.first() {
+        if let Some(r) = data_funcrefs.first() {
             return Err(VerifyError::UnlinkedDataFuncref { at: r.at });
         }
     }
     // #1830 — what `link` recorded of those it baked: the slots ascend, each clear of the one
     // before, and each is four bytes the data image lays down that name a function of this module.
-    let slots = &m.data_funcref_slots;
     if let Some(i) = (1..slots.len()).find(|&i| slots[i] < slots[i - 1].saturating_add(4)) {
         return Err(VerifyError::DataFuncrefSlot { slot: i as u32 });
     }
-    for (i, f) in temen_ir::data_funcref_targets(m).into_iter().enumerate() {
-        if !matches!(f, Some(f) if (f as usize) < m.funcs.len()) {
+    for (i, f) in temen_ir::data_funcref_targets_in(data, slots)
+        .into_iter()
+        .enumerate()
+    {
+        if !matches!(f, Some(f) if (f as usize) < n_funcs) {
             return Err(VerifyError::DataFuncrefSlot { slot: i as u32 });
         }
     }
     if !object_unit {
         // Likewise a thread-local template (#1715): `link` places it in the window as plain data,
         // and a runnable module carries no thread-local export.
-        if !m.tls.is_empty() {
+        if !tls.is_empty() {
             return Err(VerifyError::UnlinkedTls);
         }
-        if let Some(i) = m.data_exports.iter().position(|e| e.tls) {
+        if let Some(i) = data_exports.iter().position(|e| e.tls) {
             return Err(VerifyError::UnlinkedTlsExport { export: i });
         }
     }
@@ -293,28 +424,37 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
     //   - §3.5 shape: every import must reference a well-formed type-section entry of its declared
     //     kind — a `func` import a `Func` entry, an `interface` import an `Interface` entry whose
     //     elements all resolve to `Func` entries. Fail-closed before any binding act.
-    for (ii, imp) in m.imports.iter().enumerate() {
-        if m.imports[..ii].iter().any(|o| o.name == imp.name) {
+    for (ii, imp) in imports.iter().enumerate() {
+        if imports[..ii].iter().any(|o| o.name == imp.name) {
             return Err(VerifyError::DuplicateImport { import: ii as u32 });
         }
         let shape_ok = match imp.shape {
             temen_ir::ImportShape::Func(t) => {
-                matches!(m.types.get(t as usize), Some(temen_ir::TypeEntry::Func(_)))
+                matches!(types.get(t as usize), Some(temen_ir::TypeEntry::Func(_)))
             }
-            temen_ir::ImportShape::Interface(t) => m.interface_ops(t).is_some(),
+            temen_ir::ImportShape::Interface(t) => iface_well_formed(types, t),
         };
         if !shape_ok {
             return Err(VerifyError::ImportShapeInvalid { import: ii as u32 });
         }
     }
-    verify_funcs(m, threads)?;
+    Ok(())
+}
+
+fn verify_post_body_meta<F: FuncSigTable + ?Sized>(
+    exports: &[temen_ir::Export],
+    impl_exports: &[temen_ir::ImplExport],
+    types: &[temen_ir::TypeEntry],
+    funcs: &F,
+) -> Result<(), VerifyError> {
+    let n_funcs = funcs.len();
     // Named exports must point at a real function and be uniquely addressable (backends ignore the
     // table, but the host resolves `call("name")` through it, so a dangling/ambiguous name is
     // fail-closed here). The names seen so far are a set, so the check is linear in the exports
     // rather than quadratic (#2586); a repeated name fails at its second occurrence, as before.
     let mut export_names = BTreeSet::new();
-    for (ei, e) in m.exports.iter().enumerate() {
-        if e.func as usize >= m.funcs.len() {
+    for (ei, e) in exports.iter().enumerate() {
+        if e.func as usize >= n_funcs {
             return Err(VerifyError::ExportFuncOutOfRange {
                 export: ei as u32,
                 func: e.func,
@@ -329,12 +469,12 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
     // unspecifiable), the op list must be non-empty, and names must be unique across *both*
     // export namespaces (the host wires offers by name).
     let mut impl_names = BTreeSet::new();
-    for (ei, e) in m.impl_exports.iter().enumerate() {
+    for (ei, e) in impl_exports.iter().enumerate() {
         if e.ops.is_empty() {
             return Err(VerifyError::ImplExportEmpty { export: ei as u32 });
         }
         for (oi, &f) in e.ops.iter().enumerate() {
-            if f as usize >= m.funcs.len() {
+            if f as usize >= n_funcs {
                 return Err(VerifyError::ImplExportFuncOutOfRange {
                     export: ei as u32,
                     op: oi as u32,
@@ -346,7 +486,7 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
         // count, and op `i`'s function type equal to the interface's op-`i` signature
         // (resolved through the type section's one index space). Makes "implemented the
         // wrong interface" a verify error, not a wiring surprise.
-        let Some(iface) = m.interface_ops(e.interface) else {
+        let Some(iface) = resolve_interface_ops(types, e.interface) else {
             return Err(VerifyError::ImplExportIfaceOutOfRange {
                 export: ei as u32,
                 iface: e.interface,
@@ -359,8 +499,14 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
             });
         }
         for (oi, (&f, want)) in e.ops.iter().zip(&iface).enumerate() {
-            let ft = &m.funcs[f as usize];
-            if ft.params != want.params || ft.results != want.results {
+            let Some((f_params, f_results)) = funcs.sig(f as usize) else {
+                return Err(VerifyError::ImplExportFuncOutOfRange {
+                    export: ei as u32,
+                    op: oi as u32,
+                    func: f,
+                });
+            };
+            if f_params != want.params.as_slice() || f_results != want.results.as_slice() {
                 return Err(VerifyError::ImplExportIfaceMismatch {
                     export: ei as u32,
                     op: oi as u32,
@@ -372,6 +518,26 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Resolve an interface type entry to its op signatures, returning `None` if malformed.
+fn resolve_interface_ops(
+    types: &[temen_ir::TypeEntry],
+    t: u32,
+) -> Option<Vec<&temen_ir::FuncType>> {
+    match types.get(t as usize)? {
+        temen_ir::TypeEntry::Interface(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                match types.get(elem.ty as usize)? {
+                    temen_ir::TypeEntry::Func(ft) => out.push(ft),
+                    temen_ir::TypeEntry::Interface(_) => return None,
+                }
+            }
+            Some(out)
+        }
+        temen_ir::TypeEntry::Func(_) => None,
+    }
 }
 
 /// Whether `m`'s capability egress is **manifest-complete** (IMPORTS.md §2.2): the module contains
@@ -492,6 +658,242 @@ fn verify_funcs(m: &Module, threads: usize) -> Result<(), VerifyError> {
     temen_ir::par::try_each(m.funcs.len(), threads, scratch, check).map(drop)
 }
 
+/// Reusable per-worker buffers for zero-AST streaming function verification (`#3416`).
+struct StreamScratch<'a> {
+    stream: temen_encode::FuncStream<'a>,
+    tree: Tree,
+    types: Vec<ValType>,
+    start: Vec<usize>,
+    end: Vec<usize>,
+    block_parents: Vec<u32>,
+    block_param_tys: Vec<ValType>,
+    block_param_spans: Vec<(usize, usize)>,
+    cur_params: Vec<ValType>,
+    cur_captures: Vec<(BlockIdx, ValIdx)>,
+    deferred_captures: Vec<(u32, u32)>,
+    deferred_edges: Vec<(u32, BlockIdx, usize, usize)>,
+    deferred_edge_tys: Vec<ValType>,
+}
+
+impl Default for StreamScratch<'_> {
+    fn default() -> Self {
+        Self {
+            stream: temen_encode::FuncStream::new(),
+            tree: Tree::default(),
+            types: Vec::new(),
+            start: Vec::new(),
+            end: Vec::new(),
+            block_parents: Vec::new(),
+            block_param_tys: Vec::new(),
+            block_param_spans: Vec::new(),
+            cur_params: Vec::new(),
+            cur_captures: Vec::new(),
+            deferred_captures: Vec::new(),
+            deferred_edges: Vec::new(),
+            deferred_edge_tys: Vec::new(),
+        }
+    }
+}
+
+/// Stream-verify every v17 function body slice in parallel with zero AST materialization (`#3416`).
+fn verify_scanned_funcs<'a>(
+    m: &temen_encode::ScannedModule<'a>,
+    threads: usize,
+) -> Result<(), EncodedVerifyError> {
+    let has_memory = m.memory.is_some();
+    let check = |scratch: &mut StreamScratch<'a>, fi: usize| {
+        verify_scanned_func(
+            fi as u32,
+            m.bodies[fi],
+            m.body_blocks_off[fi],
+            m.object,
+            &m.func_sigs[fi],
+            m.func_sigs.as_slice(),
+            &m.imports,
+            &m.types,
+            m.impl_exports.len(),
+            has_memory,
+            scratch,
+        )
+    };
+    temen_ir::par::try_each(m.bodies.len(), threads, StreamScratch::<'a>::default, check).map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_scanned_func<'a>(
+    fi: u32,
+    body: &'a [u8],
+    blocks_off: usize,
+    object: bool,
+    f_sig: &temen_ir::FuncType,
+    funcs: &[temen_ir::FuncType],
+    imports: &[temen_ir::Import],
+    type_section: &[temen_ir::TypeEntry],
+    n_impl_exports: usize,
+    has_memory: bool,
+    s: &mut StreamScratch<'a>,
+) -> Result<(), EncodedVerifyError> {
+    let nblocks = s.stream.open(body, blocks_off, object)?;
+    if nblocks == 0 {
+        // Ensure zero trailing bytes even on empty-block malformed bodies.
+        s.stream.finish()?;
+        return Err(VerifyError::EntryParamsMismatch { func: fi }.into());
+    }
+    s.types.clear();
+    s.start.clear();
+    s.end.clear();
+    s.block_parents.clear();
+    s.block_param_tys.clear();
+    s.block_param_spans.clear();
+    s.deferred_captures.clear();
+    s.deferred_edges.clear();
+    s.deferred_edge_tys.clear();
+
+    while let Some((bi, parent, ninsts)) = s
+        .stream
+        .next_block(&mut s.cur_params, &mut s.cur_captures)?
+    {
+        if bi == 0 && s.cur_params.as_slice() != f_sig.params.as_slice() {
+            return Err(VerifyError::EntryParamsMismatch { func: fi }.into());
+        }
+        if parent as usize >= (bi as usize).max(1) {
+            return Err(VerifyError::ParentNotEarlier {
+                func: fi,
+                block: bi,
+                parent,
+            }
+            .into());
+        }
+        s.block_parents.push(parent);
+        let p_lo = s.block_param_tys.len();
+        s.block_param_tys.extend_from_slice(&s.cur_params);
+        s.block_param_spans.push((p_lo, s.block_param_tys.len()));
+
+        let lo = s.types.len();
+        s.start.push(lo);
+        s.types.extend_from_slice(&s.cur_params);
+
+        for &(a, v) in &s.cur_captures {
+            if bi == 0 || a >= bi {
+                return Err(VerifyError::CaptureNotAncestor {
+                    func: fi,
+                    block: bi,
+                    captured: a,
+                }
+                .into());
+            }
+            let ancestor = &s.types[s.start[a as usize]..s.end[a as usize]];
+            let t = ancestor
+                .get(v as usize)
+                .copied()
+                .ok_or(VerifyError::CaptureOutOfRange {
+                    func: fi,
+                    block: bi,
+                    captured: a,
+                    value: v,
+                })?;
+            s.types.push(t);
+            s.deferred_captures.push((bi, a));
+        }
+
+        for _ in 0..ninsts {
+            let inst = s.stream.next_inst()?;
+            type_inst(
+                fi,
+                bi,
+                &inst,
+                &s.types[lo..],
+                has_memory,
+                funcs,
+                imports,
+                type_section,
+                n_impl_exports,
+                true,
+            )?
+            .append_to(&mut s.types);
+        }
+
+        let term = s.stream.read_term()?;
+        let deferred_edges = &mut s.deferred_edges;
+        let deferred_edge_tys = &mut s.deferred_edge_tys;
+        check_terminator(
+            fi,
+            bi,
+            &term,
+            &s.types[lo..],
+            type_section,
+            &f_sig.results,
+            funcs,
+            |cx, target, args| {
+                let e_lo = deferred_edge_tys.len();
+                for &v in args {
+                    deferred_edge_tys.push(cx.type_of(v)?);
+                }
+                deferred_edges.push((cx.bi, target, e_lo, deferred_edge_tys.len()));
+                Ok(())
+            },
+        )?;
+        s.end.push(s.types.len());
+    }
+    s.stream.finish()?;
+
+    // Build the O(1) dominance certificate tree once from `block_parents` and check all captures
+    // and branch edges against it (exact parity with `verify_func`).
+    s.tree.build_from_parents(fi, &s.block_parents)?;
+    for &(bi, captured) in &s.deferred_captures {
+        if !s.tree.is_ancestor(captured, s.block_parents[bi as usize]) {
+            return Err(VerifyError::CaptureNotAncestor {
+                func: fi,
+                block: bi,
+                captured,
+            }
+            .into());
+        }
+    }
+    for &(src_bi, target, e_lo, e_hi) in &s.deferred_edges {
+        let Some(&(p_lo, p_hi)) = s.block_param_spans.get(target as usize) else {
+            return Err(VerifyError::BlockOutOfRange {
+                func: fi,
+                block: src_bi,
+                target,
+            }
+            .into());
+        };
+        if target != 0 && !s.tree.is_ancestor(s.block_parents[target as usize], src_bi) {
+            return Err(VerifyError::ParentNotDominating {
+                func: fi,
+                block: src_bi,
+                target,
+            }
+            .into());
+        }
+        let want = &s.block_param_tys[p_lo..p_hi];
+        let got = &s.deferred_edge_tys[e_lo..e_hi];
+        if got.len() != want.len() {
+            return Err(VerifyError::ArgCountMismatch {
+                func: fi,
+                block: src_bi,
+                target,
+                expected: want.len(),
+                found: got.len(),
+            }
+            .into());
+        }
+        for (&found, &expected) in got.iter().zip(want.iter()) {
+            if found != expected {
+                return Err(VerifyError::TypeMismatch {
+                    func: fi,
+                    block: src_bi,
+                    expected,
+                    found,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What [`verify_func`] keeps from one function of a module to the next, so the functions share one
 /// set of buffers.
 #[derive(Default)]
@@ -586,15 +988,16 @@ fn verify_func(
             );
         }
 
+        let tree = &s.tree;
         check_terminator(
             fi,
             bi,
             &b.term,
             &s.types[lo..],
             type_section,
-            &s.tree,
-            f,
+            &f.results,
             funcs,
+            |cx, target, args| check_edge(cx, target, args, tree, f),
         )?;
     }
     Ok(())
@@ -623,6 +1026,26 @@ impl Tree {
                 });
             }
         }
+        self.number_from(n, |b| f.blocks[b].parent as usize);
+        Ok(())
+    }
+
+    /// Build from a flat `parents` slice (used by zero-AST streaming verification, `#3416`).
+    fn build_from_parents(&mut self, fi: u32, parents: &[u32]) -> Result<(), VerifyError> {
+        for (bi, &parent) in parents.iter().enumerate() {
+            if parent as usize >= bi.max(1) {
+                return Err(VerifyError::ParentNotEarlier {
+                    func: fi,
+                    block: bi as u32,
+                    parent,
+                });
+            }
+        }
+        self.number_from(parents.len(), |b| parents[b] as usize);
+        Ok(())
+    }
+
+    fn number_from(&mut self, n: usize, parent_of: impl Fn(usize) -> usize) {
         let (pre, size) = (&mut self.pre, &mut self.size);
         size.clear();
         size.resize(n, 1);
@@ -632,14 +1055,13 @@ impl Tree {
         // last child first. Walking back, a block's subtree is complete when it is reached, and its
         // parent's size so far is its offset from its parent: one, plus its later siblings' sizes.
         for b in (1..n).rev() {
-            let p = f.blocks[b].parent as usize;
+            let p = parent_of(b);
             pre[b] = size[p];
             size[p] += size[b];
         }
         for b in 1..n {
-            pre[b] += pre[f.blocks[b].parent as usize];
+            pre[b] += pre[parent_of(b)];
         }
-        Ok(())
     }
 
     /// Whether `a` is `b` or an ancestor of `b`.
@@ -708,7 +1130,7 @@ pub fn inst_result_count(inst: &Inst, m: &Module) -> usize {
         inst,
         &[],
         m.memory.is_some(),
-        &m.funcs,
+        m.funcs.as_slice(),
         &m.imports,
         &m.types,
         m.impl_exports.len(),
@@ -806,13 +1228,13 @@ fn row_or_none(ft: Option<&temen_ir::FuncType>) -> InstResults<'_> {
 /// (`Cx::check`). Operands must reference strictly-earlier indices. `Store` and the other no-result
 /// ops return [`InstResults::None`].
 #[allow(clippy::too_many_arguments)]
-fn type_inst<'a>(
+fn type_inst<'a, F: FuncSigTable + ?Sized>(
     fi: u32,
     bi: u32,
     inst: &Inst,
     types: &[ValType],
     has_memory: bool,
-    funcs: &'a [Func],
+    funcs: &'a F,
     imports: &[temen_ir::Import],
     type_section: &'a [temen_ir::TypeEntry],
     n_impl_exports: usize,
@@ -1593,8 +2015,8 @@ fn type_inst<'a>(
         // `call` needs the callee's signature; a dangling funcidx is rejected (and appends nothing
         // in the typing-only walk, where `result_count` also reports 0).
         Inst::Call { func, args } => {
-            let callee = match funcs.get(*func as usize) {
-                Some(c) => c,
+            let (params, results) = match funcs.sig(*func as usize) {
+                Some(s) => s,
                 None => {
                     return if check {
                         Err(VerifyError::CallFuncOutOfRange {
@@ -1607,8 +2029,8 @@ fn type_inst<'a>(
                     };
                 }
             };
-            cx.check_args(args, &callee.params)?;
-            return Ok(InstResults::Row(&callee.results));
+            cx.check_args(args, params)?;
+            return Ok(InstResults::Row(results));
         }
         // `ref.func` materializes a function reference (`i32`); the index must name a function.
         Inst::RefFunc { func } => {
@@ -1677,15 +2099,15 @@ fn type_inst<'a>(
         // `(i64, i64) -> i64`; appends the spawned vCPU handle (`i32`).
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             if check {
-                let callee = funcs
-                    .get(*func as usize)
-                    .ok_or(VerifyError::CallFuncOutOfRange {
-                        func: fi,
-                        block: bi,
-                        callee: *func,
-                    })?;
-                if callee.params != [ValType::I64, ValType::I64] || callee.results != [ValType::I64]
-                {
+                let (params, results) =
+                    funcs
+                        .sig(*func as usize)
+                        .ok_or(VerifyError::CallFuncOutOfRange {
+                            func: fi,
+                            block: bi,
+                            callee: *func,
+                        })?;
+                if params != [ValType::I64, ValType::I64] || results != [ValType::I64] {
                     return Err(VerifyError::ThreadEntrySignature {
                         func: fi,
                         block: bi,
@@ -1713,15 +2135,15 @@ fn type_inst<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_terminator(
+fn check_terminator<F: FuncSigTable + ?Sized>(
     fi: u32,
     bi: u32,
     term: &Terminator,
     types: &[ValType],
     type_section: &[temen_ir::TypeEntry],
-    tree: &Tree,
-    f: &Func,
-    funcs: &[Func],
+    func_results: &[ValType],
+    funcs: &F,
+    mut on_edge: impl FnMut(&Cx, BlockIdx, &[ValIdx]) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
     let cx = Cx {
         fi,
@@ -1731,7 +2153,7 @@ fn check_terminator(
     };
     match term {
         Terminator::Br { target, args } => {
-            check_edge(&cx, *target, args, tree, f)?;
+            on_edge(&cx, *target, args)?;
         }
         Terminator::BrIf {
             cond,
@@ -1741,8 +2163,8 @@ fn check_terminator(
             else_args,
         } => {
             cx.expect(*cond, ValType::I32)?;
-            check_edge(&cx, *then_blk, then_args, tree, f)?;
-            check_edge(&cx, *else_blk, else_args, tree, f)?;
+            on_edge(&cx, *then_blk, then_args)?;
+            on_edge(&cx, *else_blk, else_args)?;
         }
         Terminator::BrTable {
             idx,
@@ -1751,33 +2173,34 @@ fn check_terminator(
         } => {
             cx.expect(*idx, ValType::I32)?;
             for (t, args) in targets {
-                check_edge(&cx, *t, args, tree, f)?;
+                on_edge(&cx, *t, args)?;
             }
             let (t, args) = default;
-            check_edge(&cx, *t, args, tree, f)?;
+            on_edge(&cx, *t, args)?;
         }
         Terminator::Return(vals) => {
-            if vals.len() != f.results.len() {
+            if vals.len() != func_results.len() {
                 return Err(VerifyError::ResultCountMismatch {
                     func: fi,
                     block: bi,
-                    expected: f.results.len(),
+                    expected: func_results.len(),
                     found: vals.len(),
                 });
             }
-            for (v, want) in vals.iter().zip(&f.results) {
+            for (v, want) in vals.iter().zip(func_results) {
                 cx.expect(*v, *want)?;
             }
         }
         Terminator::ReturnCall { func, args } => {
-            let callee = funcs
-                .get(*func as usize)
-                .ok_or(VerifyError::CallFuncOutOfRange {
-                    func: fi,
-                    block: bi,
-                    callee: *func,
-                })?;
-            check_tail_call(&cx, args, &callee.params, &callee.results, &f.results)?;
+            let (callee_params, callee_results) =
+                funcs
+                    .sig(*func as usize)
+                    .ok_or(VerifyError::CallFuncOutOfRange {
+                        func: fi,
+                        block: bi,
+                        callee: *func,
+                    })?;
+            check_tail_call(&cx, args, callee_params, callee_results, func_results)?;
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             // Interned signature (#922): the `types` index must name a `Func` entry.
@@ -1789,7 +2212,7 @@ fn check_terminator(
                 });
             };
             cx.expect(*idx, ValType::I32)?;
-            check_tail_call(&cx, args, &ftype.params, &ftype.results, &f.results)?;
+            check_tail_call(&cx, args, &ftype.params, &ftype.results, func_results)?;
         }
         // Aborts unconditionally; references nothing, so nothing to check.
         Terminator::Unreachable => {}
@@ -2012,5 +2435,269 @@ mod kani_proofs {
             temen_ir::handles::generation_of(h),
             gen & temen_ir::handles::GEN_MASK
         );
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use temen_ir::{BinOp, CmpOp, Export, FuncType, IntTy, Memory, TypeEntry};
+
+    fn sample_complex_module(n_extra: usize) -> Module {
+        let mut m = Module {
+            memory: Some(Memory { size_log2: 16 }),
+            ..Module::default()
+        };
+        m.types.push(TypeEntry::Func(FuncType {
+            params: alloc::vec![ValType::I64],
+            results: alloc::vec![ValType::I64],
+        }));
+        // func 0: loop with capture, forward + backward branches, direct call, indirect call.
+        m.funcs.push(Func {
+            params: alloc::vec![ValType::I64],
+            results: alloc::vec![ValType::I64],
+            blocks: alloc::vec![
+                Block {
+                    parent: 0,
+                    params: alloc::vec![ValType::I64],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![Inst::ConstI64(0)],
+                    term: Terminator::Br {
+                        target: 1,
+                        args: alloc::vec![1, 1],
+                    },
+                },
+                Block {
+                    parent: 0,
+                    params: alloc::vec![ValType::I64, ValType::I64],
+                    captures: alloc::vec![(0, 0)], // capture param 0 from block 0
+                    insts: alloc::vec![Inst::IntCmp {
+                        ty: IntTy::I64,
+                        op: CmpOp::GeS,
+                        a: 0,
+                        b: 2,
+                    }],
+                    term: Terminator::BrIf {
+                        cond: 3,
+                        then_blk: 3,
+                        then_args: alloc::vec![1],
+                        else_blk: 2,
+                        else_args: alloc::vec![0, 1],
+                    },
+                },
+                Block {
+                    parent: 1,
+                    params: alloc::vec![ValType::I64, ValType::I64],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![
+                        Inst::ConstI64(1),
+                        Inst::IntBin {
+                            ty: IntTy::I64,
+                            op: BinOp::Add,
+                            a: 0,
+                            b: 2,
+                        },
+                        Inst::Call {
+                            func: 1,
+                            args: alloc::vec![1].into_boxed_slice(),
+                        },
+                    ],
+                    term: Terminator::Br {
+                        target: 1,
+                        args: alloc::vec![3, 4],
+                    },
+                },
+                Block {
+                    parent: 1,
+                    params: alloc::vec![ValType::I64],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![
+                        Inst::RefFunc { func: 1 },
+                        Inst::CallIndirect(alloc::boxed::Box::new(temen_ir::CallIndirect {
+                            ty: 0,
+                            idx: 1,
+                            args: alloc::vec![0].into_boxed_slice(),
+                        })),
+                    ],
+                    term: Terminator::Return(alloc::vec![2]),
+                },
+            ],
+        });
+        // func 1..=n_extra: simple helpers with tail calls to test parallel body verification.
+        for i in 0..=n_extra {
+            let term = if i < n_extra {
+                Terminator::ReturnCall {
+                    func: (i + 2) as u32,
+                    args: alloc::vec![2],
+                }
+            } else {
+                Terminator::Return(alloc::vec![2])
+            };
+            m.funcs.push(Func {
+                params: alloc::vec![ValType::I64],
+                results: alloc::vec![ValType::I64],
+                blocks: alloc::vec![Block {
+                    parent: 0,
+                    params: alloc::vec![ValType::I64],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![
+                        Inst::ConstI64(1),
+                        Inst::IntBin {
+                            ty: IntTy::I64,
+                            op: BinOp::Add,
+                            a: 0,
+                            b: 1,
+                        },
+                    ],
+                    term,
+                }],
+            });
+        }
+        m.exports.push(Export {
+            name: "main".into(),
+            func: 0,
+        });
+        m
+    }
+
+    #[test]
+    fn streaming_verify_matches_ast_verify_on_valid_and_parallel_modules() {
+        let m = sample_complex_module(256);
+        let wire = temen_encode::encode_module(&m);
+        verify_module(&m).expect("AST verify");
+        let scanned = verify_encoded_module(&wire).expect("streaming verify");
+        assert_eq!(scanned.bodies.len(), m.funcs.len());
+        assert_eq!(scanned.func_sigs.len(), m.funcs.len());
+        // On-demand single-function decode matches the full AST identically.
+        assert_eq!(scanned.decode_func(0).expect("decode f0"), m.funcs[0]);
+        assert_eq!(
+            scanned.decode_func(m.funcs.len() - 1).expect("decode last"),
+            *m.funcs.last().unwrap()
+        );
+        // Explicit multi-threaded streaming verification matches single-threaded.
+        verify_scanned_module_on(&scanned, 4).expect("parallel streaming verify");
+        assert_eq!(scanned.decode_all().expect("decode_all"), m);
+    }
+
+    #[test]
+    fn streaming_verify_rejects_same_malformed_and_corrupted_inputs_as_ast() {
+        // 1. Dead malformed function (fail-fast eager parity — must reject even if func 0 is valid).
+        let mut bad_dead = sample_complex_module(4);
+        bad_dead.funcs[3].blocks[0].insts.push(Inst::IntBin {
+            ty: IntTy::I32, // type mismatch against i64 param 0!
+            op: BinOp::Add,
+            a: 0,
+            b: 0,
+        });
+        let wire_dead = temen_encode::encode_module(&bad_dead);
+        assert!(verify_module(&bad_dead).is_err());
+        assert!(verify_encoded_module(&wire_dead).is_err());
+
+        // 2. Non-dominating forward branch edge (Rule 1).
+        let mut bad_dom = Module::default();
+        bad_dom.funcs.push(Func {
+            params: alloc::vec![ValType::I32],
+            results: alloc::vec![],
+            blocks: alloc::vec![
+                Block {
+                    parent: 0,
+                    params: alloc::vec![ValType::I32],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![],
+                    term: Terminator::BrIf {
+                        cond: 0,
+                        then_blk: 1,
+                        then_args: alloc::vec![],
+                        else_blk: 2,
+                        else_args: alloc::vec![],
+                    },
+                },
+                Block {
+                    parent: 0,
+                    params: alloc::vec![],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![],
+                    term: Terminator::Return(alloc::vec![]),
+                },
+                Block {
+                    // parent=1 does NOT dominate block 0, yet block 0 branches to block 2!
+                    parent: 1,
+                    params: alloc::vec![],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![],
+                    term: Terminator::Return(alloc::vec![]),
+                },
+            ],
+        });
+        let wire_dom = temen_encode::encode_module(&bad_dom);
+        assert!(verify_module(&bad_dom).is_err());
+        assert!(verify_encoded_module(&wire_dom).is_err());
+
+        // 3. Non-ancestor capture (Rule 2).
+        let mut bad_cap = Module::default();
+        bad_cap.funcs.push(Func {
+            params: alloc::vec![ValType::I32],
+            results: alloc::vec![ValType::I32],
+            blocks: alloc::vec![
+                Block {
+                    parent: 0,
+                    params: alloc::vec![ValType::I32],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![],
+                    term: Terminator::BrIf {
+                        cond: 0,
+                        then_blk: 1,
+                        then_args: alloc::vec![],
+                        else_blk: 2,
+                        else_args: alloc::vec![],
+                    },
+                },
+                Block {
+                    parent: 0,
+                    params: alloc::vec![],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![Inst::ConstI32(7)],
+                    term: Terminator::Return(alloc::vec![0]),
+                },
+                Block {
+                    parent: 0,
+                    params: alloc::vec![],
+                    // Block 1 is a sibling, NOT an ancestor of block 2!
+                    captures: alloc::vec![(1, 0)],
+                    insts: alloc::vec![],
+                    term: Terminator::Return(alloc::vec![0]),
+                },
+            ],
+        });
+        let wire_cap = temen_encode::encode_module(&bad_cap);
+        assert!(verify_module(&bad_cap).is_err());
+        assert!(verify_encoded_module(&wire_cap).is_err());
+
+        // 4. Exhaustive single-byte mutations + truncations on a valid module: boolean accept/reject
+        // parity between `decode_module` + `verify_module` and `verify_encoded_module`.
+        let valid = sample_complex_module(3);
+        let wire = temen_encode::encode_module(&valid);
+        for cut in 0..wire.len() {
+            let slice = &wire[..cut];
+            let ast_ok = temen_encode::decode_module(slice)
+                .ok()
+                .and_then(|m| verify_module(&m).ok())
+                .is_some();
+            let stream_ok = verify_encoded_module(slice).is_ok();
+            assert_eq!(ast_ok, stream_ok, "truncation parity mismatch at len={cut}");
+        }
+        for pos in 0..wire.len() {
+            let mut mutated = wire.clone();
+            mutated[pos] ^= 0x5A;
+            let ast_ok = temen_encode::decode_module(&mutated)
+                .ok()
+                .and_then(|m| verify_module(&m).ok())
+                .is_some();
+            let stream_ok = verify_encoded_module(&mutated).is_ok();
+            assert_eq!(
+                ast_ok, stream_ok,
+                "single-byte mutation parity mismatch at byte {pos}"
+            );
+        }
     }
 }

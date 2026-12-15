@@ -2740,6 +2740,48 @@ struct UnitInvokeTarget {
 unsafe impl Send for UnitInvokeTarget {}
 unsafe impl Sync for UnitInvokeTarget {}
 
+enum LazyFuncSource {
+    /// Full decoded AST (`compile_kernel_module_with_opts`).
+    Ast(Arc<IrModule>),
+    /// Zero-AST wire-backed source (`#3416`): `stub_module` holds module metadata and empty-block
+    /// `Func` shells (signatures only); each called function body is decoded on demand from
+    /// `&wire[lo..hi]` and dropped immediately after Cranelift lowering.
+    Wire {
+        wire: Arc<[u8]>,
+        body_spans: Vec<(usize, usize)>,
+        stub_module: Arc<IrModule>,
+    },
+}
+
+impl LazyFuncSource {
+    fn with_func<R>(
+        &self,
+        idx: usize,
+        run: impl FnOnce(&IrModule, &Func) -> Result<R, KernelCompileError>,
+    ) -> Result<R, KernelCompileError> {
+        match self {
+            LazyFuncSource::Ast(m) => {
+                let f = m.funcs.get(idx).ok_or_else(|| {
+                    KernelCompileError::Backend("func index out of bounds".into())
+                })?;
+                run(m, f)
+            }
+            LazyFuncSource::Wire {
+                wire,
+                body_spans,
+                stub_module,
+            } => {
+                let &(lo, hi) = body_spans
+                    .get(idx)
+                    .ok_or_else(|| KernelCompileError::Backend("func span out of bounds".into()))?;
+                let decoded = temen_encode::decode_func_body(&wire[lo..hi], false)
+                    .map_err(|e| KernelCompileError::Backend(format!("wire func decode: {e:?}")))?;
+                run(stub_module, &decoded)
+            }
+        }
+    }
+}
+
 struct LazyCompileInner {
     jit: crate::code_ranges::NewModule,
     compiled_count: usize,
@@ -2747,11 +2789,11 @@ struct LazyCompileInner {
 }
 
 /// On-demand per-function Cranelift compilation state for lazy [`CompiledKernelModule`]s
-/// (D76 / `#3411`). Only locked on a function's first-ever invocation; steady-state calls read
-/// `own_records[idx].code_ptr` lock-free with `Acquire` ordering.
+/// (D76 / `#3411`, zero-AST wire-backed `#3416`). Only locked on a function's first-ever
+/// invocation; steady-state calls read `own_records[idx].code_ptr` lock-free with `Acquire`.
 struct LazyCompileState {
     inner: Mutex<LazyCompileInner>,
-    module: Arc<IrModule>,
+    source: LazyFuncSource,
     func_ids: Vec<FuncId>,
     host: HostThunks,
     bound_mode: BoundMode,
@@ -2759,6 +2801,7 @@ struct LazyCompileState {
     min_reserved: u64,
     demand_pages: u64,
     freezable: bool,
+    has_pic_callees: bool,
     table_len: u64,
     contracts: Vec<Option<crate::validate::Contract>>,
     type_contracts: KernelTypeContracts,
@@ -2908,30 +2951,36 @@ impl CompiledKernelModule {
             let checked = {
                 let decls = inner.jit.declarations();
                 let isa = inner.jit.isa();
-                compile_one_guest_func(
-                    &state.module,
-                    idx,
-                    &state.func_ids,
-                    &state.host,
-                    state.bound_mode,
-                    state.baked_reserved,
-                    state.min_reserved,
-                    state.demand_pages,
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                    state.freezable,
-                    true,
-                    &guest,
-                    &callee,
-                    &mut ctx,
-                    &mut fb_ctx,
-                    decls,
-                    isa,
-                )
-                .map_err(|_| Trap::IndirectCallType)?
+                state
+                    .source
+                    .with_func(idx, |m, f| {
+                        compile_one_guest_func(
+                            m,
+                            idx,
+                            f,
+                            &state.func_ids,
+                            &state.host,
+                            state.bound_mode,
+                            state.baked_reserved,
+                            state.min_reserved,
+                            state.demand_pages,
+                            0,
+                            None,
+                            None,
+                            None,
+                            None,
+                            state.freezable,
+                            true,
+                            state.has_pic_callees,
+                            &guest,
+                            &callee,
+                            &mut ctx,
+                            &mut fb_ctx,
+                            decls,
+                            isa,
+                        )
+                    })
+                    .map_err(|_| Trap::IndirectCallType)?
             };
             let code_len = checked.bytes().len();
             crate::validate::define_checked(&mut inner.jit, state.func_ids[idx], &checked)
@@ -6017,6 +6066,7 @@ pub fn compile_kernel_module_with_opts(
         opts.freezable,
         opts.min_reserved_log2,
         opts.lazy,
+        None,
     )?;
     if !replayed {
         crate::record_module_compile();
@@ -6038,6 +6088,102 @@ pub fn compile_kernel_module_lazy(
             ..Default::default()
         },
     )
+}
+
+/// Scan, streaming-verify in parallel without building a full IR AST (`#3416`), and compile a
+/// v17 wire-encoded runnable module.
+///
+/// When `opts.lazy` is enabled (and the module carries no debug info), no full `Func` AST is
+/// materialized upfront: only module metadata + function signatures are retained, and each invoked
+/// function body is decoded on demand from `wire` right before Cranelift lowering.
+pub fn compile_kernel_module_from_wire(
+    wire: Arc<[u8]>,
+    opts: KernelCompileOpts<'_>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let scanned = temen_encode::scan_module(&wire)
+        .map_err(|e| KernelCompileError::Backend(format!("wire scan: {e:?}")))?;
+    temen_verify::verify_scanned_module(&scanned)
+        .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
+
+    let has_debug = scanned
+        .debug_info
+        .as_ref()
+        .is_some_and(|di| !di.locs.is_empty() || !di.vars.is_empty());
+    let use_wire_lazy = opts.lazy && !has_debug && !scanned.func_sigs.is_empty();
+    let digest = opts
+        .precomputed_digest
+        .or_else(|| opts.code_dir.map(|_| temen_encode::digest256(&wire)));
+
+    if !use_wire_lazy {
+        let m = scanned
+            .decode_all()
+            .map_err(|e| KernelCompileError::Backend(format!("wire decode: {e:?}")))?;
+        return compile_kernel_module_with_opts(
+            &m,
+            KernelCompileOpts {
+                precomputed_digest: digest,
+                ..opts
+            },
+        );
+    }
+
+    let base_addr = wire.as_ptr() as usize;
+    let total_body_bytes = scanned.body_bytes();
+    let body_spans: Vec<(usize, usize)> = scanned
+        .bodies
+        .iter()
+        .map(|b| {
+            let lo = (b.as_ptr() as usize).saturating_sub(base_addr);
+            (lo, lo.saturating_add(b.len()))
+        })
+        .collect();
+    let stub_funcs: Vec<Func> = scanned
+        .func_sigs
+        .into_iter()
+        .map(|ft| Func {
+            params: ft.params,
+            results: ft.results,
+            blocks: Vec::new(),
+        })
+        .collect();
+    let stub_module = IrModule {
+        data_ptrs: scanned.data_ptrs,
+        data_funcrefs: scanned.data_funcrefs,
+        data_funcref_slots: scanned.data_funcref_slots,
+        tls: scanned.tls,
+        funcs: stub_funcs,
+        memory: scanned.memory,
+        data: scanned.data,
+        imports: scanned.imports,
+        exports: scanned.exports,
+        data_exports: scanned.data_exports,
+        impl_exports: scanned.impl_exports,
+        types: scanned.types,
+        debug_info: scanned.debug_info,
+    };
+
+    let (compiled, replayed) = compile_kernel_unit_inner(
+        &stub_module,
+        opts.bound_mode,
+        0,
+        None,
+        opts.demand_paged,
+        opts.code_dir,
+        digest,
+        None,
+        opts.freezable,
+        opts.min_reserved_log2,
+        true,
+        Some(WireLazySource {
+            wire,
+            body_spans,
+            total_body_bytes,
+        }),
+    )?;
+    if !replayed {
+        crate::record_module_compile();
+    }
+    Ok(compiled)
 }
 
 /// Like [`compile_kernel_module`], with an explicit `freezable` toggle (`#3411`).
@@ -6139,6 +6285,7 @@ pub fn compile_kernel_library(
         true,
         None,
         false,
+        None,
     )?;
     crate::record_module_compile();
     Ok(compiled)
@@ -6167,6 +6314,7 @@ pub fn compile_kernel_unit(
         true,
         None,
         false,
+        None,
     )?;
     Ok(compiled)
 }
@@ -6372,7 +6520,12 @@ impl PicLowerInfo {
 /// 256 MiB (`#3414`, `#3006`) while large modules scale smoothly up to `code_ranges::ARENA`.
 /// Lazy modules add one page per function because Cranelift's `ArenaMemoryProvider` freezes a
 /// page-aligned segment on each incremental `finalize_definitions()` call (`#3411`).
-fn estimate_arena_bytes(m: &IrModule, freezable: bool, lazy: bool) -> usize {
+fn estimate_arena_bytes(
+    m: &IrModule,
+    freezable: bool,
+    lazy: bool,
+    wire_body_bytes: Option<usize>,
+) -> usize {
     let mut total_insts: usize = 0;
     let mut table_arms: usize = 0;
     for f in &m.funcs {
@@ -6384,6 +6537,7 @@ fn estimate_arena_bytes(m: &IrModule, freezable: bool, lazy: bool) -> usize {
         }
     }
     let per_inst = if freezable { 768 } else { 320 };
+    let wire_est = wire_body_bytes.map_or(0, |b| b.saturating_mul(if freezable { 96 } else { 48 }));
     let lazy_pad = if lazy {
         m.funcs.len().saturating_mul(mem::page_size())
     } else {
@@ -6391,6 +6545,7 @@ fn estimate_arena_bytes(m: &IrModule, freezable: bool, lazy: bool) -> usize {
     };
     let est = (256usize << 10)
         .saturating_add(total_insts.saturating_mul(per_inst))
+        .saturating_add(wire_est)
         .saturating_add(table_arms.saturating_mul(64))
         .saturating_add(m.funcs.len().saturating_mul(4096))
         .saturating_add(lazy_pad);
@@ -6406,6 +6561,7 @@ fn estimate_arena_bytes(m: &IrModule, freezable: bool, lazy: bool) -> usize {
 fn compile_one_guest_func(
     m: &IrModule,
     idx: usize,
+    f: &Func,
     func_ids: &[FuncId],
     host: &HostThunks,
     bound_mode: BoundMode,
@@ -6419,6 +6575,7 @@ fn compile_one_guest_func(
     var_labels: Option<&VarLabelsMap>,
     freezable: bool,
     lazy: bool,
+    has_pic_callees: bool,
     guest: &crate::validate::Guest<'_>,
     callee: &(impl Fn(u32) -> Option<crate::validate::Contract> + Sync),
     ctx: &mut cranelift_codegen::Context,
@@ -6426,7 +6583,6 @@ fn compile_one_guest_func(
     decls: &cranelift_module::ModuleDeclarations,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
-    let f = &m.funcs[idx];
     ctx.clear();
     ctx.func.signature = kernel_sig(&f.params, &f.results)?;
     if var_labels.is_some() {
@@ -6487,6 +6643,7 @@ fn compile_one_guest_func(
         var_labels,
         freezable,
         lazy,
+        has_pic_callees,
         &mut ctx.func,
         fb_ctx,
     )?;
@@ -6507,6 +6664,12 @@ fn compile_one_guest_func(
     })
 }
 
+struct WireLazySource {
+    wire: Arc<[u8]>,
+    body_spans: Vec<(usize, usize)>,
+    total_body_bytes: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_kernel_unit_inner(
     m: &IrModule,
@@ -6520,7 +6683,14 @@ fn compile_kernel_unit_inner(
     freezable: bool,
     min_reserved_log2: Option<u8>,
     lazy: bool,
+    wire_source: Option<WireLazySource>,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
+    let has_pic_callees = if wire_source.is_some() {
+        true
+    } else {
+        module_may_have_pic_callees(m, pic_unit.is_some(), unit_id)
+    };
+    let wire_body_bytes = wire_source.as_ref().map(|ws| ws.total_body_bytes);
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let (fuel_refill_tramp, freeze_begin_tramp, freeze_push_tramp) = preserve_all_trampolines()?;
 
@@ -6555,9 +6725,11 @@ fn compile_kernel_unit_inner(
         builder.symbol("krt_trap_capture", addr as *const u8);
     }
 
-    let mut jit =
-        crate::code_ranges::arena_module_sized(builder, estimate_arena_bytes(m, freezable, lazy))
-            .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let mut jit = crate::code_ranges::arena_module_sized(
+        builder,
+        estimate_arena_bytes(m, freezable, lazy, wire_body_bytes),
+    )
+    .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
 
     let decl_host = |jit: &mut JITModule, name: &str| -> Result<FuncId, KernelCompileError> {
@@ -6906,6 +7078,7 @@ fn compile_kernel_unit_inner(
                         compile_one_guest_func(
                             m,
                             idx,
+                            &m.funcs[idx],
                             &func_ids,
                             &host,
                             bound_mode,
@@ -6919,6 +7092,7 @@ fn compile_kernel_unit_inner(
                             var_labels,
                             freezable,
                             false,
+                            has_pic_callees,
                             &guest,
                             &callee,
                             ctx,
@@ -7361,7 +7535,28 @@ fn compile_kernel_unit_inner(
         _ => None,
     };
 
-    let source_arc = Arc::new(m.clone());
+    let (source_module, lazy_source) = match wire_source {
+        Some(WireLazySource {
+            wire, body_spans, ..
+        }) => {
+            let stub_module = Arc::new(m.clone());
+            (
+                None,
+                LazyFuncSource::Wire {
+                    wire,
+                    body_spans,
+                    stub_module,
+                },
+            )
+        }
+        None => {
+            let source_arc = Arc::new(m.clone());
+            (
+                Some(Arc::clone(&source_arc)),
+                LazyFuncSource::Ast(source_arc),
+            )
+        }
+    };
     let module_jit = if lazy_active {
         ModuleJit::Lazy(Box::new(LazyCompileState {
             inner: Mutex::new(LazyCompileInner {
@@ -7369,7 +7564,7 @@ fn compile_kernel_unit_inner(
                 compiled_count: 0,
                 code_bytes: 0,
             }),
-            module: Arc::clone(&source_arc),
+            source: lazy_source,
             func_ids,
             host,
             bound_mode,
@@ -7377,6 +7572,7 @@ fn compile_kernel_unit_inner(
             min_reserved,
             demand_pages,
             freezable,
+            has_pic_callees,
             table_len: table_len as u64,
             contracts,
             type_contracts,
@@ -7412,7 +7608,7 @@ fn compile_kernel_unit_inner(
             child_entry_ok,
             demand_paged,
             freezable,
-            source_module: Some(source_arc),
+            source_module,
             replayed_from_disk: replayed,
             code_bytes,
             emitted_code_range,
@@ -8122,6 +8318,7 @@ fn lower_func(
     var_labels: Option<&VarLabelsMap>,
     freezable: bool,
     lazy: bool,
+    has_pic_callees: bool,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -8314,7 +8511,7 @@ fn lower_func(
         fp_var,
         pic,
         got_var,
-        has_pic_callees: module_may_have_pic_callees(m, pic.is_some(), unit_id),
+        has_pic_callees,
         freeze,
         trap_blk,
         unwind_blk,
@@ -12166,6 +12363,7 @@ block 0 (va: i64) {
             true,
             None,
             false,
+            None,
         )
         .expect("first compile");
         assert!(!replayed1, "first compile must populate CodeDir");
@@ -12182,6 +12380,7 @@ block 0 (va: i64) {
             true,
             None,
             false,
+            None,
         )
         .expect("second compile (replay)");
         assert!(
@@ -12261,6 +12460,7 @@ block 0 (va: i64) {
             true,
             None,
             false,
+            None,
         )
         .expect("parallel compile");
         assert!(!replayed1);
@@ -12277,6 +12477,7 @@ block 0 (va: i64) {
             true,
             None,
             false,
+            None,
         )
         .expect("parallel replay");
         assert!(replayed2);
@@ -14080,6 +14281,91 @@ block 0 (vx: i64) {
                 )
                 .expect_err("type mismatch must trap");
             assert_eq!(err, Trap::IndirectCallType);
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn wire_backed_lazy_compile_skips_uncalled_ast_and_runs() {
+        const TOTAL: usize = 64;
+        const LIVE_CHAIN: usize = 6;
+        let mut src = String::from("memory 17\n");
+        for i in 0..TOTAL {
+            if i + 1 < LIVE_CHAIN {
+                src.push_str(&format!(
+                    "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  vk = i64.const 1\n  vn = i64.add vx vk\n  vr = call {} (vn)\n  return vr\n}}\n}}\n",
+                    i + 1
+                ));
+            } else if i + 1 == LIVE_CHAIN {
+                src.push_str(
+                    "func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  va = i64.const 65536\n  i64.store va vx\n  vl = i64.load va\n  vk = i64.const 10\n  vr = i64.add vl vk\n  return vr\n}\n}\n",
+                );
+            } else {
+                src.push_str(&format!(
+                    "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  vk = i64.const {}\n  vr = i64.add vx vk\n  return vr\n}}\n}}\n",
+                    i + 100
+                ));
+            }
+        }
+        let m = temen_text::parse_module(&src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let wire: Arc<[u8]> = temen_encode::encode_module(&m).into();
+
+        // Fail-closed: corrupt wire bytes must be rejected before compiling anything.
+        let mut bad_wire = wire.to_vec();
+        bad_wire.truncate(bad_wire.len() / 2);
+        assert!(
+            compile_kernel_module_from_wire(
+                bad_wire.into(),
+                KernelCompileOpts {
+                    lazy: true,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "truncated wire bytes must fail closed"
+        );
+
+        let km = compile_kernel_module_from_wire(
+            Arc::clone(&wire),
+            KernelCompileOpts {
+                bound_mode: BoundMode::DynamicVmCtx,
+                freezable: false,
+                lazy: true,
+                ..Default::default()
+            },
+        )
+        .expect("wire-backed lazy compile");
+        assert!(
+            km.source_module.is_none(),
+            "wire-backed compile must not retain full AST"
+        );
+        assert!(km.is_lazy());
+        assert_eq!(km.lazy_compiled_count(), 0);
+
+        let mem = KernelMemory::try_new(17, &[]).expect("mem");
+        let poll = AtomicU64::new(0);
+        let mut fuel = FuelCell::metered(10_000);
+        let mut tls = 0i64;
+        let out = km
+            .run_entry(
+                0,
+                &[27],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect("wire-backed run");
+        // 27 + (LIVE_CHAIN - 1) + 10 = 27 + 5 + 10 = 42.
+        assert_eq!(out, vec![42]);
+        assert_eq!(km.lazy_compiled_count(), LIVE_CHAIN);
+        for dead in LIVE_CHAIN..TOTAL {
+            assert!(
+                km.own_records[dead].load_code().is_null(),
+                "dead func {dead} must not be decoded or compiled"
+            );
         }
     }
 }
