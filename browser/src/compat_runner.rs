@@ -575,7 +575,7 @@ fn run_browser_mechanic(runner: BrowserRunner, probe: &MechanicProbe) -> End {
             };
             drop(pump);
 
-            let tbuilt = match materialize_browser_run(
+            let mut tbuilt = match materialize_browser_run(
                 &dm,
                 probe.grants,
                 probe.pass_grants_as_args,
@@ -586,6 +586,9 @@ fn run_browser_mechanic(runner: BrowserRunner, probe: &MechanicProbe) -> End {
                 Ok(b) => b,
                 Err(e) => return e,
             };
+            // Unread `ServeQueue` requests are preserved durably in the snapshot (#3374);
+            // do not re-inject `initial_svc_requests` on mid-execution thaw.
+            tbuilt.cfg.initial_svc_requests.clear();
             let art = match decode_runtime_artifact(&snap_bytes) {
                 Ok(a) => a,
                 Err(e) => return End::Stuck(format!("decode_runtime_artifact: {e}")),
