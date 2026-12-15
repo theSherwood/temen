@@ -764,6 +764,7 @@ pub struct Runtime {
 pub struct VirtualClock {
     now_ns: AtomicU64,
     auto_advance: AtomicBool,
+    waiters: std::sync::atomic::AtomicUsize,
     gate: Mutex<()>,
     cv: std::sync::Condvar,
 }
@@ -774,6 +775,7 @@ impl VirtualClock {
         Arc::new(Self {
             now_ns: AtomicU64::new(initial_ns),
             auto_advance: AtomicBool::new(true),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             cv: std::sync::Condvar::new(),
         })
@@ -784,6 +786,7 @@ impl VirtualClock {
         Arc::new(Self {
             now_ns: AtomicU64::new(initial_ns),
             auto_advance: AtomicBool::new(false),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             cv: std::sync::Condvar::new(),
         })
@@ -793,6 +796,12 @@ impl VirtualClock {
     #[inline]
     pub fn now_ns(&self) -> u64 {
         self.now_ns.load(Ordering::Acquire)
+    }
+
+    /// Number of runtime carriers currently blocked on a deadline against this virtual clock.
+    #[inline]
+    pub fn waiters(&self) -> usize {
+        self.waiters.load(Ordering::Acquire)
     }
 
     /// Whether the runtime auto-advances this clock to the earliest pending deadline when idle.
@@ -828,6 +837,29 @@ impl VirtualClock {
         now
     }
 
+    /// Block until at least `min_waiters` carriers are waiting on deadlines against this clock, or
+    /// `timeout` elapses. Lets host-driven test drivers advance a [`Self::manual`] clock
+    /// deterministically without wall-clock sleeps.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn wait_for_waiters(&self, min_waiters: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        while self.waiters.load(Ordering::Acquire) < min_waiters {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (ng, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() && self.waiters.load(Ordering::Acquire) < min_waiters {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Block briefly until either the clock reaches `abs_ns` or `step_timeout` elapses so a
     /// waiting carrier can re-poll its [`temen_kernel::WaitSlot`].
     #[cfg(not(target_family = "wasm"))]
@@ -836,7 +868,10 @@ impl VirtualClock {
         if self.now_ns.load(Ordering::Acquire) >= abs_ns {
             return;
         }
-        let _ = self.cv.wait_timeout(g, step_timeout);
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        self.cv.notify_all();
+        let _g = self.cv.wait_timeout(g, step_timeout);
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

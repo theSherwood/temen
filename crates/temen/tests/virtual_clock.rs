@@ -132,8 +132,9 @@ fn virtual_clock_manual_advance_wakes_blocked_waiter_on_all_backends() {
         let vc = VirtualClock::manual(start_ns);
         let vc_driver = Arc::clone(&vc);
         let driver = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
+            let blocked = vc_driver.wait_for_waiters(1, Duration::from_secs(10));
             vc_driver.advance_by(wait_ns as u64);
+            assert!(blocked, "{backend:?}: guest never blocked on virtual wait");
         });
         let inst = instantiate(atomic_wait_module(wait_ns)).expect("instantiate");
         let cfg = RunConfig {
