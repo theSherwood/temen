@@ -218,13 +218,11 @@ impl<'a> Func<'a> {
 
     /// Each instruction of a block the entry reaches: its block, its index there, its offset, and it.
     fn reached(&self) -> impl Iterator<Item = (usize, usize, usize, Decoded)> + '_ {
-        self.cfg
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|&(b, _)| self.states[b].is_some())
-            .flat_map(|(b, insns)| {
-                insns
+        (0..self.cfg.leaders.len())
+            .filter(|&b| self.states[b].is_some())
+            .flat_map(|b| {
+                self.cfg
+                    .block(b)
                     .iter()
                     .enumerate()
                     .map(move |(k, &(pos, d))| (b, k, pos, d))
@@ -241,7 +239,18 @@ impl<'a> Func<'a> {
     /// The state before instruction `k` of block `b`, which the entry reaches.
     fn before(&self, b: usize, k: usize) -> State {
         let s = self.states[b].clone().unwrap_or_else(State::top);
-        transfer_block(&self.cfg.blocks[b][..k], s, None, self.ctx(), false, None).fall
+        let mut scratch = TransferScratch::default();
+        transfer_block(
+            &self.cfg.block(b)[..k],
+            self.cfg.block_relocs(self.ctx(), b),
+            s,
+            None,
+            self.ctx(),
+            false,
+            None,
+            &mut scratch,
+        )
+        .fall
     }
 
     /// The mutant with the instruction at `pos` rewritten to `insn`, if the decoder reads the
@@ -303,7 +312,7 @@ fn nops(f: &Func, pos: usize, d: &Decoded, what: String) -> Mutant {
 /// Whether, after instruction `k` of block `b`, the block accesses memory through `r`, as a base
 /// or an index, before anything writes `r`.
 fn addresses(f: &Func, b: usize, k: usize, r: u8) -> bool {
-    for (_, d) in &f.cfg.blocks[b][k + 1..] {
+    for (_, d) in &f.cfg.block(b)[k + 1..] {
         if let Some(m) = d.operands.mem {
             if !matches!(d.eff, Eff::Lea { .. }) && (m.base == Some(r) || m.index == Some(r)) {
                 return true;
@@ -509,7 +518,7 @@ fn d63s(f: &Func) -> Vec<D63> {
             continue;
         }
         // The compare: the last instruction before the `cmov` to write the flags.
-        let insns = &f.cfg.blocks[b];
+        let insns = f.cfg.block(b);
         let Some(j) = (0..k).rev().find(|&j| !insns[j].1.keeps_flags) else {
             continue;
         };
@@ -593,7 +602,7 @@ fn d63_subtract(f: &Func) -> Vec<Mutant> {
             ) if md == 3 => (r, [(e.modrm, insn[e.modrm] & !0x38 | 0x28)]),
             _ => continue,
         };
-        let copied = f.cfg.blocks[s.b][j + 1..s.k].iter().any(|(_, x)| {
+        let copied = f.cfg.block(s.b)[j + 1..s.k].iter().any(|(_, x)| {
             x.eff
                 == Eff::MovReg {
                     dst: s.index,
@@ -635,12 +644,12 @@ fn d63_bound(f: &Func) -> Vec<Mutant> {
             continue;
         };
         let m = match rhs {
-            Opnd::Mem => f
+            OpndTag::Mem => f
                 .ctx()
                 .rip_target(&d, pos + d.len)
                 .and_then(|t| usize::try_from(t).ok())
                 .and_then(|t| f.poke(t, 8, u64::MAX, "bound in the pool".into())),
-            Opnd::Imm(_) if d.imm_len == 4 => {
+            OpndTag::Imm if d.imm_len == 4 => {
                 f.poke(pos + d.len - 4, 4, u64::MAX, "bound immediate".into())
             }
             _ => None,
@@ -656,7 +665,7 @@ fn d63_guard(f: &Func) -> Vec<Mutant> {
     let page = crate::mem::trailing_guard() as u64;
     let mut out = Vec::new();
     for s in d63s(f) {
-        let insns = &f.cfg.blocks[s.b];
+        let insns = f.cfg.block(s.b);
         // The guard's materialization: the last write of its register before the `cmov`.
         let Some(j) = (0..s.k)
             .rev()
@@ -887,13 +896,14 @@ fn stack_check(f: &Func) -> Vec<Mutant> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (b, insns) in f.cfg.blocks.iter().enumerate() {
+    for b in 0..f.cfg.leaders.len() {
+        let insns = f.cfg.block(b);
         let (Some(s), Some(&(pos, d))) = (&f.states[b], insns.last()) else {
             continue;
         };
         let checks = !s.checked
             && matches!(d.kind, Kind::DirectJcc { cc: 0x2, .. })
-            && f.cfg.succs[b].iter().any(|&j| {
+            && f.cfg.succs(b).iter().any(|&j| {
                 f.cfg.leaders[j] == pos + d.len && f.states[j].as_ref().is_some_and(|t| t.checked)
             });
         if checks {
@@ -917,7 +927,7 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
             let Some(&r) = reg::ARG_REGS.get(i).filter(|_| tag != ArgTag::Any) else {
                 continue;
             };
-            let insns = &f.cfg.blocks[b];
+            let insns = f.cfg.block(b);
             let Some(j) = (0..k).rev().find(|&j| writes_of(&insns[j].1) & bit(r) != 0) else {
                 continue;
             };
@@ -966,7 +976,8 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
 /// a target in the middle of an instruction the code executes, which I2 forbids. (Aimed into a block
 /// nothing else reaches, it would only start a new decode, which the check covers.)
 fn mid_instruction(f: &Func, b: usize) -> Option<usize> {
-    f.cfg.blocks[b]
+    f.cfg
+        .block(b)
         .iter()
         .find(|(_, d)| d.len >= 2)
         .map(|&(pos, _)| pos + 1)
@@ -1012,7 +1023,9 @@ fn mid_instruction_jump(f: &Func) -> Vec<Mutant> {
 /// jumps through it.
 fn jump_table_entry(f: &Func) -> Vec<Mutant> {
     let mut out = Vec::new();
-    for (b, insns) in f.cfg.blocks.iter().enumerate() {
+    let mut scratch = TransferScratch::default();
+    for b in 0..f.cfg.leaders.len() {
+        let insns = f.cfg.block(b);
         let Some(&(_, d)) = insns.last().filter(|(_, d)| d.kind == Kind::IndirectJmp) else {
             continue;
         };
@@ -1020,7 +1033,17 @@ fn jump_table_entry(f: &Func) -> Vec<Mutant> {
             continue;
         }
         let Some(r) = d.operands.rm_reg else { continue };
-        let out_st = transfer_block(insns, State::top(), None, f.ctx(), false, None).fall;
+        let out_st = transfer_block(
+            insns,
+            f.cfg.block_relocs(f.ctx(), b),
+            State::top(),
+            None,
+            f.ctx(),
+            false,
+            None,
+            &mut scratch,
+        )
+        .fall;
         let Fact::TableTarget { at, .. } = out_st.regs[r as usize & 15] else {
             continue;
         };
@@ -1042,7 +1065,7 @@ fn callee_saved_restore(f: &Func) -> Vec<Mutant> {
         let Eff::LoadReg { dst } = d.eff else {
             continue;
         };
-        let exit = f.cfg.blocks[b].last().is_some_and(|&(at, x)| {
+        let exit = f.cfg.block(b).last().is_some_and(|&(at, x)| {
             x.kind == Kind::Ret
                 || matches!(x.kind, Kind::DirectJmp { .. }) && tail_call(&x, at, f.ctx())
         });
