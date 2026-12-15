@@ -1918,7 +1918,7 @@ impl Cx<'_> {
 }
 
 /// Bounded model checking proofs for verifier core invariants (`#3382`):
-/// 1. D74 dominance-certificate (`DomCert`) Euler-tour `is_ancestor` soundness & completeness.
+/// 1. D74 dominance-certificate (`Tree`) Euler-tour `is_ancestor` soundness & completeness.
 /// 2. Invariant 11 handle-table generation masking (`temen_ir::handles::pack`/`slot_of`/`generation_of`).
 /// Run with: `cargo kani -p temen-verify`.
 #[cfg(kani)]
@@ -1964,7 +1964,7 @@ mod kani_proofs {
         let valid =
             parents[0] == 0 && parents[1] < 1 && parents[2] < 2 && parents[3] < 3 && parents[4] < 4;
 
-        let mut dom = DomCert::default();
+        let mut dom = Tree::default();
         match dom.build(0, &func) {
             Ok(()) => {
                 assert!(valid);
