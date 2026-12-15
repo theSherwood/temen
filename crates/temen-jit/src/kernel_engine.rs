@@ -7055,48 +7055,148 @@ struct FreezeCtx<'a> {
     func_idx: u32,
     f: &'a Func,
     layout: temen_ir::frame_layout::FuncRegLayout,
-    /// `strict_ancestors[bi]`: strict dominators of block `bi`.
-    strict_ancestors: Vec<Vec<usize>>,
-    /// `captured_from[bi]`: deduplicated sorted `ValIdx` values defined in block `bi` that are
-    /// captured by at least one block in `f.blocks`.
-    captured_from: Vec<Vec<usize>>,
+    /// Deduplicated sorted `(anc_blk, anc_val)` cross-block captures appearing in `f`.
+    captures: Vec<(usize, usize)>,
+    /// Number of 64-bit bitset words per block (`captures.len().div_ceil(64)`).
+    words: usize,
+    /// Exact CFG backward liveness (`#3395`): bit `k` of `live_in[bi]` is set iff `captures[k]`
+    /// is read by `bi` or by some block reachable from `bi` before `captures[k].0` is re-entered.
+    live_in: Vec<u64>,
+    /// Union of `live_in[s]` across all CFG successors `s` of `bi`.
+    live_out: Vec<u64>,
 }
 
 impl<'a> FreezeCtx<'a> {
     fn new(m: &IrModule, func_idx: u32, f: &'a Func) -> Option<Self> {
         let layout = temen_ir::frame_layout::compute_func_regs(m, f)?;
         let n = f.blocks.len();
-        let mut strict_ancestors = vec![Vec::new(); n];
-        for (bi, ancs) in strict_ancestors.iter_mut().enumerate() {
-            let mut cur = bi;
-            while cur != 0 {
-                let p = f.blocks[cur].parent as usize;
-                if p >= n || p == cur {
-                    break;
-                }
-                ancs.push(p);
-                cur = p;
-            }
-        }
-        let mut captured_from = vec![Vec::new(); n];
+        let mut captures: Vec<(usize, usize)> = Vec::new();
         for other in &f.blocks {
             for &(ab, av) in &other.captures {
-                if (ab as usize) < n {
-                    captured_from[ab as usize].push(av as usize);
+                let abu = ab as usize;
+                let avu = av as usize;
+                if abu < n && avu < layout.val_regs[abu].len() {
+                    captures.push((abu, avu));
                 }
             }
         }
-        for vals in &mut captured_from {
-            vals.sort_unstable();
-            vals.dedup();
+        captures.sort_unstable();
+        captures.dedup();
+        let words = captures.len().div_ceil(64);
+        let mut live_in = vec![0u64; n * words];
+        let mut live_out = vec![0u64; n * words];
+        if words > 0 {
+            let mut use_bits = vec![0u64; n * words];
+            let mut def_bits = vec![0u64; n * words];
+            for (k, &(ab, _)) in captures.iter().enumerate() {
+                def_bits[ab * words + (k / 64)] |= 1u64 << (k % 64);
+            }
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                let row = bi * words;
+                for &(ab, av) in &blk.captures {
+                    if let Ok(k) = captures.binary_search(&(ab as usize, av as usize)) {
+                        use_bits[row + (k / 64)] |= 1u64 << (k % 64);
+                    }
+                }
+            }
+            live_in.copy_from_slice(&use_bits);
+            loop {
+                let mut changed = false;
+                for bi in (0..n).rev() {
+                    let row = bi * words;
+                    let merge_succ = |s: usize, live_in: &[u64], live_out: &mut [u64]| {
+                        if s < n {
+                            let srow = s * words;
+                            for w in 0..words {
+                                live_out[row + w] |= live_in[srow + w];
+                            }
+                        }
+                    };
+                    match &f.blocks[bi].term {
+                        Terminator::Br { target, .. } => {
+                            merge_succ(*target as usize, &live_in, &mut live_out);
+                        }
+                        Terminator::BrIf {
+                            then_blk, else_blk, ..
+                        } => {
+                            merge_succ(*then_blk as usize, &live_in, &mut live_out);
+                            merge_succ(*else_blk as usize, &live_in, &mut live_out);
+                        }
+                        Terminator::BrTable {
+                            targets, default, ..
+                        } => {
+                            for e in targets {
+                                merge_succ(e.0 as usize, &live_in, &mut live_out);
+                            }
+                            merge_succ(default.0 as usize, &live_in, &mut live_out);
+                        }
+                        Terminator::Return(_)
+                        | Terminator::ReturnCall { .. }
+                        | Terminator::ReturnCallIndirect { .. }
+                        | Terminator::Unreachable => {}
+                    }
+                    for w in 0..words {
+                        let next = use_bits[row + w] | (live_out[row + w] & !def_bits[row + w]);
+                        if next != live_in[row + w] {
+                            live_in[row + w] = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
         Some(Self {
             func_idx,
             f,
             layout,
-            strict_ancestors,
-            captured_from,
+            captures,
+            words,
+            live_in,
+            live_out,
         })
+    }
+
+    fn strictly_dominates(&self, anc: usize, mut bi: usize) -> bool {
+        let n = self.f.blocks.len();
+        while bi != 0 {
+            let p = self.f.blocks[bi].parent as usize;
+            if p >= n || p == bi {
+                return false;
+            }
+            if p == anc {
+                return true;
+            }
+            bi = p;
+        }
+        false
+    }
+
+    fn for_each_live_in(&self, bi: usize, mut cb: impl FnMut(usize, usize)) {
+        self.for_each_bit(&self.live_in, bi, &mut cb);
+    }
+
+    fn for_each_live_out(&self, bi: usize, mut cb: impl FnMut(usize, usize)) {
+        self.for_each_bit(&self.live_out, bi, &mut cb);
+    }
+
+    fn for_each_bit(&self, bits: &[u64], bi: usize, cb: &mut impl FnMut(usize, usize)) {
+        if self.words == 0 {
+            return;
+        }
+        let row = bi * self.words;
+        for w in 0..self.words {
+            let mut word = bits[row + w];
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let k = w * 64 + tz;
+                let (ab, av) = self.captures[k];
+                cb(ab, av);
+                word &= word - 1;
+            }
+        }
     }
 }
 
@@ -7989,13 +8089,13 @@ fn emit_freeze_stub(
                     live.insert(reg, vals[arg_idx as usize]);
                 }
             }
-            for &anc in &fctx.strict_ancestors[t] {
-                for &av in &fctx.captured_from[anc] {
+            fctx.for_each_live_in(t, |anc, av| {
+                if fctx.strictly_dominates(anc, t) {
                     let reg = fctx.layout.val_regs[anc][av];
                     live.entry(reg)
                         .or_insert_with(|| b.use_var(block_vars[anc][av]));
                 }
-            }
+            });
             (target, 0, live)
         }
         FreezeSite::Inst {
@@ -8023,23 +8123,23 @@ fn emit_freeze_stub(
                 inst.for_each_operand(&mut note);
             }
             blk.term.for_each_operand(&mut note);
-            for &av in &fctx.captured_from[bi] {
-                if av < defined {
-                    live_local.insert(av);
-                }
-            }
             let mut live = std::collections::BTreeMap::new();
             for av in live_local {
                 let reg = fctx.layout.val_regs[bi][av];
                 live.insert(reg, vals[av]);
             }
-            for &anc in &fctx.strict_ancestors[bi] {
-                for &av in &fctx.captured_from[anc] {
-                    let reg = fctx.layout.val_regs[anc][av];
+            fctx.for_each_live_out(bi, |ab, av| {
+                if ab == bi {
+                    if av < defined {
+                        let reg = fctx.layout.val_regs[bi][av];
+                        live.entry(reg).or_insert(vals[av]);
+                    }
+                } else if fctx.strictly_dominates(ab, bi) {
+                    let reg = fctx.layout.val_regs[ab][av];
                     live.entry(reg)
-                        .or_insert_with(|| b.use_var(block_vars[anc][av]));
+                        .or_insert_with(|| b.use_var(block_vars[ab][av]));
                 }
-            }
+            });
             (bi as u32, inst_idx as u32, live)
         }
     };
@@ -12583,5 +12683,94 @@ block 2 (n: i64, f: f64, vv: v128) {
         assert_eq!(snap.frames.len(), 5);
         assert_eq!(snap.frames[4].block, 1);
         assert_eq!(snap.frames[4].inst, 2); // advanced past `c = call.cap ...` (inst 1 -> 2)
+    }
+
+    #[test]
+    fn freeze_ctx_exact_backward_liveness_3395() {
+        use temen_ir::{BinOp, Block, Func, Inst, IntTy, Module, Terminator, ValType};
+        // Diamond CFG:
+        //   b0 (cond: i32) -> defines v1=10, v2=20, v3=30; br_if cond b1 else b2
+        //   b1 (parent 0, captures (0,1)) -> uses (0,1); br b3
+        //   b2 (parent 0, captures (0,2)) -> uses (0,2); br b3
+        //   b3 (parent 0, captures (0,3)) -> returns (0,3)
+        let f = Func {
+            params: vec![ValType::I32],
+            results: vec![ValType::I64],
+            blocks: vec![
+                Block {
+                    params: vec![ValType::I32],
+                    parent: 0,
+                    captures: vec![],
+                    insts: vec![Inst::ConstI64(10), Inst::ConstI64(20), Inst::ConstI64(30)],
+                    term: Terminator::BrIf {
+                        cond: 0,
+                        then_blk: 1,
+                        then_args: vec![],
+                        else_blk: 2,
+                        else_args: vec![],
+                    },
+                },
+                Block {
+                    params: vec![],
+                    parent: 0,
+                    captures: vec![(0, 1)],
+                    insts: vec![Inst::IntBin {
+                        ty: IntTy::I64,
+                        op: BinOp::Add,
+                        a: 0,
+                        b: 0,
+                    }],
+                    term: Terminator::Br {
+                        target: 3,
+                        args: vec![],
+                    },
+                },
+                Block {
+                    params: vec![],
+                    parent: 0,
+                    captures: vec![(0, 2)],
+                    insts: vec![Inst::IntBin {
+                        ty: IntTy::I64,
+                        op: BinOp::Add,
+                        a: 0,
+                        b: 0,
+                    }],
+                    term: Terminator::Br {
+                        target: 3,
+                        args: vec![],
+                    },
+                },
+                Block {
+                    params: vec![],
+                    parent: 0,
+                    captures: vec![(0, 3)],
+                    insts: vec![],
+                    term: Terminator::Return(vec![0]),
+                },
+            ],
+        };
+        let mut m = Module::default();
+        m.funcs.push(f);
+        let fctx = FreezeCtx::new(&m, 0, &m.funcs[0]).expect("FreezeCtx");
+
+        let collect_in = |bi: usize| {
+            let mut v = Vec::new();
+            fctx.for_each_live_in(bi, |a, b| v.push((a, b)));
+            v
+        };
+        let collect_out = |bi: usize| {
+            let mut v = Vec::new();
+            fctx.for_each_live_out(bi, |a, b| v.push((a, b)));
+            v
+        };
+        assert_eq!(collect_in(0), vec![]);
+        assert_eq!(collect_out(0), vec![(0, 1), (0, 2), (0, 3)]);
+        // Sibling captures `(0, 2)` and `(0, 1)` must NOT leak into the opposite branch.
+        assert_eq!(collect_in(1), vec![(0, 1), (0, 3)]);
+        assert_eq!(collect_out(1), vec![(0, 3)]);
+        assert_eq!(collect_in(2), vec![(0, 2), (0, 3)]);
+        assert_eq!(collect_out(2), vec![(0, 3)]);
+        assert_eq!(collect_in(3), vec![(0, 3)]);
+        assert_eq!(collect_out(3), vec![]);
     }
 }
