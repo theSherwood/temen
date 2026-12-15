@@ -19,8 +19,8 @@ pub mod debug;
 pub mod driver;
 pub mod durable;
 pub mod jit;
+pub mod ladder;
 pub mod mem;
-pub mod moment;
 pub mod page_image;
 pub mod parallel;
 pub mod pic_link;
@@ -47,18 +47,15 @@ pub use debug::{
 };
 pub use driver::{
     probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PowerboxSlotKind,
-    PowerboxSummary, PumpStep, RunOutput, TrapFrameLoc,
+    PowerboxSummary, PumpStep, RunOutput, SessionCheckpoint, TrapFrameLoc,
 };
 pub use durable::{module_digest, thaw, thaw_artifact, thaw_with_args, BackedMapping};
 pub use jit::{
     unit_uses_ref_func, validate_and_link_unit, JitDurableMode, JitGrantConfig,
     DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS,
 };
+pub use ladder::{CheckpointLadder, LadderRung};
 pub use mem::BytecodeMem;
-pub use moment::{
-    CheckpointLadder, Ladder, LadderRung, Moment, MomentReactor, ReactorInput, ReactorTimeline,
-    Refusal, SteppableReactor,
-};
 pub use page_image::{LiveBackedPage, PageEntry, PageImage};
 pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
@@ -437,6 +434,13 @@ pub trait CapHandler: Send + Sync {
     /// [`Self::call_ex`]. Defaults to `false` (strict fail-closed `Powerbox` binding).
     fn handles_external_powerbox(&self) -> bool {
         false
+    }
+
+    /// Optional durability gate checked before both durable freeze (`validate_durable_cut`) and
+    /// in-memory `DomainSession::capture_checkpoint` (`#3391`). Return `Err(reason)` if this
+    /// handler owns non-serializable live host state (such as a live WebGPU device).
+    fn check_durable(&self) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Optional durable host-capability state blobs carried in snapshot `TAG_HOST_CAPS`

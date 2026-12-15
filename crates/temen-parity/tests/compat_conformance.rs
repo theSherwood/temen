@@ -5,7 +5,7 @@
 //! shared harness over the `wasm32`-clean portable probes in `temen_parity::probes`:
 //!
 //! 1. **All 14 `Mechanic` probes × all 15 native `Runner`s** (including `FreezeParallel`,
-//!    `FreezeCrossEngine`, `FreezeHeld`, `FreezeDebugger`, `FreezeReactor`, and `PicLibrary`),
+//!    `FreezeCrossEngine`, `FreezeHeld`, `FreezeDebugger`, `FreezeSession`, and `PicLibrary`),
 //!    enforced bidirectionally against `temen_parity::compat::mechanic_exception`.
 //! 2. **Live-attach & reverse-execution pin** (`Cranelift` mid-loop freeze →
 //!    `RuntimeDebugSession::from_artifact_bytes` → forward step → `step_back` → resume).
@@ -585,8 +585,8 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
             stopper.close();
             end
         }
-        Runner::ReactorOneShot | Runner::ReactorHeld => {
-            let held = runner == Runner::ReactorHeld;
+        Runner::SessionOneShot | Runner::SessionHeld => {
+            let held = runner == Runner::SessionHeld;
             let Ok(eng) = compile_bytecode(&m) else {
                 return End::Declined;
             };
@@ -854,7 +854,7 @@ fn run_mechanic_once(runner: Runner, probe: &MechanicProbe, armed: bool) -> End 
             dbg_stopper.close();
             end
         }
-        Runner::FreezeReactor => {
+        Runner::FreezeSession => {
             // Run frame 0 on `DomainSession`, capture `freeze_idle()`, restore via
             // `DomainSession::from_artifact()`, and run frame 1!
             let dm = ensure_durable_mem(&m);
@@ -1549,7 +1549,7 @@ fn previously_unaudited_capabilities_run_identically_across_engines() {
         Runner::Cranelift,
         Runner::HeldCoop,
         Runner::Debugger,
-        Runner::ReactorOneShot,
+        Runner::SessionOneShot,
         Runner::FreezeCoop,
     ] {
         let got = run_mechanic_once(runner, &post_probe, false);
@@ -1583,7 +1583,7 @@ fn previously_unaudited_capabilities_run_identically_across_engines() {
         Runner::Cranelift,
         Runner::HeldCoop,
         Runner::Debugger,
-        Runner::ReactorOneShot,
+        Runner::SessionOneShot,
     ] {
         if runner == Runner::Cranelift && !temen_jit::fiber_supported() {
             continue;

@@ -1,5 +1,5 @@
 //! The **reactor** run model + `keyboard` capability (Doom slice 2) — the interactive/graphical path.
-//! Unlike single-shot `onramp_exec`, an [`OnrampReactor`] instantiates once and calls the guest's
+//! Unlike single-shot `onramp_exec`, an [`OnrampSession`] instantiates once and calls the guest's
 //! exported `tick` per frame, persisting globals/BSS between frames, presenting a frame through
 //! `display` and draining input through `keyboard`. The browser drives it in a requestAnimationFrame
 //! loop; the wasm `temen_onramp_{open,frame,key,close}` exports wrap these same methods.
@@ -14,7 +14,7 @@
 //!   mapped window**; the glider only advances if the reactor persists the *whole* guest memory
 //!   (heap included) between frames — the Doom heap-persistence proof (slice 3).
 
-use temen_browser::{Frame, OnrampReactor, STATUS_OK};
+use temen_browser::{Frame, OnrampSession, STATUS_OK};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -23,14 +23,14 @@ const BOX: u32 = 8;
 const LEFT: i32 = 37;
 const RIGHT: i32 = 39;
 
-fn open() -> OnrampReactor {
+fn open() -> OnrampSession {
     let bytes = include_bytes!("fixtures/bounce.temen");
     let m = temen_encode::decode_module(bytes).expect("decode bounce.temen");
-    OnrampReactor::open(&m).expect("open the bounce reactor")
+    OnrampSession::open(&m).expect("open the bounce reactor")
 }
 
 /// Run one frame and return the presented frame (panicking if the guest presented none or errored).
-fn step(r: &mut OnrampReactor) -> Frame {
+fn step(r: &mut OnrampSession) -> Frame {
     let (status, _stdout) = r.frame();
     assert_eq!(status, STATUS_OK, "tick should keep going");
     r.take_frame().expect("tick presented a frame")
@@ -92,10 +92,10 @@ fn reactor_responds_to_input() {
 
 // ---- heap-persistence (Doom slice 3): Conway's Game of Life over a malloc heap -------------------
 
-fn open_life() -> OnrampReactor {
+fn open_life() -> OnrampSession {
     let bytes = include_bytes!("fixtures/life.temen");
     let m = temen_encode::decode_module(bytes).expect("decode life.temen");
-    OnrampReactor::open(&m).expect("open the life reactor")
+    OnrampSession::open(&m).expect("open the life reactor")
 }
 
 /// Live-cell count and the top-left of their bounding box (live = amber `(255,200,40)`), recovering
@@ -155,10 +155,10 @@ fn reactor_persists_the_malloc_heap_across_frames() {
 }
 
 /// Open the interactive Mandelbrot-zoom reactor (`display/mandelzoom.c`).
-fn open_mandel() -> OnrampReactor {
+fn open_mandel() -> OnrampSession {
     let bytes = include_bytes!("fixtures/mandelzoom.temen");
     let m = temen_encode::decode_module(bytes).expect("decode mandelzoom.temen");
-    OnrampReactor::open(&m).expect("open the mandelzoom reactor")
+    OnrampSession::open(&m).expect("open the mandelzoom reactor")
 }
 
 /// (in-set black pixels, escaped colored pixels) of a frame.
@@ -227,6 +227,6 @@ func 1 (i64) -> (i32) {
 ",
     )
     .expect("parse");
-    let mut r = OnrampReactor::open(&m).expect("main runs on its data stack");
+    let mut r = OnrampSession::open(&m).expect("main runs on its data stack");
     assert_eq!(r.frame().0, STATUS_OK);
 }

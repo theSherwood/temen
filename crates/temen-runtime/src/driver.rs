@@ -13332,11 +13332,142 @@ pub(crate) fn run_thawed_entry(
     })
 }
 
-/// Persistent multi-call reactor session over a single [`DomainWorld`] (`#3204`).
+/// Canonical in-memory idle checkpoint of a [`DomainSession`] (`#3391`).
+///
+/// Shares the exact same 4 KiB page-deduped [`crate::PageImage`] substrate and
+/// `CapHandler::{check_durable, snapshot_host_caps, restore_host_caps}` contract as
+/// [`DomainSession::freeze_idle`] and `RuntimeDebugSession` (`INVARIANTS.md` #13/#15), while
+/// restoring in-place in sub-millisecond time for 60 FPS interactive scrubbing.
+///
+/// Stores `Weak<DomainWorld>` for any passive `LiveOffer` domains so holding checkpoints inside a
+/// [`crate::CheckpointLadder`] never inflates `Arc::strong_count` during [`DomainSession::freeze_idle`].
+#[derive(Clone)]
+pub struct SessionCheckpoint {
+    mem: Option<crate::page_image::PageImage>,
+    used_fuel: u64,
+    grown_mem_bytes: u64,
+    host_caps: Vec<(String, Vec<u8>)>,
+    passive_mems: Vec<(
+        std::sync::Weak<DomainWorld>,
+        Option<crate::page_image::PageImage>,
+        u64,
+    )>,
+}
+
+impl SessionCheckpoint {
+    /// Standalone heap payload bytes held by this checkpoint's root and passive [`crate::PageImage`]s.
+    pub fn held_bytes(&self) -> usize {
+        let root = self.mem.as_ref().map_or(0, |m| m.held_bytes());
+        let passive: usize = self
+            .passive_mems
+            .iter()
+            .filter_map(|(_, img, _)| img.as_ref())
+            .map(|m| m.held_bytes())
+            .sum();
+        root + passive
+    }
+
+    /// Mapped root window byte extent `[0, mapped_bytes)` captured by this checkpoint.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mem.as_ref().map_or(0, |m| m.mapped_bytes())
+    }
+
+    /// Root [`crate::PageImage`] captured by this checkpoint, if the session has memory.
+    pub fn page_image(&self) -> Option<&crate::page_image::PageImage> {
+        self.mem.as_ref()
+    }
+
+    /// Named host-capability state blobs captured at this checkpoint.
+    pub fn host_caps(&self) -> &[(String, Vec<u8>)] {
+        &self.host_caps
+    }
+
+    /// Root `used_fuel` recorded at this checkpoint.
+    pub fn used_fuel(&self) -> u64 {
+        self.used_fuel
+    }
+}
+
+impl crate::ladder::LadderRung for SessionCheckpoint {
+    fn share_with(&mut self, below: &Self) {
+        if let (Some(ref mut img), Some(ref prev)) = (&mut self.mem, &below.mem) {
+            img.share_with(prev);
+        }
+        for (weak, img_opt, _) in &mut self.passive_mems {
+            if let Some(ref mut img) = img_opt {
+                if let Some((_, Some(prev), _)) = below
+                    .passive_mems
+                    .iter()
+                    .find(|(pw, _, _)| std::sync::Weak::ptr_eq(weak, pw))
+                {
+                    img.share_with(prev);
+                }
+            }
+        }
+    }
+
+    fn unique_bytes_beyond(&self, below: Option<&Self>) -> usize {
+        let mut total = match &self.mem {
+            Some(img) => img.unique_bytes_beyond(below.and_then(|b| b.mem.as_ref())),
+            None => 0,
+        };
+        for (weak, img_opt, _) in &self.passive_mems {
+            if let Some(ref img) = img_opt {
+                let prev = below.and_then(|b| {
+                    b.passive_mems
+                        .iter()
+                        .find(|(pw, _, _)| std::sync::Weak::ptr_eq(weak, pw))
+                        .and_then(|(_, p, _)| p.as_ref())
+                });
+                total += img.unique_bytes_beyond(prev);
+            }
+        }
+        total
+    }
+}
+
+fn capture_world_page_image(world: &DomainWorld) -> Option<crate::page_image::PageImage> {
+    let img = world.image();
+    if let Some(ref bm) = img.bytecode_mem {
+        return Some(crate::page_image::PageImage::capture_bytecode_mem(bm, None));
+    }
+    drop(img);
+    world
+        .guest_mem_arc()
+        .map(|m| crate::page_image::PageImage::capture_guest_mem(m.as_ref(), &[]))
+}
+
+fn restore_world_page_image(
+    world: &DomainWorld,
+    snap: Option<&crate::page_image::PageImage>,
+) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+    use temen_snapshot::runtime::RuntimeSnapshotError;
+    let Some(page_img) = snap else {
+        return Ok(());
+    };
+    let img = world.image();
+    if let Some(ref bm) = img.bytecode_mem {
+        if !page_img.restore_bytecode_mem(bm) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "failed to restore SessionCheckpoint into BytecodeMem",
+            ));
+        }
+        return Ok(());
+    }
+    drop(img);
+    let Some(gm) = world.guest_mem_arc() else {
+        return Err(RuntimeSnapshotError::Malformed(
+            "SessionCheckpoint has memory image for memoryless domain",
+        ));
+    };
+    page_img.restore_guest_mem_with_regions(gm.as_ref(), &[], None)
+}
+
+/// Persistent multi-call domain session over a single [`DomainWorld`] (`#3204`, `#3391`).
 ///
 /// Preserves guest memory, powerbox capabilities, and budget accounting across repeated calls to
-/// exported functions (`call_export` / `call_func`) on both `Engine::Bytecode` and
-/// `Engine::Cranelift` — zero snapshot round-tripping between calls.
+/// exported functions (`call_export` / `call_func` / `begin_pump` / `call_held`) on both
+/// `Engine::Bytecode` and `Engine::Cranelift` — zero snapshot round-tripping between calls.
 pub struct DomainSession {
     world: Arc<DomainWorld>,
     mode: RunMode,
@@ -13359,6 +13490,109 @@ impl DomainSession {
             deadline,
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Capture an in-memory [`SessionCheckpoint`] at an idle call boundary for fast page-deduped
+    /// scrubbing inside a [`crate::CheckpointLadder`] (`#3391`).
+    ///
+    /// Uses the same `CapHandler::{check_durable, snapshot_host_caps}` contract as
+    /// [`Self::freeze_idle`], plus captures any live passive `LiveOffer` domains' windows.
+    pub fn capture_checkpoint(
+        &self,
+    ) -> Result<SessionCheckpoint, temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "cannot checkpoint a closed DomainSession",
+            ));
+        }
+        self.world
+            .caps
+            .check_durable()
+            .map_err(RuntimeSnapshotError::NonDurable)?;
+        let mem = capture_world_page_image(&self.world);
+        let used_fuel = self.fuel_used();
+        let grown_mem_bytes = *self
+            .world
+            .grown_mem_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let host_caps = self.world.caps.snapshot_host_caps();
+
+        // Capture any live passive `LiveOffer` domains owned by this session using `Weak` handles.
+        let mut seen_passive: std::collections::HashSet<crate::durable::WorldKey> =
+            std::collections::HashSet::new();
+        let mut passive_mems = Vec::new();
+        {
+            let pb = self.world.powerbox.lock_read();
+            for (_, entry) in pb.caps.live() {
+                if let CapKind::LiveOffer(lo) = &entry.kind {
+                    if lo.target.passive.get().is_some()
+                        && lo.target.domain.terminal_exit().is_none()
+                        && seen_passive.insert(crate::durable::world_key(&lo.target))
+                    {
+                        lo.target
+                            .caps
+                            .check_durable()
+                            .map_err(RuntimeSnapshotError::NonDurable)?;
+                        let pw_img = capture_world_page_image(&lo.target);
+                        let pw_grown = *lo
+                            .target
+                            .grown_mem_bytes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        passive_mems.push((Arc::downgrade(&lo.target), pw_img, pw_grown));
+                    }
+                }
+            }
+        }
+
+        Ok(SessionCheckpoint {
+            mem,
+            used_fuel,
+            grown_mem_bytes,
+            host_caps,
+            passive_mems,
+        })
+    }
+
+    /// Rewind this idle [`DomainSession`] in-place to `cp`, restoring guest memory, passive
+    /// `LiveOffer` domain memory, `CapHandler` host-capability states, and fuel accounting
+    /// (`#3391`).
+    pub fn restore_checkpoint(
+        &mut self,
+        cp: &SessionCheckpoint,
+    ) -> Result<(), temen_snapshot::runtime::RuntimeSnapshotError> {
+        use temen_snapshot::runtime::RuntimeSnapshotError;
+        if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "cannot restore checkpoint into a closed DomainSession",
+            ));
+        }
+        restore_world_page_image(&self.world, cp.mem.as_ref())?;
+        for (weak_pw, pw_img, pw_grown) in &cp.passive_mems {
+            let Some(pw_world) = weak_pw.upgrade() else {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "SessionCheckpoint passive domain no longer alive",
+                ));
+            };
+            restore_world_page_image(&pw_world, pw_img.as_ref())?;
+            *pw_world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = *pw_grown;
+        }
+        self.world
+            .caps
+            .restore_host_caps(&cp.host_caps)
+            .map_err(RuntimeSnapshotError::Malformed)?;
+        *self
+            .world
+            .grown_mem_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cp.grown_mem_bytes;
+        self.set_fuel_used(cp.used_fuel);
+        Ok(())
     }
 
     /// Snapshot this idle [`DomainSession`]'s memory (`PageImage`), powerbox handles, budgets,

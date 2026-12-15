@@ -162,6 +162,21 @@ impl CapHandler for CapRouter {
             .is_some_and(|fb| fb.handles_external_powerbox())
     }
 
+    fn check_durable(&self) -> Result<(), &'static str> {
+        let mut seen = std::collections::HashSet::new();
+        for h in self
+            .by_type_handle
+            .values()
+            .chain(self.by_type.values())
+            .chain(self.fallback.iter())
+        {
+            if seen.insert(Arc::as_ptr(h) as *const () as usize) {
+                h.check_durable()?;
+            }
+        }
+        Ok(())
+    }
+
     fn snapshot_host_caps(&self) -> Vec<(String, Vec<u8>)> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();

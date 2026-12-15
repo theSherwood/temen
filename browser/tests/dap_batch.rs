@@ -264,7 +264,7 @@ fn array_pump_batches_requests_in_one_crossing() {
     }
 
     // 5) Export idle v61 artifact (`idle = 1` finishes the in-flight `tick()` cleanly and exposes
-    //    its display framebuffer) and thaw right back into the fast OnrampReactor.
+    //    its display framebuffer) and thaw right back into the fast OnrampSession.
     assert_eq!(
         temen_browser::temen_dap_freeze_artifact(1),
         0,
@@ -283,7 +283,7 @@ fn array_pump_batches_requests_in_one_crossing() {
         "completing tick in DAP published a framebuffer"
     );
 
-    // 6) Thaw back into OnrampReactor and tick smoothly.
+    // 6) Thaw back into OnrampSession and tick smoothly.
     assert_eq!(
         temen_browser::temen_onramp_thaw(
             exported_artifact.as_ptr(),
@@ -296,7 +296,7 @@ fn array_pump_batches_requests_in_one_crossing() {
             0,
         ),
         0,
-        "thaw exported DAP artifact back into OnrampReactor"
+        "thaw exported DAP artifact back into OnrampSession"
     );
     run_one_frame();
     assert!(
