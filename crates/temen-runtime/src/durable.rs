@@ -13,17 +13,18 @@ use std::sync::Arc;
 use temen_encode::{digest256, encode_module};
 use temen_ir::Module;
 use temen_kernel::{
-    BudgetId, BudgetSnapshot, BudgetTree, DomainId, GuestMem, Limits, SharedBacking,
+    BudgetId, BudgetSnapshot, BudgetTree, DomainId, GuestMem, Limits, SharedBacking, SvcReply,
 };
 use temen_snapshot::runtime::{
     decode_runtime_artifact, encode_runtime_artifact, AnimatedProviderSnap, BudgetNodeSnap,
-    ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap, FiberSnap,
-    PageSnap, RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap,
-    TwinSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
+    ContextFramesKind, ContextFramesSnap, DetachedChildSnap, DurableHandleKind, DurableHandleSnap,
+    FiberSnap, PageSnap, PendingAnimatedCallSnap, PendingLiveCallSnap, PendingSvcReqSnap,
+    RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, SettledSvcReplySnap,
+    SvcNotifySnap, ThreadSnap, TwinSnap, OFFER_POLICY_SINGLE, OFFER_POLICY_THREADED,
 };
 use temen_snapshot::PAGE;
 
-use crate::driver::{run_thawed_entry, DomainWorld, RunOutput};
+use crate::driver::{run_thawed_entry, DomainWorld, InlineParkKind, RunOutput};
 use crate::page_image::PageImage;
 use crate::powerbox::{AnimatedProvider, CapKind, OfferPolicy, PendingLiveCall};
 use crate::region::RuntimeSharedRegion;
@@ -232,26 +233,76 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                          anim_refs: &mut HashMap<usize, (Arc<AnimatedProvider>, usize, bool)>,
                          anim_order: &mut Vec<usize>|
      -> Result<(), RuntimeSnapshotError> {
+        let w_rt = Arc::as_ptr(&w.runtime) as usize;
+        // Cut-internal `self.svc_notify` doorbell (`#3374`): allowed when backed by a cut-internal,
+        // non-sealed `RegionPostNotifier` whose `SharedRegion` has no outside writers; external or
+        // opaque hooks still fail closed.
         if w.serve.has_notifier() {
-            return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
+            if is_animated_inner {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "live svc_notify hook inside AnimatedProvider",
+                ));
+            }
+            let post_guard = w.svc_notify_post.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref notifier) = *post_guard else {
+                return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
+            };
+            if notifier.region.outside_writers() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "SharedRegion has outside writers",
+                ));
+            }
+            if notifier.region.is_write_sealed() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "svc_notify on sealed region",
+                ));
+            }
+            // `w.svc_notify_post` and `w.serve` share the single `Arc<RegionPostNotifier>` which
+            // owns one `Arc<RuntimeSharedRegion>`.
+            let e = regs
+                .entry(notifier.region.region_id())
+                .or_insert_with(|| (Arc::clone(&notifier.region), 0));
+            e.1 += 1;
         }
-        // Check for un-drained external or in-flight cut-internal offer RPCs.
+        // Check caller-side `pending_live_calls`: cut-internal `AwaitingReply` with a live
+        // `ServeQueue` `CallId` is durable (`#3374`); external targets, held-domain deferred calls,
+        // and fork-twin handoffs/reaps fail closed.
         {
             let pending = w
                 .pending_live_calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(plc) = pending.values().next() {
+            if is_animated_inner && !pending.is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight Offer call inside AnimatedProvider",
+                ));
+            }
+            for plc in pending.values() {
                 match plc {
-                    PendingLiveCall::AwaitingReply { target_world, .. } => {
-                        if domain_indices.contains_key(&world_key(target_world)) {
+                    PendingLiveCall::AwaitingReply {
+                        target_world,
+                        call_id,
+                        reply_slot,
+                        ..
+                    } => {
+                        if !domain_indices.contains_key(&world_key(target_world)) {
                             return Err(RuntimeSnapshotError::NonDurable(
-                                "in-flight cut-internal Offer call (tracked in #3374)",
+                                "in-flight external Offer call did not drain",
                             ));
                         }
-                        return Err(RuntimeSnapshotError::NonDurable(
-                            "in-flight external Offer call did not drain",
-                        ));
+                        if call_id.0 == 0 {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "in-flight held-domain Offer call",
+                            ));
+                        }
+                        if matches!(
+                            reply_slot.take(),
+                            Some(SvcReply::CloneCaller { .. } | SvcReply::WaitTwin { .. })
+                        ) {
+                            return Err(RuntimeSnapshotError::NonDurable(
+                                "in-flight fork twin handoff",
+                            ));
+                        }
                     }
                     PendingLiveCall::WaitingTwin { .. } => {
                         return Err(RuntimeSnapshotError::NonDurable("in-flight fork twin reap"));
@@ -259,20 +310,77 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
         }
+        // Check server-side `active_serve_reqs`: cut-internal callers are durable (`#3374`);
+        // external callers fail closed.
         {
             let active = w
                 .active_serve_reqs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let w_rt = Arc::as_ptr(&w.runtime) as usize;
+            if is_animated_inner && !active.is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight Offer call inside AnimatedProvider",
+                ));
+            }
             for req in active.values() {
                 if !req.replied {
                     if let Some(cid) = req.caller_domain {
-                        if domain_indices.contains_key(&(w_rt, cid)) {
+                        if !domain_indices.contains_key(&(w_rt, cid)) {
                             return Err(RuntimeSnapshotError::NonDurable(
-                                "in-flight cut-internal Offer call (tracked in #3374)",
+                                "in-flight external Offer call did not drain",
                             ));
                         }
+                    }
+                }
+            }
+        }
+        // Check `ServeQueue` in-flight & unread queued requests: cut-internal RPCs are durable
+        // (`#3374`); external, cross-runtime, and demand-pager requests fail closed.
+        {
+            let (has_page_sink, in_flight) = w.serve.in_flight_summary();
+            if has_page_sink {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight demand-pager fault in ServeQueue",
+                ));
+            }
+            if is_animated_inner && !in_flight.is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight Offer call inside AnimatedProvider",
+                ));
+            }
+            for (_, caller_dom, is_cross_runtime) in in_flight {
+                if is_cross_runtime {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "in-flight cross-runtime Offer call",
+                    ));
+                }
+                if let Some(cid) = caller_dom {
+                    if !domain_indices.contains_key(&(w_rt, cid)) {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "in-flight external Offer call did not drain",
+                        ));
+                    }
+                }
+            }
+            let queued = w.serve.snapshot_queued();
+            if is_animated_inner && !queued.is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "queued Offer call inside AnimatedProvider",
+                ));
+            }
+            for q in queued {
+                if q.has_page_sink {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "queued demand-pager fault in ServeQueue",
+                    ));
+                }
+                if q.is_cross_runtime {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "in-flight cross-runtime Offer call",
+                    ));
+                }
+                if let Some(cid) = q.caller_domain {
+                    if !domain_indices.contains_key(&(w_rt, cid)) {
                         return Err(RuntimeSnapshotError::NonDurable(
                             "in-flight external Offer call did not drain",
                         ));
@@ -280,20 +388,24 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
                 }
             }
         }
-        if !w
-            .pending_animated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        // Credit cut-internal `PendingAnimatedCall` `Arc<AnimatedProvider>` references so Pass 4
+        // accurately classifies exclusive providers; Pass 4b verifies every parked animated call
+        // targets an exclusive cut-internal provider (`#3374`).
         {
-            return Err(RuntimeSnapshotError::NonDurable(
-                "in-flight parked AnimatedOffer call",
-            ));
-        }
-        if w.serve.has_domain_pending_or_in_flight() {
-            return Err(RuntimeSnapshotError::NonDurable(
-                "in-flight Offer call in ServeQueue",
-            ));
+            let pa_map = w.pending_animated.lock().unwrap_or_else(|e| e.into_inner());
+            if is_animated_inner && !pa_map.is_empty() {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "nested parked AnimatedOffer inside AnimatedProvider",
+                ));
+            }
+            for pa in pa_map.values() {
+                let ptr = Arc::as_ptr(&pa.provider) as usize;
+                let rec = anim_refs.entry(ptr).or_insert_with(|| {
+                    anim_order.push(ptr);
+                    (Arc::clone(&pa.provider), 0, true)
+                });
+                rec.1 += 1;
+            }
         }
 
         let pb = w.powerbox.lock_read();
@@ -470,6 +582,20 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
         }
     }
 
+    // Pass 4b: verify every parked `PendingAnimatedCall` in `Cut` targets an exclusive
+    // cut-internal `AnimatedProvider` (externally shared providers fail closed, `#3374`).
+    for w in std::iter::once(world).chain(child_worlds.iter().map(Arc::as_ref)) {
+        let pa_map = w.pending_animated.lock().unwrap_or_else(|e| e.into_inner());
+        for pa in pa_map.values() {
+            let ptr = Arc::as_ptr(&pa.provider) as usize;
+            if !animated_indices.contains_key(&ptr) {
+                return Err(RuntimeSnapshotError::NonDurable(
+                    "in-flight external AnimatedOffer call",
+                ));
+            }
+        }
+    }
+
     // Pass 5: verify SharedRegion and Pipe cut-closure.
     for (reg, cut_refs) in regions.values() {
         // `+ 1` accounts for our own temporary `Arc` stored inside `regions`.
@@ -495,7 +621,8 @@ pub(crate) fn validate_durable_cut_with_internal_powerboxes(
 }
 
 /// Register all cut-internal [`RuntimeSharedRegion`]s referenced by `world` (either from prior
-/// `cut_regions` or live `SharedRegion`/`RegionPost` handles) into the single cut-wide table.
+/// `cut_regions`, live `SharedRegion`/`RegionPost` handles, or armed `svc_notify`) into the
+/// single cut-wide table.
 pub(crate) fn collect_world_regions(
     world: &DomainWorld,
     cut_regions: &mut Vec<RegionSnap>,
@@ -506,6 +633,22 @@ pub(crate) fn collect_world_regions(
         region_id_to_idx.entry(r.id).or_insert_with(|| {
             let idx = cut_regions.len() as u32;
             cut_regions.push(r);
+            idx
+        });
+    }
+    if let Some(ref notifier) = *world
+        .svc_notify_post
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        let r = &notifier.region;
+        region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+            let idx = cut_regions.len() as u32;
+            cut_regions.push(RegionSnap {
+                id: r.region_id(),
+                bytes: r.snapshot_bytes(),
+                sealed_write: r.is_write_sealed(),
+            });
             idx
         });
     }
@@ -766,6 +909,113 @@ pub(crate) fn capture_domain_artifact(
         Vec::new()
     };
 
+    // Capture cut-internal `self.svc_notify` doorbell, unread queued `ServeQueue` requests,
+    // caller-side `PendingLiveCall` links, and parked `PendingAnimatedCall` frames (`#3374`).
+    let svc_notify = world
+        .svc_notify_post
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|notifier| {
+            region_id_to_idx
+                .get(&notifier.region.region_id())
+                .map(|&region_idx| SvcNotifySnap {
+                    region_idx,
+                    off: notifier.off,
+                    badge: notifier.badge,
+                })
+        });
+
+    let w_rt = Arc::as_ptr(&world.runtime) as usize;
+    let pending_svc_reqs: Vec<PendingSvcReqSnap> = world
+        .serve
+        .snapshot_queued()
+        .into_iter()
+        .map(|q| PendingSvcReqSnap {
+            call_id: q.call_id.0,
+            export_idx: q.export_idx,
+            op: q.op,
+            args: q.args,
+            caller_domain_idx: q
+                .caller_domain
+                .and_then(|cid| cut_plan.domain_indices.get(&(w_rt, cid)).copied()),
+        })
+        .collect();
+
+    let mut pending_calls: Vec<PendingLiveCallSnap> = {
+        let pending = world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(pending.len());
+        for (&ctx, plc) in pending.iter() {
+            if let PendingLiveCall::AwaitingReply {
+                target_world,
+                call_id,
+                reply_slot,
+                ..
+            } = plc
+            {
+                let Some(ctx_kind) = world.ctx_to_frames_kind(ctx) else {
+                    continue;
+                };
+                let Some(&target_domain_idx) =
+                    cut_plan.domain_indices.get(&world_key(target_world))
+                else {
+                    continue;
+                };
+                let settled_reply = match reply_slot.take() {
+                    None => None,
+                    Some(SvcReply::Ok(vals)) => Some(SettledSvcReplySnap::Ok(vals)),
+                    Some(SvcReply::Err(e)) => Some(SettledSvcReplySnap::Err(e)),
+                    Some(SvcReply::Trapped(t)) => Some(SettledSvcReplySnap::Trapped(t.code())),
+                    Some(SvcReply::CloneCaller { .. } | SvcReply::WaitTwin { .. }) => continue,
+                };
+                out.push(PendingLiveCallSnap {
+                    ctx_kind,
+                    target_domain_idx,
+                    call_id: call_id.0,
+                    settled_reply,
+                });
+            }
+        }
+        out
+    };
+    pending_calls.sort_by_key(|pc| pc.ctx_kind);
+
+    let mut pending_animated: Vec<PendingAnimatedCallSnap> = {
+        let pa_map = world
+            .pending_animated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(pa_map.len());
+        for (&ctx, pa) in pa_map.iter() {
+            let Some(caller_ctx_kind) = world.ctx_to_frames_kind(ctx) else {
+                continue;
+            };
+            let ptr = Arc::as_ptr(&pa.provider) as usize;
+            let Some(&provider_idx) = cut_plan.animated_indices.get(&ptr) else {
+                continue;
+            };
+            let mut exec_clone = pa.exec.clone();
+            if matches!(pa.park_kind, InlineParkKind::Futex) {
+                exec_clone.rewind_for_reexec();
+            }
+            let img = pa.provider.world.image();
+            if let Some(code) = img.thaw_bytecode_code() {
+                if let Ok(frames) = exec_clone.capture_frames(code, ContextFramesKind::Root) {
+                    out.push(PendingAnimatedCallSnap {
+                        caller_ctx_kind,
+                        provider_idx,
+                        frames,
+                    });
+                }
+            }
+        }
+        out
+    };
+    pending_animated.sort_by_key(|pa| pa.caller_ctx_kind);
+
     // Clone `cut_regions` AFTER capturing `animated_providers` so any regions referenced by
     // exclusive animated providers are included in the root `TAG_REGIONS` table!
     let regions = if is_root {
@@ -795,6 +1045,10 @@ pub(crate) fn capture_domain_artifact(
         context_frames,
         delta_base: None,
         animated_providers,
+        svc_notify,
+        pending_svc_reqs,
+        pending_calls,
+        pending_animated,
     }
 }
 

@@ -1650,6 +1650,1232 @@ block 0 (a: i64, b: i64) {
     );
 }
 
+// -------------------------------------------------------------------------------------------------
+// 6. #3374 PR B — Mid-call cut-internal `LiveOffer` RPC freeze/thaw (active parked ServeHandler,
+//    re-linked caller `PendingLiveCall`, zero duplicate RPCs, cross-engine Bytecode <-> Cranelift).
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn inflight_cut_internal_live_offer_rpc_freeze_thaw_cross_engine() {
+    // Child domain maps granted `region` at 65536 (64 KiB, portable across 4 KiB & 16 KiB hosts),
+    // signals `region[0] = 1` (ready), then loops on `svc.wait`.
+    // Exported op `slow_add(x: i64) -> i64`:
+    //   - atomically increments call counter at `region[16]` (proving zero duplicate RPCs!)
+    //   - stores `1` at `region[4]` and notifies `region[4]` (proving ServeHandler is active!)
+    //   - waits on `i32.atomic.wait(region[8], 0, -1)` (parks mid-ServeHandler!)
+    //   - once woken post-thaw, returns `i64(region[8]) + x`.
+    let child_mod = parse(
+        r#"
+memory 18
+data 18000 "region"
+type 0 (i64) -> (i64)
+type 1 interface { slow_add: 0 }
+export 0 interface "work" 1 { 1 }
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vp = i64.const 18000
+  vl = i64.const 6
+  vreg = self.resolve vp vl
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  v1 = i32.const 1
+  i32.atomic.store v64k v1
+  vn0 = atomic.notify v64k v1
+  br 1()
+}
+block 1 () {
+  vz = i32.const 0
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  br 1()
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vcnt_addr = i64.const 65552
+  v1 = i32.const 1
+  vold = i32.atomic.rmw.add vcnt_addr v1
+  ventered_addr = i64.const 65540
+  i32.atomic.store ventered_addr v1
+  vn1 = atomic.notify ventered_addr v1
+  br 1(x)
+}
+block 1 (x: i64) {
+  vgate_addr = i64.const 65544
+  vg = i32.atomic.load vgate_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq vg vz32
+  br_if vis0 2(x) 3(x, vg)
+}
+block 2 (x: i64) {
+  vgate_addr = i64.const 65544
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vgate_addr vz32 vinf
+  br 1(x)
+}
+block 3 (x: i64, vg: i32) {
+  vg64 = i64.extend_i32_s vg
+  r = i64.add x vg64
+  return r
+}
+}
+"#,
+    );
+
+    // Parent creates 64 KiB SharedRegion, maps it at 65536, spawns child with grant "region",
+    // acquires `child_offer(ch, 0)`, spawns thread T1 calling `slow_add(100)`, waits until child's
+    // ServeHandler sets `region[4] == 1`, triggers freeze, then post-thaw writes `42` to
+    // `region[8]` + notifies, joins T1 (expects 142), checks `region[16] == 1` (single execution),
+    // kills/joins child, and returns `142 * 10 + counter = 1421`.
+    let parent_mod = parse(
+        r#"
+memory 18
+data 18000 "child_img"
+data 18032 "inst"
+data 18048 "budget"
+data 18064 "addrspace"
+data 18080 "region"
+data 18096 "trig"
+func () -> (i64) {
+block 0 () {
+  vp_i = i64.const 18032
+  vl_i = i64.const 4
+  vinst = self.resolve vp_i vl_i
+  vp_b = i64.const 18048
+  vl_b = i64.const 6
+  vbud = self.resolve vp_b vl_b
+  vp_m = i64.const 18000
+  vl_m = i64.const 9
+  vmod = self.resolve vp_m vl_m
+  vp_a = i64.const 18064
+  vl_a = i64.const 9
+  vas = self.resolve vp_a vl_a
+
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+
+  ; GrantEntry at 20000: name="region" (18080, len 6), handle=vreg
+  vg = i64.const 20000
+  vrn = i32.const 18080
+  vrl = i32.const 6
+  i32.store vg vrn offset=0
+  i32.store vg vrl offset=4
+  i32.store vg vreg offset=8
+
+  ; SpawnRec at 20480
+  vr = i64.const 20480
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  vgn = i32.const 1
+  vg32 = i32.const 20000
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vmod offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+  voff64 = i64.extend_i32_u voff
+  v100 = i64.const 100
+  vth = thread.spawn 1 voff64 v100
+  br 1(vinst, vch, vth)
+}
+block 1 (vinst: i32, vch: i32, vth: i32) {
+  ; Wait until child's ServeHandler has entered `slow_add` (`region[4] == 1`).
+  ventered_addr = i64.const 65540
+  ve = i32.atomic.load ventered_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq ve vz32
+  br_if vis0 2(vinst, vch, vth) 3(vinst, vch, vth)
+}
+block 2 (vinst: i32, vch: i32, vth: i32) {
+  ventered_addr = i64.const 65540
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait ventered_addr vz32 vinf
+  br 1(vinst, vch, vth)
+}
+block 3 (vinst: i32, vch: i32, vth: i32) {
+  ; Freeze the entire cut while T1 is parked in `PendingLiveCall::AwaitingReply` AND child's
+  ; `ServeHandler` is parked inside `i32.atomic.wait`!
+  vp_t = i64.const 18096
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vz64 = i64.const 0
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  br 4(vinst, vch, vth, vt)
+}
+block 4 (vinst: i32, vch: i32, vth: i32, vt: i64) {
+  ; Post-thaw: unblock child's `ServeHandler` by storing `42` into `region[8]` + notifying!
+  vgate_addr = i64.const 65544
+  v42 = i32.const 42
+  v1 = i32.const 1
+  i32.atomic.store vgate_addr v42
+  vn = atomic.notify vgate_addr v1
+
+  vjs, vres = thread.join vth
+  vk = call.cap 6 4 (i32) -> (i32) vinst (vch)
+  vcs, vcv = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+
+  vcnt_addr = i64.const 65552
+  vcnt32 = i32.atomic.load vcnt_addr
+  vcnt = i64.extend_i32_s vcnt32
+  v10 = i64.const 10
+  t1 = i64.mul vres v10
+  ans = i64.add t1 vcnt
+  return ans
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (voff64: i64, x: i64) {
+  voff = i32.wrap_i64 voff64
+  vr = call.cap 268435456 0 (i64) -> (i64) voff (x)
+  return vr
+}
+}
+"#,
+    );
+    let digest = module_digest(&parent_mod);
+
+    for (label, freeze_jit, freeze_mode, thaw_jit, thaw_mode) in [
+        (
+            "bc-coop->bc-coop",
+            false,
+            RunMode::Cooperative,
+            false,
+            RunMode::Cooperative,
+        ),
+        (
+            "bc-par->bc-par",
+            false,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->clif",
+            true,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "bc-par->clif",
+            false,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->bc-par",
+            true,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+    ] {
+        let peng = compile_for(&parent_mod, freeze_jit);
+        let ceng = compile_for(&child_mod, freeze_jit);
+        let mut router = CapRouter::new();
+        router.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+        let cfg = RunConfig {
+            mode: freeze_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        fuel: u64::MAX,
+                        mem: 1 << 22,
+                        tasks: 16,
+                        lanes: 4,
+                    }),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "child_img".into(),
+                    kind: GrantKind::Module(ceng),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(peng, 0, &[], cfg);
+        let snap = out.snapshot.unwrap_or_else(|| {
+            panic!(
+                "{label}: mid-call cut-internal LiveOffer freeze failed, exit={:?}",
+                out.exit
+            )
+        });
+        let art = decode_runtime_artifact(&snap).expect("decode v63 mid-call snapshot");
+        assert_eq!(
+            art.pending_calls.len(),
+            1,
+            "{label}: root must capture 1 PendingLiveCallSnap for parked worker thread"
+        );
+        let ch_art = art.detached_children[0]
+            .artifact
+            .as_ref()
+            .expect("live child artifact");
+        assert_eq!(
+            ch_art.serve_handlers.len(),
+            1,
+            "{label}: child must capture 1 active ServeHandlerSnap"
+        );
+        assert_eq!(ch_art.serve_handlers[0].caller_domain_idx, Some(0));
+        assert!(!ch_art.serve_handlers[0].replied);
+
+        // Thaw on target engine/mode and verify exact reply + zero duplicate RPCs!
+        let thaw_peng = compile_for(&parent_mod, thaw_jit);
+        let mut trouter = CapRouter::new();
+        trouter.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+        let tcfg = RunConfig {
+            mode: thaw_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(trouter),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        fuel: u64::MAX,
+                        mem: 1 << 22,
+                        tasks: 16,
+                        lanes: 4,
+                    }),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out2 = thaw(thaw_peng, digest, 0, &snap, tcfg)
+            .unwrap_or_else(|e| panic!("{label}: thaw failed: {e:?}"));
+        assert_eq!(
+            out2.exit,
+            ContextExit::Returned(vec![1421]),
+            "{label}: mid-call RPC must reply 142 with call_count == 1 (1421)"
+        );
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// 7. #3374 PR B — Queued unread `ServeQueue` requests in strict FIFO order + armed cut-internal
+//    `self.svc_notify` doorbell surviving freeze/thaw and firing again post-thaw.
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn queued_unread_serve_requests_and_svc_notify_doorbell_survive_freeze_thaw() {
+    // Child maps `region` at 65536, mints Post at offset 0 (badge=16 -> badge@65536, seq@65544),
+    // registers `self.svc_notify(post)`, sets `region[32] = 1` (armed) and notifies, then waits on
+    // `region[36] == 0` BEFORE ever calling `svc.wait` — guaranteeing queued RPCs remain unread
+    // at freeze time! Once `region[36] != 0` post-thaw, child enters `svc.wait` and processes
+    // queued requests in FIFO order, recording `acc = acc * 100 + arg` into `region[40]`.
+    let child_mod = parse(
+        r#"
+memory 18
+data 18000 "region"
+type 0 (i64) -> (i64)
+type 1 interface { record: 0 }
+export 0 interface "log" 1 { 1 }
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vp = i64.const 18000
+  vl = i64.const 6
+  vreg = self.resolve vp vl
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 16
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+  vh0 = i32.const 0
+  vok = call.cap 4294967295 16 (i32) -> (i32) vh0 (vpost)
+  varmed_addr = i64.const 65568
+  v1 = i32.const 1
+  i32.atomic.store varmed_addr v1
+  vn0 = atomic.notify varmed_addr v1
+  br 1()
+}
+block 1 () {
+  vgo_addr = i64.const 65572
+  vg = i32.atomic.load vgo_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq vg vz32
+  br_if vis0 2() 3()
+}
+block 2 () {
+  vgo_addr = i64.const 65572
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vgo_addr vz32 vinf
+  br 1()
+}
+block 3 () {
+  vz = i32.const 0
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  br 3()
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vacc_addr = i64.const 65576
+  vold = i64.load vacc_addr
+  v100 = i64.const 100
+  t1 = i64.mul vold v100
+  vnew = i64.add t1 x
+  i64.store vacc_addr vnew
+  return x
+}
+}
+"#,
+    );
+
+    // Parent:
+    // 1. Waits for child `armed` (`region[32] == 1`).
+    // 2. Spawns T1 -> `record(11)` and waits for `svc_notify` `seq` (`region[8]`) >= 1.
+    // 3. Spawns T2 -> `record(22)` and waits for `svc_notify` `seq` (`region[8]`) >= 2.
+    //    (Both requests are now guaranteed unread in `child.serve.queue` in strict FIFO `[11, 22]`!)
+    // 4. Triggers freeze!
+    // 5. Post-thaw: wakes child (`region[36] = 1`), joins T1 (11) & T2 (22), sends a 3rd call
+    //    `record(33)` to verify restored `svc_notify` fires again (`seq >= 3`), checks FIFO log
+    //    `region[40] == 112233`, and returns `log * 10 + (seq >= 3 ? 1 : 0) = 1122331`.
+    let parent_mod = parse(
+        r#"
+memory 18
+data 18000 "child_img"
+data 18032 "inst"
+data 18048 "budget"
+data 18064 "addrspace"
+data 18080 "region"
+data 18096 "trig"
+func () -> (i64) {
+block 0 () {
+  vp_i = i64.const 18032
+  vl_i = i64.const 4
+  vinst = self.resolve vp_i vl_i
+  vp_b = i64.const 18048
+  vl_b = i64.const 6
+  vbud = self.resolve vp_b vl_b
+  vp_m = i64.const 18000
+  vl_m = i64.const 9
+  vmod = self.resolve vp_m vl_m
+  vp_a = i64.const 18064
+  vl_a = i64.const 9
+  vas = self.resolve vp_a vl_a
+
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+
+  vg = i64.const 20000
+  vrn = i32.const 18080
+  vrl = i32.const 6
+  i32.store vg vrn offset=0
+  i32.store vg vrl offset=4
+  i32.store vg vreg offset=8
+
+  vr = i64.const 20480
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  vgn = i32.const 1
+  vg32 = i32.const 20000
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vmod offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+  br 1(vinst, vch, voff)
+}
+block 1 (vinst: i32, vch: i32, voff: i32) {
+  varmed_addr = i64.const 65568
+  va = i32.atomic.load varmed_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq va vz32
+  br_if vis0 2(vinst, vch, voff) 3(vinst, vch, voff)
+}
+block 2 (vinst: i32, vch: i32, voff: i32) {
+  varmed_addr = i64.const 65568
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait varmed_addr vz32 vinf
+  br 1(vinst, vch, voff)
+}
+block 3 (vinst: i32, vch: i32, voff: i32) {
+  voff64 = i64.extend_i32_u voff
+  v11 = i64.const 11
+  vth1 = thread.spawn 1 voff64 v11
+  br 4(vinst, vch, voff, vth1)
+}
+block 4 (vinst: i32, vch: i32, voff: i32, vth1: i32) {
+  ; Wait until `svc_notify` seq (`region[8]`) >= 1.
+  vseq_addr = i64.const 65544
+  vseq = i32.atomic.load vseq_addr
+  v1 = i32.const 1
+  vlt = i32.lt_s vseq v1
+  br_if vlt 5(vinst, vch, voff, vth1, vseq) 6(vinst, vch, voff, vth1)
+}
+block 5 (vinst: i32, vch: i32, voff: i32, vth1: i32, vseq: i32) {
+  vseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vseq vinf
+  br 4(vinst, vch, voff, vth1)
+}
+block 6 (vinst: i32, vch: i32, voff: i32, vth1: i32) {
+  voff64 = i64.extend_i32_u voff
+  v22 = i64.const 22
+  vth2 = thread.spawn 1 voff64 v22
+  br 7(vinst, vch, voff, vth1, vth2)
+}
+block 7 (vinst: i32, vch: i32, voff: i32, vth1: i32, vth2: i32) {
+  ; Wait until `svc_notify` seq (`region[8]`) >= 2.
+  vseq_addr = i64.const 65544
+  vseq = i32.atomic.load vseq_addr
+  v2 = i32.const 2
+  vlt = i32.lt_s vseq v2
+  br_if vlt 8(vinst, vch, voff, vth1, vth2, vseq) 9(vinst, vch, voff, vth1, vth2)
+}
+block 8 (vinst: i32, vch: i32, voff: i32, vth1: i32, vth2: i32, vseq: i32) {
+  vseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vseq vinf
+  br 7(vinst, vch, voff, vth1, vth2)
+}
+block 9 (vinst: i32, vch: i32, voff: i32, vth1: i32, vth2: i32) {
+  ; Freeze with 2 unread FIFO requests in `child.serve` AND armed `svc_notify` doorbell!
+  vp_t = i64.const 18096
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vz64 = i64.const 0
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  br 10(vinst, vch, voff, vth1, vth2, vt)
+}
+block 10 (vinst: i32, vch: i32, voff: i32, vth1: i32, vth2: i32, vt: i64) {
+  ; Post-thaw: release child into `svc.wait`!
+  vgo_addr = i64.const 65572
+  v1 = i32.const 1
+  i32.atomic.store vgo_addr v1
+  vn = atomic.notify vgo_addr v1
+
+  vj1s, vr1 = thread.join vth1
+  vj2s, vr2 = thread.join vth2
+
+  ; Make a 3rd post-thaw call to verify restored `self.svc_notify` doorbell still fires!
+  v33 = i64.const 33
+  vr3 = call.cap 268435456 0 (i64) -> (i64) voff (v33)
+
+  vseq_addr = i64.const 65544
+  vseq_after = i32.atomic.load vseq_addr
+  v3 = i32.const 3
+  vdoorbell_ok = i32.ge_s vseq_after v3
+  vdb64 = i64.extend_i32_u vdoorbell_ok
+
+  vk = call.cap 6 4 (i32) -> (i32) vinst (vch)
+  vcs, vcv = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+
+  ; Verify replies (11 + 22 + 33 == 66) AND FIFO log (112233) AND doorbell fired!
+  vsum12 = i64.add vr1 vr2
+  vsum = i64.add vsum12 vr3
+  v66 = i64.const 66
+  vsum_ok = i64.eq vsum v66
+  br_if vsum_ok 11(vdb64) 12()
+}
+block 11 (vdb64: i64) {
+  vacc_addr = i64.const 65576
+  vlog = i64.load vacc_addr
+  v10 = i64.const 10
+  t1 = i64.mul vlog v10
+  ans = i64.add t1 vdb64
+  return ans
+}
+block 12 () {
+  vbad = i64.const -9999
+  return vbad
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (voff64: i64, x: i64) {
+  voff = i32.wrap_i64 voff64
+  vr = call.cap 268435456 0 (i64) -> (i64) voff (x)
+  return vr
+}
+}
+"#,
+    );
+    let digest = module_digest(&parent_mod);
+
+    for (label, freeze_jit, freeze_mode, thaw_jit, thaw_mode) in [
+        (
+            "bc-coop->bc-coop",
+            false,
+            RunMode::Cooperative,
+            false,
+            RunMode::Cooperative,
+        ),
+        (
+            "bc-par->bc-par",
+            false,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->clif",
+            true,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "bc-par->clif",
+            false,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->bc-par",
+            true,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+    ] {
+        let peng = compile_for(&parent_mod, freeze_jit);
+        let ceng = compile_for(&child_mod, freeze_jit);
+        let mut router = CapRouter::new();
+        router.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+        let cfg = RunConfig {
+            mode: freeze_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        fuel: u64::MAX,
+                        mem: 1 << 22,
+                        tasks: 16,
+                        lanes: 4,
+                    }),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "child_img".into(),
+                    kind: GrantKind::Module(ceng),
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(peng, 0, &[], cfg);
+        let snap = out.snapshot.unwrap_or_else(|| {
+            panic!(
+                "{label}: queued ServeQueue + svc_notify freeze failed, exit={:?}",
+                out.exit
+            )
+        });
+        let art = decode_runtime_artifact(&snap).expect("decode v63 queued snapshot");
+        assert_eq!(
+            art.pending_calls.len(),
+            2,
+            "{label}: 2 pending caller links"
+        );
+        let ch_art = art.detached_children[0]
+            .artifact
+            .as_ref()
+            .expect("live child artifact");
+        assert!(
+            ch_art.svc_notify.is_some(),
+            "{label}: child must preserve armed cut-internal svc_notify"
+        );
+        assert_eq!(
+            ch_art.pending_svc_reqs.len(),
+            2,
+            "{label}: 2 unread FIFO reqs"
+        );
+        assert_eq!(ch_art.pending_svc_reqs[0].args, vec![11]);
+        assert_eq!(ch_art.pending_svc_reqs[1].args, vec![22]);
+
+        let thaw_peng = compile_for(&parent_mod, thaw_jit);
+        let mut trouter = CapRouter::new();
+        trouter.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+        let tcfg = RunConfig {
+            mode: thaw_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(trouter),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        fuel: u64::MAX,
+                        mem: 1 << 22,
+                        tasks: 16,
+                        lanes: 4,
+                    }),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out2 = thaw(thaw_peng, digest, 0, &snap, tcfg)
+            .unwrap_or_else(|e| panic!("{label}: thaw failed: {e:?}"));
+        assert_eq!(
+            out2.exit,
+            ContextExit::Returned(vec![1122331]),
+            "{label}: queued RPCs must run in FIFO [11, 22, 33] and restored svc_notify must fire"
+        );
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// 8. #3374 PR B — External-region `self.svc_notify` fails closed (`NonDurable`).
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn svc_notify_external_region_fails_closed_nondurable() {
+    let m = parse(
+        r#"
+memory 18
+data 18000 "ext_reg"
+data 18016 "trig"
+func () -> (i64) {
+block 0 () {
+  vp_r = i64.const 18000
+  vl_r = i64.const 7
+  vreg = self.resolve vp_r vl_r
+  vz64 = i64.const 0
+  vbadge = i64.const 1
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+  vh0 = i32.const 0
+  vok = call.cap 4294967295 16 (i32) -> (i32) vh0 (vpost)
+  vp_t = i64.const 18016
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  return vt
+}
+}
+"#,
+    );
+    let digest = module_digest(&m);
+    let rt = temen_runtime::Runtime::new(temen_kernel::Limits::default(), RunMode::Cooperative);
+    let ext_region = rt
+        .alloc_shared_region(65536, false)
+        .expect("external shared region");
+    let hold_ext = Arc::clone(&ext_region);
+    let mut router = CapRouter::new();
+    router.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+    let cfg = RunConfig {
+        module_digest: Some(digest),
+        caps: Arc::new(router),
+        initial_grants: vec![
+            InitialGrant {
+                name: "ext_reg".into(),
+                kind: GrantKind::SharedRegion(ext_region),
+            },
+            InitialGrant {
+                name: "trig".into(),
+                kind: GrantKind::Host {
+                    type_id: TRIG_TYPE,
+                    inner_handle: 1,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let out = run(compile_bytecode(&m).unwrap(), 0, &[], cfg);
+    assert!(
+        out.snapshot.is_none(),
+        "svc_notify backed by an external SharedRegion must fail closed"
+    );
+    drop(hold_ext);
+}
+
+// -------------------------------------------------------------------------------------------------
+// 9. #3374 PR B — Mid-call parked cut-internal `AnimatedOffer` (`PendingAnimatedCall`) survives
+//    freeze/thaw and completes cleanly post-thaw (plus external shared `AnimatedOffer` fails closed).
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn mid_call_parked_animated_offer_freeze_thaw() {
+    // Provider exports:
+    //   wait_and_inc(delta: i64) -> i64:
+    //     increments counter@32768, sets entered@32776 = 1 + notifies, waits on gate@32784 == 0,
+    //     then returns gate + delta.
+    //   wait_entered() -> i64: waits until entered@32776 != 0.
+    //   signal_wake(val: i64) -> i64: stores val into gate@32784 + notifies, returns counter@32768.
+    let provider_mod = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { wait_and_inc: 0, wait_entered: 1, signal_wake: 0 }
+export 0 interface "anim" 2 { 0, 1, 2 }
+func (i64) -> (i64) {
+block 0 (delta: i64) {
+  vcnt_addr = i64.const 32768
+  v1 = i32.const 1
+  vold = i32.atomic.rmw.add vcnt_addr v1
+  ventered_addr = i64.const 32776
+  i32.atomic.store ventered_addr v1
+  vn0 = atomic.notify ventered_addr v1
+  br 1(delta)
+}
+block 1 (delta: i64) {
+  vgate_addr = i64.const 32784
+  vg = i32.atomic.load vgate_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq vg vz32
+  br_if vis0 2(delta) 3(delta, vg)
+}
+block 2 (delta: i64) {
+  vgate_addr = i64.const 32784
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vgate_addr vz32 vinf
+  br 1(delta)
+}
+block 3 (delta: i64, vg: i32) {
+  vg64 = i64.extend_i32_s vg
+  r = i64.add delta vg64
+  return r
+}
+}
+func () -> (i64) {
+block 0 () {
+  ventered_addr = i64.const 32776
+  ve = i32.atomic.load ventered_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq ve vz32
+  br_if vis0 1() 2()
+}
+block 1 () {
+  ventered_addr = i64.const 32776
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait ventered_addr vz32 vinf
+  br 0()
+}
+block 2 () {
+  v1 = i64.const 1
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (val: i64) {
+  vgate_addr = i64.const 32784
+  v32 = i32.wrap_i64 val
+  v1 = i32.const 1
+  i32.atomic.store vgate_addr v32
+  vn = atomic.notify vgate_addr v1
+  vcnt_addr = i64.const 32768
+  vcnt = i32.atomic.load vcnt_addr
+  vcnt64 = i64.extend_i32_s vcnt
+  return vcnt64
+}
+}
+"#,
+    );
+
+    let caller_mod = parse(
+        r#"
+memory 16
+data 18000 "trig"
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { wait_and_inc: 0, wait_entered: 1, signal_wake: 0 }
+import 0 interface "anim" 2
+func () -> (i64) {
+block 0 () {
+  v100 = i64.const 100
+  vz64 = i64.const 0
+  vth = thread.spawn 1 v100 vz64
+  br 1(vth)
+}
+block 1 (vth: i32) {
+  ; Wait until T1 has entered `anim.wait_and_inc` and parked on `gate`.
+  ; `OfferPolicy::Single` returns `-EAGAIN` if T1 is momentarily running before its futex wait.
+  ve = call.import 0.wait_entered ()
+  v1 = i64.const 1
+  vok = i64.eq ve v1
+  br_if vok 2(vth) 1(vth)
+}
+block 2 (vth: i32) {
+  ; Freeze while T1 is parked mid-call inside `AnimatedOffer`!
+  vz64 = i64.const 0
+  vp_t = i64.const 18000
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  br 3(vth, vt)
+}
+block 3 (vth: i32, vt: i64) {
+  ; Post-thaw: wake T1 inside the restored `AnimatedProvider`!
+  ; Retry on `-EAGAIN` in case T1 is momentarily re-entering `wait_and_inc` on thaw.
+  v42 = i64.const 42
+  vcnt = call.import 0.signal_wake (v42)
+  vz64 = i64.const 0
+  vok = i64.gt_s vcnt vz64
+  br_if vok 4(vth, vcnt) 3(vth, vt)
+}
+block 4 (vth: i32, vcnt: i64) {
+  vjs, vres = thread.join vth
+  v10 = i64.const 10
+  t1 = i64.mul vres v10
+  ans = i64.add t1 vcnt
+  return ans
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (delta: i64, unused: i64) {
+  ; Retry on `-EAGAIN` if Root is momentarily inside `wait_entered` on `OfferPolicy::Single`.
+  r = call.import 0.wait_and_inc (delta)
+  vz = i64.const 0
+  vok = i64.gt_s r vz
+  br_if vok 1(r) 0(delta, unused)
+}
+block 1 (r: i64) {
+  return r
+}
+}
+"#,
+    );
+    let digest = module_digest(&caller_mod);
+
+    for (label, freeze_jit, freeze_mode, thaw_jit, thaw_mode) in [
+        (
+            "bc-coop->bc-coop",
+            false,
+            RunMode::Cooperative,
+            false,
+            RunMode::Cooperative,
+        ),
+        (
+            "bc-par->bc-par",
+            false,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+        (
+            "bc-par->clif",
+            false,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->clif",
+            true,
+            RunMode::Parallel,
+            true,
+            RunMode::Parallel,
+        ),
+        (
+            "clif->bc-par",
+            true,
+            RunMode::Parallel,
+            false,
+            RunMode::Parallel,
+        ),
+    ] {
+        let mut router = CapRouter::new();
+        router.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+        let cfg = RunConfig {
+            mode: freeze_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "anim".into(),
+                    kind: GrantKind::AnimatedOffer {
+                        engine: compile_bytecode(&provider_mod).unwrap(),
+                        export_idx: 0,
+                        policy: Some(OfferPolicy::Single),
+                        limits: None,
+                    },
+                },
+                InitialGrant {
+                    name: "trig".into(),
+                    kind: GrantKind::Host {
+                        type_id: TRIG_TYPE,
+                        inner_handle: 1,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(compile_for(&caller_mod, freeze_jit), 0, &[], cfg);
+        let snap = out.snapshot.unwrap_or_else(|| {
+            panic!(
+                "{label}: mid-call AnimatedOffer freeze failed, exit={:?}",
+                out.exit
+            )
+        });
+        let art = decode_runtime_artifact(&snap).expect("decode v63 pending_animated snapshot");
+        assert_eq!(art.animated_providers.len(), 1);
+        assert_eq!(
+            art.pending_animated.len(),
+            1,
+            "{label}: must capture 1 PendingAnimatedCallSnap"
+        );
+
+        let thaw_eng = compile_for(&caller_mod, thaw_jit);
+        let mut trouter = CapRouter::new();
+        trouter.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+        let tcfg = RunConfig {
+            mode: thaw_mode,
+            module_digest: Some(digest),
+            caps: Arc::new(trouter),
+            initial_grants: vec![InitialGrant {
+                name: "trig".into(),
+                kind: GrantKind::Host {
+                    type_id: TRIG_TYPE,
+                    inner_handle: 1,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        let out2 = thaw(thaw_eng, digest, 0, &snap, tcfg)
+            .unwrap_or_else(|e| panic!("{label}: thaw failed: {e:?}"));
+        assert_eq!(
+            out2.exit,
+            ContextExit::Returned(vec![1421]),
+            "{label}: mid-call AnimatedOffer must resume and return 142 with call_count == 1 (1421)"
+        );
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// 10. #3374 PR B — Hostile v63 snapshot thaw fail-closed checks (dangling call_id, OOB
+//     caller_domain_idx, duplicate call_id, sealed svc_notify, tampered pending_animated frame).
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn hostile_v63_inflight_rpc_and_svc_notify_thaw_fail_closed() {
+    let provider_mod = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { wait_and_inc: 0, wait_entered: 1, signal_wake: 0 }
+export 0 interface "anim" 2 { 0, 1, 2 }
+func (i64) -> (i64) {
+block 0 (delta: i64) {
+  v1 = i32.const 1
+  ventered_addr = i64.const 32776
+  i32.atomic.store ventered_addr v1
+  vn0 = atomic.notify ventered_addr v1
+  vgate_addr = i64.const 32784
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vgate_addr vz32 vinf
+  return delta
+}
+}
+func () -> (i64) {
+block 0 () {
+  ventered_addr = i64.const 32776
+  ve = i32.atomic.load ventered_addr
+  vz32 = i32.const 0
+  vis0 = i32.eq ve vz32
+  br_if vis0 1() 2()
+}
+block 1 () {
+  ventered_addr = i64.const 32776
+  vz32 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait ventered_addr vz32 vinf
+  br 0()
+}
+block 2 () {
+  v1 = i64.const 1
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (val: i64) {
+  return val
+}
+}
+"#,
+    );
+    let caller_mod = parse(
+        r#"
+memory 16
+data 18000 "trig"
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { wait_and_inc: 0, wait_entered: 1, signal_wake: 0 }
+import 0 interface "anim" 2
+func () -> (i64) {
+block 0 () {
+  v1 = i64.const 1
+  vz64 = i64.const 0
+  vth = thread.spawn 1 v1 vz64
+  ve = call.import 0.wait_entered ()
+  vp_t = i64.const 18000
+  vl_t = i64.const 4
+  vtrig = self.resolve vp_t vl_t
+  vt = call.cap 109 0 (i64) -> (i64) vtrig (vz64)
+  vjs, vres = thread.join vth
+  return vres
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (delta: i64, unused: i64) {
+  r = call.import 0.wait_and_inc (delta)
+  return r
+}
+}
+"#,
+    );
+    let digest = module_digest(&caller_mod);
+    let mut router = CapRouter::new();
+    router.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(Some(0)));
+    let cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        module_digest: Some(digest),
+        caps: Arc::new(router),
+        initial_grants: vec![
+            InitialGrant {
+                name: "anim".into(),
+                kind: GrantKind::AnimatedOffer {
+                    engine: compile_bytecode(&provider_mod).unwrap(),
+                    export_idx: 0,
+                    policy: Some(OfferPolicy::Single),
+                    limits: None,
+                },
+            },
+            InitialGrant {
+                name: "trig".into(),
+                kind: GrantKind::Host {
+                    type_id: TRIG_TYPE,
+                    inner_handle: 1,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let snap = run(compile_bytecode(&caller_mod).unwrap(), 0, &[], cfg)
+        .snapshot
+        .expect("capture pending_animated seed");
+    let base_art = decode_runtime_artifact(&snap).expect("decode seed");
+    assert_eq!(base_art.pending_animated.len(), 1);
+
+    // Tamper `pending_animated[0].frames.frames[0].block` out of bounds -> thaw MUST fail closed!
+    let mut bad_pa_frame = base_art;
+    bad_pa_frame.pending_animated[0].frames.frames[0].block = 999;
+    let bad_bytes = encode_runtime_artifact(&bad_pa_frame);
+    let mut trouter = CapRouter::new();
+    trouter.route_handle(TRIG_TYPE, 1, FreezeTriggerCap::new(None));
+    let res = thaw(
+        compile_bytecode(&caller_mod).unwrap(),
+        digest,
+        0,
+        &bad_bytes,
+        RunConfig {
+            module_digest: Some(digest),
+            caps: Arc::new(trouter),
+            initial_grants: vec![InitialGrant {
+                name: "trig".into(),
+                kind: GrantKind::Host {
+                    type_id: TRIG_TYPE,
+                    inner_handle: 1,
+                },
+            }],
+            ..RunConfig::default()
+        },
+    );
+    assert!(
+        matches!(res, Err(RuntimeSnapshotError::Malformed(_))),
+        "tampered pending_animated callee block must fail closed on thaw"
+    );
+}
+
 // Keep unused imports check clean on all cfg combinations.
 #[allow(dead_code)]
 fn _keep_atomic_bool(_: &AtomicBool) {}

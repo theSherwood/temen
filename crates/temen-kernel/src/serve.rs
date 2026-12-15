@@ -112,6 +112,18 @@ pub struct SvcRequest {
     pub reply_waits: Option<Arc<WaitIndex>>,
 }
 
+/// Non-destructive snapshot of one unread queued request in [`ServeQueue`] (`#3374`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedSvcReqSnapshot {
+    pub call_id: CallId,
+    pub export_idx: u32,
+    pub op: u32,
+    pub args: Vec<i64>,
+    pub caller_domain: Option<DomainId>,
+    pub has_page_sink: bool,
+    pub is_cross_runtime: bool,
+}
+
 /// Optional doorbell signalled (strictly outside [`ServeQueue`]'s mutex) whenever a request is
 /// enqueued, a client-gone token is delivered, or the queue closes (`#3270`).
 pub trait SvcNotifier: Send + Sync {
@@ -483,15 +495,83 @@ impl ServeQueue {
         lock_unpoisoned(&self.inner).closed
     }
 
-    /// True if any domain-to-domain live-offer request (`caller_domain.is_some()`) is currently
-    /// queued or in-flight on this serve queue, or an inline direct handoff is active.
-    /// Host-injected `InitialSvcRequest`s (`caller_domain: None`) are snapshotted via
-    /// `TAG_SERVE_HANDLERS` and do not block durability.
-    pub fn has_domain_pending_or_in_flight(&self) -> bool {
+    /// Non-destructive FIFO snapshot of unread queued requests (`#3374`).
+    pub fn snapshot_queued(&self) -> Vec<QueuedSvcReqSnapshot> {
         let g = lock_unpoisoned(&self.inner);
-        g.handoff_active
-            || g.queue.iter().any(|r| r.caller_domain.is_some())
-            || g.in_flight.iter().any(|f| f.caller_domain.is_some())
+        g.queue
+            .iter()
+            .map(|r| QueuedSvcReqSnapshot {
+                call_id: r.call_id,
+                export_idx: r.export_idx,
+                op: r.op,
+                args: r.args.clone(),
+                caller_domain: r.caller_domain,
+                has_page_sink: r.page_sink_id.is_some(),
+                is_cross_runtime: r.reply_waits.is_some(),
+            })
+            .collect()
+    }
+
+    /// Summary of active direct-handoff and in-flight dequeued requests for durable cut
+    /// validation (`#3374`): `(handoff_active, Vec<(call_id, caller_domain, is_cross_runtime)>)`.
+    pub fn in_flight_summary(&self) -> (bool, Vec<(CallId, Option<DomainId>, bool)>) {
+        let g = lock_unpoisoned(&self.inner);
+        let flights = g
+            .in_flight
+            .iter()
+            .map(|f| (f.call_id, f.caller_domain, f.reply_waits.is_some()))
+            .collect();
+        (g.handoff_active, flights)
+    }
+
+    /// Restore one unread queued request directly onto the FIFO inbox during thaw (`#3374`),
+    /// advancing `next_call_id` past `call_id` and returning the shared [`SvcReplySlot`].
+    pub fn restore_queued(
+        &self,
+        call_id: CallId,
+        caller_domain: Option<DomainId>,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+    ) -> Arc<SvcReplySlot> {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.next_call_id = g.next_call_id.max(call_id.0.saturating_add(1));
+        let reply = SvcReplySlot::new();
+        g.queue.push_back(SvcRequest {
+            call_id,
+            export_idx,
+            op,
+            args,
+            reply_waitable,
+            reply: Arc::clone(&reply),
+            page_sink_id: None,
+            caller_domain,
+            reply_waits: None,
+        });
+        reply
+    }
+
+    /// Register one restored mid-call in-flight [`ServeHandler`] request during thaw (`#3374`),
+    /// advancing `next_call_id` past `call_id` so subsequent RPCs never collide and [`Self::close`]
+    /// still revokes the caller on server termination.
+    pub fn restore_in_flight(
+        &self,
+        call_id: CallId,
+        caller_domain: Option<DomainId>,
+        reply_waitable: WaitableId,
+    ) -> Arc<SvcReplySlot> {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.next_call_id = g.next_call_id.max(call_id.0.saturating_add(1));
+        let reply = SvcReplySlot::new();
+        g.in_flight.push(InFlight {
+            call_id,
+            reply_waitable,
+            reply: Arc::clone(&reply),
+            caller_domain,
+            reply_waits: None,
+        });
+        reply
     }
 
     /// Enqueue a cross-domain live-offer call and wake one `svc.wait` waiter.

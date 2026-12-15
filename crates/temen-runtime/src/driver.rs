@@ -530,11 +530,11 @@ impl DomainImage {
     }
 
     /// Return the bytecode `Code` for this image: directly for `Engine::Bytecode`, or lazily
-    /// compiled once from `Engine::Cranelift`'s verified `source_module` (`#3319`).
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    /// compiled once from `Engine::Cranelift`'s verified `source_module` (`#3319`, `#3374`).
     pub(crate) fn thaw_bytecode_code(&self) -> Option<&Arc<temen_bytecode::Code>> {
         match &self.engine {
             Engine::Bytecode(c) => Some(c),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(compiled) => {
                 if let Some(c) = self.thaw_bytecode.get() {
                     return Some(c);
@@ -545,6 +545,34 @@ impl DomainImage {
                 self.thaw_bytecode.get()
             }
         }
+    }
+
+    /// Borrow this domain's guest linear memory as a bytecode [`MemView`] regardless of whether
+    /// the domain runs on `Engine::Bytecode` or `Engine::Cranelift` (`#3374`).
+    pub(crate) fn with_bytecode_mem_view<R>(&self, f: impl FnOnce(&MemView<'_>) -> R) -> R {
+        if let Some(ref bmem) = self.bytecode_mem {
+            return bmem.with_mem_view(f);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref kmem) = self.kernel_mem {
+            return kmem.with_borrowed_region(|opt| {
+                let view = match opt {
+                    Some((region, window, prots, null_guard, page_size, demand_limit)) => MemView {
+                        region: Some(region),
+                        window: Some(window),
+                        readonly_ranges: &[],
+                        page_prots: Some(prots),
+                        null_guard,
+                        page_size,
+                        backed_pages: None,
+                        demand_limit,
+                    },
+                    None => MemView::NONE,
+                };
+                f(&view)
+            });
+        }
+        f(&MemView::NONE)
     }
 
     #[inline]
@@ -750,6 +778,19 @@ pub(crate) type EndPost = (
     Option<crate::region::RegionPostLease>,
 );
 
+/// Captured live `ServeHandler` metadata recorded during freeze unwind before
+/// `capture_world_artifact_with_frames` resolves `caller_domain` into a cut-wide index (`#3374`).
+#[derive(Clone, Debug)]
+pub(crate) struct FrozenServeHandler {
+    pub ticket: u64,
+    pub func_idx: u32,
+    pub tls: i64,
+    pub export_idx: u32,
+    pub op: u32,
+    pub caller_domain: Option<temen_kernel::DomainId>,
+    pub replied: bool,
+}
+
 /// Live runtime state of one domain (shared across all Carriers executing contexts in it).
 pub struct DomainWorld {
     pub runtime: Arc<Runtime>,
@@ -848,7 +889,12 @@ pub struct DomainWorld {
     pub(crate) cut_regions: Mutex<Vec<temen_snapshot::runtime::RegionSnap>>,
     pub(crate) cut_pipes: Mutex<Vec<temen_snapshot::runtime::PipeSnap>>,
     pub(crate) durable_threads: Mutex<Vec<LiveDurableThread>>,
-    pub(crate) durable_handlers: Mutex<Vec<temen_snapshot::runtime::ServeHandlerSnap>>,
+    pub(crate) durable_handlers: Mutex<Vec<FrozenServeHandler>>,
+    /// Cut-internal `self.svc_notify` doorbell currently armed on `self.serve`, if any (`#3374`).
+    pub(crate) svc_notify_post: Mutex<Option<Arc<crate::powerbox::RegionPostNotifier>>>,
+    /// Thawed `ServeHandler` bytecode continuations awaiting service by any carrier's `svc.wait`
+    /// loop (shared across Bytecode Cooperative, Bytecode Parallel, and Cranelift, `#3374`).
+    pub(crate) restored_serves: Mutex<Vec<ParkedBytecodeServe>>,
     /// Canonical host-captured IR execution frames accumulated during a `FrameSnap` freeze (`#3318`).
     pub(crate) captured_frames: Mutex<Vec<temen_snapshot::runtime::ContextFramesSnap>>,
     /// Captured root vCPU TLS word when this domain froze via `FrameSnap`.
@@ -1825,6 +1871,8 @@ impl DomainWorld {
             cut_pipes: Mutex::new(Vec::new()),
             durable_threads: Mutex::new(Vec::new()),
             durable_handlers: Mutex::new(Vec::new()),
+            svc_notify_post: Mutex::new(None),
+            restored_serves: Mutex::new(Vec::new()),
             captured_frames: Mutex::new(Vec::new()),
             frozen_root_tls: Mutex::new(None),
             detached_children: Mutex::new(Vec::new()),
@@ -1953,6 +2001,8 @@ impl DomainWorld {
             cut_pipes: Mutex::new(Vec::new()),
             durable_threads: Mutex::new(Vec::new()),
             durable_handlers: Mutex::new(Vec::new()),
+            svc_notify_post: Mutex::new(None),
+            restored_serves: Mutex::new(Vec::new()),
             captured_frames: Mutex::new(Vec::new()),
             frozen_root_tls: Mutex::new(None),
             detached_children: Mutex::new(Vec::new()),
@@ -2358,6 +2408,7 @@ impl DomainWorld {
                 target_world,
                 reply_waitable,
                 reply_slot,
+                ..
             }) => {
                 let same_runtime = Arc::ptr_eq(&target_world.runtime, &self.runtime);
                 let target_freezing = same_runtime
@@ -2490,22 +2541,77 @@ impl DomainWorld {
         true
     }
 
-    /// Return `(base_code, optional_fn_table)` for thawing or resuming a Cranelift `FrameSnap`
-    /// continuation (`#3319`), lazily compiling `source_module` and any §22 guest-JIT units once.
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    /// Return `(base_code, optional_fn_table)` for thawing or resuming a `FrameSnap`
+    /// continuation (`#3319`, `#3374`), lazily compiling `source_module` and any §22 guest-JIT
+    /// units once on `Engine::Cranelift`, or returning the direct bytecode image on `Engine::Bytecode`.
     pub(crate) fn thaw_bytecode_code_and_table(
         &self,
     ) -> Option<(Arc<temen_bytecode::Code>, Option<Arc<BytecodeFnTable>>)> {
         let base_code = Arc::clone(self.image().thaw_bytecode_code()?);
-        let fn_table = if self.has_kernel_fn_table.load(Ordering::Acquire) {
-            self.jit
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .ensure_thaw_bytecode_fn_table(&base_code)
-        } else {
-            None
+        let fn_table = {
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            {
+                if matches!(self.image().engine, Engine::Cranelift(_)) {
+                    if self.has_kernel_fn_table.load(Ordering::Acquire) {
+                        self.jit
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .ensure_thaw_bytecode_fn_table(&base_code)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.bytecode_fn_table()
+                }
+            }
+            #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+            {
+                self.bytecode_fn_table()
+            }
         };
         Some((base_code, fn_table))
+    }
+
+    /// Map a live [`ContextId`] in this domain to its canonical snapshot [`ContextFramesKind`]
+    /// (`#3374`).
+    pub(crate) fn ctx_to_frames_kind(
+        &self,
+        ctx: ContextId,
+    ) -> Option<temen_snapshot::runtime::ContextFramesKind> {
+        use temen_snapshot::runtime::ContextFramesKind;
+        match self.domain.context_kind(ctx)? {
+            ContextKind::Root => Some(ContextFramesKind::Root),
+            ContextKind::Thread => {
+                let dts = self
+                    .durable_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                dts.iter()
+                    .find(|t| t.ctx == ctx)
+                    .map(|t| ContextFramesKind::Thread(t.handle as u32))
+            }
+            ContextKind::GuestFiber => {
+                let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                fibers.get(&ctx).map(|rec| {
+                    let (slot, _) = temen_kernel::unpack_fiber_handle(rec.handle);
+                    ContextFramesKind::Fiber(slot)
+                })
+            }
+            ContextKind::ServeHandler(cid) => Some(ContextFramesKind::ServeHandler(cid.0)),
+        }
+    }
+
+    /// Drain any thawed `ServeHandler` continuations staged in `self.restored_serves` (`#3374`).
+    pub(crate) fn take_restored_serves(&self) -> Vec<ParkedBytecodeServe> {
+        let mut g = self
+            .restored_serves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *g)
+        }
     }
 
     /// Resolve a §22 `Jit.invoke` unit's compiled Cranelift module from `(jit_handle, args)` for
@@ -2598,18 +2704,65 @@ impl DomainWorld {
             .retain(|t| t.ctx != ctx);
     }
 
-    pub(crate) fn record_frozen_serve_handler(&self, ticket: u64, func_idx: u32, tls: i64) {
+    pub(crate) fn record_frozen_serve_handler_full(&self, rec: FrozenServeHandler) {
         let mut handlers = self
             .durable_handlers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !handlers.iter().any(|h| h.ticket == ticket) {
-            handlers.push(temen_snapshot::runtime::ServeHandlerSnap {
-                ticket,
-                func_idx,
-                tls,
-            });
+        if !handlers.iter().any(|h| h.ticket == rec.ticket) {
+            handlers.push(rec);
         }
+    }
+
+    pub(crate) fn record_frozen_serve_handler_from_req(
+        &self,
+        req: &temen_kernel::SvcRequest,
+        func_idx: u32,
+        tls: i64,
+    ) {
+        let replied = self
+            .active_serve_reqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.call_id)
+            .is_some_and(|r| r.replied);
+        self.record_frozen_serve_handler_full(FrozenServeHandler {
+            ticket: req.call_id.0,
+            func_idx,
+            tls,
+            export_idx: req.export_idx,
+            op: req.op,
+            caller_domain: req.caller_domain,
+            replied,
+        });
+    }
+
+    pub(crate) fn record_frozen_serve_handler_from_active(
+        &self,
+        call_id: temen_kernel::CallId,
+        func_idx: u32,
+        tls: i64,
+    ) {
+        let (export_idx, op, caller_domain, replied) = {
+            let active = self
+                .active_serve_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = active.get(&call_id) {
+                (r.export_idx, r.op, r.caller_domain, r.replied)
+            } else {
+                (0, 0, None, false)
+            }
+        };
+        self.record_frozen_serve_handler_full(FrozenServeHandler {
+            ticket: call_id.0,
+            func_idx,
+            tls,
+            export_idx,
+            op,
+            caller_domain,
+            replied,
+        });
     }
 
     pub(crate) fn record_detached_child(&self, child: Arc<DomainWorld>) {
@@ -2940,7 +3093,7 @@ impl DomainWorld {
                 temen_snapshot::runtime::ContextFramesKind::ServeHandler(ticket),
             ) {
                 self.push_captured_frame(cf);
-                self.record_frozen_serve_handler(ticket, active.func_idx, task.tls);
+                self.record_frozen_serve_handler_from_req(&active.req, active.func_idx, task.tls);
             }
             task.ctx = active.resumer_ctx;
             task.kind = active.resumer_kind;
@@ -2966,7 +3119,15 @@ impl DomainWorld {
                     temen_snapshot::runtime::ContextFramesKind::ServeHandler(ticket),
                 ) {
                     self.push_captured_frame(cf);
-                    self.record_frozen_serve_handler(ticket, ps.func_idx, task.tls);
+                    if let Some(ref req) = ps.req {
+                        self.record_frozen_serve_handler_from_req(req, ps.func_idx, task.tls);
+                    } else {
+                        self.record_frozen_serve_handler_from_active(
+                            temen_kernel::CallId(ticket),
+                            ps.func_idx,
+                            task.tls,
+                        );
+                    }
                 }
             }
         }
@@ -3111,6 +3272,50 @@ impl DomainWorld {
                 }
             }
         }
+        // Snapshot any thawed `ServeHandler`s still waiting in `self.restored_serves` (e.g. a
+        // second freeze before any carrier resumed them, `#3374`).
+        {
+            let img = self.image();
+            if let Some(code) = img.thaw_bytecode_code() {
+                let mut rs = self
+                    .restored_serves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for ps in rs.iter_mut() {
+                    let ticket = ps
+                        .req
+                        .as_ref()
+                        .map_or(ps.handler_ctx.0 as u64, |r| r.call_id.0);
+                    let kind = temen_snapshot::runtime::ContextFramesKind::ServeHandler(ticket);
+                    if context_frames.iter().any(|f| f.kind == kind) {
+                        continue;
+                    }
+                    if let Some(ref exec) = ps.exec {
+                        let mut ec = exec.clone();
+                        match ps.park_kind {
+                            ParkKind::Futex | ParkKind::CapCall => ec.rewind_for_reexec(),
+                            ParkKind::CapFutex { .. } => {
+                                ec.deliver_results(&[i64::from(WAIT_OK)]);
+                            }
+                            ParkKind::Reexec | ParkKind::ServeWait | ParkKind::PageFault { .. } => {
+                            }
+                        }
+                        if let Ok(cf) = ec.capture_frames(code, kind) {
+                            context_frames.push(cf);
+                            if let Some(ref req) = ps.req {
+                                self.record_frozen_serve_handler_from_req(req, ps.func_idx, ps.tls);
+                            } else {
+                                self.record_frozen_serve_handler_from_active(
+                                    temen_kernel::CallId(ticket),
+                                    ps.func_idx,
+                                    ps.tls,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         context_frames.sort_by_key(|c| c.kind);
 
         let mut live_thread_handles = std::collections::HashSet::new();
@@ -3176,11 +3381,24 @@ impl DomainWorld {
             })
             .collect();
 
-        let serve_handlers = self
+        let self_rt = Arc::as_ptr(&self.runtime) as usize;
+        let serve_handlers: Vec<temen_snapshot::runtime::ServeHandlerSnap> = self
             .durable_handlers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .iter()
+            .map(|h| temen_snapshot::runtime::ServeHandlerSnap {
+                ticket: h.ticket,
+                func_idx: h.func_idx,
+                tls: h.tls,
+                export_idx: h.export_idx,
+                op: h.op,
+                caller_domain_idx: h
+                    .caller_domain
+                    .and_then(|cid| cut_plan.domain_indices.get(&(self_rt, cid)).copied()),
+                replied: h.replied,
+            })
+            .collect();
 
         // Capture completed-but-unjoined threads and both completed and live §14 detached children
         // preserving their exact generational `ThreadTable` handles across v62 freeze/thaw.
@@ -4244,8 +4462,12 @@ impl DomainWorld {
 
     /// Revoke every §12a parked `ServeHandler` owned by `carrier_id` immediately when that serving
     /// vCPU finishes (`#2742`), failing their parked callers with `CAP_REVOKED` (`-EBADF`).
+    /// During a durable freeze (`is_frame_freezing()`), handlers are captured rather than revoked.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn revoke_carrier_serve_handlers(&self, carrier_id: CarrierId) {
+        if self.is_frame_freezing() {
+            return;
+        }
         let handlers = self
             .parked_serve_handlers
             .lock()
@@ -4279,8 +4501,13 @@ impl DomainWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.restored_serves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         {
+            let freezing = self.is_frame_freezing();
             let all: Vec<_> = self
                 .parked_serve_handlers
                 .lock()
@@ -4288,20 +4515,22 @@ impl DomainWorld {
                 .drain()
                 .flat_map(|(_, v)| v)
                 .collect();
-            for h in all {
-                self.domain.finish_context(h.handler_ctx);
-                let already = self
-                    .active_serve_reqs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&h.req.call_id)
-                    .is_some_and(|r| r.replied);
-                if !already {
-                    self.serve.complete(
-                        &self.waits,
-                        &h.req,
-                        temen_kernel::SvcReply::Err(temen_ir::errno::EBADF),
-                    );
+            if !freezing {
+                for h in all {
+                    self.domain.finish_context(h.handler_ctx);
+                    let already = self
+                        .active_serve_reqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&h.req.call_id)
+                        .is_some_and(|r| r.replied);
+                    if !already {
+                        self.serve.complete(
+                            &self.waits,
+                            &h.req,
+                            temen_kernel::SvcReply::Err(temen_ir::errno::EBADF),
+                        );
+                    }
                 }
             }
         }
@@ -4616,23 +4845,28 @@ struct ActiveServe {
 }
 
 /// A §12a Bytecode `ServeHandler` that parked mid-call (e.g. on a self-call, parent live offer,
-/// futex, or pipe) and is owned by the serving [`CarrierTask`]. Dropping it revokes the pending
-/// wait and completes any unreplied caller with `CAP_REVOKED` (`-EBADF`, `#2742`).
-struct ParkedBytecodeServe {
-    world: Arc<DomainWorld>,
-    req: Option<temen_kernel::SvcRequest>,
-    func_idx: u32,
-    handler_ctx: ContextId,
-    exec: Option<ExecState>,
-    key: WaitKey,
-    slot: Arc<WaitSlot>,
-    deadline: Option<Deadline>,
-    park_kind: ParkKind,
+/// futex, or pipe) and is owned by the serving [`CarrierTask`] (or staged on `world.restored_serves`
+/// across thaw). Dropping it revokes the pending wait and completes any unreplied caller with
+/// `CAP_REVOKED` (`-EBADF`, `#2742`), unless the domain is mid-freeze (`#3374`).
+pub(crate) struct ParkedBytecodeServe {
+    pub(crate) world: Arc<DomainWorld>,
+    pub(crate) req: Option<temen_kernel::SvcRequest>,
+    pub(crate) func_idx: u32,
+    pub(crate) tls: i64,
+    pub(crate) handler_ctx: ContextId,
+    pub(crate) exec: Option<ExecState>,
+    pub(crate) key: WaitKey,
+    pub(crate) slot: Arc<WaitSlot>,
+    pub(crate) deadline: Option<Deadline>,
+    pub(crate) park_kind: ParkKind,
 }
 
 impl Drop for ParkedBytecodeServe {
     fn drop(&mut self) {
         if let Some(req) = self.req.take() {
+            if self.world.is_frame_freezing() {
+                return;
+            }
             let _ = self
                 .world
                 .waits
@@ -4705,6 +4939,7 @@ fn push_serve_frame(
 }
 
 /// Advance the §12a Bytecode serve loop (`svc.poll` / `svc.wait`) for `task`:
+/// 0. Claim any thawed `ServeHandler` continuations staged in `world.restored_serves` (`#3374`).
 /// 1. Resume any ready handler in `task.parked_serves`.
 /// 2. Pop and start the next queued `SvcRequest` from `world.serve`.
 /// 3. Return `served` when `!wait || served > 0`, fall through to `dispatch_cap_call` when
@@ -4719,6 +4954,10 @@ fn advance_serve_loop(
     timeout_ns: Option<i64>,
 ) -> NextServeAction {
     loop {
+        let restored = world.take_restored_serves();
+        if !restored.is_empty() {
+            task.parked_serves.extend(restored);
+        }
         let handoff_n = world.serve.take_handoff_served();
         if handoff_n > 0 {
             served = served.saturating_add(handoff_n.min(i64::MAX as u64) as i64);
@@ -5088,6 +5327,7 @@ fn park_active_serve(
         world: Arc::clone(world),
         req: Some(serve.req),
         func_idx: serve.func_idx,
+        tls: task.tls,
         handler_ctx: serve.handler_ctx,
         exec: Some(handler_exec),
         key,
@@ -9740,6 +9980,7 @@ pub(crate) enum InlineOutcome {
 pub(crate) fn run_inline_func(
     target_world: &Arc<DomainWorld>,
     fuel_world: &Arc<DomainWorld>,
+    inline_ctx: ContextId,
     func_idx: u32,
     args: &[i64],
     fuel: &mut FuelCell,
@@ -9760,6 +10001,7 @@ pub(crate) fn run_inline_func(
             resume_inline_bytecode(
                 target_world,
                 fuel_world,
+                inline_ctx,
                 exec,
                 fuel,
                 tls,
@@ -9909,15 +10151,52 @@ fn handle_inline_page_fault(
     }
 }
 
+/// Common freeze-handback helper for [`resume_inline_bytecode`] (`#3374`):
+/// - Cross-domain inline calls (`AnimatedOffer`) hand paused frames back to `invoke_animated_offer`
+///   so `caller_world.pending_animated` captures them cleanly.
+/// - Same-domain `ServeHandler` calls capture canonical `FrameSnap` + `FrozenServeHandler` metadata.
+fn freeze_inline_exec(
+    target_world: &Arc<DomainWorld>,
+    fuel_world: &Arc<DomainWorld>,
+    code: &Code,
+    exec: ExecState,
+    ctx_kind: ContextKind,
+    tls: i64,
+    is_cross_domain_inline: bool,
+) -> InlineOutcome {
+    if is_cross_domain_inline {
+        return InlineOutcome::Parked {
+            exec: Box::new(exec),
+            key: WaitKey::Object(fuel_world.serve.inbox_waitable()),
+            deadline: None,
+            interruptible: true,
+            park_kind: InlineParkKind::Reexec,
+        };
+    }
+    if let ContextKind::ServeHandler(call_id) = ctx_kind {
+        if let Ok(snap) = exec.capture_frames(
+            code,
+            temen_snapshot::runtime::ContextFramesKind::ServeHandler(call_id.0),
+        ) {
+            let entry_fidx = snap.frames.first().map_or(0, |f| f.func);
+            target_world.push_captured_frame(snap);
+            target_world.record_frozen_serve_handler_from_active(call_id, entry_fidx, tls);
+        }
+    }
+    InlineOutcome::Returned(Vec::new())
+}
+
 /// Execute (or resume after `OfferParked`) a Bytecode `ExecState` inline on the calling Carrier.
 ///
 /// Serves synchronous inline offer calls (`PureOffer`, `AnimatedOffer`, direct-handoff /
-/// `inline_self` `LiveOffer`, and Cranelift-triggered `run_serve_request`), sharing wait/park
-/// plumbing via [`wait_inline_slot_blocking`] and [`handle_inline_page_fault`] (`#3340`).
+/// `inline_self` `LiveOffer`, and Cranelift-triggered `run_serve_request` / thawed
+/// `ServeHandler`s), sharing wait/park plumbing via [`wait_inline_slot_blocking`] and
+/// [`handle_inline_page_fault`] (`#3340`, `#3374`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resume_inline_bytecode(
     target_world: &Arc<DomainWorld>,
     fuel_world: &Arc<DomainWorld>,
+    inline_ctx: ContextId,
     mut exec: ExecState,
     fuel: &mut FuelCell,
     tls: &mut i64,
@@ -9927,41 +10206,38 @@ pub(crate) fn resume_inline_bytecode(
     ctx_kind: ContextKind,
     allow_park_handback: bool,
 ) -> InlineOutcome {
-    let img = target_world.image();
-    let code = img.code();
+    let Some((code_arc, _)) = target_world.thaw_bytecode_code_and_table() else {
+        return InlineOutcome::Trapped(Trap::OutOfFuel);
+    };
+    let code = code_arc.as_ref();
     let cfg = StepConfig {
         quantum: u32::MAX,
         max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
     };
-    let inline_ctx = ContextId(0);
+    let is_cross_domain_inline = !Arc::ptr_eq(target_world, fuel_world);
+    let poll_world = if is_cross_domain_inline {
+        fuel_world
+    } else {
+        target_world
+    };
 
     loop {
-        let fn_table = target_world.bytecode_fn_table();
-        let s = if let Some(ref bmem) = img.bytecode_mem {
-            bmem.with_mem_view(|mem| {
-                bc_step_with_table(
-                    code,
-                    fn_table.as_deref(),
-                    &mut exec,
-                    mem,
-                    fuel,
-                    target_world.domain.poll_word(),
-                    tls,
-                    cfg,
-                )
-            })
-        } else {
+        let img = target_world.image();
+        let fn_table = target_world
+            .thaw_bytecode_code_and_table()
+            .and_then(|(_, t)| t);
+        let s = img.with_bytecode_mem_view(|mem| {
             bc_step_with_table(
                 code,
                 fn_table.as_deref(),
                 &mut exec,
-                &MemView::NONE,
+                mem,
                 fuel,
-                target_world.domain.poll_word(),
+                poll_world.domain.poll_word(),
                 tls,
                 cfg,
             )
-        };
+        });
 
         match s {
             Step::Finished(ContextExit::Returned(vals)) => return InlineOutcome::Returned(vals),
@@ -9984,37 +10260,29 @@ pub(crate) fn resume_inline_bytecode(
                 }
             }
             Step::Yield(YieldReason::Poll(flags)) => {
-                match target_world
-                    .domain
-                    .evaluate_poll(flags, exec.upcall_depth())
-                {
+                match poll_world.domain.evaluate_poll(flags, exec.upcall_depth()) {
                     PollAction::Continue => continue,
                     PollAction::Terminate(t) => return InlineOutcome::Trapped(t),
                     PollAction::Pause => return InlineOutcome::Trapped(Trap::OutOfFuel),
                     PollAction::Freeze => {
-                        if target_world.trigger_frame_freeze() {
-                            if let ContextKind::ServeHandler(call_id) = ctx_kind {
-                                if let Ok(snap) = exec.capture_frames(
-                                    code,
-                                    temen_snapshot::runtime::ContextFramesKind::ServeHandler(
-                                        call_id.0,
-                                    ),
-                                ) {
-                                    let entry_fidx = snap.frames.first().map_or(0, |f| f.func);
-                                    target_world.push_captured_frame(snap);
-                                    target_world
-                                        .record_frozen_serve_handler(call_id.0, entry_fidx, *tls);
-                                }
-                            }
-                            return InlineOutcome::Returned(Vec::new());
+                        if poll_world.trigger_frame_freeze() {
+                            return freeze_inline_exec(
+                                target_world,
+                                fuel_world,
+                                code,
+                                exec,
+                                ctx_kind,
+                                *tls,
+                                is_cross_domain_inline,
+                            );
                         }
                         return InlineOutcome::Trapped(Trap::OutOfFuel);
                     }
                     PollAction::Upcall { .. } => {
-                        target_world
+                        poll_world
                             .domain
                             .hooks()
-                            .upcall_finished(target_world.domain.id);
+                            .upcall_finished(poll_world.domain.id);
                     }
                 }
             }
@@ -10059,19 +10327,40 @@ pub(crate) fn resume_inline_bytecode(
                     };
                 }
                 let spec = WaiterSpec {
-                    domain: target_world.domain.id,
+                    domain: poll_world.domain.id,
                     ctx: inline_ctx,
-                    kind: ContextKind::Root,
+                    kind: ctx_kind,
                     interruptible: true,
                 };
                 match target_world.waits.register_futex(key, spec, || {
-                    target_world.check_futex_eq(addr, expected, width64)
+                    poll_world.domain.poll_flags().is_empty()
+                        && !poll_world.is_frame_freezing()
+                        && target_world.check_futex_eq(addr, expected, width64)
                 }) {
+                    RegisteredPark::Immediate(_)
+                        if (poll_world.is_frame_freezing()
+                            || poll_world
+                                .domain
+                                .poll_flags()
+                                .contains(temen_kernel::PollFlags::FREEZE))
+                            && poll_world.trigger_frame_freeze() =>
+                    {
+                        exec.rewind_for_reexec();
+                        return freeze_inline_exec(
+                            target_world,
+                            fuel_world,
+                            code,
+                            exec,
+                            ctx_kind,
+                            *tls,
+                            is_cross_domain_inline,
+                        );
+                    }
                     RegisteredPark::Immediate(_)
                     | RegisteredPark::Interrupted
                     | RegisteredPark::Paused => exec.deliver_i32(WAIT_NOT_EQUAL),
                     RegisteredPark::Revoked => {
-                        return InlineOutcome::Trapped(inline_revoked_trap(target_world));
+                        return InlineOutcome::Trapped(inline_revoked_trap(poll_world));
                     }
                     RegisteredPark::Parked { slot, .. } => {
                         let reason = wait_inline_slot_blocking(
@@ -10084,6 +10373,19 @@ pub(crate) fn resume_inline_bytecode(
                             &slot,
                             (timeout_ns > 0).then_some(timeout_ns as u64),
                         );
+                        if matches!(reason, WakeReason::Freeze) && poll_world.trigger_frame_freeze()
+                        {
+                            exec.rewind_for_reexec();
+                            return freeze_inline_exec(
+                                target_world,
+                                fuel_world,
+                                code,
+                                exec,
+                                ctx_kind,
+                                *tls,
+                                is_cross_domain_inline,
+                            );
+                        }
                         match wake_to_futex_status(reason) {
                             Ok(st) => exec.deliver_i32(st),
                             Err(t) => return InlineOutcome::Trapped(t),
@@ -10098,10 +10400,8 @@ pub(crate) fn resume_inline_bytecode(
                 nargs,
                 nresults,
             } => {
-                let mem = img
-                    .bytecode_mem
-                    .as_ref()
-                    .map(|m| m.as_ref() as &dyn GuestMem);
+                let mem_arc = img.guest_mem_arc();
+                let mem = mem_arc.as_deref();
                 let mut fast_out = [0i64; 8];
                 let nres_usize = usize::from(nresults);
                 let out_slice = if nres_usize <= fast_out.len() {
@@ -10210,7 +10510,7 @@ pub(crate) fn resume_inline_bytecode(
                             continue;
                         }
                         let spec = WaiterSpec {
-                            domain: target_world.domain.id,
+                            domain: poll_world.domain.id,
                             ctx: inline_ctx,
                             kind: ContextKind::Root,
                             interruptible: true,
@@ -10221,8 +10521,12 @@ pub(crate) fn resume_inline_bytecode(
                             WakeReason::Ready,
                             plan.wait_key,
                             spec,
-                            || target_world.check_fused_wait_eq(&plan.wait_source, plan.expected),
-                            || target_world.domain.is_interrupt_pending(),
+                            || {
+                                poll_world.domain.poll_flags().is_empty()
+                                    && target_world
+                                        .check_fused_wait_eq(&plan.wait_source, plan.expected)
+                            },
+                            || poll_world.domain.is_interrupt_pending(),
                         );
                         match out.park {
                             RegisteredPark::Immediate(_) => {
@@ -10232,7 +10536,7 @@ pub(crate) fn resume_inline_bytecode(
                                 exec.deliver_results(&[i64::from(WAIT_OK)]);
                             }
                             RegisteredPark::Revoked => {
-                                return InlineOutcome::Trapped(inline_revoked_trap(target_world));
+                                return InlineOutcome::Trapped(inline_revoked_trap(poll_world));
                             }
                             RegisteredPark::Parked { slot, .. } => {
                                 let reason = wait_inline_slot_blocking(
@@ -10245,6 +10549,36 @@ pub(crate) fn resume_inline_bytecode(
                                     &slot,
                                     (plan.timeout_ns > 0).then_some(plan.timeout_ns as u64),
                                 );
+                                if matches!(reason, WakeReason::Freeze)
+                                    && poll_world.trigger_frame_freeze()
+                                {
+                                    exec.deliver_results(&[i64::from(WAIT_OK)]);
+                                    if is_cross_domain_inline {
+                                        return InlineOutcome::Parked {
+                                            exec: Box::new(exec),
+                                            key: WaitKey::Object(fuel_world.serve.inbox_waitable()),
+                                            deadline: None,
+                                            interruptible: true,
+                                            park_kind: InlineParkKind::Reexec,
+                                        };
+                                    }
+                                    if let ContextKind::ServeHandler(call_id) = ctx_kind {
+                                        if let Ok(snap) = exec.capture_frames(
+                                            code,
+                                            temen_snapshot::runtime::ContextFramesKind::ServeHandler(
+                                                call_id.0,
+                                            ),
+                                        ) {
+                                            let entry_fidx =
+                                                snap.frames.first().map_or(0, |f| f.func);
+                                            target_world.push_captured_frame(snap);
+                                            target_world.record_frozen_serve_handler_from_active(
+                                                call_id, entry_fidx, *tls,
+                                            );
+                                        }
+                                    }
+                                    return InlineOutcome::Returned(Vec::new());
+                                }
                                 match wake_to_futex_status(reason) {
                                     Ok(st) => exec.deliver_results(&[i64::from(st)]),
                                     Err(t) => return InlineOutcome::Trapped(t),
@@ -10268,23 +10602,23 @@ pub(crate) fn resume_inline_bytecode(
                             };
                         }
                         let spec = WaiterSpec {
-                            domain: target_world.domain.id,
+                            domain: poll_world.domain.id,
                             ctx: inline_ctx,
                             kind: ContextKind::Root,
                             interruptible,
                         };
                         match target_world.waits.register_object(key, spec, || {
-                            target_world.domain.poll_flags().is_empty()
+                            poll_world.domain.poll_flags().is_empty()
                                 && target_world.still_waiting(key)
                         }) {
                             RegisteredPark::Immediate(_)
                             | RegisteredPark::Interrupted
                             | RegisteredPark::Paused => exec.rewind_for_reexec(),
                             RegisteredPark::Revoked => {
-                                return InlineOutcome::Trapped(inline_revoked_trap(target_world));
+                                return InlineOutcome::Trapped(inline_revoked_trap(poll_world));
                             }
                             RegisteredPark::Parked { slot, .. } => {
-                                let _ = wait_inline_slot_blocking(
+                                let reason = wait_inline_slot_blocking(
                                     target_world,
                                     fuel_world,
                                     fuel,
@@ -10295,6 +10629,35 @@ pub(crate) fn resume_inline_bytecode(
                                     None,
                                 );
                                 exec.rewind_for_reexec();
+                                if matches!(reason, WakeReason::Freeze)
+                                    && poll_world.trigger_frame_freeze()
+                                {
+                                    if is_cross_domain_inline {
+                                        return InlineOutcome::Parked {
+                                            exec: Box::new(exec),
+                                            key: WaitKey::Object(fuel_world.serve.inbox_waitable()),
+                                            deadline: None,
+                                            interruptible: true,
+                                            park_kind: InlineParkKind::Reexec,
+                                        };
+                                    }
+                                    if let ContextKind::ServeHandler(call_id) = ctx_kind {
+                                        if let Ok(snap) = exec.capture_frames(
+                                            code,
+                                            temen_snapshot::runtime::ContextFramesKind::ServeHandler(
+                                                call_id.0,
+                                            ),
+                                        ) {
+                                            let entry_fidx =
+                                                snap.frames.first().map_or(0, |f| f.func);
+                                            target_world.push_captured_frame(snap);
+                                            target_world.record_frozen_serve_handler_from_active(
+                                                call_id, entry_fidx, *tls,
+                                            );
+                                        }
+                                    }
+                                    return InlineOutcome::Returned(Vec::new());
+                                }
                             }
                         }
                     }
@@ -10920,6 +11283,13 @@ struct DeferredLiveOffer {
     inline_self: bool,
 }
 
+struct DeferredServeHandler {
+    server_idx: usize,
+    snap: temen_snapshot::runtime::ServeHandlerSnap,
+    handler_ctx: ContextId,
+    exec: ExecState,
+}
+
 struct ThawCutContext {
     runtime: Arc<Runtime>,
     budgets: Arc<BudgetTree>,
@@ -10943,8 +11313,20 @@ struct ThawCutContext {
     live_animated_providers: Vec<Arc<crate::powerbox::AnimatedProvider>>,
     /// Restored domains in exact DFS pre-order matching `CutPlan::domain_indices` (`#3373`).
     domains: Vec<Arc<DomainWorld>>,
+    /// Per-domain mapping from snapshot `ContextFramesKind` to restored `ContextId` (`#3374`).
+    domain_ctxs: Vec<HashMap<temen_snapshot::runtime::ContextFramesKind, ContextId>>,
     /// Deferred cut-internal `LiveOffer` handles wired in Phase 2 once `domains` is complete.
     deferred_live_offers: Vec<DeferredLiveOffer>,
+    /// Deferred unread queued `ServeQueue` requests restored in Phase 2a (`#3374`).
+    deferred_pending_svc_reqs: Vec<(usize, temen_snapshot::runtime::PendingSvcReqSnap)>,
+    /// Deferred active `ServeHandler`s restored in Phase 2a (`#3374`).
+    deferred_serve_handlers: Vec<DeferredServeHandler>,
+    /// Deferred caller `PendingLiveCall` links wired in Phase 2b (`#3374`).
+    deferred_pending_calls: Vec<(usize, temen_snapshot::runtime::PendingLiveCallSnap)>,
+    /// Deferred caller `PendingAnimatedCall` frames restored in Phase 2b (`#3374`).
+    deferred_pending_animated: Vec<(usize, temen_snapshot::runtime::PendingAnimatedCallSnap)>,
+    /// Host-supplied `RunConfig::initial_svc_requests` enqueued after Phase 2a (`#3374`).
+    deferred_initial_svc_requests: Vec<(Arc<DomainWorld>, crate::InitialSvcRequest)>,
     /// Domains awaiting Phase 2 `bind_imports_with_rules` after `deferred_live_offers` are wired.
     domains_to_bind: Vec<(Arc<DomainWorld>, Vec<Option<crate::ImportSlotRule>>, bool)>,
     /// Pre-reserved `DomainId(0)` for the thawed root domain so Phase 0b `AnimatedProvider`s
@@ -11143,7 +11525,13 @@ pub(crate) fn restore_cut_from_artifact(
         host_external_grants,
         live_animated_providers: Vec::with_capacity(art.animated_providers.len()),
         domains: Vec::new(),
+        domain_ctxs: Vec::new(),
         deferred_live_offers: Vec::new(),
+        deferred_pending_svc_reqs: Vec::new(),
+        deferred_serve_handlers: Vec::new(),
+        deferred_pending_calls: Vec::new(),
+        deferred_pending_animated: Vec::new(),
+        deferred_initial_svc_requests: Vec::new(),
         domains_to_bind: Vec::new(),
         root_domain_id: Some(root_domain_id),
         attestation: cfg.attestation,
@@ -11256,6 +11644,231 @@ pub(crate) fn restore_cut_from_artifact(
         } else {
             let _ = pb.bind_imports_with_rules(&eng, &[]);
         }
+    }
+
+    // Phase 2a (`#3374`): Restore unread queued `ServeQueue` requests and active `ServeHandler`s
+    // once all `cut.domains` exist with their restored `DomainId`s, recording every open
+    // `(server_idx, call_id) -> (reply_waitable, SvcReplySlot)` for caller re-linking in Phase 2b.
+    let mut restored_open_rpcs: HashMap<(u32, u64), (WaitableId, Arc<temen_kernel::SvcReplySlot>)> =
+        HashMap::new();
+    for (server_idx, req_snap) in cut.deferred_pending_svc_reqs {
+        let server_world = &cut.domains[server_idx];
+        let caller_dom = match req_snap.caller_domain_idx {
+            None => None,
+            Some(c_idx) => Some(
+                cut.domains
+                    .get(c_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed(
+                        "pending_svc_req caller_domain_idx OOB",
+                    ))?
+                    .domain
+                    .id,
+            ),
+        };
+        let reply_w = cut.runtime.alloc_waitable();
+        let reply_slot = server_world.serve.restore_queued(
+            temen_kernel::CallId(req_snap.call_id),
+            caller_dom,
+            req_snap.export_idx,
+            req_snap.op,
+            req_snap.args,
+            reply_w,
+        );
+        if req_snap.caller_domain_idx.is_some()
+            && restored_open_rpcs
+                .insert((server_idx as u32, req_snap.call_id), (reply_w, reply_slot))
+                .is_some()
+        {
+            return Err(RuntimeSnapshotError::Malformed(
+                "duplicate pending_svc_req call_id on thaw",
+            ));
+        }
+    }
+    for def in cut.deferred_serve_handlers {
+        let server_world = &cut.domains[def.server_idx];
+        let caller_dom = match def.snap.caller_domain_idx {
+            None => None,
+            Some(c_idx) => Some(
+                cut.domains
+                    .get(c_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed(
+                        "serve_handler caller_domain_idx OOB",
+                    ))?
+                    .domain
+                    .id,
+            ),
+        };
+        let call_id = temen_kernel::CallId(def.snap.ticket);
+        let reply_w = cut.runtime.alloc_waitable();
+        let reply_slot = if !def.snap.replied {
+            server_world
+                .serve
+                .restore_in_flight(call_id, caller_dom, reply_w)
+        } else {
+            temen_kernel::SvcReplySlot::new()
+        };
+        server_world
+            .active_serve_reqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                call_id,
+                crate::powerbox::ActiveServeReq {
+                    export_idx: def.snap.export_idx,
+                    op: def.snap.op,
+                    reply_waitable: reply_w,
+                    reply_slot: Arc::clone(&reply_slot),
+                    caller_domain: caller_dom,
+                    replied: def.snap.replied,
+                },
+            );
+        if !def.snap.replied
+            && def.snap.caller_domain_idx.is_some()
+            && restored_open_rpcs
+                .insert(
+                    (def.server_idx as u32, def.snap.ticket),
+                    (reply_w, Arc::clone(&reply_slot)),
+                )
+                .is_some()
+        {
+            return Err(RuntimeSnapshotError::Malformed(
+                "duplicate serve_handler call_id on thaw",
+            ));
+        }
+        let ready_slot = WaitSlot::new();
+        ready_slot.wake(WakeReason::Ready);
+        let req = temen_kernel::SvcRequest {
+            call_id,
+            export_idx: def.snap.export_idx,
+            op: def.snap.op,
+            args: Vec::new(),
+            reply_waitable: reply_w,
+            reply_waits: None,
+            reply: reply_slot,
+            page_sink_id: None,
+            caller_domain: caller_dom,
+        };
+        server_world
+            .restored_serves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ParkedBytecodeServe {
+                world: Arc::clone(server_world),
+                req: Some(req),
+                func_idx: def.snap.func_idx,
+                tls: def.snap.tls,
+                handler_ctx: def.handler_ctx,
+                exec: Some(def.exec),
+                key: WaitKey::Object(reply_w),
+                slot: ready_slot,
+                deadline: None,
+                park_kind: ParkKind::Reexec,
+            });
+    }
+    for (w, req) in cut.deferred_initial_svc_requests {
+        let reply_w = w.runtime.alloc_waitable();
+        if let Ok((_, slot)) = w
+            .serve
+            .enqueue(&w.waits, req.export_idx, req.op, req.args, reply_w)
+        {
+            *req.reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+        }
+    }
+
+    // Phase 2b (`#3374`): Re-link caller-side `PendingLiveCall::AwaitingReply` onto the exact
+    // restored server `SvcReplySlot`s (or pre-populated settled replies) and restore parked
+    // `PendingAnimatedCall` frames against `cut.live_animated_providers`.
+    for (caller_idx, pc) in cut.deferred_pending_calls {
+        let caller_world = &cut.domains[caller_idx];
+        let caller_ctx = *cut.domain_ctxs[caller_idx].get(&pc.ctx_kind).ok_or(
+            RuntimeSnapshotError::Malformed("pending_call ctx_kind missing restored context"),
+        )?;
+        let target_world = cut.domains.get(pc.target_domain_idx as usize).ok_or(
+            RuntimeSnapshotError::Malformed("pending_call target_domain_idx OOB"),
+        )?;
+        let (reply_waitable, reply_slot) = match pc.settled_reply {
+            None => restored_open_rpcs
+                .remove(&(pc.target_domain_idx, pc.call_id))
+                .ok_or(RuntimeSnapshotError::Malformed(
+                    "pending_call target RPC missing on thaw",
+                ))?,
+            Some(settled) => {
+                let rw = cut.runtime.alloc_waitable();
+                let slot = temen_kernel::SvcReplySlot::new();
+                let reply = match settled {
+                    temen_snapshot::runtime::SettledSvcReplySnap::Ok(vals) => {
+                        temen_kernel::SvcReply::Ok(vals)
+                    }
+                    temen_snapshot::runtime::SettledSvcReplySnap::Err(e) => {
+                        temen_kernel::SvcReply::Err(e)
+                    }
+                    temen_snapshot::runtime::SettledSvcReplySnap::Trapped(code) => {
+                        temen_kernel::SvcReply::Trapped(
+                            Trap::from_code(code).unwrap_or(Trap::ThreadFault),
+                        )
+                    }
+                };
+                slot.set(reply);
+                (rw, slot)
+            }
+        };
+        caller_world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                caller_ctx,
+                PendingLiveCall::AwaitingReply {
+                    target_world: Arc::clone(target_world),
+                    call_id: temen_kernel::CallId(pc.call_id),
+                    reply_waitable,
+                    reply_slot,
+                },
+            );
+    }
+    if !restored_open_rpcs.is_empty() {
+        return Err(RuntimeSnapshotError::Malformed(
+            "orphaned open serve request without caller pending_call on thaw",
+        ));
+    }
+    for (caller_idx, pa) in cut.deferred_pending_animated {
+        let caller_world = &cut.domains[caller_idx];
+        let caller_ctx = *cut.domain_ctxs[caller_idx].get(&pa.caller_ctx_kind).ok_or(
+            RuntimeSnapshotError::Malformed(
+                "pending_animated caller_ctx_kind missing restored context",
+            ),
+        )?;
+        let prov = cut
+            .live_animated_providers
+            .get(pa.provider_idx as usize)
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "pending_animated provider_idx OOB",
+            ))?;
+        let Some((bc_code, bc_table)) = prov.world.thaw_bytecode_code_and_table() else {
+            return Err(RuntimeSnapshotError::Malformed(
+                "animated provider lacks bytecode code for FrameSnap thaw",
+            ));
+        };
+        let exec = ExecState::restore_frames(
+            bc_code.as_ref(),
+            bc_table.as_deref(),
+            &pa.frames,
+            temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+        )
+        .map_err(|_| RuntimeSnapshotError::Malformed("invalid pending_animated frames"))?;
+        caller_world
+            .pending_animated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                caller_ctx,
+                PendingAnimatedCall {
+                    provider: Arc::clone(prov),
+                    exec,
+                    key: WaitKey::Object(caller_world.serve.inbox_waitable()),
+                    park_kind: InlineParkKind::Reexec,
+                },
+            );
     }
 
     Ok(restored)
@@ -12076,10 +12689,53 @@ fn restore_domain_from_artifact(
     let owner_cut_idx = if register_in_cut_domains {
         let idx = cut.domains.len();
         cut.domains.push(Arc::clone(&world));
+        let mut init_ctxs = HashMap::new();
+        init_ctxs.insert(ContextFramesKind::Root, ContextId(0));
+        cut.domain_ctxs.push(init_ctxs);
         Some(idx)
     } else {
         None
     };
+    // Restore cut-internal `self.svc_notify` doorbell if present (`#3374`).
+    if let Some(ref sn) = art.svc_notify {
+        let region = cut
+            .live_regions
+            .get(sn.region_idx as usize)
+            .ok_or(RuntimeSnapshotError::Malformed("svc_notify region_idx OOB"))?;
+        if region.is_write_sealed() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "svc_notify on sealed region",
+            ));
+        }
+        let lease = region
+            .acquire_post_lease()
+            .map_err(|_| RuntimeSnapshotError::Malformed("svc_notify post lease failed"))?;
+        let notifier = Arc::new(crate::powerbox::RegionPostNotifier {
+            region: Arc::clone(region),
+            off: sn.off,
+            badge: sn.badge,
+            _lease: lease,
+        });
+        *world
+            .svc_notify_post
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&notifier));
+        world.serve.set_notifier(
+            &world.waits,
+            Some(notifier as Arc<dyn temen_kernel::SvcNotifier>),
+        );
+    }
+    if let Some(my_idx) = owner_cut_idx {
+        for req in &art.pending_svc_reqs {
+            cut.deferred_pending_svc_reqs.push((my_idx, req.clone()));
+        }
+        for pc in &art.pending_calls {
+            cut.deferred_pending_calls.push((my_idx, pc.clone()));
+        }
+        for pa in &art.pending_animated {
+            cut.deferred_pending_animated.push((my_idx, pa.clone()));
+        }
+    }
     for (handle, name, target_domain_idx, export_idx, inline_self) in local_deferred_live_offers {
         cut.deferred_live_offers.push(DeferredLiveOffer {
             owner_world: Arc::clone(&world),
@@ -12144,6 +12800,9 @@ fn restore_domain_from_artifact(
                 "duplicate or invalid fiber handle",
             ));
         };
+        if let Some(my_idx) = owner_cut_idx {
+            cut.domain_ctxs[my_idx].insert(ContextFramesKind::Fiber(f.slot), fctx);
+        }
         let fe =
             prevalidated_fiber_execs
                 .remove(&f.slot)
@@ -12178,18 +12837,12 @@ fn restore_domain_from_artifact(
     }
 
     for req in initial_svc_requests {
-        let reply_w = world.runtime.alloc_waitable();
-        if let Ok((_, slot)) =
-            world
-                .serve
-                .enqueue(&world.waits, req.export_idx, req.op, req.args, reply_w)
-        {
-            *req.reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
-        }
+        cut.deferred_initial_svc_requests
+            .push((Arc::clone(&world), req));
     }
 
-    // 6. Restore any captured `ServeHandler`s.
-    let mut restored_bc_serves: Vec<ParkedBytecodeServe> = Vec::new();
+    // 6. Register captured `ServeHandler` contexts and defer reply-slot wiring to Phase 2a so
+    //    cross-domain caller `DomainId`s are resolved in any DFS order (`#3374`).
     for h in &art.serve_handlers {
         let hkind = ContextKind::ServeHandler(temen_kernel::CallId(h.ticket));
         let hctx = domain.register_context(hkind);
@@ -12199,31 +12852,15 @@ fn restore_domain_from_artifact(
                 .ok_or(RuntimeSnapshotError::Malformed(
                     "missing prevalidated serve_handler ExecState",
                 ))?;
-        let ready_slot = WaitSlot::new();
-        ready_slot.wake(WakeReason::Ready);
-        let reply_w = world.runtime.alloc_waitable();
-        let req = temen_kernel::SvcRequest {
-            call_id: temen_kernel::CallId(h.ticket),
-            export_idx: 0,
-            op: 0,
-            args: Vec::new(),
-            reply_waitable: reply_w,
-            reply_waits: None,
-            reply: temen_kernel::SvcReplySlot::new(),
-            page_sink_id: None,
-            caller_domain: None,
-        };
-        restored_bc_serves.push(ParkedBytecodeServe {
-            world: Arc::clone(&world),
-            req: Some(req),
-            func_idx: h.func_idx,
-            handler_ctx: hctx,
-            exec: Some(hexec),
-            key: WaitKey::Object(reply_w),
-            slot: ready_slot,
-            deadline: None,
-            park_kind: ParkKind::Reexec,
-        });
+        if let Some(my_idx) = owner_cut_idx {
+            cut.domain_ctxs[my_idx].insert(ContextFramesKind::ServeHandler(h.ticket), hctx);
+            cut.deferred_serve_handlers.push(DeferredServeHandler {
+                server_idx: my_idx,
+                snap: h.clone(),
+                handler_ctx: hctx,
+                exec: hexec,
+            });
+        }
     }
 
     // 7. Restore all captured `Thread`s (completed-unjoined and live), §14 children, and fork twins.
@@ -12254,6 +12891,9 @@ fn restore_domain_from_artifact(
             continue;
         }
         let tctx = domain.register_context(ContextKind::Thread);
+        if let Some(my_idx) = owner_cut_idx {
+            cut.domain_ctxs[my_idx].insert(ContextFramesKind::Thread(t.ctx_id), tctx);
+        }
         let waitable = world.alloc_waitable();
         let thandle = t.ctx_id as i32;
         let (tslot, task_id) = {
@@ -12448,11 +13088,8 @@ fn restore_domain_from_artifact(
             let _ = world.image().thaw_bytecode.set(bc);
         }
     }
-    let root_task = prevalidated_root_exec.map(|rexec| {
-        let mut t = CarrierTask::new_root_with_tls(&world, rexec, art.root_tls);
-        t.parked_serves = restored_bc_serves;
-        t
-    });
+    let root_task = prevalidated_root_exec
+        .map(|rexec| CarrierTask::new_root_with_tls(&world, rexec, art.root_tls));
 
     Ok(RestoredCut {
         world,

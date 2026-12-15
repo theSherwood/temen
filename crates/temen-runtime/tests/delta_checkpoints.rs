@@ -85,6 +85,10 @@ fn minimal_artifact(
         context_frames: vec![],
         delta_base: None,
         animated_providers: vec![],
+        svc_notify: None,
+        pending_svc_reqs: vec![],
+        pending_calls: vec![],
+        pending_animated: vec![],
     }
 }
 

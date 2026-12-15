@@ -1,20 +1,26 @@
-//! Canonical engine-neutral snapshot codec for `temen-runtime` (`FORMAT_VERSION = 61`, `#3319`).
+//! Canonical engine-neutral snapshot codec for `temen-runtime` (`FORMAT_VERSION = 63`, `#3374`).
 //!
 //! Pure `#![forbid(unsafe_code)]`, wasm32-clean, zero `temen-interp` dependency.
 //! Uses the unified `WIRE.md` `KIND_SNAPSHOT` container with `FORMAT_VERSION` and ascending
 //! canonical TLV sections:
 //! - `0`: Header (module digest, window geometry, root TLS, informational attestation)
 //! - `1`: Sparse `PageMap` (`ReadWrite` with zero-page elision, `ReadOnly`, `Unmapped`, `Backed` — `#2628`)
-//! - `2`: Active contexts (threads, fibers with exact `(slot, gen)`, `ServeHandler`s — `#2533`)
+//! - `2`: Active contexts (threads, fibers with exact `(slot, gen)`, `ServeHandler`s — `#2533`, `#3374`)
 //! - `3`: 3-dim + fuel/lanes `BudgetTree` (`#2533`, untrusted ceilings validated on thaw per Invariant 3 `#3100`)
 //! - `4`: Cut-internal `SharedRegion`s (`#2533`)
 //! - `5`: Cut-internal `Pipe`s with buffered bytes & closure flags (`#2533`)
 //! - `6`: Recursive §14 detached children (`#2533`, capped at `MAX_DETACHED_DEPTH = 64`)
 //! - `7`: Live fork twins (`#2533`)
-//! - `8`: Durable capability handles (`#3191`)
+//! - `8`: Durable capability handles (`#3191`, `#3373`)
 //! - `9`: §22 Guest-JIT tables, compiled unit IR, and installed dispatch slots (`#3191`)
 //! - `10`: Named host-capability state blobs
 //! - `11`: Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`)
+//! - `12`: Optional incremental delta parent reference (`TAG_DELTA_BASE`, `#3314`)
+//! - `13`: Cut-internal exclusive `AnimatedProvider` worlds (`TAG_ANIMATED_PROVIDERS`, `#3373`)
+//! - `14`: Cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`)
+//! - `15`: Unread queued cut-internal `LiveOffer` RPCs (`TAG_PENDING_SVC_REQS`, `#3374`)
+//! - `16`: Caller-side in-flight cut-internal `LiveOffer` links (`TAG_PENDING_CALLS`, `#3374`)
+//! - `17`: Caller-side parked cut-internal `AnimatedOffer` frames (`TAG_PENDING_ANIMATED`, `#3374`)
 
 use crate::{FORMAT_VERSION, PAGE};
 use temen_encode::wire;
@@ -56,6 +62,19 @@ pub const MAX_OP_SIG_LEN: usize = 256;
 /// Maximum cut-internal `AnimatedProvider` entries in `TAG_ANIMATED_PROVIDERS` (DoS guard).
 pub const MAX_ANIMATED_PROVIDERS: usize = 4096;
 
+/// Maximum unread queued RPCs accepted in `TAG_PENDING_SVC_REQS` per domain (DoS guard, `#3374`).
+pub const MAX_PENDING_SVC_REQS: usize = 65_536;
+
+/// Maximum i64 argument words on a single `PendingSvcReqSnap` (DoS guard, `#3374`).
+pub const MAX_SVC_REQ_ARGS: usize = 256;
+
+/// Maximum in-flight caller RPC links accepted in `TAG_PENDING_CALLS` per domain (DoS guard, `#3374`).
+pub const MAX_PENDING_CALLS: usize = 4096;
+
+/// Maximum parked mid-call `AnimatedOffer` frames accepted in `TAG_PENDING_ANIMATED` per domain
+/// (DoS guard, `#3374`).
+pub const MAX_PENDING_ANIMATED: usize = 4096;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -70,6 +89,10 @@ const TAG_HOST_CAPS: u64 = 10;
 const TAG_FRAMES: u64 = 11;
 const TAG_DELTA_BASE: u64 = 12;
 const TAG_ANIMATED_PROVIDERS: u64 = 13;
+const TAG_SVC_NOTIFY: u64 = 14;
+const TAG_PENDING_SVC_REQS: u64 = 15;
+const TAG_PENDING_CALLS: u64 = 16;
+const TAG_PENDING_ANIMATED: u64 = 17;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -212,12 +235,22 @@ pub struct FiberSnap {
     pub consumed: bool,
 }
 
-/// Captured live `ServeHandler` context.
+/// Captured live `ServeHandler` context (`#3374`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeHandlerSnap {
     pub ticket: u64,
     pub func_idx: u32,
     pub tls: i64,
+    /// Export index on the serving domain that owns this RPC (`#3374`).
+    pub export_idx: u32,
+    /// Op index within `export_idx` (`#3374`).
+    pub op: u32,
+    /// Cut-wide DFS pre-order domain index of the caller (`None` if reply is discarded /
+    /// unlinked; when `Some(idx)` and `!replied`, pairs 1-to-1 with a [`PendingLiveCallSnap`]
+    /// on domain `idx` targeting `(server_idx, ticket)`).
+    pub caller_domain_idx: Option<u32>,
+    /// True iff the handler already invoked `self.svc_reply` before the freeze (`#3374`).
+    pub replied: bool,
 }
 
 /// Captured 3-dim (`mem`, `channel`, `spawn`) + `fuel` + D66 `lanes` budget node (`#2533`).
@@ -480,6 +513,59 @@ pub struct AnimatedProviderSnap {
     pub module_ir: Option<Vec<u8>>,
 }
 
+/// Captured cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvcNotifySnap {
+    pub region_idx: u32,
+    pub off: u32,
+    pub badge: u64,
+}
+
+/// Captured unread queued cut-internal `LiveOffer` RPC waiting in `ServeQueue` in FIFO order
+/// (`TAG_PENDING_SVC_REQS`, `#3374`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSvcReqSnap {
+    pub call_id: u64,
+    pub export_idx: u32,
+    pub op: u32,
+    pub args: Vec<i64>,
+    /// Cut-wide DFS pre-order domain index of the caller (`None` if reply is discarded).
+    pub caller_domain_idx: Option<u32>,
+}
+
+/// Already-delivered `SvcReply` sitting in a caller's `SvcReplySlot` when the caller froze
+/// before stepping `call.import`/`call.cap` to consume it (`#3374`). Preserving it avoids both
+/// duplicate RPC re-execution and server/caller freeze races.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettledSvcReplySnap {
+    Ok(Vec<i64>),
+    Err(i64),
+    Trapped(i64),
+}
+
+/// Captured caller-side in-flight cut-internal `LiveOffer` RPC link (`TAG_PENDING_CALLS`,
+/// `#3374`). Re-attaches `ctx_kind` to `(target_domain_idx, call_id)`'s `SvcReplySlot` on thaw
+/// without re-executing `call.import` / `call.cap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLiveCallSnap {
+    pub ctx_kind: ContextFramesKind,
+    pub target_domain_idx: u32,
+    pub call_id: u64,
+    /// `None` while the RPC is still open on `target_domain_idx` (enforced 1-to-1 with
+    /// `pending_svc_reqs` / unreplied `serve_handlers`); `Some` when the server already delivered
+    /// the reply before the caller stepped to consume it.
+    pub settled_reply: Option<SettledSvcReplySnap>,
+}
+
+/// Captured caller-side parked cut-internal `AnimatedOffer` call (`TAG_PENDING_ANIMATED`,
+/// `#3374`). Holds the paused callee IR frames inside `animated_providers[provider_idx]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAnimatedCallSnap {
+    pub caller_ctx_kind: ContextFramesKind,
+    pub provider_idx: u32,
+    pub frames: ContextFramesSnap,
+}
+
 /// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeArtifact {
@@ -508,11 +594,20 @@ pub struct RuntimeArtifact {
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,
     /// Optional parent reference for incremental delta artifacts (`TAG_DELTA_BASE`, `#3314`).
-    /// `None` on every self-contained full `FORMAT_VERSION = 62` snapshot.
+    /// `None` on every self-contained full `FORMAT_VERSION = 63` snapshot.
     pub delta_base: Option<DeltaBaseSnap>,
     /// Cut-internal exclusive `AnimatedProvider` worlds (`TAG_ANIMATED_PROVIDERS`, root depth only,
     /// `#3373`).
     pub animated_providers: Vec<AnimatedProviderSnap>,
+    /// Cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`).
+    pub svc_notify: Option<SvcNotifySnap>,
+    /// Unread queued cut-internal `LiveOffer` RPCs waiting in `ServeQueue` in FIFO order
+    /// (`TAG_PENDING_SVC_REQS`, `#3374`).
+    pub pending_svc_reqs: Vec<PendingSvcReqSnap>,
+    /// Caller-side in-flight cut-internal `LiveOffer` RPC links (`TAG_PENDING_CALLS`, `#3374`).
+    pub pending_calls: Vec<PendingLiveCallSnap>,
+    /// Caller-side parked cut-internal `AnimatedOffer` frames (`TAG_PENDING_ANIMATED`, `#3374`).
+    pub pending_animated: Vec<PendingAnimatedCallSnap>,
 }
 
 impl RuntimeArtifact {
@@ -616,6 +711,54 @@ fn put_completed_exit(out: &mut Vec<u8>, exit: Option<&CompletedExitSnap>) {
             out.push(3);
             put_i64(out, i64::from(*code));
         }
+    }
+}
+
+fn put_context_frames_kind(out: &mut Vec<u8>, kind: ContextFramesKind) {
+    match kind {
+        ContextFramesKind::Root => out.push(CTX_FRAME_ROOT),
+        ContextFramesKind::Thread(id) => {
+            out.push(CTX_FRAME_THREAD);
+            put_uleb(out, u64::from(id));
+        }
+        ContextFramesKind::Fiber(slot) => {
+            out.push(CTX_FRAME_FIBER);
+            put_uleb(out, u64::from(slot));
+        }
+        ContextFramesKind::ServeHandler(ticket) => {
+            out.push(CTX_FRAME_SERVE);
+            put_uleb(out, ticket);
+        }
+    }
+}
+
+fn put_context_frames_snap(out: &mut Vec<u8>, ctx: &ContextFramesSnap) {
+    put_context_frames_kind(out, ctx.kind);
+    let flags = u8::from(ctx.pending_resume)
+        | (u8::from(ctx.entry_pending_safepoint) << 1)
+        | (u8::from(ctx.is_fiber) << 2);
+    out.push(flags);
+    put_u64(out, ctx.next_setjmp_token);
+    put_uleb(out, ctx.frames.len() as u64);
+    for fr in &ctx.frames {
+        put_uleb(out, u64::from(fr.unit_id));
+        put_uleb(out, u64::from(fr.func));
+        put_uleb(out, u64::from(fr.block));
+        put_uleb(out, u64::from(fr.inst));
+        out.push(fr.invoke_flags);
+        put_frame_values(out, &fr.values);
+    }
+    put_uleb(out, ctx.setjmps.len() as u64);
+    for sj in &ctx.setjmps {
+        put_u64(out, sj.token);
+        put_uleb(out, u64::from(sj.frame_depth));
+        put_uleb(out, u64::from(sj.block));
+        put_uleb(out, u64::from(sj.inst));
+        put_frame_values(out, &sj.saved_values);
+    }
+    put_uleb(out, ctx.upcall_depths.len() as u64);
+    for &d in &ctx.upcall_depths {
+        put_uleb(out, u64::from(d));
     }
 }
 
@@ -882,6 +1025,16 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, h.ticket);
                 put_uleb(b, u64::from(h.func_idx));
                 put_i64(b, h.tls);
+                put_uleb(b, u64::from(h.export_idx));
+                put_uleb(b, u64::from(h.op));
+                match h.caller_domain_idx {
+                    None => b.push(0),
+                    Some(c) => {
+                        b.push(1);
+                        put_uleb(b, u64::from(c));
+                    }
+                }
+                b.push(u8::from(h.replied));
             }
         });
     }
@@ -1160,47 +1313,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
             sorted.sort_by_key(|c| c.kind);
             put_uleb(b, sorted.len() as u64);
             for ctx in &sorted {
-                match ctx.kind {
-                    ContextFramesKind::Root => b.push(CTX_FRAME_ROOT),
-                    ContextFramesKind::Thread(id) => {
-                        b.push(CTX_FRAME_THREAD);
-                        put_uleb(b, u64::from(id));
-                    }
-                    ContextFramesKind::Fiber(slot) => {
-                        b.push(CTX_FRAME_FIBER);
-                        put_uleb(b, u64::from(slot));
-                    }
-                    ContextFramesKind::ServeHandler(ticket) => {
-                        b.push(CTX_FRAME_SERVE);
-                        put_uleb(b, ticket);
-                    }
-                }
-                let flags = u8::from(ctx.pending_resume)
-                    | (u8::from(ctx.entry_pending_safepoint) << 1)
-                    | (u8::from(ctx.is_fiber) << 2);
-                b.push(flags);
-                put_u64(b, ctx.next_setjmp_token);
-                put_uleb(b, ctx.frames.len() as u64);
-                for fr in &ctx.frames {
-                    put_uleb(b, u64::from(fr.unit_id));
-                    put_uleb(b, u64::from(fr.func));
-                    put_uleb(b, u64::from(fr.block));
-                    put_uleb(b, u64::from(fr.inst));
-                    b.push(fr.invoke_flags);
-                    put_frame_values(b, &fr.values);
-                }
-                put_uleb(b, ctx.setjmps.len() as u64);
-                for sj in &ctx.setjmps {
-                    put_u64(b, sj.token);
-                    put_uleb(b, u64::from(sj.frame_depth));
-                    put_uleb(b, u64::from(sj.block));
-                    put_uleb(b, u64::from(sj.inst));
-                    put_frame_values(b, &sj.saved_values);
-                }
-                put_uleb(b, ctx.upcall_depths.len() as u64);
-                for &d in &ctx.upcall_depths {
-                    put_uleb(b, u64::from(d));
-                }
+                put_context_frames_snap(b, ctx);
             }
         });
     }
@@ -1232,6 +1345,84 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                     }
                     None => b.push(0),
                 }
+            }
+        });
+    }
+
+    // Section 14 — Cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`).
+    if let Some(ref sn) = art.svc_notify {
+        put_section(&mut out, TAG_SVC_NOTIFY, |b| {
+            put_uleb(b, u64::from(sn.region_idx));
+            put_uleb(b, u64::from(sn.off));
+            put_u64(b, sn.badge);
+        });
+    }
+
+    // Section 15 — Unread queued cut-internal `LiveOffer` RPCs in FIFO order (`#3374`).
+    if !art.pending_svc_reqs.is_empty() {
+        put_section(&mut out, TAG_PENDING_SVC_REQS, |b| {
+            put_uleb(b, art.pending_svc_reqs.len() as u64);
+            for req in &art.pending_svc_reqs {
+                put_uleb(b, req.call_id);
+                put_uleb(b, u64::from(req.export_idx));
+                put_uleb(b, u64::from(req.op));
+                match req.caller_domain_idx {
+                    None => b.push(0),
+                    Some(c) => {
+                        b.push(1);
+                        put_uleb(b, u64::from(c));
+                    }
+                }
+                put_uleb(b, req.args.len() as u64);
+                for &arg in &req.args {
+                    put_i64(b, arg);
+                }
+            }
+        });
+    }
+
+    // Section 16 — Caller-side in-flight cut-internal `LiveOffer` links (`#3374`).
+    if !art.pending_calls.is_empty() {
+        put_section(&mut out, TAG_PENDING_CALLS, |b| {
+            let mut sorted = art.pending_calls.clone();
+            sorted.sort_by_key(|pc| pc.ctx_kind);
+            put_uleb(b, sorted.len() as u64);
+            for pc in &sorted {
+                put_context_frames_kind(b, pc.ctx_kind);
+                put_uleb(b, u64::from(pc.target_domain_idx));
+                put_uleb(b, pc.call_id);
+                match &pc.settled_reply {
+                    None => b.push(0),
+                    Some(SettledSvcReplySnap::Ok(vals)) => {
+                        b.push(1);
+                        put_uleb(b, vals.len() as u64);
+                        for &v in vals {
+                            put_i64(b, v);
+                        }
+                    }
+                    Some(SettledSvcReplySnap::Err(e)) => {
+                        b.push(2);
+                        put_i64(b, *e);
+                    }
+                    Some(SettledSvcReplySnap::Trapped(code)) => {
+                        b.push(3);
+                        put_i64(b, *code);
+                    }
+                }
+            }
+        });
+    }
+
+    // Section 17 — Caller-side parked cut-internal `AnimatedOffer` frames (`#3374`).
+    if !art.pending_animated.is_empty() {
+        put_section(&mut out, TAG_PENDING_ANIMATED, |b| {
+            let mut sorted = art.pending_animated.clone();
+            sorted.sort_by_key(|pa| pa.caller_ctx_kind);
+            put_uleb(b, sorted.len() as u64);
+            for pa in &sorted {
+                put_context_frames_kind(b, pa.caller_ctx_kind);
+                put_uleb(b, u64::from(pa.provider_idx));
+                put_context_frames_snap(b, &pa.frames);
             }
         });
     }
@@ -1292,8 +1483,12 @@ pub fn decode_runtime_artifact_or_delta(
 }
 
 fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotError> {
+    use std::collections::BTreeMap;
+
     let cut_domain_count = count_cut_domains(art)?;
     let mut cursor = 0u32;
+    let mut server_open_rpcs: BTreeMap<(u32, u64), u32> = BTreeMap::new();
+    let mut caller_pending_rpcs: BTreeMap<(u32, u64), u32> = BTreeMap::new();
     validate_cut_refs(
         art,
         &art.regions,
@@ -1301,7 +1496,14 @@ fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotEr
         &art.animated_providers,
         cut_domain_count,
         Some(&mut cursor),
+        &mut server_open_rpcs,
+        &mut caller_pending_rpcs,
     )?;
+    if server_open_rpcs != caller_pending_rpcs {
+        return Err(RuntimeSnapshotError::Malformed(
+            "in-flight live offer RPC caller/server mismatch",
+        ));
+    }
     for ap in &art.animated_providers {
         if ap.artifact.has_frames()
             || !ap.artifact.threads.is_empty()
@@ -1309,11 +1511,17 @@ fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotEr
             || !ap.artifact.serve_handlers.is_empty()
             || !ap.artifact.detached_children.is_empty()
             || !ap.artifact.twins.is_empty()
+            || ap.artifact.svc_notify.is_some()
+            || !ap.artifact.pending_svc_reqs.is_empty()
+            || !ap.artifact.pending_calls.is_empty()
+            || !ap.artifact.pending_animated.is_empty()
         {
             return Err(RuntimeSnapshotError::Malformed(
                 "animated provider artifact is not idle",
             ));
         }
+        let mut ap_server = BTreeMap::new();
+        let mut ap_caller = BTreeMap::new();
         validate_cut_refs(
             &ap.artifact,
             &art.regions,
@@ -1321,6 +1529,8 @@ fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotEr
             &art.animated_providers,
             cut_domain_count,
             None,
+            &mut ap_server,
+            &mut ap_caller,
         )?;
     }
     Ok(())
@@ -1371,10 +1581,14 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut context_frames = Vec::new();
     let mut delta_base: Option<DeltaBaseSnap> = None;
     let mut animated_providers = Vec::new();
+    let mut svc_notify: Option<SvcNotifySnap> = None;
+    let mut pending_svc_reqs = Vec::new();
+    let mut pending_calls = Vec::new();
+    let mut pending_animated = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_ANIMATED_PROVIDERS || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_PENDING_ANIMATED || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -1536,11 +1750,34 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         consumed: c != 0,
                     });
                 }
-                let nhandlers = sr.count(10)?;
+                let nhandlers = sr.count(14)?;
                 for _ in 0..nhandlers {
                     let ticket = sr.uleb()?;
+                    if ticket == 0 {
+                        return Err(RuntimeSnapshotError::Malformed("zero serve_handler ticket"));
+                    }
                     let func_idx = sr.u32_uleb()?;
                     let tls = sr.i64_le()?;
+                    let export_idx = sr.u32_uleb()?;
+                    let op = sr.u32_uleb()?;
+                    let caller_domain_idx = match sr.u8()? {
+                        0 => None,
+                        1 => Some(sr.u32_uleb()?),
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "bad serve_handler caller_domain flag",
+                            ));
+                        }
+                    };
+                    let replied = match sr.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "bad serve_handler replied flag",
+                            ));
+                        }
+                    };
                     if !seen_tickets.insert(ticket) {
                         return Err(RuntimeSnapshotError::Malformed(
                             "duplicate serve_handler ticket",
@@ -1550,6 +1787,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         ticket,
                         func_idx,
                         tls,
+                        export_idx,
+                        op,
+                        caller_domain_idx,
+                        replied,
                     });
                 }
                 if nthreads == 0 && nfibers == 0 && nhandlers == 0 {
@@ -1961,125 +2202,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_FRAMES => {
-                let nctx = sr.count(13)?;
-                if nctx == 0 {
-                    return Err(RuntimeSnapshotError::Malformed("empty frames section"));
-                }
-                if nctx > MAX_CONTEXT_FRAMES {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "context_frames exceeds MAX_CONTEXT_FRAMES",
-                    ));
-                }
-                let mut prev_kind: Option<ContextFramesKind> = None;
-                for _ in 0..nctx {
-                    let kind = match sr.u8()? {
-                        CTX_FRAME_ROOT => ContextFramesKind::Root,
-                        CTX_FRAME_THREAD => ContextFramesKind::Thread(sr.u32_uleb()?),
-                        CTX_FRAME_FIBER => ContextFramesKind::Fiber(sr.u32_uleb()?),
-                        CTX_FRAME_SERVE => ContextFramesKind::ServeHandler(sr.uleb()?),
-                        _ => {
-                            return Err(RuntimeSnapshotError::Malformed(
-                                "unknown context_frames kind",
-                            ))
-                        }
-                    };
-                    if prev_kind.is_some_and(|p| kind <= p) {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "non-ascending context_frames kind",
-                        ));
-                    }
-                    prev_kind = Some(kind);
-                    let flags = sr.u8()?;
-                    if flags > 7 {
-                        return Err(RuntimeSnapshotError::Malformed("bad context_frames flags"));
-                    }
-                    let pending_resume = (flags & 1) != 0;
-                    let entry_pending_safepoint = (flags & 2) != 0;
-                    let is_fiber = (flags & 4) != 0;
-                    let next_setjmp_token = sr.u64_le()?;
-                    let nframes = sr.count(6)?;
-                    if nframes == 0 || nframes > MAX_FRAME_DEPTH {
-                        return Err(RuntimeSnapshotError::Malformed("invalid frame stack depth"));
-                    }
-                    let mut frames = Vec::with_capacity(nframes.min(64));
-                    for _ in 0..nframes {
-                        let unit_id = sr.u32_uleb()?;
-                        let func = sr.u32_uleb()?;
-                        let block = sr.u32_uleb()?;
-                        let inst = sr.u32_uleb()?;
-                        let invoke_flags = sr.u8()?;
-                        if invoke_flags > 1 {
-                            return Err(RuntimeSnapshotError::Malformed("bad frame invoke_flags"));
-                        }
-                        let values = sr.frame_values()?;
-                        frames.push(FrameSnap {
-                            unit_id,
-                            func,
-                            block,
-                            inst,
-                            invoke_flags,
-                            values,
-                        });
-                    }
-                    let nsetjmps = sr.count(12)?;
-                    if nsetjmps > MAX_SETJMPS {
-                        return Err(RuntimeSnapshotError::Malformed(
-                            "setjmps exceed MAX_SETJMPS",
-                        ));
-                    }
-                    let mut setjmps = Vec::with_capacity(nsetjmps.min(16));
-                    for _ in 0..nsetjmps {
-                        let token = sr.u64_le()?;
-                        let frame_depth = sr.u32_uleb()?;
-                        if frame_depth == 0 || (frame_depth as usize) > frames.len() {
-                            return Err(RuntimeSnapshotError::Malformed(
-                                "setjmp frame_depth out of range",
-                            ));
-                        }
-                        let block = sr.u32_uleb()?;
-                        let inst = sr.u32_uleb()?;
-                        let saved_values = sr.frame_values()?;
-                        setjmps.push(SetJmpSnap {
-                            token,
-                            frame_depth,
-                            block,
-                            inst,
-                            saved_values,
-                        });
-                    }
-                    let nupcalls = sr.count(1)?;
-                    if nupcalls > MAX_FRAME_DEPTH {
-                        return Err(RuntimeSnapshotError::Malformed("too many upcall depths"));
-                    }
-                    let mut upcall_depths = Vec::with_capacity(nupcalls.min(16));
-                    let mut prev_upcall: Option<u32> = None;
-                    for _ in 0..nupcalls {
-                        let d = sr.u32_uleb()?;
-                        if d < 2 || (d as usize) > frames.len() {
-                            return Err(RuntimeSnapshotError::Malformed(
-                                "upcall depth out of range",
-                            ));
-                        }
-                        if prev_upcall.is_some_and(|p| d <= p) {
-                            return Err(RuntimeSnapshotError::Malformed(
-                                "non-ascending upcall_depths",
-                            ));
-                        }
-                        prev_upcall = Some(d);
-                        upcall_depths.push(d);
-                    }
-                    context_frames.push(ContextFramesSnap {
-                        kind,
-                        frames,
-                        setjmps,
-                        next_setjmp_token,
-                        upcall_depths,
-                        pending_resume,
-                        entry_pending_safepoint,
-                        is_fiber,
-                    });
-                }
-                sr.expect_end()?;
+                context_frames = decode_frames_section(&mut sr)?;
             }
             TAG_DELTA_BASE => {
                 if !header_seen {
@@ -2114,6 +2237,36 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     ));
                 }
                 animated_providers = decode_animated_providers_section(&mut sr, depth)?;
+            }
+            TAG_SVC_NOTIFY => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed("svc_notify before header"));
+                }
+                svc_notify = Some(decode_svc_notify_section(&mut sr)?);
+            }
+            TAG_PENDING_SVC_REQS => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "pending_svc_reqs before header",
+                    ));
+                }
+                pending_svc_reqs = decode_pending_svc_reqs_section(&mut sr)?;
+            }
+            TAG_PENDING_CALLS => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "pending_calls before header",
+                    ));
+                }
+                pending_calls = decode_pending_calls_section(&mut sr)?;
+            }
+            TAG_PENDING_ANIMATED => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "pending_animated before header",
+                    ));
+                }
+                pending_animated = decode_pending_animated_section(&mut sr)?;
             }
             _ => unreachable!(),
         }
@@ -2179,6 +2332,45 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         }
     }
 
+    // Cross-check domain-local v63 RPC tables (`#3374`):
+    // - Queued `pending_svc_reqs` and active `serve_handlers` must have disjoint `call_id`s.
+    // - Every `pending_calls` and `pending_animated` entry must reference a live captured context,
+    //   and a context cannot be simultaneously parked in both `pending_calls` and `pending_animated`.
+    if !pending_svc_reqs.is_empty() && !serve_handlers.is_empty() {
+        let mut active_ids: BTreeSet<u64> = BTreeSet::new();
+        for h in &serve_handlers {
+            active_ids.insert(h.ticket);
+        }
+        for req in &pending_svc_reqs {
+            if active_ids.contains(&req.call_id) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "pending_svc_req call_id collides with active serve_handler",
+                ));
+            }
+        }
+    }
+    let mut parked_call_ctxs: BTreeSet<ContextFramesKind> = BTreeSet::new();
+    for pc in &pending_calls {
+        if !frame_kinds.contains(&pc.ctx_kind) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pending_call ctx_kind does not match a live context",
+            ));
+        }
+        parked_call_ctxs.insert(pc.ctx_kind);
+    }
+    for pa in &pending_animated {
+        if !frame_kinds.contains(&pa.caller_ctx_kind) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pending_animated caller_ctx_kind does not match a live context",
+            ));
+        }
+        if parked_call_ctxs.contains(&pa.caller_ctx_kind) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "context parked in both pending_calls and pending_animated",
+            ));
+        }
+    }
+
     // Fail closed if any domain-local handle references a missing pipe or JIT table/unit.
     for h in &handles {
         match h.kind {
@@ -2237,6 +2429,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         context_frames,
         delta_base,
         animated_providers,
+        svc_notify,
+        pending_svc_reqs,
+        pending_calls,
+        pending_animated,
     })
 }
 
@@ -2383,6 +2579,330 @@ fn decode_animated_providers_section(
     Ok(out)
 }
 
+#[inline(never)]
+fn decode_context_frames_kind(
+    sr: &mut Reader<'_>,
+) -> Result<ContextFramesKind, RuntimeSnapshotError> {
+    match sr.u8()? {
+        CTX_FRAME_ROOT => Ok(ContextFramesKind::Root),
+        CTX_FRAME_THREAD => Ok(ContextFramesKind::Thread(sr.u32_uleb()?)),
+        CTX_FRAME_FIBER => Ok(ContextFramesKind::Fiber(sr.u32_uleb()?)),
+        CTX_FRAME_SERVE => Ok(ContextFramesKind::ServeHandler(sr.uleb()?)),
+        _ => Err(RuntimeSnapshotError::Malformed(
+            "unknown context_frames kind",
+        )),
+    }
+}
+
+#[inline(never)]
+fn decode_context_frames_snap(
+    sr: &mut Reader<'_>,
+) -> Result<ContextFramesSnap, RuntimeSnapshotError> {
+    let kind = decode_context_frames_kind(sr)?;
+    let flags = sr.u8()?;
+    if flags > 7 {
+        return Err(RuntimeSnapshotError::Malformed("bad context_frames flags"));
+    }
+    let pending_resume = (flags & 1) != 0;
+    let entry_pending_safepoint = (flags & 2) != 0;
+    let is_fiber = (flags & 4) != 0;
+    let next_setjmp_token = sr.u64_le()?;
+    let nframes = sr.count(6)?;
+    if nframes == 0 || nframes > MAX_FRAME_DEPTH {
+        return Err(RuntimeSnapshotError::Malformed("invalid frame stack depth"));
+    }
+    let mut frames = Vec::with_capacity(nframes.min(64));
+    for _ in 0..nframes {
+        let unit_id = sr.u32_uleb()?;
+        let func = sr.u32_uleb()?;
+        let block = sr.u32_uleb()?;
+        let inst = sr.u32_uleb()?;
+        let invoke_flags = sr.u8()?;
+        if invoke_flags > 1 {
+            return Err(RuntimeSnapshotError::Malformed("bad frame invoke_flags"));
+        }
+        let values = sr.frame_values()?;
+        frames.push(FrameSnap {
+            unit_id,
+            func,
+            block,
+            inst,
+            invoke_flags,
+            values,
+        });
+    }
+    let nsetjmps = sr.count(12)?;
+    if nsetjmps > MAX_SETJMPS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "setjmps exceed MAX_SETJMPS",
+        ));
+    }
+    let mut setjmps = Vec::with_capacity(nsetjmps.min(16));
+    for _ in 0..nsetjmps {
+        let token = sr.u64_le()?;
+        let frame_depth = sr.u32_uleb()?;
+        if frame_depth == 0 || (frame_depth as usize) > frames.len() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "setjmp frame_depth out of range",
+            ));
+        }
+        let block = sr.u32_uleb()?;
+        let inst = sr.u32_uleb()?;
+        let saved_values = sr.frame_values()?;
+        setjmps.push(SetJmpSnap {
+            token,
+            frame_depth,
+            block,
+            inst,
+            saved_values,
+        });
+    }
+    let nupcalls = sr.count(1)?;
+    if nupcalls > MAX_FRAME_DEPTH {
+        return Err(RuntimeSnapshotError::Malformed("too many upcall depths"));
+    }
+    let mut upcall_depths = Vec::with_capacity(nupcalls.min(16));
+    let mut prev_upcall: Option<u32> = None;
+    for _ in 0..nupcalls {
+        let d = sr.u32_uleb()?;
+        if d < 2 || (d as usize) > frames.len() {
+            return Err(RuntimeSnapshotError::Malformed("upcall depth out of range"));
+        }
+        if prev_upcall.is_some_and(|p| d <= p) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-ascending upcall_depths",
+            ));
+        }
+        prev_upcall = Some(d);
+        upcall_depths.push(d);
+    }
+    Ok(ContextFramesSnap {
+        kind,
+        frames,
+        setjmps,
+        next_setjmp_token,
+        upcall_depths,
+        pending_resume,
+        entry_pending_safepoint,
+        is_fiber,
+    })
+}
+
+#[inline(never)]
+fn decode_frames_section(
+    sr: &mut Reader<'_>,
+) -> Result<Vec<ContextFramesSnap>, RuntimeSnapshotError> {
+    let nctx = sr.count(13)?;
+    if nctx == 0 {
+        return Err(RuntimeSnapshotError::Malformed("empty frames section"));
+    }
+    if nctx > MAX_CONTEXT_FRAMES {
+        return Err(RuntimeSnapshotError::Malformed(
+            "context_frames exceeds MAX_CONTEXT_FRAMES",
+        ));
+    }
+    let mut context_frames = Vec::with_capacity(nctx.min(64));
+    let mut prev_kind: Option<ContextFramesKind> = None;
+    for _ in 0..nctx {
+        let snap = decode_context_frames_snap(sr)?;
+        if prev_kind.is_some_and(|p| snap.kind <= p) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-ascending context_frames kind",
+            ));
+        }
+        prev_kind = Some(snap.kind);
+        context_frames.push(snap);
+    }
+    sr.expect_end()?;
+    Ok(context_frames)
+}
+
+#[inline(never)]
+fn decode_svc_notify_section(sr: &mut Reader<'_>) -> Result<SvcNotifySnap, RuntimeSnapshotError> {
+    let region_idx = sr.u32_uleb()?;
+    let off = sr.u32_uleb()?;
+    let badge = sr.u64_le()?;
+    if badge == 0 || !off.is_multiple_of(8) {
+        return Err(RuntimeSnapshotError::Malformed("invalid svc_notify post"));
+    }
+    sr.expect_end()?;
+    Ok(SvcNotifySnap {
+        region_idx,
+        off,
+        badge,
+    })
+}
+
+#[inline(never)]
+fn decode_pending_svc_reqs_section(
+    sr: &mut Reader<'_>,
+) -> Result<Vec<PendingSvcReqSnap>, RuntimeSnapshotError> {
+    use std::collections::BTreeSet;
+
+    let n = sr.count(5)?;
+    if n == 0 {
+        return Err(RuntimeSnapshotError::Malformed(
+            "empty pending_svc_reqs section",
+        ));
+    }
+    if n > MAX_PENDING_SVC_REQS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "pending_svc_reqs exceeds MAX_PENDING_SVC_REQS",
+        ));
+    }
+    let mut out = Vec::with_capacity(n.min(256));
+    let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+    for _ in 0..n {
+        let call_id = sr.uleb()?;
+        if call_id == 0 {
+            return Err(RuntimeSnapshotError::Malformed(
+                "zero pending_svc_req call_id",
+            ));
+        }
+        if !seen_ids.insert(call_id) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "duplicate pending_svc_req call_id",
+            ));
+        }
+        let export_idx = sr.u32_uleb()?;
+        let op = sr.u32_uleb()?;
+        let caller_domain_idx = match sr.u8()? {
+            0 => None,
+            1 => Some(sr.u32_uleb()?),
+            _ => {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "bad pending_svc_req caller_domain flag",
+                ));
+            }
+        };
+        let nargs = sr.count(8)?;
+        if nargs > MAX_SVC_REQ_ARGS {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pending_svc_req args exceed MAX_SVC_REQ_ARGS",
+            ));
+        }
+        let mut args = Vec::with_capacity(nargs);
+        for _ in 0..nargs {
+            args.push(sr.i64_le()?);
+        }
+        out.push(PendingSvcReqSnap {
+            call_id,
+            export_idx,
+            op,
+            args,
+            caller_domain_idx,
+        });
+    }
+    sr.expect_end()?;
+    Ok(out)
+}
+
+#[inline(never)]
+fn decode_pending_calls_section(
+    sr: &mut Reader<'_>,
+) -> Result<Vec<PendingLiveCallSnap>, RuntimeSnapshotError> {
+    let n = sr.count(4)?;
+    if n == 0 {
+        return Err(RuntimeSnapshotError::Malformed(
+            "empty pending_calls section",
+        ));
+    }
+    if n > MAX_PENDING_CALLS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "pending_calls exceeds MAX_PENDING_CALLS",
+        ));
+    }
+    let mut out = Vec::with_capacity(n.min(64));
+    let mut prev_kind: Option<ContextFramesKind> = None;
+    for _ in 0..n {
+        let ctx_kind = decode_context_frames_kind(sr)?;
+        if prev_kind.is_some_and(|p| ctx_kind <= p) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-ascending pending_calls ctx_kind",
+            ));
+        }
+        prev_kind = Some(ctx_kind);
+        let target_domain_idx = sr.u32_uleb()?;
+        let call_id = sr.uleb()?;
+        if call_id == 0 {
+            return Err(RuntimeSnapshotError::Malformed("zero pending_call call_id"));
+        }
+        let settled_reply = match sr.u8()? {
+            0 => None,
+            1 => {
+                let nvals = sr.count(8)?;
+                if nvals > MAX_SVC_REQ_ARGS {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "pending_call settled_reply vals exceed MAX_SVC_REQ_ARGS",
+                    ));
+                }
+                let mut vals = Vec::with_capacity(nvals);
+                for _ in 0..nvals {
+                    vals.push(sr.i64_le()?);
+                }
+                Some(SettledSvcReplySnap::Ok(vals))
+            }
+            2 => Some(SettledSvcReplySnap::Err(sr.i64_le()?)),
+            3 => Some(SettledSvcReplySnap::Trapped(sr.i64_le()?)),
+            _ => {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "bad pending_call settled_reply tag",
+                ));
+            }
+        };
+        out.push(PendingLiveCallSnap {
+            ctx_kind,
+            target_domain_idx,
+            call_id,
+            settled_reply,
+        });
+    }
+    sr.expect_end()?;
+    Ok(out)
+}
+
+#[inline(never)]
+fn decode_pending_animated_section(
+    sr: &mut Reader<'_>,
+) -> Result<Vec<PendingAnimatedCallSnap>, RuntimeSnapshotError> {
+    let n = sr.count(15)?;
+    if n == 0 {
+        return Err(RuntimeSnapshotError::Malformed(
+            "empty pending_animated section",
+        ));
+    }
+    if n > MAX_PENDING_ANIMATED {
+        return Err(RuntimeSnapshotError::Malformed(
+            "pending_animated exceeds MAX_PENDING_ANIMATED",
+        ));
+    }
+    let mut out = Vec::with_capacity(n.min(64));
+    let mut prev_kind: Option<ContextFramesKind> = None;
+    for _ in 0..n {
+        let caller_ctx_kind = decode_context_frames_kind(sr)?;
+        if prev_kind.is_some_and(|p| caller_ctx_kind <= p) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "non-ascending pending_animated caller_ctx_kind",
+            ));
+        }
+        prev_kind = Some(caller_ctx_kind);
+        let provider_idx = sr.u32_uleb()?;
+        let frames = decode_context_frames_snap(sr)?;
+        if frames.kind != ContextFramesKind::Root || frames.is_fiber || frames.frames.is_empty() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "invalid pending_animated callee frames",
+            ));
+        }
+        out.push(PendingAnimatedCallSnap {
+            caller_ctx_kind,
+            provider_idx,
+            frames,
+        });
+    }
+    sr.expect_end()?;
+    Ok(out)
+}
+
 fn count_cut_domains(art: &RuntimeArtifact) -> Result<u32, RuntimeSnapshotError> {
     let mut n = 1u32;
     for ch in &art.detached_children {
@@ -2401,9 +2921,11 @@ fn count_cut_domains(art: &RuntimeArtifact) -> Result<u32, RuntimeSnapshotError>
 }
 
 /// Cut-wide cross-reference validation run once at depth 0 after decoding (`#3034`, `#3145`,
-/// `#3373`): verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle,
-/// `ExternalOffer`/`LiveOffer`/`AnimatedOffer` handle, and live `DetachedChildSnap` budget
+/// `#3373`, `#3374`): verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle,
+/// `ExternalOffer`/`LiveOffer`/`AnimatedOffer` handle, `svc_notify` doorbell, in-flight cut-internal
+/// `LiveOffer` RPC link, `pending_animated` provider index, and live `DetachedChildSnap` budget
 /// reference points within the root cut's tables.
+#[allow(clippy::too_many_arguments)]
 fn validate_cut_refs(
     art: &RuntimeArtifact,
     root_regions: &[RegionSnap],
@@ -2411,6 +2933,8 @@ fn validate_cut_refs(
     root_animated: &[AnimatedProviderSnap],
     cut_domain_count: u32,
     mut domain_cursor: Option<&mut u32>,
+    server_open_rpcs: &mut std::collections::BTreeMap<(u32, u64), u32>,
+    caller_pending_rpcs: &mut std::collections::BTreeMap<(u32, u64), u32>,
 ) -> Result<(), RuntimeSnapshotError> {
     let self_domain_idx = if let Some(ref mut cur) = domain_cursor {
         let idx = **cur;
@@ -2523,6 +3047,89 @@ fn validate_cut_refs(
             _ => {}
         }
     }
+    if let Some(ref sn) = art.svc_notify {
+        let Some(reg) = root_regions.get(sn.region_idx as usize) else {
+            return Err(RuntimeSnapshotError::Malformed("svc_notify region_idx OOB"));
+        };
+        if reg.sealed_write {
+            return Err(RuntimeSnapshotError::Malformed(
+                "svc_notify on sealed region",
+            ));
+        }
+        let end = u64::from(sn.off)
+            .checked_add(8)
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "svc_notify offset overflow",
+            ))?;
+        if end > reg.bytes.len() as u64 {
+            return Err(RuntimeSnapshotError::Malformed(
+                "svc_notify out of region bounds",
+            ));
+        }
+    }
+    for h in &art.serve_handlers {
+        if let Some(c_idx) = h.caller_domain_idx {
+            if c_idx >= cut_domain_count {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "serve_handler caller_domain_idx OOB",
+                ));
+            }
+            if !h.replied {
+                if let Some(s_idx) = self_domain_idx {
+                    if server_open_rpcs.insert((s_idx, h.ticket), c_idx).is_some() {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "duplicate open serve_handler call_id",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for req in &art.pending_svc_reqs {
+        if let Some(c_idx) = req.caller_domain_idx {
+            if c_idx >= cut_domain_count {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "pending_svc_req caller_domain_idx OOB",
+                ));
+            }
+            if let Some(s_idx) = self_domain_idx {
+                if server_open_rpcs
+                    .insert((s_idx, req.call_id), c_idx)
+                    .is_some()
+                {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "duplicate open pending_svc_req call_id",
+                    ));
+                }
+            }
+        }
+    }
+    for pc in &art.pending_calls {
+        if pc.target_domain_idx >= cut_domain_count {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pending_call target_domain_idx OOB",
+            ));
+        }
+        if pc.settled_reply.is_none() {
+            if let Some(c_idx) = self_domain_idx {
+                if caller_pending_rpcs
+                    .insert((pc.target_domain_idx, pc.call_id), c_idx)
+                    .is_some()
+                {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "duplicate pending_call target",
+                    ));
+                }
+            }
+        }
+    }
+    for pa in &art.pending_animated {
+        if (pa.provider_idx as usize) >= root_animated.len() {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pending_animated provider_idx OOB",
+            ));
+        }
+    }
     for ch in &art.detached_children {
         if ch.completed.is_none()
             && !root_budgets.is_empty()
@@ -2540,6 +3147,8 @@ fn validate_cut_refs(
                 root_animated,
                 cut_domain_count,
                 domain_cursor.as_deref_mut(),
+                server_open_rpcs,
+                caller_pending_rpcs,
             )?;
         }
     }
@@ -2551,6 +3160,8 @@ fn validate_cut_refs(
             root_animated,
             cut_domain_count,
             domain_cursor.as_deref_mut(),
+            server_open_rpcs,
+            caller_pending_rpcs,
         )?;
     }
     Ok(())
@@ -3015,6 +3626,10 @@ fn encode_with_pages(
         context_frames: template.context_frames.clone(),
         delta_base,
         animated_providers: template.animated_providers.clone(),
+        svc_notify: template.svc_notify.clone(),
+        pending_svc_reqs: template.pending_svc_reqs.clone(),
+        pending_calls: template.pending_calls.clone(),
+        pending_animated: template.pending_animated.clone(),
     };
     encode_runtime_artifact(&art)
 }
@@ -3349,6 +3964,10 @@ mod tests {
                 ticket: 7,
                 func_idx: 5,
                 tls: 0,
+                export_idx: 0,
+                op: 1,
+                caller_domain_idx: Some(0),
+                replied: false,
             }],
             budgets: vec![BudgetNodeSnap {
                 id: 0,
@@ -3500,6 +4119,33 @@ mod tests {
             },
             delta_base: None,
             animated_providers: vec![],
+            svc_notify: Some(SvcNotifySnap {
+                region_idx: 0,
+                off: 24,
+                badge: 0x10,
+            }),
+            pending_svc_reqs: vec![PendingSvcReqSnap {
+                call_id: 8,
+                export_idx: 0,
+                op: 2,
+                args: vec![11, -22],
+                caller_domain_idx: Some(0),
+            }],
+            pending_calls: vec![
+                PendingLiveCallSnap {
+                    ctx_kind: ContextFramesKind::Root,
+                    target_domain_idx: 0,
+                    call_id: 7,
+                    settled_reply: None,
+                },
+                PendingLiveCallSnap {
+                    ctx_kind: ContextFramesKind::Thread(1),
+                    target_domain_idx: 0,
+                    call_id: 8,
+                    settled_reply: None,
+                },
+            ],
+            pending_animated: vec![],
         };
 
         let bytes = encode_runtime_artifact(&art);
