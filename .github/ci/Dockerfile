@@ -9,7 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git xz-utils build-essential pkg-config \
       gcc-mingw-w64-x86-64 mold lld valgrind \
       flex bison mesa-vulkan-drivers \
-      nodejs npm \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Install rustup (no default toolchain; jobs pin exact RUST_STABLE / RUST_NIGHTLY via dtolnay/rust-toolchain).
