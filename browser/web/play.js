@@ -1779,57 +1779,96 @@ export 0 func "_start" 0
 }
 `,
   },
-  'Compiled C Workspace Pipeline (Plan v1 — fs | upper.temen)': {
+  'Compiled C Workspace Pipeline (Plan v1 — hello_c.temen | fs + upper)': {
     kind: 'plan',
     editable: true,
     lang: 'js',
     mode: 'io',
-    desc: 'Real compiled-C asset + shared temen-fs workspace in a declarative version-1 Plan (#1721): ' +
-      'edit the workspace files or plan below and click Run. Node 0 reads "fruits.txt" from the ' +
-      'mounted temen-fs workspace ("fs" capability) and pipes it over a §14 Pipe into Module 1 ' +
-      '(the real compiled-C upper.temen binary fetched from ./assets/upper.temen).',
+    desc: 'Real committed compiled-C asset + shared temen-fs workspace in a declarative version-1 Plan (#1721): ' +
+      'Node 0 runs the clang-compiled ./assets/hello_c.temen binary and pipes its stdout into Node 1, ' +
+      'which reads "note.txt" from the mounted temen-fs workspace ("fs" capability) and uppercases both.',
     modules: [
-      // Module 0: reads "fruits.txt" via `fs` (op 0 = open O_READ, op 1 = read) and writes to `stdout`.
+      // Module 0: committed clang-compiled C binary fetched by runPlanCard.
+      { url: './assets/hello_c.temen' },
+      // Module 1: reads "note.txt" via `fs` (op 0 = open O_READ, op 1 = read) then streams `stdin`,
+      // uppercasing ASCII a..z to `stdout`.
       `memory 16
 data 20480 "fs"
-data 20496 "stdout"
-data 20512 "fruits.txt"
+data 20496 "stdin"
+data 20512 "stdout"
+data 20528 "note.txt"
 func () -> (i64) {
 block 0 () {
   vfnp = i64.const 20480
   vfnl = i64.const 2
   vfs = self.resolve vfnp vfnl
-  vonp = i64.const 20496
+  vinp = i64.const 20496
+  vinl = i64.const 5
+  vin = self.resolve vinp vinl
+  vonp = i64.const 20512
   vonl = i64.const 6
   vout = self.resolve vonp vonl
-  vpp = i64.const 20512
-  vpl = i64.const 10
+  vpp = i64.const 20528
+  vpl = i64.const 8
   vfl = i64.const 1
   vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
   vbuf = i64.const 24576
-  vcap = i64.const 256
+  vcap = i64.const 128
   vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
-  vw = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
-  return vw
+  vw0 = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
+  br 1(vin, vout, vw0)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf1 = i64.const 24576
+  vone = i64.const 1
+  vn1 = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf1, vone)
+  vz = i64.const 0
+  vdone = i64.le_s vn1 vz
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz3 = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz3
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw5 = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
   }
 }
 export 0 func "_start" 0
 `,
-      // Module 1: real compiled-C `upper.temen` asset fetched by runPlanCard.
-      { url: './assets/upper.temen' },
     ],
     src: `{
   "version": 1,
-  "caps": ["fs", "stdout"],
+  "caps": ["exit", "fs", "stdout"],
   "workspace": {
     "dirs": ["tmp"],
     "files": {
-      "fruits.txt": "apple\\nbanana\\ncherry\\n"
+      "note.txt": "workspace: "
     }
   },
   "nodes": [
-    { "module": 0, "window_log2": 16, "grants": ["fs"] },
-    { "module": 1, "window_log2": 18, "argv": ["upper"], "grants": ["stdout"] }
+    { "module": 0, "window_log2": 17, "grants": ["exit"] },
+    { "module": 1, "window_log2": 16, "grants": ["fs", "stdout"] }
   ],
   "pipes": [
     { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }

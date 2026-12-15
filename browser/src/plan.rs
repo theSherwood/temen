@@ -217,9 +217,9 @@ impl PlanDoc {
                 Some(v) => v
                     .as_i64()
                     .and_then(|n| u8::try_from(n).ok())
-                    .filter(|&n| (12..=30).contains(&n))
+                    .filter(|&n| n == 0 || (12..=30).contains(&n))
                     .ok_or_else(|| format!("node {idx} has invalid \"window_log2\""))?,
-                None => 16,
+                None => 0,
             };
             let argv = parse_str_list(item.get("argv"), "argv", idx)?;
             let env = parse_str_list(item.get("env"), "env", idx)?
