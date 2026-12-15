@@ -6680,6 +6680,173 @@ fn vec_widen_narrow_native() {
 }
 
 #[test]
+fn vec_sub128_widen_and_vec2_narrow_native() {
+    // Native SIMD widen for packed `<2 x i32>` (`is_vec2`) and power-of-two sub-128 vectors, plus
+    // native `Shuffle` narrow for `<2 x i64> → <2 x i32>` (#3418 Slice 1).
+    let ll = "define i64 @run(i32 %a, i32 %b, i16 %c, i8 %d) {\n\
+        entry:\n  \
+        %v2_0 = insertelement <2 x i32> poison, i32 %a, i32 0\n  \
+        %v2 = insertelement <2 x i32> %v2_0, i32 %b, i32 1\n  \
+        %s2 = sext <2 x i32> %v2 to <2 x i64>\n  \
+        %z2 = zext <2 x i32> %v2 to <2 x i64>\n  \
+        %s2_0 = extractelement <2 x i64> %s2, i32 0\n  \
+        %s2_1 = extractelement <2 x i64> %s2, i32 1\n  \
+        %z2_0 = extractelement <2 x i64> %z2, i32 0\n  \
+        %t2_in0 = insertelement <2 x i64> poison, i64 4294967301, i32 0\n  \
+        %t2_in = insertelement <2 x i64> %t2_in0, i64 %s2_0, i32 1\n  \
+        %t2 = trunc <2 x i64> %t2_in to <2 x i32>\n  \
+        %t2_0 = extractelement <2 x i32> %t2, i32 0\n  \
+        %t2_1 = extractelement <2 x i32> %t2, i32 1\n  \
+        %t2_0e = sext i32 %t2_0 to i64\n  \
+        %t2_1e = sext i32 %t2_1 to i64\n  \
+        %v4_0 = insertelement <4 x i16> <i16 0, i16 -3, i16 10, i16 -32768>, i16 %c, i32 0\n  \
+        %s4 = sext <4 x i16> %v4_0 to <4 x i32>\n  \
+        %z4 = zext <4 x i16> %v4_0 to <4 x i64>\n  \
+        %s4_3 = extractelement <4 x i32> %s4, i32 3\n  \
+        %s4_3e = sext i32 %s4_3 to i64\n  \
+        %z4_0 = extractelement <4 x i64> %z4, i32 0\n  \
+        %v8_0 = insertelement <8 x i8> <i8 0, i8 -1, i8 127, i8 -128, i8 4, i8 5, i8 6, i8 7>, i8 %d, i32 0\n  \
+        %s8 = sext <8 x i8> %v8_0 to <8 x i16>\n  \
+        %s8_3 = extractelement <8 x i16> %s8, i32 3\n  \
+        %s8_3e = sext i16 %s8_3 to i64\n  \
+        %v4b_0 = insertelement <4 x i8> <i8 0, i8 -1, i8 2, i8 3>, i8 %d, i32 0\n  \
+        %z4b = zext <4 x i8> %v4b_0 to <4 x i32>\n  \
+        %z4b_1 = extractelement <4 x i32> %z4b, i32 1\n  \
+        %z4b_1e = zext i32 %z4b_1 to i64\n  \
+        %r0 = add i64 %s2_0, %s2_1\n  \
+        %r1 = add i64 %r0, %z2_0\n  \
+        %r2 = add i64 %r1, %t2_0e\n  \
+        %r3 = add i64 %r2, %t2_1e\n  \
+        %r4 = add i64 %r3, %s4_3e\n  \
+        %r5 = add i64 %r4, %z4_0\n  \
+        %r6 = add i64 %r5, %s8_3e\n  \
+        %r7 = add i64 %r6, %z4b_1e\n  \
+        ret i64 %r7\n}";
+    let t = temen_llvm::translate_ll_str(ll).expect("translate sub128 widen/narrow .ll");
+    temen_verify::verify_module(&t.module).expect("verify sub128 widen/narrow");
+
+    let mut vwiden_count = 0usize;
+    let mut shuffle_count = 0usize;
+    for blk in &t.module.funcs[0].blocks {
+        for inst in &blk.insts {
+            if matches!(inst, temen_ir::Inst::VWiden { .. }) {
+                vwiden_count += 1;
+            }
+            if matches!(inst, temen_ir::Inst::Shuffle { .. }) {
+                shuffle_count += 1;
+            }
+        }
+    }
+    assert!(
+        vwiden_count >= 7,
+        "expected native VWiden ops for packed <2xi32> and sub-128 widens, got {vwiden_count}"
+    );
+    assert!(
+        shuffle_count >= 1,
+        "expected native Shuffle op for <2xi64> -> <2xi32> narrow, got {shuffle_count}"
+    );
+
+    // a=-5, b=42, c=-2 (0xFFFE = 65534), d=-1 (0xFF = 255):
+    //   s2_0 = -5, s2_1 = 42, z2_0 = 4294967291
+    //   t2_0e = 5, t2_1e = -5
+    //   s4_3e = -32768, z4_0 = 65534
+    //   s8_3e = -128, z4b_1e = 255
+    let expected: i64 = -5 + 42 + 4_294_967_291 + 5 - 5 - 32_768 + 65_534 - 128 + 255;
+    let full = vec![
+        Value::I64(t.entry_sp as i64),
+        Value::I32(-5),
+        Value::I32(42),
+        Value::I32((-2i16 as u16) as i32),
+        Value::I32((-1i8 as u8) as i32),
+    ];
+    let mut fuel = 1_000_000u64;
+    let r = temen_interp::run(&t.module, 0, &full, &mut fuel).expect("interp run sub128");
+    assert_eq!(r, vec![Value::I64(expected)]);
+    let slots: Vec<i64> = full.iter().map(to_slot).collect();
+    match temen_jit::compile_and_run(&t.module, 0, &slots) {
+        Ok(JitOutcome::Returned(s)) => assert_eq!(s[0], expected, "JIT sub128 widen/narrow"),
+        other => panic!("JIT sub128 widen/narrow: unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn vec_fp_convert_native_vconvert() {
+    // Native `Inst::VConvert` (`VCvtOp`) lowering for int↔float and float↔double vector
+    // conversions across 128-bit, packed `<2 x {float,i32}>`, and 256-bit vectors (#3418 Slice 1).
+    let ll = "define i64 @run(i32 %x) {\n\
+        entry:\n  \
+        %vi4_0 = insertelement <4 x i32> <i32 0, i32 -7, i32 100, i32 -1>, i32 %x, i32 0\n  \
+        %sf4 = sitofp <4 x i32> %vi4_0 to <4 x float>\n  \
+        %uf4 = uitofp <4 x i32> <i32 1, i32 2, i32 3, i32 4> to <4 x float>\n  \
+        %si4 = fptosi <4 x float> %sf4 to <4 x i32>\n  \
+        %ui4 = fptoui <4 x float> %uf4 to <4 x i32>\n  \
+        %v2f = insertelement <2 x float> <float 0.0, float -3.5>, float 2.5, i32 0\n  \
+        %v2d = fpext <2 x float> %v2f to <2 x double>\n  \
+        %v2f_back = fptrunc <2 x double> %v2d to <2 x float>\n  \
+        %v4d = fpext <4 x float> %sf4 to <4 x double>\n  \
+        %v4f_back = fptrunc <4 x double> %v4d to <4 x float>\n  \
+        %v4i_back = fptosi <4 x float> %v4f_back to <4 x i32>\n  \
+        %v2i = insertelement <2 x i32> <i32 0, i32 -9>, i32 %x, i32 0\n  \
+        %v2f_from_i = sitofp <2 x i32> %v2i to <2 x float>\n  \
+        %v2i_from_f = fptosi <2 x float> %v2f_from_i to <2 x i32>\n  \
+        %v2d_s = sitofp <2 x i32> %v2i to <2 x double>\n  \
+        %v2i_s = fptosi <2 x double> %v2d_s to <2 x i32>\n  \
+        %v4d_s = sitofp <4 x i32> %vi4_0 to <4 x double>\n  \
+        %v4i_d = fptosi <4 x double> %v4d_s to <4 x i32>\n  \
+        %e0 = extractelement <4 x i32> %si4, i32 1\n  \
+        %e1 = extractelement <4 x i32> %ui4, i32 3\n  \
+        %e2f = extractelement <2 x float> %v2f_back, i32 1\n  \
+        %e2 = fptosi float %e2f to i32\n  \
+        %e3 = extractelement <4 x i32> %v4i_back, i32 2\n  \
+        %e4 = extractelement <2 x i32> %v2i_s, i32 1\n  \
+        %e5 = extractelement <4 x i32> %v4i_d, i32 0\n  \
+        %e6 = extractelement <2 x i32> %v2i_from_f, i32 1\n  \
+        %s0 = add i32 %e0, %e1\n  \
+        %s1 = add i32 %s0, %e2\n  \
+        %s2 = add i32 %s1, %e3\n  \
+        %s3 = add i32 %s2, %e4\n  \
+        %s4 = add i32 %s3, %e5\n  \
+        %s5 = add i32 %s4, %e6\n  \
+        %res = sext i32 %s5 to i64\n  \
+        ret i64 %res\n}";
+    let t = temen_llvm::translate_ll_str(ll).expect("translate vconvert .ll");
+    temen_verify::verify_module(&t.module).expect("verify vconvert");
+
+    let mut vcvt_count = 0usize;
+    let mut scalar_itof_count = 0usize;
+    for blk in &t.module.funcs[0].blocks {
+        for inst in &blk.insts {
+            if matches!(inst, temen_ir::Inst::VConvert { .. }) {
+                vcvt_count += 1;
+            }
+            if matches!(inst, temen_ir::Inst::IToFConv { .. }) {
+                scalar_itof_count += 1;
+            }
+        }
+    }
+    assert!(
+        vcvt_count >= 14,
+        "expected >= 14 native VConvert ops, got {vcvt_count}"
+    );
+    assert_eq!(
+        scalar_itof_count, 0,
+        "all vector sitofp/uitofp must lower to native VConvert, not scalar IToFConv"
+    );
+
+    // x = 19: e0=-7, e1=4, e2=-3, e3=100, e4=-9, e5=19, e6=-9 => sum = 95.
+    let expected = 95i64;
+    let full = vec![Value::I64(t.entry_sp as i64), Value::I32(19)];
+    let mut fuel = 1_000_000u64;
+    let r = temen_interp::run(&t.module, 0, &full, &mut fuel).expect("interp run vconvert");
+    assert_eq!(r, vec![Value::I64(expected)]);
+    let slots: Vec<i64> = full.iter().map(to_slot).collect();
+    match temen_jit::compile_and_run(&t.module, 0, &slots) {
+        Ok(JitOutcome::Returned(s)) => assert_eq!(s[0], expected, "JIT vconvert"),
+        other => panic!("JIT vconvert: unexpected {other:?}"),
+    }
+}
+
+#[test]
 fn vec2_minmax_per_lane() {
     // A **2-lane 32-bit** integer min/max (`<2 x i32>`, packed into an `i64` — §V). It has no 128-bit
     // `VShape`, so it must be scalarized **per lane**: comparing the whole packed `i64` is a silent

@@ -24629,7 +24629,8 @@ fn vec_implode(
 /// (D64: the on-ramp's per-lane explode/repack was edn's dominant cost — 534 `vpinsr`/`vpextr`).
 /// Each ×2 step doubles every `v128` chunk into low + high chunks, so ×4 (`i8 → i32`, `i16 → i64`)
 /// and ×8 (`i8 → i64`) chain directly without exploding to scalars. Returns `Ok(false)` (fall back
-/// to scalarize) for non-byte lane widths, sub-128 sources, or sources with a partial tail chunk.
+/// to scalarize) for non-byte lane widths, unsupported sub-128 shapes (dest < 128 bits or non-pow2),
+/// or multi-chunk sources with a partial tail chunk.
 fn try_native_vwiden(
     ctx: &mut BlockCtx,
     dest: &Name,
@@ -24647,55 +24648,112 @@ fn try_native_vwiden(
     let Some(mut cur_lane) = vec_lane_shape(from_ty.as_ref()) else {
         return Ok(false);
     };
-    // Source chunks: one `v128` for a 128-bit source, several for a wider one. A `<2 x _>` (packed
-    // i64) or sub-128 source has no full `v128` to `swiden` — scalarize instead.
-    let mut parts: Vec<ValIdx> = if vec128_shape(from_ty.as_ref()).is_some() {
-        vec![ctx.operand(operand)?]
-    } else if let Some(layout) = wide_vec_layout(from_ty.as_ref()) {
-        if layout.tail_lanes != 0 {
-            return Ok(false);
-        }
-        ctx.wide_operand(operand, layout)?
-    } else {
-        return Ok(false);
-    };
     let (lo, hi) = if signed {
         (temen_ir::VWidenOp::LowS, temen_ir::VWidenOp::HighS)
     } else {
         (temen_ir::VWidenOp::LowU, temen_ir::VWidenOp::HighU)
     };
+    // Packed `<2 x i32>` (held in a single `i64`) → `<2 x i64>` (`v128`): move the packed word
+    // into lane 0 of a zero `v128` (`vmovq`) and apply one `VWiden(I64x2, LowS/LowU)`
+    // (`vpmovsxdq`/`vpmovzxdq`), avoiding per-lane shift/mask/extend/repack (#3418).
+    if is_vec2(from_ty.as_ref()) && from_bits == 32 && to_bits == 64 {
+        let packed = ctx.operand(operand)?;
+        let zero = ctx.push(Inst::ConstV128([0u8; 16]));
+        let v = ctx.push(Inst::ReplaceLane {
+            shape: temen_ir::VShape::I64x2,
+            lane: 0,
+            a: zero,
+            b: packed,
+        });
+        let res = ctx.push(Inst::VWiden {
+            shape: temen_ir::VShape::I64x2,
+            op: lo,
+            a: v,
+        });
+        finish(ctx, dest, res)?;
+        return Ok(true);
+    }
+    // Source chunks: one `v128` for a 128-bit source, several for a chunk-aligned wider one, or
+    // a power-of-two sub-128 vector whose widened destination is ≥ 128 bits (`<4 x i16> → <4 x
+    // i32/i64>`, `<8 x i8> → <8 x i16/i32/i64>`, `<4 x i8> → <4 x i32/i64>`, `<2 x i16> → <2 x
+    // i64>`, `#3418`).
+    let (mut parts, mut active_bytes): (Vec<ValIdx>, usize) =
+        if vec128_shape(from_ty.as_ref()).is_some() {
+            (vec![ctx.operand(operand)?], 16)
+        } else if let Some(layout) = wide_vec_layout(from_ty.as_ref()) {
+            if layout.tail_lanes == 0 {
+                (ctx.wide_operand(operand, layout)?, layout.full_chunks * 16)
+            } else if layout.full_chunks == 0 {
+                let n = layout.tail_lanes;
+                let dest_bytes = n * (to_bits as usize / 8);
+                if n < 2 || !n.is_power_of_two() || dest_bytes < 16 {
+                    return Ok(false);
+                }
+                let raw_lanes = ctx.wide_operand(operand, layout)?;
+                let mut v = ctx.push(Inst::ConstV128([0u8; 16]));
+                for (i, &lane_val) in raw_lanes.iter().enumerate() {
+                    v = ctx.push(Inst::ReplaceLane {
+                        shape: cur_lane,
+                        lane: i as u8,
+                        a: v,
+                        b: lane_val,
+                    });
+                }
+                (vec![v], n * (from_bits as usize / 8))
+            } else {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        };
     while cur_lane.lane_bytes() * 8 < to_bits {
         let Some(next_lane) = cur_lane.wider() else {
             return Ok(false);
         };
-        let mut next = Vec::with_capacity(parts.len() * 2);
-        for c in parts {
-            next.push(ctx.push(Inst::VWiden {
+        if active_bytes < 16 {
+            // All live lanes sit in the low half of `parts[0]`, so a single low widen doubles
+            // their width in place without splitting into two `v128` chunks yet.
+            parts[0] = ctx.push(Inst::VWiden {
                 shape: next_lane,
                 op: lo,
-                a: c,
-            }));
-            next.push(ctx.push(Inst::VWiden {
-                shape: next_lane,
-                op: hi,
-                a: c,
-            }));
+                a: parts[0],
+            });
+            active_bytes *= 2;
+        } else {
+            let mut next = Vec::with_capacity(parts.len() * 2);
+            for c in parts {
+                next.push(ctx.push(Inst::VWiden {
+                    shape: next_lane,
+                    op: lo,
+                    a: c,
+                }));
+                next.push(ctx.push(Inst::VWiden {
+                    shape: next_lane,
+                    op: hi,
+                    a: c,
+                }));
+            }
+            parts = next;
+            active_bytes *= 2;
         }
-        parts = next;
         cur_lane = next_lane;
     }
-    // The dest is ≥ 2× the source's byte size ⇒ ≥ 256-bit ⇒ always a wide (multi-chunk) vector.
-    ctx.bind_wide(dest, parts);
+    if parts.len() == 1 {
+        finish(ctx, dest, parts[0])?;
+    } else {
+        ctx.bind_wide(dest, parts);
+    }
     Ok(true)
 }
 
 /// Try to lower an integer vector **wrapping narrow** (`trunc`, `<N x iA> → <N x iB>` with
 /// `A, B ∈ {8, 16, 32, 64}` and `A > B`) from a chunk-aligned wide source to a chunk-aligned
-/// 128-bit or wide dest via byte `Shuffle`s that keep each lane's low bytes. `VNarrow` can't be
-/// used — it *saturates*, whereas LLVM `trunc` *wraps*. Each halving step pairs `(chunks[2i],
-/// chunks[2i+1])` into one `v128` with half the lane width, so `trunc <16 x i32> to <16 x i8>`
-/// lowers to 3 `Shuffle`s instead of 48 scalarized ops (#2714). `Ok(false)` (fall back) when
-/// either lane width is non-byte, the source has a tail, or the dest is sub-128-bit.
+/// 128-bit or wide dest (or `<2 x i64>` `v128` to packed `<2 x i32>`) via byte `Shuffle`s that
+/// keep each lane's low bytes. `VNarrow` can't be used — it *saturates*, whereas LLVM `trunc`
+/// *wraps*. Each halving step pairs `(chunks[2i], chunks[2i+1])` into one `v128` with half the
+/// lane width, so `trunc <16 x i32> to <16 x i8>` lowers to 3 `Shuffle`s instead of 48 scalarized
+/// ops (#2714, #3418). `Ok(false)` (fall back) when either lane width is non-byte, the source has
+/// a tail, or the dest is an unsupported sub-128 shape.
 fn try_native_vnarrow(
     ctx: &mut BlockCtx,
     dest: &Name,
@@ -24708,8 +24766,30 @@ fn try_native_vnarrow(
     {
         return Ok(false);
     }
-    let factor = (from_bits / to_bits) as usize;
     let from_ty = operand.get_type(types);
+    // `<2 x i64>` (`v128`) → packed `<2 x i32>` (`i64`): pack low 4 bytes of each lane with one
+    // `Shuffle` (`pshufd`) and extract lane 0 as `i64` (`vmovq`, `#3418`).
+    if from_bits == 64
+        && to_bits == 32
+        && vec128_shape(from_ty.as_ref()) == Some(temen_ir::VShape::I64x2)
+    {
+        let v = ctx.operand(operand)?;
+        let mask = [0, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0];
+        let shuf = ctx.push(Inst::Shuffle {
+            lanes: Box::new(mask),
+            a: v,
+            b: v,
+        });
+        let packed = ctx.push(Inst::ExtractLane {
+            shape: temen_ir::VShape::I64x2,
+            lane: 0,
+            signed: false,
+            a: shuf,
+        });
+        finish(ctx, dest, packed)?;
+        return Ok(true);
+    }
+    let factor = (from_bits / to_bits) as usize;
     let Some(layout) = wide_vec_layout(from_ty.as_ref()) else {
         return Ok(false);
     };
@@ -24797,9 +24877,9 @@ fn lower_vec_int_convert(
         .ok_or_else(|| Error::Unsupported("vector conversion of non-integer lanes".into()))?;
     let to_bits = vec_int_lane_bits(to_type)
         .ok_or_else(|| Error::Unsupported("vector conversion to non-integer lanes".into()))?;
-    // Native SIMD widen/narrow (D64) — a full-128 ×2 widen → `swiden`/`uwiden`, a 256→128 wrapping
-    // narrow → a byte `Shuffle`. Lowered as a pair so a widened value is never re-exploded by a
-    // scalarizing narrow. Anything else falls through to the per-lane scalarize below.
+    // Native SIMD widen/narrow (D64, #3418) — full-128, packed `<2 x i32>`, and power-of-two
+    // sub-128 widens → `VWiden`; chunk-aligned wide narrows and `<2 x i64> → <2 x i32>` → byte
+    // `Shuffle`. Anything else falls through to the per-lane scalarize below.
     match kind {
         VConv::SExt if try_native_vwiden(ctx, dest, operand, from_bits, to_bits, true, types)? => {
             return Ok(());
@@ -24836,11 +24916,174 @@ enum FpConv {
     FpTrunc,
 }
 
+/// Try to lower a vector int↔float or float↔float conversion to native `Inst::VConvert` (`VCvtOp`)
+/// instead of scalarizing per lane (`#3418`): covers `f32x4 ↔ i32x4`, `f32x4/i32x4 → f64x2` (and
+/// packed `<2 x {float,i32}> → <2 x double>`), and `f64x2 → f32x4/i32x4` (and `<2 x double> →
+/// packed <2 x {float,i32}>`) across 128-bit and chunk-aligned wide vectors.
+fn try_native_vfp_convert(
+    ctx: &mut BlockCtx,
+    dest: &Name,
+    operand: &Operand,
+    from_ty: &Type,
+    to_type: &Type,
+    (from_shape, to_shape): (temen_ir::VShape, temen_ir::VShape),
+    kind: FpConv,
+) -> Result<bool, Error> {
+    use temen_ir::{VCvtOp, VShape};
+
+    // 1. 1:1 32-bit lane conversions (`<2 x f32> ↔ <2 x i32>` and `<4*k x f32> ↔ <4*k x i32>`).
+    let op_1to1 = match (from_shape, to_shape, kind) {
+        (VShape::I32x4, VShape::F32x4, FpConv::SIToF) => Some(VCvtOp::F32x4ConvertI32x4S),
+        (VShape::I32x4, VShape::F32x4, FpConv::UIToF) => Some(VCvtOp::F32x4ConvertI32x4U),
+        (VShape::F32x4, VShape::I32x4, FpConv::FToSI) => Some(VCvtOp::I32x4TruncSatF32x4S),
+        (VShape::F32x4, VShape::I32x4, FpConv::FToUI) => Some(VCvtOp::I32x4TruncSatF32x4U),
+        _ => None,
+    };
+    if let Some(op) = op_1to1 {
+        if is_vec2(from_ty) && is_vec2(to_type) {
+            let packed = ctx.operand(operand)?;
+            let zero = ctx.push(Inst::ConstV128([0u8; 16]));
+            let v = ctx.push(Inst::ReplaceLane {
+                shape: VShape::I64x2,
+                lane: 0,
+                a: zero,
+                b: packed,
+            });
+            let conv = ctx.push(Inst::VConvert { op, a: v });
+            let out = ctx.push(Inst::ExtractLane {
+                shape: VShape::I64x2,
+                lane: 0,
+                signed: false,
+                a: conv,
+            });
+            finish(ctx, dest, out)?;
+            return Ok(true);
+        }
+        if vec128_shape(from_ty).is_some() {
+            let v = ctx.operand(operand)?;
+            let r = ctx.push(Inst::VConvert { op, a: v });
+            finish(ctx, dest, r)?;
+            return Ok(true);
+        }
+        if let Some(layout) = wide_vec_layout(from_ty) {
+            if layout.tail_lanes == 0 && layout.full_chunks > 0 {
+                let parts = ctx.wide_operand(operand, layout)?;
+                let out: Vec<ValIdx> = parts
+                    .into_iter()
+                    .map(|c| ctx.push(Inst::VConvert { op, a: c }))
+                    .collect();
+                ctx.bind_wide(dest, out);
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    // 2. Widening 32→64-bit conversions (`<2 x {f32,i32}> → <2 x f64>` and `<4*k x {f32,i32}> →
+    //    <4*k x f64>`).
+    let op_widen = match (from_shape, to_shape, kind) {
+        (VShape::F32x4, VShape::F64x2, FpConv::FpExt) => Some(VCvtOp::F64x2PromoteLowF32x4),
+        (VShape::I32x4, VShape::F64x2, FpConv::SIToF) => Some(VCvtOp::F64x2ConvertLowI32x4S),
+        (VShape::I32x4, VShape::F64x2, FpConv::UIToF) => Some(VCvtOp::F64x2ConvertLowI32x4U),
+        _ => None,
+    };
+    if let Some(op) = op_widen {
+        if is_vec2(from_ty) && vec128_shape(to_type) == Some(VShape::F64x2) {
+            let packed = ctx.operand(operand)?;
+            let zero = ctx.push(Inst::ConstV128([0u8; 16]));
+            let v = ctx.push(Inst::ReplaceLane {
+                shape: VShape::I64x2,
+                lane: 0,
+                a: zero,
+                b: packed,
+            });
+            let r = ctx.push(Inst::VConvert { op, a: v });
+            finish(ctx, dest, r)?;
+            return Ok(true);
+        }
+        let chunks: Option<Vec<ValIdx>> = if vec128_shape(from_ty).is_some() {
+            Some(vec![ctx.operand(operand)?])
+        } else if let Some(layout) = wide_vec_layout(from_ty) {
+            if layout.tail_lanes == 0 && layout.full_chunks > 0 {
+                Some(ctx.wide_operand(operand, layout)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(parts) = chunks {
+            const HI_TO_LO: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15];
+            let mut out = Vec::with_capacity(parts.len() * 2);
+            for c in parts {
+                out.push(ctx.push(Inst::VConvert { op, a: c }));
+                let hi = ctx.push(Inst::Shuffle {
+                    lanes: Box::new(HI_TO_LO),
+                    a: c,
+                    b: c,
+                });
+                out.push(ctx.push(Inst::VConvert { op, a: hi }));
+            }
+            ctx.bind_wide(dest, out);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    // 3. Narrowing 64→32-bit conversions (`<2 x f64> → packed <2 x {f32,i32}>` and `<4*k x f64> →
+    //    <4*k x {f32,i32}>`).
+    let op_narrow = match (from_shape, to_shape, kind) {
+        (VShape::F64x2, VShape::F32x4, FpConv::FpTrunc) => Some(VCvtOp::F32x4DemoteF64x2Zero),
+        (VShape::F64x2, VShape::I32x4, FpConv::FToSI) => Some(VCvtOp::I32x4TruncSatF64x2SZero),
+        (VShape::F64x2, VShape::I32x4, FpConv::FToUI) => Some(VCvtOp::I32x4TruncSatF64x2UZero),
+        _ => None,
+    };
+    if let Some(op) = op_narrow {
+        if vec128_shape(from_ty) == Some(VShape::F64x2) && is_vec2(to_type) {
+            let v = ctx.operand(operand)?;
+            let conv = ctx.push(Inst::VConvert { op, a: v });
+            let packed = ctx.push(Inst::ExtractLane {
+                shape: VShape::I64x2,
+                lane: 0,
+                signed: false,
+                a: conv,
+            });
+            finish(ctx, dest, packed)?;
+            return Ok(true);
+        }
+        if let Some(layout) = wide_vec_layout(from_ty) {
+            if layout.tail_lanes == 0
+                && layout.full_chunks >= 2
+                && layout.full_chunks.is_multiple_of(2)
+            {
+                const MERGE_LO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+                let parts = ctx.wide_operand(operand, layout)?;
+                let mut out = Vec::with_capacity(parts.len() / 2);
+                for pair in parts.chunks_exact(2) {
+                    let d0 = ctx.push(Inst::VConvert { op, a: pair[0] });
+                    let d1 = ctx.push(Inst::VConvert { op, a: pair[1] });
+                    out.push(ctx.push(Inst::Shuffle {
+                        lanes: Box::new(MERGE_LO),
+                        a: d0,
+                        b: d1,
+                    }));
+                }
+                if out.len() == 1 {
+                    finish(ctx, dest, out[0])?;
+                } else {
+                    ctx.bind_wide(dest, out);
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// Lower a lane-wise **int↔float / float↔float** vector conversion (the float analog of
-/// [`lower_vec_int_convert`]) — scalarize: explode the source lanes, apply the scalar `FToISat`/
-/// `IToFConv`/`Cast` per lane, repack. Lands the auto-vectorizer's `<2 x float>`↔`<2 x i32>`
-/// (perlin's gradient math) and the 128-bit float-vector convdersions. The lane types come from the
-/// source / destination vector shapes.
+/// [`lower_vec_int_convert`]): uses native `Inst::VConvert` (`VCvtOp`) where supported (`#3418`),
+/// and falls back to scalarizing per lane for unsupported widths/tails (`i8`/`i16`/`i64` ↔ float).
 fn lower_vec_fp_convert(
     ctx: &mut BlockCtx,
     dest: &Name,
@@ -24854,6 +25097,17 @@ fn lower_vec_fp_convert(
         .ok_or_else(|| Error::Unsupported("vector fp-convert: bad source shape".into()))?;
     let to_shape = vec_lane_shape(to_type)
         .ok_or_else(|| Error::Unsupported("vector fp-convert: bad dest shape".into()))?;
+    if try_native_vfp_convert(
+        ctx,
+        dest,
+        operand,
+        from_ty.as_ref(),
+        to_type,
+        (from_shape, to_shape),
+        kind,
+    )? {
+        return Ok(());
+    }
     // A **signed** int→float reads each source lane at its container width, but a narrow lane
     // (`i8`/`i16` → `float`/`double`) is held zero-extended (§3b) — so explode it **sign-extended**,
     // or a negative lane converts as a large positive (`sitofp i16 -5` would be `65531.0`). The other
