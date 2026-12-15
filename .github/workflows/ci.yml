@@ -1506,16 +1506,16 @@ jobs:
       # root and `crates/temen-llvm` caches that job restores would be dead weight in this one.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { workspaces: browser }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
       - name: Link pre-baked Playwright module
         working-directory: browser
         run: |
-          if [ -d /usr/local/lib/node_modules/playwright ]; then
-            ln -sfn /usr/local/lib/node_modules node_modules
-          else
-            ln -sfn "$(npm root -g)" node_modules
-          fi
+          for d in /usr/lib/node_modules /usr/local/lib/node_modules "$(npm root -g)"; do
+            if [ -d "$d/playwright" ]; then
+              ln -sfn "$d" node_modules
+              break
+            fi
+          done
+          test -d node_modules/playwright
       - name: Build threads module
         working-directory: browser
         run: |
