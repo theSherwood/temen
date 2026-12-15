@@ -98,6 +98,9 @@
       tbody tr:last-child td { border-bottom: none; }
       td.op { font-family: ui-monospace, monospace; white-space: nowrap; }
       td.fam { color: var(--muted); font-size: 12px; white-space: nowrap; }
+      td.sig { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px;
+               color: var(--muted); white-space: nowrap; }
+      td.summary { color: var(--muted); font-size: 12.5px; min-width: 180px; }
       td.c { text-align: center; }
       /* The glyph carries the status, and the colour reinforces it — never colour alone (the glyph is
          what a colour-blind or monochrome reader gets). */
@@ -226,12 +229,20 @@
                'accelerators that fold unsupported ops back to Bytecode.',
           source: 'OPS_PARITY.md',
           rowNoun: 'ops', colNoun: 'backends', rowHead: 'op', groupHead: 'family',
-          search: 'Search op or family…',
+          sigHead: 'signature', summaryHead: 'description',
+          search: 'Search op, signature, family, or description…',
           // "The JITs disagree" — Cranelift (2) vs wasm-JIT (3).
           disagree: [2, 3],
           adapt: (d) => ({
             columns: d.backends.map((b) => ({ label: b.replace(/^temen-/, ''), title: b })),
-            rows: d.ops.map((o) => ({ label: o.op, group: o.family, cells: o.cells, notes: o.notes })),
+            rows: d.ops.map((o) => ({
+              label: o.op,
+              group: o.family,
+              sig: o.sig || '',
+              summary: o.summary || '',
+              cells: o.cells,
+              notes: o.notes,
+            })),
             compositions: null,
           }),
         },
@@ -284,7 +295,12 @@
       function matches(row) {
         if (state.q) {
           const q = state.q.toLowerCase();
-          if (!row.label.toLowerCase().includes(q) && !(row.group || '').toLowerCase().includes(q)) return false;
+          if (
+            !row.label.toLowerCase().includes(q) &&
+            !(row.group || '').toLowerCase().includes(q) &&
+            !(row.sig || '').toLowerCase().includes(q) &&
+            !(row.summary || '').toLowerCase().includes(q)
+          ) return false;
         }
         const cells = state.col === '' ? row.cells : [row.cells[Number(state.col)]];
         if (state.status && !cells.includes(state.status)) return false;
@@ -306,7 +322,9 @@
         };
         th(desc.rowHead);
         if (desc.groupHead) th(desc.groupHead);
+        if (desc.sigHead) th(desc.sigHead);
         for (const c of m.columns) th(c.label, 'c', c.title);
+        if (desc.summaryHead) th(desc.summaryHead);
       }
 
       function appendRichText(parent, text) {
@@ -383,7 +401,7 @@
         const rows = el('rows');
         rows.textContent = '';
         const shown = m.rows.filter(matches);
-        const fixedCols = desc.groupHead ? 2 : 1;
+        const fixedCols = 1 + (desc.groupHead ? 1 : 0) + (desc.sigHead ? 1 : 0) + (desc.summaryHead ? 1 : 0);
 
         for (const row of shown) {
           const tr = document.createElement('tr');
@@ -398,6 +416,7 @@
           if (row.title) label.title = row.title;
           tr.append(label);
           if (desc.groupHead) tr.append(td('fam', row.group));
+          if (desc.sigHead) tr.append(td('sig', row.sig || ''));
           for (const id of row.cells) {
             const d = document.createElement('td');
             d.className = 'c';
@@ -409,6 +428,7 @@
             d.append(span);
             tr.append(d);
           }
+          if (desc.summaryHead) tr.append(td('summary', row.summary || ''));
           rows.append(tr);
 
           if (row.notes.length) {
@@ -550,7 +570,7 @@
         renderSummary();
         renderLegend();
         render();
-        history.replaceState(null, '', key === 'ops' ? location.pathname : `?m=${key}`);
+        history.replaceState(null, '', `?m=${key}`);
       }
 
       function main() {

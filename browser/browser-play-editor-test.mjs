@@ -1152,6 +1152,37 @@ try {
   const restored = await page.evaluate(() => !document.body.classList.contains('workbench-focus'));
   restored ? ok('workbench Show all demos restores full catalog view') : fail('Show all demos did not exit focus mode');
 
+  // #3422: Uxntal retained-mode canvas must remain visible across idle frames (not hidden on frame 2)
+  // and print its console greeting to stdout.
+  const uxnSel = card('Uxntal (write & run — assembled in the sandbox)');
+  await page.click(`${uxnSel} .run`);
+  await page.waitForFunction(
+    (sel) => document.querySelector(`${sel} .stdout`).textContent.includes('Uxntal, assembled in the sandbox.'),
+    uxnSel, { timeout: 25_000 },
+  );
+  // Wait ~20 animation frames past frame 2 so idle ticks definitely run.
+  await page.waitForTimeout(350);
+  const uxnState = await page.evaluate((sel) => {
+    const cv = document.querySelector(`${sel} .canvas`);
+    return {
+      hidden: cv?.hidden ?? true,
+      w: cv?.width || 0,
+      h: cv?.height || 0,
+      stdout: document.querySelector(`${sel} .stdout`)?.textContent || '',
+    };
+  }, uxnSel);
+  !uxnState.hidden && uxnState.w === 384 && uxnState.h === 240
+    ? ok(`Uxntal retained canvas stays visible across idle frames (${uxnState.w}×${uxnState.h}) + stdout`)
+    : fail(`Uxntal retained canvas: ${JSON.stringify(uxnState)}`);
+  await page.click(`${uxnSel} .stop`);
+  await page.waitForFunction((sel) => document.querySelector(`${sel} .stop`).disabled, uxnSel, { timeout: 10_000 });
+
+  // #3422: parity header links must point to distinct matrices (?m=ops and ?m=compat).
+  const xlinks = await page.evaluate(() => [...document.querySelectorAll('.xlinks a')].map((a) => a.getAttribute('href')));
+  xlinks.length === 2 && xlinks[0] === 'parity.html?m=ops' && xlinks[1] === 'parity.html?m=compat'
+    ? ok(`parity matrix links distinct: ${xlinks.join(', ')}`)
+    : fail(`parity matrix links: ${JSON.stringify(xlinks)}`);
+
   // Theme picker: selecting "dark" forces <html data-theme="dark"> and persists; a reload keeps it.
   await page.selectOption('#theme', 'dark');
   const themed = await page.evaluate(() => ({
@@ -1168,6 +1199,23 @@ try {
   }));
   themeAfter.attr === 'dark' && themeAfter.sel === 'dark'
     ? ok('theme preference survives a reload (no flash — set in <head>)') : fail(`theme reload: ${JSON.stringify(themeAfter)}`);
+
+  // #3422: parity.html?m=ops loads the ISA Op reference & parity matrix (not compat) with sig + summary columns.
+  await page.goto(`http://127.0.0.1:${port}/web/parity.html?m=ops`, { waitUntil: 'load' });
+  await page.waitForFunction(() => document.querySelectorAll('#rows tr td.sig').length > 100, null, { timeout: 15_000 });
+  const opsPage = await page.evaluate(() => ({
+    search: location.search,
+    selected: document.getElementById('matrix')?.value || '',
+    sigCount: document.querySelectorAll('#rows tr td.sig').length,
+    summaryCount: document.querySelectorAll('#rows tr td.summary').length,
+    firstSig: document.querySelector('#rows tr td.sig')?.textContent || '',
+    firstSummary: document.querySelector('#rows tr td.summary')?.textContent || '',
+  }));
+  opsPage.search === '?m=ops' && opsPage.selected === 'ops'
+    && opsPage.sigCount > 100 && opsPage.summaryCount === opsPage.sigCount
+    && opsPage.firstSig.includes('->') && opsPage.firstSummary.length > 0
+    ? ok(`parity.html?m=ops renders ${opsPage.sigCount} ISA ops with signatures & summaries`)
+    : fail(`parity.html?m=ops: ${JSON.stringify(opsPage)}`);
 } finally {
   await browser.close();
   server.close();
