@@ -16,11 +16,11 @@
 //! - `10`: Named host-capability state blobs
 //! - `11`: Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`)
 //! - `12`: Optional incremental delta parent reference (`TAG_DELTA_BASE`, `#3314`)
-//! - `13`: Cut-internal exclusive `AnimatedProvider` worlds (`TAG_ANIMATED_PROVIDERS`, `#3373`)
+//! - `13`: Cut-internal exclusive passive `DomainWorld`s (`TAG_PASSIVE_DOMAINS`, `#3373`, `#3375`)
 //! - `14`: Cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`)
 //! - `15`: Unread queued cut-internal `LiveOffer` RPCs (`TAG_PENDING_SVC_REQS`, `#3374`)
 //! - `16`: Caller-side in-flight cut-internal `LiveOffer` links (`TAG_PENDING_CALLS`, `#3374`)
-//! - `17`: Caller-side parked cut-internal `AnimatedOffer` frames (`TAG_PENDING_ANIMATED`, `#3374`)
+//! - `17`: Caller-side parked cut-internal passive-offer frames (`TAG_PENDING_PASSIVE`, `#3374`, `#3375`)
 
 use crate::{FORMAT_VERSION, PAGE};
 use temen_encode::wire;
@@ -59,8 +59,8 @@ pub const MAX_OP_NAME_LEN: usize = 256;
 /// Maximum parameter or result count on a single `ExternalOffer` op signature (DoS guard).
 pub const MAX_OP_SIG_LEN: usize = 256;
 
-/// Maximum cut-internal `AnimatedProvider` entries in `TAG_ANIMATED_PROVIDERS` (DoS guard).
-pub const MAX_ANIMATED_PROVIDERS: usize = 4096;
+/// Maximum cut-internal passive `DomainWorld` entries in `TAG_PASSIVE_DOMAINS` (DoS guard).
+pub const MAX_PASSIVE_DOMAINS: usize = 4096;
 
 /// Maximum unread queued RPCs accepted in `TAG_PENDING_SVC_REQS` per domain (DoS guard, `#3374`).
 pub const MAX_PENDING_SVC_REQS: usize = 65_536;
@@ -71,9 +71,9 @@ pub const MAX_SVC_REQ_ARGS: usize = 256;
 /// Maximum in-flight caller RPC links accepted in `TAG_PENDING_CALLS` per domain (DoS guard, `#3374`).
 pub const MAX_PENDING_CALLS: usize = 4096;
 
-/// Maximum parked mid-call `AnimatedOffer` frames accepted in `TAG_PENDING_ANIMATED` per domain
-/// (DoS guard, `#3374`).
-pub const MAX_PENDING_ANIMATED: usize = 4096;
+/// Maximum parked mid-call passive-offer frames accepted in `TAG_PENDING_PASSIVE` per domain
+/// (DoS guard, `#3374`, `#3375`).
+pub const MAX_PENDING_PASSIVE: usize = 4096;
 
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
@@ -88,11 +88,11 @@ const TAG_JIT: u64 = 9;
 const TAG_HOST_CAPS: u64 = 10;
 const TAG_FRAMES: u64 = 11;
 const TAG_DELTA_BASE: u64 = 12;
-const TAG_ANIMATED_PROVIDERS: u64 = 13;
+const TAG_PASSIVE_DOMAINS: u64 = 13;
 const TAG_SVC_NOTIFY: u64 = 14;
 const TAG_PENDING_SVC_REQS: u64 = 15;
 const TAG_PENDING_CALLS: u64 = 16;
-const TAG_PENDING_ANIMATED: u64 = 17;
+const TAG_PENDING_PASSIVE: u64 = 17;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -117,12 +117,11 @@ const HANDLE_COMPILED_LIBRARY: u8 = 8;
 const HANDLE_LINKED_PROGRAM: u8 = 9;
 const HANDLE_EXTERNAL_OFFER: u8 = 10;
 const HANDLE_LIVE_OFFER: u8 = 11;
-const HANDLE_ANIMATED_OFFER: u8 = 12;
 const HANDLE_REVOKED_OFFER: u8 = 13;
 
-/// Canonical `OfferPolicy::Single` wire tag for `AnimatedOffer` / `AnimatedProviderSnap`.
+/// Canonical `OfferPolicy::Single` wire tag for `PassiveDomainSnap`.
 pub const OFFER_POLICY_SINGLE: u8 = 0;
-/// Canonical `OfferPolicy::Threaded` wire tag for `AnimatedOffer` / `AnimatedProviderSnap`.
+/// Canonical `OfferPolicy::Threaded` wire tag for `PassiveDomainSnap`.
 pub const OFFER_POLICY_THREADED: u8 = 1;
 
 const PAGE_RW: u8 = 0;
@@ -331,29 +330,23 @@ pub enum DurableHandleKind {
     LinkedProgram {
         digest: [u8; 32],
     },
-    /// Cut-external offer (`LiveOffer` to a domain outside `Cut`, `PureOffer`, or externally
-    /// shared `AnimatedOffer`, `#3373`). Re-bound by non-empty `name` on thaw via structural
+    /// Cut-external offer (`LiveOffer` to an active or shared passive domain outside `Cut`, or
+    /// `PureOffer`, `#3373`, `#3375`). Re-bound by non-empty `name` on thaw via structural
     /// superset matching (`entry_covers_ops`) against the restoring host's `initial_grants`.
     ExternalOffer {
         ops: Vec<(String, temen_ir::FuncType)>,
     },
-    /// Cut-internal `LiveOffer` pointing at domain `target_domain_idx` (deterministic DFS
-    /// pre-order index within `Cut`, root = `0`, `#3373`).
+    /// Cut-internal `LiveOffer` pointing at domain `target_domain_idx` (unified cut-wide index:
+    /// `0` = root, `1..active_count` = DFS detached children/twins,
+    /// `active_count..` = exclusive passive domains in `passive_domains`, `#3373`, `#3375`).
     LiveOffer {
         target_domain_idx: u32,
         export_idx: u32,
         inline_self: bool,
     },
-    /// Cut-internal exclusive `AnimatedOffer` pointing at `animated_providers[provider_idx]`
-    /// (`#3373`).
-    AnimatedOffer {
-        provider_idx: u32,
-        export_idx: u32,
-        policy: u8,
-    },
-    /// Permanently revoked offer (`LiveOffer` whose target domain exited/closed its `ServeQueue`,
-    /// or poisoned `AnimatedOffer`, `#1681`). Requires no name and restores as a revoked handle
-    /// whose valid ops return `-EBADF` (Invariant #5) and out-of-range ops trap `CapFault`.
+    /// Permanently revoked offer (`LiveOffer` whose target domain exited/closed its `ServeQueue`
+    /// or passive domain trapped, `#1681`, `#3375`). Requires no name and restores as a revoked
+    /// handle whose valid ops return `-EBADF` (Invariant #5) and out-of-range ops trap `CapFault`.
     RevokedOffer {
         ops: Vec<(String, temen_ir::FuncType)>,
     },
@@ -506,17 +499,17 @@ pub struct DeltaBaseSnap {
     pub chain_depth: u32,
 }
 
-/// Captured cut-internal exclusive `AnimatedProvider` state (`TAG_ANIMATED_PROVIDERS`, `#3373`).
+/// Captured cut-internal exclusive passive `DomainWorld` state (`TAG_PASSIVE_DOMAINS`, `#3373`,
+/// `#3375`). Passive domains have no resident serve-loop vCPU and are addressed through regular
+/// `DurableHandleKind::LiveOffer` handles at domain indices `active_domain_count..`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnimatedProviderSnap {
-    pub export_idx: u32,
+pub struct PassiveDomainSnap {
     /// [`OFFER_POLICY_SINGLE`] (`0`) or [`OFFER_POLICY_THREADED`] (`1`).
     pub policy: u8,
-    pub poisoned: bool,
-    /// Idle `DomainWorld` snapshot of the provider (its mutated window, handles, etc.).
+    /// Idle `DomainWorld` snapshot of the passive domain (mutated window, handles, etc.).
     pub artifact: Box<RuntimeArtifact>,
-    /// Optional encoded canonical IR module bytes when the provider runs a different module than
-    /// the cut's root (`artifact.module_digest != root.module_digest`); re-verified on thaw.
+    /// Optional encoded canonical IR module bytes when the passive domain runs a different module
+    /// than the cut's root (`artifact.module_digest != root.module_digest`); re-verified on thaw.
     pub module_ir: Option<Vec<u8>>,
 }
 
@@ -564,12 +557,12 @@ pub struct PendingLiveCallSnap {
     pub settled_reply: Option<SettledSvcReplySnap>,
 }
 
-/// Captured caller-side parked cut-internal `AnimatedOffer` call (`TAG_PENDING_ANIMATED`,
-/// `#3374`). Holds the paused callee IR frames inside `animated_providers[provider_idx]`.
+/// Captured caller-side parked cut-internal passive `LiveOffer` call (`TAG_PENDING_PASSIVE`,
+/// `#3374`, `#3375`). Holds the paused callee IR frames inside passive domain `target_domain_idx`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingAnimatedCallSnap {
+pub struct PendingPassiveCallSnap {
     pub caller_ctx_kind: ContextFramesKind,
-    pub provider_idx: u32,
+    pub target_domain_idx: u32,
     pub frames: ContextFramesSnap,
 }
 
@@ -601,11 +594,11 @@ pub struct RuntimeArtifact {
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,
     /// Optional parent reference for incremental delta artifacts (`TAG_DELTA_BASE`, `#3314`).
-    /// `None` on every self-contained full `FORMAT_VERSION = 63` snapshot.
+    /// `None` on every self-contained full `FORMAT_VERSION = 65` snapshot.
     pub delta_base: Option<DeltaBaseSnap>,
-    /// Cut-internal exclusive `AnimatedProvider` worlds (`TAG_ANIMATED_PROVIDERS`, root depth only,
-    /// `#3373`).
-    pub animated_providers: Vec<AnimatedProviderSnap>,
+    /// Cut-internal exclusive passive `DomainWorld`s (`TAG_PASSIVE_DOMAINS`, root depth only,
+    /// `#3373`, `#3375`). Indexed at `active_domain_count..` in the cut's unified domain table.
+    pub passive_domains: Vec<PassiveDomainSnap>,
     /// Cut-internal `self.svc_notify` doorbell (`TAG_SVC_NOTIFY`, `#3374`).
     pub svc_notify: Option<SvcNotifySnap>,
     /// Unread queued cut-internal `LiveOffer` RPCs waiting in `ServeQueue` in FIFO order
@@ -613,8 +606,9 @@ pub struct RuntimeArtifact {
     pub pending_svc_reqs: Vec<PendingSvcReqSnap>,
     /// Caller-side in-flight cut-internal `LiveOffer` RPC links (`TAG_PENDING_CALLS`, `#3374`).
     pub pending_calls: Vec<PendingLiveCallSnap>,
-    /// Caller-side parked cut-internal `AnimatedOffer` frames (`TAG_PENDING_ANIMATED`, `#3374`).
-    pub pending_animated: Vec<PendingAnimatedCallSnap>,
+    /// Caller-side parked cut-internal passive-offer frames (`TAG_PENDING_PASSIVE`, `#3374`,
+    /// `#3375`).
+    pub pending_passive: Vec<PendingPassiveCallSnap>,
 }
 
 impl RuntimeArtifact {
@@ -1228,16 +1222,6 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         put_uleb(b, u64::from(*export_idx));
                         b.push(u8::from(*inline_self));
                     }
-                    DurableHandleKind::AnimatedOffer {
-                        provider_idx,
-                        export_idx,
-                        policy,
-                    } => {
-                        b.push(HANDLE_ANIMATED_OFFER);
-                        put_uleb(b, u64::from(*provider_idx));
-                        put_uleb(b, u64::from(*export_idx));
-                        b.push(*policy);
-                    }
                     DurableHandleKind::RevokedOffer { ops } => {
                         b.push(HANDLE_REVOKED_OFFER);
                         encode_offer_ops(b, ops);
@@ -1328,17 +1312,15 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         }
     }
 
-    // Section 13 — Cut-internal exclusive `AnimatedProvider` worlds (root depth only, `#3373`).
-    if depth == 0 && !art.animated_providers.is_empty() {
-        put_section(&mut out, TAG_ANIMATED_PROVIDERS, |b| {
-            put_uleb(b, art.animated_providers.len() as u64);
-            for ap in &art.animated_providers {
-                put_uleb(b, u64::from(ap.export_idx));
-                b.push(ap.policy);
-                b.push(u8::from(ap.poisoned));
-                let inner = encode_at(&ap.artifact, depth + 1);
+    // Section 13 — Cut-internal exclusive passive `DomainWorld`s (root depth only, `#3373`, `#3375`).
+    if depth == 0 && !art.passive_domains.is_empty() {
+        put_section(&mut out, TAG_PASSIVE_DOMAINS, |b| {
+            put_uleb(b, art.passive_domains.len() as u64);
+            for pd in &art.passive_domains {
+                b.push(pd.policy);
+                let inner = encode_at(&pd.artifact, depth + 1);
                 put_bytes(b, &inner);
-                match &ap.module_ir {
+                match &pd.module_ir {
                     Some(ir) => {
                         b.push(1);
                         put_bytes(b, ir);
@@ -1413,15 +1395,15 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
-    // Section 17 — Caller-side parked cut-internal `AnimatedOffer` frames (`#3374`).
-    if !art.pending_animated.is_empty() {
-        put_section(&mut out, TAG_PENDING_ANIMATED, |b| {
-            let mut sorted = art.pending_animated.clone();
+    // Section 17 — Caller-side parked cut-internal passive-offer frames (`#3374`, `#3375`).
+    if !art.pending_passive.is_empty() {
+        put_section(&mut out, TAG_PENDING_PASSIVE, |b| {
+            let mut sorted = art.pending_passive.clone();
             sorted.sort_by_key(|pa| pa.caller_ctx_kind);
             put_uleb(b, sorted.len() as u64);
             for pa in &sorted {
                 put_context_frames_kind(b, pa.caller_ctx_kind);
-                put_uleb(b, u64::from(pa.provider_idx));
+                put_uleb(b, u64::from(pa.target_domain_idx));
                 put_context_frames_snap(b, &pa.frames);
             }
         });
@@ -1459,7 +1441,7 @@ fn u8_to_valtype(b: u8) -> Result<temen_ir::ValType, RuntimeSnapshotError> {
     }
 }
 
-/// Strictly decode and validate an untrusted self-contained `FORMAT_VERSION = 61`
+/// Strictly decode and validate an untrusted self-contained `FORMAT_VERSION = 65`
 /// [`RuntimeArtifact`]. Fails closed with [`RuntimeSnapshotError::DeltaRequiresParent`] if passed
 /// an incremental delta artifact without resolving its parent chain (`#3314`).
 pub fn decode_runtime_artifact(bytes: &[u8]) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
@@ -1485,7 +1467,12 @@ pub fn decode_runtime_artifact_or_delta(
 fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotError> {
     use std::collections::BTreeMap;
 
-    let cut_domain_count = count_cut_domains(art)?;
+    let active_domain_count = count_cut_domains(art)?;
+    let passive_count = u32::try_from(art.passive_domains.len())
+        .map_err(|_| RuntimeSnapshotError::Malformed("passive domain count overflow"))?;
+    let total_domain_count = active_domain_count
+        .checked_add(passive_count)
+        .ok_or(RuntimeSnapshotError::Malformed("cut domain count overflow"))?;
     let mut cursor = 0u32;
     let mut server_open_rpcs: BTreeMap<(u32, u64), u32> = BTreeMap::new();
     let mut caller_pending_rpcs: BTreeMap<(u32, u64), u32> = BTreeMap::new();
@@ -1493,8 +1480,9 @@ fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotEr
         art,
         &art.regions,
         &art.budgets,
-        &art.animated_providers,
-        cut_domain_count,
+        active_domain_count,
+        total_domain_count,
+        false,
         Some(&mut cursor),
         &mut server_open_rpcs,
         &mut caller_pending_rpcs,
@@ -1504,33 +1492,34 @@ fn validate_root_artifact(art: &RuntimeArtifact) -> Result<(), RuntimeSnapshotEr
             "in-flight live offer RPC caller/server mismatch",
         ));
     }
-    for ap in &art.animated_providers {
-        if ap.artifact.has_frames()
-            || !ap.artifact.threads.is_empty()
-            || !ap.artifact.fibers.is_empty()
-            || !ap.artifact.serve_handlers.is_empty()
-            || !ap.artifact.detached_children.is_empty()
-            || !ap.artifact.twins.is_empty()
-            || ap.artifact.svc_notify.is_some()
-            || !ap.artifact.pending_svc_reqs.is_empty()
-            || !ap.artifact.pending_calls.is_empty()
-            || !ap.artifact.pending_animated.is_empty()
+    for pd in &art.passive_domains {
+        if pd.artifact.has_frames()
+            || !pd.artifact.threads.is_empty()
+            || !pd.artifact.fibers.is_empty()
+            || !pd.artifact.serve_handlers.is_empty()
+            || !pd.artifact.detached_children.is_empty()
+            || !pd.artifact.twins.is_empty()
+            || pd.artifact.svc_notify.is_some()
+            || !pd.artifact.pending_svc_reqs.is_empty()
+            || !pd.artifact.pending_calls.is_empty()
+            || !pd.artifact.pending_passive.is_empty()
         {
             return Err(RuntimeSnapshotError::Malformed(
-                "animated provider artifact is not idle",
+                "passive domain artifact is not idle",
             ));
         }
-        let mut ap_server = BTreeMap::new();
-        let mut ap_caller = BTreeMap::new();
+        let mut pd_server = BTreeMap::new();
+        let mut pd_caller = BTreeMap::new();
         validate_cut_refs(
-            &ap.artifact,
+            &pd.artifact,
             &art.regions,
             &art.budgets,
-            &art.animated_providers,
-            cut_domain_count,
+            active_domain_count,
+            total_domain_count,
+            true,
             None,
-            &mut ap_server,
-            &mut ap_caller,
+            &mut pd_server,
+            &mut pd_caller,
         )?;
     }
     Ok(())
@@ -1580,15 +1569,15 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut host_caps = Vec::new();
     let mut context_frames = Vec::new();
     let mut delta_base: Option<DeltaBaseSnap> = None;
-    let mut animated_providers = Vec::new();
+    let mut passive_domains = Vec::new();
     let mut svc_notify: Option<SvcNotifySnap> = None;
     let mut pending_svc_reqs = Vec::new();
     let mut pending_calls = Vec::new();
-    let mut pending_animated = Vec::new();
+    let mut pending_passive = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_PENDING_ANIMATED || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_PENDING_PASSIVE || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -2076,10 +2065,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             digest.copy_from_slice(sr.take(32)?);
                             DurableHandleKind::LinkedProgram { digest }
                         }
-                        HANDLE_EXTERNAL_OFFER
-                        | HANDLE_LIVE_OFFER
-                        | HANDLE_ANIMATED_OFFER
-                        | HANDLE_REVOKED_OFFER => decode_offer_handle_kind(kind_tag, &mut sr)?,
+                        HANDLE_EXTERNAL_OFFER | HANDLE_LIVE_OFFER | HANDLE_REVOKED_OFFER => {
+                            decode_offer_handle_kind(kind_tag, &mut sr)?
+                        }
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
                     handles.push(DurableHandleSnap { handle, name, kind });
@@ -2226,18 +2214,18 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     chain_depth,
                 });
             }
-            TAG_ANIMATED_PROVIDERS => {
+            TAG_PASSIVE_DOMAINS => {
                 if !header_seen {
                     return Err(RuntimeSnapshotError::Malformed(
-                        "animated_providers before header",
+                        "passive_domains before header",
                     ));
                 }
                 if depth > 0 {
                     return Err(RuntimeSnapshotError::Malformed(
-                        "animated_providers in nested child",
+                        "passive_domains in nested child",
                     ));
                 }
-                animated_providers = decode_animated_providers_section(&mut sr, depth)?;
+                passive_domains = decode_passive_domains_section(&mut sr, depth)?;
             }
             TAG_SVC_NOTIFY => {
                 if !header_seen {
@@ -2261,13 +2249,13 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 pending_calls = decode_pending_calls_section(&mut sr)?;
             }
-            TAG_PENDING_ANIMATED => {
+            TAG_PENDING_PASSIVE => {
                 if !header_seen {
                     return Err(RuntimeSnapshotError::Malformed(
-                        "pending_animated before header",
+                        "pending_passive before header",
                     ));
                 }
-                pending_animated = decode_pending_animated_section(&mut sr)?;
+                pending_passive = decode_pending_passive_section(&mut sr)?;
             }
             _ => unreachable!(),
         }
@@ -2333,10 +2321,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         }
     }
 
-    // Cross-check domain-local v63 RPC tables (`#3374`):
+    // Cross-check domain-local RPC tables (`#3374`, `#3375`):
     // - Queued `pending_svc_reqs` and active `serve_handlers` must have disjoint `call_id`s.
-    // - Every `pending_calls` and `pending_animated` entry must reference a live captured context,
-    //   and a context cannot be simultaneously parked in both `pending_calls` and `pending_animated`.
+    // - Every `pending_calls` and `pending_passive` entry must reference a live captured context,
+    //   and a context cannot be simultaneously parked in both `pending_calls` and `pending_passive`.
     if !pending_svc_reqs.is_empty() && !serve_handlers.is_empty() {
         let mut active_ids: BTreeSet<u64> = BTreeSet::new();
         for h in &serve_handlers {
@@ -2359,15 +2347,15 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         }
         parked_call_ctxs.insert(pc.ctx_kind);
     }
-    for pa in &pending_animated {
+    for pa in &pending_passive {
         if !frame_kinds.contains(&pa.caller_ctx_kind) {
             return Err(RuntimeSnapshotError::Malformed(
-                "pending_animated caller_ctx_kind does not match a live context",
+                "pending_passive caller_ctx_kind does not match a live context",
             ));
         }
         if parked_call_ctxs.contains(&pa.caller_ctx_kind) {
             return Err(RuntimeSnapshotError::Malformed(
-                "context parked in both pending_calls and pending_animated",
+                "context parked in both pending_calls and pending_passive",
             ));
         }
     }
@@ -2429,11 +2417,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         host_caps,
         context_frames,
         delta_base,
-        animated_providers,
+        passive_domains,
         svc_notify,
         pending_svc_reqs,
         pending_calls,
-        pending_animated,
+        pending_passive,
     })
 }
 
@@ -2527,57 +2515,32 @@ fn decode_offer_handle_kind(
                 inline_self,
             })
         }
-        HANDLE_ANIMATED_OFFER => {
-            let provider_idx = sr.u32_uleb()?;
-            let export_idx = sr.u32_uleb()?;
-            let policy = sr.u8()?;
-            if policy != OFFER_POLICY_SINGLE && policy != OFFER_POLICY_THREADED {
-                return Err(RuntimeSnapshotError::Malformed("bad animated offer policy"));
-            }
-            Ok(DurableHandleKind::AnimatedOffer {
-                provider_idx,
-                export_idx,
-                policy,
-            })
-        }
         _ => unreachable!(),
     }
 }
 
 #[inline(never)]
-fn decode_animated_providers_section(
+fn decode_passive_domains_section(
     sr: &mut Reader<'_>,
     depth: usize,
-) -> Result<Vec<AnimatedProviderSnap>, RuntimeSnapshotError> {
-    let n = sr.count(5)?;
+) -> Result<Vec<PassiveDomainSnap>, RuntimeSnapshotError> {
+    let n = sr.count(3)?;
     if n == 0 {
         return Err(RuntimeSnapshotError::Malformed(
-            "empty animated_providers section",
+            "empty passive_domains section",
         ));
     }
-    if n > MAX_ANIMATED_PROVIDERS {
+    if n > MAX_PASSIVE_DOMAINS {
         return Err(RuntimeSnapshotError::Malformed(
-            "animated_providers count exceeds MAX_ANIMATED_PROVIDERS",
+            "passive_domains count exceeds MAX_PASSIVE_DOMAINS",
         ));
     }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let export_idx = sr.u32_uleb()?;
         let policy = sr.u8()?;
         if policy != OFFER_POLICY_SINGLE && policy != OFFER_POLICY_THREADED {
-            return Err(RuntimeSnapshotError::Malformed(
-                "bad animated provider policy",
-            ));
+            return Err(RuntimeSnapshotError::Malformed("bad passive domain policy"));
         }
-        let poisoned = match sr.u8()? {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(RuntimeSnapshotError::Malformed(
-                    "bad animated provider poisoned flag",
-                ));
-            }
-        };
         let inner_bytes = sr.bytes()?;
         let artifact = Box::new(decode_at(inner_bytes, depth + 1)?);
         let has_ir = sr.u8()?;
@@ -2586,14 +2549,12 @@ fn decode_animated_providers_section(
             1 => Some(sr.bytes()?.to_vec()),
             _ => {
                 return Err(RuntimeSnapshotError::Malformed(
-                    "bad animated provider module_ir flag",
+                    "bad passive domain module_ir flag",
                 ));
             }
         };
-        out.push(AnimatedProviderSnap {
-            export_idx,
+        out.push(PassiveDomainSnap {
             policy,
-            poisoned,
             artifact,
             module_ir,
         });
@@ -2885,18 +2846,18 @@ fn decode_pending_calls_section(
 }
 
 #[inline(never)]
-fn decode_pending_animated_section(
+fn decode_pending_passive_section(
     sr: &mut Reader<'_>,
-) -> Result<Vec<PendingAnimatedCallSnap>, RuntimeSnapshotError> {
+) -> Result<Vec<PendingPassiveCallSnap>, RuntimeSnapshotError> {
     let n = sr.count(15)?;
     if n == 0 {
         return Err(RuntimeSnapshotError::Malformed(
-            "empty pending_animated section",
+            "empty pending_passive section",
         ));
     }
-    if n > MAX_PENDING_ANIMATED {
+    if n > MAX_PENDING_PASSIVE {
         return Err(RuntimeSnapshotError::Malformed(
-            "pending_animated exceeds MAX_PENDING_ANIMATED",
+            "pending_passive exceeds MAX_PENDING_PASSIVE",
         ));
     }
     let mut out = Vec::with_capacity(n.min(64));
@@ -2905,20 +2866,20 @@ fn decode_pending_animated_section(
         let caller_ctx_kind = decode_context_frames_kind(sr)?;
         if prev_kind.is_some_and(|p| caller_ctx_kind <= p) {
             return Err(RuntimeSnapshotError::Malformed(
-                "non-ascending pending_animated caller_ctx_kind",
+                "non-ascending pending_passive caller_ctx_kind",
             ));
         }
         prev_kind = Some(caller_ctx_kind);
-        let provider_idx = sr.u32_uleb()?;
+        let target_domain_idx = sr.u32_uleb()?;
         let frames = decode_context_frames_snap(sr)?;
         if frames.kind != ContextFramesKind::Root || frames.is_fiber || frames.frames.is_empty() {
             return Err(RuntimeSnapshotError::Malformed(
-                "invalid pending_animated callee frames",
+                "invalid pending_passive callee frames",
             ));
         }
-        out.push(PendingAnimatedCallSnap {
+        out.push(PendingPassiveCallSnap {
             caller_ctx_kind,
-            provider_idx,
+            target_domain_idx,
             frames,
         });
     }
@@ -2944,17 +2905,18 @@ fn count_cut_domains(art: &RuntimeArtifact) -> Result<u32, RuntimeSnapshotError>
 }
 
 /// Cut-wide cross-reference validation run once at depth 0 after decoding (`#3034`, `#3145`,
-/// `#3373`, `#3374`): verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle,
-/// `ExternalOffer`/`LiveOffer`/`AnimatedOffer` handle, `svc_notify` doorbell, in-flight cut-internal
-/// `LiveOffer` RPC link, `pending_animated` provider index, and live `DetachedChildSnap` budget
-/// reference points within the root cut's tables.
+/// `#3373`, `#3374`, `#3375`): verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget`
+/// handle, `ExternalOffer`/`LiveOffer` handle, `svc_notify` doorbell, in-flight cut-internal
+/// `LiveOffer` RPC link, `pending_passive` target domain index, and live `DetachedChildSnap`
+/// budget reference points within the root cut's tables.
 #[allow(clippy::too_many_arguments)]
 fn validate_cut_refs(
     art: &RuntimeArtifact,
     root_regions: &[RegionSnap],
     root_budgets: &[BudgetNodeSnap],
-    root_animated: &[AnimatedProviderSnap],
-    cut_domain_count: u32,
+    active_domain_count: u32,
+    total_domain_count: u32,
+    is_passive_inner: bool,
     mut domain_cursor: Option<&mut u32>,
     server_open_rpcs: &mut std::collections::BTreeMap<(u32, u64), u32>,
     caller_pending_rpcs: &mut std::collections::BTreeMap<(u32, u64), u32>,
@@ -3040,30 +3002,19 @@ fn validate_cut_refs(
                 inline_self,
                 ..
             } => {
-                if *target_domain_idx >= cut_domain_count {
+                if *target_domain_idx >= total_domain_count {
                     return Err(RuntimeSnapshotError::Malformed(
                         "live offer target_domain_idx OOB",
+                    ));
+                }
+                if is_passive_inner && *target_domain_idx >= active_domain_count {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "nested passive offer inside passive domain",
                     ));
                 }
                 if *inline_self && self_domain_idx != Some(*target_domain_idx) {
                     return Err(RuntimeSnapshotError::Malformed(
                         "inline_self live offer targets different domain",
-                    ));
-                }
-            }
-            DurableHandleKind::AnimatedOffer {
-                provider_idx,
-                export_idx,
-                policy,
-            } => {
-                let Some(prov) = root_animated.get(*provider_idx as usize) else {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "animated offer provider_idx OOB",
-                    ));
-                };
-                if prov.export_idx != *export_idx || prov.policy != *policy {
-                    return Err(RuntimeSnapshotError::Malformed(
-                        "animated offer metadata mismatch",
                     ));
                 }
             }
@@ -3092,7 +3043,7 @@ fn validate_cut_refs(
     }
     for h in &art.serve_handlers {
         if let Some(c_idx) = h.caller_domain_idx {
-            if c_idx >= cut_domain_count {
+            if c_idx >= active_domain_count {
                 return Err(RuntimeSnapshotError::Malformed(
                     "serve_handler caller_domain_idx OOB",
                 ));
@@ -3110,7 +3061,7 @@ fn validate_cut_refs(
     }
     for req in &art.pending_svc_reqs {
         if let Some(c_idx) = req.caller_domain_idx {
-            if c_idx >= cut_domain_count {
+            if c_idx >= active_domain_count {
                 return Err(RuntimeSnapshotError::Malformed(
                     "pending_svc_req caller_domain_idx OOB",
                 ));
@@ -3128,7 +3079,7 @@ fn validate_cut_refs(
         }
     }
     for pc in &art.pending_calls {
-        if pc.target_domain_idx >= cut_domain_count {
+        if pc.target_domain_idx >= active_domain_count {
             return Err(RuntimeSnapshotError::Malformed(
                 "pending_call target_domain_idx OOB",
             ));
@@ -3146,10 +3097,11 @@ fn validate_cut_refs(
             }
         }
     }
-    for pa in &art.pending_animated {
-        if (pa.provider_idx as usize) >= root_animated.len() {
+    for pa in &art.pending_passive {
+        if pa.target_domain_idx < active_domain_count || pa.target_domain_idx >= total_domain_count
+        {
             return Err(RuntimeSnapshotError::Malformed(
-                "pending_animated provider_idx OOB",
+                "pending_passive target_domain_idx OOB",
             ));
         }
     }
@@ -3167,8 +3119,9 @@ fn validate_cut_refs(
                 child_art,
                 root_regions,
                 root_budgets,
-                root_animated,
-                cut_domain_count,
+                active_domain_count,
+                total_domain_count,
+                is_passive_inner,
                 domain_cursor.as_deref_mut(),
                 server_open_rpcs,
                 caller_pending_rpcs,
@@ -3180,8 +3133,9 @@ fn validate_cut_refs(
             &tw.artifact,
             root_regions,
             root_budgets,
-            root_animated,
-            cut_domain_count,
+            active_domain_count,
+            total_domain_count,
+            is_passive_inner,
             domain_cursor.as_deref_mut(),
             server_open_rpcs,
             caller_pending_rpcs,
@@ -3648,11 +3602,11 @@ fn encode_with_pages(
         host_caps: template.host_caps.clone(),
         context_frames: template.context_frames.clone(),
         delta_base,
-        animated_providers: template.animated_providers.clone(),
+        passive_domains: template.passive_domains.clone(),
         svc_notify: template.svc_notify.clone(),
         pending_svc_reqs: template.pending_svc_reqs.clone(),
         pending_calls: template.pending_calls.clone(),
-        pending_animated: template.pending_animated.clone(),
+        pending_passive: template.pending_passive.clone(),
     };
     encode_runtime_artifact(&art)
 }
@@ -4141,7 +4095,7 @@ mod tests {
                 ]
             },
             delta_base: None,
-            animated_providers: vec![],
+            passive_domains: vec![],
             svc_notify: Some(SvcNotifySnap {
                 region_idx: 0,
                 off: 24,
@@ -4168,7 +4122,7 @@ mod tests {
                     settled_reply: None,
                 },
             ],
-            pending_animated: vec![],
+            pending_passive: vec![],
         };
 
         let bytes = encode_runtime_artifact(&art);

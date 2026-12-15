@@ -184,9 +184,10 @@ pub enum GrantKind {
     RestoredJitCode { table_idx: u32, unit_idx: u32 },
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
-    /// Stateful animated library offer (`OFFER_TRANSPORT.md` row 2): persistent `DomainWorld`,
-    /// animated on the caller's Carrier with caller-pays fuel.
-    AnimatedOffer {
+    /// Stateful caller-driven passive library offer (`OFFER_TRANSPORT.md` row 2, `#3375`):
+    /// persistent passive `DomainWorld` served via a [`LiveOffer`] handle on the caller's Carrier
+    /// with caller-pays fuel.
+    PassiveOffer {
         engine: Engine,
         export_idx: u32,
         /// Overrides `ImplExport::threaded` if `Some`; `None` honors the module's declaration.
@@ -237,21 +238,23 @@ pub struct PureOffer {
     pub func_indices: Vec<u32>,
 }
 
-/// Stateful animated library provider (`ProviderState` in `OFFER_TRANSPORT.md`).
-pub struct AnimatedProvider {
-    pub world: Arc<DomainWorld>,
-    pub export_idx: u32,
-    pub type_id: u32,
+/// Caller-driven passive serving state attached to a passive [`DomainWorld`] (`#3375`).
+///
+/// A passive domain has no scheduler loop of its own: calls on any [`LiveOffer`] targeting it
+/// execute directly on the caller's Carrier with caller-pays fuel, serialized by `busy` when
+/// `policy == OfferPolicy::Single`. Trapping permanently terminates the target domain via
+/// `finish_domain`, which revokes all [`LiveOffer`] handles pointing at it (Invariant #5).
+pub(crate) struct PassiveServeState {
     pub policy: OfferPolicy,
-    pub ops: Vec<(String, FuncType)>,
-    pub func_indices: Vec<u32>,
     /// Admission gate for `OfferPolicy::Single` (`false` = idle / parked, `true` = actively running).
     pub busy: Arc<AtomicBool>,
-    /// Set to `true` if a handler trapped (Invariant 5: subsequent calls observe `-EPIPE`).
-    pub poisoned: AtomicBool,
 }
 
-/// Live-callee offer pointing at a running domain's `impl_export` (`OFFER_TRANSPORT.md` row 3).
+/// Live-callee offer pointing at a domain's `impl_export` (`OFFER_TRANSPORT.md` rows 2 & 3).
+///
+/// When `target.passive` is `Some`, calls execute inline on the caller's Carrier with caller-pays
+/// fuel (`GrantKind::PassiveOffer`, `#3375`); otherwise calls route through `target.serve` (or
+/// inline for `inline_self` re-entrant self-calls `#2842`).
 pub struct LiveOffer {
     pub target: Arc<DomainWorld>,
     pub export_idx: u32,
@@ -259,13 +262,15 @@ pub struct LiveOffer {
     pub ops: Vec<(String, FuncType)>,
     pub func_indices: Vec<u32>,
     /// True only for `export.handle` self-export handles (re-entrant inline self-calls `#2842`);
-    /// `false` for `child_offer` / `GRANT_SERVE_LIVE_TAG`, which always route through `ServeQueue`.
+    /// `false` for `child_offer` / `GRANT_SERVE_LIVE_TAG` / passive offers.
     pub inline_self: bool,
 }
 
 impl Drop for LiveOffer {
     fn drop(&mut self) {
-        self.target.serve.unregister_client(&self.target.waits);
+        if self.target.passive.get().is_none() {
+            self.target.serve.unregister_client(&self.target.waits);
+        }
     }
 }
 
@@ -341,9 +346,8 @@ pub enum CapKind {
     },
     PipeEnd(PipeEndHandle),
     PureOffer(Arc<PureOffer>),
-    AnimatedOffer(Arc<AnimatedProvider>),
     LiveOffer(Arc<LiveOffer>),
-    /// Permanently revoked guest offer (dead `LiveOffer` or poisoned `AnimatedOffer`, `#1681`).
+    /// Permanently revoked guest offer (dead/trapped `LiveOffer`, `#1681`).
     RevokedOffer(Arc<[(String, FuncType)]>),
     Host {
         type_id: u32,
@@ -531,9 +535,9 @@ impl ServeTwin {
     }
 }
 
-/// Paused animated-offer invocation handed back on mid-run park (`OfferParked`, Bytecode).
-pub(crate) struct PendingAnimatedCall {
-    pub provider: Arc<AnimatedProvider>,
+/// Paused passive-offer invocation handed back on mid-run park (`OfferParked`, Bytecode).
+pub(crate) struct PendingPassiveCall {
+    pub target: Arc<DomainWorld>,
     pub exec: ExecState,
     pub key: WaitKey,
     pub park_kind: InlineParkKind,
@@ -566,7 +570,7 @@ pub(crate) enum WaitCheck {
     PipeReadable(std::sync::Weak<PipeState>),
     PipeWritable(std::sync::Weak<PipeState>),
     FutexEq {
-        world: Arc<DomainWorld>,
+        world: std::sync::Weak<DomainWorld>,
         addr: u64,
         expected: i64,
         width64: bool,
@@ -587,7 +591,9 @@ impl WaitCheck {
                 addr,
                 expected,
                 width64,
-            } => world.check_futex_eq(*addr, *expected, *width64),
+            } => world
+                .upgrade()
+                .is_some_and(|w| w.check_futex_eq(*addr, *expected, *width64)),
         }
     }
 }
@@ -1615,15 +1621,27 @@ impl Runtime {
         }
     }
 
-    /// Terminate any non-root child domains in this runtime and refund their resources when a
-    /// persistent reactor frame returns while keeping `root_id` alive for subsequent frames.
+    /// Terminate any non-root active child domains in this runtime and refund their resources when
+    /// a persistent session call returns while keeping `root_id` and its passive library domains
+    /// (`GrantKind::PassiveOffer`, `#3375`) alive for subsequent calls.
     pub(crate) fn shutdown_child_domains(&self, root_id: DomainId) {
+        let mut keep_ids: Vec<DomainId> = vec![root_id];
         let child_worlds: Vec<Arc<DomainWorld>> = {
             let map = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter()
-                .filter(|(&id, _)| id != root_id)
-                .filter_map(|(_, w)| Weak::upgrade(w))
-                .collect()
+            let mut out = Vec::new();
+            for (&id, w) in map.iter() {
+                if id == root_id {
+                    continue;
+                }
+                if let Some(world) = Weak::upgrade(w) {
+                    if world.passive.get().is_some() {
+                        keep_ids.push(id);
+                    } else {
+                        out.push(world);
+                    }
+                }
+            }
+            out
         };
         for w in child_worlds {
             w.finish_domain(ContextExit::Trapped(Trap::Killed));
@@ -1631,7 +1649,7 @@ impl Runtime {
         let live: Vec<Arc<Domain>> = {
             let map = self.domains.lock().unwrap_or_else(|e| e.into_inner());
             map.iter()
-                .filter(|(&id, _)| id != root_id)
+                .filter(|(&id, _)| !keep_ids.contains(&id))
                 .filter_map(|(_, w)| Weak::upgrade(w))
                 .collect()
         };
@@ -2325,7 +2343,6 @@ impl Powerbox {
 fn entry_offer_ops(entry: &CapEntry) -> Option<&[(String, FuncType)]> {
     match &entry.kind {
         CapKind::PureOffer(p) => Some(&p.ops),
-        CapKind::AnimatedOffer(a) => Some(&a.ops),
         CapKind::LiveOffer(l) => Some(&l.ops),
         CapKind::RevokedOffer(ops) => Some(ops),
         _ => None,
@@ -2834,7 +2851,7 @@ fn materialize_grant_kind(
                 trust,
             })
         }
-        GrantKind::AnimatedOffer {
+        GrantKind::PassiveOffer {
             engine,
             export_idx,
             policy,
@@ -2873,18 +2890,17 @@ fn materialize_grant_kind(
                 Arc::clone(&default_cfg.caps),
                 Vec::new(),
             )?;
+            prov_world.set_passive(resolved_policy);
             Ok(CapEntry {
                 type_id,
                 label,
-                kind: CapKind::AnimatedOffer(Arc::new(AnimatedProvider {
-                    world: prov_world,
+                kind: CapKind::LiveOffer(Arc::new(LiveOffer {
+                    target: prov_world,
                     export_idx: *export_idx,
                     type_id,
-                    policy: resolved_policy,
                     ops,
                     func_indices: imp.ops.clone(),
-                    busy: Arc::new(AtomicBool::new(false)),
-                    poisoned: AtomicBool::new(false),
+                    inline_self: false,
                 })),
                 trust,
             })
@@ -2952,7 +2968,9 @@ pub(crate) fn make_live_offer_entry_inner(
         .interface_named_ops(imp.interface)
         .ok_or(errno::EINVAL)?;
     let type_id = runtime.intern_iface(&ops);
-    target.serve.register_client();
+    if target.passive.get().is_none() {
+        target.serve.register_client();
+    }
     Ok(CapEntry {
         type_id,
         label,
@@ -5258,12 +5276,11 @@ fn dispatch_powerbox_entry(
             );
             SlowDispatchOutcome::Result(finish_host_cap_result(world, res))
         }
-        CapKind::PureOffer(_)
-        | CapKind::AnimatedOffer(_)
-        | CapKind::LiveOffer(_)
-        | CapKind::RevokedOffer(_) => invoke_offer_entry(
-            world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
-        ),
+        CapKind::PureOffer(_) | CapKind::LiveOffer(_) | CapKind::RevokedOffer(_) => {
+            invoke_offer_entry(
+                world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
+            )
+        }
     }
 }
 
@@ -7901,22 +7918,6 @@ fn invoke_offer_entry(
             SlowDispatchOutcome::Result(CapResult::Kernel(outcome))
         }
 
-        CapKind::AnimatedOffer(provider) => {
-            SlowDispatchOutcome::Result(CapResult::Kernel(invoke_animated_offer(
-                caller_world,
-                carrier_id,
-                ctx,
-                kind,
-                provider,
-                mapped_op,
-                args,
-                nresults,
-                fuel,
-                tls,
-                parallel,
-            )))
-        }
-
         CapKind::LiveOffer(live) => invoke_live_offer(
             caller_world,
             carrier_id,
@@ -7949,36 +7950,34 @@ fn invoke_offer_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn invoke_animated_offer(
+fn invoke_passive_live_offer(
     caller_world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     ctx: ContextId,
     kind: ContextKind,
-    provider: &Arc<AnimatedProvider>,
-    mapped_op: u32,
+    live: &Arc<LiveOffer>,
+    passive: &PassiveServeState,
+    func_idx: u32,
+    op_sig: Option<&FuncType>,
     args: &[i64],
     nresults: u8,
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
 ) -> CapOutcome {
-    if provider.poisoned.load(Ordering::Acquire) {
-        return CapOutcome::Ready(vec![errno::EBADF]);
+    if live.target.domain.terminal_exit().is_some() {
+        return live_offer_err(op_sig, nresults, errno::EBADF);
     }
-    let Some(&func_idx) = provider.func_indices.get(mapped_op as usize) else {
-        return CapOutcome::Trap(Trap::CapFault);
-    };
-    let op_sig = provider.ops.get(mapped_op as usize).map(|(_, ft)| ft);
 
-    // Check if this context is resuming a previously parked animated call (`OfferParked`).
+    // Check if this context is resuming a previously parked passive call (`OfferParked`).
     let resumed_exec = caller_world
-        .pending_animated
+        .pending_passive
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&ctx);
 
     // Two-phase freeze barrier (#3374): if the caller's cut is freezing and this is a fresh
-    // animated-offer call, park BEFORE entering the provider so the caller rewinds cleanly.
+    // passive-offer call, park BEFORE entering the target domain so the caller rewinds cleanly.
     if resumed_exec.is_none()
         && (caller_world.is_frame_freezing()
             || caller_world
@@ -7993,27 +7992,26 @@ fn invoke_animated_offer(
         };
     }
 
-    let mut busy_guard = if provider.policy == OfferPolicy::Single {
-        match SingleBusyGuard::try_enter(&provider.busy) {
+    let mut busy_guard = if passive.policy == OfferPolicy::Single {
+        match SingleBusyGuard::try_enter(&passive.busy) {
             Some(g) => Some(g),
             None => {
                 // Put paused execution back if we were resuming an OfferParked call.
                 if let Some(pa) = resumed_exec {
                     caller_world
-                        .pending_animated
+                        .pending_passive
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(ctx, pa);
                 }
-                return CapOutcome::Ready(vec![errno::EAGAIN]);
+                return live_offer_err(op_sig, nresults, errno::EAGAIN);
             }
         }
     } else {
         None
     };
 
-    let single_busy =
-        (provider.policy == OfferPolicy::Single).then_some(Arc::clone(&provider.busy));
+    let single_busy = (passive.policy == OfferPolicy::Single).then_some(Arc::clone(&passive.busy));
     let allow_park_handback = !parallel || kind == ContextKind::GuestFiber;
 
     let outcome = if let Some(mut pa) = resumed_exec {
@@ -8027,7 +8025,7 @@ fn invoke_animated_offer(
             InlineParkKind::Reexec => {}
         }
         crate::driver::resume_inline_bytecode(
-            &provider.world,
+            &live.target,
             caller_world,
             ctx,
             pa.exec,
@@ -8043,13 +8041,13 @@ fn invoke_animated_offer(
         let mut call_args = args.to_vec();
         if let Some(ft) = op_sig {
             if let Err(err) =
-                translate_cap_slots(caller_world, &provider.world, &ft.params, &mut call_args)
+                translate_cap_slots(caller_world, &live.target, &ft.params, &mut call_args)
             {
                 return translate_cap_err(op_sig, nresults, err);
             }
         }
         run_inline_func(
-            &provider.world,
+            &live.target,
             caller_world,
             ctx,
             func_idx,
@@ -8068,7 +8066,7 @@ fn invoke_animated_offer(
         InlineOutcome::Returned(mut vals) => {
             if let Some(ft) = op_sig {
                 if let Err(err) =
-                    translate_cap_slots(&provider.world, caller_world, &ft.results, &mut vals)
+                    translate_cap_slots(&live.target, caller_world, &ft.results, &mut vals)
                 {
                     return translate_cap_err(op_sig, nresults, err);
                 }
@@ -8076,15 +8074,15 @@ fn invoke_animated_offer(
             CapOutcome::Ready(vals)
         }
         InlineOutcome::Trapped(Trap::OutOfFuel) => {
-            // Caller ran out of its own fuel (caller-pays): do not poison provider; trap caller.
+            // Caller ran out of its own fuel (caller-pays): do not terminate target; trap caller.
             CapOutcome::Trap(Trap::OutOfFuel)
         }
         InlineOutcome::Trapped(t) => {
-            // Provider trapped (e.g. MemoryFault / DivByZero): poison provider and isolate caller
-            // with `CAP_REVOKED` (`-EBADF`, DESIGN.md §2278 / Invariant 5 / #3158).
-            provider.poisoned.store(true, Ordering::Release);
-            provider.world.finish_domain(ContextExit::Trapped(t));
-            CapOutcome::Ready(vec![errno::EBADF])
+            // Passive domain trapped (e.g. MemoryFault / DivByZero): permanently terminate it so
+            // all LiveOffer handles targeting it observe `CAP_REVOKED` (`-EBADF`, DESIGN.md §2278
+            // / Invariant 5 / #3158 / #3375).
+            live.target.finish_domain(ContextExit::Trapped(t));
+            live_offer_err(op_sig, nresults, errno::EBADF)
         }
         InlineOutcome::Parked {
             exec,
@@ -8094,19 +8092,19 @@ fn invoke_animated_offer(
             park_kind,
         } => {
             // Mid-run `OfferParked` handback: release `Single` busy gate while parked so another
-            // caller/thread can wake the provider's futex without deadlocking!
+            // caller/thread can wake the passive domain's futex without deadlocking!
             if let Some(ref mut g) = busy_guard {
-                provider.busy.store(false, Ordering::Release);
+                passive.busy.store(false, Ordering::Release);
                 g.disarm();
             }
             caller_world
-                .pending_animated
+                .pending_passive
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     ctx,
-                    PendingAnimatedCall {
-                        provider: Arc::clone(provider),
+                    PendingPassiveCall {
+                        target: Arc::clone(&live.target),
                         exec: *exec,
                         key,
                         park_kind,
@@ -8305,6 +8303,26 @@ fn invoke_live_offer(
                 Trap::CapFault,
             )));
         }
+    }
+
+    // Caller-driven passive library domain (`GrantKind::PassiveOffer`, `#3375`): run inline on
+    // the caller's Carrier with caller-pays fuel instead of queuing on `ServeQueue`.
+    if let Some(passive) = live.target.passive.get() {
+        return SlowDispatchOutcome::Result(CapResult::Kernel(invoke_passive_live_offer(
+            caller_world,
+            carrier_id,
+            ctx,
+            kind,
+            live,
+            passive,
+            func_idx,
+            op_sig,
+            args,
+            nresults,
+            fuel,
+            tls,
+            parallel,
+        )));
     }
 
     // Held domain target (`RunConfig::held = true`, `#2695`): run the handler directly on the

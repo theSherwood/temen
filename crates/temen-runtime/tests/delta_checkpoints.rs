@@ -84,11 +84,11 @@ fn minimal_artifact(
         host_caps: vec![],
         context_frames: vec![],
         delta_base: None,
-        animated_providers: vec![],
+        passive_domains: vec![],
         svc_notify: None,
         pending_svc_reqs: vec![],
         pending_calls: vec![],
-        pending_animated: vec![],
+        pending_passive: vec![],
     }
 }
 

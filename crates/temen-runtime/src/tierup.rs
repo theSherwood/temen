@@ -290,7 +290,7 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
         if pb
             .caps
             .live()
-            .any(|(_, e)| matches!(e.kind, CapKind::LiveOffer(_) | CapKind::AnimatedOffer(_)))
+            .any(|(_, e)| matches!(e.kind, CapKind::LiveOffer(_)))
         {
             return Parks::Otherwise;
         }

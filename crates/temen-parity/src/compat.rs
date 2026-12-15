@@ -801,7 +801,7 @@ pub fn capability_axes(cap: Capability) -> [Cell; 12] {
             leaf,
             F,
             conditional(
-                "durable for cut-internal exclusive AnimatedOffer (including mid-call parked callees, #3374) and named cut-external PureOffer/AnimatedOffer re-supplied on thaw (#3373)",
+                "durable for cut-internal exclusive passive LiveOffer (including mid-call parked callees, #3374/#3375) and named cut-external PureOffer/passive LiveOffer re-supplied on thaw (#3373)",
             ),
             F,
             F,
