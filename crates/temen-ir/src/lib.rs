@@ -7493,10 +7493,15 @@ pub enum GcError {
 /// four bytes at the slot as instantiation lays the data segments down, in order, each over the
 /// last. `None` for a slot whose bytes the segments do not all cover.
 pub fn data_funcref_targets(m: &Module) -> Vec<Option<FuncIdx>> {
-    let slots = &m.data_funcref_slots;
+    data_funcref_targets_in(&m.data, &m.data_funcref_slots)
+}
+
+/// Like [`data_funcref_targets`], operating directly on `(data, slots)` slices so zero-AST
+/// streaming verifiers (`#3416`) share the exact same check without materializing `Module`.
+pub fn data_funcref_targets_in(data: &[Data], slots: &[u64]) -> Vec<Option<FuncIdx>> {
     let mut bytes = alloc::vec![[0u8; 4]; slots.len()];
     let mut laid = alloc::vec![0u8; slots.len()]; // which of each slot's bytes a segment wrote
-    for d in &m.data {
+    for d in data {
         let end = d.offset.saturating_add(d.bytes.len() as u64);
         // The slots this segment overlaps, `[at, at + 4)` against `[offset, end)`: they start at the
         // first slot ending past `offset` (slots ascend; an unsorted list reads as unlaid).

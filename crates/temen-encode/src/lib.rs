@@ -2065,6 +2065,184 @@ pub fn unit_info(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
 // Decoding (untrusted-input-facing)
 // ----------------------------------------------------------------------------
 
+/// Zero-AST scanned view of a wire-encoded module (`#3416`): all module-level sections are
+/// decoded, the optional trailing debug section is syntax-validated, and each v17 function body is
+/// kept as its raw `&'a [u8]` slice together with its `(params, results)` signature header —
+/// avoiding upfront `Vec<Func>` / `Vec<Block>` / `Vec<Inst>` heap allocation.
+pub struct ScannedModule<'a> {
+    pub object: bool,
+    pub memory: Option<Memory>,
+    pub data: Vec<Data>,
+    pub data_funcref_slots: Vec<u64>,
+    pub data_ptrs: Vec<DataPtr>,
+    pub data_funcrefs: Vec<temen_ir::DataFuncref>,
+    pub tls: Vec<Data>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    pub data_exports: Vec<DataExport>,
+    pub impl_exports: Vec<temen_ir::ImplExport>,
+    pub types: Vec<temen_ir::TypeEntry>,
+    /// Per-function `(params, results)` headers decoded from the start of each `bodies[i]`.
+    pub func_sigs: Vec<temen_ir::FuncType>,
+    /// Raw v17 byte slice for each function body (`0..func_sigs.len()`).
+    pub bodies: Vec<&'a [u8]>,
+    /// Byte offset inside each `bodies[i]` immediately after `(params, results)` where `nblocks`
+    /// begins, so streaming verifiers skip re-decoding the signature header.
+    pub body_blocks_off: Vec<usize>,
+    pub debug_info: Option<DebugInfo>,
+}
+
+impl<'a> ScannedModule<'a> {
+    /// Total encoded byte length across all function bodies.
+    pub fn body_bytes(&self) -> usize {
+        self.bodies.iter().map(|b| b.len()).sum()
+    }
+
+    /// Decode a single function body `idx` into an owned [`Func`] AST (for on-demand / lazy
+    /// compilation, `#3411` / `#3416`).
+    pub fn decode_func(&self, idx: usize) -> Result<Func, DecodeError> {
+        let body = *self.bodies.get(idx).ok_or(DecodeError::UnexpectedEof)?;
+        decode_func_body(body, self.object)
+    }
+
+    /// Materialize the full [`Module`] AST by decoding all function bodies in parallel.
+    pub fn decode_all(self) -> Result<Module, DecodeError> {
+        let bytes = self.body_bytes();
+        let funcs = decode_funcs(
+            &self.bodies,
+            self.object,
+            temen_ir::par::threads(bytes >= 1 << 16),
+        )?;
+        Ok(Module {
+            data_ptrs: self.data_ptrs,
+            data_funcrefs: self.data_funcrefs,
+            data_funcref_slots: self.data_funcref_slots,
+            tls: self.tls,
+            funcs,
+            memory: self.memory,
+            data: self.data,
+            imports: self.imports,
+            exports: self.exports,
+            data_exports: self.data_exports,
+            impl_exports: self.impl_exports,
+            types: self.types,
+            debug_info: self.debug_info,
+        })
+    }
+}
+
+/// Scan a runnable module from bytes without materializing `Func` / `Block` / `Inst` ASTs
+/// (`#3416`). Rejects malformed envelopes, headers, or debug sections; never panics/OOMs.
+pub fn scan_module(bytes: &[u8]) -> Result<ScannedModule<'_>, DecodeError> {
+    scan_impl(bytes, false)
+}
+
+/// Scan a link unit (object dialect) or runnable module without materializing function ASTs.
+pub fn scan_unit(bytes: &[u8]) -> Result<ScannedModule<'_>, DecodeError> {
+    scan_impl(bytes, true)
+}
+
+/// Decode one standalone v17 function body slice into an owned [`Func`].
+pub fn decode_func_body(body: &[u8], object: bool) -> Result<Func, DecodeError> {
+    let mut c = Cursor::new(body);
+    let f = decode_func(&mut c, object)?;
+    if c.at_end() {
+        Ok(f)
+    } else {
+        Err(DecodeError::TrailingBytes)
+    }
+}
+
+/// Reusable streaming per-function wire decoder (`#3416`): walks a v17 function body block by
+/// block and instruction by instruction using scratch buffers with zero `Vec<Block>` or
+/// `Vec<Inst>` allocation.
+pub struct FuncStream<'a> {
+    c: Cursor<'a>,
+    object: bool,
+    nblocks: usize,
+    next_bi: u32,
+}
+
+impl Default for FuncStream<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> FuncStream<'a> {
+    /// Allocate an empty reusable stream (one per worker thread).
+    pub fn new() -> Self {
+        Self {
+            c: Cursor::new(&[]),
+            object: false,
+            nblocks: 0,
+            next_bi: 0,
+        }
+    }
+
+    /// Position this stream at the block-count field of `body` (`blocks_off` from
+    /// [`ScannedModule::body_blocks_off`]) and return `nblocks`.
+    pub fn open(
+        &mut self,
+        body: &'a [u8],
+        blocks_off: usize,
+        object: bool,
+    ) -> Result<usize, DecodeError> {
+        self.c.bytes = body;
+        self.c.pos = blocks_off;
+        self.object = object;
+        self.next_bi = 0;
+        self.nblocks = self.c.count()?;
+        Ok(self.nblocks)
+    }
+
+    /// Read the next block header (`parent`, `params`, `captures`, `ninsts`) into caller-owned
+    /// reusable buffers. Returns `Ok(None)` after all `nblocks` have been yielded.
+    pub fn next_block(
+        &mut self,
+        params_out: &mut Vec<ValType>,
+        captures_out: &mut Vec<(BlockIdx, ValIdx)>,
+    ) -> Result<Option<(u32, u32, usize)>, DecodeError> {
+        if self.next_bi as usize >= self.nblocks {
+            return Ok(None);
+        }
+        let bi = self.next_bi;
+        self.next_bi += 1;
+        let parent = self.c.block_back(bi)?;
+        params_out.clear();
+        let nparams = self.c.count()?;
+        for _ in 0..nparams {
+            params_out.push(decode_type(&mut self.c)?);
+        }
+        captures_out.clear();
+        let ncaptures = self.c.count()?;
+        for _ in 0..ncaptures {
+            captures_out.push((self.c.block_back(bi)?, self.c.idx()?));
+        }
+        let ninsts = self.c.count()?;
+        Ok(Some((bi, parent, ninsts)))
+    }
+
+    /// Decode the next instruction in the current block using the single canonical decoder.
+    pub fn next_inst(&mut self) -> Result<Inst, DecodeError> {
+        decode_inst(&mut self.c, self.object)
+    }
+
+    /// Decode the current block's terminator using the single canonical decoder.
+    pub fn read_term(&mut self) -> Result<Terminator, DecodeError> {
+        decode_term(&mut self.c)
+    }
+
+    /// Verify that the function body slice has zero trailing bytes.
+    pub fn finish(&self) -> Result<(), DecodeError> {
+        if self.c.at_end() {
+            Ok(())
+        } else {
+            Err(DecodeError::TrailingBytes)
+        }
+    }
+}
+
 /// Decode a module from bytes. Rejects malformed input; never panics/OOMs.
 pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
     decode_impl(bytes, false)
@@ -2095,6 +2273,10 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Module, DecodeError> {
 }
 
 fn decode_impl(bytes: &[u8], allow_object: bool) -> Result<Module, DecodeError> {
+    scan_impl(bytes, allow_object)?.decode_all()
+}
+
+fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, DecodeError> {
     // The unified TEMEN wire header (WIRE.md). The shared reader checks only the magic; this path
     // enforces its own kind/version/flags — every mismatch fails closed *here, at the header*, before
     // a single section is read, so link scaffolding (the object dialect) and every foreign kind stay
@@ -2296,15 +2478,23 @@ fn decode_impl(bytes: &[u8], allow_object: bool) -> Result<Module, DecodeError> 
         });
     }
     // v17 (#2596): each body after its length. The lengths come first, so every body is found
-    // without decoding the ones before it; then the bodies decode, on threads for a large module.
+    // without decoding the ones before it; scan only each body's `(params, results)` header here.
     let nfuncs = c.count()?;
     let mut bodies: Vec<&[u8]> = Vec::new();
     for _ in 0..nfuncs {
         let n = c.count()?;
         bodies.push(c.take(n)?);
     }
-    let bytes: usize = bodies.iter().map(|b| b.len()).sum();
-    let funcs = decode_funcs(&bodies, object, temen_ir::par::threads(bytes >= 1 << 16))?;
+    let mut func_sigs = Vec::with_capacity(bodies.len());
+    let mut body_blocks_off = Vec::with_capacity(bodies.len());
+    let mut sig_cur = Cursor::new(&[]);
+    for &body in &bodies {
+        (sig_cur.bytes, sig_cur.pos) = (body, 0);
+        let params = decode_types(&mut sig_cur)?;
+        let results = decode_types(&mut sig_cur)?;
+        func_sigs.push(temen_ir::FuncType { params, results });
+        body_blocks_off.push(sig_cur.pos);
+    }
     // Optional strippable debug section (mirrors the encoder): present iff bytes remain after the
     // funcs. Strippable and untrusted-for-escape (§2a) — the verifier ignores it.
     let debug_info = if c.at_end() {
@@ -2320,19 +2510,22 @@ fn decode_impl(bytes: &[u8], allow_object: bool) -> Result<Module, DecodeError> 
     if !c.at_end() {
         return Err(DecodeError::TrailingBytes);
     }
-    Ok(Module {
-        data_ptrs,
-        data_funcrefs,
-        data_funcref_slots,
-        tls,
-        funcs,
+    Ok(ScannedModule {
+        object,
         memory,
         data,
+        data_funcref_slots,
+        data_ptrs,
+        data_funcrefs,
+        tls,
         imports,
         exports,
         data_exports,
         impl_exports,
         types,
+        func_sigs,
+        bodies,
+        body_blocks_off,
         debug_info,
     })
 }
