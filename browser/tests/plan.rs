@@ -681,11 +681,14 @@ export 0 func "_start" 0
     );
 }
 
+static PLAN_FFI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// #1721 / #3364 — canonical `version: 1` JSON plan FFI (`temen_plan_*`): validates, refuses
 /// malformed / cyclic / wrong-version documents fail-closed, and runs a 3-stage streaming
 /// pipeline (`ECHO | UPPER | CAT`) over two `Pipe` edges through the generated root guest.
 #[test]
 fn json_plan_ffi_runs_three_stage_pipeline_and_refuses_malformed_docs() {
+    let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     temen_plan_reset();
     let m_echo = temen_plan_add_module(ECHO.as_ptr(), ECHO.len());
     let m_upper = temen_plan_add_module(UPPER.as_ptr(), UPPER.len());
@@ -739,12 +742,14 @@ fn json_plan_ffi_runs_three_stage_pipeline_and_refuses_malformed_docs() {
     );
 
     // Fail-closed rejections: wrong version, cyclic Offer (from >= to), zero-size region,
-    // all-service plan, unknown root cap.
+    // all-service plan, malformed workspace, unknown root cap.
     for bad in [
         r#"{"version": 2, "nodes": [{"module": 0}]}"#,
         r#"{"version": 1, "nodes": [{"module": 0}, {"module": 1}], "offers": [{"from": 1, "to": 0, "to_name": "svc"}]}"#,
         r#"{"version": 1, "nodes": [{"module": 0}], "regions": [{"size_bytes": 0, "grants": [{"node": 0, "name": "r"}]}]}"#,
         r#"{"version": 1, "nodes": [{"module": 0, "service": true}]}"#,
+        r#"{"version": 1, "workspace": "not-an-object", "nodes": [{"module": 0}]}"#,
+        r#"{"version": 1, "workspace": {"files": {"a": 123}}, "nodes": [{"module": 0}]}"#,
     ] {
         assert_eq!(
             temen_plan_validate(bad.as_ptr(), bad.len()),
@@ -760,5 +765,230 @@ fn json_plan_ffi_runs_three_stage_pipeline_and_refuses_malformed_docs() {
         temen_browser::STATUS_UNSUPPORTED,
         "unknown root capability fails closed"
     );
+    temen_plan_reset();
+}
+
+/// #1721 — real compiled-C pipeline (`primes.temen` | `upper.temen`) executed as a declarative
+/// `version: 1` `Plan` with argv delivery and a `Pipe` edge.
+#[test]
+fn json_plan_runs_compiled_c_primes_piped_to_upper() {
+    let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    temen_plan_reset();
+    let primes = include_bytes!("fixtures/primes.temen");
+    let upper = include_bytes!("fixtures/upper.temen");
+    assert_eq!(temen_plan_add_module(primes.as_ptr(), primes.len()), 0);
+    assert_eq!(temen_plan_add_module(upper.as_ptr(), upper.len()), 1);
+
+    let doc = r#"{
+      "version": 1,
+      "caps": ["stdout"],
+      "nodes": [
+        { "module": 0, "window_log2": 18, "argv": ["primes", "20"], "grants": [] },
+        { "module": 1, "window_log2": 18, "argv": ["upper"], "grants": ["stdout"] }
+      ],
+      "pipes": [
+        { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
+      ]
+    }"#;
+    assert_eq!(temen_plan_validate(doc.as_ptr(), doc.len()), 0);
+    let _rv = temen_plan_run(doc.as_ptr(), doc.len(), std::ptr::null(), 0);
+    assert_eq!(temen_browser::temen_status(), temen_browser::STATUS_OK);
+    let stdout = unsafe {
+        std::slice::from_raw_parts(
+            temen_browser::temen_stdout_ptr(),
+            temen_browser::temen_stdout_len(),
+        )
+    };
+    assert_eq!(stdout, b"2\n3\n5\n7\n11\n13\n17\n19\n");
+    temen_plan_reset();
+}
+
+/// #1721 — shared `temen-fs` workspace mounted via `"workspace"` JSON and overlaid onto a binary
+/// `temen_plan_set_workspace` image: node 0 reads a seeded file through `fs` and streams it over a
+/// `Pipe` into compiled-C `upper.temen`.
+#[test]
+fn json_plan_mounts_shared_temen_fs_workspace_across_nodes() {
+    let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    temen_plan_reset();
+
+    // Node 0: opens "fruits.txt" via `fs` (op 0 = open, op 1 = read) and writes its bytes to `stdout`.
+    let cat_fs = r#"memory 16
+data 20480 "fs"
+data 20496 "stdout"
+data 20512 "fruits.txt"
+func () -> (i64) {
+block 0 () {
+  vfnp = i64.const 20480
+  vfnl = i64.const 2
+  vfs = self.resolve vfnp vfnl
+  vonp = i64.const 20496
+  vonl = i64.const 6
+  vout = self.resolve vonp vonl
+  vpp = i64.const 20512
+  vpl = i64.const 10
+  vfl = i64.const 1
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
+  vbuf = i64.const 24576
+  vcap = i64.const 256
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vw = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
+  return vw
+  }
+}
+export 0 func "_start" 0
+"#;
+    let upper = include_bytes!("fixtures/upper.temen");
+    assert_eq!(temen_plan_add_module(cat_fs.as_ptr(), cat_fs.len()), 0);
+    assert_eq!(temen_plan_add_module(upper.as_ptr(), upper.len()), 1);
+
+    // Reject corrupt binary workspace image fail-closed.
+    let junk = b"not a temen-fs image";
+    assert_eq!(
+        temen_browser::plan::temen_plan_set_workspace(junk.as_ptr(), junk.len()),
+        -1
+    );
+
+    // Seed base binary image with one file; inline JSON `"workspace"` overlays "fruits.txt".
+    let base_img = temen_fs::encode_image(&[("base.txt".to_string(), b"base\n".to_vec())], &[]);
+    assert_eq!(
+        temen_browser::plan::temen_plan_set_workspace(base_img.as_ptr(), base_img.len()),
+        0
+    );
+
+    let doc = r#"{
+      "version": 1,
+      "caps": ["fs", "stdout"],
+      "workspace": {
+        "dirs": ["tmp"],
+        "files": {
+          "fruits.txt": "apple\nbanana\ncherry\n"
+        }
+      },
+      "nodes": [
+        { "module": 0, "window_log2": 16, "grants": ["fs"] },
+        { "module": 1, "window_log2": 18, "argv": ["upper"], "grants": ["stdout"] }
+      ],
+      "pipes": [
+        { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
+      ]
+    }"#;
+    assert_eq!(temen_plan_validate(doc.as_ptr(), doc.len()), 0);
+    let _rv = temen_plan_run(doc.as_ptr(), doc.len(), std::ptr::null(), 0);
+    assert_eq!(temen_browser::temen_status(), temen_browser::STATUS_OK);
+    let out_len = temen_browser::temen_stdout_len();
+    let stdout = if out_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(temen_browser::temen_stdout_ptr(), out_len) }
+    };
+    assert_eq!(
+        stdout, b"APPLE\nBANANA\nCHERRY\n",
+        "workspace file read via `fs` streamed through Pipe into compiled-C upper.temen"
+    );
+    temen_plan_reset();
+}
+
+/// #1721 — exact regression pin for the playground's `Compiled C Workspace Pipeline` card:
+/// committed `hello_c.temen` piped into a node that reads `note.txt` from `"workspace"` (`fs`) and
+/// uppercases `hello_c.temen`'s stdout.
+#[test]
+fn json_plan_runs_committed_hello_c_piped_with_fs_workspace() {
+    let _g = PLAN_FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    temen_plan_reset();
+    let hello = include_bytes!("../web/assets/hello_c.temen");
+    let fs_upper = r#"memory 16
+data 20480 "fs"
+data 20496 "stdin"
+data 20512 "stdout"
+data 20528 "note.txt"
+func () -> (i64) {
+block 0 () {
+  vfnp = i64.const 20480
+  vfnl = i64.const 2
+  vfs = self.resolve vfnp vfnl
+  vinp = i64.const 20496
+  vinl = i64.const 5
+  vin = self.resolve vinp vinl
+  vonp = i64.const 20512
+  vonl = i64.const 6
+  vout = self.resolve vonp vonl
+  vpp = i64.const 20528
+  vpl = i64.const 8
+  vfl = i64.const 1
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpp, vpl, vfl)
+  vbuf = i64.const 24576
+  vcap = i64.const 128
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vw0 = call.cap 0 1 (i64, i64) -> (i64) vout (vbuf, vn)
+  br 1(vin, vout, vw0)
+  }
+block 1 (hi: i32, ho: i32, tot: i64) {
+  vbuf1 = i64.const 24576
+  vone = i64.const 1
+  vn1 = call.cap 0 0 (i64, i64) -> (i64) hi (vbuf1, vone)
+  vz = i64.const 0
+  vdone = i64.le_s vn1 vz
+  br_if vdone 2(tot) 3(hi, ho, tot)
+  }
+block 2 (t: i64) {
+  return t
+  }
+block 3 (hi3: i32, ho3: i32, tot3: i64) {
+  vbuf3 = i64.const 24576
+  vb = i32.load8_u vbuf3
+  va = i32.const 97
+  vz3 = i32.const 122
+  vge = i32.ge_u vb va
+  vle = i32.le_u vb vz3
+  vis = i32.and vge vle
+  br_if vis 4(hi3, ho3, tot3, vb) 5(hi3, ho3, tot3)
+  }
+block 4 (hi4: i32, ho4: i32, tot4: i64, c: i32) {
+  vd = i32.const 32
+  vu = i32.sub c vd
+  vbuf4 = i64.const 24576
+  i32.store8 vbuf4 vu
+  br 5(hi4, ho4, tot4)
+  }
+block 5 (hi5: i32, ho5: i32, tot5: i64) {
+  vbuf5 = i64.const 24576
+  vone5 = i64.const 1
+  vw5 = call.cap 0 1 (i64, i64) -> (i64) ho5 (vbuf5, vone5)
+  vt = i64.add tot5 vone5
+  br 1(hi5, ho5, vt)
+  }
+}
+export 0 func "_start" 0
+"#;
+    assert_eq!(temen_plan_add_module(hello.as_ptr(), hello.len()), 0);
+    assert_eq!(temen_plan_add_module(fs_upper.as_ptr(), fs_upper.len()), 1);
+
+    let doc = r#"{
+  "version": 1,
+  "caps": ["exit", "fs", "stdout"],
+  "workspace": {
+    "dirs": ["tmp"],
+    "files": {
+      "note.txt": "workspace: "
+    }
+  },
+  "nodes": [
+    { "module": 0, "window_log2": 17, "grants": ["exit"] },
+    { "module": 1, "window_log2": 16, "grants": ["fs", "stdout"] }
+  ],
+  "pipes": [
+    { "from": 0, "from_name": "stdout", "to": 1, "to_name": "stdin" }
+  ]
+}"#;
+    assert_eq!(temen_plan_validate(doc.as_ptr(), doc.len()), 0);
+    let _rv = temen_plan_run(doc.as_ptr(), doc.len(), std::ptr::null(), 0);
+    assert_eq!(temen_browser::temen_status(), temen_browser::STATUS_OK);
+    let out_len = temen_browser::temen_stdout_len();
+    let stdout = if out_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(temen_browser::temen_stdout_ptr(), out_len) }
+    };
+    assert_eq!(stdout, b"workspace: HELLO, SANDBOX!\n");
     temen_plan_reset();
 }

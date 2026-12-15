@@ -1,15 +1,16 @@
-// The playground's **reactor** (#1414 S4-4): an interactive guest opened once, then driven one `tick`
-// per frame. A frame is a pump run over the reactor's live window, pumped by the driver every emitted
-// run uses (`driveCoopTierupRun`), and the tier is a parameter of the frame: interpreted, or with
-// `tick` offered whole to the emitted tier, where it runs as a leaf when the engine can emit it. So both
-// tiers run the one guest, and a moment or a save-state taken on either serves both.
+// The playground's interactive **OnrampSession** (#1414 S4-4, #3391): a persistent domain opened
+// once, then driven one `tick` per frame. A frame is a pump run over the session's live window,
+// pumped by the driver every emitted run uses (`driveCoopTierupRun`), and the tier is a parameter of
+// the frame: interpreted, or with `tick` offered whole to the emitted tier, where it runs as a leaf
+// when the engine can emit it. So both tiers run the one guest, and a checkpoint or a save-state
+// taken on either serves both.
 import { driveCoopTierupRun, endSession } from './coop-driver.js';
 
-// Open a reactor over the module `bytes`, serving `file` ({ name, data }) through the `fs` capability
-// when given, and rebuilt from the save-state `artifact` rather than from `_start` when given. `ex` and
-// `memory` are the engine's exports and its linear memory. `null` when the engine refuses, with why in
-// `temen_status`.
-export function openReactor(ex, memory, bytes, file = null, artifact = null) {
+// Open a persistent interactive session over the module `bytes`, serving `file` ({ name, data })
+// through the `fs` capability when given, and rebuilt from the save-state `artifact` rather than
+// from `_start` when given. `ex` and `memory` are the engine's exports and its linear memory. `null`
+// when the engine refuses, with why in `temen_status`.
+export function openSession(ex, memory, bytes, file = null, artifact = null) {
   const put = (b) => {
     const p = Number(ex.temen_alloc(b.length));
     new Uint8Array(memory.buffer).set(b, p);

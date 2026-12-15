@@ -12,11 +12,11 @@ try {
   await page.waitForFunction(() => document.getElementById('state').dataset.state === 'ready', { timeout: 30_000 });
   const res = await page.evaluate(async () => {
     const { loadEngine } = await import('/web/par.js');
-    const { openReactor } = await import('/web/reactor.js');
+    const { openSession } = await import('/web/session.js');
     const eng = await loadEngine();
     const doom = new Uint8Array(await (await fetch('/web/assets/doom.temen')).arrayBuffer());
     const wad = new Uint8Array(await (await fetch('/web/assets/doom1.wad')).arrayBuffer());
-    const reactor = openReactor(eng.ex, eng.memory, doom, { name: 'doom1.wad', data: wad });
+    const reactor = openSession(eng.ex, eng.memory, doom, { name: 'doom1.wad', data: wad });
     // Warm up past the cold regime: V8 must baseline- then optimizing-compile the ~1000-function
     // emitted module, and Doom must run its title screen into the attract-mode demo (the heavy 3D
     // render path). 20 frames is too few — the first Chromium launch can still be in liftoff, which

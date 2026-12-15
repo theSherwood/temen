@@ -18,13 +18,13 @@ use std::sync::Arc;
 use temen_ir::{cap_id, Module};
 use temen_kernel::{ContextExit, Limits, Trap};
 use temen_runtime::{
-    compile_bytecode, CapHandler, CoopPump, Engine, GrantKind, InitialGrant, RunConfig, RunMode,
-    StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+    compile_bytecode, CapHandler, CapRouter, CoopPump, Engine, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 
 use crate::{
-    host_slice, set_last_exit_code, set_last_status, stash_err, stash_out, STATUS_DECODE_ERR,
-    STATUS_EXIT, STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
+    host_slice, set_last_exit_code, set_last_status, stash_err, stash_out, ONRAMP_CAP_FS,
+    ONRAMP_CAP_VM_FS, STATUS_DECODE_ERR, STATUS_EXIT, STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
 };
 
 /// The single canonical JSON plan schema version (`INVARIANTS.md` #13: one live form).
@@ -155,12 +155,21 @@ impl Default for Node {
     }
 }
 
+/// Inline initial files and directories mounted into the plan's shared `temen-fs` workspace
+/// (`#1721`), granted to any node that requests `"fs"` or `"vm_fs"`.
+#[derive(Clone, Debug, Default)]
+pub struct PlanWorkspace {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub dirs: Vec<String>,
+}
+
 /// A decoded JSON plan document pairing a [`Plan`] with each node's index into the caller's staged
-/// module table.
+/// module table and an optional initial [`PlanWorkspace`].
 #[derive(Clone, Debug)]
 pub struct PlanDoc {
     pub plan: Plan,
     pub node_modules: Vec<usize>,
+    pub workspace: PlanWorkspace,
 }
 
 impl PlanDoc {
@@ -208,9 +217,9 @@ impl PlanDoc {
                 Some(v) => v
                     .as_i64()
                     .and_then(|n| u8::try_from(n).ok())
-                    .filter(|&n| (12..=30).contains(&n))
+                    .filter(|&n| n == 0 || (12..=30).contains(&n))
                     .ok_or_else(|| format!("node {idx} has invalid \"window_log2\""))?,
-                None => 16,
+                None => 0,
             };
             let argv = parse_str_list(item.get("argv"), "argv", idx)?;
             let env = parse_str_list(item.get("env"), "env", idx)?
@@ -334,6 +343,42 @@ impl PlanDoc {
             }
         }
 
+        let mut workspace = PlanWorkspace::default();
+        if let Some(ws) = root.get("workspace") {
+            if !matches!(ws, temen_dap::Json::Null) {
+                let temen_dap::Json::Obj(_) = ws else {
+                    return Err("\"workspace\" must be an object".to_string());
+                };
+                if let Some(files_val) = ws.get("files") {
+                    let temen_dap::Json::Obj(entries) = files_val else {
+                        return Err(
+                            "\"workspace.files\" must be an object mapping path to string"
+                                .to_string(),
+                        );
+                    };
+                    for (path, val) in entries {
+                        let content = val.as_str().ok_or_else(|| {
+                            format!("workspace file {path:?} content must be a string")
+                        })?;
+                        workspace
+                            .files
+                            .push((path.clone(), content.as_bytes().to_vec()));
+                    }
+                }
+                if let Some(dirs_val) = ws.get("dirs") {
+                    let arr = dirs_val.as_array().ok_or_else(|| {
+                        "\"workspace.dirs\" must be an array of strings".to_string()
+                    })?;
+                    for item in arr {
+                        let d = item.as_str().ok_or_else(|| {
+                            "every entry in \"workspace.dirs\" must be a string".to_string()
+                        })?;
+                        workspace.dirs.push(d.to_string());
+                    }
+                }
+            }
+        }
+
         Ok(PlanDoc {
             plan: Plan {
                 caps,
@@ -343,6 +388,7 @@ impl PlanDoc {
                 offers,
             },
             node_modules,
+            workspace,
         })
     }
 }
@@ -899,6 +945,9 @@ pub fn run(
 
 /// Staged verified modules indexed by `node.module` in JSON plans. Single-threaded wasm global.
 static mut PLAN_MODULES: Vec<Engine> = Vec::new();
+/// Optional staged binary `temen-fs` workspace image (`temen_fs::encode_image`) mounted into plans
+/// that request `"fs"` or `"vm_fs"` (`#1721`). Cleared by [`temen_plan_reset`].
+static mut PLAN_WORKSPACE: Option<Vec<u8>> = None;
 
 fn decode_plan_module(bytes: &[u8]) -> Result<Engine, String> {
     let m = if let Ok(m) = temen_encode::decode_module(bytes) {
@@ -913,11 +962,38 @@ fn decode_plan_module(bytes: &[u8]) -> Result<Engine, String> {
     compile_bytecode(&m).map_err(|e| format!("compile module: {e:?}"))
 }
 
-/// Clear all staged modules for declarative plan execution (`temen_plan_*`).
+/// Clear all staged modules and workspace state for declarative plan execution (`temen_plan_*`).
 #[no_mangle]
 pub extern "C" fn temen_plan_reset() {
     // SAFETY: single-threaded browser wasm.
-    unsafe { (*core::ptr::addr_of_mut!(PLAN_MODULES)).clear() };
+    unsafe {
+        (*core::ptr::addr_of_mut!(PLAN_MODULES)).clear();
+        *core::ptr::addr_of_mut!(PLAN_WORKSPACE) = None;
+    }
+}
+
+/// Stage a binary `temen-fs` workspace image (`temen_fs::encode_image`) for [`temen_plan_run`]
+/// (`#1721`). Inline `"workspace"` entries in the JSON plan overlay on top of this image. Returns
+/// `0` on success, or `-1` if the image fails to decode (reason stashed in `temen_stderr_*`).
+#[no_mangle]
+pub extern "C" fn temen_plan_set_workspace(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        // SAFETY: single-threaded browser wasm.
+        unsafe { *core::ptr::addr_of_mut!(PLAN_WORKSPACE) = None };
+        set_last_status(STATUS_OK);
+        return 0;
+    }
+    // SAFETY: host guarantees `[ptr, len)` is a live allocation it just filled.
+    let bytes = unsafe { host_slice(ptr, len) };
+    if let Err(e) = temen_fs::decode_image(bytes) {
+        stash_err(format!("invalid workspace image: {e:?}").into_bytes());
+        set_last_status(STATUS_DECODE_ERR);
+        return -1;
+    }
+    // SAFETY: single-threaded browser wasm.
+    unsafe { *core::ptr::addr_of_mut!(PLAN_WORKSPACE) = Some(bytes.to_vec()) };
+    set_last_status(STATUS_OK);
+    0
 }
 
 /// Stage a binary `.temen` or UTF-8 Temen IR text module for [`temen_plan_run`]. Returns its
@@ -1001,10 +1077,10 @@ pub extern "C" fn temen_plan_validate(json_ptr: *const u8, json_len: usize) -> i
 }
 
 /// Run a canonical `version: 1` JSON plan over modules staged with [`temen_plan_add_module`],
-/// granting the requested root capabilities from `StdPowerbox` (`stdout`, `stdin`, `stderr`,
-/// `exit`, `memory`, `addrspace`). Stashes captured stdout/stderr into `temen_stdout_*` /
-/// `temen_stderr_*`, records [`temen_status`] / [`temen_exit_code`], and returns the last
-/// non-service node's `i64` result (or `0` on failure).
+/// granting the requested root capabilities from `StdPowerbox` + optional shared `temen-fs`
+/// workspace (`stdout`, `stdin`, `stderr`, `exit`, `memory`, `addrspace`, `fs`, `vm_fs`). Stashes
+/// captured stdout/stderr into `temen_stdout_*` / `temen_stderr_*`, records [`temen_status`] /
+/// [`temen_exit_code`], and returns the last non-service node's `i64` result (or `0` on failure).
 #[no_mangle]
 pub extern "C" fn temen_plan_run(
     json_ptr: *const u8,
@@ -1061,6 +1137,57 @@ pub extern "C" fn temen_plan_run(
     }
 
     let pb = StdPowerbox::new(stdin);
+    let needs_fs = doc.plan.caps.iter().any(|c| c == "fs" || c == "vm_fs");
+    let caps_handler: Arc<dyn CapHandler> = if needs_fs {
+        // SAFETY: single-threaded browser wasm.
+        let staged_ws = unsafe { &*core::ptr::addr_of!(PLAN_WORKSPACE) };
+        let (mut files, mut dirs) = if let Some(img) = staged_ws.as_deref() {
+            match temen_fs::decode_image(img) {
+                Ok(v) => v,
+                Err(e) => {
+                    stash_out(Vec::new());
+                    stash_err(format!("workspace decode: {e:?}").into_bytes());
+                    set_last_status(STATUS_DECODE_ERR);
+                    return 0;
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for d in &doc.workspace.dirs {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        for (path, bytes) in &doc.workspace.files {
+            if let Some((_, existing)) = files.iter_mut().find(|(p, _)| p == path) {
+                *existing = bytes.clone();
+            } else {
+                files.push((path.clone(), bytes.clone()));
+            }
+        }
+        let fs_handle = temen_fs::MemFsHandle::seeded(&files, &dirs);
+        let mut router = CapRouter::new();
+        router.with_fallback(Arc::clone(&pb) as Arc<dyn CapHandler>);
+        if doc.plan.caps.iter().any(|c| c == "fs") {
+            router.route_handle(
+                cap_id::GUEST_IMPL_BASE,
+                ONRAMP_CAP_FS,
+                fs_handle.cap_handler(),
+            );
+        }
+        if doc.plan.caps.iter().any(|c| c == "vm_fs") {
+            router.route_handle(
+                cap_id::GUEST_IMPL_BASE,
+                ONRAMP_CAP_VM_FS,
+                temen_fs::vm_fs_cap_handler(&fs_handle),
+            );
+        }
+        Arc::new(router)
+    } else {
+        Arc::clone(&pb) as Arc<dyn CapHandler>
+    };
+
     let mut initial_grants = Vec::with_capacity(doc.plan.caps.len());
     let mut cap_handles = Vec::with_capacity(doc.plan.caps.len());
     for name in &doc.plan.caps {
@@ -1085,6 +1212,14 @@ pub extern "C" fn temen_plan_run(
                 base: 0,
                 size: u64::MAX,
             },
+            "fs" => GrantKind::Host {
+                type_id: cap_id::GUEST_IMPL_BASE,
+                inner_handle: ONRAMP_CAP_FS,
+            },
+            "vm_fs" => GrantKind::Host {
+                type_id: cap_id::GUEST_IMPL_BASE,
+                inner_handle: ONRAMP_CAP_VM_FS,
+            },
             other => {
                 stash_out(Vec::new());
                 stash_err(format!("unknown root capability {other:?}").into_bytes());
@@ -1101,7 +1236,7 @@ pub extern "C" fn temen_plan_run(
     }
 
     let mut cfg = RunConfig {
-        caps: Arc::clone(&pb) as Arc<dyn CapHandler>,
+        caps: caps_handler,
         initial_grants,
         mode: RunMode::Cooperative,
         ..RunConfig::default()

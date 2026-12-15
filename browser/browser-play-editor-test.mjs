@@ -190,6 +190,18 @@ try {
     ? ok('declarative Plan card: unsupported plan version fails closed')
     : fail(`declarative Plan bad version: ${JSON.stringify(planRefused)}`);
 
+  // #1721 — committed compiled-C asset + shared temen-fs workspace Plan card: hello_c.temen
+  // pipes into Node 1, which reads "note.txt" via `fs` and uppercases hello_c's stdout.
+  const wsPlanCard = 'Compiled C Workspace Pipeline (Plan v1 — hello_c.temen | fs + upper)';
+  await runCard(page, wsPlanCard);
+  const wpl = await page.evaluate((sel) => ({
+    state: document.querySelector(`${sel} .state`).dataset.state,
+    stdout: document.querySelector(`${sel} .stdout`).textContent,
+  }), card(wsPlanCard));
+  wpl.state === 'done' && wpl.stdout === 'workspace: HELLO, SANDBOX!\n'
+    ? ok('compiled-C workspace Plan card: hello_c.temen | fs + upper ran end-to-end')
+    : fail(`compiled-C workspace Plan run: ${JSON.stringify(wpl)}`);
+
   // The Lua card mounted a Lua-mode editor with the Lua source…
   const lua = await page.evaluate((sel) => {
     const cm = document.querySelector(`${sel} .CodeMirror`)?.CodeMirror;

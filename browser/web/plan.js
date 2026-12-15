@@ -34,9 +34,16 @@ export function validatePlan(eng, doc) {
   return { ok: false, rootIr: '', error: readBuf(eng, eng.ex.temen_stderr_ptr, eng.ex.temen_stderr_len) };
 }
 
-export function runPlan(eng, modules, doc, stdinBytes = null) {
+export function runPlan(eng, modules, doc, stdinBytes = null, workspaceImage = null) {
   eng.ex.temen_plan_reset();
   try {
+    if (workspaceImage && workspaceImage.length) {
+      const wsRc = withBytes(eng, workspaceImage, (p, n) => eng.ex.temen_plan_set_workspace(p, n));
+      if (wsRc !== 0) {
+        const err = readBuf(eng, eng.ex.temen_stderr_ptr, eng.ex.temen_stderr_len);
+        return { value: 0, status: eng.ex.temen_status(), exitCode: 0, stdout: '', stderr: `workspace: ${err}` };
+      }
+    }
     for (let i = 0; i < modules.length; i++) {
       const idx = withBytes(eng, modules[i], (p, n) => eng.ex.temen_plan_add_module(p, n));
       if (idx < 0) {
