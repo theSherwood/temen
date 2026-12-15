@@ -486,13 +486,15 @@ impl BytecodeMem {
                     .into_boxed_slice()
             })
         };
-        let cover = self
-            .region
-            .len()
+        let active_bytes = self
+            .mapped()
+            .min(self.region.len())
             .min((table.len() as u64).saturating_mul(page));
+        let active_pages = (active_bytes / page) as usize;
+        let cover = (active_pages as u64).saturating_mul(page);
         // `AtomicU8` is guaranteed to have the same layout as `u8`, and casting `*const AtomicU8`
         // to `*const u8` requires no `unsafe`.
-        (table.as_ptr().cast::<u8>(), table.len(), cover)
+        (table.as_ptr().cast::<u8>(), active_pages, cover)
     }
 
     /// Page-map snapshot `(page_size, declared_mapped, reserved, entries)` matching
@@ -1290,8 +1292,8 @@ mod tests {
 
         let (ptr0, len0, cover0) = bm.live_pagestate();
         assert!(!ptr0.is_null());
-        assert_eq!(len0, ((1u64 << 18) / page) as usize);
-        assert!(cover0 >= 1u64 << 17);
+        assert_eq!(len0, ((1u64 << 17) / page) as usize);
+        assert_eq!(cover0, 1u64 << 17);
         let slice = bm.live_pagestate.get().expect("initialized");
         // Guard pages are 0, mapped anonymous pages above guard are 1 (Rw).
         if bm.null_guard() > 0 {
@@ -1315,5 +1317,13 @@ mod tests {
             .expect("remap Rw");
         assert_eq!(bm.live_pagestate().0, ptr0);
         assert_eq!(slice[pg].load(Ordering::Acquire), 1);
+
+        // Mapping a page above the initial mapped prefix grows (len, cover) while keeping ptr0 pinned.
+        bm.map_anon(1u64 << 17, page, PageProt::Rw)
+            .expect("map above initial");
+        let (ptr1, len1, cover1) = bm.live_pagestate();
+        assert_eq!(ptr1, ptr0);
+        assert!(len1 > len0);
+        assert!(cover1 > cover0);
     }
 }
