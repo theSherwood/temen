@@ -353,6 +353,7 @@ pub extern "C" fn temen_run_shared(
         ..run_config(DEFAULT_FUEL)
     };
     let out = temen_runtime::run(eng, 0, args, cfg);
+    crate::par_driver::stash_run_report(out.domain_tree.as_deref());
     match out.exit {
         temen_kernel::ContextExit::Returned(vals) => {
             match (
@@ -476,6 +477,7 @@ impl PbOutcome {
         stderr: Vec<u8>,
         exit_code: Option<i32>,
     ) -> PbOutcome {
+        crate::par_driver::stash_run_report(out.domain_tree.as_deref());
         let mut res = PbOutcome {
             stdout,
             stderr,
@@ -8604,6 +8606,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                     result_types: Vec::new(),
                     jit_tables: Box::new([]),
                     powerbox: Box::new(temen_runtime::PowerboxSummary::default()),
+                    domain_tree: None,
                 },
                 COOP_RUN_TRAP,
             )

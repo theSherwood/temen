@@ -1445,6 +1445,8 @@ pub const DEFAULT_MEM_GRANT: u64 = 512 << 20;
 static MEM_GRANT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_MEM_GRANT);
 static WORKER_WALL_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OBSERVE_DOMAINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_RUN_REPORT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
 /// Set the `mem` grant of the runs opened after this (#1414 D5): `bytes`, or with 0 the default
 /// ([`DEFAULT_MEM_GRANT`]). It bounds what a run's guest maps, its windows and its children's
@@ -1463,6 +1465,51 @@ pub extern "C" fn temen_set_mem_grant(bytes: u64) {
 #[no_mangle]
 pub extern "C" fn temen_set_worker_wall_clock(enabled: i32) {
     WORKER_WALL_CLOCK.store(enabled != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Enable or disable the opt-in runtime domain-tree observer (`RunConfig::observe_domains`, `#3407`).
+///
+/// Off by default so hot-path benchmarks pay zero observer overhead. When enabled, subsequent runs
+/// stash their canonical `version: 1` `DomainTreeReport` JSON readable via
+/// [`temen_run_report_ptr`] / [`temen_run_report_len`].
+#[no_mangle]
+pub extern "C" fn temen_set_observe_domains(enabled: i32) {
+    OBSERVE_DOMAINS.store(enabled != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pointer to the UTF-8 JSON bytes of the most recent observed run's `DomainTreeReport` (`#3407`),
+/// or null when empty / observation was disabled.
+#[no_mangle]
+pub extern "C" fn temen_run_report_ptr() -> *const u8 {
+    let g = LAST_RUN_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_empty() {
+        std::ptr::null()
+    } else {
+        g.as_ptr()
+    }
+}
+
+/// Byte length of the UTF-8 JSON buffer returned by [`temen_run_report_ptr`].
+#[no_mangle]
+pub extern "C" fn temen_run_report_len() -> usize {
+    LAST_RUN_REPORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Stash (or clear) the last run's serialized `DomainTreeReport` JSON (`#3407`).
+pub(crate) fn stash_run_report(report: Option<&temen_runtime::DomainTreeReport>) {
+    let mut g = LAST_RUN_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    match report {
+        Some(r) => *g = r.to_json_string().into_bytes(),
+        None => g.clear(),
+    }
+}
+
+/// Whether `temen_set_observe_domains(1)` is currently enabled.
+pub(crate) fn observe_domains_enabled() -> bool {
+    OBSERVE_DOMAINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The `mem` grant of a run opened now ([`temen_set_mem_grant`]).
@@ -1496,6 +1543,7 @@ pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
         child_window_contexts: DETACHED_CONTEXTS,
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         wall_clock: worker_wall_clock(),
+        observe_domains: observe_domains_enabled(),
         ..temen_runtime::RunConfig::default()
     }
 }

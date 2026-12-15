@@ -758,6 +758,8 @@ pub struct Runtime {
     virtual_clock: std::sync::OnceLock<Arc<VirtualClock>>,
     /// Optional monotonic wall-clock hook (`() -> u64` ns) for blocking Worker timed waits (#2576).
     wall_clock: std::sync::OnceLock<fn() -> u64>,
+    /// Opt-in domain-tree and telemetry observer (`#3407`, `RunConfig::observe_domains`).
+    observer: std::sync::OnceLock<Arc<crate::observe::DomainObserver>>,
     #[cfg(target_family = "wasm")]
     pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
@@ -1051,10 +1053,28 @@ impl Runtime {
             freeze_drain_timeout_ms: AtomicU64::new(500),
             virtual_clock: std::sync::OnceLock::new(),
             wall_clock: std::sync::OnceLock::new(),
+            observer: std::sync::OnceLock::new(),
             #[cfg(target_family = "wasm")]
             wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn enable_observer(&self) {
+        let _ = self
+            .observer
+            .get_or_init(crate::observe::DomainObserver::new);
+    }
+
+    #[inline]
+    pub(crate) fn observer(&self) -> Option<&Arc<crate::observe::DomainObserver>> {
+        self.observer.get()
+    }
+
+    /// Snapshot the opt-in [`crate::observe::DomainTreeReport`] for this runtime, if enabled via
+    /// [`crate::RunConfig::observe_domains`] (`#3407`).
+    pub fn domain_tree_report(&self) -> Option<crate::observe::DomainTreeReport> {
+        self.observer.get().map(|obs| obs.snapshot(&self.budgets))
     }
 
     pub(crate) fn set_virtual_clock(&self, vc: Arc<VirtualClock>) {
@@ -3002,7 +3022,17 @@ fn materialize_grant_kind(
                     let r_wid = runtime.alloc_waitable();
                     let w_wid = runtime.alloc_waitable();
                     let cap_bytes = if *cap == 0 { DEFAULT_PIPE_CAP } else { *cap };
-                    PipeState::new(pipe_id, cap_bytes, r_wid, w_wid, Arc::clone(&runtime.waits))
+                    let pipe = PipeState::new(
+                        pipe_id,
+                        cap_bytes,
+                        r_wid,
+                        w_wid,
+                        Arc::clone(&runtime.waits),
+                    );
+                    if let Some(obs) = runtime.observer() {
+                        obs.register_pipe(&pipe);
+                    }
+                    pipe
                 })
                 .clone();
             Ok(CapEntry {
@@ -3508,6 +3538,9 @@ pub(crate) fn dispatch_cap_call(
     parallel: bool,
     mem: Option<&dyn GuestMem>,
 ) -> DispatchOutcome {
+    if let Some(ref stats) = world.observe_stats {
+        stats.add_cap_call();
+    }
     if !world.has_external_powerbox && usize::from(nresults) <= out.len() {
         let pb_id = world.powerbox.id();
         let cur_epoch = world.powerbox.epoch();
@@ -4560,6 +4593,9 @@ fn dispatch_self(
                 w_wid,
                 Arc::clone(&world.waits),
             );
+            if let Some(obs) = world.runtime.observer() {
+                obs.register_pipe(&pipe);
+            }
             let (r_h, w_h) = {
                 let mut pb = world.powerbox.lock_mut();
                 let Ok(r_h) = pb.insert(
@@ -7810,6 +7846,13 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         );
     }
     child_world.set_join_waitable(join_waitable);
+    if let Some(obs) = world.runtime.observer() {
+        obs.register_domain(
+            &child_world,
+            Some(world.domain.id.0),
+            (!args_payload.is_empty()).then_some(args_payload.as_slice()),
+        );
+    }
 
     // 7. Register child handle in parent's unified child/thread table (#2043) before launching.
     let child_handle = match world.alloc_child_handle(Arc::clone(&child_world), join_waitable) {
@@ -8003,19 +8046,28 @@ fn invoke_offer_entry(
             SlowDispatchOutcome::Result(CapResult::Kernel(outcome))
         }
 
-        CapKind::LiveOffer(live) => invoke_live_offer(
-            caller_world,
-            carrier_id,
-            ctx,
-            kind,
-            live,
-            mapped_op,
-            args,
-            nresults,
-            fuel,
-            tls,
-            parallel,
-        ),
+        CapKind::LiveOffer(live) => {
+            if let Some(obs) = caller_world.runtime.observer() {
+                obs.record_offer_call(
+                    live.target.domain.id.0,
+                    live.export_idx,
+                    caller_world.domain.id.0,
+                );
+            }
+            invoke_live_offer(
+                caller_world,
+                carrier_id,
+                ctx,
+                kind,
+                live,
+                mapped_op,
+                args,
+                nresults,
+                fuel,
+                tls,
+                parallel,
+            )
+        }
 
         CapKind::RevokedOffer(ops) => {
             let Some((_, ft)) = ops.get(mapped_op as usize) else {

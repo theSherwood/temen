@@ -1255,6 +1255,7 @@ pub extern "C" fn temen_plan_run(
         .plan
         .root_grants_and_args(&mut cfg, &node_engs, &cap_handles);
     let out = temen_runtime::run(root_eng, 0, &args, cfg);
+    crate::par_driver::stash_run_report(out.domain_tree.as_deref());
     stash_out(pb.take_stdout());
     stash_err(pb.take_stderr());
     set_last_exit_code(pb.exit_code().unwrap_or(0));

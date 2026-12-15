@@ -388,6 +388,11 @@ struct PipeInner {
     cap: usize,
     readers: u32,
     writers: u32,
+    /// Opt-in byte tap ceiling (`0` = disabled, zero allocation; `#3407`).
+    tap_limit: usize,
+    bytes_written: u64,
+    tap: Vec<u8>,
+    tap_truncated: bool,
 }
 
 /// Bounded in-memory byte FIFO backing `CAP_SELF` op 16 (`pipe(fds_ptr)`).
@@ -421,6 +426,10 @@ impl PipeState {
                 cap: cap.max(1),
                 readers: 0,
                 writers: 0,
+                tap_limit: 0,
+                bytes_written: 0,
+                tap: Vec::new(),
+                tap_truncated: false,
             }),
         })
     }
@@ -445,8 +454,24 @@ impl PipeState {
                 cap: cap.max(1),
                 readers: 0,
                 writers: 0,
+                tap_limit: 0,
+                bytes_written: 0,
+                tap: Vec::new(),
+                tap_truncated: false,
             }),
         })
+    }
+
+    /// Enable bounded opt-in byte tapping on this pipe for `DomainTreeReport` (`#3407`).
+    pub fn enable_tap(&self, limit: usize) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.tap_limit = limit;
+    }
+
+    /// Return `(total_bytes_written, preview_bytes, truncated)` for `DomainTreeReport` (`#3407`).
+    pub fn tap_snapshot(&self) -> (u64, Vec<u8>, bool) {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (st.bytes_written, st.tap.clone(), st.tap_truncated)
     }
 
     fn dup_end(&self, is_write: bool) {
@@ -519,6 +544,17 @@ impl PipeState {
         }
         let n = src.len().min(room);
         st.buf.extend(&src[..n]);
+        st.bytes_written = st.bytes_written.saturating_add(n as u64);
+        if st.tap_limit > 0 {
+            let avail = st.tap_limit.saturating_sub(st.tap.len());
+            let take = n.min(avail);
+            if take > 0 {
+                st.tap.extend_from_slice(&src[..take]);
+            }
+            if take < n {
+                st.tap_truncated = true;
+            }
+        }
         Ok(n)
     }
 

@@ -784,6 +784,11 @@ impl RuntimeDebugSession {
         &self.root_world
     }
 
+    /// Point-in-time domain-tree and telemetry report when `RunConfig::observe_domains` is enabled (`#3407`).
+    pub fn domain_tree_report(&self) -> Option<crate::DomainTreeReport> {
+        self.root_world.runtime.domain_tree_report()
+    }
+
     /// Runtime [`temen_kernel::WaitIndex`] for waking parked external capabilities
     /// (`StdPowerbox::provide_stdin`, `DeclaredCapHub::provide_cap`).
     pub fn wait_index(&self) -> &Arc<temen_kernel::WaitIndex> {

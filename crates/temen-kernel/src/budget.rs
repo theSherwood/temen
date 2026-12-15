@@ -324,6 +324,20 @@ impl BudgetTree {
         self.remaining_inner(id, false)
     }
 
+    /// Return `(limits, used)` for a single budget node (for opt-in telemetry / domain inspection,
+    /// `#3407`).
+    pub fn node_snapshot(&self, id: BudgetId) -> Option<(Limits, Limits)> {
+        let nodes = lock_unpoisoned(&self.nodes);
+        let n = nodes.get(id.0 as usize)?;
+        let used = Limits {
+            mem: n.used_mem,
+            fuel: n.used_fuel,
+            tasks: n.used_tasks,
+            lanes: n.used_lanes,
+        };
+        Some((n.limits, used))
+    }
+
     fn remaining_inner(&self, id: BudgetId, include_root_fuel: bool) -> Option<Limits> {
         let nodes = lock_unpoisoned(&self.nodes);
         let mut cur = Some(id);

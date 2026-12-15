@@ -21,6 +21,7 @@ pub mod durable;
 pub mod jit;
 pub mod ladder;
 pub mod mem;
+pub mod observe;
 pub mod page_image;
 pub mod parallel;
 pub mod pic_link;
@@ -56,6 +57,10 @@ pub use jit::{
 };
 pub use ladder::{CheckpointLadder, LadderRung};
 pub use mem::BytecodeMem;
+pub use observe::{
+    BudgetNodeReport, DomainReport, DomainStateReport, DomainTreeReport, ExportedOfferReport,
+    GrantReport, OfferEdgeReport, PipeEdgeReport, RegionEdgeReport,
+};
 pub use page_image::{LiveBackedPage, PageEntry, PageImage};
 pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
@@ -594,6 +599,11 @@ pub struct RunConfig {
     /// blocking `Condvar::wait_timeout` (`memory.atomic.wait32`) is legal. Ignored when
     /// [`Self::virtual_clock`] is set or under non-blocking [`CoopPump`].
     pub wall_clock: Option<fn() -> u64>,
+    /// Opt-in domain-tree and telemetry observation (`#3407`). When `true`, records every domain
+    /// (root + §14 children), grants, offers, budgets, pipe-tap previews, and regular counters
+    /// into [`RunOutput::domain_tree`] and live `domain_tree_report()` queries. Defaults to
+    /// `false` (zero hot-path overhead).
+    pub observe_domains: bool,
     /// 4 OS-neutral lifecycle hooks (default: [`NoopLifecycleHooks`]).
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
@@ -742,6 +752,7 @@ impl Default for RunConfig {
             deadline: None,
             virtual_clock: None,
             wall_clock: None,
+            observe_domains: false,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),
