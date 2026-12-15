@@ -22,6 +22,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EmittedCode {
     funcs: Vec<EmittedFn>,
+    tramps: Vec<EmittedFn>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +67,55 @@ impl EmittedCode {
     pub(crate) fn func_lens(&self) -> impl Iterator<Item = usize> + '_ {
         self.funcs.iter().map(|f| f.bytes.len())
     }
+
+    pub(crate) fn tramp_lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tramps.iter().map(|f| f.bytes.len())
+    }
+
+    fn capture_fn(
+        module: &JITModule,
+        ids: &[FuncId],
+        align: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
+    ) -> Option<EmittedFn> {
+        let relocs: Option<Vec<EmittedReloc>> = relocs
+            .iter()
+            .map(|r| {
+                let target = match &r.name {
+                    ModuleRelocTarget::User {
+                        namespace: 0,
+                        index,
+                    } => {
+                        let decl = module
+                            .declarations()
+                            .get_function_decl(FuncId::from_u32(*index));
+                        if decl.linkage == Linkage::Import {
+                            Target::Import(decl.name.clone()?)
+                        } else if let Ok(pos) = ids.binary_search_by_key(index, |id| id.as_u32()) {
+                            Target::Func(pos as u32)
+                        } else {
+                            return None;
+                        }
+                    }
+                    ModuleRelocTarget::LibCall(lc) => Target::LibCall(lc.to_string()),
+                    _ => return None,
+                };
+                KINDS.contains(&r.kind).then_some(EmittedReloc {
+                    offset: r.offset,
+                    kind: r.kind,
+                    addend: r.addend,
+                    target,
+                })
+            })
+            .collect();
+        Some(EmittedFn {
+            align,
+            bytes: bytes.to_vec(),
+            relocs: relocs?,
+        })
+    }
+
     /// Keep the function `module` defined from `bytes` (aligned to `align`) and `relocs`, whose
     /// module declared its functions as `ids`. `false` when the code names something a later
     /// process could not bind by name: then the compile's code is not kept.
@@ -77,57 +127,47 @@ impl EmittedCode {
         bytes: &[u8],
         relocs: &[ModuleReloc],
     ) -> bool {
-        let relocs = relocs.iter().map(|r| {
-            let target = match &r.name {
-                ModuleRelocTarget::User {
-                    namespace: 0,
-                    index,
-                } => {
-                    let decl = module
-                        .declarations()
-                        .get_function_decl(FuncId::from_u32(*index));
-                    if decl.linkage == Linkage::Import {
-                        Target::Import(decl.name.clone()?)
-                    } else if let Ok(pos) = ids.binary_search_by_key(index, |id| id.as_u32()) {
-                        Target::Func(pos as u32)
-                    } else {
-                        return None;
-                    }
-                }
-                ModuleRelocTarget::LibCall(lc) => Target::LibCall(lc.to_string()),
-                _ => return None,
-            };
-            KINDS.contains(&r.kind).then_some(EmittedReloc {
-                offset: r.offset,
-                kind: r.kind,
-                addend: r.addend,
-                target,
-            })
-        });
-        match relocs.collect() {
-            Some(relocs) => {
-                self.funcs.push(EmittedFn {
-                    align,
-                    bytes: bytes.to_vec(),
-                    relocs,
-                });
+        match Self::capture_fn(module, ids, align, bytes, relocs) {
+            Some(f) => {
+                self.funcs.push(f);
                 true
             }
             None => false,
         }
     }
 
-    /// Whether this code can be defined in a module whose functions are `ids` and whose host
-    /// imports are resolved by `resolve_import`.
+    /// Keep a signature-deduplicated C-ABI entry trampoline (`Entry::Host`, `#3415`).
+    pub(crate) fn push_tramp(
+        &mut self,
+        module: &JITModule,
+        ids: &[FuncId],
+        align: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
+    ) -> bool {
+        match Self::capture_fn(module, ids, align, bytes, relocs) {
+            Some(f) => {
+                self.tramps.push(f);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether this code can be defined in a module whose functions are `ids`, signature trampolines
+    /// are `tramp_ids`, and whose host imports are resolved by `resolve_import`.
     pub(crate) fn fits_with(
         &self,
         ids: &[FuncId],
+        tramp_ids: &[FuncId],
         resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
     ) -> bool {
         self.funcs.len() == ids.len()
+            && self.tramps.len() == tramp_ids.len()
             && self
                 .funcs
                 .iter()
+                .chain(self.tramps.iter())
                 .flat_map(|f| &f.relocs)
                 .all(|r| match &r.target {
                     Target::Func(i) => (*i as usize) < ids.len(),
@@ -136,12 +176,14 @@ impl EmittedCode {
                 })
     }
 
-    /// Validate and define the module's functions from kept code, resolving host imports through
-    /// `resolve_import`.
+    /// Validate and define the module's guest functions and signature trampolines from kept code,
+    /// resolving host imports through `resolve_import`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn replay_with(
         &self,
         module: &mut JITModule,
         ids: &[FuncId],
+        tramp_ids: &[FuncId],
         resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
         guest: &crate::validate::Guest,
         callee: &(dyn Fn(u32) -> Option<crate::validate::Contract> + Sync),
@@ -149,10 +191,11 @@ impl EmittedCode {
     ) -> Result<Option<usize>, JitError> {
         let backend = |e: cranelift_module::ModuleError| JitError::Backend(e.to_string());
         let cc = module.isa().default_call_conv();
-        let n = self.funcs.len().min(ids.len());
+        let n_funcs = self.funcs.len().min(ids.len());
+        let n_tramps = self.tramps.len().min(tramp_ids.len());
         let mut import_ids: std::collections::HashMap<&str, FuncId> =
             std::collections::HashMap::new();
-        for f in &self.funcs[..n] {
+        for f in self.funcs[..n_funcs].iter().chain(&self.tramps[..n_tramps]) {
             for r in &f.relocs {
                 if let Target::Import(name) = &r.target {
                     if !import_ids.contains_key(name.as_str()) {
@@ -167,9 +210,7 @@ impl EmittedCode {
                 }
             }
         }
-        let check_one = |i: usize| -> Result<Option<crate::validate::CheckedCode<'_>>, JitError> {
-            let f = &self.funcs[i];
-            let id = ids[i];
+        let build_relocs = |f: &EmittedFn| -> Result<Vec<ModuleReloc>, JitError> {
             let mut relocs = Vec::with_capacity(f.relocs.len());
             for r in &f.relocs {
                 let name = match &r.target {
@@ -191,23 +232,41 @@ impl EmittedCode {
                     addend: r.addend,
                 });
             }
-            // #2536 — check the replayed bytes before defining any function. Kept code is an own
-            // (guest) function, so it enters in its module's context contract; a rejection is a
-            // cache miss (`Ok(None)`), leaving `module` untouched for a fresh compile.
-            let frame = crate::validate::Frame {
-                stack_args: callee(id.as_u32()).and_then(|c| c.pops),
-                sret_results: sret(i),
-            };
-            Ok(crate::validate::check_bytes(
-                f.align,
-                &f.bytes,
-                relocs,
-                crate::validate::Entry::Guest(guest),
-                callee,
-                cc,
-                frame,
-            )
-            .ok())
+            Ok(relocs)
+        };
+        let check_one = |i: usize| -> Result<Option<crate::validate::CheckedCode<'_>>, JitError> {
+            if i < n_funcs {
+                let f = &self.funcs[i];
+                let id = ids[i];
+                let relocs = build_relocs(f)?;
+                let frame = crate::validate::Frame {
+                    stack_args: callee(id.as_u32()).and_then(|c| c.pops),
+                    sret_results: sret(i),
+                };
+                Ok(crate::validate::check_bytes(
+                    f.align,
+                    &f.bytes,
+                    relocs,
+                    crate::validate::Entry::Guest(guest),
+                    callee,
+                    cc,
+                    frame,
+                )
+                .ok())
+            } else {
+                let f = &self.tramps[i - n_funcs];
+                let relocs = build_relocs(f)?;
+                Ok(crate::validate::check_bytes(
+                    f.align,
+                    &f.bytes,
+                    relocs,
+                    crate::validate::Entry::Host,
+                    callee,
+                    cc,
+                    crate::validate::Frame::UNKNOWN,
+                )
+                .ok())
+            }
         };
 
         enum ReplayErr {
@@ -215,7 +274,7 @@ impl EmittedCode {
             Rejected,
         }
         let checked = match crate::par_try_map(
-            n,
+            n_funcs + n_tramps,
             || (),
             |i, _| match check_one(i) {
                 Ok(Some(code)) => Ok(code),
@@ -230,19 +289,25 @@ impl EmittedCode {
 
         let mut bytes = 0;
         for (i, code) in checked.iter().enumerate() {
-            bytes += self.funcs[i].bytes.len();
-            crate::validate::define_checked(module, ids[i], code)?;
+            if i < n_funcs {
+                bytes += self.funcs[i].bytes.len();
+                crate::validate::define_checked(module, ids[i], code)?;
+            } else {
+                let ti = i - n_funcs;
+                bytes += self.tramps[ti].bytes.len();
+                crate::validate::define_checked(module, tramp_ids[ti], code)?;
+            }
         }
         Ok(Some(bytes))
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    fn encode_list(out: &mut Vec<u8>, list: &[EmittedFn]) {
         fn str(out: &mut Vec<u8>, s: &str) {
             out.extend((s.len() as u32).to_le_bytes());
             out.extend(s.as_bytes());
         }
-        out.extend((self.funcs.len() as u32).to_le_bytes());
-        for f in &self.funcs {
+        out.extend((list.len() as u32).to_le_bytes());
+        for f in list {
             out.extend(f.align.to_le_bytes());
             out.extend((f.bytes.len() as u32).to_le_bytes());
             out.extend(&f.bytes);
@@ -269,10 +334,8 @@ impl EmittedCode {
         }
     }
 
-    /// The code `bytes` encodes, all of it; `None` for anything else.
-    fn decode(bytes: &[u8]) -> Option<EmittedCode> {
-        let mut r = Reader(bytes);
-        let mut funcs = Vec::new();
+    fn decode_list(r: &mut Reader<'_>) -> Option<Vec<EmittedFn>> {
+        let mut list = Vec::new();
         for _ in 0..r.u32()? {
             let align = r.u64()?;
             let len = r.u32()? as usize;
@@ -295,13 +358,26 @@ impl EmittedCode {
                     target,
                 });
             }
-            funcs.push(EmittedFn {
+            list.push(EmittedFn {
                 align,
                 bytes: code,
                 relocs,
             });
         }
-        r.0.is_empty().then_some(EmittedCode { funcs })
+        Some(list)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        Self::encode_list(out, &self.funcs);
+        Self::encode_list(out, &self.tramps);
+    }
+
+    /// The code `bytes` encodes, all of it; `None` for anything else.
+    fn decode(bytes: &[u8]) -> Option<EmittedCode> {
+        let mut r = Reader(bytes);
+        let funcs = Self::decode_list(&mut r)?;
+        let tramps = Self::decode_list(&mut r)?;
+        r.0.is_empty().then_some(EmittedCode { funcs, tramps })
     }
 }
 
@@ -370,7 +446,7 @@ struct DirInner {
 
 /// The bytes a kept file starts with, its format's version after them.
 const MAGIC: &[u8; 8] = b"temenjit";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 impl CodeDir {
     /// The directory at `path`, made (only its owner can enter it) if it does not exist. Fails
@@ -561,6 +637,11 @@ mod tests {
                     relocs: vec![],
                 },
             ],
+            tramps: vec![EmittedFn {
+                align: 16,
+                bytes: vec![0x90, 0xc3],
+                relocs: vec![],
+            }],
         }
     }
 
@@ -584,25 +665,33 @@ mod tests {
     fn code_fits_only_a_link_that_binds_all_it_names() {
         let sig = cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::Fast);
         let ids: Vec<FuncId> = (0..2).map(FuncId::from_u32).collect();
+        let tramps: Vec<FuncId> = vec![FuncId::from_u32(10)];
         let bound = |name: &str| (name == "temen.cap_thunk").then(|| sig.clone());
         let unbound = |_: &str| None;
-        assert!(sample().fits_with(&ids, &bound));
+        assert!(sample().fits_with(&ids, &tramps, &bound));
         assert!(
-            !sample().fits_with(&ids, &unbound),
+            !sample().fits_with(&ids, &tramps, &unbound),
             "no `call.cap` thunk is bound"
         );
         assert!(
-            !sample().fits_with(&ids[..1], &bound),
+            !sample().fits_with(&ids[..1], &tramps, &bound),
             "code of more functions than the module's"
+        );
+        assert!(
+            !sample().fits_with(&ids, &[], &bound),
+            "code of more trampolines than the module's"
         );
         for name in ["temen.nothing", "temen.fast_cap.3.8.1.1"] {
             let mut code = sample();
             code.funcs[0].relocs[0].target = Target::Import(name.into());
-            assert!(!code.fits_with(&ids, &bound), "{name}, which nothing binds");
+            assert!(
+                !code.fits_with(&ids, &tramps, &bound),
+                "{name}, which nothing binds"
+            );
         }
         let mut code = sample();
         code.funcs[0].relocs[2].target = Target::LibCall("Nothing".into());
-        assert!(!code.fits_with(&ids, &bound), "no such libcall");
+        assert!(!code.fits_with(&ids, &tramps, &bound), "no such libcall");
     }
 
     #[cfg(unix)]

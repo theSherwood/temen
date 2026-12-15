@@ -2045,6 +2045,7 @@ impl CraneliftBridge {
                     reply_twin,
                 } => {
                     if kind == ContextKind::Root
+                        && self.compiled().freezable
                         && self.compiled().source_module.is_some()
                         && !temen_jit::kernel_engine::current_has_live_setjmp()
                     {
@@ -2092,8 +2093,10 @@ impl CraneliftBridge {
                 CapResult::CloneDomain(plan) => {
                     // Canonical un-instrumented Cranelift `fork()` via `TRAP_FREEZE` + `FrameSnap`
                     // (`#3319`): zero guest-memory shadow stack required! Still refuses probeably
-                    // (`-ENOSYS`) when a live native `setjmp` checkpoint is active (`#2877`).
+                    // (`-ENOSYS`) when non-freezable or a live native `setjmp` checkpoint is active
+                    // (`#2877`).
                     if kind == ContextKind::Root
+                        && self.compiled().freezable
                         && self.compiled().source_module.is_some()
                         && !temen_jit::kernel_engine::current_has_live_setjmp()
                     {

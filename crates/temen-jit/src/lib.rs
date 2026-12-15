@@ -575,18 +575,26 @@ pub(crate) fn libcalls() -> [(&'static str, *const u8); 14] {
 
 #[cfg_attr(loom, allow(dead_code))]
 pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
-    use cranelift_codegen::settings::{self, Configurable};
-    let mut flags = settings::builder();
-    let _ = flags.set("is_pic", "false");
-    let _ = flags.set("preserve_frame_pointers", "true");
-    let _ = flags.set("opt_level", "speed");
-    let _ = flags.set("enable_probestack", "false");
-    let per_pass = cfg!(any(debug_assertions, fuzzing));
-    let _ = flags.set("enable_verifier", if per_pass { "true" } else { "false" });
-    cranelift_native::builder()
-        .map_err(|e| JitError::Backend(e.to_string()))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| JitError::Backend(e.to_string()))
+    static CACHED_ISA: std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>> =
+        std::sync::OnceLock::new();
+    let res = CACHED_ISA.get_or_init(|| {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut flags = settings::builder();
+        let _ = flags.set("is_pic", "false");
+        let _ = flags.set("preserve_frame_pointers", "true");
+        let _ = flags.set("opt_level", "speed");
+        let _ = flags.set("enable_probestack", "false");
+        let per_pass = cfg!(any(debug_assertions, fuzzing));
+        let _ = flags.set("enable_verifier", if per_pass { "true" } else { "false" });
+        cranelift_native::builder()
+            .map_err(|e| e.to_string())?
+            .finish(settings::Flags::new(flags))
+            .map_err(|e| e.to_string())
+    });
+    match res {
+        Ok(isa) => Ok(Arc::clone(isa)),
+        Err(msg) => Err(JitError::Backend(msg.clone())),
+    }
 }
 
 /// Evaluate `work(i, &mut worker_state)` for `i in 0..n` across available CPU cores when
@@ -803,9 +811,8 @@ pub fn validator_mutants(m: &IrModule) -> Result<ValidatorMutants, JitError> {
 mod leaf {
     use super::*;
     use crate::kernel_engine::{
-        compile_kernel_module_opts, BoundMode, BridgeCapOutcome, CompiledKernelModule,
-        KernelBridge, KernelCompileError, KernelFiber, KernelFiberStep, KernelInitialData,
-        KernelMemory,
+        BoundMode, BridgeCapOutcome, CompiledKernelModule, KernelBridge, KernelCompileError,
+        KernelFiber, KernelFiberStep, KernelInitialData, KernelMemory,
     };
     use std::sync::{OnceLock, Weak};
     use temen_ir::FuncIdx;
@@ -1193,8 +1200,12 @@ mod leaf {
             };
             let n_params = entry_fn.params.len();
             let compiled = Arc::new(
-                compile_kernel_module_opts(m, BoundMode::DynamicVmCtx, false)
-                    .map_err(map_compile_err)?,
+                crate::kernel_engine::compile_kernel_module_freezable(
+                    m,
+                    BoundMode::DynamicVmCtx,
+                    false,
+                )
+                .map_err(map_compile_err)?,
             );
             let mem_size_log2 = m.memory.map(|mc| mc.size_log2);
             let initial_data = m
