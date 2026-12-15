@@ -878,15 +878,83 @@ pub fn compile_cranelift_with_opts_cached(
     demand_paged: bool,
     code_dir: Option<&temen_jit::CodeDir>,
 ) -> Result<Engine, BuildError> {
+    compile_cranelift_with_full_opts(module, mode, demand_paged, true, code_dir, None)
+}
+
+/// Like [`compile_cranelift_with_opts_cached`], accepting an explicit `freezable` toggle (`#3411`)
+/// and an optional `precomputed_digest` (`#3415`) so callers that already hashed `module` skip
+/// re-encoding it on `CodeDir` lookups.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_with_full_opts(
+    module: &Module,
+    mode: temen_jit::kernel_engine::BoundMode,
+    demand_paged: bool,
+    freezable: bool,
+    code_dir: Option<&temen_jit::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let compiled = temen_jit::kernel_engine::compile_kernel_module_cached(
+    let compiled = temen_jit::kernel_engine::compile_kernel_module_cached_with_opts(
         module,
         mode,
         demand_paged,
+        freezable,
         code_dir,
+        precomputed_digest,
     )
     .map_err(BuildError::Cranelift)?;
     Ok(Engine::Cranelift(Arc::new(compiled)))
+}
+
+/// Fail-closed predicate determining whether a Cranelift compile of `module` under `cfg` needs
+/// cold-path `TRAP_FREEZE` `FrameSnap` capture stubs (`#3411`, `#3319`).
+///
+/// Post-`#3334`, `TRAP_FREEZE` unwinds are used not only by durable snapshots (`FreezeController`),
+/// but also by canonical `fork()` (`CloneDomain`) and server-initiated `self.clone_caller`.
+/// Returns `false` only when all three hold:
+/// 1. `cfg.durable_run == Some(false)` (explicit non-durable run),
+/// 2. `cfg.on_domain_created` is `None` (no external controller can trigger an async freeze), and
+/// 3. `module` does not contain any `CAP_SELF_TYPE_ID` `CLONE_CALLER`, non-builtin host cap call
+///    (which may return `CapResult::CloneDomain` for `fork`), or `CallImport*`, and
+///    `cfg.initial_grants` carries no `FreezeAuthority`.
+pub fn module_needs_freeze_stubs(module: &Module, cfg: &RunConfig) -> bool {
+    if cfg.durable_run != Some(false) || cfg.on_domain_created.is_some() {
+        return true;
+    }
+    fn has_freeze_auth(kind: &GrantKind) -> bool {
+        match kind {
+            GrantKind::FreezeAuthority => true,
+            GrantKind::WithTrust { inner, .. } => has_freeze_auth(inner),
+            _ => false,
+        }
+    }
+    if cfg.initial_grants.iter().any(|g| has_freeze_auth(&g.kind)) {
+        return true;
+    }
+    for f in &module.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    temen_ir::Inst::CapCall(c) => {
+                        let needs = if c.type_id == temen_ir::CAP_SELF_TYPE_ID {
+                            (c.op & 0xFF) == temen_ir::self_op::CLONE_CALLER
+                        } else {
+                            c.type_id == temen_ir::cap_id::JIT
+                                || c.type_id > temen_ir::cap_id::ATTESTER
+                        };
+                        if needs {
+                            return true;
+                        }
+                    }
+                    temen_ir::Inst::CallImport(_) | temen_ir::Inst::CallImportDyn(_) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -896,6 +964,7 @@ enum CodeFlavor {
     Cranelift {
         mode: u8,
         demand_paged: bool,
+        freezable: bool,
     },
 }
 
@@ -1030,9 +1099,10 @@ impl CodeCache {
         &self,
         module: &Module,
         flavor: CodeFlavor,
-        compile: impl FnOnce() -> Result<Engine, BuildError>,
+        compile: impl FnOnce([u8; 32]) -> Result<Engine, BuildError>,
     ) -> Result<Engine, BuildError> {
-        let key = (crate::durable::module_digest(module), flavor);
+        let digest = crate::durable::module_digest(module);
+        let key = (digest, flavor);
         let slot = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -1044,7 +1114,7 @@ impl CodeCache {
         if let Some(ref eng) = *guard {
             return Ok(eng.clone());
         }
-        let eng = compile()?;
+        let eng = compile(digest)?;
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         if let Engine::Cranelift(ref m) = eng {
             if m.replayed_from_disk {
@@ -1058,7 +1128,7 @@ impl CodeCache {
 
     /// Look up or compile `module` to `Engine::Bytecode`.
     pub fn get_or_compile_bytecode(&self, module: &Module) -> Result<Engine, BuildError> {
-        self.get_or_compile(module, CodeFlavor::Bytecode, || compile_bytecode(module))
+        self.get_or_compile(module, CodeFlavor::Bytecode, |_| compile_bytecode(module))
     }
 
     /// Look up or compile `module` to `Engine::Cranelift` with default `BoundMode::DynamicVmCtx`.
@@ -1077,13 +1147,37 @@ impl CodeCache {
         module: &Module,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
+        self.get_or_compile_cranelift_with_freezable(module, mode, false, true)
+    }
+
+    /// Look up or compile `module` to `Engine::Cranelift` with explicit `BoundMode`,
+    /// `demand_paged`, and `freezable` (`#3411`), forwarding the precomputed digest to `CodeDir`
+    /// (`#3415`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift_with_freezable(
+        &self,
+        module: &Module,
+        mode: temen_jit::kernel_engine::BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+    ) -> Result<Engine, BuildError> {
         self.get_or_compile(
             module,
             CodeFlavor::Cranelift {
                 mode: bound_mode_tag(mode),
-                demand_paged: false,
+                demand_paged,
+                freezable,
             },
-            || compile_cranelift_with_opts_cached(module, mode, false, self.disk_dir.as_ref()),
+            |digest| {
+                compile_cranelift_with_full_opts(
+                    module,
+                    mode,
+                    demand_paged,
+                    freezable,
+                    self.disk_dir.as_ref(),
+                    Some(digest),
+                )
+            },
         )
     }
 
@@ -1094,14 +1188,7 @@ impl CodeCache {
         module: &Module,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
-        self.get_or_compile(
-            module,
-            CodeFlavor::Cranelift {
-                mode: bound_mode_tag(mode),
-                demand_paged: true,
-            },
-            || compile_cranelift_with_opts_cached(module, mode, true, self.disk_dir.as_ref()),
-        )
+        self.get_or_compile_cranelift_with_freezable(module, mode, true, true)
     }
 
     /// Look up or compile `module` matching the backend flavor of `template`.
@@ -1195,7 +1282,23 @@ pub fn run_cranelift(
     args: &[i64],
     cfg: RunConfig,
 ) -> Result<RunOutput, BuildError> {
-    let engine = compile_cranelift(module)?;
+    let freezable = module_needs_freeze_stubs(module, &cfg);
+    let engine = match cfg.code_cache.as_ref() {
+        Some(cache) => cache.get_or_compile_cranelift_with_freezable(
+            module,
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            false,
+            freezable,
+        )?,
+        None => compile_cranelift_with_full_opts(
+            module,
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            false,
+            freezable,
+            None,
+            None,
+        )?,
+    };
     Ok(run(engine, entry_func, args, cfg))
 }
 
@@ -1204,5 +1307,80 @@ pub fn exit_values(exit: &ContextExit) -> Option<&[i64]> {
     match exit {
         ContextExit::Returned(v) => Some(v),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod freezable_gate_tests {
+    use super::*;
+    use temen_ir::{Block, CapCall, Func, Inst, Terminator, ValType};
+
+    fn pure_compute_module() -> Module {
+        let mut m = Module::default();
+        m.funcs.push(Func {
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+            blocks: vec![Block {
+                params: vec![ValType::I64],
+                parent: 0,
+                captures: vec![],
+                insts: vec![],
+                term: Terminator::Return(vec![0]),
+            }],
+        });
+        m
+    }
+
+    #[test]
+    fn module_needs_freeze_stubs_fails_closed() {
+        let pure = pure_compute_module();
+        assert!(module_needs_freeze_stubs(&pure, &RunConfig::default()));
+
+        let non_durable = RunConfig {
+            durable_run: Some(false),
+            ..Default::default()
+        };
+        assert!(!module_needs_freeze_stubs(&pure, &non_durable));
+
+        let with_hook = RunConfig {
+            durable_run: Some(false),
+            on_domain_created: Some(Arc::new(|_, _| {})),
+            ..Default::default()
+        };
+        assert!(module_needs_freeze_stubs(&pure, &with_hook));
+
+        let with_fa = RunConfig {
+            durable_run: Some(false),
+            initial_grants: vec![InitialGrant {
+                name: "freeze".into(),
+                kind: GrantKind::FreezeAuthority,
+            }],
+            ..Default::default()
+        };
+        assert!(module_needs_freeze_stubs(&pure, &with_fa));
+
+        let mut with_clone = pure.clone();
+        with_clone.funcs[0].blocks[0]
+            .insts
+            .push(Inst::CapCall(Box::new(CapCall {
+                handle: 0,
+                type_id: temen_ir::CAP_SELF_TYPE_ID,
+                op: temen_ir::self_op::CLONE_CALLER,
+                sig: 0,
+                args: Box::new([]),
+            })));
+        assert!(module_needs_freeze_stubs(&with_clone, &non_durable));
+
+        let mut with_host_cap = pure.clone();
+        with_host_cap.funcs[0].blocks[0]
+            .insts
+            .push(Inst::CapCall(Box::new(CapCall {
+                handle: 0,
+                type_id: 1000,
+                op: 0,
+                sig: 0,
+                args: Box::new([]),
+            })));
+        assert!(module_needs_freeze_stubs(&with_host_cap, &non_durable));
     }
 }

@@ -925,9 +925,9 @@ pub enum BridgeCapOutcome {
     Freeze { completed_results: Option<Vec<i64>> },
     /// Decision 31 (#3155): invoke a §22 guest-JIT unit's entry trampoline directly on the active
     /// native stack (same `vmctx`, same `KernelFiber`, same `setjmp` table, zero nested hardware
-    /// guard, zero lock held across the call). `tramp` is a valid `Entry` trampoline address
-    /// obtained from [`CompiledKernelModule::entry_trampoline_addr`] whose module outlives the
-    /// domain; `args_offset` is the first unit argument index inside `args` (`1` for `Jit.invoke`).
+    /// guard, zero lock held across the call). `tramp` is an opaque entry-target handle obtained
+    /// from [`CompiledKernelModule::entry_trampoline_addr`] whose module outlives the domain;
+    /// `args_offset` is the first unit argument index inside `args` (`1` for `Jit.invoke`).
     InvokeUnit {
         tramp: usize,
         args_offset: usize,
@@ -2701,6 +2701,19 @@ pub struct KernelPicMeta {
 unsafe impl Send for KernelPicMeta {}
 unsafe impl Sync for KernelPicMeta {}
 
+/// Stable `(tramp, callee)` pair pinned inside [`CompiledKernelModule`] so
+/// `BridgeCapOutcome::InvokeUnit` passes both the shared signature trampoline and the unit's
+/// `funcs[0]` entry code pointer through a single opaque `usize` handle (`#3415`).
+#[repr(C)]
+struct UnitInvokeTarget {
+    tramp: *const u8,
+    callee: *const u8,
+}
+
+// SAFETY: pointers target immutable finalized JIT code owned by `CompiledKernelModule::_jit`.
+unsafe impl Send for UnitInvokeTarget {}
+unsafe impl Sync for UnitInvokeTarget {}
+
 /// Immutable finalized Cranelift native code artifact for `Engine::Cranelift`.
 pub struct CompiledKernelModule {
     _jit: crate::code_ranges::NewModule,
@@ -2711,6 +2724,8 @@ pub struct CompiledKernelModule {
     default_slots: Box<[AtomicPtr<KernelFnRecord>]>,
     pub fn_table_mask: u64,
     pub trampolines: Vec<*const u8>,
+    /// Stable `(tramp, callee)` target for `funcs[0]` (`BridgeCapOutcome::InvokeUnit`, `#3415`).
+    entry_target: Option<Box<UnitInvokeTarget>>,
     /// Raw-slot C-ABI entry trampolines for `v128`-signature functions (`func_idx -> (tramp,
     /// param_i64_slots, result_i64_slots)`), used by [`Self::run_entry_raw_slots`] for resumed
     /// Cranelift `Step::TierUp` and lazy OSR (`#3346`). Scalar-only functions stay in
@@ -2737,6 +2752,8 @@ pub struct CompiledKernelModule {
     pub child_entry_ok: bool,
     /// True if this compiled artifact carries §2.2 inline demand-page access-table checks.
     pub demand_paged: bool,
+    /// True if this compiled artifact emitted cold-path `TRAP_FREEZE` `FrameSnap` capture stubs.
+    pub freezable: bool,
     /// Original verified IR module for base modules (`unit_id == 0`) so a §14 demand-paged spawn
     /// can lazily compile its `demand_paged = true` variant without re-plumbing every embedder.
     pub source_module: Option<Arc<IrModule>>,
@@ -2924,11 +2941,13 @@ impl CompiledKernelModule {
         crate::symbolize_capture(pc, rets, |a| self.symbolize(a))
     }
 
-    /// Raw entry trampoline address for `funcs[0]` (`0` if absent or non-scalar), for Decision 31
+    /// Opaque entry-target handle for `funcs[0]` (`0` if absent or non-scalar), for Decision 31
     /// (`BridgeCapOutcome::InvokeUnit`) without requiring `unsafe` in `temen-runtime`.
     #[inline]
     pub fn entry_trampoline_addr(&self) -> usize {
-        self.trampolines.first().copied().map_or(0, |p| p as usize)
+        self.entry_target
+            .as_deref()
+            .map_or(0, |t| (t as *const UnitInvokeTarget) as usize)
     }
 
     /// Execute `func_idx(args)` under the OS hardware guard (`SIGSEGV`/VEH) on the calling
@@ -3014,8 +3033,10 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
+        let callee_ptr = self.own_records[idx].code_ptr;
         self.run_entry_with_tramp(
             tramp,
+            callee_ptr,
             usize::from(nresults),
             args,
             memory,
@@ -3062,8 +3083,10 @@ impl CompiledKernelModule {
         if args.len() != expected_args {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
+        let callee_ptr = self.own_records[idx].code_ptr;
         self.run_entry_with_tramp(
             tramp,
+            callee_ptr,
             result_slots,
             args,
             memory,
@@ -3080,6 +3103,7 @@ impl CompiledKernelModule {
     fn run_entry_with_tramp(
         &self,
         tramp: *const u8,
+        callee_ptr: *const u8,
         result_slots: usize,
         args: &[i64],
         memory: &KernelMemory,
@@ -3146,12 +3170,13 @@ impl CompiledKernelModule {
         let _entry_sp_guard = EntrySpGuard::enter((&entry_sp_anchor as *const usize) as usize);
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
         // `carrier_tls`, and `vmctx` are all pinned on the current stack frame for the guarded call.
+        // Arg 3 carries `callee_ptr` to the shared signature-deduplicated entry trampoline (#3415).
         let faulted = unsafe {
             memory.run_guarded(
                 tramp,
                 args.as_ptr(),
                 results.as_mut_ptr(),
-                tbl_ptr,
+                callee_ptr as *const AtomicPtr<KernelFnRecord>,
                 &mut vmctx as *mut KernelVmCtx,
             )
         };
@@ -3261,6 +3286,7 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        let callee_ptr = self.own_records[idx].code_ptr;
         if self.min_reserved > 0 && memory.reserved() < self.min_reserved {
             return Err(Trap::MemoryFault);
         }
@@ -3318,7 +3344,7 @@ impl CompiledKernelModule {
                 args.as_ptr(),
                 results.as_mut_ptr(),
                 memory.base(),
-                tbl_ptr as *const c_void,
+                callee_ptr as *const c_void,
                 (&mut vmctx as *mut KernelVmCtx) as *mut i64,
             );
         }
@@ -3362,7 +3388,7 @@ impl CompiledKernelModule {
             args.as_ptr(),
             results.as_mut_ptr(),
             ctx.mem_base,
-            ctx.fn_table as *const c_void,
+            entry.code_ptr as *const c_void,
             vmctx as *mut i64,
         );
         if let Some(t) = ctx.take_trap() {
@@ -4125,6 +4151,7 @@ impl KernelFiber {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        let callee_addr = module.own_records[idx].code_ptr as usize;
         if module.min_reserved > 0 && memory.reserved() < module.min_reserved {
             return Err(Trap::MemoryFault);
         }
@@ -4191,7 +4218,6 @@ impl KernelFiber {
             )
         };
         let tramp_addr = tramp as usize;
-        let tbl_addr = tbl_ptr as usize;
 
         let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, _| {
             let y_ptr = y as *const temen_fiber::Yielder;
@@ -4222,7 +4248,7 @@ impl KernelFiber {
                     args_ptr,
                     out_ptr,
                     mem_base_addr as *mut u8,
-                    tbl_addr as *const c_void,
+                    callee_addr as *const c_void,
                     vm_ptr as *mut i64,
                 );
             }
@@ -4587,7 +4613,7 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         args.as_ptr(),
         results.as_mut_ptr(),
         ctx.mem_base,
-        ctx.fn_table as *const c_void,
+        entry.code_ptr as *const c_void,
         vmctx as *mut i64,
     );
     // Normal return (did not longjmp): restore GOT, pop upcall depth, notify personality.
@@ -5149,6 +5175,11 @@ unsafe fn krt_cap_call_inner(
                     ctx.raise_trap(Trap::CapFault);
                     break;
                 }
+                let target = &*(tramp as *const UnitInvokeTarget);
+                if target.tramp.is_null() || target.callee.is_null() {
+                    ctx.raise_trap(Trap::CapFault);
+                    break;
+                }
                 struct InvokeUnitGuard {
                     vmctx: *mut KernelVmCtx,
                     saved_setjmp: *mut c_void,
@@ -5180,12 +5211,12 @@ unsafe fn krt_cap_call_inner(
                     *mut u8,
                     *const c_void,
                     *mut i64,
-                ) = core::mem::transmute(tramp);
+                ) = core::mem::transmute(target.tramp);
                 f(
                     unit_args.as_ptr(),
                     res_ptr,
                     ctx.mem_base,
-                    ctx.fn_table as *const c_void,
+                    target.callee as *const c_void,
                     vmctx as *mut i64,
                 );
                 if ctx.is_freeze() {
@@ -5660,10 +5691,7 @@ pub fn compile_kernel_module_freezable(
     bound_mode: BoundMode,
     freezable: bool,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, _) =
-        compile_kernel_unit_inner(m, bound_mode, 0, None, false, None, None, freezable)?;
-    crate::record_module_compile();
-    Ok(compiled)
+    compile_kernel_module_cached_with_opts(m, bound_mode, false, freezable, None, None)
 }
 
 /// Compile a verified [`IrModule`] with optional §2.2 `demand_paged` inline access-table checks
@@ -5686,8 +5714,31 @@ pub fn compile_kernel_module_cached(
     demand_paged: bool,
     code_dir: Option<&crate::CodeDir>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, replayed) =
-        compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, code_dir, None, true)?;
+    compile_kernel_module_cached_with_opts(m, bound_mode, demand_paged, true, code_dir, None)
+}
+
+/// Like [`compile_kernel_module_cached`], accepting an explicit `freezable` toggle (`#3411`) and
+/// an optional `precomputed_digest` (`#3415`) so callers that already hashed the wire module
+/// (e.g. `CodeCache`) avoid re-encoding `m` on `CodeDir` lookups.
+pub fn compile_kernel_module_cached_with_opts(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    demand_paged: bool,
+    freezable: bool,
+    code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, replayed) = compile_kernel_unit_inner(
+        m,
+        bound_mode,
+        0,
+        None,
+        demand_paged,
+        code_dir,
+        precomputed_digest,
+        None,
+        freezable,
+    )?;
     if !replayed {
         crate::record_module_compile();
     }
@@ -5708,6 +5759,7 @@ pub fn compile_kernel_library(
         0,
         None,
         false,
+        None,
         None,
         Some(unit),
         true,
@@ -5733,6 +5785,7 @@ pub fn compile_kernel_unit(
         unit_id,
         ref_func_slots,
         false,
+        None,
         None,
         None,
         true,
@@ -5815,7 +5868,7 @@ fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), Kerne
         krt_freeze_begin_frame as *const u8,
     );
     builder.symbol("krt_freeze_push_val_c", krt_freeze_push_val as *const u8);
-    let mut jit = crate::code_ranges::arena_module(builder)
+    let mut jit = crate::code_ranges::arena_module_sized(builder, 256 << 10)
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
     let backend = |e: cranelift_module::ModuleError| KernelCompileError::Backend(e.to_string());
@@ -5936,6 +5989,30 @@ impl PicLowerInfo {
     }
 }
 
+/// Conservative code-arena size estimate for `m` so tiny modules reserve 256 KiB rather than
+/// 256 MiB (`#3414`, `#3006`) while large modules scale smoothly up to `code_ranges::ARENA`.
+fn estimate_arena_bytes(m: &IrModule, freezable: bool) -> usize {
+    let mut total_insts: usize = 0;
+    let mut table_arms: usize = 0;
+    for f in &m.funcs {
+        for b in &f.blocks {
+            total_insts = total_insts.saturating_add(b.insts.len() + 1);
+            if let temen_ir::Terminator::BrTable { targets, .. } = &b.term {
+                table_arms = table_arms.saturating_add(targets.len());
+            }
+        }
+    }
+    let per_inst = if freezable { 768 } else { 320 };
+    let est = (256usize << 10)
+        .saturating_add(total_insts.saturating_mul(per_inst))
+        .saturating_add(table_arms.saturating_mul(64))
+        .saturating_add(m.funcs.len().saturating_mul(4096));
+    let capped = est.min(crate::code_ranges::ARENA);
+    capped
+        .next_power_of_two()
+        .clamp(256 << 10, crate::code_ranges::ARENA)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_kernel_unit_inner(
     m: &IrModule,
@@ -5944,6 +6021,7 @@ fn compile_kernel_unit_inner(
     ref_func_slots: Option<&[u32]>,
     demand_paged: bool,
     code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
     pic_unit: Option<&temen_ir::LinkUnit>,
     freezable: bool,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
@@ -5980,8 +6058,9 @@ fn compile_kernel_unit_inner(
         builder.symbol("krt_trap_capture", addr as *const u8);
     }
 
-    let mut jit = crate::code_ranges::arena_module(builder)
-        .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
+    let mut jit =
+        crate::code_ranges::arena_module_sized(builder, estimate_arena_bytes(m, freezable))
+            .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
 
     let decl_host = |jit: &mut JITModule, name: &str| -> Result<FuncId, KernelCompileError> {
@@ -6176,6 +6255,54 @@ fn compile_kernel_unit_inner(
 
     let mut fb_ctx = FunctionBuilderContext::new();
 
+    // Build signature-deduplicated C-ABI entry trampolines matching `mem::Entry` (`#3415`):
+    // arg 3 carries the target guest function's `code_ptr`, so every function sharing
+    // `(params, results)` shares one compiled trampoline (`ktramp_sig_{si}`), and `CodeDir`
+    // persists both guest functions and signature trampolines so cache hits skip Cranelift entirely.
+    let slot_count = |tys: &[ValType]| -> u16 {
+        tys.iter()
+            .map(|&t| if t == ValType::V128 { 2u16 } else { 1u16 })
+            .sum()
+    };
+    let mut tramp_sig = Signature::new(c_cc);
+    for _ in 0..5 {
+        tramp_sig.params.push(AbiParam::new(I64));
+    }
+    let mut sig_to_tramp: std::collections::HashMap<(Vec<ValType>, Vec<ValType>), FuncId> =
+        std::collections::HashMap::new();
+    let mut sig_tramp_work: Vec<(FuncId, Vec<ValType>, Vec<ValType>)> = Vec::new();
+    let mut sig_tramp_ids: Vec<FuncId> = Vec::new();
+    let mut tramp_ids: Vec<Option<FuncId>> = Vec::with_capacity(m.funcs.len());
+    let mut v128_tramp_ids: Vec<(u32, FuncId, u16, u16)> = Vec::new();
+    for (idx, f) in m.funcs.iter().enumerate() {
+        let key = (f.params.clone(), f.results.clone());
+        let tid = match sig_to_tramp.get(&key).copied() {
+            Some(tid) => tid,
+            None => {
+                let si = sig_tramp_work.len();
+                let tid = jit
+                    .declare_function(&format!("ktramp_sig_{si}"), Linkage::Local, &tramp_sig)
+                    .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+                sig_to_tramp.insert(key.clone(), tid);
+                sig_tramp_work.push((tid, key.0, key.1));
+                sig_tramp_ids.push(tid);
+                tid
+            }
+        };
+        let has_v128 = f.params.contains(&ValType::V128) || f.results.contains(&ValType::V128);
+        if has_v128 {
+            tramp_ids.push(None);
+            v128_tramp_ids.push((
+                idx as u32,
+                tid,
+                slot_count(&f.params),
+                slot_count(&f.results),
+            ));
+        } else {
+            tramp_ids.push(Some(tid));
+        }
+    }
+
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
         if unit_id != 0
             || pic_unit.is_some()
@@ -6185,7 +6312,8 @@ fn compile_kernel_unit_inner(
         {
             return None;
         }
-        let digest = temen_encode::digest256(&temen_encode::encode_module(m));
+        let digest = precomputed_digest
+            .unwrap_or_else(|| temen_encode::digest256(&temen_encode::encode_module(m)));
         let mode_tag = match bound_mode {
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
@@ -6201,29 +6329,37 @@ fn compile_kernel_unit_inner(
             .and_then(|f| uses_sret(&f.results).then_some(f.results.len() as u32))
     };
     let resolve_krt = |name: &str| kernel_thunk_sig(name, c_cc);
-    let mut defined_spans: Vec<(FuncId, usize)> = Vec::with_capacity(func_ids.len() * 2);
+    let mut defined_spans: Vec<(FuncId, usize)> =
+        Vec::with_capacity(func_ids.len() + sig_tramp_ids.len());
+    let mut code_bytes: usize = 0;
     let replayed = if let Some((dir, key)) = kept_slot {
         if let Some(emitted) = dir
             .load(&key)
-            .filter(|code| code.fits_with(&func_ids, &resolve_krt))
+            .filter(|code| code.fits_with(&func_ids, &sig_tramp_ids, &resolve_krt))
         {
-            let ok = emitted
+            let replayed_bytes = emitted
                 .replay_with(
                     &mut jit,
                     &func_ids,
+                    &sig_tramp_ids,
                     &resolve_krt,
                     &guest,
                     &callee,
                     &sret_for,
                 )
-                .map_err(map_jit_err)?
-                .is_some();
-            if ok {
+                .map_err(map_jit_err)?;
+            if let Some(bytes) = replayed_bytes {
+                code_bytes = code_bytes.saturating_add(bytes);
                 for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
                     defined_spans.push((fid, len));
                 }
+                for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
+                    defined_spans.push((tid, len));
+                }
+                true
+            } else {
+                false
             }
-            ok
         } else {
             false
         }
@@ -6231,7 +6367,6 @@ fn compile_kernel_unit_inner(
         false
     };
 
-    let mut code_bytes: usize = 0;
     if !replayed {
         let compile_one =
             |idx: usize,
@@ -6418,63 +6553,16 @@ fn compile_kernel_unit_inner(
                 }
             }
         }
-        if let (Some((dir, key)), Some(emitted)) = (kept_slot, keep_code) {
-            dir.keep(&key, &emitted);
-        }
-    }
-
-    // Build C-ABI entry trampolines matching `mem::Entry` for each function so `run_guarded` can
-    // enter any function cleanly. Scalar-only functions populate `trampolines[idx]` (reachable via
-    // `run_entry*`, fibers, and upcalls); `v128`-signature functions leave `trampolines[idx]` null
-    // (preserving `Trap::IndirectCallType` on scalar entry APIs) and populate `v128_trampolines`
-    // for packed raw-slot re-entry (`run_entry_raw_slots`, `#3346`).
-    let slot_count = |tys: &[ValType]| -> u16 {
-        tys.iter()
-            .map(|&t| if t == ValType::V128 { 2u16 } else { 1u16 })
-            .sum()
-    };
-    let mut tramp_sig = Signature::new(c_cc);
-    for _ in 0..5 {
-        tramp_sig.params.push(AbiParam::new(I64));
-    }
-    let mut tramp_ids: Vec<Option<FuncId>> = Vec::with_capacity(m.funcs.len());
-    let mut v128_tramp_ids: Vec<(u32, FuncId, u16, u16)> = Vec::new();
-    let mut tramp_work: Vec<(usize, FuncId)> = Vec::with_capacity(m.funcs.len());
-    for (idx, f) in m.funcs.iter().enumerate() {
-        let has_v128 = f.params.contains(&ValType::V128) || f.results.contains(&ValType::V128);
-        if has_v128 {
-            tramp_ids.push(None);
-            let tid = jit
-                .declare_function(&format!("ktramp_v128_{idx}"), Linkage::Local, &tramp_sig)
-                .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
-            v128_tramp_ids.push((
-                idx as u32,
-                tid,
-                slot_count(&f.params),
-                slot_count(&f.results),
-            ));
-            tramp_work.push((idx, tid));
-        } else {
-            let tid = jit
-                .declare_function(&format!("ktramp_{idx}"), Linkage::Local, &tramp_sig)
-                .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
-            tramp_ids.push(Some(tid));
-            tramp_work.push((idx, tid));
-        }
-    }
-    {
         let compile_tramp =
-            |idx: usize,
-             tid: FuncId,
+            |wi: usize,
              ctx: &mut cranelift_codegen::Context,
              fb_ctx: &mut FunctionBuilderContext,
-             decls: &cranelift_module::ModuleDeclarations,
              isa: &dyn cranelift_codegen::isa::TargetIsa|
              -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
-                let f = &m.funcs[idx];
+                let (tid, ref params, ref results) = sig_tramp_work[wi];
                 ctx.clear();
                 ctx.func.signature = tramp_sig.clone();
-                let callee_ref = declare_func_in_func_ro(decls, func_ids[idx], &mut ctx.func);
+                let callee_sig = kernel_sig(params, results)?;
                 {
                     let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
                     let entry = b.create_block();
@@ -6483,12 +6571,13 @@ fn compile_kernel_unit_inner(
                     b.seal_block(entry);
                     let args_ptr = b.block_params(entry)[0];
                     let res_ptr = b.block_params(entry)[1];
+                    let callee_ptr = b.block_params(entry)[3];
                     let vmctx = b.block_params(entry)[4];
 
-                    let sret = uses_sret(&f.results);
+                    let sret = uses_sret(results);
                     let fuel_ptr_in = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
                     let fuel_in = b.ins().load(I64, MemFlags::trusted(), fuel_ptr_in, 0);
-                    let mut call_args = Vec::with_capacity(2 + usize::from(sret) + f.params.len());
+                    let mut call_args = Vec::with_capacity(2 + usize::from(sret) + params.len());
                     call_args.push(vmctx);
                     if sret {
                         call_args.push(res_ptr);
@@ -6496,7 +6585,7 @@ fn compile_kernel_unit_inner(
                     call_args.push(fuel_in);
                     let unaligned_notrap = MemFlags::new().with_notrap();
                     let mut arg_byte_off: i32 = 0;
-                    for &pt in &f.params {
+                    for &pt in params {
                         if pt == ValType::V128 {
                             let v = b
                                 .ins()
@@ -6512,23 +6601,24 @@ fn compile_kernel_unit_inner(
                             arg_byte_off += 8;
                         }
                     }
-                    let call = b.ins().call(callee_ref, &call_args);
+                    let sig_ref = b.import_signature(callee_sig);
+                    let call = b.ins().call_indirect(sig_ref, callee_ptr, &call_args);
                     let raw_results: Vec<Value> = b.inst_results(call).to_vec();
                     let new_fuel = raw_results[0];
-                    // Only commit returned `fuel_rem` on normal exit (`trap_code == 0`); trapping
-                    // paths (`trap_blk`, `stack_ov`, host thunks) already flushed exact fuel to
-                    // `*vmctx.fuel` before unwinding. Reload `OFF_FUEL` in case a fiber migrated.
-                    let trap = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_TRAP_CODE);
+                    // Only commit returned `fuel_rem` on normal exit (`new_fuel >= 0`); trapping
+                    // and freezing exits return sentinel `-1` (#2684) and already flushed exact
+                    // fuel to `*vmctx.fuel`. Reload `OFF_FUEL` in case a fiber migrated.
+                    let trapped = b.ins().icmp_imm(IntCC::SignedLessThan, new_fuel, 0);
                     let flush_blk = b.create_block();
                     let done_blk = b.create_block();
-                    b.ins().brif(trap, done_blk, &[], flush_blk, &[]);
+                    b.ins().brif(trapped, done_blk, &[], flush_blk, &[]);
                     b.switch_to_block(flush_blk);
                     let fuel_ptr_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
                     b.ins()
                         .store(MemFlags::trusted(), new_fuel, fuel_ptr_out, 0);
                     if !sret {
                         let mut res_byte_off: i32 = 0;
-                        for (&rt, &val) in f.results.iter().zip(raw_results[1..].iter()) {
+                        for (&rt, &val) in results.iter().zip(raw_results[1..].iter()) {
                             if rt == ValType::V128 {
                                 b.ins().store(unaligned_notrap, val, res_ptr, res_byte_off);
                                 res_byte_off += 16;
@@ -6559,27 +6649,37 @@ fn compile_kernel_unit_inner(
             };
 
         let compiled_tramps = {
-            let decls = jit.declarations();
             let isa = jit.isa();
             crate::par_try_map(
-                tramp_work.len(),
+                sig_tramp_work.len(),
                 || {
                     (
                         cranelift_codegen::Context::new(),
                         FunctionBuilderContext::new(),
                     )
                 },
-                |wi, (ctx, w_fb_ctx)| {
-                    let (idx, tid) = tramp_work[wi];
-                    compile_tramp(idx, tid, ctx, w_fb_ctx, decls, isa)
-                },
+                |wi, (ctx, w_fb_ctx)| compile_tramp(wi, ctx, w_fb_ctx, isa),
             )?
         };
         for (wi, checked) in compiled_tramps.into_iter().enumerate() {
-            let (_, tid) = tramp_work[wi];
+            let tid = sig_tramp_ids[wi];
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
             defined_spans.push((tid, checked.bytes().len()));
+            if let Some(ref mut emitted) = keep_code {
+                if !emitted.push_tramp(
+                    &jit,
+                    &func_ids,
+                    checked.align(),
+                    checked.bytes(),
+                    checked.relocs(),
+                ) {
+                    keep_code = None;
+                }
+            }
             crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
+        }
+        if let (Some((dir, key)), Some(emitted)) = (kept_slot, keep_code) {
+            dir.keep(&key, &emitted);
         }
     }
 
@@ -6787,6 +6887,16 @@ fn compile_kernel_unit_inner(
         _ => None,
     };
 
+    let entry_target = match (trampolines.first().copied(), own_records.first()) {
+        (Some(tramp), Some(rec)) if !tramp.is_null() && !rec.code_ptr.is_null() => {
+            Some(Box::new(UnitInvokeTarget {
+                tramp,
+                callee: rec.code_ptr,
+            }))
+        }
+        _ => None,
+    };
+
     Ok((
         CompiledKernelModule {
             _jit: jit,
@@ -6794,6 +6904,7 @@ fn compile_kernel_unit_inner(
             default_slots,
             fn_table_mask,
             trampolines,
+            entry_target,
             v128_trampolines,
             func_arities,
             memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
@@ -6811,6 +6922,7 @@ fn compile_kernel_unit_inner(
             var_locs,
             child_entry_ok,
             demand_paged,
+            freezable,
             source_module: Some(Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
@@ -7557,8 +7669,9 @@ fn lower_func(
         let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
         b.ins()
             .store(MemFlags::trusted(), tc, vmctx_val, OFF_TRAP_CODE);
-        let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
-        b.ins().return_(&zeros);
+        let mut rets: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
+        rets[0] = b.ins().iconst(I64, -1);
+        b.ins().return_(&rets);
         b.switch_to_block(stack_ok);
     }
 
@@ -7810,8 +7923,9 @@ fn lower_func(
     b.switch_to_block(unwind_blk);
     b.set_cold_block(unwind_blk);
     emit_setjmp_leave(&mut b, &lctx);
-    let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
-    b.ins().return_(&zeros);
+    let mut rets: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
+    rets[0] = b.ins().iconst(I64, -1);
+    b.ins().return_(&rets);
 
     b.seal_all_blocks();
     b.finalize();
@@ -8220,6 +8334,41 @@ fn emit_check_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<Freeze
 /// with extra taken jumps (#3285).
 fn emit_check_trap_cold(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeSite<'_>>) {
     emit_check_trap_inner(b, lctx, true, site);
+}
+
+/// Zero-memory-load post-call trap/freeze check (`#2684`): every guest callee and PIC cap thunk
+/// returns `fuel_rem >= 0` (`0..=SAFEPOINT_POLL_STRIDE`) on normal return and sentinel `-1` on
+/// any trap or `TRAP_FREEZE` unwind. Only the cold `ret_fuel < 0` block loads `OFF_TRAP_CODE`
+/// (and only when `lctx.freeze` is active to distinguish `FREEZE` from an ordinary trap).
+fn emit_check_trap_fuel(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    ret_fuel: Value,
+    site: Option<FreezeSite<'_>>,
+) {
+    let trapped = b.ins().icmp_imm(IntCC::SignedLessThan, ret_fuel, 0);
+    let cont = b.create_block();
+    if let (Some(fctx), Some(site)) = (lctx.freeze.as_ref(), site) {
+        let on_trap = b.create_block();
+        b.set_cold_block(on_trap);
+        b.ins().brif(trapped, on_trap, &[], cont, &[]);
+        b.switch_to_block(on_trap);
+        let vm = b.use_var(lctx.vmctx);
+        let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
+        let is_freeze = b
+            .ins()
+            .icmp_imm(IntCC::Equal, code, temen_ir::trap_code::FREEZE);
+        let freeze_blk = b.create_block();
+        b.set_cold_block(freeze_blk);
+        b.ins()
+            .brif(is_freeze, freeze_blk, &[], lctx.unwind_blk, &[]);
+        b.switch_to_block(freeze_blk);
+        emit_freeze_stub(b, lctx, fctx, site);
+        b.ins().jump(lctx.unwind_blk, &[]);
+    } else {
+        b.ins().brif(trapped, lctx.unwind_blk, &[], cont, &[]);
+    }
+    b.switch_to_block(cont);
 }
 
 /// Flush the register-cached `FuelCell.remaining` back to `*vmctx.fuel`.
@@ -9429,7 +9578,7 @@ fn lower_inst(
             }
             let call = b.ins().call(lctx.local_funcs[func], &call_args);
             let raw: Vec<Value> = b.inst_results(call).to_vec();
-            emit_check_trap(b, lctx, Some(site_post));
+            emit_check_trap_fuel(b, lctx, raw[0], Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 callee_results
@@ -9517,7 +9666,7 @@ fn lower_inst(
 
             b.switch_to_block(join_blk);
             let raw: Vec<Value> = b.block_params(join_blk).to_vec();
-            emit_check_trap(b, lctx, Some(site_post));
+            emit_check_trap_fuel(b, lctx, raw[0], Some(site_post));
             b.def_var(lctx.fuel_rem, raw[0]);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 ft.results
@@ -9639,7 +9788,7 @@ fn lower_inst(
                 let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
                 b.ins().store(MemFlags::trusted(), my_got, vm, OFF_GOT);
                 let raw: Vec<Value> = b.inst_results(call).to_vec();
-                emit_check_trap(b, lctx, Some(site_post));
+                emit_check_trap_fuel(b, lctx, raw[0], Some(site_post));
                 b.def_var(lctx.fuel_rem, raw[0]);
                 let results: Vec<Value> = if let Some(slot) = sret_slot {
                     ft.results
@@ -10528,8 +10677,9 @@ fn lower_pic_cap_thunk(
         b.ins().store(MemFlags::trusted(), fuel_in, fp, 0);
         let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
         b.ins().store(MemFlags::trusted(), tc, vmctx, OFF_TRAP_CODE);
-        let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
-        b.ins().return_(&zeros);
+        let mut rets: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
+        rets[0] = b.ins().iconst(I64, -1);
+        b.ins().return_(&rets);
         b.switch_to_block(stack_ok);
         b.seal_block(stack_ov);
         b.seal_block(stack_ok);
@@ -10575,11 +10725,14 @@ fn lower_pic_cap_thunk(
         let ret = b.inst_results(inst)[0];
         let fp_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
         let fuel_out = b.ins().load(I64, MemFlags::trusted(), fp_out, 0);
+        let trap = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_TRAP_CODE);
+        let neg1 = b.ins().iconst(I64, -1);
+        let fuel_ret = b.ins().select(trap, neg1, fuel_out);
         if nresults == 1 {
             let val = narrow_from_i64(&mut b, result_tys[0], ret)?;
-            b.ins().return_(&[fuel_out, val]);
+            b.ins().return_(&[fuel_ret, val]);
         } else {
-            b.ins().return_(&[fuel_out]);
+            b.ins().return_(&[fuel_ret]);
         }
         b.finalize();
         return Ok(());
@@ -10606,6 +10759,9 @@ fn lower_pic_cap_thunk(
         .call(cap_call_ref, &[vmctx, buf_ptr, zero, tid, op, counts]);
     let fp_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
     let fuel_out = b.ins().load(I64, MemFlags::trusted(), fp_out, 0);
+    let trap = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_TRAP_CODE);
+    let neg1 = b.ins().iconst(I64, -1);
+    let fuel_ret = b.ins().select(trap, neg1, fuel_out);
 
     if let Some(ptr) = sret_ptr {
         for (i, &rt) in result_tys.iter().enumerate() {
@@ -10614,10 +10770,10 @@ fn lower_pic_cap_thunk(
             let enc = encode_slot_val(&mut b, rt, val);
             b.ins().store(MemFlags::trusted(), enc, ptr, (i * 8) as i32);
         }
-        b.ins().return_(&[fuel_out]);
+        b.ins().return_(&[fuel_ret]);
     } else {
         let mut res = Vec::with_capacity(1 + result_tys.len());
-        res.push(fuel_out);
+        res.push(fuel_ret);
         for (i, &rt) in result_tys.iter().enumerate() {
             let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
             res.push(narrow_from_i64(&mut b, rt, wide)?);
@@ -11349,6 +11505,7 @@ block 0 (va: i64) {
             false,
             Some(&dir),
             None,
+            None,
             true,
         )
         .expect("first compile");
@@ -11361,6 +11518,7 @@ block 0 (va: i64) {
             None,
             false,
             Some(&dir),
+            None,
             None,
             true,
         )
@@ -11438,6 +11596,7 @@ block 0 (va: i64) {
             false,
             Some(&dir),
             None,
+            None,
             true,
         )
         .expect("parallel compile");
@@ -11450,6 +11609,7 @@ block 0 (va: i64) {
             None,
             false,
             Some(&dir),
+            None,
             None,
             true,
         )
@@ -12772,5 +12932,154 @@ block 2 (n: i64, f: f64, vv: v128) {
         assert_eq!(collect_out(2), vec![(0, 3)]);
         assert_eq!(collect_in(3), vec![(0, 3)]);
         assert_eq!(collect_out(3), vec![]);
+    }
+
+    #[test]
+    fn signature_dedup_trampolines_share_entries_and_replay_from_code_dir() {
+        // 20 functions across only 2 distinct signatures: `(i64) -> (i64)` and `(i64, i64) -> (i64)`.
+        let mut src = String::new();
+        for i in 0..10 {
+            src.push_str(&format!(
+                "func (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  v1 = i64.const {i}\n  v2 = i64.add v0 v1\n  return v2\n}}\n}}\n"
+            ));
+        }
+        for i in 0..10 {
+            src.push_str(&format!(
+                "func (i64, i64) -> (i64) {{\nblock 0 (v0: i64, v1: i64) {{\n  v2 = i64.add v0 v1\n  v3 = i64.const {i}\n  v4 = i64.add v2 v3\n  return v4\n}}\n}}\n"
+            ));
+        }
+        let m = temen_text::parse_module(&src).expect("parse");
+        let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
+
+        #[cfg(unix)]
+        {
+            let path =
+                std::env::temp_dir().join(format!("temen-jit-sig-tramps-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            let dir = crate::CodeDir::open(&path).expect("open");
+
+            let km1 = compile_kernel_module_cached_with_opts(
+                &m,
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+                Some(&dir),
+                Some(digest),
+            )
+            .expect("cold compile");
+            assert!(!km1.replayed_from_code_dir());
+            let unique_tramps: std::collections::HashSet<usize> =
+                km1.trampolines.iter().map(|&p| p as usize).collect();
+            assert_eq!(
+                unique_tramps.len(),
+                2,
+                "20 functions across 2 signatures must share exactly 2 entry trampolines"
+            );
+
+            let km2 = compile_kernel_module_cached_with_opts(
+                &m,
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+                Some(&dir),
+                Some(digest),
+            )
+            .expect("cached replay");
+            assert!(km2.replayed_from_code_dir());
+            let unique_tramps2: std::collections::HashSet<usize> =
+                km2.trampolines.iter().map(|&p| p as usize).collect();
+            assert_eq!(unique_tramps2.len(), 2);
+
+            let mem = KernelMemory::empty();
+            let poll = AtomicU64::new(0);
+            for km in [&km1, &km2] {
+                for i in 0..10u32 {
+                    let mut fuel = FuelCell::unlimited();
+                    let mut tls = 0i64;
+                    let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+                    let out = km
+                        .run_entry(i, &[100], &mem, &poll, &mut fuel, &mut tls, br)
+                        .expect("run unary");
+                    assert_eq!(out, vec![100 + i64::from(i)]);
+                }
+                for i in 0..10u32 {
+                    let mut fuel = FuelCell::unlimited();
+                    let mut tls = 0i64;
+                    let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+                    let out = km
+                        .run_entry(10 + i, &[40, 2], &mem, &poll, &mut fuel, &mut tls, br)
+                        .expect("run binary");
+                    assert_eq!(out, vec![42 + i64::from(i)]);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    #[test]
+    fn fuel_sentinel_propagates_traps_across_nested_calls() {
+        // func 0 calls func 1 directly; func 1 calls func 2 indirectly via `call.dyn`; func 2
+        // divides by v0 (traps DivByZero when v0 == 0, returns 100/v0 otherwise).
+        let src = "\
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = call 1(v0)
+  v2 = i64.const 1
+  v3 = i64.add v1 v2
+  return v3
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = ref.func 2
+  v2 = call.dyn (i64) -> (i64) v1 (v0)
+  return v2
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 100
+  v2 = i64.div_s v1 v0
+  return v2
+}
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        for freezable in [false, true] {
+            let km = compile_kernel_module_freezable(&m, BoundMode::DynamicVmCtx, freezable)
+                .expect("compile");
+            let mem = KernelMemory::empty();
+            let poll = AtomicU64::new(0);
+
+            // Normal return: `100 / 4 + 1 == 26` and metered fuel decrements by 3 function entries.
+            let mut fuel = FuelCell::metered(10);
+            let mut tls = 0i64;
+            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let out = km
+                .run_entry(0, &[4], &mem, &poll, &mut fuel, &mut tls, br)
+                .expect("normal return");
+            assert_eq!(out, vec![26]);
+            assert_eq!(fuel.remaining, 7);
+
+            // Exact zero fuel on return (fuel == 3 for 3 entries) must still succeed cleanly!
+            let mut fuel_exact = FuelCell::metered(3);
+            let mut tls = 0i64;
+            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let out_exact = km
+                .run_entry(0, &[5], &mem, &poll, &mut fuel_exact, &mut tls, br)
+                .expect("exact zero fuel return must not trip negative sentinel");
+            assert_eq!(out_exact, vec![21]);
+            assert_eq!(fuel_exact.remaining, 0);
+
+            // Trap propagation: v0 == 0 traps DivByZero through both CallIndirect and Call.
+            let mut fuel_trap = FuelCell::metered(10);
+            let mut tls = 0i64;
+            let br: Arc<dyn KernelBridge> = Arc::new(crate::LeafBridge::default());
+            let err = km
+                .run_entry(0, &[0], &mem, &poll, &mut fuel_trap, &mut tls, br)
+                .expect_err("div by zero must propagate through sentinel");
+            assert_eq!(err, Trap::DivByZero);
+            assert_eq!(fuel_trap.remaining, 7);
+        }
     }
 }

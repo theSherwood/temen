@@ -204,8 +204,23 @@ mod live {
     /// break, and is checked in [`arena_base`]; and a cranelift-jit upgrade must re-run `code_ranges`' tests,
     /// which check the range against the OS's own record of the reservation where one is cheap
     /// (Windows' `VirtualQuery`).
-    pub(crate) fn arena_module(mut builder: JITBuilder) -> Result<NewModule, crate::JitError> {
-        let arena = ArenaMemoryProvider::new_with_size(ARENA)
+    #[cfg(test)]
+    pub(crate) fn arena_module(builder: JITBuilder) -> Result<NewModule, crate::JitError> {
+        arena_module_sized(builder, ARENA)
+    }
+
+    /// Like [`arena_module`], reserving a page-rounded arena of `size` bytes (clamped to
+    /// `[MIN_ARENA, ARENA]`) so small modules and runtime trampoline tables do not each claim
+    /// 256 MiB of virtual address space / Windows commit (`#3414`, `#3006`).
+    pub(crate) fn arena_module_sized(
+        mut builder: JITBuilder,
+        size: usize,
+    ) -> Result<NewModule, crate::JitError> {
+        const MIN_ARENA: usize = 256 << 10;
+        let page = crate::mem::page_size();
+        let clamped = size.clamp(MIN_ARENA, ARENA);
+        let arena_bytes = clamped.div_ceil(page).saturating_mul(page).min(ARENA);
+        let arena = ArenaMemoryProvider::new_with_size(arena_bytes)
             .map_err(|e| crate::JitError::Backend(format!("JIT code arena: {e}")))?;
         builder.memory_provider(Box::new(arena));
         let mut new = NewModule {
@@ -215,10 +230,10 @@ mod live {
         };
         let base = arena_base(&mut new)?;
         let slot = TABLE
-            .claim(base, base + ARENA)
+            .claim(base, base + arena_bytes)
             .ok_or(crate::JitError::Unsupported("too many live JIT modules"))?;
         new.slot = Some(CodeSlot(slot));
-        new.range = (base, base + ARENA);
+        new.range = (base, base + arena_bytes);
         Ok(new)
     }
 

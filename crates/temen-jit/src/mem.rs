@@ -81,6 +81,9 @@ pub(crate) struct GuestWindow {
     base: *mut u8,
     mapped: usize, // backed RW bytes `[0, mapped)` (the logical window the guest declared)
     total: usize,  // full reservation length: reserved (page-rounded) + one guard page
+    /// Set whenever a §13 `SharedRegion` aliases into this reservation (`map_shared`); aliased
+    /// windows are always `munmap`ed directly on drop rather than recycled into the anonymous pool.
+    has_aliases: core::sync::atomic::AtomicBool,
 }
 
 // D66 — a child-domain task owns its window and is resumed by whichever worker claims it, so the
@@ -88,6 +91,113 @@ pub(crate) struct GuestWindow {
 // goes through the resumed child's own frames on the thread running it, and `Drop` releases from
 // whichever thread finishes the task. The raw pointer is the only reason `Send` is not derived.
 unsafe impl Send for GuestWindow {}
+
+/// Bounded process-wide pool of clean, guaranteed-zeroed `PROT_NONE` Unix anonymous reservations
+/// (`#3414`) so repeated domain activations avoid `mmap`/`munmap` VMA lock churn without holding
+/// physical RSS or starving `va_pool`.
+#[cfg(all(unix, not(loom)))]
+mod window_pool {
+    use std::sync::Mutex;
+
+    /// Maximum single reservation size eligible for pooling (64 MiB); larger windows release
+    /// immediately so giant reservations never sit idle against `va_pool`.
+    const MAX_SLOT_BYTES: usize = 64 << 20;
+    /// Maximum aggregate virtual address space held idle across all pooled slots (256 MiB).
+    const MAX_TOTAL_BYTES: usize = 256 << 20;
+    /// Maximum number of idle slots kept across all sizes.
+    const MAX_SLOTS: usize = 32;
+
+    struct PooledSlot {
+        base: usize,
+        total: usize,
+    }
+
+    struct PoolState {
+        slots: Vec<PooledSlot>,
+        total_bytes: usize,
+    }
+
+    static POOL: Mutex<PoolState> = Mutex::new(PoolState {
+        slots: Vec::new(),
+        total_bytes: 0,
+    });
+
+    /// Pop an exact-`total`-byte clean `PROT_NONE` reservation from the pool, if available.
+    pub(super) fn take(total: usize) -> *mut u8 {
+        if total == 0 || total > MAX_SLOT_BYTES {
+            return std::ptr::null_mut();
+        }
+        let mut st = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.slots.iter().rposition(|s| s.total == total) {
+            let slot = st.slots.swap_remove(pos);
+            st.total_bytes = st.total_bytes.saturating_sub(slot.total);
+            return slot.base as *mut u8;
+        }
+        std::ptr::null_mut()
+    }
+
+    /// Return a pure-anonymous reservation `[base, base + total)` to the pool after resetting it
+    /// to guaranteed-zeroed `PROT_NONE`. Returns `true` if retained in the pool, `false` if the
+    /// caller must `pal::release` it directly.
+    ///
+    /// # Safety
+    /// `[base, base + total)` must be an exclusive pure-anonymous reservation from `pal::reserve`
+    /// with no live references or external shared-region aliases.
+    pub(super) unsafe fn recycle(base: *mut u8, total: usize) -> bool {
+        if base.is_null() || total == 0 || total > MAX_SLOT_BYTES {
+            return false;
+        }
+        // Check capacity before doing the reset syscalls; release if the pool is already full.
+        {
+            let st = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if st.slots.len() >= MAX_SLOTS || st.total_bytes.saturating_add(total) > MAX_TOTAL_BYTES
+            {
+                return false;
+            }
+        }
+        if !reset_zeroed_none(base, total) {
+            return false;
+        }
+        let mut st = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if st.slots.len() >= MAX_SLOTS || st.total_bytes.saturating_add(total) > MAX_TOTAL_BYTES {
+            return false;
+        }
+        st.total_bytes += total;
+        st.slots.push(PooledSlot {
+            base: base as usize,
+            total,
+        });
+        true
+    }
+
+    /// Reset `[base, base + total)` to guaranteed-zeroed `PROT_NONE` pages (cross-tenant safety).
+    #[cfg(target_os = "linux")]
+    unsafe fn reset_zeroed_none(base: *mut u8, total: usize) -> bool {
+        // On Linux anonymous `MAP_PRIVATE` mappings, `madvise(MADV_DONTNEED)` synchronously drops
+        // every physical page and guarantees zero-fill on next fault (unlike `MADV_FREE`).
+        // Re-protecting the whole span `PROT_NONE` also merges any split VMAs back into one.
+        if libc::mprotect(base as *mut libc::c_void, total, libc::PROT_NONE) != 0 {
+            return false;
+        }
+        libc::madvise(base as *mut libc::c_void, total, libc::MADV_DONTNEED) == 0
+    }
+
+    /// Reset `[base, base + total)` on non-Linux Unix (e.g. macOS): `MADV_DONTNEED`/`MADV_FREE`
+    /// do not guarantee zeroing on macOS, so atomically replace with fresh anonymous `PROT_NONE`
+    /// pages via `MAP_FIXED`.
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn reset_zeroed_none(base: *mut u8, total: usize) -> bool {
+        let p = libc::mmap(
+            base as *mut libc::c_void,
+            total,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        p == base as *mut libc::c_void
+    }
+}
 
 impl GuestWindow {
     /// Reserve `reserved` bytes (page-rounded) + a guard page as inaccessible, then commit the
@@ -105,15 +215,24 @@ impl GuestWindow {
                 base: std::ptr::null_mut(),
                 mapped: 0,
                 total: 0,
+                has_aliases: core::sync::atomic::AtomicBool::new(false),
             });
         }
         let page = pal::page_size();
         let reserved = reserved.max(mapped);
         let rw = round_up(mapped, page);
         let total = round_up(reserved, page) + trailing_guard();
-        // SAFETY: a fresh inaccessible reservation (a huge `reserved` costs only virtual address
-        // space until pages are committed/touched). Checked non-null below.
-        let base = unsafe { pal::reserve(total) };
+        #[cfg(all(unix, not(loom)))]
+        let pooled = window_pool::take(total);
+        #[cfg(not(all(unix, not(loom))))]
+        let pooled: *mut u8 = std::ptr::null_mut();
+        // SAFETY: either a clean `PROT_NONE` reservation from `window_pool` or a fresh inaccessible
+        // reservation (a huge `reserved` costs only virtual address space until committed/touched).
+        let base = if !pooled.is_null() {
+            pooled
+        } else {
+            unsafe { pal::reserve(total) }
+        };
         if base.is_null() {
             return None;
         }
@@ -122,6 +241,7 @@ impl GuestWindow {
             base,
             mapped,
             total,
+            has_aliases: core::sync::atomic::AtomicBool::new(false),
         };
         // SAFETY: commit the backed prefix `[0, rw)` read/write; the tail + guard stay inaccessible
         // so any access past `mapped` faults.
@@ -398,6 +518,8 @@ impl GuestWindow {
         if end > max {
             return Err(errno::EINVAL);
         }
+        self.has_aliases
+            .store(true, core::sync::atomic::Ordering::Release);
         #[cfg(unix)]
         {
             let _ = os_section;
@@ -548,6 +670,15 @@ pub(crate) fn fault_range_of(base: *mut u8, reserved: usize) -> (usize, usize) {
 impl Drop for GuestWindow {
     fn drop(&mut self) {
         if !self.base.is_null() {
+            #[cfg(all(unix, not(loom)))]
+            {
+                if !self.has_aliases.load(core::sync::atomic::Ordering::Acquire) {
+                    // SAFETY: exclusive pure-anonymous reservation with no external aliases.
+                    if unsafe { window_pool::recycle(self.base, self.total) } {
+                        return;
+                    }
+                }
+            }
             // SAFETY: releasing exactly the reservation we created.
             unsafe { pal::release(self.base, self.total) };
         }
@@ -3199,5 +3330,55 @@ mod moved_scope_tests {
             found != own && found != "0x0",
             "the exit did not read thread 2's chain: found={found} own={own}"
         );
+    }
+}
+
+#[cfg(all(test, unix, not(loom)))]
+mod window_pool_tests {
+    use super::*;
+
+    #[test]
+    fn window_pool_reuses_and_zeroes_cross_tenant_pages() {
+        let size = page_size() * 8;
+        let first_base = {
+            let mut w1 = GuestWindow::try_new(size, size).expect("alloc w1");
+            w1.rw_mut().fill(0xAA);
+            assert!(w1.protect(0, page_size() as u64, Prot::None));
+            assert!(w1.protect(page_size() as u64, page_size() as u64, Prot::Ro));
+            w1.base() as usize
+        };
+
+        let mut w2 = GuestWindow::try_new(size, size).expect("alloc w2");
+        assert_eq!(
+            w2.base() as usize,
+            first_base,
+            "same-sized pure-anonymous window should recycle from window_pool"
+        );
+        // Every page must be writable again and strictly zeroed (no cross-tenant data leak).
+        assert!(
+            w2.rw_mut().iter().all(|&b| b == 0),
+            "recycled pooled window leaked non-zero bytes"
+        );
+        w2.rw_mut()[0] = 0x55;
+        w2.rw_mut()[page_size()] = 0x77;
+    }
+
+    #[test]
+    fn aliased_window_is_excluded_from_pool() {
+        let size = page_size() * 6;
+        let mut w = GuestWindow::try_new(size, size).expect("alloc w");
+        w.rw_mut().fill(0xCC);
+        w.has_aliases
+            .store(true, core::sync::atomic::Ordering::Release);
+        let addr = w.base() as usize;
+        drop(w);
+        // Even if the OS happens to reuse the same VA later, the pool must not have cached `addr`.
+        // Verify directly via `window_pool::take` that `size + trailing_guard()` is absent.
+        let total = round_up(size, page_size()) + trailing_guard();
+        let taken = window_pool::take(total);
+        if !taken.is_null() {
+            assert_ne!(taken as usize, addr);
+            unsafe { pal::release(taken, total) };
+        }
     }
 }
