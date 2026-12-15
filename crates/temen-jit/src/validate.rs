@@ -1002,6 +1002,77 @@ pub(crate) mod x86 {
         checked: bool,
     }
 
+    /// Borrowed view of an out-edge's abstract state: a refining `jcc` can only differ from `fall`
+    /// in `regs` and `checked`, while `slots`, `copies`, `slot_copies`, and `slot_lin` are shared
+    /// with `base`. Eliminates cloning `State`'s heap `Vec`s at block exit and on every edge query.
+    #[derive(Clone, Copy)]
+    struct EdgeView<'a> {
+        regs: &'a [Fact; 16],
+        checked: bool,
+        base: &'a State,
+    }
+
+    impl<'a> EdgeView<'a> {
+        fn to_state(self) -> State {
+            State {
+                regs: *self.regs,
+                slots: self.base.slots.clone(),
+                copies: self.base.copies,
+                slot_copies: self.base.slot_copies.clone(),
+                slot_lin: self.base.slot_lin.clone(),
+                checked: self.checked,
+            }
+        }
+    }
+
+    /// Result of `Cfg::edge`: either a zero-copy borrow of `Out`'s `fall`/`taken` edge, or a
+    /// boxed merged `(regs, checked)` for the rare case where a `jcc` targets the same block on
+    /// both edges with a taken override (keeps `Edge` compact at 32 bytes).
+    enum Edge<'a> {
+        View(EdgeView<'a>),
+        Merged {
+            regs: Box<[Fact; 16]>,
+            checked: bool,
+            base: &'a State,
+        },
+    }
+
+    impl<'a> Edge<'a> {
+        fn as_view(&self) -> EdgeView<'_> {
+            match self {
+                Edge::View(v) => *v,
+                Edge::Merged {
+                    regs,
+                    checked,
+                    base,
+                } => EdgeView {
+                    regs,
+                    checked: *checked,
+                    base,
+                },
+            }
+        }
+    }
+
+    /// Reusable scratch buffers for `State::meet_assign` across a function's `propose` fixpoint.
+    #[derive(Default)]
+    struct MeetScratch {
+        touched: Vec<i16>,
+        keyed: Vec<((i16, i16, i64), i16, i32)>,
+        slot_lin_out: Vec<(i16, CopyOf)>,
+    }
+
+    /// Reusable scratch buffers for `transfer_block` across all blocks in a function.
+    #[derive(Default)]
+    struct TransferScratch {
+        slot_vals: Vec<(i64, Sym)>,
+        vn: Vec<(Vn, u32)>,
+        pending_lin: Vec<(i16, CopyOf)>,
+        next_pending: Vec<(i16, CopyOf)>,
+        /// `(sym_id, slot_off, sym_off)` buffer for `O(n log n)` `slot_copies` export.
+        slot_id_buf: Vec<(u32, i64, i64)>,
+    }
+
     impl State {
         /// Nothing known: the state a block-local derivation starts from, which therefore holds of
         /// every execution that reaches the block.
@@ -1064,33 +1135,32 @@ pub(crate) mod x86 {
                 checked: false,
             }
         }
-        fn meet(&self, other: &State) -> State {
-            let mut regs = self.regs;
-            for (r, &o) in regs.iter_mut().zip(other.regs.iter()) {
-                *r = r.meet(o);
-            }
-            // A slot survives the meet only with a fact both paths imply. Keeping only this state's
-            // offsets is complete: an offset the other state tracks but this one does not meets to
-            // `Unknown` here anyway (`slot_get` reads `Unknown` for an untracked offset).
-            let mut slots = Vec::new();
-            for s in &self.slots {
-                let fact = s.fact.meet(other.slot_get(s.off));
-                if fact != Fact::Unknown {
-                    slots.push(Slot { off: s.off, fact });
-                }
-            }
-            // A register stays tied if both paths imply the same tie — including when one path
-            // names an equivalent slot via `slot_copies` (`slot[a] == slot[b] + k`), or when one
-            // path has a constant operand that collapses `Lin` to a simpler `Slot`/`Reg`/`Const`.
-            let copies = std::array::from_fn(|r| match (self.copies[r], other.copies[r]) {
+        /// Copy `src` into `self`, reusing the backing `Vec` allocations.
+        fn copy_from(&mut self, src: &State) {
+            self.regs = src.regs;
+            self.slots.clear();
+            self.slots.extend_from_slice(&src.slots);
+            self.copies = src.copies;
+            self.slot_copies.clear();
+            self.slot_copies.extend_from_slice(&src.slot_copies);
+            self.slot_lin.clear();
+            self.slot_lin.extend_from_slice(&src.slot_lin);
+            self.checked = src.checked;
+        }
+        fn meet_assign(&mut self, other: EdgeView<'_>, scratch: &mut MeetScratch) {
+            let other_st = other.base;
+            // Compute `copies` and `slot_lin` before mutating `self.regs`, `self.slots`, or
+            // `self.slot_copies` so `implies_lin_with_regs` / `implies_slot_lin` see `self`'s
+            // exact pre-meet facts and roots.
+            let copies = std::array::from_fn(|r| match (self.copies[r], other_st.copies[r]) {
                 (a, b) if a == b => a,
-                (Some(CopyOf::Reg(b, d)), _) if other.reg_reg_disp(r, b) == Some(d) => {
+                (Some(CopyOf::Reg(b, d)), _) if other_st.reg_reg_disp(r, b) == Some(d) => {
                     Some(CopyOf::Reg(b, d))
                 }
                 (_, Some(CopyOf::Reg(b, d))) if self.reg_reg_disp(r, b) == Some(d) => {
                     Some(CopyOf::Reg(b, d))
                 }
-                (Some(CopyOf::Slot(o, d)), _) if other.reg_slot_disp(r, o) == Some(d) => {
+                (Some(CopyOf::Slot(o, d)), _) if other_st.reg_slot_disp(r, o) == Some(d) => {
                     Some(CopyOf::Slot(o, d))
                 }
                 (_, Some(CopyOf::Slot(o, d))) if self.reg_slot_disp(r, o) == Some(d) => {
@@ -1106,7 +1176,9 @@ pub(crate) mod x86 {
                         },
                     ),
                     _,
-                ) if other.implies_lin(r, base, index, scale, disp) => Some(c),
+                ) if other_st.implies_lin_with_regs(other.regs, r, base, index, scale, disp) => {
+                    Some(c)
+                }
                 (
                     _,
                     Some(
@@ -1117,86 +1189,132 @@ pub(crate) mod x86 {
                             disp,
                         },
                     ),
-                ) if self.implies_lin(r, base, index, scale, disp) => Some(c),
+                ) if self.implies_lin_with_regs(&self.regs, r, base, index, scale, disp) => Some(c),
+                // Both `reg_slot_disp(r, _)` and `reg_reg_disp(r, b < r)` require `copies[r]` to
+                // be `Some`, so when either side has `None` the fallback is guaranteed `None`.
+                (None, _) | (_, None) => None,
                 // Two paths may tie `r` via different slot roots that still share a common
                 // intermediate slot, or both prove `r == reg[b] + d` for a lower register `b < r`.
                 _ => self
                     .slot_copies
                     .iter()
-                    .chain(&other.slot_copies)
+                    .chain(&other_st.slot_copies)
                     .flat_map(|&(d, s, _)| [d, s])
                     .find_map(|o| {
                         let d = self.reg_slot_disp(r, o)?;
-                        (other.reg_slot_disp(r, o) == Some(d)).then_some(CopyOf::Slot(o, d))
+                        (other_st.reg_slot_disp(r, o) == Some(d)).then_some(CopyOf::Slot(o, d))
                     })
                     .or_else(|| {
                         (0..r).find_map(|b| {
                             let d = self.reg_reg_disp(r, b as u8)?;
-                            (other.reg_reg_disp(r, b as u8) == Some(d))
+                            (other_st.reg_reg_disp(r, b as u8) == Some(d))
                                 .then_some(CopyOf::Reg(b as u8, d))
                         })
                     }),
             });
-            // Exact meet of affine slot-to-slot equivalence classes: two slots `u, v` have the
-            // same constant offset `slot[u] - slot[v]` on both paths iff they share roots in both
-            // `self` and `other` with matching displacement difference (`d_self(u) - d_other(u)`).
-            // Preserves common ties even when the two paths canonicalized them under different
-            // root slots (e.g. `(-280, -360, 16)` vs `(-360, -392, -136), (-280, -392, -120)`).
-            let mut slot_copies: Vec<(i16, i16, i32)> = Vec::new();
-            if !self.slot_copies.is_empty() && !other.slot_copies.is_empty() {
-                let mut touched: Vec<i16> = self
-                    .slot_copies
-                    .iter()
-                    .flat_map(|&(d, s, _)| [d, s])
-                    .collect();
-                touched.sort_unstable();
-                touched.dedup();
-                let mut keyed: Vec<((i16, i16, i64), i16, i32)> = touched
-                    .into_iter()
-                    .map(|o| {
-                        let (rs, ds) = self.slot_root(o);
-                        let (ro, do_) = other.slot_root(o);
-                        ((rs, ro, i64::from(ds) - i64::from(do_)), o, ds)
-                    })
-                    .collect();
-                keyed.sort_unstable();
+            let mut update_slot_lin = false;
+            if (!self.slot_lin.is_empty() || !other_st.slot_lin.is_empty())
+                && self.slot_lin != other_st.slot_lin
+            {
+                update_slot_lin = true;
+                scratch.slot_lin_out.clear();
+                for &(dst, tie) in &self.slot_lin {
+                    if other_st.implies_slot_lin(dst, tie) {
+                        scratch.slot_lin_out.push((dst, tie));
+                    }
+                }
+                for &(dst, tie) in &other_st.slot_lin {
+                    if !scratch.slot_lin_out.iter().any(|&(d, _)| d == dst)
+                        && self.implies_slot_lin(dst, tie)
+                    {
+                        scratch.slot_lin_out.push((dst, tie));
+                    }
+                }
+                scratch.slot_lin_out.sort_by_key(|&(dst, _)| dst);
+            }
+            // Exact meet of affine slot-to-slot equivalence classes (fast-pathed when equal/empty).
+            if self.slot_copies.is_empty() || other_st.slot_copies.is_empty() {
+                self.slot_copies.clear();
+            } else if self.slot_copies != other_st.slot_copies {
+                scratch.touched.clear();
+                for &(d, s, _) in &self.slot_copies {
+                    scratch.touched.push(d);
+                    scratch.touched.push(s);
+                }
+                scratch.touched.sort_unstable();
+                scratch.touched.dedup();
+                scratch.keyed.clear();
+                for &o in &scratch.touched {
+                    let (rs, ds) = self.slot_root(o);
+                    let (ro, do_) = other_st.slot_root(o);
+                    scratch
+                        .keyed
+                        .push(((rs, ro, i64::from(ds) - i64::from(do_)), o, ds));
+                }
+                scratch.keyed.sort_unstable();
+                self.slot_copies.clear();
                 let mut i = 0;
-                while i < keyed.len() {
-                    let key = keyed[i].0;
-                    let (_, root_o, root_d) = keyed[i];
+                while i < scratch.keyed.len() {
+                    let key = scratch.keyed[i].0;
+                    let (_, root_o, root_d) = scratch.keyed[i];
                     let mut j = i + 1;
-                    while j < keyed.len() && keyed[j].0 == key {
-                        let (_, o, d) = keyed[j];
+                    while j < scratch.keyed.len() && scratch.keyed[j].0 == key {
+                        let (_, o, d) = scratch.keyed[j];
                         if let Some(disp) = d.checked_sub(root_d) {
-                            slot_copies.push((o, root_o, disp));
+                            self.slot_copies.push((o, root_o, disp));
                         }
                         j += 1;
                     }
                     i = j;
                 }
-                slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
+                self.slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
             }
-            let mut slot_lin: Vec<(i16, CopyOf)> = self
-                .slot_lin
-                .iter()
-                .copied()
-                .filter(|&(dst, tie)| other.implies_slot_lin(dst, tie))
-                .collect();
-            for &(dst, tie) in &other.slot_lin {
-                if !slot_lin.iter().any(|&(d, _)| d == dst) && self.implies_slot_lin(dst, tie) {
-                    slot_lin.push((dst, tie));
+            self.copies = copies;
+            if update_slot_lin {
+                self.slot_lin.clear();
+                self.slot_lin.extend_from_slice(&scratch.slot_lin_out);
+            }
+            for (r, &o) in self.regs.iter_mut().zip(other.regs.iter()) {
+                *r = r.meet(o);
+            }
+            // Sorted two-pointer merge over `self.slots` and `other.base.slots` (`O(N + M)`):
+            // a slot survives only with a fact both paths imply.
+            {
+                let mut wi = 0usize;
+                let mut j = 0usize;
+                let oslots = &other_st.slots;
+                for i in 0..self.slots.len() {
+                    let s = self.slots[i];
+                    while j < oslots.len() && oslots[j].off < s.off {
+                        j += 1;
+                    }
+                    if j < oslots.len() && oslots[j].off == s.off {
+                        let fact = s.fact.meet(oslots[j].fact);
+                        if fact != Fact::Unknown {
+                            self.slots[wi] = Slot { off: s.off, fact };
+                            wi += 1;
+                        }
+                        j += 1;
+                    }
                 }
+                self.slots.truncate(wi);
             }
-            slot_lin.sort_by_key(|&(dst, _)| dst);
             // The check dominates a point only if it dominates on both incoming paths.
-            State {
-                regs,
-                slots,
-                copies,
-                slot_copies,
-                slot_lin,
-                checked: self.checked && other.checked,
-            }
+            self.checked = self.checked && other.checked;
+        }
+        #[cfg(test)]
+        fn meet(&self, other: &State) -> State {
+            let mut out = self.clone();
+            let mut scratch = MeetScratch::default();
+            out.meet_assign(
+                EdgeView {
+                    regs: &other.regs,
+                    checked: other.checked,
+                    base: other,
+                },
+                &mut scratch,
+            );
+            out
         }
         /// Whether `self` proves `slot[dst] == base + index * scale + disp`: either directly via
         /// `self.slot_lin`, or because one slot operand is a known `Fact::Const` in `self` and the
@@ -1248,9 +1366,19 @@ pub(crate) mod x86 {
         /// Canonical `(root_slot, offset)` for `o` under `self.slot_copies`, such that
         /// `slot[o] == slot[root_slot] + offset`.
         fn slot_root(&self, o: i16) -> (i16, i32) {
-            match self.slot_copies.iter().find(|&&(dst, _, _)| dst == o) {
-                Some(&(_, src, disp)) if src < o => (src, disp),
-                _ => (o, 0),
+            match self
+                .slot_copies
+                .binary_search_by_key(&o, |&(dst, _, _)| dst)
+            {
+                Ok(idx) => {
+                    let (_, src, disp) = self.slot_copies[idx];
+                    if src < o {
+                        (src, disp)
+                    } else {
+                        (o, 0)
+                    }
+                }
+                Err(_) => (o, 0),
             }
         }
         /// If `self` proves `slot[dst] == slot[src] + disp`, return `Some(disp)`.
@@ -1333,8 +1461,9 @@ pub(crate) mod x86 {
         /// directly via `self.copies[r]` (allowing equivalent `Reg`/`Slot` atom substitution), or
         /// because one operand is a known `Fact::Const` in `self` and the remaining single-atom
         /// identity holds.
-        fn implies_lin(
+        fn implies_lin_with_regs(
             &self,
+            regs: &[Fact; 16],
             r: usize,
             base: Option<Atom>,
             index: Atom,
@@ -1387,7 +1516,7 @@ pub(crate) mod x86 {
             }
             let atom_const = |a: Atom| -> Option<i64> {
                 let f = match a {
-                    Atom::Reg(reg) => self.regs[usize::from(reg)],
+                    Atom::Reg(reg) => regs[usize::from(reg)],
                     Atom::Slot(o) => self.slot_get(i64::from(o)),
                 };
                 match f {
@@ -1421,7 +1550,7 @@ pub(crate) mod x86 {
                         }
                     }
                     None => {
-                        if self.regs[r] == Fact::Const(total) {
+                        if regs[r] == Fact::Const(total) {
                             return true;
                         }
                     }
@@ -1438,24 +1567,49 @@ pub(crate) mod x86 {
             false
         }
         /// The fact spilled to the 8-byte slot at `off`, or `Unknown` if no slot is tracked there.
+        /// `self.slots` is strictly sorted by `off`.
         fn slot_get(&self, off: i64) -> Fact {
-            self.slots
-                .iter()
-                .find(|s| s.off == off)
-                .map_or(Fact::Unknown, |s| s.fact)
+            match self.slots.binary_search_by_key(&off, |s| s.off) {
+                Ok(i) => self.slots[i].fact,
+                Err(_) => Fact::Unknown,
+            }
         }
-        /// Record `fact` in the 8-byte slot at `off`, whose bytes the caller has already clobbered
-        /// (so no slot overlaps `off`, and this cannot leave two slots at one offset).
-        fn slot_set(&mut self, off: i64, fact: Fact) {
-            if fact == Fact::Unknown {
+        /// Forget every slot that overlaps the bytes `[lo, hi)`. `self.slots` is strictly sorted
+        /// by `off`, so overlapping slots form one contiguous slice.
+        fn clobber(&mut self, lo: i64, hi: i64) {
+            if self.slots.is_empty() || lo >= hi {
                 return;
             }
-            self.slots.push(Slot { off, fact });
+            let start = self
+                .slots
+                .partition_point(|e| e.off.saturating_add(8) <= lo);
+            let end = start + self.slots[start..].partition_point(|e| e.off < hi);
+            if start < end {
+                self.slots.drain(start..end);
+            }
         }
-        /// Forget every slot that overlaps the bytes `[lo, hi)`.
-        fn clobber(&mut self, lo: i64, hi: i64) {
-            self.slots
-                .retain(|e| !(e.off < hi && lo < e.off.saturating_add(8)));
+        /// Clobber `[lo, lo + 8)` and set slot `lo` to `fact` in one binary search, overwriting
+        /// an existing aligned slot in place without shifting the sorted vector.
+        fn slot_write_8(&mut self, lo: i64, fact: Fact) {
+            let hi = lo.saturating_add(8);
+            let start = self
+                .slots
+                .partition_point(|e| e.off.saturating_add(8) <= lo);
+            let end = start + self.slots[start..].partition_point(|e| e.off < hi);
+            if end == start + 1 && self.slots[start].off == lo {
+                if fact != Fact::Unknown {
+                    self.slots[start].fact = fact;
+                } else {
+                    self.slots.remove(start);
+                }
+            } else {
+                if start < end {
+                    self.slots.drain(start..end);
+                }
+                if fact != Fact::Unknown {
+                    self.slots.insert(start, Slot { off: lo, fact });
+                }
+            }
         }
         fn clear_slots(&mut self) {
             self.slots.clear();
@@ -1530,42 +1684,81 @@ pub(crate) mod x86 {
     }
 
     /// The edge condition the checker requires of the proposed states (`out ⊑ inn`): every fact
-    /// `inn` asserts is implied by `out`, in the registers and the slots alike.
-    fn implies(out: &State, inn: &State) -> bool {
-        out.regs
-            .iter()
-            .zip(&inn.regs)
-            .all(|(&o, &i)| o.meet(i) == i)
-            && inn
-                .slots
+    /// `inn` asserts is implied by `out`, in the registers and the slots alike. Operates directly on
+    /// a borrowed [`EdgeView`] with zero `State` cloning and an `O(N + M)` two-pointer walk over
+    /// sorted `slots`.
+    fn implies_view(out: EdgeView<'_>, inn: &State) -> bool {
+        let out_st = out.base;
+        (!inn.checked || out.checked)
+            && out
+                .regs
                 .iter()
-                .all(|s| out.slot_get(s.off).meet(s.fact) == s.fact)
+                .zip(&inn.regs)
+                .all(|(&o, &i)| o == i || o.meet(i) == i)
+            && {
+                // Two-pointer walk over strictly sorted `out_st.slots` and `inn.slots`.
+                let oslots = &out_st.slots;
+                let mut oi = 0usize;
+                let mut ok = true;
+                for s in &inn.slots {
+                    while oi < oslots.len() && oslots[oi].off < s.off {
+                        oi += 1;
+                    }
+                    if oi < oslots.len() && oslots[oi].off == s.off {
+                        let of = oslots[oi].fact;
+                        if of != s.fact && of.meet(s.fact) != s.fact {
+                            ok = false;
+                            break;
+                        }
+                        oi += 1;
+                    } else if Fact::Unknown.meet(s.fact) != s.fact {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
             // A register tie, like `checked`, may be asserted only where the out-state implies it.
-            && inn
-                .copies
-                .iter()
-                .enumerate()
-                .all(|(r, i)| match *i {
-                    None => true,
-                    Some(CopyOf::Reg(b, d)) => out.reg_reg_disp(r, b) == Some(d),
-                    Some(CopyOf::Slot(o, d)) => out.reg_slot_disp(r, o) == Some(d),
-                    Some(CopyOf::Lin {
-                        base,
-                        index,
-                        scale,
-                        disp,
-                    }) => out.implies_lin(r, base, index, scale, disp),
-                })
-            && inn
-                .slot_copies
-                .iter()
-                .all(|&(dst, src, disp)| out.slot_slot_disp(dst, src) == Some(disp))
-            && inn
-                .slot_lin
-                .iter()
-                .all(|&(dst, tie)| out.implies_slot_lin(dst, tie))
-            // `checked` is a fact too: a proposal may assert it only where the out-state has it.
-            && (!inn.checked || out.checked)
+            && (out_st.copies == inn.copies
+                || inn
+                    .copies
+                    .iter()
+                    .enumerate()
+                    .all(|(r, i)| match *i {
+                        None => true,
+                        Some(c) if out_st.copies[r] == Some(c) => true,
+                        Some(CopyOf::Reg(b, d)) => out_st.reg_reg_disp(r, b) == Some(d),
+                        Some(CopyOf::Slot(o, d)) => out_st.reg_slot_disp(r, o) == Some(d),
+                        Some(CopyOf::Lin {
+                            base,
+                            index,
+                            scale,
+                            disp,
+                        }) => out_st.implies_lin_with_regs(out.regs, r, base, index, scale, disp),
+                    }))
+            && (inn.slot_copies.is_empty()
+                || out_st.slot_copies == inn.slot_copies
+                || inn
+                    .slot_copies
+                    .iter()
+                    .all(|&(dst, src, disp)| out_st.slot_slot_disp(dst, src) == Some(disp)))
+            && (inn.slot_lin.is_empty()
+                || out_st.slot_lin == inn.slot_lin
+                || inn
+                    .slot_lin
+                    .iter()
+                    .all(|&(dst, tie)| out_st.implies_slot_lin(dst, tie)))
+    }
+
+    fn implies(out: &State, inn: &State) -> bool {
+        implies_view(
+            EdgeView {
+                regs: &out.regs,
+                checked: out.checked,
+                base: out,
+            },
+            inn,
+        )
     }
 
     /// What the transfer reads besides the instruction: the function's bytes (a compare bound sits
@@ -1677,12 +1870,17 @@ pub(crate) mod x86 {
         matches!(d.kind, Kind::DirectJmp { .. }) && ctx.call_reloc(pos, d).is_some()
     }
 
-    /// A function's machine CFG: the block leaders, each block's decoded instructions, and each
-    /// block's successors (indices into `leaders`).
+    /// A function's machine CFG in flat CSR layout: all decoded instructions in one contiguous
+    /// `insns` buffer, all successor indices in one contiguous `succ_buf`, and pre-sliced block
+    /// relocation spans (`reloc_spans`) so `transfer_block` avoids binary-searching `ctx.relocs`
+    /// on every immediate operand.
     struct Cfg {
         leaders: Vec<usize>,
-        blocks: Vec<Vec<(usize, Decoded)>>,
-        succs: Vec<Vec<usize>>,
+        insns: Vec<(usize, Decoded)>,
+        block_spans: Vec<(u32, u32)>,
+        succ_buf: Vec<usize>,
+        succ_spans: Vec<(u32, u32)>,
+        reloc_spans: Vec<(u32, u32)>,
         /// For a block that ends in a `jcc`: the blocks its taken and fall-through edges reach.
         jcc: Vec<Option<(Option<usize>, Option<usize>)>>,
         /// For a block that ends in an indirect `jmp` without a jump table: why, should its target
@@ -1691,38 +1889,97 @@ pub(crate) mod x86 {
     }
 
     impl Cfg {
-        /// Layers 1–2: recover the machine basic blocks, decode each (pushing the layer-1 findings),
-        /// and collect their successors, an indirect `jmp`'s read from its jump table.
+        #[inline]
+        fn block(&self, i: usize) -> &[(usize, Decoded)] {
+            let (s, e) = self.block_spans[i];
+            &self.insns[s as usize..e as usize]
+        }
+
+        #[inline]
+        fn succs(&self, i: usize) -> &[usize] {
+            let (s, e) = self.succ_spans[i];
+            &self.succ_buf[s as usize..e as usize]
+        }
+
+        #[inline]
+        fn block_relocs<'a>(&self, ctx: Ctx<'a>, i: usize) -> &'a [Reloc] {
+            let (s, e) = self.reloc_spans[i];
+            &ctx.relocs[s as usize..e as usize]
+        }
+
+        /// Layers 1–2: recover the machine basic blocks in a single decode pass, emit layer-1
+        /// findings, and collect flat CSR successors (including indirect-`jmp` jump tables).
         fn build(ctx: Ctx, findings: &mut Vec<Finding>) -> Cfg {
             let bytes = ctx.bytes;
-            let leaders = recover_leaders(ctx);
+            let DecodedRuns {
+                leaders,
+                decoded,
+                runs,
+            } = recover_leaders_and_decode(ctx);
             let nb = leaders.len();
             let index_of = |o: usize| leaders.binary_search(&o).ok();
             let limit_of = |i: usize| leaders.get(i + 1).copied().unwrap_or(bytes.len());
-            let mut blocks = Vec::with_capacity(nb);
-            let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
+            let mut insns = Vec::with_capacity(decoded.len());
+            let mut block_spans = Vec::with_capacity(nb);
+            let mut succ_buf = Vec::with_capacity(nb.saturating_mul(2));
+            let mut succ_spans = Vec::with_capacity(nb);
+            let mut reloc_spans = Vec::with_capacity(nb);
             let mut jcc = vec![None; nb];
             let mut exits = vec![None; nb];
+            let mut run_i = 0usize;
+            let mut run_cur = runs.first().map_or(0, |&(_, s, _)| s as usize);
+            let mut ri = 0usize;
+            let nrel = ctx.relocs.len();
             for i in 0..nb {
-                let (insns, direct) = decode_block(ctx, leaders[i], limit_of(i), findings);
-                if let Some(&(pos, d)) = insns.last() {
+                let start_off = leaders[i];
+                let limit = limit_of(i);
+                let insn_start = insns.len() as u32;
+                let direct = decode_block_into(
+                    ctx,
+                    start_off,
+                    limit,
+                    &decoded,
+                    &runs,
+                    &mut run_i,
+                    &mut run_cur,
+                    &mut insns,
+                    findings,
+                );
+                let insn_end = insns.len() as u32;
+                block_spans.push((insn_start, insn_end));
+                let blk = &insns[insn_start as usize..insn_end as usize];
+                let blk_end_off = blk.last().map_or(start_off, |&(p, d)| p + d.len);
+                // Pre-slice `ctx.relocs` overlapping `[start_off, blk_end_off)`.
+                while ri < nrel && (ctx.relocs[ri].at as usize).saturating_add(8) <= start_off {
+                    ri += 1;
+                }
+                let mut re = ri;
+                while re < nrel && (ctx.relocs[re].at as usize) < blk_end_off {
+                    re += 1;
+                }
+                reloc_spans.push((ri as u32, re as u32));
+
+                if let Some(&(pos, d)) = blk.last() {
                     if let Kind::DirectJcc { target, .. } = d.kind {
                         jcc[i] = Some((index_of(target), index_of(pos + d.len)));
                     }
                 }
-                for s in direct {
+                let succ_start = succ_buf.len() as u32;
+                for s in direct.into_iter().flatten() {
                     if let Some(si) = index_of(s) {
-                        if !succs[i].contains(&si) {
-                            succs[i].push(si);
+                        if !succ_buf[succ_start as usize..].contains(&si) {
+                            succ_buf.push(si);
                         }
                     }
                 }
-                if let Some(&(at, _)) = insns.last().filter(|(_, d)| d.kind == Kind::IndirectJmp) {
-                    match table_targets(&insns, ctx) {
+                if let Some(&(at, _)) = blk.last().filter(|(_, d)| d.kind == Kind::IndirectJmp) {
+                    match table_targets(blk, ctx) {
                         Ok(targets) => {
                             for t in targets {
                                 match index_of(t) {
-                                    Some(si) if !succs[i].contains(&si) => succs[i].push(si),
+                                    Some(si) if !succ_buf[succ_start as usize..].contains(&si) => {
+                                        succ_buf.push(si);
+                                    }
                                     Some(_) => {}
                                     None => findings.push(Finding {
                                         at,
@@ -1736,30 +1993,50 @@ pub(crate) mod x86 {
                         Err(why) => exits[i] = Some(why),
                     }
                 }
-                blocks.push(insns);
+                succ_spans.push((succ_start, succ_buf.len() as u32));
             }
-            classify_relocs(ctx, &blocks, findings);
+            classify_relocs(ctx, &insns, findings);
             Cfg {
                 leaders,
-                blocks,
-                succs,
+                insns,
+                block_spans,
+                succ_buf,
+                succ_spans,
+                reloc_spans,
                 jcc,
                 exits,
             }
         }
 
         /// The state block `i`'s out-states `out` give the edge to block `j`, or `None` for an edge
-        /// the branch never takes.
-        fn edge(&self, out: &Out, i: usize, j: usize) -> Option<State> {
-            let taken = (out.decided != Some(false)).then(|| out.taken.clone());
-            let fall = (out.decided != Some(true)).then(|| out.fall.clone());
+        /// the branch never takes — zero-copy borrowed view (`Edge::View`) or stack-only `Edge::Merged`.
+        fn edge<'a>(&self, out: &'a Out, i: usize, j: usize) -> Option<Edge<'a>> {
             match self.jcc[i] {
-                Some((Some(t), f)) if t == j && f == Some(j) => match (taken, fall) {
-                    (Some(t), Some(f)) => Some(t.meet(&f)),
-                    (t, f) => t.or(f),
-                },
-                Some((Some(t), _)) if t == j => taken,
-                _ => fall,
+                Some((Some(t), f)) if t == j && f == Some(j) => {
+                    match (out.decided != Some(false), out.decided != Some(true)) {
+                        (true, true) => match &out.taken_override {
+                            Some((t_regs, t_checked)) => {
+                                let mut regs = out.fall.regs;
+                                for (r, &o) in regs.iter_mut().zip(t_regs.iter()) {
+                                    *r = r.meet(o);
+                                }
+                                Some(Edge::Merged {
+                                    regs: Box::new(regs),
+                                    checked: out.fall.checked && *t_checked,
+                                    base: &out.fall,
+                                })
+                            }
+                            None => Some(Edge::View(out.fall_view())),
+                        },
+                        (true, false) => Some(Edge::View(out.taken_view())),
+                        (false, true) => Some(Edge::View(out.fall_view())),
+                        (false, false) => None,
+                    }
+                }
+                Some((Some(t), _)) if t == j => {
+                    (out.decided != Some(false)).then(|| Edge::View(out.taken_view()))
+                }
+                _ => (out.decided != Some(true)).then(|| Edge::View(out.fall_view())),
             }
         }
     }
@@ -1768,15 +2045,48 @@ pub(crate) mod x86 {
     /// recognizes — a call's or tail call's `rel32`, or a `movabs`'s `imm64` — of an instruction it
     /// decodes, and name a callee the module allows. A `call rel32` must carry one: without it, the
     /// call lands at an offset of the code's own choosing.
-    fn classify_relocs(ctx: Ctx, blocks: &[Vec<(usize, Decoded)>], findings: &mut Vec<Finding>) {
-        let mut claimed = vec![false; ctx.relocs.len()];
-        for &(pos, d) in blocks.iter().flatten() {
-            let field = ctx.field_reloc(pos, &d).map(|r| r.at);
+    ///
+    /// Runs in linear time `O(|insns| + |relocs|)` via a monotonic cursor over sorted `ctx.relocs`
+    /// (falling back to `partition_point` only if `insns` ever moves backwards).
+    fn classify_relocs(ctx: Ctx, insns: &[(usize, Decoded)], findings: &mut Vec<Finding>) {
+        let relocs = ctx.relocs;
+        let nrel = relocs.len();
+        if nrel == 0 {
+            for &(pos, d) in insns {
+                if d.kind == Kind::DirectCall {
+                    findings.push(Finding {
+                        at: pos,
+                        why: "direct call without a relocation".into(),
+                    });
+                }
+            }
+            return;
+        }
+        let mut claimed = vec![false; nrel];
+        let mut cursor = 0usize;
+        let mut prev_pos = 0usize;
+        for &(pos, d) in insns {
             let end = pos + d.len;
-            let first = ctx
-                .relocs
-                .partition_point(|r| (r.at as usize).saturating_add(8) <= pos);
-            for (off, r) in ctx.relocs[first..].iter().enumerate() {
+            if pos < prev_pos {
+                cursor = relocs.partition_point(|r| (r.at as usize).saturating_add(8) <= pos);
+            } else {
+                while cursor < nrel && (relocs[cursor].at as usize).saturating_add(8) <= pos {
+                    cursor += 1;
+                }
+            }
+            prev_pos = pos;
+            let has_overlap = cursor < nrel && (relocs[cursor].at as usize) < end;
+            if !has_overlap {
+                if d.kind == Kind::DirectCall {
+                    findings.push(Finding {
+                        at: pos,
+                        why: "direct call without a relocation".into(),
+                    });
+                }
+                continue;
+            }
+            let field = ctx.field_reloc(pos, &d).map(|r| r.at);
+            for (off, r) in relocs[cursor..].iter().enumerate() {
                 let start = r.at as usize;
                 if start >= end {
                     break;
@@ -1784,7 +2094,7 @@ pub(crate) mod x86 {
                 if pos >= start + r.len() {
                     continue;
                 }
-                claimed[first + off] = true;
+                claimed[cursor + off] = true;
                 let why = if field != Some(r.at) {
                     "patches this instruction outside a call target or a movabs immediate"
                 } else if r.callee.is_none() {
@@ -1804,7 +2114,7 @@ pub(crate) mod x86 {
                 });
             }
         }
-        for (r, _) in ctx.relocs.iter().zip(&claimed).filter(|(_, &c)| !c) {
+        for (r, _) in relocs.iter().zip(&claimed).filter(|(_, &c)| !c) {
             findings.push(Finding {
                 at: r.at as usize,
                 why: format!(
@@ -1833,7 +2143,18 @@ pub(crate) mod x86 {
         // in `slot_effect`, keeping this sound even standalone.
         let mut start = State::top();
         start.regs[reg::RSP as usize] = Fact::Stack(Some(0));
-        let out = transfer_block(insns, start, None, ctx, false, None).fall;
+        let mut scratch = TransferScratch::default();
+        let out = transfer_block(
+            insns,
+            ctx.relocs,
+            start,
+            None,
+            ctx,
+            false,
+            None,
+            &mut scratch,
+        )
+        .fall;
         let Fact::TableTarget { at, n } = out.regs[r as usize & 15] else {
             return Err(format!(
                 "indirect jmp through r{r}, which holds no jump-table target"
@@ -2091,7 +2412,7 @@ pub(crate) mod x86 {
             // Without layer 3 nothing identifies a tail call's target, so a jump that is no table's
             // is a finding here.
             for (i, why) in cfg.exits.iter().enumerate() {
-                if let (Some(why), Some(&(at, _))) = (why, cfg.blocks[i].last()) {
+                if let (Some(why), Some(&(at, _))) = (why, cfg.block(i).last()) {
                     findings.push(Finding {
                         at,
                         why: why.clone(),
@@ -2124,6 +2445,7 @@ pub(crate) mod x86 {
         if !calls_setjmp(ctx) {
             return (states, reentry);
         }
+        let mut scratch = TransferScratch::default();
         for round in 0..8 {
             let at = Ctx {
                 reentry: (round > 0).then_some(&reentry[..]),
@@ -2143,12 +2465,14 @@ pub(crate) mod x86 {
             for (i, s) in states.iter().enumerate() {
                 if let Some(s) = s {
                     transfer_block(
-                        &cfg.blocks[i],
+                        cfg.block(i),
+                        cfg.block_relocs(at, i),
                         s.clone(),
                         None,
                         at,
                         false,
                         Some(&mut writes),
+                        &mut scratch,
                     );
                 }
             }
@@ -2168,11 +2492,26 @@ pub(crate) mod x86 {
     /// settles in one or two rounds. The round cap only bounds the cost: [`verify`] rejects a
     /// proposal the cap cut short.
     fn propose(cfg: &Cfg, ctx: Ctx) -> Vec<Option<State>> {
+        let mut scratch = TransferScratch::default();
         let nb = cfg.leaders.len();
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
-        for (fi, ss) in cfg.succs.iter().enumerate() {
-            for &ti in ss {
-                preds[ti].push(fi);
+        // Flat CSR predecessor table (2 Vecs instead of `nb` heap allocations).
+        let mut pred_counts = vec![0u32; nb];
+        for fi in 0..nb {
+            for &ti in cfg.succs(fi) {
+                pred_counts[ti] += 1;
+            }
+        }
+        let mut pred_offs = vec![0u32; nb + 1];
+        for i in 0..nb {
+            pred_offs[i + 1] = pred_offs[i] + pred_counts[i];
+        }
+        let mut pred_buf = vec![0usize; pred_offs[nb] as usize];
+        pred_counts.copy_from_slice(&pred_offs[..nb]);
+        for fi in 0..nb {
+            for &ti in cfg.succs(fi) {
+                let slot = pred_counts[ti] as usize;
+                pred_buf[slot] = fi;
+                pred_counts[ti] += 1;
             }
         }
         // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
@@ -2188,8 +2527,9 @@ pub(crate) mod x86 {
             color[0] = 1;
             while let Some((u, next_si)) = stack.last_mut() {
                 let u = *u;
-                if *next_si < cfg.succs[u].len() {
-                    let v = cfg.succs[u][*next_si];
+                let succs = cfg.succs(u);
+                if *next_si < succs.len() {
+                    let v = succs[*next_si];
                     *next_si += 1;
                     match color[v] {
                         0 => {
@@ -2222,45 +2562,73 @@ pub(crate) mod x86 {
             in_work[0] = true;
             work.push(std::cmp::Reverse((rpo[0], 0)));
         }
+        let mut meet_scratch = MeetScratch::default();
         let mut budget = nb.saturating_mul(64).saturating_add(64);
         while let Some(std::cmp::Reverse((_, i))) = work.pop() {
             in_work[i] = false;
-            let mut cur = (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi));
-            for &p in &preds[i] {
-                if let Some(e) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
-                    cur = Some(match cur {
-                        None => e,
-                        Some(s) => s.meet(&e),
-                    });
+            let preds = &pred_buf[pred_offs[i] as usize..pred_offs[i + 1] as usize];
+            // Fast path when `in_st[i]` already exists: if every active incoming edge already
+            // implies `prev`, the monotonic meet `prev ⊓ cur` cannot move `in_st[i]`.
+            if let Some(prev) = &in_st[i] {
+                let mut all_implied = true;
+                for &p in preds {
+                    if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
+                        if !implies_view(edge.as_view(), prev) {
+                            all_implied = false;
+                            break;
+                        }
+                    }
+                }
+                if all_implied {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    continue;
                 }
             }
-            if let Some(cur) = cur {
-                // Enforce monotonicity: `in_st[i]` can only move down the lattice (meeting
-                // with `prev` also keeps `prev`'s slot order and prevents a widened header
-                // from bouncing back up to a narrower fact and oscillating).
-                let mut s = match &in_st[i] {
-                    Some(prev) => prev.meet(&cur),
-                    None => cur,
-                };
-                if is_header[i] {
-                    s.widen_against(in_st[i].as_ref());
+            // Start from `prev` (enforcing monotonicity directly in place) or the first incoming
+            // edge, meeting every remaining predecessor edge in place with zero extra `State`
+            // allocations.
+            let mut acc: Option<State> = match &in_st[i] {
+                Some(prev) => Some(prev.clone()),
+                None => (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi)),
+            };
+            let mut had_input = i == 0;
+            for &p in preds {
+                if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
+                    had_input = true;
+                    let view = edge.as_view();
+                    match &mut acc {
+                        None => acc = Some(view.to_state()),
+                        Some(s) => s.meet_assign(view, &mut meet_scratch),
+                    }
                 }
-                // A block's out-state is a function of its in-state (`transfer_block` is pure),
-                // so only a block whose in-state moved is re-run and queues its successors.
-                if in_st[i].as_ref() != Some(&s) {
-                    out_st[i] = Some(transfer_block(
-                        &cfg.blocks[i],
-                        s.clone(),
-                        None,
-                        ctx,
-                        false,
-                        None,
-                    ));
-                    in_st[i] = Some(s);
-                    for &succ in &cfg.succs[i] {
-                        if !in_work[succ] {
-                            in_work[succ] = true;
-                            work.push(std::cmp::Reverse((rpo[succ], succ)));
+            }
+            if had_input {
+                if let Some(mut s) = acc {
+                    if is_header[i] {
+                        s.widen_against(in_st[i].as_ref());
+                    }
+                    // A block's out-state is a function of its in-state (`transfer_block` is pure),
+                    // so only a block whose in-state moved is re-run and queues its successors.
+                    if in_st[i].as_ref() != Some(&s) {
+                        out_st[i] = Some(transfer_block(
+                            cfg.block(i),
+                            cfg.block_relocs(ctx, i),
+                            s.clone(),
+                            None,
+                            ctx,
+                            false,
+                            None,
+                            &mut scratch,
+                        ));
+                        in_st[i] = Some(s);
+                        for &succ in cfg.succs(i) {
+                            if !in_work[succ] {
+                                in_work[succ] = true;
+                                work.push(std::cmp::Reverse((rpo[succ], succ)));
+                            }
                         }
                     }
                 }
@@ -2287,6 +2655,7 @@ pub(crate) mod x86 {
         ctx: Ctx,
         findings: &mut Vec<Finding>,
     ) {
+        let mut scratch = TransferScratch::default();
         // A `_setjmp`'s second return keeps exactly `reentry`, which every frame write must respect.
         let ctx = Ctx {
             reentry: Some(reentry),
@@ -2304,8 +2673,11 @@ pub(crate) mod x86 {
             });
             return;
         }
-        for (i, insns) in cfg.blocks.iter().enumerate() {
-            let Some(s) = states[i].clone() else { continue };
+        let mut cur_state = State::top();
+        for i in 0..cfg.leaders.len() {
+            let Some(s) = &states[i] else { continue };
+            cur_state.copy_from(s);
+            let insns = cfg.block(i);
             // Whether this block leaves the function — a `ret`, a direct tail call, or an indirect
             // `jmp` with no jump table (a tail call). `transfer_block` then checks `rsp` and the
             // callee-saved registers at the terminator (claim item 4).
@@ -2317,7 +2689,16 @@ pub(crate) mod x86 {
                 }
                 None => false,
             };
-            let out = transfer_block(insns, s, Some(findings), ctx, exit, writes.as_mut());
+            let out = transfer_block(
+                insns,
+                cfg.block_relocs(ctx, i),
+                cur_state,
+                Some(findings),
+                ctx,
+                exit,
+                writes.as_mut(),
+                &mut scratch,
+            );
             // An indirect `jmp` with no jump table leaves the function: a tail call, so its target
             // must be a callee the state identifies.
             if let (Some(why), Some(&(at, d))) = (&cfg.exits[i], insns.last()) {
@@ -2328,12 +2709,15 @@ pub(crate) mod x86 {
                     });
                 }
             }
-            for &j in &cfg.succs[i] {
+            for &j in cfg.succs(i) {
                 // An edge the branch never takes constrains nothing: no run follows it.
                 let Some(e) = cfg.edge(&out, i, j) else {
                     continue;
                 };
-                if !states[j].as_ref().is_some_and(|sj| implies(&e, sj)) {
+                if !states[j]
+                    .as_ref()
+                    .is_some_and(|sj| implies_view(e.as_view(), sj))
+                {
                     findings.push(Finding {
                         at: cfg.leaders[j],
                         why: format!(
@@ -2344,6 +2728,7 @@ pub(crate) mod x86 {
                     });
                 }
             }
+            cur_state = out.fall;
         }
         // Every write to the frame keeps what a `_setjmp`'s second return assumes its slots hold.
         for (at, w) in writes.into_iter().flatten() {
@@ -2483,99 +2868,215 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Recover the machine basic-block leaders: the entry, every direct-branch target, the
-    /// fall-through of every conditional branch, and every jump-table target. Decoding from the
-    /// current leader set discovers more targets; iterate to a fixpoint (the leader set only grows,
-    /// bounded by the code size, so it terminates). The walk stops at a non-fall-through terminator,
-    /// so inter-block island/table data is never decoded.
-    fn recover_leaders(ctx: Ctx) -> Vec<usize> {
-        use std::ops::Bound;
-        let bytes = ctx.bytes;
-        let len = bytes.len();
-        let mut leaders: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        let mut work: Vec<usize> = Vec::new();
-        leaders.insert(0);
-        work.push(0);
-        let mut run = Vec::new();
-        while let Some(ld) = work.pop() {
-            let limit = leaders
-                .range((Bound::Excluded(ld), Bound::Unbounded))
-                .next()
-                .copied()
-                .unwrap_or(len);
-            let mut pos = ld;
-            run.clear();
-            while pos < limit {
-                let d = decode(bytes, pos);
-                if d.len == 0 {
-                    break; // undecodable (flagged in decode_block)
-                }
-                let next = pos + d.len;
-                run.push((pos, d));
-                match d.kind {
-                    Kind::DirectJmp { target } => {
-                        if target < len && !tail_call(&d, pos, ctx) && leaders.insert(target) {
-                            work.push(target);
-                        }
-                        break;
-                    }
-                    Kind::DirectJcc { target, .. } => {
-                        if target < len && leaders.insert(target) {
-                            work.push(target);
-                        }
-                        if next < len && leaders.insert(next) {
-                            work.push(next); // the fall-through is its own block
-                        }
-                        break;
-                    }
-                    // A table this run computes adds its targets; one that doesn't is flagged in
-                    // `Cfg::build`, from the block the leaders end up delimiting.
-                    Kind::IndirectJmp => {
-                        for t in table_targets(&run, ctx).unwrap_or_default() {
-                            if leaders.insert(t) {
-                                work.push(t);
-                            }
-                        }
-                        break;
-                    }
-                    Kind::Ret | Kind::Ud2 => break,
-                    _ => {}
-                }
-                if next > limit {
-                    break; // overrun (flagged in decode_block)
-                }
-                pos = next;
-            }
-        }
-        leaders.into_iter().collect()
+    /// Output of single-pass leader recovery and pre-decoding ([`recover_leaders_and_decode`]).
+    struct DecodedRuns {
+        leaders: Vec<usize>,
+        decoded: Vec<(usize, Decoded)>,
+        runs: Vec<(usize, u32, u32)>,
     }
 
-    /// Decode block `[block, limit)` into `(offset, Decoded)` pairs (layer 1), stopping at the
-    /// block's non-fall-through terminator, and return the block's direct successor offsets (the
-    /// branch target(s) and, for a conditional branch or a fall-through into the next block, the
-    /// next offset). Pushes layer-1 findings: undecodable encodings, forbidden instructions, block
-    /// overruns, direct branches out of the code, and control falling off the end of the function.
-    fn decode_block(
+    /// Single-pass leader recovery and instruction decode: `0`, every target of a direct branch
+    /// that is not a tail call (a patched `jmp` leaves the function), the fall-through of every
+    /// conditional branch, and every jump-table target. Uses compact bitsets instead of `BTreeSet`,
+    /// records straight-line decoded spans as 16-byte `runs` (avoiding sorting `Decoded` structs
+    /// or copying into a separate `run` buffer), and lets [`decode_block_into`] reuse every
+    /// pre-decoded instruction directly.
+    fn recover_leaders_and_decode(ctx: Ctx) -> DecodedRuns {
+        let bytes = ctx.bytes;
+        let len = bytes.len();
+        let words = len.div_ceil(64).max(1);
+        let mut leader_bits = vec![0u64; words];
+        let mut seen_bits = vec![0u64; words];
+        let mark = |bits: &mut [u64], o: usize| -> bool {
+            let w = &mut bits[o >> 6];
+            let m = 1u64 << (o & 63);
+            let fresh = (*w & m) == 0;
+            *w |= m;
+            fresh
+        };
+        let is_set = |bits: &[u64], o: usize| (bits[o >> 6] & (1u64 << (o & 63))) != 0;
+
+        let mut leaders: Vec<usize> = Vec::with_capacity((len / 24).max(8));
+        let mut work: Vec<usize> = Vec::with_capacity(32);
+        let mut decoded: Vec<(usize, Decoded)> = Vec::with_capacity((len / 4).max(16));
+        let mut runs: Vec<(usize, u32, u32)> = Vec::with_capacity((len / 24).max(8));
+        let mut indirect_jmps: Vec<usize> = Vec::new();
+
+        mark(&mut leader_bits, 0);
+        leaders.push(0);
+        work.push(0);
+
+        loop {
+            while let Some(ld) = work.pop() {
+                if is_set(&seen_bits, ld) {
+                    continue;
+                }
+                let mut pos = ld;
+                let run_start = decoded.len();
+                while pos < len && !is_set(&seen_bits, pos) {
+                    let d = decode(bytes, pos);
+                    if d.len == 0 {
+                        break; // undecodable (flagged in decode_block_into)
+                    }
+                    mark(&mut seen_bits, pos);
+                    decoded.push((pos, d));
+                    let next = pos + d.len;
+                    match d.kind {
+                        Kind::DirectJmp { target } => {
+                            if target < len
+                                && !tail_call(&d, pos, ctx)
+                                && mark(&mut leader_bits, target)
+                            {
+                                leaders.push(target);
+                                work.push(target);
+                            }
+                            break;
+                        }
+                        Kind::DirectJcc { target, .. } => {
+                            if target < len && mark(&mut leader_bits, target) {
+                                leaders.push(target);
+                                work.push(target);
+                            }
+                            if next < len && mark(&mut leader_bits, next) {
+                                leaders.push(next);
+                                work.push(next);
+                            }
+                            break;
+                        }
+                        Kind::IndirectJmp => {
+                            indirect_jmps.push(pos);
+                            for t in table_targets(&decoded[run_start..], ctx).unwrap_or_default() {
+                                if t < len && mark(&mut leader_bits, t) {
+                                    leaders.push(t);
+                                    work.push(t);
+                                }
+                            }
+                            break;
+                        }
+                        Kind::Ret | Kind::Ud2 => break,
+                        _ => {}
+                    }
+                    pos = next;
+                }
+                if decoded.len() > run_start {
+                    runs.push((ld, run_start as u32, decoded.len() as u32));
+                }
+            }
+            leaders.sort_unstable();
+            runs.sort_unstable_by_key(|&(p, _, _)| p);
+            if indirect_jmps.is_empty() {
+                break;
+            }
+            // If an `IndirectJmp`'s block was split across runs discovered out of order, re-check
+            // its exact delimited block once `leaders`/`runs` are sorted; loop only if a new
+            // jump-table target is discovered.
+            let mut found_new = false;
+            let mut blk_buf: Vec<(usize, Decoded)> = Vec::new();
+            for &jmp_pos in &indirect_jmps {
+                let blk_idx = leaders.partition_point(|&l| l <= jmp_pos).saturating_sub(1);
+                let blk_start = leaders[blk_idx];
+                blk_buf.clear();
+                let mut pos = blk_start;
+                let mut r_idx = runs
+                    .partition_point(|&(p, _, _)| p <= blk_start)
+                    .saturating_sub(1);
+                let mut r_cur = runs.get(r_idx).map_or(0, |&(_, s, _)| s as usize);
+                while pos <= jmp_pos {
+                    let d = lookup_decoded(bytes, pos, &decoded, &runs, &mut r_idx, &mut r_cur);
+                    if d.len == 0 {
+                        break;
+                    }
+                    blk_buf.push((pos, d));
+                    pos += d.len;
+                }
+                for t in table_targets(&blk_buf, ctx).unwrap_or_default() {
+                    if t < len && mark(&mut leader_bits, t) {
+                        leaders.push(t);
+                        work.push(t);
+                        found_new = true;
+                    }
+                }
+            }
+            if !found_new {
+                break;
+            }
+        }
+        DecodedRuns {
+            leaders,
+            decoded,
+            runs,
+        }
+    }
+
+    /// Look up pre-decoded instruction at `pos` using monotonic `(run_i, run_cur)` over sorted
+    /// `runs`, falling back to [`decode`] only if `pos` is not cached (e.g. undecodable byte or
+    /// overlapping mid-instruction branch target).
+    #[inline]
+    fn lookup_decoded(
+        bytes: &[u8],
+        pos: usize,
+        decoded: &[(usize, Decoded)],
+        runs: &[(usize, u32, u32)],
+        run_i: &mut usize,
+        run_cur: &mut usize,
+    ) -> Decoded {
+        while *run_i < runs.len() {
+            let (_, s, e) = runs[*run_i];
+            let (s, e) = (s as usize, e as usize);
+            if *run_cur < s {
+                *run_cur = s;
+            }
+            if *run_cur >= e || decoded[e - 1].0 < pos {
+                *run_i += 1;
+                if *run_i < runs.len() {
+                    *run_cur = runs[*run_i].1 as usize;
+                }
+                continue;
+            }
+            while *run_cur < e && decoded[*run_cur].0 < pos {
+                *run_cur += 1;
+            }
+            if *run_cur < e && decoded[*run_cur].0 == pos {
+                let d = decoded[*run_cur].1;
+                *run_cur += 1;
+                return d;
+            }
+            break;
+        }
+        decode(bytes, pos)
+    }
+
+    /// Populate block `[block, limit)` into `out_insns` (layer 1), reusing pre-decoded instructions
+    /// from `(decoded, runs)` via monotonic `(run_i, run_cur)` and falling back to [`decode`] only
+    /// on uncached positions. Returns at most two direct successor byte offsets with zero heap
+    /// allocation.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_into(
         ctx: Ctx,
         block: usize,
         limit: usize,
+        decoded: &[(usize, Decoded)],
+        runs: &[(usize, u32, u32)],
+        run_i: &mut usize,
+        run_cur: &mut usize,
+        out_insns: &mut Vec<(usize, Decoded)>,
         findings: &mut Vec<Finding>,
-    ) -> (Vec<(usize, Decoded)>, Vec<usize>) {
+    ) -> [Option<usize>; 2] {
         let bytes = ctx.bytes;
         let off_the_end = |at: usize| Finding {
             at,
             why: "control falls off the end of the function".into(),
         };
-        let mut insns = Vec::new();
+        let insn_start = out_insns.len();
         let mut pos = block;
         while pos < limit {
-            let d = decode(bytes, pos);
+            let d = lookup_decoded(bytes, pos, decoded, runs, run_i, run_cur);
             if d.len == 0 {
                 findings.push(Finding {
                     at: pos,
                     why: "undecodable instruction (decoder does not model this encoding)".into(),
                 });
-                return (insns, Vec::new());
+                return [None, None];
             }
             match d.kind {
                 Kind::Forbidden(name) => findings.push(Finding {
@@ -2600,28 +3101,56 @@ pub(crate) mod x86 {
                         "instruction overruns its block (ends +0x{next:x} > +0x{limit:x})"
                     ),
                 });
-                return (insns, Vec::new());
+                return [None, None];
             }
-            insns.push((pos, d));
+            out_insns.push((pos, d));
             match d.kind {
-                Kind::DirectJmp { .. } if tail_call(&d, pos, ctx) => return (insns, Vec::new()),
-                Kind::DirectJmp { target } => return (insns, vec![target]),
+                Kind::DirectJmp { .. } if tail_call(&d, pos, ctx) => return [None, None],
+                Kind::DirectJmp { target } => return [Some(target), None],
                 Kind::DirectJcc { target, .. } => {
                     if next >= bytes.len() {
                         findings.push(off_the_end(pos));
                     }
-                    return (insns, vec![target, next]);
+                    return [Some(target), Some(next)];
                 }
                 // `ret`/`ud2` leave the function; an indirect `jmp`'s successors are its jump table's.
-                Kind::Ret | Kind::Ud2 | Kind::IndirectJmp => return (insns, Vec::new()),
+                Kind::Ret | Kind::Ud2 | Kind::IndirectJmp => return [None, None],
                 _ => {}
             }
             pos = next;
         }
         if limit >= bytes.len() {
-            findings.push(off_the_end(insns.last().map_or(block, |&(p, _)| p)));
+            let at = if out_insns.len() > insn_start {
+                out_insns.last().unwrap().0
+            } else {
+                block
+            };
+            findings.push(off_the_end(at));
         }
-        (insns, vec![limit]) // fell through to the next leader
+        [Some(limit), None] // fell through to the next leader
+    }
+
+    #[cfg(test)]
+    fn decode_block(
+        ctx: Ctx,
+        block: usize,
+        limit: usize,
+        findings: &mut Vec<Finding>,
+    ) -> (Vec<(usize, Decoded)>, [Option<usize>; 2]) {
+        let mut insns = Vec::new();
+        let (mut ri, mut rc) = (0, 0);
+        let direct = decode_block_into(
+            ctx,
+            block,
+            limit,
+            &[],
+            &[],
+            &mut ri,
+            &mut rc,
+            &mut insns,
+            findings,
+        );
+        (insns, direct)
     }
 
     /// A block-local symbolic value: what a register holds, as the value some instruction produced
@@ -2897,11 +3426,13 @@ pub(crate) mod x86 {
     /// `writes = Some`, also log each write to the frame with where it is (#2801).
     fn transfer_block(
         insns: &[(usize, Decoded)],
+        block_relocs: &[Reloc],
         mut state: State,
         mut findings: Option<&mut Vec<Finding>>,
         ctx: Ctx,
         exit: bool,
         mut writes: Option<&mut Vec<(usize, FrameWrite)>>,
+        scratch: &mut TransferScratch,
     ) -> Out {
         let mut sym: [Sym; 16] = std::array::from_fn(|r| Sym {
             id: r as u32,
@@ -2918,13 +3449,15 @@ pub(crate) mod x86 {
         let mut type_id: Option<(Sym, Sym)> = None;
         // The symbolic value each 8-byte frame slot holds, by entry-relative offset, while nothing
         // writes it: two reloads of one spill are one value to the `cmov` rule.
-        let mut slot_vals: Vec<(i64, Sym)> = Vec::new();
+        scratch.slot_vals.clear();
+        let slot_vals = &mut scratch.slot_vals;
         // Value numbering for the computations Cranelift rematerializes in two registers for D63's
         // compared and selected values: a two-register sum `a + b` (`lea r, [a+b]` and `[a+b+c]`),
         // and a masked value `r & k` (`and rcx, k` for the bound check, `and rax, k` for the index,
         // both of one source). Each expression gets one id, so two instructions computing it share a
         // symbolic value and are a known constant apart, which the `cmov` rule then confines (#2858).
-        let mut vn: Vec<(Vn, u32)> = Vec::new();
+        scratch.vn.clear();
+        let vn = &mut scratch.vn;
         // Cross-block slot-to-slot affine ties (`slot[dst] == slot[src] + disp`, `src < dst`):
         // seed `slot_vals` before register ties so both share the same symbolic id.
         for &(dst, src, disp) in &state.slot_copies {
@@ -3015,55 +3548,58 @@ pub(crate) mod x86 {
         // Cross-block spilled linear ties (`slot[dst] == slot_base + slot_index * scale + disp`):
         // resolve in dependency order (leaf slots first, then dependents) so multi-level sums
         // (e.g. `s3 = (s1 + s2) + s4`) seed acyclically regardless of frame offset order.
-        let mut pending_lin: Vec<(i16, CopyOf)> = state.slot_lin.clone();
-        loop {
-            let mut next_pending = Vec::new();
-            let mut progressed = false;
-            for (dst, tie) in pending_lin.iter().copied() {
-                let CopyOf::Lin {
-                    base,
-                    index: Atom::Slot(i_off),
-                    scale,
-                    disp,
-                } = tie
-                else {
-                    continue;
-                };
-                let dst64 = i64::from(dst);
-                if slot_vals.iter().any(|&(o, _)| o == dst64) || i_off == dst {
-                    continue;
+        if !state.slot_lin.is_empty() {
+            scratch.pending_lin.clear();
+            scratch.pending_lin.extend_from_slice(&state.slot_lin);
+            loop {
+                scratch.next_pending.clear();
+                let mut progressed = false;
+                for (dst, tie) in scratch.pending_lin.iter().copied() {
+                    let CopyOf::Lin {
+                        base,
+                        index: Atom::Slot(i_off),
+                        scale,
+                        disp,
+                    } = tie
+                    else {
+                        continue;
+                    };
+                    let dst64 = i64::from(dst);
+                    if slot_vals.iter().any(|&(o, _)| o == dst64) || i_off == dst {
+                        continue;
+                    }
+                    let b_off = match base {
+                        None => None,
+                        Some(Atom::Slot(o)) if o != dst => Some(o),
+                        _ => continue,
+                    };
+                    let waiting = |o: i16| {
+                        scratch.pending_lin.iter().any(|&(pd, _)| pd == o)
+                            && !slot_vals.iter().any(|&(so, _)| so == i64::from(o))
+                    };
+                    if waiting(i_off) || b_off.is_some_and(waiting) {
+                        scratch.next_pending.push((dst, tie));
+                        continue;
+                    }
+                    let si = slot_sym(slot_vals, &mut next_id, i64::from(i_off));
+                    let sb = b_off.map(|bo| slot_sym(slot_vals, &mut next_id, i64::from(bo)));
+                    if let Some((key, off)) = seed_lin_key(sb, si, scale, disp) {
+                        let id = value_number(vn, &mut next_id, key);
+                        slot_vals.push((dst64, Sym { id, off }));
+                        progressed = true;
+                    }
                 }
-                let b_off = match base {
-                    None => None,
-                    Some(Atom::Slot(o)) if o != dst => Some(o),
-                    _ => continue,
-                };
-                let waiting = |o: i16| {
-                    pending_lin.iter().any(|&(pd, _)| pd == o)
-                        && !slot_vals.iter().any(|&(so, _)| so == i64::from(o))
-                };
-                if waiting(i_off) || b_off.is_some_and(waiting) {
-                    next_pending.push((dst, tie));
-                    continue;
+                if !progressed || scratch.next_pending.is_empty() {
+                    break;
                 }
-                let si = slot_sym(&mut slot_vals, &mut next_id, i64::from(i_off));
-                let sb = b_off.map(|bo| slot_sym(&mut slot_vals, &mut next_id, i64::from(bo)));
-                if let Some((key, off)) = seed_lin_key(sb, si, scale, disp) {
-                    let id = value_number(&mut vn, &mut next_id, key);
-                    slot_vals.push((dst64, Sym { id, off }));
-                    progressed = true;
-                }
+                std::mem::swap(&mut scratch.pending_lin, &mut scratch.next_pending);
             }
-            if !progressed || next_pending.is_empty() {
-                break;
-            }
-            pending_lin = next_pending;
         }
         let mut lin_mask = 0u16;
         for (r, tie) in state.copies.iter().enumerate() {
             match *tie {
                 Some(CopyOf::Slot(off, disp)) => {
-                    let base = slot_sym(&mut slot_vals, &mut next_id, i64::from(off));
+                    let base = slot_sym(slot_vals, &mut next_id, i64::from(off));
                     if let Some(total) = base.off.checked_add(i64::from(disp)) {
                         sym[r] = Sym {
                             id: base.id,
@@ -3125,15 +3661,13 @@ pub(crate) mod x86 {
                             continue;
                         }
                         let mut atom_sym = |a: Atom| match a {
-                            Atom::Slot(off) => {
-                                slot_sym(&mut slot_vals, &mut next_id, i64::from(off))
-                            }
+                            Atom::Slot(off) => slot_sym(slot_vals, &mut next_id, i64::from(off)),
                             Atom::Reg(reg) => sym[usize::from(reg)],
                         };
                         let si = atom_sym(index);
                         let sb = base.map(&mut atom_sym);
                         if let Some((key, off)) = seed_lin_key(sb, si, scale, disp) {
-                            let id = value_number(&mut vn, &mut next_id, key);
+                            let id = value_number(vn, &mut next_id, key);
                             sym[r] = Sym { id, off };
                         }
                         pending &= !bit(r as u8);
@@ -3150,7 +3684,12 @@ pub(crate) mod x86 {
         for &(pos, d) in insns {
             let mut loaded_type_id = None;
             if let Some(f) = findings.as_deref_mut() {
-                mem_policy(pos, &d, &state, ctx, f);
+                if d.operands.mem.is_some()
+                    || matches!(d.eff, Eff::Push { .. } | Eff::Pop { .. })
+                    || matches!(d.kind, Kind::DirectCall | Kind::IndirectCall | Kind::Ret)
+                {
+                    mem_policy(pos, &d, &state, ctx, f);
+                }
                 frame_bound(&state, pos, f);
                 // Leaving the function (a `ret` or a tail call, this block's terminator) must restore
                 // `rsp` to the return address (`0` for `ret`, or `self_pops - callee_pops` for a tail
@@ -3164,7 +3703,15 @@ pub(crate) mod x86 {
             }
             let end = pos + d.len;
             // An immediate the linker patches is not the value that runs.
-            let imm_ok = !ctx.patched(end - usize::from(d.imm_len), usize::from(d.imm_len));
+            let imm_ok = if d.imm_len == 0 || block_relocs.is_empty() {
+                true
+            } else {
+                let imm_start = end - usize::from(d.imm_len);
+                !block_relocs.iter().any(|r| {
+                    let rs = r.at as usize;
+                    rs < end && imm_start < rs + r.len()
+                })
+            };
             let mut written = writes_of(&d);
             // The registers the semantic below sets precisely; every other register the instruction
             // writes becomes `Unknown`.
@@ -3216,8 +3763,8 @@ pub(crate) mod x86 {
             };
             // An ALU op's source and destination, as constants, read before the op writes it.
             let (alu_k, dst_k) = match d.eff {
-                Eff::Alu { dst, src, .. } => (
-                    konst(&state, src, 8).map(|k| k as i64),
+                Eff::Alu { dst, src, imm, .. } => (
+                    konst(&state, src.to_opnd(imm), 8).map(|k| k as i64),
                     konst(&state, Opnd::Reg(dst), 8).map(|k| k as i64),
                 ),
                 _ => (None, None),
@@ -3255,7 +3802,7 @@ pub(crate) mod x86 {
                                             .and_then(|o| o.checked_add(m.disp))
                                             .map(|off| {
                                                 let key = Vn::Sum(a.id.min(c.id), a.id.max(c.id));
-                                                let id = value_number(&mut vn, &mut next_id, key);
+                                                let id = value_number(vn, &mut next_id, key);
                                                 Sym { id, off }
                                             })
                                     }
@@ -3275,7 +3822,7 @@ pub(crate) mod x86 {
                                                     index: si.id,
                                                     scale: m.scale,
                                                 };
-                                                let id = value_number(&mut vn, &mut next_id, key);
+                                                let id = value_number(vn, &mut next_id, key);
                                                 Sym { id, off }
                                             }),
                                         None => {
@@ -3289,8 +3836,7 @@ pub(crate) mod x86 {
                                                         index: si.id,
                                                         scale: m.scale,
                                                     };
-                                                    let id =
-                                                        value_number(&mut vn, &mut next_id, key);
+                                                    let id = value_number(vn, &mut next_id, key);
                                                     Sym { id, off }
                                                 })
                                         }
@@ -3310,7 +3856,7 @@ pub(crate) mod x86 {
                                         index: si.id,
                                         scale: m.scale,
                                     };
-                                    let id = value_number(&mut vn, &mut next_id, key);
+                                    let id = value_number(vn, &mut next_id, key);
                                     Sym { id, off }
                                 })
                         }
@@ -3335,7 +3881,8 @@ pub(crate) mod x86 {
                 },
             };
             match d.eff {
-                Eff::Cmp { w, lhs, rhs } => {
+                Eff::Cmp { w, lhs, rhs, imm } => {
+                    let (lhs, rhs) = (lhs.to_opnd(imm), rhs.to_opnd(imm));
                     // A byte compare says nothing of the register beyond its low byte, so it names
                     // no value for a refinement or a `cmov` to bound; only its constants count.
                     flags = Some(Cmp {
@@ -3401,14 +3948,20 @@ pub(crate) mod x86 {
                     set(&mut state, dst, Fact::Bounded(b));
                 }
                 Eff::MovImm { dst, imm } => {
-                    let f = match ctx.abs_reloc(pos, &d) {
+                    let abs = if block_relocs.is_empty() {
+                        None
+                    } else {
+                        ctx.abs_reloc(pos, &d)
+                    };
+                    let f = match abs {
                         Some(r) => r.callee.map_or(Fact::Unknown, Fact::FnAddr),
                         None if imm_ok => Fact::Const(imm),
                         None => Fact::Unknown,
                     };
                     set(&mut state, dst, f);
                 }
-                Eff::Alu { dst, alu, src } => {
+                Eff::Alu { dst, alu, src, imm } => {
+                    let src = src.to_opnd(imm);
                     // 64-bit `sub dst, src` sets CF/ZF identically to `cmp dst, src` (read before
                     // `dst` is updated), which Cranelift uses for `usub_sat(mem_reserved, k)`.
                     // For any other `sub`, clear `flags` so unrelated subtractions never feed `cmov`.
@@ -3525,11 +4078,11 @@ pub(crate) mod x86 {
                     };
                     set(&mut state, dst, f);
                 }
-                Eff::Wr32(mask) => {
-                    for r in 0..16u8 {
-                        if (mask & (1 << r)) != 0 {
-                            set(&mut state, r, Fact::Bounded(W32));
-                        }
+                Eff::Wr32(mut mask) => {
+                    while mask != 0 {
+                        let r = mask.trailing_zeros() as u8;
+                        mask &= mask - 1;
+                        set(&mut state, r, Fact::Bounded(W32));
                     }
                 }
                 Eff::Cmov { dst, cc, w } => {
@@ -3612,8 +4165,7 @@ pub(crate) mod x86 {
                     let f = src.map_or(Fact::Unknown, |s| fact(&state, s));
                     let rsp = match fact(&state, reg::RSP) {
                         Fact::Stack(Some(o)) => {
-                            state.clobber(o - 8, o);
-                            state.slot_set(o - 8, f);
+                            state.slot_write_8(o - 8, f);
                             slot_vals.retain(|&(x, _)| x >= o || x + 8 <= o - 8);
                             frame_write(FrameWrite::At {
                                 lo: o - 8,
@@ -3716,13 +4268,15 @@ pub(crate) mod x86 {
                 // handed it writes the caller's result slots, not ours.)
                 let conservative = callee.is_none();
                 let mut unexpected = false;
-                let mut buffers: Vec<(i64, i64)> = Vec::new();
+                let mut buffers = [(0i64, 0i64); 6];
+                let mut nbuf = 0usize;
                 for (i, &r) in reg::ARG_REGS.iter().enumerate() {
                     let f = fact(&state, r);
                     match c.args.get(i) {
                         Some(ArgTag::StackSlot { len, write: true }) => match f {
                             Fact::Stack(Some(off)) => {
-                                buffers.push((off, off.saturating_add(i64::from(*len))))
+                                buffers[nbuf] = (off, off.saturating_add(i64::from(*len)));
+                                nbuf += 1;
                             }
                             // A write buffer at an unknown offset: clear conservatively.
                             _ => unexpected = true,
@@ -3743,7 +4297,7 @@ pub(crate) mod x86 {
                     slot_vals.clear();
                     frame_write(FrameWrite::DataAnywhere);
                 } else {
-                    for (lo, hi) in buffers {
+                    for &(lo, hi) in &buffers[..nbuf] {
                         state.clobber(lo, hi);
                         slot_vals.retain(|&(o, _)| o >= hi || o + 8 <= lo);
                         frame_write(FrameWrite::At {
@@ -3783,10 +4337,11 @@ pub(crate) mod x86 {
                 written = c.clobbers | bit(reg::RSP);
                 defined |= !c.clobbers;
             }
-            for r in 0..16u8 {
-                if written & !defined & bit(r) != 0 {
-                    state.regs[r as usize] = Fact::Unknown;
-                }
+            let mut clob = written & !defined;
+            while clob != 0 {
+                let r = clob.trailing_zeros() as usize;
+                clob &= clob - 1;
+                state.regs[r] = Fact::Unknown;
             }
             if ret == Ret::JmpBuf {
                 state.regs[reg::RAX as usize] = Fact::JmpBuf;
@@ -3812,7 +4367,7 @@ pub(crate) mod x86 {
                 }),
                 Eff::MovReg { dst, src } => Some((dst, Some(sym_of(src)))),
                 Eff::Lea { dst, w: 8 } => lea_tie.map(|s| (dst, Some(s))),
-                Eff::Alu { dst, alu, src } => match (alu, alu_k, src, dst_k) {
+                Eff::Alu { dst, alu, src, imm } => match (alu, alu_k, src.to_opnd(imm), dst_k) {
                     (Alu::Add, Some(k), ..) => Some((dst, offset(dst, Some(k)))),
                     (Alu::Sub, Some(k), ..) => Some((dst, offset(dst, k.checked_neg()))),
                     // A destination holding a constant `c`: `dst + s` is `s + c`. D63 compares
@@ -3823,7 +4378,7 @@ pub(crate) mod x86 {
                         let (a, c) = (sym_of(dst), sym_of(s));
                         a.off.checked_add(c.off).map(|off| {
                             let key = Vn::Sum(a.id.min(c.id), a.id.max(c.id));
-                            let id = value_number(&mut vn, &mut next_id, key);
+                            let id = value_number(vn, &mut next_id, key);
                             (dst, Some(Sym { id, off }))
                         })
                     }
@@ -3831,21 +4386,22 @@ pub(crate) mod x86 {
                     // value with the same mask are equal (D63 masks both its compared and its index,
                     // #2858). Value-numbered by the input value and the mask.
                     (Alu::And, Some(k), ..) => {
-                        let id = value_number(&mut vn, &mut next_id, Vn::Mask(sym_of(dst), k));
+                        let id = value_number(vn, &mut next_id, Vn::Mask(sym_of(dst), k));
                         Some((dst, Some(Sym { id, off: 0 })))
                     }
                     _ => None,
                 },
                 _ => None,
             };
-            for r in 0..16u8 {
-                if written & bit(r) != 0 {
-                    sym[r as usize] = Sym {
-                        id: next_id,
-                        off: 0,
-                    };
-                    next_id += 1;
-                }
+            let mut wr = written;
+            while wr != 0 {
+                let r = wr.trailing_zeros() as usize;
+                wr &= wr - 1;
+                sym[r] = Sym {
+                    id: next_id,
+                    off: 0,
+                };
+                next_id += 1;
             }
             if let Some((dst, Some(s))) = kept {
                 sym[dst as usize & 15] = s;
@@ -3868,43 +4424,66 @@ pub(crate) mod x86 {
         // so extra spills or `slot_copies` inside a loop never flip a register's tie across a meet;
         // otherwise pick any matching frame slot, or the lowest-numbered register `base < r`.
         let in_copies = state.copies;
+        // 64-bit bloom filter over `slot_vals` symbolic ids: skips scanning `slot_vals` for every
+        // register whose id is absent, and detects duplicate slot ids so `slot_copies` skips
+        // sorting completely when every slot holds a distinct symbolic id.
+        let mut slot_id_bits = 0u64;
+        let mut has_dup_slot_id = false;
+        for &(_, s) in slot_vals.iter() {
+            let b = 1u64 << (s.id & 63);
+            if (slot_id_bits & b) != 0 {
+                has_dup_slot_id = true;
+            }
+            slot_id_bits |= b;
+        }
+        let mut seen_reg_ids = 0u64;
         state.copies = std::array::from_fn(|r| {
             let sr = sym[r];
-            let tie_slot = |o: i64, s: Sym| {
-                (s.id == sr.id)
-                    .then(|| {
-                        let off = i16::try_from(o).ok()?;
-                        let disp = sr
-                            .off
-                            .checked_sub(s.off)
-                            .and_then(|d| i32::try_from(d).ok())?;
-                        Some(CopyOf::Slot(off, disp))
+            let id_bit = 1u64 << (sr.id & 63);
+            let from_slot = if (slot_id_bits & id_bit) != 0 {
+                let tie_slot = |o: i64, s: Sym| {
+                    (s.id == sr.id)
+                        .then(|| {
+                            let off = i16::try_from(o).ok()?;
+                            let disp = sr
+                                .off
+                                .checked_sub(s.off)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some(CopyOf::Slot(off, disp))
+                        })
+                        .flatten()
+                };
+                in_copies[r]
+                    .and_then(|c| match c {
+                        CopyOf::Slot(prev_o, _) => slot_vals
+                            .iter()
+                            .find(|&&(o, _)| o == i64::from(prev_o))
+                            .and_then(|&(o, s)| tie_slot(o, s)),
+                        CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
                     })
-                    .flatten()
+                    .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
+            } else {
+                None
             };
-            in_copies[r]
-                .and_then(|c| match c {
-                    CopyOf::Slot(prev_o, _) => slot_vals
-                        .iter()
-                        .find(|&&(o, _)| o == i64::from(prev_o))
-                        .and_then(|&(o, s)| tie_slot(o, s)),
-                    CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
+            let res = from_slot.or_else(|| {
+                if (seen_reg_ids & id_bit) == 0 {
+                    return None;
+                }
+                (0..r).find_map(|base| {
+                    let sb = sym[base];
+                    (sb.id == sr.id)
+                        .then(|| {
+                            let disp = sr
+                                .off
+                                .checked_sub(sb.off)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some(CopyOf::Reg(base as u8, disp))
+                        })
+                        .flatten()
                 })
-                .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
-                .or_else(|| {
-                    (0..r).find_map(|base| {
-                        let sb = sym[base];
-                        (sb.id == sr.id)
-                            .then(|| {
-                                let disp = sr
-                                    .off
-                                    .checked_sub(sb.off)
-                                    .and_then(|d| i32::try_from(d).ok())?;
-                                Some(CopyOf::Reg(base as u8, disp))
-                            })
-                            .flatten()
-                    })
-                })
+            });
+            seen_reg_ids |= id_bit;
+            res
         });
         if !vn.is_empty() {
             let find_atom =
@@ -4081,181 +4660,207 @@ pub(crate) mod x86 {
                 }
             }
         }
-        let mut sorted_slots = slot_vals;
-        sorted_slots.sort_by_key(|&(o, _)| o);
-        state.slot_copies = sorted_slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &(o, sd))| {
-                let dst = i16::try_from(o).ok()?;
-                sorted_slots[..idx].iter().find_map(|&(bo, sb)| {
-                    (sb.id == sd.id && bo < o)
-                        .then(|| {
-                            let src = i16::try_from(bo).ok()?;
-                            let disp = sd
-                                .off
-                                .checked_sub(sb.off)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            Some((dst, src, disp))
-                        })
-                        .flatten()
-                })
-            })
-            .collect();
-        state.slot_lin = if vn.is_empty() {
-            Vec::new()
-        } else {
+        // Build `state.slot_copies` in `O(n log n)` via `scratch.slot_id_buf` sorted by `(id, off)`,
+        // skipping completely when `has_dup_slot_id` proves no two slots share a symbolic id.
+        state.slot_copies.clear();
+        if has_dup_slot_id {
+            scratch.slot_id_buf.clear();
+            for &(o, s) in slot_vals.iter() {
+                scratch.slot_id_buf.push((s.id, o, s.off));
+            }
+            scratch
+                .slot_id_buf
+                .sort_unstable_by_key(|&(id, o, _)| (id, o));
+            let mut k = 0usize;
+            let n = scratch.slot_id_buf.len();
+            while k < n {
+                let id = scratch.slot_id_buf[k].0;
+                let mut end = k + 1;
+                while end < n && scratch.slot_id_buf[end].0 == id {
+                    end += 1;
+                }
+                if end - k > 1 {
+                    let run = &scratch.slot_id_buf[k..end];
+                    for idx in 1..run.len() {
+                        let (_, o, sd_off) = run[idx];
+                        let Ok(dst) = i16::try_from(o) else {
+                            continue;
+                        };
+                        for &(_, bo, sb_off) in &run[..idx] {
+                            if bo < o {
+                                if let (Ok(src), Some(disp)) = (
+                                    i16::try_from(bo),
+                                    sd_off
+                                        .checked_sub(sb_off)
+                                        .and_then(|d| i32::try_from(d).ok()),
+                                ) {
+                                    state.slot_copies.push((dst, src, disp));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                k = end;
+            }
+            state.slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
+        }
+        state.slot_lin.clear();
+        if !vn.is_empty() && !slot_vals.is_empty() {
+            slot_vals.sort_unstable_by_key(|&(o, _)| o);
             let vn_rank = |id: u32| vn.iter().position(|&(_, vid)| vid == id);
             let find_slot_atom =
                 |target_id: u32, self_o: i64, self_rank: usize| -> Option<(Atom, i64)> {
                     if vn_rank(target_id).is_some_and(|r| r >= self_rank) {
                         return None;
                     }
-                    sorted_slots.iter().find_map(|&(o, s)| {
+                    slot_vals.iter().find_map(|&(o, s)| {
                         (o != self_o && s.id == target_id)
                             .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
                             .flatten()
                     })
                 };
-            sorted_slots
-                .iter()
-                .filter_map(|&(o, sr)| {
-                    let dst = i16::try_from(o).ok()?;
-                    if state.slot_copies.iter().any(|&(d, _, _)| d == dst) {
-                        return None;
-                    }
-                    let self_rank = vn_rank(sr.id)?;
-                    let key = vn[self_rank].0;
-                    let tie = match key {
-                        Vn::Sum(id_a, id_b) => find_slot_atom(id_a, o, self_rank)
-                            .zip(find_slot_atom(id_b, o, self_rank))
-                            .and_then(|((a1, o1), (a2, o2))| {
-                                let disp = sr
-                                    .off
-                                    .checked_sub(o1)?
-                                    .checked_sub(o2)
-                                    .and_then(|d| i32::try_from(d).ok())?;
-                                let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
-                                Some(CopyOf::Lin {
-                                    base: Some(base),
-                                    index,
-                                    scale: 1,
-                                    disp,
-                                })
-                            }),
-                        Vn::Scaled {
-                            base: Some(id_b),
-                            index: id_i,
-                            scale,
-                        } => find_slot_atom(id_b, o, self_rank)
-                            .zip(find_slot_atom(id_i, o, self_rank))
-                            .and_then(|((ab, ob), (ai, oi))| {
-                                let scaled_oi = oi.checked_mul(i64::from(scale))?;
-                                let disp = sr
-                                    .off
-                                    .checked_sub(ob)?
-                                    .checked_sub(scaled_oi)
-                                    .and_then(|d| i32::try_from(d).ok())?;
-                                Some(CopyOf::Lin {
-                                    base: Some(ab),
-                                    index: ai,
-                                    scale,
-                                    disp,
-                                })
-                            }),
-                        Vn::Scaled {
-                            base: None,
-                            index: id_i,
-                            scale,
-                        } => find_slot_atom(id_i, o, self_rank).and_then(|(ai, oi)| {
+            for &(o, sr) in slot_vals.iter() {
+                let Ok(dst) = i16::try_from(o) else {
+                    continue;
+                };
+                if state
+                    .slot_copies
+                    .binary_search_by_key(&dst, |&(d, _, _)| d)
+                    .is_ok()
+                {
+                    continue;
+                }
+                let Some(self_rank) = vn_rank(sr.id) else {
+                    continue;
+                };
+                let key = vn[self_rank].0;
+                let tie = match key {
+                    Vn::Sum(id_a, id_b) => find_slot_atom(id_a, o, self_rank)
+                        .zip(find_slot_atom(id_b, o, self_rank))
+                        .and_then(|((a1, o1), (a2, o2))| {
+                            let disp = sr
+                                .off
+                                .checked_sub(o1)?
+                                .checked_sub(o2)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+                            Some(CopyOf::Lin {
+                                base: Some(base),
+                                index,
+                                scale: 1,
+                                disp,
+                            })
+                        }),
+                    Vn::Scaled {
+                        base: Some(id_b),
+                        index: id_i,
+                        scale,
+                    } => find_slot_atom(id_b, o, self_rank)
+                        .zip(find_slot_atom(id_i, o, self_rank))
+                        .and_then(|((ab, ob), (ai, oi))| {
                             let scaled_oi = oi.checked_mul(i64::from(scale))?;
                             let disp = sr
                                 .off
+                                .checked_sub(ob)?
                                 .checked_sub(scaled_oi)
                                 .and_then(|d| i32::try_from(d).ok())?;
                             Some(CopyOf::Lin {
-                                base: None,
+                                base: Some(ab),
                                 index: ai,
                                 scale,
                                 disp,
                             })
                         }),
-                        Vn::Mask(..) => None,
-                    }?;
-                    Some((dst, tie))
-                })
-                .collect()
-        };
-        // Two terminating branches refine one out-edge.
-        let mut taken = state.clone();
-        let mut fall = state;
-        let term = insns.last().map(|&(_, d)| d.kind);
-        // The stack-overflow check comparing `(rsp − RED_ZONE)` against `stack_limit` proves on the
-        // `guard >= limit` edge that the running frame is within the limit — so the rest of the
-        // function is dominated by the check (I5).
-        if let (Some(flipped), Some(Kind::DirectJcc { cc, .. })) = (sc_cmp, term) {
-            match (flipped, cc) {
-                (false, 0x2) | (true, 0x7) => fall.checked = true,
-                (false, 0x3) | (true, 0x6) => taken.checked = true,
-                _ => {}
+                    Vn::Scaled {
+                        base: None,
+                        index: id_i,
+                        scale,
+                    } => find_slot_atom(id_i, o, self_rank).and_then(|(ai, oi)| {
+                        let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                        let disp = sr
+                            .off
+                            .checked_sub(scaled_oi)
+                            .and_then(|d| i32::try_from(d).ok())?;
+                        Some(CopyOf::Lin {
+                            base: None,
+                            index: ai,
+                            scale,
+                            disp,
+                        })
+                    }),
+                    Vn::Mask(..) => None,
+                };
+                if let Some(tie) = tie {
+                    state.slot_lin.push((dst, tie));
+                }
             }
         }
-        // A block that ends `cmp type_id, T; je` (or `jne`) proves, on the edge where they are equal,
-        // that the record it read the type id from is a function of type `T`: every register still
-        // holding that record's address becomes `Record(Some(T))`.
-        if let (
-            Some(Kind::DirectJcc {
-                cc: cc @ (0x4 | 0x5),
-                ..
-            }),
-            Some(f),
-            Some((loaded, record)),
-        ) = (term, flags, type_id)
-        {
-            if let Some(ty) = compared_type(f, loaded, &ctx.guest) {
-                let refine = |s: &mut State| {
-                    for (fa, &sy) in s.regs.iter_mut().zip(&sym) {
-                        if sy == record && matches!(*fa, Fact::Record(_)) {
-                            *fa = Fact::Record(Some(ty));
+        // Two terminating branches refine one out-edge — only `regs` and `checked` ever differ
+        // between `taken` and `fall`, and only on ~2% of blocks (`DirectJcc` with a refining cmp).
+        // Materialize `taken_override` lazily only when a `DirectJcc` actually mutates an edge.
+        let mut fall = state;
+        let mut taken_override: Option<([Fact; 16], bool)> = None;
+        let mut decided = None;
+        if let Some(Kind::DirectJcc { cc, .. }) = insns.last().map(|&(_, d)| d.kind) {
+            if let Some(flipped) = sc_cmp {
+                match (flipped, cc) {
+                    (false, 0x2) | (true, 0x7) if !fall.checked => {
+                        let orig = (fall.regs, fall.checked);
+                        fall.checked = true;
+                        taken_override.get_or_insert(orig);
+                    }
+                    (false, 0x3) | (true, 0x6) if !fall.checked => {
+                        taken_override.get_or_insert((fall.regs, fall.checked)).1 = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(f) = flags {
+                if let (cc @ (0x4 | 0x5), Some((loaded, record))) = (cc, type_id) {
+                    if let Some(ty) = compared_type(f, loaded, &ctx.guest) {
+                        if cc == 0x4 {
+                            let (t_regs, _) =
+                                taken_override.get_or_insert((fall.regs, fall.checked));
+                            for (fa, &sy) in t_regs.iter_mut().zip(&sym) {
+                                if sy == record && matches!(*fa, Fact::Record(_)) {
+                                    *fa = Fact::Record(Some(ty));
+                                }
+                            }
+                        } else {
+                            let orig = (fall.regs, fall.checked);
+                            let mut changed = false;
+                            for (fa, &sy) in fall.regs.iter_mut().zip(&sym) {
+                                if sy == record && matches!(*fa, Fact::Record(_)) {
+                                    *fa = Fact::Record(Some(ty));
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                taken_override.get_or_insert(orig);
+                            }
                         }
                     }
-                };
-                refine(if cc == 0x4 { &mut taken } else { &mut fall });
-            }
-        }
-        // A block that ends `cmp reg, K; j{b,be,ae,a}` (an unsigned compare against a constant)
-        // proves `reg < bound` on one edge: `jb`/`jbe` on the taken edge, `jae`/`ja` on the
-        // fall-through. Every register still holding that value becomes `Bounded(bound)`. This
-        // bounds a `br_table`/array index (Cranelift lays the in-range code on the fall-through of
-        // `cmp idx, len; jae default`, #2784) and the demand-paged access check's table index
-        // (`off < declared` gates `table[off >> page_shift]`, #2164, which takes the `jb` edge). The
-        // stack-overflow check is also `jb`, but it compares against the `stack_limit` register
-        // (`rhs` is not a constant), so its `sc_cmp` branch above, not this, handles it.
-        if let (Some(Kind::DirectJcc { cc, .. }), Some(f)) = (term, flags) {
-            if let (Some(s), None, Some(k), None) = (f.lhs.sym, f.lhs.konst, f.rhs.konst, f.rhs.sym)
-            {
-                // (refine the taken edge?, the exclusive upper bound). `jbe`/`ja` prove `reg ≤ k`,
-                // i.e. `reg < k + 1` (skipped when `k + 1` overflows — then the bound is trivial).
-                let plan = match cc {
-                    0x2 => Some((true, k)),                      // jb:  reg < k   on taken
-                    0x3 => Some((false, k)),                     // jae: reg < k   on fall-through
-                    0x6 => k.checked_add(1).map(|b| (true, b)),  // jbe: reg < k+1 on taken
-                    0x7 => k.checked_add(1).map(|b| (false, b)), // ja: reg < k+1 on fall-through
-                    _ => None,
-                };
-                if let Some((on_taken, bound)) = plan {
-                    let edge = if on_taken { &mut taken } else { &mut fall };
-                    for (fa, &sy) in edge.regs.iter_mut().zip(&sym) {
-                        // A narrower compare bounds only the bits it compares, so it bounds the
-                        // register only when they are all of it: a 32-bit one, below `2^32`.
+                }
+                if let (Some(s), None, Some(k), None) =
+                    (f.lhs.sym, f.lhs.konst, f.rhs.konst, f.rhs.sym)
+                {
+                    let plan = match cc {
+                        0x2 => Some((true, k)),
+                        0x3 => Some((false, k)),
+                        0x6 => k.checked_add(1).map(|b| (true, b)),
+                        0x7 => k.checked_add(1).map(|b| (false, b)),
+                        _ => None,
+                    };
+                    if let Some((on_taken, bound)) = plan {
                         let bits = 8 * u32::from(f.w);
-                        let whole = bits >= 64 || max_value(*fa).is_some_and(|m| m >> bits == 0);
-                        if sy == s && whole {
-                            // Refine only an integer-like fact: a `Bounded` tightens to the min, and
-                            // an unconfined/`Confined` value becomes `[0, bound)`. A pointer, `Const`,
-                            // stack or table fact is left unchanged (sound — the refinement only adds
-                            // `< bound`), so clobbering one a later merge relies on cannot regress.
-                            *fa = match *fa {
+                        let refine_reg = |fa: &mut Fact| -> bool {
+                            let whole =
+                                bits >= 64 || max_value(*fa).is_some_and(|m| m >> bits == 0);
+                            if !whole {
+                                return false;
+                            }
+                            let next = match *fa {
                                 Fact::Bounded(b) => Fact::Bounded(b.min(bound)),
                                 Fact::Unknown | Fact::Confined { .. } => Fact::Bounded(bound),
                                 Fact::DynConfined {
@@ -4267,35 +4872,91 @@ pub(crate) mod x86 {
                                 },
                                 other => other,
                             };
+                            if next != *fa {
+                                *fa = next;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if on_taken {
+                            let mut orig_saved = taken_override.is_some();
+                            for (r, &sy) in sym.iter().enumerate() {
+                                if sy == s {
+                                    if !orig_saved {
+                                        let mut cand = fall.regs[r];
+                                        if refine_reg(&mut cand) {
+                                            let (t_regs, _) = taken_override
+                                                .get_or_insert((fall.regs, fall.checked));
+                                            t_regs[r] = cand;
+                                            orig_saved = true;
+                                        }
+                                    } else if let Some((t_regs, _)) = &mut taken_override {
+                                        refine_reg(&mut t_regs[r]);
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut orig = None;
+                            for (r, &sy) in sym.iter().enumerate() {
+                                if sy == s {
+                                    let old = fall.regs[r];
+                                    if refine_reg(&mut fall.regs[r]) && orig.is_none() {
+                                        let mut saved = fall.regs;
+                                        saved[r] = old;
+                                        orig = Some((saved, fall.checked));
+                                    }
+                                }
+                            }
+                            if let Some(o) = orig {
+                                taken_override.get_or_insert(o);
+                            }
                         }
                     }
                 }
+                decided = f.decide(cc);
             }
         }
-        // A branch on two known values goes one way on every run (#2811). Cranelift keeps the `brif`
-        // of a condition its optimizer folds to a constant (`xor ecx, ecx; test cl, cl; jne`), and
-        // the edge it never takes can lead to code the policy would reject, such as a demand-paged
-        // check's table read for an offset past the window.
-        let decided = match (term, flags) {
-            (Some(Kind::DirectJcc { cc, .. }), Some(f)) => f.decide(cc),
-            _ => None,
-        };
         Out {
-            taken,
             fall,
+            taken_override,
             decided,
         }
     }
 
-    /// A block's out-states: `taken` on the edge a terminating `jcc` takes, `fall` on every other.
-    /// They differ only where the branch proves something (a fn-table type check, a bound). When the
-    /// state decides the branch, `decided` says which way it goes, and the other edge carries no
-    /// state: a block only it reaches is dead, as a block nothing reaches is.
+    /// A block's out-states: `fall` on every non-refining edge, plus optional `taken_override`
+    /// `(regs, checked)` when a terminating `jcc` refines the taken edge (~2% of blocks). All
+    /// heap-backed fields (`slots`, `copies`, `slot_copies`, `slot_lin`) are identical on both
+    /// edges and live once in `fall`. When the state decides the branch, `decided` says which way
+    /// it goes, and the other edge carries no state: a block only it reaches is dead.
     #[derive(Clone, PartialEq, Eq)]
     struct Out {
-        taken: State,
         fall: State,
+        taken_override: Option<([Fact; 16], bool)>,
         decided: Option<bool>,
+    }
+
+    impl Out {
+        #[inline]
+        fn fall_view(&self) -> EdgeView<'_> {
+            EdgeView {
+                regs: &self.fall.regs,
+                checked: self.fall.checked,
+                base: &self.fall,
+            }
+        }
+
+        #[inline]
+        fn taken_view(&self) -> EdgeView<'_> {
+            match &self.taken_override {
+                Some((regs, checked)) => EdgeView {
+                    regs,
+                    checked: *checked,
+                    base: &self.fall,
+                },
+                None => self.fall_view(),
+            }
+        }
     }
 
     /// The record `mov` reads the type id of, if `m` addresses a record's type-id field (`+0` under
@@ -4663,8 +5324,11 @@ pub(crate) mod x86 {
             ),
         };
         let (lo, hi) = (off, off.saturating_add(w));
-        state.clobber(lo, hi);
-        state.slot_set(lo, fact);
+        if w == 8 {
+            state.slot_write_8(lo, fact);
+        } else {
+            state.clobber(lo, hi);
+        }
         Some(FrameWrite::At { lo, hi, fact })
     }
 
@@ -5057,20 +5721,19 @@ pub(crate) mod x86 {
             return;
         }
         // vmctx and the host cells it points to: one field each, at a fixed offset.
-        let fields: Option<Vec<(i64, u8, bool)>> = match base_f {
-            Some(Fact::Vmctx) => {
-                vmctx_field(mem.disp, &ctx.guest).map(|(w, _)| vec![(mem.disp, 8, w)])
-            }
-            Some(Fact::Cell(c)) => Some(cell_fields(c).to_vec()),
-            _ => None,
-        };
         if matches!(base_f, Some(Fact::Vmctx | Fact::Cell(_))) {
-            let field = fields
-                .unwrap_or_default()
-                .into_iter()
-                .find(|&(at, w, _)| at == mem.disp && u64::from(w) == width);
+            let field = match base_f {
+                Some(Fact::Vmctx) if width == 8 => {
+                    vmctx_field(mem.disp, &ctx.guest).map(|(w, _)| w)
+                }
+                Some(Fact::Cell(c)) => cell_fields(c)
+                    .iter()
+                    .find(|&&(at, w, _)| at == mem.disp && u64::from(w) == width)
+                    .map(|&(_, _, writable)| writable),
+                _ => None,
+            };
             match (mem.index, field) {
-                (None, Some((_, _, writable))) if writable || !write => {
+                (None, Some(writable)) if writable || !write => {
                     // Fail-closed: `KernelVmCtx.got` may only be written with a value proven to
                     // carry `Fact::Got` (never an arbitrary guest integer).
                     #[cfg(not(loom))]
@@ -5209,7 +5872,12 @@ pub(crate) mod x86 {
         Lea { dst: u8, w: u8 },
         /// A 64-bit `add`/`sub`/`and dst, src`, `src` an immediate, a register, or a memory operand
         /// (the function's constant pool holds a mask too wide for an `imm32`).
-        Alu { dst: u8, alu: Alu, src: Opnd },
+        Alu {
+            dst: u8,
+            alu: Alu,
+            src: OpndTag,
+            imm: u64,
+        },
         /// A `w`-byte (4 or 8) `shr dst, by` (logical right shift by an immediate `by < 64`): the
         /// result is at most `v >> by`, and below `2^(8w − by)`. The paged access check shifts a
         /// window offset to a page index this way (#2164), and a lowering takes a sign bit as a
@@ -5228,8 +5896,14 @@ pub(crate) mod x86 {
         /// register's upper bits, so it stays a clobber (`WrRm`/`WrReg`/`Wr`).
         Wr32(u16),
         /// A 32- or 64-bit `cmp lhs, rhs` (it computes `lhs − rhs`), or a `test r, r`, which sets the
-        /// flags `cmp r, 0` does. Writes only the flags.
-        Cmp { w: u8, lhs: Opnd, rhs: Opnd },
+        /// flags `cmp r, 0` does. Writes only the flags. At most one operand is an immediate (`imm`),
+        /// keeping `Eff` at 16 bytes instead of 40.
+        Cmp {
+            w: u8,
+            lhs: OpndTag,
+            rhs: OpndTag,
+            imm: u64,
+        },
         /// A 32- or 64-bit `test lhs, rhs` on distinct GP registers — equivalent to `cmp lhs, 0`
         /// when both registers hold the same symbolic value (e.g. two reloads of a spill slot).
         TestReg { w: u8, lhs: u8, rhs: u8 },
@@ -5247,6 +5921,26 @@ pub(crate) mod x86 {
         WrRm,
         /// Writes a fixed implicit GP mask (e.g. `mul`/`div` → rax,rdx; `cpuid`; accumulator forms).
         Wr(u16),
+    }
+
+    /// Compact 2-byte tag for an [`Opnd`] inside `Eff::Alu` / `Eff::Cmp` (whose single shared
+    /// `imm: u64` holds the immediate value when `OpndTag::Imm`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum OpndTag {
+        Reg(u8),
+        Imm,
+        Mem,
+    }
+
+    impl OpndTag {
+        #[inline]
+        fn to_opnd(self, imm: u64) -> Opnd {
+            match self {
+                OpndTag::Reg(r) => Opnd::Reg(r),
+                OpndTag::Imm => Opnd::Imm(imm),
+                OpndTag::Mem => Opnd::Mem,
+            }
+        }
     }
 
     /// A `cmp` operand: a GP register, an immediate (sign-extended to 64 bits), or the memory
@@ -5566,9 +6260,9 @@ pub(crate) mod x86 {
         use EffIntent as I;
         let (reg, rm, mem) = (ops.reg, ops.rm_reg, ops.mem.is_some());
         let rm_opnd = if mem {
-            Some(Opnd::Mem)
+            Some(OpndTag::Mem)
         } else {
-            rm.map(Opnd::Reg)
+            rm.map(OpndTag::Reg)
         };
         let modeled = matches!(osz, 4 | 8); // the widths a `cmp`/`cmov` is modeled at
         match intent {
@@ -5620,14 +6314,20 @@ pub(crate) mod x86 {
                 (Some(dst), Some(src), false, Some(alu)) if osz == 8 => Eff::Alu {
                     dst,
                     alu,
-                    src: Opnd::Reg(src),
+                    src: OpndTag::Reg(src),
+                    imm: 0,
                 },
                 (_, _, true, _) => Eff::NoGp, // RMW on memory (access checked); no GP write
                 (Some(dst), _, false, _) if osz == 4 => Eff::Wr32(bit(dst)),
                 _ => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit (keeps the upper bits): clobber
             },
             I::AluRegRm(alu) => match (reg, rm_opnd, alu) {
-                (Some(dst), Some(src), Some(alu)) if osz == 8 => Eff::Alu { dst, alu, src },
+                (Some(dst), Some(src), Some(alu)) if osz == 8 => Eff::Alu {
+                    dst,
+                    alu,
+                    src,
+                    imm: 0,
+                },
                 (Some(dst), _, _) if osz == 4 => Eff::Wr32(bit(dst)),
                 _ => Eff::WrReg,
             },
@@ -5636,8 +6336,9 @@ pub(crate) mod x86 {
             I::Test => match (rm, reg, mem) {
                 (Some(r), Some(s), false) if r == s && modeled => Eff::Cmp {
                     w: osz,
-                    lhs: Opnd::Reg(r),
-                    rhs: Opnd::Imm(0),
+                    lhs: OpndTag::Reg(r),
+                    rhs: OpndTag::Imm,
+                    imm: 0,
                 },
                 (Some(r), Some(s), false) if modeled => Eff::TestReg {
                     w: osz,
@@ -5652,8 +6353,9 @@ pub(crate) mod x86 {
                 (Some(r), Some(s), false) if r == s && !(high && (4..=7).contains(&r)) => {
                     Eff::Cmp {
                         w: 1,
-                        lhs: Opnd::Reg(r),
-                        rhs: Opnd::Imm(0),
+                        lhs: OpndTag::Reg(r),
+                        rhs: OpndTag::Imm,
+                        imm: 0,
                     }
                 }
                 _ => Eff::NoGp,
@@ -5680,8 +6382,9 @@ pub(crate) mod x86 {
             I::CmpRegRm => match (reg, rm_opnd) {
                 (Some(r), Some(rhs)) if modeled => Eff::Cmp {
                     w: osz,
-                    lhs: Opnd::Reg(r),
+                    lhs: OpndTag::Reg(r),
                     rhs,
+                    imm: 0,
                 },
                 _ => Eff::NoGp,
             },
@@ -5689,7 +6392,8 @@ pub(crate) mod x86 {
                 (Some(lhs), Some(r)) if modeled => Eff::Cmp {
                     w: osz,
                     lhs,
-                    rhs: Opnd::Reg(r),
+                    rhs: OpndTag::Reg(r),
+                    imm: 0,
                 },
                 _ => Eff::NoGp,
             },
@@ -5700,7 +6404,8 @@ pub(crate) mod x86 {
                         Some(lhs) if modeled => Eff::Cmp {
                             w: osz,
                             lhs,
-                            rhs: Opnd::Imm(immv as u64),
+                            rhs: OpndTag::Imm,
+                            imm: immv as u64,
                         },
                         _ => Eff::NoGp,
                     };
@@ -5710,7 +6415,8 @@ pub(crate) mod x86 {
                     (false, 8, Some(alu), Some(dst)) => Eff::Alu {
                         dst,
                         alu,
-                        src: Opnd::Imm(immv as u64),
+                        src: OpndTag::Imm,
+                        imm: immv as u64,
                     },
                     // 32-bit `and r32, imm` zero-extends into the 64-bit register, so it is
                     // bit-identical to 64-bit `and r64, (imm as u32 as u64)`. Cranelift emits this
@@ -5718,7 +6424,8 @@ pub(crate) mod x86 {
                     (false, 4, Some(Alu::And), Some(dst)) => Eff::Alu {
                         dst,
                         alu: Alu::And,
-                        src: Opnd::Imm(immv as u32 as u64),
+                        src: OpndTag::Imm,
+                        imm: immv as u32 as u64,
                     },
                     (false, 4, _, Some(dst)) => Eff::Wr32(bit(dst)),
                     (false, ..) => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit: clobber r/m
@@ -6138,17 +6845,25 @@ pub(crate) mod x86 {
             0x05 | 0x25 | 0x2D if p.rex_w => {
                 let imm = read_imm(c, 4)?;
                 let alu = Alu::of(op >> 3)?;
-                let src = Opnd::Imm(imm as u64);
                 Some(Decoded {
                     imm_len: 4,
-                    ..one(c, start, Normal, Eff::Alu { dst: 0, alu, src })
+                    ..one(
+                        c,
+                        start,
+                        Normal,
+                        Eff::Alu {
+                            dst: 0,
+                            alu,
+                            src: OpndTag::Imm,
+                            imm: imm as u64,
+                        },
+                    )
                 })
             }
             // 32-bit accumulator `and eax, imm32` zero-extends into `rax`, bit-identical to
             // 64-bit `and rax, (imm as u32 as u64)`.
             0x25 if !p.rex_w && p.osz() == 4 => {
                 let imm = read_imm(c, 4)?;
-                let src = Opnd::Imm(imm as u32 as u64);
                 Some(Decoded {
                     imm_len: 4,
                     ..one(
@@ -6158,7 +6873,8 @@ pub(crate) mod x86 {
                         Eff::Alu {
                             dst: 0,
                             alu: Alu::And,
-                            src,
+                            src: OpndTag::Imm,
+                            imm: imm as u32 as u64,
                         },
                     )
                 })
@@ -6177,8 +6893,9 @@ pub(crate) mod x86 {
                 let imm = read_imm(c, 4)?;
                 let eff = Eff::Cmp {
                     w: p.osz(),
-                    lhs: Opnd::Reg(0),
-                    rhs: Opnd::Imm(imm as u64),
+                    lhs: OpndTag::Reg(0),
+                    rhs: OpndTag::Imm,
+                    imm: imm as u64,
                 };
                 Some(Decoded {
                     imm_len: 4,
@@ -6933,11 +7650,7 @@ pub(crate) mod x86 {
             reentry: None,
         };
         let mut findings = Vec::new();
-        Cfg::build(ctx, &mut findings)
-            .blocks
-            .into_iter()
-            .flatten()
-            .collect()
+        Cfg::build(ctx, &mut findings).insns
     }
 
     #[cfg(feature = "validator-mutants")]
@@ -7132,14 +7845,17 @@ pub(crate) mod x86 {
                         }
                         // `test r, r` is `cmp r, 0`.
                         Eff::Cmp {
-                            rhs: Opnd::Imm(v), ..
+                            rhs: OpndTag::Imm,
+                            imm: v,
+                            ..
                         } if insn.mnemonic() == Mnemonic::Test => {
                             assert_eq!(insn.op0_register(), insn.op1_register(), "{}", at("test"));
                             assert_eq!(v, 0, "{}", at("test"));
                         }
                         Eff::Cmp {
                             w,
-                            rhs: Opnd::Imm(v),
+                            rhs: OpndTag::Imm,
+                            imm: v,
                             ..
                         } => {
                             let mask = if w == 8 {
@@ -7150,7 +7866,7 @@ pub(crate) mod x86 {
                             assert_eq!(v & mask, insn.immediate(1) & mask, "{}", at("cmp imm"));
                         }
                         // The op, its 64-bit destination, and its source.
-                        Eff::Alu { dst, alu, src } => {
+                        Eff::Alu { dst, alu, src, imm } => {
                             let op = match alu {
                                 Alu::Add => Mnemonic::Add,
                                 Alu::Sub => Mnemonic::Sub,
@@ -7160,10 +7876,10 @@ pub(crate) mod x86 {
                             assert_eq!(insn.mnemonic(), op, "{}", at("alu op"));
                             assert_eq!(gp(insn.op0_register()), Some(dst), "{}", at("alu dst"));
                             match src {
-                                Opnd::Imm(v) => {
-                                    assert_eq!(v, insn.immediate(1), "{}", at("alu imm"))
+                                OpndTag::Imm => {
+                                    assert_eq!(imm, insn.immediate(1), "{}", at("alu imm"))
                                 }
-                                Opnd::Reg(r) => {
+                                OpndTag::Reg(r) => {
                                     assert_eq!(
                                         gp(insn.op1_register()),
                                         Some(r),
@@ -7171,7 +7887,7 @@ pub(crate) mod x86 {
                                         at("alu src")
                                     )
                                 }
-                                Opnd::Mem => {
+                                OpndTag::Mem => {
                                     assert_eq!(insn.op1_kind(), OpKind::Memory, "{}", at("alu src"))
                                 }
                             }
@@ -7738,7 +8454,18 @@ pub(crate) mod x86 {
                 reentry: None,
             };
             let (insns, _) = decode_block(ctx, 0, bytes.len(), &mut fs);
-            transfer_block(&insns, State::entry(Frame::UNKNOWN), None, ctx, false, None).fall
+            let mut scratch = TransferScratch::default();
+            transfer_block(
+                &insns,
+                ctx.relocs,
+                State::entry(Frame::UNKNOWN),
+                None,
+                ctx,
+                false,
+                None,
+                &mut scratch,
+            )
+            .fall
         }
 
         /// A window access through an index that was **not** confined by the D63 sequence is the
@@ -8940,7 +9667,7 @@ pub(crate) mod x86 {
             };
             let mut fs = Vec::new();
             let cfg = Cfg::build(ctx, &mut fs);
-            let targets: Vec<usize> = cfg.succs[0].iter().map(|&s| cfg.leaders[s]).collect();
+            let targets: Vec<usize> = cfg.succs(0).iter().map(|&s| cfg.leaders[s]).collect();
             assert_eq!(targets, [0x2d, 0x2e, 0x2f, 0x30]);
         }
 
@@ -11399,6 +12126,54 @@ pub(crate) mod x86 {
                 f.is_empty(),
                 "high-offset cold-block rejoins failed validation: {f:?}"
             );
+        }
+
+        #[test]
+        fn compact_eff_and_sorted_slots_invariants_3438() {
+            // `Eff` stays compact (<= 16 bytes) so `Decoded` stays cache-friendly across large CFGs.
+            assert!(
+                std::mem::size_of::<Eff>() <= 16,
+                "Eff grew to {} bytes",
+                std::mem::size_of::<Eff>()
+            );
+
+            // `State::slots` stays strictly sorted across inserts, in-place overwrites, overlaps,
+            // and `clobber`, and `slot_get` matches linear scan.
+            let mut s = State::top();
+            s.slot_write_8(-32, Fact::MemBase);
+            s.slot_write_8(-8, Fact::Vmctx);
+            s.slot_write_8(-16, Fact::StackLimit);
+            assert!(s.slots.windows(2).all(|w| w[0].off < w[1].off));
+            assert_eq!(s.slot_get(-32), Fact::MemBase);
+            assert_eq!(s.slot_get(-16), Fact::StackLimit);
+            assert_eq!(s.slot_get(-8), Fact::Vmctx);
+            assert_eq!(s.slot_get(-24), Fact::Unknown);
+
+            // In-place aligned overwrite updates fact without duplicating or disturbing sort order.
+            s.slot_write_8(-16, Fact::Const(42));
+            assert_eq!(s.slots.len(), 3);
+            assert_eq!(s.slot_get(-16), Fact::Const(42));
+            assert!(s.slots.windows(2).all(|w| w[0].off < w[1].off));
+
+            // Overlapping unaligned write removes both covered 8-byte slots and inserts cleanly.
+            s.slot_write_8(-12, Fact::Got);
+            assert_eq!(s.slot_get(-16), Fact::Unknown);
+            assert_eq!(s.slot_get(-8), Fact::Unknown);
+            assert_eq!(s.slot_get(-12), Fact::Got);
+            assert_eq!(s.slot_get(-32), Fact::MemBase);
+            assert!(s.slots.windows(2).all(|w| w[0].off < w[1].off));
+
+            // Writing `Fact::Unknown` removes the slot without inserting a tombstone.
+            s.slot_write_8(-12, Fact::Unknown);
+            assert_eq!(s.slots.len(), 1);
+            assert_eq!(s.slot_get(-12), Fact::Unknown);
+            assert_eq!(s.slot_get(-32), Fact::MemBase);
+
+            // `copy_from` produces an exact replica while preserving sorted order.
+            let mut copy = State::top();
+            copy.slot_write_8(-64, Fact::FnTableBase);
+            copy.copy_from(&s);
+            assert!(copy == s);
         }
     }
 }
