@@ -7421,23 +7421,29 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     let child_end_post = parsed_grants.end_post;
 
     // 9. Construct child DomainWorld sharing this Runtime & BudgetTree.
-    let (child_engine, linked_seed, linked_entry) = match (child_engine, linked_prog) {
-        (Some(eng), None) => (eng, None, None),
+    let (child_engine, linked_seed, linked_entry, child_digest) = match (child_engine, linked_prog)
+    {
+        (Some(eng), None) => {
+            let digest = eng.source_module().map(crate::durable::module_digest);
+            (eng, None, None, digest)
+        }
         (None, Some(prog)) => {
             let (entry_lib, entry_func) = prog.entry();
             let Ok(seed) = prog.materialize_domain_seed(entry_lib, entry_func, 0) else {
                 return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
             };
             let eng = seed.engine.clone();
-            (eng, Some(seed), Some((entry_lib as u32, entry_func)))
+            (
+                eng,
+                Some(seed),
+                Some((entry_lib as u32, entry_func)),
+                Some(prog.digest()),
+            )
         }
         _ => unreachable!(),
     };
     let join_waitable = world.runtime.alloc_waitable();
     let child_aliases = [("memory".to_string(), "addrspace".to_string())];
-    let child_digest = child_engine
-        .source_module()
-        .map(crate::durable::module_digest);
     let child_world = match DomainWorld::new_in_runtime_full(
         Arc::clone(&world.runtime),
         child_engine,

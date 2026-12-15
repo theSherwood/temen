@@ -3121,3 +3121,127 @@ block 0 () {{
         assert_eq!(clif_to_bc.exit, ContextExit::Returned(vec![360]));
     }
 }
+
+/// `#3386`: spawning a Stage 4 PIC `GrantKind::LinkedProgram` child whose library contains
+/// link-form ops (`data.top`, `data.self`) must use `LinkedProgram::digest()` rather than calling
+/// `temen_encode::encode_module` on the retained unlinked PIC `source_module` (which panics).
+#[test]
+fn stage4_pic_linked_program_child_with_link_form_ops_3386() {
+    let child_src = r#"
+memory 20
+data 65536 "abcd"
+export 0 func "main" 0
+func () -> (i64) {
+block 0 () {
+  vtop = data.top
+  vself = data.self 65536
+  v0 = i32.load8_u vself offset=0
+  v0_64 = i64.extend_i32_u v0
+  vok = i64.gt_u vtop vself
+  vok64 = i64.extend_i32_u vok
+  vsum = i64.add v0_64 vok64
+  return vsum
+}
+}
+"#;
+    let parent_src = r#"
+memory 18
+data 32768 "inst"
+data 32784 "budget"
+data 32800 "child"
+func () -> (i64, i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpb = i64.const 32784
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpc = i64.const 32800
+  vlc = i64.const 5
+  vchild = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vchild offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vz32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vz32 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vs, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  return vs, vv
+}
+}
+"#;
+    let child_unit = unit(child_src);
+    let parent_mod = temen_text::parse_module(parent_src).expect("parse parent");
+
+    // Bytecode child + parent
+    let bc_lib = compile_library_bytecode(&child_unit).expect("compile bc child");
+    let bc_prog = Arc::new(link_libraries(&[bc_lib], Some("main")).expect("link bc child"));
+    let bc_parent = temen_runtime::compile_bytecode(&parent_mod).expect("build bc parent");
+    let out_bc = temen_runtime::run(
+        bc_parent,
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Cooperative,
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "inst".into(),
+                    kind: temen_runtime::GrantKind::Instantiator,
+                },
+                temen_runtime::InitialGrant {
+                    name: "budget".into(),
+                    kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                temen_runtime::InitialGrant {
+                    name: "child".into(),
+                    kind: temen_runtime::GrantKind::LinkedProgram(bc_prog),
+                },
+            ],
+            ..RunConfig::default()
+        },
+    );
+    assert_eq!(out_bc.exit, ContextExit::Returned(vec![0, 98])); // 'a' (97) + 1
+
+    // Cranelift child + parent (this panicked in `encode_module` on `data.top` before #3386)
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_lib = compile_library_cranelift(&child_unit).expect("compile clif child");
+        let clif_prog =
+            Arc::new(link_libraries(&[clif_lib], Some("main")).expect("link clif child"));
+        let clif_parent = temen_runtime::compile_cranelift(&parent_mod).expect("build clif parent");
+        let out_clif = temen_runtime::run(
+            clif_parent,
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                initial_grants: vec![
+                    temen_runtime::InitialGrant {
+                        name: "inst".into(),
+                        kind: temen_runtime::GrantKind::Instantiator,
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "budget".into(),
+                        kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "child".into(),
+                        kind: temen_runtime::GrantKind::LinkedProgram(clif_prog),
+                    },
+                ],
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out_clif.exit, ContextExit::Returned(vec![0, 98]));
+    }
+}
