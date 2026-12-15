@@ -1411,6 +1411,14 @@ pub extern "C" fn temen_x2_pagestate_len() -> usize {
     x2_call(|c| c.pagestate().map_or(0, |(_, len)| len)).unwrap_or(0)
 }
 
+/// Monotonic page-map mutation version of the running call's domain (`#2592`), used by foreign
+/// detached child `windowTier`s as their `pagestate` cache stamp.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_pagestate_version() -> u64 {
+    x2_call(|c| c.pagestate_version()).unwrap_or(0)
+}
+
 /// The parallel driver's [`temen_runtime::ParallelPlatform`] in a browser: each thread a Worker,
 /// and the page's clock.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -1436,6 +1444,7 @@ const X2_PLATFORM: temen_runtime::ParallelPlatform = temen_runtime::ParallelPlat
 pub const DEFAULT_MEM_GRANT: u64 = 512 << 20;
 static MEM_GRANT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_MEM_GRANT);
+static WORKER_WALL_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set the `mem` grant of the runs opened after this (#1414 D5): `bytes`, or with 0 the default
 /// ([`DEFAULT_MEM_GRANT`]). It bounds what a run's guest maps, its windows and its children's
@@ -1446,9 +1455,26 @@ pub extern "C" fn temen_set_mem_grant(bytes: u64) {
     MEM_GRANT.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Opt into real blocking wall-clock sleeps (`Condvar::wait_timeout` / `memory.atomic.wait32`) for
+/// synchronous run-to-completion runs inside a private-memory browser Web Worker (`#2576`).
+///
+/// MUST only be enabled in an off-main-thread Worker with its own `WebAssembly.Memory` (such as
+/// `card-worker.js`); never on the browser main thread (where `Atomics.wait` throws).
+#[no_mangle]
+pub extern "C" fn temen_set_worker_wall_clock(enabled: i32) {
+    WORKER_WALL_CLOCK.store(enabled != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The `mem` grant of a run opened now ([`temen_set_mem_grant`]).
 fn mem_grant() -> u64 {
     MEM_GRANT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn worker_wall_clock() -> Option<fn() -> u64> {
+    WORKER_WALL_CLOCK
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then_some(|| (unsafe { x2_now_ms() } * 1e6) as u64)
 }
 
 /// A browser run's base [`temen_runtime::RunConfig`]: cooperative mode, the embedder's `mem` grant
@@ -1468,6 +1494,8 @@ pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
         child_window: Some(std::sync::Arc::new(child_window)),
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         child_window_contexts: DETACHED_CONTEXTS,
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        wall_clock: worker_wall_clock(),
         ..temen_runtime::RunConfig::default()
     }
 }

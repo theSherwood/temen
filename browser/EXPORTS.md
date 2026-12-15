@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**304 exports** in 38 families — 274 referenced from JS, 30 referenced by nothing, 65 behind a `cfg`.
+**306 exports** in 38 families — 276 referenced from JS, 30 referenced by nothing, 66 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -35,7 +35,7 @@
 | `run` | 17 | 17 | 0 |
 | `run0` | 1 | 1 | 0 |
 | `selfhost` | 1 | 1 | 0 |
-| `set` | 2 | 2 | 0 |
+| `set` | 3 | 3 | 0 |
 | `snapshot` | 2 | 2 | 0 |
 | `status` | 1 | 1 | 0 |
 | `stderr` | 2 | 2 | 0 |
@@ -43,7 +43,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 12 | 12 | 0 |
-| `x2` | 36 | 36 | 36 |
+| `x2` | 37 | 37 | 37 |
 
 ## Exports by family
 
@@ -380,6 +380,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 
 - `temen_set_mem_grant`
 - `temen_set_run_env`
+- `temen_set_worker_wall_clock`
 
 ### `snapshot`
 
@@ -447,6 +448,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_paged` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_pagestate_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_pagestate_version` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_program_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_run` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_set_tls` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

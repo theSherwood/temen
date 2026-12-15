@@ -346,7 +346,6 @@ pub struct EmittedCall<'a> {
     pub tls: i64,
     fuel: &'a mut FuelCell,
     paged: bool,
-    pagestate: Vec<u8>,
     spill: &'a mut Vec<u64>,
 }
 
@@ -368,23 +367,21 @@ impl<'a> EmittedCall<'a> {
         spill: &'a mut Vec<u64>,
     ) -> Self {
         let img = world.image();
-        let (win, mapped, memory, pagestate) = match img.bytecode_mem.as_ref() {
+        let (win, mapped, memory) = match img.bytecode_mem.as_ref() {
             Some(bm) => {
                 let win = bm
                     .region()
                     .raw_base()
                     .map_or(core::ptr::null(), |p| p as *const u8);
-                let (mapped, ps) = if paged {
-                    let (ps, cover) =
-                        crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len());
-                    (cover, ps)
+                let mapped = if paged {
+                    bm.live_pagestate().2
                 } else {
-                    (bm.mapped(), Vec::new())
+                    bm.mapped()
                 };
                 let memory = bm.foreign_id();
-                (win, mapped, memory, ps)
+                (win, mapped, memory)
             }
-            None => (core::ptr::null(), 0, None, Vec::new()),
+            None => (core::ptr::null(), 0, None),
         };
         drop(img);
         Self {
@@ -407,7 +404,6 @@ impl<'a> EmittedCall<'a> {
             tls,
             fuel,
             paged,
-            pagestate,
             spill,
         }
     }
@@ -439,37 +435,41 @@ impl<'a> EmittedCall<'a> {
             target,
             io,
         );
-        if self.paged {
-            if let Some(bm) = self.world.image().bytecode_mem.as_ref() {
-                let (ps, cover) =
-                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len());
-                self.pagestate = ps;
-                self.mapped = cover;
-            }
-        } else {
-            self.mapped = self.mapped_now();
-        }
+        self.mapped = self.mapped_now();
         res
     }
 
     /// Current committed window extent in bytes (re-queried after bounces that may `vm_map`),
-    /// or the current page-state table's coverage in bytes when page-checked (`#2591`).
+    /// or the live page-state table's coverage in bytes when page-checked (`#2591`, `#2592`).
     pub fn mapped_now(&self) -> u64 {
-        if self.paged {
-            self.mapped
-        } else {
-            self.world
-                .image()
-                .bytecode_mem
-                .as_ref()
-                .map_or(0, |bm| bm.mapped())
+        let img = self.world.image();
+        match img.bytecode_mem.as_ref() {
+            Some(bm) if self.paged => bm.live_pagestate().2,
+            Some(bm) => bm.mapped(),
+            None => 0,
         }
     }
 
-    /// Page-state table `(ptr, len)` if this emitted call is page-checked, else `None`.
+    /// Shared live page-state table `(ptr, len)` if this emitted call is page-checked, else `None`
+    /// (`#2592`). Points directly into the domain's `BytecodeMem::live_pagestate` so every thread
+    /// sees `vm_unmap`/`vm_protect`/`vm_map` immediately without bouncing.
     pub fn pagestate(&self) -> Option<(*const u8, usize)> {
-        self.paged
-            .then_some((self.pagestate.as_ptr(), self.pagestate.len()))
+        if !self.paged {
+            return None;
+        }
+        let img = self.world.image();
+        let bm = img.bytecode_mem.as_ref()?;
+        let (ptr, len, _) = bm.live_pagestate();
+        Some((ptr, len))
+    }
+
+    /// Monotonic page-map mutation version for foreign-memory `windowTier` stamp caching (`#2592`).
+    pub fn pagestate_version(&self) -> u64 {
+        self.world
+            .image()
+            .bytecode_mem
+            .as_ref()
+            .map_or(0, |bm| bm.map_version())
     }
 
     /// Carrier thread's spill stack `(ptr, len_words)` if spilling is enabled, else `None`.

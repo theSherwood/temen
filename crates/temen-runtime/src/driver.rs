@@ -1158,6 +1158,9 @@ impl DomainWorld {
         if let Some(vc) = cfg.virtual_clock.clone() {
             runtime.set_virtual_clock(vc);
         }
+        if let Some(wc) = cfg.wall_clock {
+            runtime.set_wall_clock(wc);
+        }
         if let Some(p) = cfg.parallel_platform {
             runtime.set_parallel_platform(p);
         }
@@ -9776,13 +9779,33 @@ fn drive_cooperative_ex(
                     }
                 }
             }
-            #[cfg(not(target_family = "wasm"))]
-            if runtime.virtual_clock().is_none() {
-                let earliest = parked.iter().filter_map(|p| p.deadline).min();
+            if runtime.has_blocking_wall_clock() {
+                let mut earliest: Option<Deadline> = None;
+                let mut consider = |dl: Deadline| {
+                    earliest = Some(match earliest {
+                        None => dl,
+                        Some(cur) => cur.min(dl),
+                    });
+                };
+                for p in &parked {
+                    if let Some(dl) = p.deadline {
+                        consider(dl);
+                    }
+                    if let Some(dl) = p.entry.world.earliest_fiber_deadline() {
+                        consider(dl);
+                    }
+                }
+                if let Some(dl) = root_world.earliest_fiber_deadline() {
+                    consider(dl);
+                }
                 if let Some(dl) = earliest {
                     let rem = runtime.deadline_remaining(dl);
                     if !rem.is_zero() {
                         runtime.wait_doorbell_timeout(epoch, rem);
+                    }
+                    root_world.expire_fiber_if_timed_out(0);
+                    for p in &parked {
+                        p.entry.world.expire_fiber_if_timed_out(0);
                     }
                     continue;
                 }
@@ -9798,12 +9821,13 @@ fn drive_cooperative_ex(
             if runtime.doorbell_epoch() != epoch || parked.iter().any(|p| p.slot.poll().is_some()) {
                 continue;
             }
-            // On synchronous clockless wasm32 (no host sleep / no `Instant::now()`), advance the
-            // virtual clock to the earliest finite deadline across parked tasks and parked fibers
-            // (preserving relative timer order) rather than settling deadlock (`Trap::ThreadFault`).
-            // (See #2576 for real-time sleeps in Workers.)
+            // On synchronous clockless wasm32 (browser main thread / plain build without blocking
+            // `Atomics.wait`), advance the virtual clock to the earliest finite deadline across
+            // parked tasks and parked fibers (preserving relative timer order) rather than settling
+            // deadlock (`Trap::ThreadFault`). Off-main-thread Workers with `RunConfig::wall_clock`
+            // take the real blocking `wait_doorbell_timeout` branch above (#2576).
             #[cfg(target_family = "wasm")]
-            if !runtime.has_parallel_clock() {
+            if !runtime.has_blocking_wall_clock() && !runtime.has_parallel_clock() {
                 let mut earliest: Option<u64> = None;
                 for p in &parked {
                     if let Some(Deadline::ClockNs(abs)) = p.deadline {

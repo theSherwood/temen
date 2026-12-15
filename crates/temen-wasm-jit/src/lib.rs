@@ -98,6 +98,8 @@ fn sig_of(types: &[TypeEntry], t: u32) -> &FuncType {
 // one straight to its trap (`Trap::from_code`) and a code means the same trap on every engine. They
 // were 1/2/3 before #1735 — DivByZero/IntOverflow/BadConversion to every other engine.
 
+/// Trap code delivered through `env.trap` when a `Terminator::Unreachable` executes (#2396).
+pub const TRAP_UNREACHABLE: i32 = temen_ir::trap_code::UNREACHABLE as i32;
 /// Trap code delivered through `env.trap` when the per-dispatch fuel counter goes negative.
 pub const TRAP_OUT_OF_FUEL: i32 = temen_ir::trap_code::OUT_OF_FUEL as i32;
 /// Trap code delivered through `env.trap` when an access fails the trap-confinement bounds
@@ -7410,7 +7412,7 @@ fn emit_block_body(
             code.push(OP_RETURN);
         }
         Terminator::Unreachable => {
-            code.push(OP_UNREACHABLE);
+            emit_trap(code, TRAP_UNREACHABLE);
         }
         // Tail calls. A tail call's callee results equal the caller's results (the verifier guarantees
         // it), so the callee's return type matches this emitted function's — the exact condition

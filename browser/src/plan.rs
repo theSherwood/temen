@@ -1238,8 +1238,7 @@ pub extern "C" fn temen_plan_run(
     let mut cfg = RunConfig {
         caps: caps_handler,
         initial_grants,
-        mode: RunMode::Cooperative,
-        ..RunConfig::default()
+        ..crate::par_driver::run_config(crate::DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
 

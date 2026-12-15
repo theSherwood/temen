@@ -7,8 +7,8 @@
 //! (`#![forbid(unsafe_code)]`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use temen_bytecode::compile::InitialData;
 use temen_bytecode::{BackedPage, MemView};
@@ -59,6 +59,10 @@ pub struct BytecodeMem {
     null_guard: u64,
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
     demand_limit: AtomicU64,
+    /// Lazily allocated shared per-page state byte table (`0 = unmapped/backed/unbacked`,
+    /// `1 = Rw`, `2 = Ro`) updated in place under `state`'s write lock so all threads in the
+    /// domain observe `vm_unmap`/`vm_protect`/`vm_map` immediately without bouncing (`#2592`).
+    live_pagestate: OnceLock<Box<[AtomicU8]>>,
 }
 
 fn validate_page_range(
@@ -241,6 +245,7 @@ impl BytecodeMem {
             }),
             null_guard,
             demand_limit: AtomicU64::new(0),
+            live_pagestate: OnceLock::new(),
         }))
     }
 
@@ -298,6 +303,7 @@ impl BytecodeMem {
             }),
             null_guard: self.null_guard,
             demand_limit: AtomicU64::new(self.demand_limit.load(Ordering::Acquire)),
+            live_pagestate: OnceLock::new(),
         })
     }
 
@@ -413,6 +419,82 @@ impl BytecodeMem {
     #[inline]
     pub fn map_version(&self) -> u64 {
         self.map_version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn pagestate_byte(st: &MemState, backed_pages: usize, pg: usize) -> u8 {
+        if pg >= backed_pages || st.backed.contains_key(&(pg as u64)) {
+            0
+        } else {
+            match st.prots.get(pg).copied().unwrap_or(PageProt::None) {
+                PageProt::Rw => 1,
+                PageProt::Ro => 2,
+                PageProt::None => 0,
+            }
+        }
+    }
+
+    fn sync_live_pagestate_all(&self, st: &MemState) {
+        let Some(table) = self.live_pagestate.get() else {
+            return;
+        };
+        let backed_pages = (self.region.len() / self.page_size) as usize;
+        for (pg, slot) in table.iter().enumerate() {
+            slot.store(
+                Self::pagestate_byte(st, backed_pages, pg),
+                Ordering::Release,
+            );
+        }
+    }
+
+    fn sync_live_pagestate_range(&self, st: &MemState, first: usize, end_excl: usize) {
+        let Some(table) = self.live_pagestate.get() else {
+            return;
+        };
+        let backed_pages = (self.region.len() / self.page_size) as usize;
+        let lim = end_excl.min(table.len());
+        for (pg, slot) in table.iter().enumerate().take(lim).skip(first) {
+            slot.store(
+                Self::pagestate_byte(st, backed_pages, pg),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// Live shared per-page state byte table `(ptr, len, covered_bytes)` (`0 = unmapped/backed/unbacked`,
+    /// `1 = Rw`, `2 = Ro`) for paged wasm-JIT tier-up (`#2592`). Lazily allocated once per domain
+    /// under `self.state`'s read lock and updated in place under every page-map mutation's write
+    /// lock so sibling threads in Executor 2 observe `vm_unmap`/`vm_protect`/`vm_map` immediately
+    /// without waiting for their next bounce.
+    pub fn live_pagestate(&self) -> (*const u8, usize, u64) {
+        let page = self.page_size;
+        if page == 0 {
+            return (core::ptr::null(), 0, 0);
+        }
+        let table: &[AtomicU8] = if let Some(t) = self.live_pagestate.get() {
+            t
+        } else {
+            // Hold `self.state.read()` across `get_or_init` so no writer can slip a mutation in
+            // between observing `live_pagestate.get() == None` and the initial fill completing.
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            self.live_pagestate.get_or_init(|| {
+                let total_pages = (self.reserved / page) as usize;
+                let backed_pages = (self.region.len() / page) as usize;
+                (0..total_pages)
+                    .map(|pg| AtomicU8::new(Self::pagestate_byte(&st, backed_pages, pg)))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+        };
+        let active_bytes = self
+            .mapped()
+            .min(self.region.len())
+            .min((table.len() as u64).saturating_mul(page));
+        let active_pages = (active_bytes / page) as usize;
+        let cover = (active_pages as u64).saturating_mul(page);
+        // `AtomicU8` is guaranteed to have the same layout as `u8`, and casting `*const AtomicU8`
+        // to `*const u8` requires no `unsafe`.
+        (table.as_ptr().cast::<u8>(), active_pages, cover)
     }
 
     /// Page-map snapshot `(page_size, declared_mapped, reserved, entries)` matching
@@ -545,6 +627,7 @@ impl BytecodeMem {
         st.backed = backed;
         st.recompute_all_rw(self.null_guard, mapped, self.page_size);
         self.mapped.store(mapped, Ordering::Release);
+        self.sync_live_pagestate_all(&st);
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
@@ -561,6 +644,7 @@ impl BytecodeMem {
         }
         st.all_rw_above_guard = false;
         self.demand_limit.store(initial_bytes, Ordering::Release);
+        self.sync_live_pagestate_all(&st);
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
@@ -594,17 +678,16 @@ impl BytecodeMem {
         self.region.write_from(page_base, bytes);
         st.prots[pg] = PageProt::Rw;
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        self.sync_live_pagestate_range(&st, pg, pg + 1);
         self.map_version.fetch_add(1, Ordering::Release);
         true
     }
 
     /// Release all `SharedBacking` references held by aliased pages on domain teardown.
     pub fn clear_backed(&self) {
-        self.state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .backed
-            .clear();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.backed.clear();
+        self.sync_live_pagestate_all(&st);
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
@@ -815,6 +898,7 @@ impl GuestMem for BytecodeMem {
             }
         }
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        self.sync_live_pagestate_range(&st, first, last);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -836,12 +920,14 @@ impl GuestMem for BytecodeMem {
         if self.region.can_grow() && rounded > self.region.len() && !self.region.grow_to(rounded) {
             return Err(Trap::MemoryFault);
         }
+        let old_pages = (old / page) as usize;
         let target_pages = (rounded / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::Rw);
         }
         st.recompute_all_rw(self.null_guard, rounded, page);
         self.mapped.store(rounded, Ordering::Release);
+        self.sync_live_pagestate_range(&st, old_pages, target_pages);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(old)
     }
@@ -901,6 +987,7 @@ impl GuestMem for BytecodeMem {
                 st.prots[pg as usize] = PageProt::None;
             }
             st.recompute_all_rw(self.null_guard, self.mapped(), page);
+            self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
             self.map_version.fetch_add(1, Ordering::Release);
             return Ok(());
         }
@@ -926,6 +1013,7 @@ impl GuestMem for BytecodeMem {
             old
         };
         st.recompute_all_rw(self.null_guard, new_mapped, page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -949,6 +1037,7 @@ impl GuestMem for BytecodeMem {
         }
         let _ = rounded_end;
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1053,6 +1142,7 @@ impl GuestMem for BytecodeMem {
             }
         }
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1120,6 +1210,7 @@ impl GuestMem for BytecodeMem {
             cur_mapped
         };
         st.recompute_all_rw(self.null_guard, new_mapped, page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1182,5 +1273,57 @@ impl GuestMem for BytecodeMem {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2592: `BytecodeMem::live_pagestate` allocates one shared `AtomicU8` table whose pointer
+    /// never moves across `protect_range` / `unmap_range` / `map_anon`, and updates each page's
+    /// byte in place so sibling Executor 2 threads observe page-table mutations without bouncing.
+    #[test]
+    fn live_pagestate_updates_in_place_on_protect_unmap_and_remap() {
+        let bm = BytecodeMem::new(17, 18, &[]).expect("BytecodeMem::new");
+        let page = bm.page_size();
+        let target_off = 65536u64;
+        let pg = (target_off / page) as usize;
+
+        let (ptr0, len0, cover0) = bm.live_pagestate();
+        assert!(!ptr0.is_null());
+        assert_eq!(len0, ((1u64 << 17) / page) as usize);
+        assert_eq!(cover0, 1u64 << 17);
+        let slice = bm.live_pagestate.get().expect("initialized");
+        // Guard pages are 0, mapped anonymous pages above guard are 1 (Rw).
+        if bm.null_guard() > 0 {
+            assert_eq!(slice[0].load(Ordering::Acquire), 0);
+        }
+        assert_eq!(slice[pg].load(Ordering::Acquire), 1);
+
+        // Protect to Ro -> byte becomes 2 in place; pointer unchanged.
+        bm.protect_range(target_off, page, PageProt::Ro)
+            .expect("protect Ro");
+        assert_eq!(bm.live_pagestate().0, ptr0);
+        assert_eq!(slice[pg].load(Ordering::Acquire), 2);
+
+        // Unmap -> byte becomes 0 in place; pointer unchanged.
+        bm.unmap_range(target_off, page).expect("unmap");
+        assert_eq!(bm.live_pagestate().0, ptr0);
+        assert_eq!(slice[pg].load(Ordering::Acquire), 0);
+
+        // Re-map Rw -> byte becomes 1 in place; pointer unchanged.
+        bm.map_anon(target_off, page, PageProt::Rw)
+            .expect("remap Rw");
+        assert_eq!(bm.live_pagestate().0, ptr0);
+        assert_eq!(slice[pg].load(Ordering::Acquire), 1);
+
+        // Mapping a page above the initial mapped prefix grows (len, cover) while keeping ptr0 pinned.
+        bm.map_anon(1u64 << 17, page, PageProt::Rw)
+            .expect("map above initial");
+        let (ptr1, len1, cover1) = bm.live_pagestate();
+        assert_eq!(ptr1, ptr0);
+        assert!(len1 > len0);
+        assert!(cover1 > cover0);
     }
 }
