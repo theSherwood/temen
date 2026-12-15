@@ -17,6 +17,7 @@ mod delta_checkpoints;
 mod direct_handoff;
 mod durable_offers;
 mod libtemen_alloc;
+mod libtemen_gc;
 mod pic_libraries;
 mod runtime_caps;
 mod runtime_debug;
