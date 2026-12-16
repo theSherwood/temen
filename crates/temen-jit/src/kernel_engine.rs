@@ -15106,9 +15106,11 @@ block 0 () {
             );
         }
 
-        // 1b. Single-function module with constant `call.dyn` indices (1 and 255), exercising
-        //     Cranelift's immediate `and` / `uxtb` / `ubfiz << 3` folding on `fn_table_mask`
-        //     (as in `jit_cap::invoked_unit_calls_installed_unit_agrees`).
+        // 1b. Regression cases from Apple Silicon CI and 6,000-module `irgen` sweep:
+        //     - constant `call.dyn` indices (1 and 255) folding `fn_table_mask`,
+        //     - negative-i64 (`>= 2^63` unsigned) constant `atomic.cmpxchg` with offset,
+        //     - large-const `store` with offset (Cranelift `(mem_base + off) + mem_guard`),
+        //     - `i32.reinterpret_f32` (`umov`) clobbering `x2` before `br_table` + `call.cap`.
         let const_dyn = temen_text::parse_module(
             "memory 16\n\
              func (i32, i32) -> (i32) {\n\
@@ -15117,7 +15119,29 @@ block 0 () {
                v3 = call.dyn (i32, i32) -> (i32) v2 (v0, v1)\n\
                v4 = i32.const 255\n\
                v5 = call.dyn (i32, i32) -> (i32) v4 (v3, v1)\n\
+               v6 = i64.const 5584296117915247494\n\
+               i64.store16 v6 v6 offset=202\n\
+               v7 = i64.const -5999515549034032608\n\
+               v8 = i64.const -8\n\
+               v9 = i64.and v7 v8\n\
+               v10 = i64.atomic.cmpxchg v9 v9 v8 offset=112\n\
                return v5\n\
+             }\n\
+             }\n\
+             func () -> (i64) {\n\
+             block 0 () {\n\
+               atomic.fence.release\n\
+               v0 = f32.const -5.8657293\n\
+               br 1(v0)\n\
+             }\n\
+             block 1 (v0: f32) {\n\
+               v1 = i32.reinterpret_f32 v0\n\
+               br_table v1 [2(v1), 2(v1)] 2(v1)\n\
+             }\n\
+             block 2 (v0: i32) {\n\
+               v1 = i64.extend_i32_u v0\n\
+               v2, v3 = call.cap 97 49 (i64, i32) -> (i32, i64) v0(v1, v0)\n\
+               return v1\n\
              }\n\
              }\n",
         )
@@ -15130,7 +15154,7 @@ block 0 () {
                 &**isa,
                 BoundMode::DynamicVmCtx,
                 false,
-                false,
+                true,
             );
         }
 

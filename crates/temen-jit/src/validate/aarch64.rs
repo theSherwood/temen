@@ -1421,8 +1421,10 @@ fn decode_dp_reg(word: u32) -> Decoded {
 fn decode_fp_simd(word: u32) -> Decoded {
     let rd = (word & 31) as u8;
 
-    // 1. Advanced SIMD copy: `UMOV` (`0 Q 001110000 imm5 0 0111 1 Rn Rd`) and `SMOV` (`0 Q 001110000 imm5 0 0101 1 Rn Rd`)
-    if (word & 0xBFE0_DC00) == 0x0E00_0C00 {
+    // 1. Advanced SIMD copy: `UMOV` (`0 Q 001110000 imm5 0 0111 1 Rn Rd`) and
+    //    `SMOV` (`0 Q 001110000 imm5 0 0101 1 Rn Rd`).
+    //    Bits [15:10]: `0_0111_1` (`0x3C00`) for UMOV, `0_0101_1` (`0x2C00`) for SMOV.
+    if (word & 0xBFE0_EC00) == 0x0E00_2C00 {
         let op = (word >> 11) & 0xf;
         let q = ((word >> 30) & 1) != 0;
         let imm5 = (word >> 16) & 0x1f;
@@ -1457,7 +1459,33 @@ fn decode_fp_simd(word: u32) -> Decoded {
         }
     }
 
-    // 2. Conversion between FP and integer (`sf 0 S 11110 ftype 1 rmode opcode 000000 Rn Rd`, `S=0`)
+    // 2a. Conversion between FP and fixed-point (`sf 0 0 11110 ftype 0 rmode opcode scale Rn Rd`).
+    if (word & 0x7F20_0000) == 0x1E00_0000 {
+        let sf = (word >> 31) != 0;
+        let opcode = (word >> 16) & 7;
+        return match opcode {
+            0b000 | 0b001 => {
+                // FCVTZS / FCVTZU (fixed-point, FP -> GP)
+                let eff = if rd == 31 {
+                    Eff::NoGp
+                } else {
+                    Eff::Write {
+                        dst: rd,
+                        is64: sf,
+                        dst_sp: false,
+                    }
+                };
+                Decoded::ok(Kind::Fall, eff, None, false)
+            }
+            0b010 | 0b011 => {
+                // SCVTF / UCVTF (fixed-point, GP -> FP)
+                Decoded::ok(Kind::Fall, Eff::NoGp, None, false)
+            }
+            _ => Decoded::forbidden("unrecognized FP fixed-point conversion"),
+        };
+    }
+
+    // 2b. Conversion between FP and integer (`sf 0 S 11110 ftype 1 rmode opcode 000000 Rn Rd`, `S=0`)
     if (word & 0x7F20_FC00) == 0x1E20_0000 {
         let sf = (word >> 31) != 0;
         let rmode = (word >> 19) & 3;
@@ -1465,10 +1493,10 @@ fn decode_fp_simd(word: u32) -> Decoded {
         // FP -> GP:
         //   - opcode `000`/`001` (FCVTNS/U, FCVTPS/U, FCVTMS/U, FCVTZS/U)
         //   - opcode `100`/`101` (FCVTAS/U, rmode=00)
-        //   - opcode `110` (FMOV GP <- FP: rmode=00 for 32/64, rmode=01 for top lane of v128)
-        let writes_gp = matches!(opcode, 0b000 | 0b001 | 0b100 | 0b101)
-            || (opcode == 0b110 && matches!(rmode, 0b00 | 0b01));
+        //   - opcode `110` (FMOV GP <- FP: rmode=00/01; FJCVTZS: rmode=11, also writes NZCV)
+        let writes_gp = matches!(opcode, 0b000 | 0b001 | 0b100 | 0b101 | 0b110);
         if writes_gp {
+            let writes_flags = opcode == 0b110 && rmode == 0b11;
             let eff = if rd == 31 {
                 Eff::NoGp
             } else {
@@ -1478,7 +1506,7 @@ fn decode_fp_simd(word: u32) -> Decoded {
                     dst_sp: false,
                 }
             };
-            return Decoded::ok(Kind::Fall, eff, None, false);
+            return Decoded::ok(Kind::Fall, eff, None, writes_flags);
         }
         // Int -> FP (`SCVTF`/`UCVTF` opcode `010`/`011`, `FMOV FP <- GP` opcode `111`): no GP write.
         return Decoded::ok(Kind::Fall, Eff::NoGp, None, false);
@@ -3884,11 +3912,31 @@ fn apply_add_const(f: Fact, disp: i64) -> Fact {
         Fact::Bounded(ub) if disp >= 0 => ub
             .checked_add(disp as u64)
             .map_or(Fact::Unknown, Fact::Bounded),
-        Fact::DynConfined {
-            bound: Some(ub), ..
-        } if disp >= 0 => ub
-            .checked_add(disp as u64)
-            .map_or(Fact::Unknown, Fact::Bounded),
+        Fact::MemGuard if disp >= 0 => {
+            let tg = crate::mem::trailing_guard() as u64;
+            let d = disp as u64;
+            if tg > d {
+                Fact::DynConfined {
+                    margin: tg - d,
+                    bound: None,
+                }
+            } else {
+                Fact::Unknown
+            }
+        }
+        Fact::DynConfined { margin, bound } if disp >= 0 => {
+            let d = disp as u64;
+            if margin > d {
+                Fact::DynConfined {
+                    margin: margin - d,
+                    bound: bound.and_then(|ub| ub.checked_add(d)),
+                }
+            } else {
+                bound
+                    .and_then(|ub| ub.checked_add(d))
+                    .map_or(Fact::Unknown, Fact::Bounded)
+            }
+        }
         Fact::Confined { bound, guard } if disp >= 0 => {
             let d = disp as u64;
             match (bound.checked_add(d), guard.checked_add(d)) {
@@ -4011,15 +4059,22 @@ fn eval_add_sub_reg(
         ),
         (Fact::MemBase, idx) | (idx, Fact::MemBase) => match idx {
             Fact::DynConfined { margin, .. } => (Fact::DynWinPtr(margin), None),
-            Fact::MemGuard => (Fact::DynWinPtr(1), None),
+            Fact::MemGuard => (Fact::DynWinPtr(crate::mem::trailing_guard() as u64), None),
             _ => (max_value(idx).map_or(Fact::Unknown, Fact::WinPtr), None),
         },
-        (Fact::WinPtr(m), idx) | (idx, Fact::WinPtr(m)) => (
-            max_value(idx)
-                .and_then(|k| m.checked_add(k))
-                .map_or(Fact::Unknown, Fact::WinPtr),
-            None,
-        ),
+        (Fact::WinPtr(m), idx) | (idx, Fact::WinPtr(m)) => match idx {
+            Fact::DynConfined { margin, .. } if margin > m => (Fact::DynWinPtr(margin - m), None),
+            Fact::MemGuard if (crate::mem::trailing_guard() as u64) > m => (
+                Fact::DynWinPtr((crate::mem::trailing_guard() as u64) - m),
+                None,
+            ),
+            _ => (
+                max_value(idx)
+                    .and_then(|k| m.checked_add(k))
+                    .map_or(Fact::Unknown, Fact::WinPtr),
+                None,
+            ),
+        },
         (Fact::DynWinPtr(margin), Fact::Const(c)) | (Fact::Const(c), Fact::DynWinPtr(margin))
             if c >= 0 =>
         {
@@ -4218,7 +4273,7 @@ fn eval_csel(
                 let Fact::Const(v) = in_bounds_fact else {
                     return None;
                 };
-                u64::try_from(v).ok()?.checked_sub(k)
+                (v as u64).checked_sub(k)
             })?;
             // Static constant limit (`BakedImmediate` or `br_table`):
             if let Some(lim) = lim_op.konst {
@@ -4983,11 +5038,27 @@ fn check_mem_access(
                 }
                 Fact::WinPtr(base_off) => {
                     if shift == 0 && matches!(extend, Extend::Uxtx) {
-                        if let (Fact::DynConfined { margin, .. }, Ok(disp)) =
-                            (idx_raw, i64::try_from(base_off))
-                        {
-                            check_dyn_window_access(margin, disp, w, at, &ctx.guest, findings);
-                            return;
+                        if let Ok(disp) = i64::try_from(base_off) {
+                            match idx_raw {
+                                Fact::DynConfined { margin, .. } => {
+                                    check_dyn_window_access(
+                                        margin, disp, w, at, &ctx.guest, findings,
+                                    );
+                                    return;
+                                }
+                                Fact::MemGuard => {
+                                    check_dyn_window_access(
+                                        crate::mem::trailing_guard() as u64,
+                                        disp,
+                                        w,
+                                        at,
+                                        &ctx.guest,
+                                        findings,
+                                    );
+                                    return;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     match max_value(idx_eff).and_then(|m| base_off.checked_add(m)) {
@@ -5566,6 +5637,27 @@ mod tests {
         ]);
         let f = check(&low32_uxtw_ok, &[], Entry::Guest(&guest), frame0);
         assert!(f.is_empty(), "uxtw after 32-bit cmp should validate: {f:?}");
+
+        // 11. FP/SIMD-to-GP writes (`umov`, `smov`, fixed-point `fcvtzs`, `fjcvtzs`) MUST clear
+        //     provenance in `Rd` (never decode as `Eff::NoGp`).
+        for (name, insn) in [
+            ("umov w2, v0.s[0]", 0x0E04_3C02u32),
+            ("umov x2, v0.d[0]", 0x4E08_3C02u32),
+            ("smov x2, v0.s[0]", 0x4E04_2C02u32),
+            ("fcvtzs x2, d0, #1", 0x9E58_FC02u32),
+            ("fjcvtzs w2, d0", 0x1E7E_0002u32),
+        ] {
+            let clobber_vmctx = words_to_bytes(&[
+                insn,        // overwrites x2 (Vmctx) from SIMD/FP register!
+                0xF940_0C48, // ldr x8, [x2, #24] (MUST reject: x2 is no longer Vmctx!)
+                0xD65F_03C0, // ret
+            ]);
+            let f = check(&clobber_vmctx, &[], Entry::Guest(&guest), frame0);
+            assert!(
+                has(&f, "unrecognized provenance"),
+                "{name} failed to clobber Vmctx in x2: {f:?}"
+            );
+        }
     }
 
     #[test]
