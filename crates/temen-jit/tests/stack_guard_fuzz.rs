@@ -57,10 +57,10 @@
 use temen_jit::{compile_and_run, JitError, JitOutcome, TrapKind};
 use temen_text::parse_module;
 
-/// Whether this target enforces the fail-closed machine-code validator (#2536 / #2603 D6), which
-/// rejects any function whose frame descends more than `RED_ZONE` (16 KiB) below entry at compile
-/// time rather than letting it run.
-const VALIDATOR_ENFORCED: bool = cfg!(all(target_arch = "x86_64", not(target_os = "windows")));
+/// Whether this target enforces the fail-closed machine-code validator (#2536 / #2603 D6 / #2820),
+/// which rejects any function whose frame descends more than `RED_ZONE` (16 KiB) below entry at
+/// compile time rather than letting it run.
+const VALIDATOR_ENFORCED: bool = temen_jit::validate::enforced();
 
 /// splitmix64 — deterministic, dependency-free PRNG so the CI seeds are reproducible.
 struct Rng(u64);
@@ -286,7 +286,7 @@ fn overflow_always_traps_stack_overflow_never_memory_fault() {
     if VALIDATOR_ENFORCED {
         assert_eq!(
             n_rejected, n_big,
-            "every past-RED_ZONE frame must be rejected at compile time on x86-64 SysV"
+            "every past-RED_ZONE frame must be rejected at compile time when the validator is enforced"
         );
     }
 }

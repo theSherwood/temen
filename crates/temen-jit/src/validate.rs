@@ -23,7 +23,7 @@
 
 /// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 (SysV and
 /// Win64, #2536 / #2603 D6 / #2820); aarch64 (#2642) stays unchecked until its decoder lands.
-pub(crate) const fn enforced() -> bool {
+pub const fn enforced() -> bool {
     cfg!(target_arch = "x86_64")
 }
 
