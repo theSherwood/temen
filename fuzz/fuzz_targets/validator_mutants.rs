@@ -19,15 +19,15 @@ use libfuzzer_sys::fuzz_target;
 mod irgen;
 
 fuzz_target!(|data: &[u8]| {
-    // The validator — and so its mutation engine's entry point — is x86-64 only (aarch64 is #2642);
-    // on another host there is nothing to drive, and the entry point is not even compiled.
-    #[cfg(target_arch = "x86_64")]
+    // Both x86-64 (#2799) and aarch64 (#3459) validators have accept-direction mutation engines;
+    // on other hosts there is nothing to drive, and the entry point is not compiled.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     run(data);
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = data;
 });
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run(data: &[u8]) {
     let mut g = irgen::Gen::from_bytes(data);
     let m = irgen::gen_module(&mut g);

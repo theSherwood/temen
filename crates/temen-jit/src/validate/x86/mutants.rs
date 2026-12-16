@@ -15,22 +15,9 @@
 //! test those. Each rewritten instruction is decoded again, and the mutant kept only if the decoder
 //! reads it as the instruction the operator meant.
 
-use std::collections::BTreeMap;
-
 use super::*;
+use crate::validate::common::MutantsReport as Report;
 use crate::validate::CapturedFn;
-
-/// What the mutation test made of one module's functions ([`crate::validator_mutants`]).
-#[derive(Debug, Default)]
-pub struct Report {
-    /// How many mutants each operator made.
-    pub made: BTreeMap<&'static str, usize>,
-    /// Each mutant the validator accepted: a soundness bug, unless the operator's precondition is
-    /// wrong.
-    pub survivors: Vec<String>,
-    /// Each finding the validator raised on unmutated code. Such a function gets no mutants.
-    pub unclean: Vec<String>,
-}
 
 /// Run every operator over every captured function.
 pub(crate) fn run(caps: &[CapturedFn]) -> Report {
@@ -314,7 +301,9 @@ fn nops(f: &Func, pos: usize, d: &Decoded, what: String) -> Mutant {
 fn addresses(f: &Func, b: usize, k: usize, r: u8) -> bool {
     for (_, d) in &f.cfg.block(b)[k + 1..] {
         if let Some(m) = d.operands.mem {
-            if !matches!(d.eff, Eff::Lea { .. }) && (m.base == Some(r) || m.index == Some(r)) {
+            if !matches!(d.eff, Eff::Lea { .. } | Eff::Nop)
+                && (m.base == Some(r) || m.index == Some(r))
+            {
                 return true;
             }
         }

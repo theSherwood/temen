@@ -8,9 +8,9 @@
 //! code (`unclean` — a completeness gap). The validator must reject every mutant and accept every
 //! unmutated function. The claim it carries is *accepted ⇒ the function cannot escape* (DESIGN §2a).
 //!
-//! This mutation-rewrite harness currently targets x86-64; both x86-64 (#2820) and aarch64 (#2642)
-//! validators are fail-closed.
-#![cfg(target_arch = "x86_64")]
+//! Both x86-64 (#2820) and aarch64 (#2642, #3459) validators are fail-closed and covered by this
+//! mutation-rewrite harness.
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 #[allow(unused_imports)]
 use crate::irgen;

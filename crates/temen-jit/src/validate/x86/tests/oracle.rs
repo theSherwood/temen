@@ -605,6 +605,14 @@ fn check_form(bytes: &[u8], insn: &Instruction) -> Result<bool, String> {
         );
         only_read = Some(only_read.unwrap_or(true) && reads);
     }
+    // A form iced reports with no explicit memory access (e.g. `lea`, multi-byte `nop`) must not
+    // reach the memory-access policy (#2831).
+    if only_read.is_none()
+        && d.operands.mem.is_some()
+        && !matches!(d.eff, Eff::Lea { .. } | Eff::Nop)
+    {
+        return Err("reaches the access policy despite iced reporting no memory access".into());
+    }
     // The policy's notion of a write, `writes_memory`, must be iced's both ways. A form that writes
     // memory it claims only to read escapes every write check; one that only reads memory it claims
     // to write makes a constant load from rodata look like a store to it (#2813).
