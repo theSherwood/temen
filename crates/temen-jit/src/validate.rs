@@ -2764,94 +2764,120 @@ pub(crate) mod x86 {
         // Reverse postorder (RPO) visits every acyclic predecessor before its rejoin, even when
         // Cranelift places cold slow-path blocks (`emit_safepoint`, `emit_kernel_page_check`) at
         // the end of a large function (#3399).
+        //
+        // Use a two-pass RPO bitset worklist (`cur` for forward edges `sr > r`, `next` for RPO
+        // back-edges `sr <= r`) rather than a global RPO min-heap. A min-heap immediately
+        // re-pops a loop header after *every* individual case/branch back-edge in a large loop
+        // body, causing O(K^2) re-propagation cascades when K cases update distinct spill slots
+        // (#3400). Deferring RPO back-edges to `next` meets all back-edges at the header in a
+        // single pass, converging in O(loop_depth) passes.
+        let nr = postorder.len();
+        let rpo_to_blk: Vec<usize> = postorder.into_iter().rev().collect();
         let mut rpo = vec![usize::MAX; nb];
-        for (idx, &u) in postorder.iter().rev().enumerate() {
+        for (idx, &u) in rpo_to_blk.iter().enumerate() {
             rpo[u] = idx;
         }
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
-        let mut in_work = vec![false; nb];
-        let mut work: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>> =
-            std::collections::BinaryHeap::new();
-        if nb > 0 {
-            in_work[0] = true;
-            work.push(std::cmp::Reverse((rpo[0], 0)));
+        let words = nr.div_ceil(64);
+        let mut cur = vec![0u64; words];
+        let mut next = vec![0u64; words];
+        if nr > 0 {
+            cur[0] = 1;
         }
         let mut meet_scratch = MeetScratch::default();
         let mut budget = nb.saturating_mul(64).saturating_add(64);
-        while let Some(std::cmp::Reverse((_, i))) = work.pop() {
-            in_work[i] = false;
-            let preds = &pred_buf[pred_offs[i] as usize..pred_offs[i + 1] as usize];
-            // Fast path when `in_st[i]` already exists: if every active incoming edge already
-            // implies `prev`, the monotonic meet `prev ⊓ cur` cannot move `in_st[i]`.
-            if let Some(prev) = &in_st[i] {
-                let mut all_implied = true;
-                for &p in preds {
-                    if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
-                        if !implies_view(edge.as_view(), prev) {
-                            all_implied = false;
-                            break;
+        'passes: loop {
+            let mut any_next = false;
+            for w in 0..words {
+                while cur[w] != 0 {
+                    let tz = cur[w].trailing_zeros() as usize;
+                    cur[w] &= !(1u64 << tz);
+                    let r = w * 64 + tz;
+                    let i = rpo_to_blk[r];
+                    let preds = &pred_buf[pred_offs[i] as usize..pred_offs[i + 1] as usize];
+                    // Fast path when `in_st[i]` already exists: if every active incoming edge
+                    // already implies `prev`, the monotonic meet `prev ⊓ cur` cannot move
+                    // `in_st[i]`.
+                    if let Some(prev) = &in_st[i] {
+                        let mut all_implied = true;
+                        for &p in preds {
+                            if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i))
+                            {
+                                if !implies_view(edge.as_view(), prev) {
+                                    all_implied = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_implied {
+                            if budget == 0 {
+                                break 'passes;
+                            }
+                            budget -= 1;
+                            continue;
                         }
                     }
-                }
-                if all_implied {
-                    if budget == 0 {
-                        break;
-                    }
-                    budget -= 1;
-                    continue;
-                }
-            }
-            // Start from `prev` (enforcing monotonicity directly in place) or the first incoming
-            // edge, meeting every remaining predecessor edge in place with zero extra `State`
-            // allocations.
-            let mut acc: Option<State> = match &in_st[i] {
-                Some(prev) => Some(prev.clone()),
-                None => (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi)),
-            };
-            let mut had_input = i == 0;
-            for &p in preds {
-                if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
-                    had_input = true;
-                    let view = edge.as_view();
-                    match &mut acc {
-                        None => acc = Some(view.to_state()),
-                        Some(s) => s.meet_assign(view, &mut meet_scratch),
-                    }
-                }
-            }
-            if had_input {
-                if let Some(mut s) = acc {
-                    if is_header[i] {
-                        s.widen_against(in_st[i].as_ref());
-                    }
-                    // A block's out-state is a function of its in-state (`transfer_block` is pure),
-                    // so only a block whose in-state moved is re-run and queues its successors.
-                    if in_st[i].as_ref() != Some(&s) {
-                        out_st[i] = Some(transfer_block(
-                            cfg.block(i),
-                            cfg.block_relocs(ctx, i),
-                            s.clone(),
-                            None,
-                            ctx,
-                            false,
-                            None,
-                            &mut scratch,
-                        ));
-                        in_st[i] = Some(s);
-                        for &succ in cfg.succs(i) {
-                            if !in_work[succ] {
-                                in_work[succ] = true;
-                                work.push(std::cmp::Reverse((rpo[succ], succ)));
+                    // Start from `prev` (enforcing monotonicity directly in place) or the first
+                    // incoming edge, meeting every remaining predecessor edge in place with zero
+                    // extra `State` allocations.
+                    let mut acc: Option<State> = match &in_st[i] {
+                        Some(prev) => Some(prev.clone()),
+                        None => (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi)),
+                    };
+                    let mut had_input = i == 0;
+                    for &p in preds {
+                        if let Some(edge) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
+                            had_input = true;
+                            let view = edge.as_view();
+                            match &mut acc {
+                                None => acc = Some(view.to_state()),
+                                Some(s) => s.meet_assign(view, &mut meet_scratch),
                             }
                         }
                     }
+                    if had_input {
+                        if let Some(mut s) = acc {
+                            if is_header[i] {
+                                s.widen_against(in_st[i].as_ref());
+                            }
+                            // A block's out-state is a function of its in-state (`transfer_block`
+                            // is pure), so only a block whose in-state moved is re-run and queues
+                            // its successors.
+                            if in_st[i].as_ref() != Some(&s) {
+                                out_st[i] = Some(transfer_block(
+                                    cfg.block(i),
+                                    cfg.block_relocs(ctx, i),
+                                    s.clone(),
+                                    None,
+                                    ctx,
+                                    false,
+                                    None,
+                                    &mut scratch,
+                                ));
+                                in_st[i] = Some(s);
+                                for &succ in cfg.succs(i) {
+                                    let sr = rpo[succ];
+                                    if sr > r {
+                                        cur[sr / 64] |= 1u64 << (sr % 64);
+                                    } else {
+                                        next[sr / 64] |= 1u64 << (sr % 64);
+                                        any_next = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if budget == 0 {
+                        break 'passes;
+                    }
+                    budget -= 1;
                 }
             }
-            if budget == 0 {
+            if !any_next {
                 break;
             }
-            budget -= 1;
+            std::mem::swap(&mut cur, &mut next);
         }
         in_st
     }
@@ -12370,6 +12396,63 @@ pub(crate) mod x86 {
             assert!(
                 f.is_empty(),
                 "high-offset cold-block rejoins failed validation: {f:?}"
+            );
+        }
+
+        /// `#3400`: a loop whose body has `K` branches each modifying a distinct stack spill slot
+        /// and jumping back to the loop header must converge in O(1) passes via the two-pass RPO
+        /// bitset worklist, rather than immediately re-popping the header after each individual
+        /// branch (`O(K^2)` re-propagation cascade that previously exhausted `propose`'s budget).
+        #[test]
+        fn propose_converges_linearly_on_multi_case_loop_spills_3400() {
+            const K: usize = 96;
+            const FRAME: i32 = (K as i32) * 8; // 768 bytes, well within RED_ZONE
+            let mut bytes = Vec::new();
+            // Prologue: `sub rsp, FRAME`, initialize every slot `[rsp + 8*i]` with `0` (Const(0)).
+            bytes.extend_from_slice(&[0x48, 0x81, 0xec]); // sub rsp, imm32
+            bytes.extend_from_slice(&FRAME.to_le_bytes());
+            bytes.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax (Const(0))
+            for i in 0..K {
+                let disp = (i as i32) * 8;
+                // mov [rsp + disp32], rax
+                bytes.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
+                bytes.extend_from_slice(&disp.to_le_bytes());
+            }
+            // Loop header: chain of K conditional branches `test r8d, r8d; je case_i`, followed by
+            // epilogue `add rsp, FRAME; ret`.
+            let header_at = bytes.len();
+            let mut je_patch_offs = Vec::with_capacity(K);
+            for _ in 0..K {
+                bytes.extend_from_slice(&[0x45, 0x85, 0xc0]); // test r8d, r8d
+                bytes.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]); // je rel32 (patched below)
+                je_patch_offs.push(bytes.len());
+            }
+            // Epilogue.
+            bytes.extend_from_slice(&[0x48, 0x81, 0xc4]); // add rsp, imm32
+            bytes.extend_from_slice(&FRAME.to_le_bytes());
+            bytes.push(0xc3); // ret
+
+            // K cases: case `i` writes `r9` (`Unknown`) to `[rsp + 8*i]` and jumps back to header.
+            for (i, &patch_end) in je_patch_offs.iter().enumerate() {
+                let case_at = bytes.len();
+                let rel_je = (case_at as isize - patch_end as isize) as i32;
+                bytes[patch_end - 4..patch_end].copy_from_slice(&rel_je.to_le_bytes());
+
+                let disp = (i as i32) * 8;
+                // mov [rsp + disp32], r9
+                bytes.extend_from_slice(&[0x4c, 0x89, 0x8c, 0x24]);
+                bytes.extend_from_slice(&disp.to_le_bytes());
+                // jmp header_at
+                bytes.push(0xe9);
+                let back_end = bytes.len() + 4;
+                let rel_back = (header_at as isize - back_end as isize) as i32;
+                bytes.extend_from_slice(&rel_back.to_le_bytes());
+            }
+
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "multi-case loop updating {K} distinct spill slots failed to converge: {f:?}"
             );
         }
 

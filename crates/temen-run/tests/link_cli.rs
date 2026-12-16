@@ -199,3 +199,28 @@ fn assemble_text_unit_to_temeno() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `#3400`: linking a large real binary (`micropython_snapshot.temen`) with `--opt:speed` must
+/// compile and pass fail-closed machine-code validation without exceeding `RED_ZONE` (`0x4000`)
+/// or exhausting `validate::x86::propose`'s fixpoint budget.
+#[test]
+fn speed_link_micropython_validates_under_red_zone_3400() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bytes = std::fs::read(repo_root.join("browser/web/assets/micropython_snapshot.temen"))
+        .expect("read micropython_snapshot.temen");
+    let m = temen_encode::decode_module(&bytes).expect("decode micropython_snapshot.temen");
+    let linked = temen_opt::optimize_linked(&m, temen_opt::LinkOpt::Speed);
+    let min_reserved_log2 = linked
+        .memory
+        .map(|mc| temen_ir::default_reserved_log2().max(mc.size_log2));
+    temen_jit::kernel_engine::compile_kernel_module_with_opts(
+        &linked,
+        temen_jit::kernel_engine::KernelCompileOpts {
+            bound_mode: temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            freezable: false,
+            min_reserved_log2,
+            ..Default::default()
+        },
+    )
+    .expect("micropython_snapshot.temen --opt:speed must validate clean under RED_ZONE");
+}
