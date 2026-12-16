@@ -510,9 +510,11 @@ pub(crate) fn check_bytes<'a>(
     })
 }
 
-/// Verify CLIF, optimize, compile via `isa`, collect relocations, and run [`check_compiled`]
-/// (#2536). Shared by both `lib.rs` and `kernel_engine.rs` so every JIT compilation path goes
-/// through the same single gate.
+/// Compile CLIF via `isa` (running Cranelift's per-pass CLIF verifier when `enable_verifier` is
+/// set by [`crate::jit_isa`] — debug and fuzz builds — and skipping redundant CLIF verification in
+/// release builds where [`check_compiled`] independently verifies the emitted machine code),
+/// collect relocations, and run [`check_compiled`] (#2536). Shared by both `lib.rs` and
+/// `kernel_engine.rs` so every JIT compilation path goes through the same single gate.
 pub(crate) fn compile_verified(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     ctx: &mut cranelift_codegen::Context,
@@ -522,21 +524,12 @@ pub(crate) fn compile_verified(
     sret_results: Option<u32>,
 ) -> Result<CheckedCode<'static>, crate::JitError> {
     let mut ctrl = cranelift_codegen::control::ControlPlane::default();
-    ctx.verify(isa).map_err(|e| {
-        crate::JitError::Backend(format!("CLIF verifier, on the lowered CLIF: {e}"))
+    ctx.compile(isa, &mut ctrl).map_err(|e| {
+        crate::JitError::Backend(cranelift_module::ModuleError::from(e.inner).to_string())
     })?;
-    ctx.optimize(isa, &mut ctrl).map_err(|e| {
-        crate::JitError::Backend(cranelift_module::ModuleError::from(e).to_string())
-    })?;
-    ctx.verify(isa).map_err(|e| {
-        crate::JitError::Backend(format!("CLIF verifier, after Cranelift's passes: {e}"))
-    })?;
-    let code = isa
-        .compile_function(&ctx.func, &ctx.domtree, ctx.want_disasm, &mut ctrl)
-        .map_err(|e| {
-            crate::JitError::Backend(cranelift_module::ModuleError::from(e).to_string())
-        })?;
-    let code = code.apply_params(&ctx.func.params);
+    let code = ctx
+        .take_compiled_code()
+        .ok_or_else(|| crate::JitError::Backend("Cranelift produced no compiled code".into()))?;
     let relocs: Vec<cranelift_module::ModuleReloc> = code
         .buffer
         .relocs()
