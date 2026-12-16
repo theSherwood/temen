@@ -284,18 +284,15 @@ impl<'a> Func<'a> {
     }
 
     fn has_non_safepoint_call(&self) -> bool {
-        self.reached().any(|(_, _, pos, d)| match d.kind {
-            Kind::DirectCall { .. } => self
+        self.reached().any(|(b, k, pos, d)| match d.kind {
+            Kind::DirectCall { .. } | Kind::DirectJmp { .. } => self
                 .ctx()
                 .call_reloc(pos)
                 .and_then(|r| r.callee)
                 .is_some_and(|c| !c.safepoint),
-            Kind::DirectJmp { .. } => self
-                .ctx()
-                .call_reloc(pos)
-                .and_then(|r| r.callee)
-                .is_some_and(|c| !c.safepoint),
-            Kind::IndirectCall { .. } => true,
+            Kind::IndirectCall { rn } | Kind::IndirectJmp { rn } => {
+                indirect_callee(&self.before(b, k), rn, self.ctx()).is_some_and(|c| !c.safepoint)
+            }
             _ => false,
         })
     }
@@ -685,8 +682,8 @@ fn shift_scale(f: &Func) -> Vec<Mutant> {
         let MemAddr::RegIndex {
             base,
             index,
+            extend,
             shift: 0,
-            ..
         } = mem.addr
         else {
             continue;
@@ -695,16 +692,42 @@ fn shift_scale(f: &Func) -> Vec<Mutant> {
             continue;
         }
         let st = f.before(b, k);
-        if !matches!(
-            reg_fact(&st, base, true),
-            Fact::MemBase | Fact::WinPtr(_) | Fact::DynWinPtr(_)
-        ) {
+        let bf = reg_fact(&st, base, true);
+        if !matches!(bf, Fact::MemBase | Fact::WinPtr(_) | Fact::DynWinPtr(_)) {
             continue;
         }
-        // Only escapes if index isn't a small constant that still fits when scaled.
+        // Only escapes if enabling the element-width scale shift can reach past the window limit
+        // (e.g., under an 8 GiB / 128 GiB `min_reserved` window, a `u32` index scaled by `<= 16`
+        // still fits inside `min_reserved` and is provably safe).
         let idx_f = reg_fact(&st, index, false);
         if matches!(idx_f, Fact::Const(_) | Fact::Bounded(0..=16)) {
             continue;
+        }
+        let shift = mem.width.trailing_zeros() as u8;
+        let scaled_idx = apply_extend(idx_f, extend, shift);
+        if let Some(win) = f.guest.window {
+            let base_off = match bf {
+                Fact::MemBase => Some(0u64),
+                Fact::WinPtr(m) => Some(m),
+                _ => None,
+            };
+            let limit = match f.guest.abi {
+                Abi::Kernel {
+                    dynamic_window: true,
+                } => win.min_reserved,
+                _ => win
+                    .guard_offset
+                    .saturating_add(crate::mem::trailing_guard() as u64),
+            };
+            if let (Some(bo), Some(im)) = (base_off, max_value(scaled_idx)) {
+                if bo
+                    .checked_add(im)
+                    .and_then(|o| o.checked_add(u64::from(mem.width)))
+                    .is_some_and(|end| end <= limit)
+                {
+                    continue;
+                }
+            }
         }
         let nw = f.word(pos) | (1 << 12);
         if let Some(m) = f.rewrite(

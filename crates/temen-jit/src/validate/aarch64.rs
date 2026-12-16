@@ -2052,22 +2052,32 @@ fn build_cfg(ctx: Ctx, findings: &mut Vec<Finding>) -> Cfg {
                     if let Some((at, n)) = reg_tbl_target[rn as usize] {
                         let mut targets = Vec::with_capacity(n as usize);
                         let table_bytes = (n as usize).saturating_mul(4);
-                        if at.checked_add(table_bytes).is_some_and(|e| e <= len)
-                            && !ctx.patched(at, table_bytes)
+                        if at.checked_add(table_bytes).is_none_or(|e| e > len)
+                            || ctx.patched(at, table_bytes)
                         {
+                            findings.push(Finding {
+                                at: pos,
+                                why: "jump table extends past code or overlaps a relocation".into(),
+                            });
+                        } else {
                             for i in 0..n as usize {
-                                if let Some(rel) = ctx.read_i32(at + i * 4) {
-                                    if let Ok(t) = usize::try_from((at as i64) + i64::from(rel)) {
-                                        if t < len && t.is_multiple_of(4) {
-                                            targets.push(t);
-                                            add_leader(
-                                                t,
-                                                &mut leaders,
-                                                &mut visited_leaders,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
+                                let valid = ctx
+                                    .read_i32(at + i * 4)
+                                    .and_then(|rel| {
+                                        usize::try_from((at as i64).checked_add(i64::from(rel))?)
+                                            .ok()
+                                    })
+                                    .filter(|&t| t < len && t.is_multiple_of(4));
+                                if let Some(t) = valid {
+                                    targets.push(t);
+                                    add_leader(t, &mut leaders, &mut visited_leaders, &mut work);
+                                } else {
+                                    findings.push(Finding {
+                                        at: pos,
+                                        why: format!(
+                                            "jump-table entry {i} target is out of bounds or unaligned"
+                                        ),
+                                    });
                                 }
                             }
                         }
@@ -3364,7 +3374,11 @@ fn transfer_slice(
                             }
                             _ => {
                                 let eff_mask = if is64 { imm } else { imm & 0xffff_ffff };
-                                eff_mask.checked_add(1).map_or(Fact::Unknown, Fact::Bounded)
+                                let src_max =
+                                    max_value(src_f)
+                                        .map(|m| if is64 { m } else { m.min(0xffff_ffff) });
+                                let hi = src_max.map_or(eff_mask, |m| m.min(eff_mask));
+                                hi.checked_add(1).map_or(Fact::Unknown, Fact::Bounded)
                             }
                         },
                         LogicOp::Orr => match src_f {
@@ -3412,21 +3426,30 @@ fn transfer_slice(
                 if dst < 31 {
                     let lf = reg_fact(&state, rn, false);
                     let rf = reg_fact(&state, rm, false);
+                    let ub = |f: Fact| -> Option<u64> {
+                        match f {
+                            Fact::Const(c) => {
+                                let v = c as u64;
+                                Some(if is64 { v } else { v & 0xffff_ffff })
+                            }
+                            other => match max_value(other) {
+                                Some(m) => Some(if is64 { m } else { m.min(0xffff_ffff) }),
+                                None if !is64 => Some(0xffff_ffff),
+                                None => None,
+                            },
+                        }
+                    };
                     let f = if op == LogicOp::And && !invert_m && lf == Fact::FnTableMask {
                         Fact::FnTableIdx
                     } else if op == LogicOp::And && !invert_m && shift == Shift::Lsl && amount == 0
                     {
                         match (lf, rf) {
                             (Fact::FnTableMask, _) | (_, Fact::FnTableMask) => Fact::FnTableIdx,
-                            (Fact::Const(m), _) | (_, Fact::Const(m)) => {
-                                let mask = if is64 {
-                                    m as u64
-                                } else {
-                                    (m as u64) & 0xffff_ffff
-                                };
-                                mask.checked_add(1).map_or(Fact::Unknown, Fact::Bounded)
+                            (Fact::Const(a), Fact::Const(b)) => {
+                                let v = (a as u64) & (b as u64);
+                                Fact::Const((if is64 { v } else { v & 0xffff_ffff }) as i64)
                             }
-                            (a, b) => match (max_value(a), max_value(b)) {
+                            (a, b) => match (ub(a), ub(b)) {
                                 (Some(ma), Some(mb)) => ma
                                     .min(mb)
                                     .checked_add(1)
@@ -3434,10 +3457,14 @@ fn transfer_slice(
                                 (Some(m), None) | (None, Some(m)) => {
                                     m.checked_add(1).map_or(Fact::Unknown, Fact::Bounded)
                                 }
-                                (None, None) if !is64 => Fact::Bounded(1u64 << 32),
-                                _ => Fact::Unknown,
+                                (None, None) => Fact::Unknown,
                             },
                         }
+                    } else if op == LogicOp::And && invert_m {
+                        // `bic rd, rn, rm` clears bits of `rn`: result <= rn.
+                        ub(lf)
+                            .and_then(|m| m.checked_add(1))
+                            .map_or(Fact::Unknown, Fact::Bounded)
                     } else if !is64 {
                         Fact::Bounded(1u64 << 32)
                     } else {
@@ -3858,17 +3885,45 @@ fn transfer_slice(
                 return (None, out_edges);
             }
             Kind::IndirectJmp { rn } => {
-                if let Fact::TableTarget { .. } = state.regs[rn as usize] {
-                    if let Some((_, ts)) = cfg.jt_targets.iter().find(|(p, _)| *p == pos) {
-                        for &t in ts {
-                            if let Some(ti) = cfg.index_of(t) {
-                                out_edges.push((ti, state.clone()));
+                if let Fact::TableTarget { at, n } = state.regs[rn as usize] {
+                    let at = at as usize;
+                    let n = n as usize;
+                    let tbl_ok = n.checked_mul(4).is_some_and(|bytes| {
+                        at.checked_add(bytes)
+                            .is_some_and(|end| end <= ctx.bytes.len())
+                            && !ctx.patched(at, bytes)
+                    });
+                    if tbl_ok {
+                        let mut bad = false;
+                        for i in 0..n {
+                            let tgt = ctx
+                                .read_i32(at + i * 4)
+                                .and_then(|rel| {
+                                    usize::try_from((at as i64).checked_add(i64::from(rel))?).ok()
+                                })
+                                .filter(|&t| t < ctx.bytes.len() && t.is_multiple_of(4))
+                                .and_then(|t| cfg.index_of(t));
+                            if let Some(ti) = tgt {
+                                if !out_edges.iter().any(|&(e, _)| e == ti) {
+                                    out_edges.push((ti, state.clone()));
+                                }
+                            } else {
+                                bad = true;
+                            }
+                        }
+                        if bad {
+                            if let Some(f) = findings.as_deref_mut() {
+                                f.push(Finding {
+                                    at: pos,
+                                    why: "jump-table entry targets outside valid CFG leaders"
+                                        .into(),
+                                });
                             }
                         }
                     } else if let Some(f) = findings.as_deref_mut() {
                         f.push(Finding {
                             at: pos,
-                            why: "jump-table br without recovered targets".into(),
+                            why: "jump-table br has invalid or patched table range".into(),
                         });
                     }
                     return (None, out_edges);
@@ -5743,6 +5798,72 @@ mod tests {
         assert!(
             has(&f, "reaches past the reservation"),
             "64-bit rotated AND mask bypassed window check: {f:?}"
+        );
+
+        // 13. I2 jump-table entry integrity (`#3459`): every entry in an in-code `JTSequence`
+        //     must resolve to an aligned, in-bounds block leader inside the function.
+        let valid_jt = words_to_bytes(&[
+            0x7100_089F, // +0x00: cmp w4, #2
+            0x5400_00E2, // +0x04: b.hs +0x20 (ret)
+            0x1000_0089, // +0x08: adr x9, #16 (+0x18)
+            0xB8A4_592A, // +0x0c: ldrsw x10, [x9, w4, uxtw #2]
+            0x8B0A_0129, // +0x10: add x9, x9, x10
+            0xD61F_0120, // +0x14: br x9
+            0x0000_0008, // +0x18: entry[0] = +8 -> +0x20 (ret)
+            0x0000_0008, // +0x1c: entry[1] = +8 -> +0x20 (ret)
+            0xD65F_03C0, // +0x20: ret
+        ]);
+        let f = check(&valid_jt, &[], Entry::Guest(&guest), frame0);
+        assert!(f.is_empty(), "valid JTSequence should pass: {f:?}");
+
+        let oob_jt = words_to_bytes(&[
+            0x7100_089F, // +0x00: cmp w4, #2
+            0x5400_00E2, // +0x04: b.hs +0x20 (ret)
+            0x1000_0089, // +0x08: adr x9, #16 (+0x18)
+            0xB8A4_592A, // +0x0c: ldrsw x10, [x9, w4, uxtw #2]
+            0x8B0A_0129, // +0x10: add x9, x9, x10
+            0xD61F_0120, // +0x14: br x9
+            0x0000_0008, // +0x18: entry[0] = +8 -> +0x20 (ret)
+            0x0000_0400, // +0x1c: entry[1] = +0x400 -> OOB!
+            0xD65F_03C0, // +0x20: ret
+        ]);
+        let f = check(&oob_jt, &[], Entry::Guest(&guest), frame0);
+        assert!(
+            has(&f, "jump-table entry"),
+            "OOB JTSequence entry was accepted: {f:?}"
+        );
+
+        // 14. 64-bit alignment mask (`and x1, x1, #-4`) on a 32-bit zero-extended guest index
+        //     preserves the `< 2^32` upper bound under `#3412` DynamicVmCtx elision.
+        let dyn_guest = Guest {
+            abi: Abi::Kernel {
+                dynamic_window: true,
+            },
+            window: Some(WindowLayout {
+                mask: 0xffff,
+                guard_offset: 0x10000,
+                min_reserved: 1u64 << 33,
+                pages: 0,
+            }),
+            table: 0,
+            types: &[],
+            own: &[],
+            type_hashes: &[],
+            got: None,
+        };
+        let aligned_u32_atomic = words_to_bytes(&[
+            0xF940_0C48, // ldr x8, [x2, #24]       (MemBase)
+            0x2A04_03E1, // mov w1, w4              (Bounded(1 << 32))
+            0x927E_F421, // and x1, x1, #-4         (still Bounded(1 << 32))
+            0x9100_D021, // add x1, x1, #52         (Bounded((1 << 32) + 52))
+            0x8B01_0101, // add x1, x8, x1          (WinPtr(0xffff_ffff + 52))
+            0x889F_FC24, // stlr w4, [x1]           (<= min_reserved = 8 GiB)
+            0xD65F_03C0, // ret
+        ]);
+        let f = check(&aligned_u32_atomic, &[], Entry::Guest(&dyn_guest), frame0);
+        assert!(
+            f.is_empty(),
+            "64-bit alignment mask on u32 index under DynamicVmCtx rejected: {f:?}"
         );
     }
 

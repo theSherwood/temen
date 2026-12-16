@@ -15243,7 +15243,7 @@ block 0 (vx: i64) {
         demand_paged: bool,
         freezable: bool,
     ) -> Vec<Vec<crate::validate::common::Finding>> {
-        capture_unit_aarch64(m, is_pic, isa, bound_mode, demand_paged, freezable)
+        capture_unit_aarch64(m, is_pic, isa, bound_mode, demand_paged, freezable, None)
             .into_iter()
             .map(|cap| match cap {
                 None => Vec::new(),
@@ -15271,6 +15271,7 @@ block 0 (vx: i64) {
         bound_mode: BoundMode,
         demand_paged: bool,
         freezable: bool,
+        min_reserved_log2: Option<u8>,
     ) -> Vec<Option<crate::validate::CapturedFn>> {
         use cranelift_module::{ModuleDeclarations, ModuleReloc};
         let c_cc = isa.default_call_conv();
@@ -15363,7 +15364,15 @@ block 0 (vx: i64) {
         } else {
             Vec::new()
         };
-        let min_reserved = if is_pic { 0 } else { baked_reserved };
+        let min_reserved = if is_pic {
+            0
+        } else {
+            let override_bytes = min_reserved_log2
+                .filter(|_| m.memory.is_some())
+                .map(|l| 1u64 << l.min(40))
+                .unwrap_or(0);
+            baked_reserved.max(override_bytes)
+        };
         let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
             mask: baked_reserved.saturating_sub(1),
             guard_offset: baked_reserved.max(mem::page_size() as u64),
@@ -16068,9 +16077,16 @@ block 5 () {
         for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
             let isa = make_aarch64_isa(triple);
             let mut caps = Vec::new();
-            for mode in [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx] {
+            for (mode, res) in [
+                (BoundMode::BakedImmediate, None),
+                (BoundMode::DynamicVmCtx, None),
+                (
+                    BoundMode::DynamicVmCtx,
+                    Some(temen_ir::default_reserved_log2()),
+                ),
+            ] {
                 caps.extend(
-                    capture_unit_aarch64(&jt_mod, false, &*isa, mode, false, false)
+                    capture_unit_aarch64(&jt_mod, false, &*isa, mode, false, false, res)
                         .into_iter()
                         .flatten(),
                 );
@@ -16078,19 +16094,33 @@ block 5 () {
             // Keep test runtime fast (<3s in debug, <1s in release) by bounding per-function size
             // (1600 bytes covers `sub sp, sp, #imm` frames, `br_table`, D63, calls, and PIC GOT).
             let max_code_bytes = 1600;
-            for cap in
-                capture_unit_aarch64(&sort_m, false, &*isa, BoundMode::DynamicVmCtx, false, false)
-                    .into_iter()
-                    .flatten()
+            for cap in capture_unit_aarch64(
+                &sort_m,
+                false,
+                &*isa,
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+                None,
+            )
+            .into_iter()
+            .flatten()
             {
                 if cap.code.len() <= max_code_bytes {
                     caps.push(cap);
                 }
             }
-            for cap in
-                capture_unit_aarch64(&pic_m, true, &*isa, BoundMode::DynamicVmCtx, false, true)
-                    .into_iter()
-                    .flatten()
+            for cap in capture_unit_aarch64(
+                &pic_m,
+                true,
+                &*isa,
+                BoundMode::DynamicVmCtx,
+                false,
+                true,
+                None,
+            )
+            .into_iter()
+            .flatten()
             {
                 if cap.code.len() <= max_code_bytes {
                     caps.push(cap);

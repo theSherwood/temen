@@ -707,18 +707,24 @@ pub(crate) fn capture_code(f: impl FnOnce() -> CapturedFn) {
 }
 
 /// Arm capture, clearing anything held.
-#[cfg(all(
-    any(test, feature = "validator-mutants"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(test, target_arch = "x86_64"),
+    all(
+        feature = "validator-mutants",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 pub(crate) fn arm_capture() {
     CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
 }
 
 /// Take the captured functions.
-#[cfg(all(
-    any(test, feature = "validator-mutants"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(test, target_arch = "x86_64"),
+    all(
+        feature = "validator-mutants",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
@@ -867,6 +873,17 @@ pub(crate) mod common {
             match (self, other) {
                 (a, b) if a == b => a,
                 (Fact::Bounded(a), Fact::Bounded(b)) => Fact::Bounded(a.max(b)),
+                (Fact::Const(a), Fact::Const(b)) if a >= 0 && b >= 0 => (a as u64)
+                    .max(b as u64)
+                    .checked_add(1)
+                    .map_or(Fact::Unknown, Fact::Bounded),
+                (Fact::Const(c), Fact::Bounded(b)) | (Fact::Bounded(b), Fact::Const(c))
+                    if c >= 0 =>
+                {
+                    (c as u64)
+                        .checked_add(1)
+                        .map_or(Fact::Unknown, |u| Fact::Bounded(b.max(u)))
+                }
                 (Fact::Confined { bound: a, guard: g }, Fact::Confined { bound: b, guard: h })
                     if g == h =>
                 {
@@ -880,6 +897,17 @@ pub(crate) mod common {
                     bound: a.max(b),
                     guard: g,
                 },
+                (Fact::Const(c), Fact::Confined { bound: b, guard: g })
+                | (Fact::Confined { bound: b, guard: g }, Fact::Const(c))
+                    if c >= 0 =>
+                {
+                    (c as u64)
+                        .checked_add(1)
+                        .map_or(Fact::Unknown, |u| Fact::Confined {
+                            bound: b.max(u),
+                            guard: g,
+                        })
+                }
                 (Fact::MemReserved, Fact::DynLimit(_)) | (Fact::DynLimit(_), Fact::MemReserved) => {
                     Fact::DynLimit(0)
                 }
@@ -8472,7 +8500,9 @@ pub(crate) mod x86 {
             assert_eq!(conf.meet(looser), looser);
             assert_eq!(conf.meet(Unknown), Unknown);
             assert_eq!(Const(5).meet(Const(5)), Const(5));
-            assert_eq!(Const(5).meet(Const(6)), Unknown);
+            assert_eq!(Const(5).meet(Const(6)), Bounded(7));
+            assert_eq!(Const(0).meet(Bounded(8)), Bounded(8));
+            assert_eq!(Const(-5).meet(Const(6)), Unknown);
             // A bound true on both paths is the looser (larger) of the two.
             assert_eq!(Bounded(4).meet(Bounded(8)), Bounded(8));
             assert_eq!(Bounded(4).meet(MemBase), Unknown);
