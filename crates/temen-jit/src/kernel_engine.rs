@@ -14747,6 +14747,17 @@ block 0 (vx: i64) {
         demand_paged: bool,
         freezable: bool,
     ) -> Vec<Vec<crate::validate::common::Finding>> {
+        check_unit_aarch64(m, false, isa, bound_mode, demand_paged, freezable)
+    }
+
+    fn check_unit_aarch64(
+        m: &IrModule,
+        is_pic: bool,
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        bound_mode: BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+    ) -> Vec<Vec<crate::validate::common::Finding>> {
         use cranelift_module::{ModuleDeclarations, ModuleReloc};
         let c_cc = isa.default_call_conv();
         let mut decls = ModuleDeclarations::default();
@@ -14814,15 +14825,35 @@ block 0 (vx: i64) {
             0
         };
 
+        let pic_info =
+            is_pic.then(|| PicLowerInfo::from_layout(temen_ir::PicLayout::from_module(m)));
         let contracts = kernel_callee_contracts_for(&decls, crate::validate::Arch::Aarch64);
         let callee = |id: u32| contracts.get(id as usize).copied().flatten();
         let type_contracts =
             kernel_type_contracts_for(m, &type_ids, crate::validate::Arch::Aarch64)
                 .expect("type contracts");
+        let pic_call_sigs: Vec<u32> = if let Some(ref pi) = pic_info {
+            pi.layout
+                .call_syms
+                .iter()
+                .map(|&imp_idx| {
+                    let ft = m.import_op_sig(imp_idx, 0).expect("pic import sig");
+                    let hash = TypeId::of_func_type(ft).0;
+                    type_contracts
+                        .hashes
+                        .iter()
+                        .position(|&h| h == hash)
+                        .expect("pic sig hash") as u32
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let min_reserved = if is_pic { 0 } else { baked_reserved };
         let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
             mask: baked_reserved.saturating_sub(1),
             guard_offset: baked_reserved.max(mem::page_size() as u64),
-            min_reserved: baked_reserved,
+            min_reserved,
             pages: demand_pages,
         });
         let guest = crate::validate::Guest {
@@ -14834,7 +14865,11 @@ block 0 (vx: i64) {
             types: &type_contracts.contracts,
             own: &type_contracts.own,
             type_hashes: &type_contracts.hashes,
-            got: None,
+            got: pic_info.as_ref().map(|pi| crate::validate::GotLayout {
+                total_bytes: pi.layout.total_bytes(),
+                call_start: pi.layout.call_syms_byte_start(),
+                call_sigs: &pic_call_sigs,
+            }),
         };
 
         let mut ctx = cranelift_codegen::Context::new();
@@ -14892,16 +14927,16 @@ block 0 (vx: i64) {
                 &local_thunks,
                 bound_mode,
                 baked_reserved,
-                baked_reserved,
+                min_reserved,
                 demand_pages,
                 0,
                 None,
-                None,
+                pic_info.as_ref(),
                 None,
                 None,
                 freezable,
                 false,
-                false,
+                pic_info.is_some(),
                 &mut ctx.func,
                 &mut fb_ctx,
             ) {
@@ -15236,6 +15271,39 @@ block 0 () {
                 false,
                 false,
             );
+        }
+        // 4. All committed Stage-4 PIC shared-library LinkUnits (`min_reserved = 0` + `GotLayout`).
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for rel_path in [
+            "browser/web/assets/pg_heap.temeno",
+            "browser/web/assets/pg_libc.temeno",
+            "crates/temen-runtime/assets/libtemen_alloc.temeno",
+            "crates/temen-runtime/assets/libtemen_gc.temeno",
+        ] {
+            let path = repo_root.join(rel_path);
+            let bytes =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let m = temen_encode::decode_unit(&bytes)
+                .unwrap_or_else(|e| panic!("decode {rel_path}: {e:?}"));
+            for isa in &isas {
+                let per_fn =
+                    check_unit_aarch64(&m, true, &**isa, BoundMode::DynamicVmCtx, false, true);
+                let mut bad = Vec::new();
+                for (fi, findings) in per_fn.iter().enumerate() {
+                    if !findings.is_empty() {
+                        bad.push(format!("func {fi}: {findings:?}"));
+                    }
+                }
+                assert!(
+                    bad.is_empty(),
+                    "{rel_path} on {}: AArch64 PIC validator rejected {} / {} functions:\n{}",
+                    isa.triple(),
+                    bad.len(),
+                    per_fn.len(),
+                    bad.join("\n")
+                );
+                total_funcs += per_fn.len();
+            }
         }
         assert!(
             total_funcs > 200,

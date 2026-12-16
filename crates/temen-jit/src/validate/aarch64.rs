@@ -2622,9 +2622,10 @@ fn transfer_block(
     }
 
     /// Record pairwise acyclic `CopyOf::Reg` ties between `dst` and every other register sharing
-    /// `sym[dst].id`, so overwriting an intermediate register (e.g. `mov x21, x3; mov x0, x3;
-    /// mov x3, x2`) does not break the `x21 == x0` tie across block boundaries.
-    fn record_sym_reg_copies(st: &mut State, syms: &[Sym; 32], dst: u8) {
+    /// `sym[dst].id`, plus `CopyOf::Slot` ties against every tracked frame slot sharing
+    /// `sym[dst].id` (so e.g. `ldr x0, [sp, #56]; str x0, [sp, #32]; ldr x2, [sp, #56]` ties
+    /// `x2` to both `[sp, #56]` and `[sp, #32]` across block boundaries).
+    fn record_sym_copies(st: &mut State, syms: &[Sym; 32], slot_vals: &[(i64, Sym)], dst: u8) {
         if dst >= 31 {
             return;
         }
@@ -2641,6 +2642,24 @@ fn transfer_block(
             };
             if let Some(d32) = delta.and_then(|d| i32::try_from(d).ok()) {
                 let entry = (hi, CopyOf::Reg(lo, d32));
+                if !st.copies.contains(&entry) {
+                    st.copies.push(entry);
+                }
+            }
+        }
+        for &(slot_off, sv) in slot_vals {
+            if sv.id != ds.id {
+                continue;
+            }
+            let Ok(off16) = i16::try_from(slot_off) else {
+                continue;
+            };
+            if let Some(d32) = ds
+                .off
+                .checked_sub(sv.off)
+                .and_then(|d| i32::try_from(d).ok())
+            {
+                let entry = (dst, CopyOf::Slot(off16, d32));
                 if !st.copies.contains(&entry) {
                     st.copies.push(entry);
                 }
@@ -3033,18 +3052,6 @@ fn transfer_block(
             } => {
                 if dst < 31 || dst_sp {
                     let pred = (src < 31).then(|| cset_pred[src as usize]).flatten();
-                    let src_slot_copies: Vec<CopyOf> = if is64 && src < 31 && dst < 31 && src != dst
-                    {
-                        state
-                            .copies
-                            .iter()
-                            .filter_map(|&(r, c)| {
-                                (r == src && matches!(c, CopyOf::Slot(_, _))).then_some(c)
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                     let sf = reg_fact(&state, src, src_sp);
                     let (f, kept) = if is64 {
                         (sf, reg_sym(&sym, src, src_sp))
@@ -3064,13 +3071,7 @@ fn transfer_block(
                         cset_pred[dst as usize] = pred;
                     }
                     if is64 && src < 31 && dst < 31 && src != dst {
-                        record_sym_reg_copies(&mut state, &sym, dst);
-                        for c in src_slot_copies {
-                            let entry = (dst, c);
-                            if !state.copies.contains(&entry) {
-                                state.copies.push(entry);
-                            }
-                        }
+                        record_sym_copies(&mut state, &sym, &slot_vals, dst);
                     }
                 }
             }
@@ -3131,18 +3132,6 @@ fn transfer_block(
                         };
                         (res, None)
                     };
-                    let rn_slot_copies: Vec<(i16, i32)> = if is64 && rn < 31 && dst < 31 {
-                        state
-                            .copies
-                            .iter()
-                            .filter_map(|&(r, c)| match c {
-                                CopyOf::Slot(o, d) if r == rn => Some((o, d)),
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                     set_reg(
                         &mut state,
                         &mut sym,
@@ -3153,17 +3142,7 @@ fn transfer_block(
                         kept,
                     );
                     if is64 && dst < 31 && rn < 31 {
-                        record_sym_reg_copies(&mut state, &sym, dst);
-                        if let Some(d32) = signed_delta.and_then(|d| i32::try_from(d).ok()) {
-                            for (o, old_d) in rn_slot_copies {
-                                if let Some(new_d) = old_d.checked_add(d32) {
-                                    let entry = (dst, CopyOf::Slot(o, new_d));
-                                    if !state.copies.contains(&entry) {
-                                        state.copies.push(entry);
-                                    }
-                                }
-                            }
-                        }
+                        record_sym_copies(&mut state, &sym, &slot_vals, dst);
                     }
                 }
             }
@@ -3558,14 +3537,8 @@ fn transfer_block(
                     f,
                     ls,
                 );
-                if dst < 31 {
-                    if let Some(off16) = loaded_slot_off {
-                        let entry = (dst, CopyOf::Slot(off16, 0));
-                        if !state.copies.contains(&entry) {
-                            state.copies.push(entry);
-                        }
-                        record_sym_reg_copies(&mut state, &sym, dst);
-                    }
+                if dst < 31 && loaded_slot_off.is_some() {
+                    record_sym_copies(&mut state, &sym, &slot_vals, dst);
                 }
             }
             Eff::LoadPair64 { rt, rt2 } => {
@@ -3581,12 +3554,8 @@ fn transfer_block(
                         f1,
                         s1,
                     );
-                    if let Some(off16) = loaded_pair_off {
-                        let entry = (rt, CopyOf::Slot(off16, 0));
-                        if !state.copies.contains(&entry) {
-                            state.copies.push(entry);
-                        }
-                        record_sym_reg_copies(&mut state, &sym, rt);
+                    if loaded_pair_off.is_some() {
+                        record_sym_copies(&mut state, &sym, &slot_vals, rt);
                     }
                 }
                 if rt2 < 31 {
@@ -3599,12 +3568,8 @@ fn transfer_block(
                         f2,
                         s2,
                     );
-                    if let Some(off16) = loaded_pair_off.and_then(|o| o.checked_add(8)) {
-                        let entry = (rt2, CopyOf::Slot(off16, 0));
-                        if !state.copies.contains(&entry) {
-                            state.copies.push(entry);
-                        }
-                        record_sym_reg_copies(&mut state, &sym, rt2);
+                    if loaded_pair_off.and_then(|o| o.checked_add(8)).is_some() {
+                        record_sym_copies(&mut state, &sym, &slot_vals, rt2);
                     }
                 }
             }
@@ -3725,6 +3690,9 @@ fn transfer_block(
                         .collect();
                 }
                 slot_vals.clear();
+                state
+                    .copies
+                    .retain(|&(_, c)| matches!(c, CopyOf::Reg(_, _)));
             }
             // Update `sp` by `c.pops` (Tail-CC callees pop their stack args).
             let new_sp = match (state.regs[reg::SP as usize], c.pops) {
