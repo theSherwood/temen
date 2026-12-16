@@ -15125,6 +15125,8 @@ block 0 () {
                v8 = i64.const -8\n\
                v9 = i64.and v7 v8\n\
                v10 = i64.atomic.cmpxchg v9 v9 v8 offset=112\n\
+               v11 = i64.const 122880\n\
+               i64.atomic.store v11 v8 offset=88\n\
                return v5\n\
              }\n\
              }\n\

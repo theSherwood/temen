@@ -374,10 +374,15 @@ fn decode_bitmask_imm(is64: bool, n: u32, immr: u32, imms: u32) -> Option<u64> {
     }
     let welem: u64 = (1u64 << (s + 1)) - 1;
     // Rotate `welem` right by `r` within `esize` bits.
+    let esize_mask = if esize == 64 {
+        u64::MAX
+    } else {
+        (1u64 << esize) - 1
+    };
     let elem = if r == 0 {
         welem
     } else {
-        ((welem >> r) | (welem << (esize - r))) & ((1u64.wrapping_shl(esize)).wrapping_sub(1))
+        ((welem >> r) | (welem << (esize - r))) & esize_mask
     };
     // Replicate `elem` across 64 (or 32) bits.
     let total = if is64 { 64 } else { 32 };
@@ -5658,6 +5663,27 @@ mod tests {
                 "{name} failed to clobber Vmctx in x2: {f:?}"
             );
         }
+
+        // 12. 64-bit rotated bitmask immediates (`esize == 64, r != 0`) MUST decode accurately
+        //     (never collapse to 0 via `1u64.wrapping_shl(64) - 1`). In particular,
+        //     `and x4, x4, #0xffff_ffff_0000_0000` (`N=1, immr=32, imms=31`) must NOT claim
+        //     `Bounded(1)` and admit `[mem_base, x4]`!
+        assert_eq!(
+            decode_bitmask_imm(true, 1, 32, 31),
+            Some(0xffff_ffff_0000_0000)
+        );
+        assert_eq!(decode_bitmask_imm(true, 1, 51, 3), Some(122_880));
+        let rotated_and_escape = words_to_bytes(&[
+            0xF940_0C48, // ldr x8, [x2, #24]                    (MemBase)
+            0x9260_7C84, // and x4, x4, #0xffff_ffff_0000_0000   (N=1, immr=32, imms=31)
+            0xF864_6900, // ldr x0, [x8, x4]                     (MUST reject!)
+            0xD65F_03C0, // ret
+        ]);
+        let f = check(&rotated_and_escape, &[], Entry::Guest(&guest), frame0);
+        assert!(
+            has(&f, "reaches past the reservation"),
+            "64-bit rotated AND mask bypassed window check: {f:?}"
+        );
     }
 
     #[test]
