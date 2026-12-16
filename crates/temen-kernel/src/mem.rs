@@ -420,11 +420,20 @@ pub trait GuestMem: Send + Sync {
         Err(temen_ir::errno::EINVAL)
     }
 
-    /// `AddressSpace` op 1 / `SharedRegion` op 1 (`unmap`): zero & decommit `[offset, offset + len)`,
-    /// dropping any `SharedRegion` aliases, removing any overlapping [`VaReservation`]s, and
-    /// setting protection to `PageProt::None`.
+    /// `AddressSpace` op 1 (`unmap`): zero & decommit `[offset, offset + len)`, dropping any
+    /// `SharedRegion` aliases, removing any overlapping [`VaReservation`]s, and setting protection
+    /// to `PageProt::None`.
     fn unmap_range(&self, _offset: u64, _len: u64) -> Result<(), i64> {
         Err(temen_ir::errno::EINVAL)
+    }
+
+    /// `SharedRegion` op 1 (`unmap`): drop `SharedRegion` aliases in `[offset, offset + len)` and
+    /// restore protection to `PageProt::None` WITHOUT removing any enclosing `AddressSpace`
+    /// [`VaReservation`], so a caller that reserved a VA band via `AddressSpace::map_any(..., None)`
+    /// (e.g. a guest managing its own `SharedRegion` free list inside a reserved band) never loses
+    /// reservation ownership to concurrent `map_any` callers when unmapping an alias.
+    fn unmap_region(&self, offset: u64, len: u64) -> Result<(), i64> {
+        self.unmap_range(offset, len)
     }
 
     /// `AddressSpace` op 2 (`protect`): update protection of `[offset, offset + len)` without

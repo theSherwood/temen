@@ -987,6 +987,51 @@ impl BytecodeMem {
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
+
+    fn unmap_range_inner(
+        &self,
+        offset: u64,
+        len: u64,
+        release_reservation: bool,
+    ) -> Result<(), i64> {
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, _rounded_end) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
+        let span_len = (last - first + 1) * page;
+        if release_reservation {
+            va_reservation_remove(&mut st.reservations, offset, span_len);
+        }
+        let cur_mapped = self.mapped().min(self.region.len());
+        let mut non_backed_pages = Vec::new();
+        for pg in first..=last {
+            let was_backed = st.backed.remove(&pg).is_some();
+            if !was_backed {
+                non_backed_pages.push(pg);
+            }
+            if (pg as usize) < st.prots.len() {
+                st.prots[pg as usize] = PageProt::None;
+            }
+        }
+        st.recompute_all_rw(self.null_guard, self.mapped(), page);
+        // Clear live SoftMMU PTEs BEFORE recycling or zeroing physical frames.
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+        if self.region.is_frame_pooled() {
+            for pg in non_backed_pages {
+                self.region.free_page(pg * page);
+            }
+        } else {
+            for pg in non_backed_pages {
+                let pg_off = pg * page;
+                if pg_off < cur_mapped {
+                    let zlen = (cur_mapped - pg_off).min(page);
+                    self.region.zero(pg_off, zlen);
+                }
+            }
+        }
+        self.map_version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
 }
 
 impl GuestMem for BytecodeMem {
@@ -1291,41 +1336,11 @@ impl GuestMem for BytecodeMem {
     }
 
     fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
-        let page = self.page_size;
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let (first, last, _rounded_end) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
-        let span_len = (last - first + 1) * page;
-        va_reservation_remove(&mut st.reservations, offset, span_len);
-        let cur_mapped = self.mapped().min(self.region.len());
-        let mut non_backed_pages = Vec::new();
-        for pg in first..=last {
-            let was_backed = st.backed.remove(&pg).is_some();
-            if !was_backed {
-                non_backed_pages.push(pg);
-            }
-            if (pg as usize) < st.prots.len() {
-                st.prots[pg as usize] = PageProt::None;
-            }
-        }
-        st.recompute_all_rw(self.null_guard, self.mapped(), page);
-        // Clear live SoftMMU PTEs BEFORE recycling or zeroing physical frames.
-        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
-        if self.region.is_frame_pooled() {
-            for pg in non_backed_pages {
-                self.region.free_page(pg * page);
-            }
-        } else {
-            for pg in non_backed_pages {
-                let pg_off = pg * page;
-                if pg_off < cur_mapped {
-                    let zlen = (cur_mapped - pg_off).min(page);
-                    self.region.zero(pg_off, zlen);
-                }
-            }
-        }
-        self.map_version.fetch_add(1, Ordering::Release);
-        Ok(())
+        self.unmap_range_inner(offset, len, true)
+    }
+
+    fn unmap_region(&self, offset: u64, len: u64) -> Result<(), i64> {
+        self.unmap_range_inner(offset, len, false)
     }
 
     fn tail_anon_bytes(&self, declared: u64) -> u64 {
@@ -1786,5 +1801,60 @@ mod tests {
             "50 map_any/unmap cycles must recycle physical frames without growing slabs"
         );
         assert_eq!(bm.tail_anon_bytes(1 << 17), 0);
+    }
+
+    #[test]
+    fn unmap_region_preserves_prot_none_reservation() {
+        let page = host_page_size();
+        let region = Arc::new(Region::sparse_paged(1u64 << 28, page).expect("sparse_paged"));
+        let bm = BytecodeMem::new_over_region(Arc::clone(&region), 17, 28, &[]).expect("bm");
+
+        // Reserve a 4-page PROT_NONE band (e.g. a guest's SharedRegion arena).
+        let gran = bm.region_page_size();
+        let band_len = gran * 4;
+        let band = bm
+            .map_anon_any(1 << 20, 1 << 27, band_len, gran, PageProt::None)
+            .expect("reserve band");
+
+        // Alias a SharedRegion at `band` and unmap it via `unmap_region` (SharedRegion op 1).
+        let sr = crate::RuntimeSharedRegion::try_new_embedder(gran, 1, MemSpaceId(0), false)
+            .expect("shared region");
+        let backing: Arc<dyn SharedBacking> = sr;
+        bm.map_region(band, 0, gran, true, Arc::clone(&backing))
+            .expect("map_region inside band");
+        bm.write_bytes(band, &[0xAB; 8]).expect("write");
+        bm.unmap_region(band, gran).expect("unmap_region");
+
+        // `map_anon_any` MUST NOT allocate inside `[band, band + band_len)` because the
+        // PROT_NONE reservation is still held.
+        let other = bm
+            .map_anon_any(1 << 20, 1 << 27, page, page, PageProt::Rw)
+            .expect("map_anon_any");
+        assert!(
+            other < band || other >= band + band_len,
+            "map_anon_any must not invade reserved band [{band:#x}, {:#x}) after unmap_region; got {other:#x}",
+            band + band_len
+        );
+        bm.unmap_range(other, page).expect("unmap other");
+
+        // Unreserved `map_region_any` + `unmap_region` DOES release its VA for reuse.
+        let free_va = bm
+            .map_region_any(1 << 20, 1 << 27, 0, gran, true, 1, backing)
+            .expect("map_region_any");
+        assert!(free_va < band || free_va >= band + band_len);
+        bm.unmap_region(free_va, gran)
+            .expect("unmap_region free_va");
+        let reused = bm
+            .map_anon_any(1 << 20, 1 << 27, gran, gran, PageProt::Rw)
+            .expect("reuse unreserved region VA");
+        assert_eq!(reused, free_va);
+        bm.unmap_range(reused, gran).expect("unmap reused");
+
+        // Explicit `unmap_range` (AddressSpace op 1) releases the reservation so `band` is reusable.
+        bm.unmap_range(band, band_len).expect("release band");
+        let after = bm
+            .map_anon_any(1 << 20, 1 << 27, gran, gran, PageProt::Rw)
+            .expect("reuse released band");
+        assert_eq!(after, band);
     }
 }
