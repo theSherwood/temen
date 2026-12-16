@@ -228,11 +228,23 @@ pub fn compile_library_bytecode(unit: &LinkUnit) -> Result<CompiledLibrary, Buil
 /// [`CompiledLibrary`] (validated fail-closed with `BoundMode::DynamicVmCtx` + GOT contracts).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_library_cranelift(unit: &LinkUnit) -> Result<CompiledLibrary, BuildError> {
+    compile_library_cranelift_cached(unit, None)
+}
+
+/// Like [`compile_library_cranelift`], additionally consulting an on-disk [`temen_jit::CodeDir`]
+/// so a later process replays validated PIC machine code without running Cranelift (`#3450`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_library_cranelift_cached(
+    unit: &LinkUnit,
+    code_dir: Option<&temen_jit::CodeDir>,
+) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
+    let digest = link_unit_digest(unit);
     let mut compiled =
-        temen_jit::kernel_engine::compile_kernel_library(unit).map_err(BuildError::Cranelift)?;
+        temen_jit::kernel_engine::compile_kernel_library_cached(unit, code_dir, Some(digest))
+            .map_err(BuildError::Cranelift)?;
     if let Some(ref mut pm) = compiled.pic_meta {
-        pm.unit_digest = link_unit_digest(unit);
+        pm.unit_digest = digest;
         pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));
     }
     Ok(CompiledLibrary::Cranelift(Arc::new(compiled)))

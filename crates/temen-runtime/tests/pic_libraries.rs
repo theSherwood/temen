@@ -3245,3 +3245,167 @@ block 0 () {
         assert_eq!(out_clif.exit, ContextExit::Returned(vec![0, 98]));
     }
 }
+
+/// #3450: Stage 4 PIC `CompiledLibrary` Cranelift artifacts persist to `CodeDir` across fresh
+/// `CodeCache` instances (replaying validated machine code without invoking Cranelift) and
+/// fall back + heal fail-closed if an on-disk entry is corrupted.
+#[cfg(all(unix, feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn pic_library_code_dir_persists_replays_and_heals_poison() {
+    let u_counter = unit(
+        r#"
+memory 18
+data 65536 "\x0a\x00\x00\x00\x00\x00\x00\x00"
+export 0 data "g_counter" 65536
+export 0 func "bump" 0
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = data.self 65536
+  v2 = i64.load v1
+  v3 = i64.add v2 v0
+  i64.store v1 v3
+  return v3
+}
+}
+"#,
+    );
+    let u_app = unit(
+        r#"
+memory 18
+data 65536 "\x03\x00\x00\x00\x00\x00\x00\x00"
+type 0 func (i64) -> (i64)
+import 0 func "bump" 0
+export 0 func "main" 0
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i32.const 0
+  v2 = call.sym 0 v1 (v0)
+  v3 = data.self 65536
+  v4 = i64.load v3
+  v5 = i64.mul v0 v4
+  v6 = call.sym 0 v1 (v5)
+  v7 = data.sym "g_counter" 0
+  v8 = i64.load v7
+  v9 = i64.add v2 v6
+  v10 = i64.add v9 v8
+  return v10
+}
+}
+"#,
+    );
+
+    let dir_path = std::env::temp_dir().join(format!(
+        "temen-pic-codedir-3450-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_path);
+
+    // 1. Cold compile populates CodeDir on disk (`disk_replays() == 0`).
+    let cold_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open cold CodeDir"),
+    );
+    let c1 = cold_cache
+        .get_or_compile_library_cranelift(&u_counter)
+        .expect("cold counter");
+    let a1 = cold_cache
+        .get_or_compile_library_cranelift(&u_app)
+        .expect("cold app");
+    assert_eq!(cold_cache.disk_replays(), 0, "cold compile must not replay");
+    let prog_cold = link_libraries(&[c1, a1], Some("main")).expect("link cold");
+    let out_cold = run_linked(&prog_cold, &[5], RunConfig::default());
+    // bump(5) = 15, bump(5*3=15) = 30, g_counter = 30 => 15 + 30 + 30 = 75
+    assert_eq!(exit_values(&out_cold.exit), Some(&[75][..]));
+
+    let cached_files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir_path)
+        .expect("read CodeDir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(
+        cached_files.len(),
+        2,
+        "expected 2 persisted PIC CodeDir entries, found {}",
+        cached_files.len()
+    );
+
+    // 2. Fresh CodeCache on the same directory replays BOTH PIC units from disk.
+    let warm_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open warm CodeDir"),
+    );
+    let c2 = warm_cache
+        .get_or_compile_library_cranelift(&u_counter)
+        .expect("warm counter");
+    let a2 = warm_cache
+        .get_or_compile_library_cranelift(&u_app)
+        .expect("warm app");
+    assert_eq!(
+        warm_cache.disk_replays(),
+        2,
+        "warm CodeCache must replay both PIC units from disk"
+    );
+    let prog_warm = link_libraries(&[c2, a2], Some("main")).expect("link warm");
+    let out_warm = run_linked(&prog_warm, &[5], RunConfig::default());
+    assert_eq!(out_warm.exit, out_cold.exit);
+    assert_eq!(out_warm.fuel_used, out_cold.fuel_used);
+
+    // 3. Corrupt one cached file on disk -> fail-closed fallback compiles fresh and heals cache.
+    std::fs::write(&cached_files[0], b"corrupted-pic-cache").expect("poison cache file");
+    let heal_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open heal CodeDir"),
+    );
+    let c3 = heal_cache
+        .get_or_compile_library_cranelift(&u_counter)
+        .expect("heal counter");
+    let a3 = heal_cache
+        .get_or_compile_library_cranelift(&u_app)
+        .expect("heal app");
+    assert_eq!(
+        heal_cache.disk_replays(),
+        1,
+        "poisoned entry must miss & recompile while intact entry replays"
+    );
+    let prog_heal = link_libraries(&[c3, a3], Some("main")).expect("link heal");
+    let out_heal = run_linked(&prog_heal, &[5], RunConfig::default());
+    assert_eq!(out_heal.exit, out_cold.exit);
+
+    // 4. Subsequent fresh CodeCache replays both again after healing.
+    let healed_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open healed CodeDir"),
+    );
+    let _ = healed_cache
+        .get_or_compile_library_cranelift(&u_counter)
+        .expect("healed counter");
+    let _ = healed_cache
+        .get_or_compile_library_cranelift(&u_app)
+        .expect("healed app");
+    assert_eq!(healed_cache.disk_replays(), 2);
+
+    // 5. Direct `compile_library_cranelift_cached` on real C-translated `libtemen_alloc`
+    //    (which carries `call.sym` capability imports + `kpic_cap_*` thunks).
+    let alloc = temen_runtime::alloc_library_unit();
+    let code_dir = temen_runtime::CodeDir::open(&dir_path).expect("open alloc CodeDir");
+    let alloc_cold = temen_runtime::compile_library_cranelift_cached(alloc, Some(&code_dir))
+        .expect("cold alloc");
+    let alloc_warm = temen_runtime::compile_library_cranelift_cached(alloc, Some(&code_dir))
+        .expect("warm alloc");
+    match (&alloc_cold, &alloc_warm) {
+        (CompiledLibrary::Cranelift(m_cold), CompiledLibrary::Cranelift(m_warm)) => {
+            assert!(
+                !m_cold.replayed_from_disk,
+                "first alloc compile must be cold"
+            );
+            assert!(
+                m_warm.replayed_from_disk,
+                "second alloc compile must replay from CodeDir"
+            );
+        }
+        _ => panic!("expected Cranelift CompiledLibrary"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}

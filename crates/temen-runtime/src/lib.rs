@@ -66,13 +66,13 @@ pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
     ParallelTierRun, RunDoor, SpawnWindow, ThreadStart,
 };
-#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-pub use pic_link::compile_library_cranelift;
 pub use pic_link::{
     alloc_library_unit, compile_library_bytecode, gc_library_unit, link_libraries,
     link_libraries_closed, link_unit_digest, CompiledLibrary, LibraryLinkError, LinkedProgram,
     LIBTEMEN_ALLOC_BYTES, LIBTEMEN_GC_BYTES,
 };
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub use pic_link::{compile_library_cranelift, compile_library_cranelift_cached};
 pub use powerbox::{
     CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
     VirtualClock,
@@ -85,6 +85,8 @@ pub use std_caps::{
 };
 #[cfg(feature = "callprof")]
 pub use temen_bytecode::{callprof_reset, callprof_snapshot};
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub use temen_jit::CodeDir;
 pub use temen_kernel;
 pub use temen_kernel::trust::{TrustLabel, TrustPattern, TrustSet};
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
@@ -1104,6 +1106,13 @@ impl CodeCache {
             return Ok(lib.clone());
         }
         let lib = compile()?;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let CompiledLibrary::Cranelift(ref m) = lib {
+            if m.replayed_from_disk {
+                self.disk_replays
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         *guard = Some(lib.clone());
         Ok(lib)
     }
@@ -1122,7 +1131,9 @@ impl CodeCache {
         &self,
         unit: &temen_ir::LinkUnit,
     ) -> Result<CompiledLibrary, BuildError> {
-        self.get_or_compile_lib(unit, true, || compile_library_cranelift(unit))
+        self.get_or_compile_lib(unit, true, || {
+            compile_library_cranelift_cached(unit, self.disk_dir.as_ref())
+        })
     }
 
     /// Look up or compile the standard Stage 4 PIC guest allocator (`libtemen_alloc`, `#3271`) to

@@ -6603,21 +6603,33 @@ pub fn compile_kernel_module_cached_with_opts(
 pub fn compile_kernel_library(
     unit: &temen_ir::LinkUnit,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, _) = compile_kernel_unit_inner(
+    compile_kernel_library_cached(unit, None, None)
+}
+
+/// Like [`compile_kernel_library`], additionally consulting an on-disk [`crate::CodeDir`] so a
+/// later process replays validated PIC machine code without invoking Cranelift (`#3450`).
+pub fn compile_kernel_library_cached(
+    unit: &temen_ir::LinkUnit,
+    code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, replayed) = compile_kernel_unit_inner(
         &unit.module,
         BoundMode::DynamicVmCtx,
         0,
         None,
         false,
-        None,
-        None,
+        code_dir,
+        precomputed_digest,
         Some(unit),
         true,
         None,
         false,
         None,
     )?;
-    crate::record_module_compile();
+    if !replayed {
+        crate::record_module_compile();
+    }
     Ok(compiled)
 }
 
@@ -7308,20 +7320,22 @@ fn compile_kernel_unit_inner(
     }
 
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
-        if unit_id != 0
-            || pic_unit.is_some()
-            || ref_func_slots.is_some()
-            || srcloc_map.is_some()
-            || var_labels.is_some()
+        if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() || var_labels.is_some()
         {
             return None;
         }
-        let digest = precomputed_digest
-            .unwrap_or_else(|| temen_encode::digest256(&temen_encode::encode_module(m)));
+        let digest = precomputed_digest.unwrap_or_else(|| {
+            if pic_unit.is_some() {
+                temen_encode::digest256(&temen_encode::encode_unit(m))
+            } else {
+                temen_encode::digest256(&temen_encode::encode_module(m))
+            }
+        });
         let mode_tag = match bound_mode {
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
-        } | if freezable { 2 } else { 0 };
+        } | if freezable { 2 } else { 0 }
+            | if pic_unit.is_some() { 4 } else { 0 };
         let key = crate::code_dir::kernel_key(
             &digest,
             mode_tag,
