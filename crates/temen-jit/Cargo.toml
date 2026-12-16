@@ -40,6 +40,9 @@ iced-x86 = "1.21.0"
 # Keep this version in lockstep with the `cranelift-*` crates below, so the oracle tests the DSL the
 # backend actually uses. Pure Rust and dev-only — never in the product or the escape-TCB.
 cranelift-assembler-x64-meta = "0.132.0"
+# #2642 — enable Cranelift's pure-Rust aarch64 backend in tests (zero extra crates, never in
+# release x86-64 binaries) so Linux x86-64 tests cross-compile and validate real aarch64 code.
+cranelift-codegen = { version = "0.132.0", features = ["arm64"] }
 
 [dependencies]
 cranelift-codegen = "0.132.0"

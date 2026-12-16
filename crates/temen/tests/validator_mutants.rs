@@ -8,7 +8,8 @@
 //! code (`unclean` — a completeness gap). The validator must reject every mutant and accept every
 //! unmutated function. The claim it carries is *accepted ⇒ the function cannot escape* (DESIGN §2a).
 //!
-//! The validator is x86-64 only (SysV + Win64, #2820; aarch64 is #2642).
+//! This mutation-rewrite harness currently targets x86-64; both x86-64 (#2820) and aarch64 (#2642)
+//! validators are fail-closed.
 #![cfg(target_arch = "x86_64")]
 
 #[allow(unused_imports)]

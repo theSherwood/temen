@@ -7950,6 +7950,13 @@ fn compile_kernel_unit_inner(
 
 /// Validator contracts for every function declared in `kernel_engine`'s `JITModule` (#3212).
 fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Contract>> {
+    kernel_callee_contracts_for(module.declarations(), crate::validate::Arch::HOST)
+}
+
+fn kernel_callee_contracts_for(
+    decls: &cranelift_module::ModuleDeclarations,
+    arch: crate::validate::Arch,
+) -> Vec<Option<crate::validate::Contract>> {
     use crate::validate::{ArgTag, Ret};
     const STATUS: ArgTag = ArgTag::StackSlot {
         len: 8,
@@ -7961,12 +7968,12 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
     };
     let mut out = Vec::new();
     if crate::validate::gathers_facts() {
-        for (id, decl) in module.declarations().get_functions() {
+        for (id, decl) in decls.get_functions() {
             let i = id.as_u32() as usize;
             if out.len() <= i {
                 out.resize(i + 1, None);
             }
-            let mut c = crate::validate::contract(&decl.signature);
+            let mut c = crate::validate::contract_for(arch, &decl.signature);
             if let (Some(c), Some(name)) = (c.as_mut(), decl.name.as_deref()) {
                 c.args = match name {
                     n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
@@ -8141,6 +8148,14 @@ fn kernel_type_contracts(
     m: &IrModule,
     func_type_ids: &[TypeId],
 ) -> Result<KernelTypeContracts, KernelCompileError> {
+    kernel_type_contracts_for(m, func_type_ids, crate::validate::Arch::HOST)
+}
+
+fn kernel_type_contracts_for(
+    m: &IrModule,
+    func_type_ids: &[TypeId],
+    arch: crate::validate::Arch,
+) -> Result<KernelTypeContracts, KernelCompileError> {
     if !crate::validate::gathers_facts() {
         return Ok(KernelTypeContracts {
             hashes: Vec::new(),
@@ -8157,7 +8172,7 @@ fn kernel_type_contracts(
                 return Ok(pos);
             }
             let sig = kernel_sig(params, results)?;
-            let mut c = crate::validate::contract(&sig);
+            let mut c = crate::validate::contract_for(arch, &sig);
             if let Some(c) = c.as_mut() {
                 c.args = &[crate::validate::ArgTag::Vmctx];
             }
@@ -14696,6 +14711,511 @@ block 0 (vx: i64) {
                 km.own_records[dead].load_code().is_null(),
                 "dead func {dead} must not be decoded or compiled"
             );
+        }
+    }
+
+    fn make_aarch64_isa(triple: &str) -> std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa> {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut sb = settings::builder();
+        sb.set("is_pic", "false").unwrap();
+        sb.set("preserve_frame_pointers", "true").unwrap();
+        sb.set("opt_level", "speed").unwrap();
+        sb.set("enable_probestack", "false").unwrap();
+        sb.set("enable_verifier", "true").unwrap();
+        let flags = settings::Flags::new(sb);
+        cranelift_codegen::isa::lookup_by_name(triple)
+            .expect("arm64 backend enabled")
+            .finish(flags)
+            .expect("valid aarch64 ISA")
+    }
+
+    fn check_module_aarch64(
+        m: &IrModule,
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        bound_mode: BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+    ) -> Vec<Vec<crate::validate::common::Finding>> {
+        use cranelift_module::{ModuleDeclarations, ModuleReloc};
+        let c_cc = isa.default_call_conv();
+        let mut decls = ModuleDeclarations::default();
+        let mut decl_host = |name: &str| -> FuncId {
+            let sig =
+                kernel_thunk_sig(name, c_cc).unwrap_or_else(|| panic!("unknown thunk {name}"));
+            decls
+                .declare_function(name, Linkage::Import, &sig)
+                .expect("declare host")
+                .0
+        };
+        let host = HostThunks {
+            fuel_refill: decl_host("krt_fuel_refill"),
+            freeze_begin_frame: decl_host("krt_freeze_begin_frame"),
+            freeze_push_val: decl_host("krt_freeze_push_val"),
+            futex_wait: decl_host("krt_futex_wait"),
+            futex_notify: decl_host("krt_futex_notify"),
+            thread_spawn: decl_host("krt_thread_spawn"),
+            thread_join: decl_host("krt_thread_join"),
+            fiber_new: decl_host("krt_fiber_new"),
+            fiber_resume: decl_host("krt_fiber_resume"),
+            fiber_suspend: decl_host("krt_fiber_suspend"),
+            cap_call: decl_host("krt_cap_call"),
+            cap_call_r: decl_host("krt_cap_call_r"),
+            mem_copy: decl_host("krt_mem_copy"),
+            mem_fill: decl_host("krt_mem_fill"),
+            page_miss: decl_host("krt_page_miss"),
+            lazy_compile: decl_host("krt_lazy_compile"),
+            #[cfg(setjmp_rt)]
+            setjmp_slot: decl_host("krt_setjmp_slot"),
+            #[cfg(setjmp_rt)]
+            setjmp_leave: decl_host("krt_setjmp_leave"),
+            #[cfg(setjmp_rt)]
+            longjmp: decl_host("krt_longjmp"),
+            #[cfg(setjmp_rt)]
+            setjmp: decl_host("krt_libc_setjmp"),
+            trap_capture: Some(decl_host("krt_trap_capture")),
+        };
+
+        let mut func_ids = Vec::with_capacity(m.funcs.len());
+        let mut type_ids = Vec::with_capacity(m.funcs.len());
+        for (idx, f) in m.funcs.iter().enumerate() {
+            let sig = kernel_sig(&f.params, &f.results).expect("sig");
+            let (id, _) = decls
+                .declare_function(&format!("kf_{idx}"), Linkage::Local, &sig)
+                .expect("declare guest");
+            func_ids.push(id);
+            type_ids.push(TypeId::of_sig(&f.params, &f.results));
+        }
+
+        let baked_reserved: u64 = m
+            .memory
+            .as_ref()
+            .and_then(|mem| 1u64.checked_shl(u32::from(mem.size_log2)))
+            .unwrap_or(0);
+        let table_len = m.funcs.len().max(1).next_power_of_two();
+        let demand_pages: u64 = if demand_paged {
+            let page = mem::page_size() as u64;
+            m.memory.as_ref().map_or(0, |mc| {
+                1u64.checked_shl(u32::from(mc.size_log2))
+                    .unwrap_or(0)
+                    .div_ceil(page)
+            })
+        } else {
+            0
+        };
+
+        let contracts = kernel_callee_contracts_for(&decls, crate::validate::Arch::Aarch64);
+        let callee = |id: u32| contracts.get(id as usize).copied().flatten();
+        let type_contracts =
+            kernel_type_contracts_for(m, &type_ids, crate::validate::Arch::Aarch64)
+                .expect("type contracts");
+        let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
+            mask: baked_reserved.saturating_sub(1),
+            guard_offset: baked_reserved.max(mem::page_size() as u64),
+            min_reserved: baked_reserved,
+            pages: demand_pages,
+        });
+        let guest = crate::validate::Guest {
+            abi: crate::validate::Abi::Kernel {
+                dynamic_window: bound_mode == BoundMode::DynamicVmCtx,
+            },
+            window,
+            table: table_len as u64,
+            types: &type_contracts.contracts,
+            own: &type_contracts.own,
+            type_hashes: &type_contracts.hashes,
+            got: None,
+        };
+
+        let mut ctx = cranelift_codegen::Context::new();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+        let mut all_findings = Vec::with_capacity(m.funcs.len());
+
+        for (idx, f) in m.funcs.iter().enumerate() {
+            ctx.clear();
+            ctx.func.signature = kernel_sig(&f.params, &f.results).expect("sig");
+            ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, func_ids[idx].as_u32());
+            let local_thunks = LocalThunks {
+                fuel_refill: declare_func_in_func_ro(&decls, host.fuel_refill, &mut ctx.func),
+                freeze_begin_frame: declare_func_in_func_ro(
+                    &decls,
+                    host.freeze_begin_frame,
+                    &mut ctx.func,
+                ),
+                freeze_push_val: declare_func_in_func_ro(
+                    &decls,
+                    host.freeze_push_val,
+                    &mut ctx.func,
+                ),
+                futex_wait: declare_func_in_func_ro(&decls, host.futex_wait, &mut ctx.func),
+                futex_notify: declare_func_in_func_ro(&decls, host.futex_notify, &mut ctx.func),
+                thread_spawn: declare_func_in_func_ro(&decls, host.thread_spawn, &mut ctx.func),
+                thread_join: declare_func_in_func_ro(&decls, host.thread_join, &mut ctx.func),
+                fiber_new: declare_func_in_func_ro(&decls, host.fiber_new, &mut ctx.func),
+                fiber_resume: declare_func_in_func_ro(&decls, host.fiber_resume, &mut ctx.func),
+                fiber_suspend: declare_func_in_func_ro(&decls, host.fiber_suspend, &mut ctx.func),
+                cap_call: declare_func_in_func_ro(&decls, host.cap_call, &mut ctx.func),
+                cap_call_r: declare_func_in_func_ro(&decls, host.cap_call_r, &mut ctx.func),
+                mem_copy: declare_func_in_func_ro(&decls, host.mem_copy, &mut ctx.func),
+                mem_fill: declare_func_in_func_ro(&decls, host.mem_fill, &mut ctx.func),
+                page_miss: declare_func_in_func_ro(&decls, host.page_miss, &mut ctx.func),
+                lazy_compile: declare_func_in_func_ro(&decls, host.lazy_compile, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp_slot: declare_func_in_func_ro(&decls, host.setjmp_slot, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp_leave: declare_func_in_func_ro(&decls, host.setjmp_leave, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                longjmp: declare_func_in_func_ro(&decls, host.longjmp, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp: declare_func_in_func_ro(&decls, host.setjmp, &mut ctx.func),
+                trap_capture: host
+                    .trap_capture
+                    .map(|id| declare_func_in_func_ro(&decls, id, &mut ctx.func)),
+            };
+            let local_funcs = declare_direct_callees(&decls, f, &func_ids, &mut ctx.func, None);
+            lower_func(
+                m,
+                idx as u32,
+                f,
+                &local_funcs,
+                &local_thunks,
+                bound_mode,
+                baked_reserved,
+                baked_reserved,
+                demand_pages,
+                0,
+                None,
+                None,
+                None,
+                None,
+                freezable,
+                false,
+                false,
+                &mut ctx.func,
+                &mut fb_ctx,
+            )
+            .unwrap_or_else(|e| panic!("func {idx}: lower_func failed: {e:?}"));
+
+            ctx.compile(isa, &mut ctrl)
+                .unwrap_or_else(|e| panic!("func {idx}: compile failed: {e:?}"));
+            let code = ctx.take_compiled_code().expect("compiled code");
+            let mod_relocs: Vec<ModuleReloc> = code
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_ids[idx]))
+                .collect();
+            let checked_relocs = crate::validate::relocs_for(
+                &mod_relocs,
+                &callee,
+                c_cc,
+                crate::validate::Arch::Aarch64,
+            );
+            let frame = crate::validate::Frame {
+                stack_args: callee(func_ids[idx].as_u32()).and_then(|c| c.pops),
+                sret_results: uses_sret(&f.results).then_some(f.results.len() as u32),
+            };
+            all_findings.push(crate::validate::aarch64::check(
+                code.code_buffer(),
+                &checked_relocs,
+                crate::validate::Entry::Guest(&guest),
+                frame,
+            ));
+        }
+        all_findings
+    }
+
+    /// #2642 — cross-compile REAL `kernel_engine::lower_func` output (real `.temen` binaries +
+    /// kitchen-sink IR covering `call.dyn`, `return_call`, `sret`, `> 8` args, `DynamicVmCtx`,
+    /// `BakedImmediate`, `demand_pages`, `freezable`, `setjmp`/`longjmp`, `v128`, `atomic`,
+    /// `br_table`, `mem.copy`/`mem.fill`, `cap.call`, and float libcalls) to both
+    /// `aarch64-unknown-linux-gnu` AND `aarch64-apple-darwin` and validate every emitted function
+    /// through `validate::aarch64::check`.
+    #[test]
+    fn aarch64_real_kernel_modules_validate_clean() {
+        use std::path::PathBuf;
+
+        fn validate_module_aarch64(
+            label: &str,
+            m: &IrModule,
+            isa: &dyn cranelift_codegen::isa::TargetIsa,
+            bound_mode: BoundMode,
+            demand_paged: bool,
+            freezable: bool,
+        ) -> usize {
+            let per_fn = check_module_aarch64(m, isa, bound_mode, demand_paged, freezable);
+            for (idx, findings) in per_fn.iter().enumerate() {
+                assert!(
+                    findings.is_empty(),
+                    "{label} ({}) func {idx} rejected: {findings:?}",
+                    isa.triple()
+                );
+            }
+            per_fn.len()
+        }
+
+        // 1. Kitchen-sink synthetic IR covering call.dyn, return_call, return_call.dyn, sret,
+        //    >8 params, v128 SIMD, float libcalls, atomics, mem.copy/fill, br_table, call.cap.
+        let kitchen_sink = r#"
+memory 16
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vc = i64.add va vb
+  return vc
+}
+}
+func (i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64) {
+  vs0 = i64.add v0 v1
+  vs1 = i64.add v2 v3
+  vs2 = i64.add v4 v5
+  vs3 = i64.add v6 v7
+  vs4 = i64.add vs0 vs1
+  vs5 = i64.add vs2 vs3
+  vs = i64.add vs4 vs5
+  return vs
+}
+}
+func (i64) -> (i64, i64, i64, i64, i64, i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 1
+  va = i64.add vx v1
+  vb = i64.add va v1
+  vc = i64.add vb v1
+  vd = i64.add vc v1
+  ve = i64.add vd v1
+  return vx va vb vc vd ve
+}
+}
+func (i32, i64, f64, i32) -> (i64) {
+block 0 (vidx: i32, vaddr: i64, vf: f64, vcap: i32) {
+  vf1 = f64.ceil vf
+  vf2 = f64.floor vf1
+  vf3 = f64.sqrt vf2
+  vi = i64.trunc_sat_f64_s vf3
+  vref = ref.func 0
+  vdyn = call.dyn (i64, i64) -> (i64) vidx (vaddr, vi)
+  v0, v1, v2, v3, v4, v5 = call 2 (vdyn)
+  vsum = call 1 (v0, v1, v2, v3, v4, v5, vaddr, vdyn)
+  vlen = i64.const 16
+  vval = i32.const 42
+  mem.fill vaddr vval vlen
+  vdst = i64.add vaddr vlen
+  mem.copy vdst vaddr vlen
+  va = i64.atomic.rmw.add vaddr vsum
+  vvec = v128.load vaddr offset=0
+  vvec2 = i64x2.add vvec vvec
+  v128.store vdst vvec2 offset=0
+  vcap_res = call.cap 1 0 (i64, i64) -> (i64) vcap (vaddr, va)
+  vtot = i64.add va vcap_res
+  return vtot
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  return_call 0 (va, vb)
+}
+}
+func (i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64) {
+  return_call 1 (v0, v1, v2, v3, v4, v5, v6, v7)
+}
+}
+func (i32, i64, i64) -> (i64) {
+block 0 (vidx: i32, va: i64, vb: i64) {
+  return_call.dyn (i64, i64) -> (i64) vidx (va, vb)
+}
+}
+"#;
+        let ks_mod = temen_text::parse_module(kitchen_sink).expect("parse kitchen_sink");
+        temen_verify::verify_module(&ks_mod).expect("verify kitchen_sink");
+
+        let isas = [
+            make_aarch64_isa("aarch64-unknown-linux-gnu"),
+            make_aarch64_isa("aarch64-apple-darwin"),
+        ];
+        let mut total_funcs = 0usize;
+        for isa in &isas {
+            total_funcs += validate_module_aarch64(
+                "kitchen_sink/baked",
+                &ks_mod,
+                &**isa,
+                BoundMode::BakedImmediate,
+                false,
+                false,
+            );
+            total_funcs += validate_module_aarch64(
+                "kitchen_sink/dynamic",
+                &ks_mod,
+                &**isa,
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+            );
+            total_funcs += validate_module_aarch64(
+                "kitchen_sink/demand_paged",
+                &ks_mod,
+                &**isa,
+                BoundMode::DynamicVmCtx,
+                true,
+                false,
+            );
+            total_funcs += validate_module_aarch64(
+                "kitchen_sink/freezable",
+                &ks_mod,
+                &**isa,
+                BoundMode::BakedImmediate,
+                false,
+                true,
+            );
+        }
+
+        // 2. Real compiled `.temen` binaries from `browser/tests/fixtures/`.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("browser/tests/fixtures");
+        for fixture in [
+            "shell.temen",
+            "setjmp_copy.temen",
+            "bin_sort.temen",
+            "bin_cut.temen",
+        ] {
+            let path = root.join(fixture);
+            let bytes =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let m = temen_encode::decode_module(&bytes)
+                .unwrap_or_else(|e| panic!("decode {fixture}: {e:?}"));
+            for isa in &isas {
+                total_funcs += validate_module_aarch64(
+                    &format!("{fixture}/baked"),
+                    &m,
+                    &**isa,
+                    BoundMode::BakedImmediate,
+                    false,
+                    false,
+                );
+                total_funcs += validate_module_aarch64(
+                    &format!("{fixture}/dynamic"),
+                    &m,
+                    &**isa,
+                    BoundMode::DynamicVmCtx,
+                    false,
+                    false,
+                );
+            }
+        }
+        // 3. Real production `.temen` compiler/VM assets on `aarch64-apple-darwin`.
+        //    In debug builds run `chibicc.temen` (~160 functions) to keep `cargo test` fast;
+        //    in release builds validate all 5 giant compiler/VM assets (~2,500+ functions).
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("browser/web/assets");
+        let asset_list: &[&str] = if cfg!(debug_assertions) {
+            &["chibicc.temen"]
+        } else {
+            &[
+                "chibicc.temen",
+                "lua_snapshot.temen",
+                "micropython_snapshot.temen",
+                "temen-leng.temen",
+                "qjs_repl.temen",
+            ]
+        };
+        for asset in asset_list {
+            let path = assets.join(asset);
+            let bytes =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let m = temen_encode::decode_module(&bytes)
+                .unwrap_or_else(|e| panic!("decode {asset}: {e:?}"));
+            total_funcs += validate_module_aarch64(
+                &format!("{asset}/dynamic"),
+                &m,
+                &*isas[1], // aarch64-apple-darwin
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+            );
+        }
+        assert!(
+            total_funcs > 200,
+            "expected >200 real aarch64 functions validated, got {total_funcs}"
+        );
+    }
+
+    /// #2642 — verify AArch64 I5 `RED_ZONE` enforcement on real Cranelift large-frame codegen
+    /// (matching `tests/stack_guard_fuzz.rs`): a ~12 KiB frame (`1500` live spill slots) validates
+    /// cleanly on both `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, while a >16 KiB
+    /// frame (`2100` live spill slots) is rejected with `"past the red zone"`.
+    #[test]
+    fn aarch64_large_frame_red_zone_enforced() {
+        fn build_spill_module(n: usize) -> IrModule {
+            let mut s =
+                String::from("func (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = i64.const 3\n");
+            let mut k = 2usize;
+            let mut prev = 0usize;
+            let mut a = Vec::with_capacity(n);
+            for _ in 0..n {
+                let t = k;
+                s.push_str(&format!("  v{t} = i64.mul v{prev} v1\n"));
+                k += 1;
+                let ai = k;
+                s.push_str(&format!("  v{ai} = i64.add v{t} v0\n"));
+                k += 1;
+                a.push(ai);
+                prev = ai;
+            }
+            let k5 = k;
+            s.push_str(&format!("  v{k5} = i64.const 5\n"));
+            k += 1;
+            let mut h1 = 0usize;
+            for &ai in &a {
+                let m = k;
+                s.push_str(&format!("  v{m} = i64.mul v{h1} v{k5}\n"));
+                k += 1;
+                let add = k;
+                s.push_str(&format!("  v{add} = i64.add v{m} v{ai}\n"));
+                k += 1;
+                h1 = add;
+            }
+            let call = k;
+            s.push_str(&format!("  v{call} = call 0 (v{h1})\n"));
+            k += 1;
+            let k7 = k;
+            s.push_str(&format!("  v{k7} = i64.const 7\n"));
+            k += 1;
+            let mut h2 = call;
+            for &ai in &a {
+                let m = k;
+                s.push_str(&format!("  v{m} = i64.mul v{h2} v{k7}\n"));
+                k += 1;
+                let add = k;
+                s.push_str(&format!("  v{add} = i64.add v{m} v{ai}\n"));
+                k += 1;
+                h2 = add;
+            }
+            s.push_str(&format!("  return v{h2}\n}}\n}}\n"));
+            temen_text::parse_module(&s).expect("parse spill module")
+        }
+
+        for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let isa = make_aarch64_isa(triple);
+            for (n, expect_rejected) in [(1500usize, false), (2100usize, true)] {
+                let m = build_spill_module(n);
+                let per_fn =
+                    check_module_aarch64(&m, &*isa, BoundMode::BakedImmediate, false, false);
+                let findings = &per_fn[0];
+                if expect_rejected {
+                    assert!(
+                        findings.iter().any(|f| f.why.contains("past the red zone")),
+                        "{triple} N={n}: expected red-zone rejection, got {findings:?}"
+                    );
+                } else {
+                    assert!(
+                        findings.is_empty(),
+                        "{triple} N={n}: large valid frame (< RED_ZONE) rejected: {findings:?}"
+                    );
+                }
+            }
         }
     }
 }

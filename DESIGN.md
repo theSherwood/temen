@@ -211,7 +211,7 @@ trap-confinement gate + our CLIF generation), not the verifier. Stating this is 
 the risk where it actually lives (§18). Cranelift's verifier checks our CLIF, and the CLIF
 Cranelift's passes hand its backend, on every compile (D68). Every `JITModule::define_function_bytes`
 call passes through `validate::define_checked(&CheckedCode)` — **fail-closed on x86-64 (SysV +
-Win64)** (`#2536`/`#2603`/`#2820`/`#3213`, with aarch64 `#2642` tracked through the same gate). On
+Win64) and aarch64 (AAPCS64 + AppleAarch64)** (`#2536`/`#2603`/`#2820`/`#2642`/`#3213`). On
 the browser target, wasm32 foreign-window minting and indirect function-table dispatch
 are encapsulated inside `temen-mem::wasm_foreign` (`#3211`).
 
@@ -259,8 +259,9 @@ Escape-freedom decomposes into five sub-invariants; their conjunction is the the
 | **I5 Stack integrity** — control stack unreachable by confinement; data overflow → guard fault | runtime (placement) + JIT (stack probes) | guard-page + stack-clash tests |
 
 ### Checking what the backend emits — the machine-code validator (#2481, #2536)
-**Status:** fail-closed on x86-64 (SysV and Win64, #2603 PR 5 / #2536 / #2820). aarch64 (#2642, no
-decoder yet) passes through the same gate unchecked until its decoder lands (#2603 D6). Every
+**Status:** fail-closed on x86-64 (SysV and Win64, #2603 PR 5 / #2536 / #2820) and aarch64
+(AAPCS64 and AppleAarch64, #2642), sharing the ISA-independent `validate::common` lattice and
+policy core (`INVARIANTS.md` #15). Every
 `JITModule::define_function_bytes` call goes through `validate::define_checked`,
 which accepts only a `CheckedCode` constructed by `validate::check_compiled` or
 `validate::check_bytes` — covering fresh compiles, lazy compiles and lazy entry copies, trampolines,
@@ -278,13 +279,13 @@ result slots the caller granted, and every exit restores `rsp` and the callee-sa
 also checks **I5**: the prologue's software stack-overflow check (`SP − RED_ZONE < limit → trap`) is
 present and dominates the body's calls, and no frame descends more than `RED_ZONE` below entry — the
 frame-size bound `STACK_GUARD.md` deferred, which the validator can enforce because it reads the
-final `sub rsp` that Cranelift's `CompiledCode` doesn't expose.
+final `sub rsp` / `sub sp` that Cranelift's `CompiledCode` doesn't expose.
 
 Trampolines (`define_verified`: buffer-ABI entry, serve, fiber/thread, and fuel-refill thunks) stay
 `Entry::Host` under fail-closed: they are host-called, fixed-shape, non-adversarial wrappers whose
 arguments are host pointers (`args`/`results` buffers, `*mut VmCtx`) rather than guest context
 registers, and they are never replayed from `CodeDir`; they still pass the default-deny decoder,
-allowlist, CFG, and relocation checks. `Correct(JIT)` on x86-64 SysV is now
+allowlist, CFG, and relocation checks. `Correct(JIT)` on x86-64 and aarch64 is now
 Correct(our CLIF generation and lowering) ∧ Correct(validator). Cranelift's backend, the instruction
 selection, register allocation and encoding where its published escapes were (CVE-2021-32629,
 CVE-2023-26489), leaves the escape-TCB for I1, I2 and I5, and so does the code cache.
