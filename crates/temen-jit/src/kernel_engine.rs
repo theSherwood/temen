@@ -7790,7 +7790,10 @@ fn compile_kernel_unit_inner(
             };
 
             for (idx, checked) in compiled_funcs.into_iter().enumerate() {
-                #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+                #[cfg(all(
+                    any(test, feature = "validator-mutants"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
                 crate::validate::capture_code(|| crate::validate::CapturedFn {
                     code: checked.bytes().to_vec(),
                     relocs: crate::validate::relocs(
@@ -7806,6 +7809,7 @@ fn compile_kernel_unit_inner(
                     type_hashes: guest.type_hashes.to_vec(),
                     contract: callee(func_ids[idx].as_u32()),
                     sret_results: sret_for(idx),
+                    got: None,
                 });
                 code_bytes = code_bytes.saturating_add(checked.bytes().len());
                 defined_spans.push((func_ids[idx], checked.bytes().len()));
@@ -15239,6 +15243,35 @@ block 0 (vx: i64) {
         demand_paged: bool,
         freezable: bool,
     ) -> Vec<Vec<crate::validate::common::Finding>> {
+        capture_unit_aarch64(m, is_pic, isa, bound_mode, demand_paged, freezable)
+            .into_iter()
+            .map(|cap| match cap {
+                None => Vec::new(),
+                Some(cap) => {
+                    let guest = cap.guest();
+                    let frame = crate::validate::Frame {
+                        stack_args: cap.contract.and_then(|c| c.pops),
+                        sret_results: cap.sret_results,
+                    };
+                    crate::validate::aarch64::check(
+                        &cap.code,
+                        &cap.relocs,
+                        crate::validate::Entry::Guest(&guest),
+                        frame,
+                    )
+                }
+            })
+            .collect()
+    }
+
+    fn capture_unit_aarch64(
+        m: &IrModule,
+        is_pic: bool,
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        bound_mode: BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+    ) -> Vec<Option<crate::validate::CapturedFn>> {
         use cranelift_module::{ModuleDeclarations, ModuleReloc};
         let c_cc = isa.default_call_conv();
         let mut decls = ModuleDeclarations::default();
@@ -15337,26 +15370,21 @@ block 0 (vx: i64) {
             min_reserved,
             pages: demand_pages,
         });
-        let guest = crate::validate::Guest {
-            abi: crate::validate::Abi::Kernel {
-                dynamic_window: bound_mode == BoundMode::DynamicVmCtx,
-            },
-            window,
-            table: table_len as u64,
-            types: &type_contracts.contracts,
-            own: &type_contracts.own,
-            type_hashes: &type_contracts.hashes,
-            got: pic_info.as_ref().map(|pi| crate::validate::GotLayout {
-                total_bytes: pi.layout.total_bytes(),
-                call_start: pi.layout.call_syms_byte_start(),
-                call_sigs: &pic_call_sigs,
-            }),
+        let abi = crate::validate::Abi::Kernel {
+            dynamic_window: bound_mode == BoundMode::DynamicVmCtx,
         };
+        let got_owned = pic_info.as_ref().map(|pi| {
+            (
+                pi.layout.total_bytes(),
+                pi.layout.call_syms_byte_start(),
+                pic_call_sigs.clone(),
+            )
+        });
 
         let mut ctx = cranelift_codegen::Context::new();
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut ctrl = cranelift_codegen::control::ControlPlane::default();
-        let mut all_findings = Vec::with_capacity(m.funcs.len());
+        let mut captured = Vec::with_capacity(m.funcs.len());
 
         for (idx, f) in m.funcs.iter().enumerate() {
             ctx.clear();
@@ -15422,7 +15450,7 @@ block 0 (vx: i64) {
                 Err(KernelCompileError::Unsupported(op))
                     if op.contains("setjmp") || op.contains("longjmp") =>
                 {
-                    all_findings.push(Vec::new());
+                    captured.push(None);
                     continue;
                 }
                 Err(e) => panic!("func {idx}: lower_func failed: {e:?}"),
@@ -15443,18 +15471,21 @@ block 0 (vx: i64) {
                 c_cc,
                 crate::validate::Arch::Aarch64,
             );
-            let frame = crate::validate::Frame {
-                stack_args: callee(func_ids[idx].as_u32()).and_then(|c| c.pops),
+            captured.push(Some(crate::validate::CapturedFn {
+                code: code.code_buffer().to_vec(),
+                relocs: checked_relocs,
                 sret_results: uses_sret(&f.results).then_some(f.results.len() as u32),
-            };
-            all_findings.push(crate::validate::aarch64::check(
-                code.code_buffer(),
-                &checked_relocs,
-                crate::validate::Entry::Guest(&guest),
-                frame,
-            ));
+                abi,
+                window,
+                table: table_len as u64,
+                types: type_contracts.contracts.clone(),
+                own: type_contracts.own.clone(),
+                type_hashes: type_contracts.hashes.clone(),
+                contract: callee(func_ids[idx].as_u32()),
+                got: got_owned.clone(),
+            }));
         }
-        all_findings
+        captured
     }
 
     /// #2642 — cross-compile REAL `kernel_engine::lower_func` output (real `.temen` binaries +
@@ -15966,5 +15997,137 @@ block 0 () {
         drop(km3);
 
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// #3459 — Cross-compiled accept-direction mutation test on Linux/x86-64 hosts: compiles real
+    /// modules (regular + Stage-4 PIC + `br_table` jump table) for `aarch64-unknown-linux-gnu`
+    /// and `aarch64-apple-darwin`, runs all 16 `validate::aarch64::mutants` operators, and
+    /// asserts 0 unclean baselines and 0 surviving mutants.
+    #[test]
+    fn aarch64_mutants_all_rejected() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut made_total: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut all_unclean = Vec::new();
+        let mut all_survivors = Vec::new();
+
+        // Compact module exercising `br_table` (`JTSequence`), direct calls, indexed 32-bit
+        // window loads/stores (`uxtw`), and dynamic/baked D63 confinement.
+        let jt_mod = temen_text::parse_module(
+            r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 1
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (v0: i64, v1: i64) {
+  v2 = i32.wrap_i64 v0
+  br_table v2 [1(v1), 2(v1), 3(v1, v0), 4()] 5()
+}
+block 1 (v1: i64) {
+  v10 = i64.load v1
+  v11 = call 0 (v10)
+  return v11
+}
+block 2 (v1: i64) {
+  v20 = i32.load v1
+  v21 = i64.extend_i32_u v20
+  return v21
+}
+block 3 (v1: i64, v0: i64) {
+  i64.store v1 v0
+  return v0
+}
+block 4 () {
+  v40 = i64.const 42
+  v41 = call 0 (v40)
+  return v41
+}
+block 5 () {
+  v50 = i64.const 0
+  return v50
+}
+}
+"#,
+        )
+        .expect("parse jt_mod");
+
+        let sort_bytes =
+            std::fs::read(repo_root.join("browser/tests/fixtures/bin_sort.temen")).expect("read");
+        let sort_m = temen_encode::decode_module(&sort_bytes).expect("decode bin_sort");
+        let pic_bytes =
+            std::fs::read(repo_root.join("browser/web/assets/pg_heap.temeno")).expect("read");
+        let pic_m = temen_encode::decode_unit(&pic_bytes).expect("decode pg_heap");
+
+        for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let isa = make_aarch64_isa(triple);
+            let mut caps = Vec::new();
+            for mode in [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx] {
+                caps.extend(
+                    capture_unit_aarch64(&jt_mod, false, &*isa, mode, false, false)
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            // Keep test runtime fast (<3s in debug, <1s in release) by bounding per-function size
+            // (1600 bytes covers `sub sp, sp, #imm` frames, `br_table`, D63, calls, and PIC GOT).
+            let max_code_bytes = 1600;
+            for cap in
+                capture_unit_aarch64(&sort_m, false, &*isa, BoundMode::DynamicVmCtx, false, false)
+                    .into_iter()
+                    .flatten()
+            {
+                if cap.code.len() <= max_code_bytes {
+                    caps.push(cap);
+                }
+            }
+            for cap in
+                capture_unit_aarch64(&pic_m, true, &*isa, BoundMode::DynamicVmCtx, false, true)
+                    .into_iter()
+                    .flatten()
+            {
+                if cap.code.len() <= max_code_bytes {
+                    caps.push(cap);
+                }
+            }
+
+            let report = crate::validate::aarch64::mutants::run(&caps);
+            for (k, v) in report.made {
+                *made_total.entry(k).or_default() += v;
+            }
+            for u in report.unclean {
+                all_unclean.push(format!("{triple}: {u}"));
+            }
+            for s in report.survivors {
+                all_survivors.push(format!("{triple}: {s}"));
+            }
+        }
+
+        for (op, n) in &made_total {
+            eprintln!("aarch64 mutant op {op}: {n}");
+        }
+        assert!(
+            all_unclean.is_empty(),
+            "aarch64 baselines flagged ({}):\n{}",
+            all_unclean.len(),
+            all_unclean.join("\n")
+        );
+        assert!(
+            all_survivors.is_empty(),
+            "aarch64 validator accepted {} escaping mutant(s):\n{}",
+            all_survivors.len(),
+            all_survivors.join("\n")
+        );
+        let total: usize = made_total.values().sum();
+        assert!(
+            total >= 200,
+            "expected >= 200 aarch64 mutants generated across corpus, got {total}"
+        );
     }
 }

@@ -12,6 +12,9 @@ use super::common::{
 };
 use super::{Abi, ArgTag, CallAbi, Contract, Entry, Frame, Guest, Reloc, Ret, AARCH64_CLOBBERS};
 
+#[cfg(all(any(test, feature = "validator-mutants"), not(loom)))]
+pub(crate) mod mutants;
+
 /// AArch64 GP register indices (`0..=30` = `x0..=x30`, `31` = `sp` in SP-context or `xzr` in
 /// zero-register context).
 mod reg {
@@ -2511,17 +2514,89 @@ fn reg_sym(sym: &[Sym; 32], r: u8, allow_sp: bool) -> Option<Sym> {
     }
 }
 
+/// Bitmask of GP registers (`0..=30`, plus bit `31` for `SP`) written by `d`, including
+/// pre/post-indexed base writeback and `LR` on calls. Used by the completeness oracle and
+/// accept-direction mutation harness (#3459).
+#[cfg(any(test, feature = "validator-mutants"))]
+fn gp_writes(d: &Decoded) -> u32 {
+    let mut mask = 0u32;
+    let mut mark = |r: u8, allow_sp: bool| {
+        if r < 31 || (r == 31 && allow_sp) {
+            mask |= bit(r);
+        }
+    };
+    match d.eff {
+        Eff::NoGp | Eff::StoreGp64 { .. } | Eff::StorePair64 { .. } => {}
+        Eff::Write { dst, dst_sp, .. } => mark(dst, dst_sp),
+        Eff::WritePair { rt, rt2, .. } | Eff::LoadPair64 { rt, rt2 } => {
+            mark(rt, false);
+            mark(rt2, false);
+        }
+        Eff::MovConst { dst, .. }
+        | Eff::MovK { dst, .. }
+        | Eff::Adr { dst, .. }
+        | Eff::Ubfm { dst, .. }
+        | Eff::Csel { dst, .. }
+        | Eff::Cset { dst, .. }
+        | Eff::LoadGp { dst, .. }
+        | Eff::Umov { dst, .. } => mark(dst, false),
+        Eff::MovReg { dst, dst_sp, .. } => mark(dst, dst_sp),
+        Eff::AddSubImm {
+            dst, sets_flags, ..
+        }
+        | Eff::AddSubExt {
+            dst, sets_flags, ..
+        } => mark(dst, !sets_flags),
+        Eff::AddSubReg { dst, .. } => mark(dst, false),
+        Eff::LogicImm {
+            dst, sets_flags, ..
+        } => mark(dst, !sets_flags),
+        Eff::LogicReg { dst, .. } => mark(dst, false),
+        Eff::StoreExcl { status } => mark(status, false),
+    }
+    if let Some(mem) = d.mem {
+        if let MemAddr::BaseDisp {
+            base,
+            writeback: Writeback::Pre | Writeback::Post,
+            ..
+        } = mem.addr
+        {
+            mark(base, true);
+        }
+    }
+    if matches!(d.kind, Kind::DirectCall { .. } | Kind::IndirectCall { .. }) {
+        mask |= bit(reg::LR);
+    }
+    mask
+}
+
 /// Transfer one basic block, returning `(succ_block_idx, out_state)` for each outgoing CFG edge.
 /// When `findings` is `Some`, checks every memory access, call, I5 frame bound, and exit.
 fn transfer_block(
     cfg: &Cfg,
     bi: usize,
+    state: State,
+    findings: Option<&mut Vec<Finding>>,
+    ctx: Ctx,
+    writes: Option<&mut Vec<(usize, FrameWrite)>>,
+) -> Vec<(usize, State)> {
+    transfer_slice(cfg, bi, &cfg.blocks[bi], state, findings, ctx, writes, true).1
+}
+
+/// Transfer a slice of decoded instructions within block `bi`. When `emit_fallthrough` is false
+/// (prefix query for `mutants`), returns the fall-through `State` directly without emitting an
+/// outgoing CFG edge.
+#[allow(clippy::too_many_arguments)]
+fn transfer_slice(
+    cfg: &Cfg,
+    bi: usize,
+    insns: &[(usize, Decoded)],
     mut state: State,
     mut findings: Option<&mut Vec<Finding>>,
     ctx: Ctx,
     mut writes: Option<&mut Vec<(usize, FrameWrite)>>,
-) -> Vec<(usize, State)> {
-    let insns = &cfg.blocks[bi];
+    emit_fallthrough: bool,
+) -> (Option<State>, Vec<(usize, State)>) {
     let mut sym = [Sym { id: 0, off: 0 }; 32];
     for (r, s) in sym.iter_mut().enumerate() {
         *s = Sym {
@@ -3745,12 +3820,12 @@ fn transfer_block(
         // 5. Terminators & outgoing edges.
         match d.kind {
             Kind::Fall | Kind::DirectCall { .. } | Kind::IndirectCall { .. } => {}
-            Kind::Trap => return Vec::new(),
+            Kind::Trap => return (None, Vec::new()),
             Kind::Ret => {
                 if let Some(f) = findings.as_deref_mut() {
                     check_exit(&state, pos, 0, ctx.frame, f);
                 }
-                return Vec::new();
+                return (None, Vec::new());
             }
             Kind::DirectJmp { target } => {
                 if let Some(r) = ctx.call_reloc(pos) {
@@ -3775,12 +3850,12 @@ fn transfer_block(
                             }
                         }
                     }
-                    return Vec::new();
+                    return (None, Vec::new());
                 }
                 if let Some(ti) = usize::try_from(target).ok().and_then(|t| cfg.index_of(t)) {
                     out_edges.push((ti, state));
                 }
-                return out_edges;
+                return (None, out_edges);
             }
             Kind::IndirectJmp { rn } => {
                 if let Fact::TableTarget { .. } = state.regs[rn as usize] {
@@ -3796,7 +3871,7 @@ fn transfer_block(
                             why: "jump-table br without recovered targets".into(),
                         });
                     }
-                    return out_edges;
+                    return (None, out_edges);
                 }
                 // Otherwise must be an identified indirect tail call (`FnAddr` / `FnPtr`)!
                 if let Some(f) = findings.as_deref_mut() {
@@ -3828,7 +3903,7 @@ fn transfer_block(
                         }),
                     }
                 }
-                return Vec::new();
+                return (None, Vec::new());
             }
             Kind::CondBr { target, cond } => {
                 let mut taken_st = state.clone();
@@ -3849,16 +3924,19 @@ fn transfer_block(
                 if let Some(fi) = cfg.index_of(pos + 4) {
                     out_edges.push((fi, fall_st));
                 }
-                return out_edges;
+                return (None, out_edges);
             }
         }
     }
 
+    if !emit_fallthrough {
+        return (Some(state), out_edges);
+    }
     // Fall-through to next block leader.
     if let Some(&ti) = cfg.succs[bi].first() {
         out_edges.push((ti, state));
     }
-    out_edges
+    (None, out_edges)
 }
 
 /// Apply `x + disp` to a `Fact`.
@@ -6080,4 +6158,6 @@ mod tests {
             );
         }
     }
+
+    mod oracle;
 }

@@ -632,14 +632,17 @@ pub(crate) fn define_checked(
 
 // --- test-only capture of real compiled code ---
 //
-// The subsystem exists for the x86-64 decoder cross-check (`x86::tests`) and the mutation test
-// (`x86::mutants`, #2799), and its one caller in `lib.rs` is gated to match, so it is
-// `all(any(test, feature = "validator-mutants"), target_arch = "x86_64")` — on another target (the
-// aarch64 clippy lane) it would be dead code under `-D warnings`.
+// The subsystem exists for the decoder cross-checks (`x86::tests`, `aarch64::tests`) and the
+// accept-direction mutation tests (`x86::mutants`, `aarch64::mutants`, #2799 / #3459), and its
+// callers in `lib.rs` / `kernel_engine.rs` are gated to match so non-JIT targets never see dead
+// code under `-D warnings`.
 
 /// One captured function: its machine code, relocations, its module's [`Guest`] facts (the type
 /// contracts owned), and its own contract (what a caller expects its `ret` to pop).
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) struct CapturedFn {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
@@ -651,9 +654,14 @@ pub(crate) struct CapturedFn {
     pub own: Vec<u32>,
     pub type_hashes: Vec<u64>,
     pub contract: Option<Contract>,
+    /// Optional owned Stage-4 PIC GOT layout (`total_bytes`, `call_start`, `call_sigs`).
+    pub got: Option<(u64, u64, Vec<u32>)>,
 }
 
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl CapturedFn {
     /// The module facts it was compiled against.
     pub fn guest(&self) -> Guest<'_> {
@@ -664,22 +672,32 @@ impl CapturedFn {
             types: &self.types,
             own: &self.own,
             type_hashes: &self.type_hashes,
-            got: None,
+            got: self.got.as_ref().map(|(total, start, sigs)| GotLayout {
+                total_bytes: *total,
+                call_start: *start,
+                call_sigs: sigs,
+            }),
         }
     }
 }
 
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 thread_local! {
     /// When armed, each function the compile defines appends its capture here, so a test can decode
-    /// real Cranelift output and compare our decoder to iced-x86 / run the policy.
+    /// real Cranelift output and compare our decoder / run the mutation policy.
     static CAPTURE: std::cell::RefCell<Option<Vec<CapturedFn>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Record one defined function, if a test armed the capture. `f` builds the record only then, so
 /// a compile nothing captures copies nothing.
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn capture_code(f: impl FnOnce() -> CapturedFn) {
     CAPTURE.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
@@ -689,13 +707,19 @@ pub(crate) fn capture_code(f: impl FnOnce() -> CapturedFn) {
 }
 
 /// Arm capture, clearing anything held.
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn arm_capture() {
     CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
 }
 
 /// Take the captured functions.
-#[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(test, feature = "validator-mutants"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
@@ -705,6 +729,20 @@ pub(crate) fn take_capture() -> Vec<CapturedFn> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) mod common {
     use super::{Abi, Contract, Guest};
+
+    /// What the accept-direction mutation test made of one module's functions
+    /// ([`crate::validator_mutants`], shared by `x86::mutants` and `aarch64::mutants`).
+    #[cfg(any(test, feature = "validator-mutants"))]
+    #[derive(Debug, Default)]
+    pub struct MutantsReport {
+        /// How many mutants each operator made.
+        pub made: std::collections::BTreeMap<&'static str, usize>,
+        /// Each mutant the validator accepted: a soundness bug, unless the operator's precondition
+        /// is wrong.
+        pub survivors: Vec<String>,
+        /// Each finding the validator raised on unmutated code. Such a function gets no mutants.
+        pub unclean: Vec<String>,
+    }
 
     /// A machine-code policy disagreement: `why`, at byte offset `at` in the function.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4396,7 +4434,12 @@ pub(crate) mod x86 {
                         }
                     }
                 }
-                Eff::StoreReg { .. } | Eff::WrReg | Eff::WrRm | Eff::Wr(_) | Eff::NoGp => {}
+                Eff::StoreReg { .. }
+                | Eff::WrReg
+                | Eff::WrRm
+                | Eff::Wr(_)
+                | Eff::NoGp
+                | Eff::Nop => {}
             }
             if matches!(d.kind, Kind::DirectCall | Kind::IndirectCall) {
                 // A call runs its callee's contract: the registers it clobbers become unknown (below),
@@ -5385,6 +5428,7 @@ pub(crate) mod x86 {
                     | Eff::TestReg { .. }
                     | Eff::Cmov { .. }
                     | Eff::Lea { .. }
+                    | Eff::Nop
                     | Eff::Push { .. }
             )
             && !matches!(d.kind, Kind::IndirectCall | Kind::IndirectJmp)
@@ -5463,7 +5507,9 @@ pub(crate) mod x86 {
     /// the tests.
     fn writes_of(d: &Decoded) -> u16 {
         let eff = match d.eff {
-            Eff::NoGp | Eff::Cmp { .. } | Eff::TestReg { .. } | Eff::StoreReg { .. } => 0,
+            Eff::NoGp | Eff::Nop | Eff::Cmp { .. } | Eff::TestReg { .. } | Eff::StoreReg { .. } => {
+                0
+            }
             Eff::MovImm { dst, .. }
             | Eff::MovReg { dst, .. }
             | Eff::Mov32 { dst, .. }
@@ -5589,8 +5635,9 @@ pub(crate) mod x86 {
             flag("stack access through an rsp that is not a stack pointer".into());
         }
         let Some(mem) = d.operands.mem else { return };
-        // `lea` computes an address but does not dereference it.
-        if matches!(d.eff, Eff::Lea { .. }) {
+        // `lea` computes an address and multi-byte `nop` (`0F 1F /0`, #2831) discards it; neither
+        // dereferences memory.
+        if matches!(d.eff, Eff::Lea { .. } | Eff::Nop) {
             return;
         }
         let width = match d.width {
@@ -5962,6 +6009,9 @@ pub(crate) mod x86 {
         /// Writes no GP register the state tracks: flags-only (`test`, a narrower `cmp`), control
         /// flow, SSE/vector ops (their operands are XMM, not GP), fences, nops.
         NoGp,
+        /// Multi-byte `nop` (`0F 1F /0`, #2831): writes no GP register and does not dereference
+        /// its ModRM operand (like `Lea`, skipped by the memory-access policy).
+        Nop,
         /// A 32- or 64-bit `mov dst, imm` — `dst := Const(imm)`, `imm` the value the full register
         /// ends up holding (a 32-bit write zero-extends).
         MovImm { dst: u8, imm: i64 },
@@ -6301,6 +6351,8 @@ pub(crate) mod x86 {
     enum EffIntent {
         /// Writes no GP register (flags-only, control flow, SSE/vector, fences, nops).
         NoGp,
+        /// Multi-byte `nop` (`0F 1F /0`, #2831): no GP write and no memory access.
+        Nop,
         /// Writes `operands.reg` with an unmodeled value (`op reg, r/m`), including byte forms.
         WrReg,
         /// Non-byte `op reg, r/m`: 32-bit form (`osz == 4`) zero-extends to `< 2^32`.
@@ -6392,6 +6444,7 @@ pub(crate) mod x86 {
         let modeled = matches!(osz, 4 | 8); // the widths a `cmp`/`cmov` is modeled at
         match intent {
             I::NoGp => Eff::NoGp,
+            I::Nop => Eff::Nop,
             I::WrReg => Eff::WrReg,
             I::WrRegZext => match (reg, osz) {
                 (Some(dst), 4) => Eff::Wr32(bit(dst)),
@@ -7117,6 +7170,11 @@ pub(crate) mod x86 {
             0x34 => return Some(one(c, start, Forbidden("sysenter"), Eff::NoGp)),
             0x35 => return Some(one(c, start, Forbidden("sysexit"), Eff::NoGp)),
             0x0B => return Some(one(c, start, Ud2, Eff::NoGp)), // trap Cranelift emits for `unreachable`
+            // Multi-byte NOP (`0F 1F /0`, Intel/AMD `NOP r/m`): never dereferences its ModRM
+            // operand, writes no GP register, and preserves flags (#2831).
+            0x1F if (c.peek()? >> 3) & 0x07 == 0 => {
+                return finish_modrm(c, start, p, 0, Normal, E::Nop).map(|d| d.keep_flags());
+            }
             0x20..=0x23 => return finish_modrm(c, start, p, 0, Forbidden("mov cr/dr"), E::NoGp),
             0x80..=0x8F => {
                 let rel = c.rel(4)?; // jcc rel32
@@ -7317,8 +7375,8 @@ pub(crate) mod x86 {
         match map {
             // 0F map (SSE/SSE2/AVX), by mandatory prefix: none, 66, F3, F2.
             Map::Of => match pp {
-                0 => matches!(op, 0x10 | 0x11 | 0x14 | 0x15 | 0x16 | 0x1F | 0x28 | 0x29 | 0x2E | 0x50..=0x5F | 0xC2 | 0xC6),
-                1 => matches!(op, 0x10 | 0x11 | 0x14 | 0x1F | 0x28 | 0x29 | 0x2E | 0x50 | 0x51 | 0x54..=0x5A | 0x5C..=0x5F | 0x60..=0x76 | 0x7E | 0x7F | 0xC2 | 0xC4 | 0xC5 | 0xC6 | 0xD1..=0xD5 | 0xD7..=0xDF | 0xE0..=0xE6 | 0xE8..=0xEF | 0xF1..=0xF5 | 0xF8..=0xFE),
+                0 => matches!(op, 0x10 | 0x11 | 0x14 | 0x15 | 0x16 | 0x28 | 0x29 | 0x2E | 0x50..=0x5F | 0xC2 | 0xC6),
+                1 => matches!(op, 0x10 | 0x11 | 0x14 | 0x28 | 0x29 | 0x2E | 0x50 | 0x51 | 0x54..=0x5A | 0x5C..=0x5F | 0x60..=0x76 | 0x7E | 0x7F | 0xC2 | 0xC4 | 0xC5 | 0xC6 | 0xD1..=0xD5 | 0xD7..=0xDF | 0xE0..=0xE6 | 0xE8..=0xEF | 0xF1..=0xF5 | 0xF8..=0xFE),
                 2 => matches!(op, 0x10 | 0x11 | 0x2A | 0x2C | 0x2D | 0x51 | 0x52 | 0x53 | 0x58..=0x5F | 0x6F | 0x70 | 0x7F | 0xC2 | 0xE6),
                 3 => matches!(op, 0x10 | 0x11 | 0x12 | 0x2A | 0x2C | 0x2D | 0x51 | 0x58 | 0x59 | 0x5A | 0x5C..=0x5F | 0x70 | 0xC2),
                 _ => false,
@@ -12727,6 +12785,40 @@ pub(crate) mod x86 {
             assert!(
                 pfindings.is_empty(),
                 "real Cranelift Win64 PreserveAll trampoline rejected: {pfindings:?}"
+            );
+        }
+
+        /// #2831 — multi-byte NOP (`0F 1F /0`, e.g. `nopw [rax + rax*1]`) never dereferences its
+        /// ModRM operand, so unknown registers in the addressing mode must not be flagged as a
+        /// memory write, while non-`/0` `0F 1F` encodings stay rejected by default-deny.
+        #[test]
+        fn multibyte_nop_does_not_access_memory() {
+            // `66 0F 1F 44 00 00` = `nopw [rax + rax*1 + 0]`, followed by `ret` (`C3`).
+            // `rax` is `Fact::Unknown` at Guest entry, so treating this as a memory access flags it.
+            let code = [0x66u8, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3];
+            let d = decode(&code, 0);
+            assert_eq!(d.len, 6);
+            assert_eq!(d.eff, Eff::Nop);
+            assert!(d.keeps_flags);
+            let guest = Guest {
+                abi: Abi::Legacy,
+                window: None,
+                table: 0,
+                types: &[],
+                own: &[],
+                type_hashes: &[],
+                got: None,
+            };
+            let findings = check(&code, &[], Entry::Guest(&guest), Frame::UNKNOWN);
+            assert!(
+                findings.is_empty(),
+                "multi-byte NOP must not reach access policy: {findings:?}"
+            );
+            // Non-`/0` (`0F 1F /1` = ModRM 0x08) is not a Cranelift NOP and stays rejected.
+            let bad = decode(&[0x0F, 0x1F, 0x08, 0xC3], 0);
+            assert!(
+                matches!(bad.kind, Kind::Forbidden(_)),
+                "non-/0 0F 1F must be rejected, got {bad:?}"
             );
         }
     }

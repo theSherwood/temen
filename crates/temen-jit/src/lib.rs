@@ -30,9 +30,13 @@ pub use mem::walk_trap_frame_chain;
 pub use mem::{try_load_in, Window};
 #[cfg(windows)]
 pub use mem::{win_commit_rw, win_protect};
-#[cfg(all(feature = "validator-mutants", target_arch = "x86_64", not(loom)))]
+#[cfg(all(
+    feature = "validator-mutants",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(loom)
+))]
 #[doc(hidden)]
-pub use validate::x86::mutants::Report as ValidatorMutants;
+pub use validate::common::MutantsReport as ValidatorMutants;
 
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::types::{
@@ -795,14 +799,21 @@ pub(crate) mod stack_check {
 /// #2799 — the machine-code validator's accept-direction mutation test: compile `m` through
 /// [`kernel_engine::compile_kernel_module`] with capture armed, rewrite each accepted function
 /// where a rewrite must make the validator reject it, and report the outcome.
-#[cfg(all(feature = "validator-mutants", target_arch = "x86_64", not(loom)))]
+#[cfg(all(
+    feature = "validator-mutants",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(loom)
+))]
 #[doc(hidden)]
 pub fn validator_mutants(m: &IrModule) -> Result<ValidatorMutants, JitError> {
     validate::arm_capture();
     let compiled = compile(m, 0);
     let caps = validate::take_capture();
     compiled?;
-    Ok(validate::x86::mutants::run(&caps))
+    #[cfg(target_arch = "x86_64")]
+    return Ok(validate::x86::mutants::run(&caps));
+    #[cfg(target_arch = "aarch64")]
+    return Ok(validate::aarch64::mutants::run(&caps));
 }
 
 // ======================= Lean leaf compute wrapper over kernel_engine ==========================
