@@ -8,6 +8,7 @@
 //! there exactly as a JIT'd nim phase child's `fs` call will. Window confinement (§2) is unchanged:
 //! the grant is a `call.cap`, not a window access.
 
+use crate::support;
 use std::sync::{Arc, Mutex};
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem};
 use temen_mem::Region;
@@ -191,6 +192,7 @@ fn jit_run(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, WIN_SIZE);
     let f0 = instance.get_func(&store, "f0").expect("f0");
     let mut results = [Val::I64(0)];
     f0.call(

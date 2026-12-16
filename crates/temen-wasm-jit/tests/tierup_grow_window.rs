@@ -19,6 +19,7 @@
 //! upper address range), then write the event's `mapped` snapshot to the emitted global before
 //! every `f{func}` call.
 
+use crate::support;
 use std::sync::Arc;
 use temen_kernel::{ContextExit, Trap};
 use temen_mem::Region;
@@ -165,6 +166,7 @@ fn run_emitted(
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, win_size as u64);
     if let Some(mapped) = sync {
         // The #717 host-sync contract: the event's committed-extent snapshot lands in the emitted
         // `"mapped"` global before the call.

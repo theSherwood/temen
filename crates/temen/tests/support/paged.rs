@@ -25,7 +25,7 @@ use temen::runtime::{
     driver::{CoopPump, PumpStep},
     host_page_size,
     powerbox::{GrantKind, InitialGrant},
-    tierup::{build_pagestate_table, LeafOffer, ProgramEmit, TierUpConfig},
+    tierup::{build_pte_table_from_info, LeafOffer, ProgramEmit, TierUpConfig},
     Region, RunConfig,
 };
 use temen_wasm_jit::{
@@ -291,7 +291,8 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                         run_leaf(&mut run, &m, &wasm, &argv, base, win_size)
                     }
                     _ => {
-                        let (table, cover) = build_pagestate_table(&info, backed);
+                        let (ptes, cover) = build_pte_table_from_info(&info, backed, WIN_BASE);
+                        let table: Vec<u8> = ptes.iter().flat_map(|p| p.to_le_bytes()).collect();
                         run_emitted(&wasm, func, &argv, base, win_size, &table, cover)
                     }
                 };
@@ -337,7 +338,7 @@ struct LeafCx {
     bounces: u32,
 }
 
-/// The #750 refresh: rebuild the page-state table from the run's live map at `table_base` and
+/// The SoftMMU refresh: rebuild the `u32` PTE table from the run's live map at `table_base` and
 /// re-point both driver globals. Run before entry and after every bounce (a remap).
 fn refresh_leaf(mut ctx: impl AsContextMut<Data = LeafCx>, memory: Memory, table_base: usize) {
     let cx = ctx.as_context_mut();
@@ -346,7 +347,8 @@ fn refresh_leaf(mut ctx: impl AsContextMut<Data = LeafCx>, memory: Memory, table
     let info = run.mem_map_info().expect("window");
     let backed = run.active_region().expect("a flat window").len();
     let (pg, mg) = (cx.data().pagestate.unwrap(), cx.data().mapped.unwrap());
-    let (table, cover) = build_pagestate_table(&info, backed);
+    let (ptes, cover) = build_pte_table_from_info(&info, backed, WIN_BASE);
+    let table: Vec<u8> = ptes.iter().flat_map(|p| p.to_le_bytes()).collect();
     memory.write(&mut ctx, table_base, &table).unwrap();
     pg.set(&mut ctx, Val::I32(table_base as i32)).unwrap();
     mg.set(&mut ctx, Val::I64(cover as i64)).unwrap();

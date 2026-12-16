@@ -344,6 +344,41 @@ pub type PageMapInfo = (u64, u64, u64, Vec<(u64, u8)>);
 /// Entry signature `(params, results)` for a compiled §22 guest-JIT unit.
 pub type UnitSig = (Box<[temen_ir::ValType]>, Box<[temen_ir::ValType]>);
 
+/// True if `mem` is backed by a separate `Region::Foreign` `WebAssembly.Memory` AND `m` maps or
+/// already aliases a `SharedRegion` (`cap_id::SHARED_REGION` op `0`/`1`/`9` or `vm_region_map*`
+/// import). Because a `SharedRegion` lives in the engine's `SharedArrayBuffer`, its frames cannot
+/// be addressed from inside a separate foreign `WebAssembly.Memory`'s SoftMMU PTE table — an
+/// emitted frame that bounces to `SharedRegion.map` and then accesses the mapped VA would fault.
+/// In-process `Region::Sparse` (`FramePool`) domains share the engine's linear memory and translate
+/// `SharedRegion` pages directly in SoftMMU PTEs (`false`).
+pub(crate) fn foreign_blocks_shared_region_emit(mem: Option<&BytecodeMem>, m: &Module) -> bool {
+    let Some(mem) = mem else {
+        return false;
+    };
+    if !mem.region().is_foreign() {
+        return false;
+    }
+    if mem.has_untranslatable_alias() {
+        return true;
+    }
+    m.imports.iter().any(|im| {
+        matches!(
+            im.name.as_str(),
+            "vm_region_map" | "vm_region_unmap" | "vm_region_map_any"
+        )
+    }) || m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::CapCall(c)
+                        if c.type_id == cap_id::SHARED_REGION && matches!(c.op, 0 | 1 | 9)
+                )
+            })
+        })
+    })
+}
+
 /// Offer `m` (program index `module`) to `emit` for whole-process leaf execution from `entry`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn offer_leaf(
@@ -357,7 +392,7 @@ pub(crate) fn offer_leaf(
     digest: [u8; 32],
     entry: u32,
 ) -> Option<LeafStart> {
-    if durable || mem.is_some_and(|w| !w.one_span()) {
+    if durable || mem.is_some_and(|w| !w.one_span()) || foreign_blocks_shared_region_emit(mem, m) {
         return None;
     }
     let census = ImageCensus::of(m);
@@ -375,7 +410,9 @@ pub(crate) fn offer_leaf(
         paged,
         parks,
     };
-    emit(&offer).then_some(LeafStart { paged, parks })
+    // #3446: every emitted wasm module uses the unified SoftMMU PTE table, so accepted leaves
+    // always expose live SoftMMU PTEs (`paged: true`) while `offer.paged` preserves the census.
+    emit(&offer).then_some(LeafStart { paged: true, parks })
 }
 
 /// Compute the `"mapped"` global value for an emitted tier-up call over `mem` (`None` declines).
@@ -383,13 +420,14 @@ pub(crate) fn tierup_extent(mem: Option<&BytecodeMem>, page_checked: bool) -> Op
     match mem {
         None => Some(0),
         Some(m) if !m.one_span() => None,
-        Some(m) if page_checked => (!m.has_aliased()).then(|| m.reserved_size()),
+        Some(m) if page_checked => (!m.has_untranslatable_alias()).then(|| m.reserved_size()),
         Some(m) => m.scalar_extent(),
     }
 }
 
-/// Build the compact per-page state byte table (`0 = unmapped/backed, 1 = Rw, 2 = Ro`) and its
-/// covered byte span for browser paged wasm-JIT tier-up (`#1009`).
+/// Build the legacy compact per-page state byte table (`0 = unmapped/backed, 1 = Rw, 2 = Ro`) and
+/// its covered byte span. Kept for existing unit tests; SoftMMU callers use
+/// [`BytecodeMem::build_pte_table`] or [`build_pte_table_from_info`].
 pub fn build_pagestate_table(info: &PageMapInfo, backed: u64) -> (Vec<u8>, u64) {
     let (page, mapped, _reserved, entries) = info;
     if *page == 0 {
@@ -421,4 +459,61 @@ pub fn build_pagestate_table(info: &PageMapInfo, backed: u64) -> (Vec<u8>, u64) 
     }
     let coverage = t.len() as u64 * page;
     (t, coverage)
+}
+
+/// Build a little-endian `u32` SoftMMU PTE table (`0 = PROT_NONE`, `phys_base | 1 = PROT_RO`,
+/// `phys_base | 3 = PROT_RW`) over an identity-mapped flat backing starting at linear address
+/// `win_base` (`#3446`). Returns `(pte_bytes, va_limit_bytes)`.
+pub fn build_pte_table_from_info(info: &PageMapInfo, backed: u64, win_base: u32) -> (Vec<u8>, u64) {
+    let (page, mapped, _reserved, entries) = info;
+    if *page == 0 {
+        return (Vec::new(), 0);
+    }
+    let top = entries
+        .iter()
+        .map(|(off, _)| off / page + 1)
+        .max()
+        .unwrap_or(0)
+        .max(mapped / page)
+        .min(backed / page);
+    let page_u32 = *page as u32;
+    let mask = page_u32.saturating_sub(1);
+    let mut ptes = vec![0u32; top as usize];
+    for (i, slot) in ptes.iter_mut().enumerate() {
+        if (i as u64) * page < *mapped {
+            if let Some(phys) = win_base.checked_add((i as u32).saturating_mul(page_u32)) {
+                if (phys & mask) == 0 {
+                    *slot = phys | crate::mem::SOFTMMU_PTE_RW;
+                }
+            }
+        }
+    }
+    for (off, kind) in entries {
+        let idx = (off / page) as usize;
+        let Some(slot) = ptes.get_mut(idx) else {
+            continue;
+        };
+        let flags = match kind {
+            0 => crate::mem::SOFTMMU_PTE_READ,
+            1 => crate::mem::SOFTMMU_PTE_RW,
+            _ => 0,
+        };
+        if flags == 0 {
+            *slot = 0;
+        } else if let Some(phys) = win_base.checked_add(*off as u32) {
+            if (phys & mask) == 0 {
+                *slot = phys | flags;
+            } else {
+                *slot = 0;
+            }
+        } else {
+            *slot = 0;
+        }
+    }
+    let mut bytes = Vec::with_capacity(ptes.len() * 4);
+    for pte in &ptes {
+        bytes.extend_from_slice(&pte.to_le_bytes());
+    }
+    let coverage = ptes.len() as u64 * page;
+    (bytes, coverage)
 }

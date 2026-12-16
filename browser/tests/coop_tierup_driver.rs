@@ -279,9 +279,25 @@ struct Mirror {
     pagestate: Option<wasmi::Global>,
 }
 
+/// Relocate a host-synthesized SoftMMU `u32` PTE table (base `0`) by adding `win_base` to every
+/// non-zero PTE so it addresses the mirrored window at `win_base` inside `wasmi`'s linear memory.
+fn relocate_ptes_for_wasmi(raw: &[u8], win_base: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for chunk in raw.chunks_exact(4) {
+        let pte = u32::from_le_bytes(chunk.try_into().unwrap());
+        let relocated = if pte == 0 {
+            0
+        } else {
+            pte.wrapping_add(win_base)
+        };
+        out.extend_from_slice(&relocated.to_le_bytes());
+    }
+    out
+}
+
 /// Mirror the pending window's first `mapped` bytes in at [`WIN_BASE`] — no emitted access reaches
 /// past them, and a detached child's span is its whole native reservation — and sync `"mapped"` to
-/// them, and on a paged event the page-state table just after them to `"pagestate"`.
+/// them, and on a paged event the SoftMMU PTE table just after them to `"pagestate"`.
 fn mirror_in(mut store: impl AsContextMut<Data = Mirror>, mapped: i64) {
     let mem = store.as_context().data().mem.expect("memory set");
     let len = temen_coop_tierup_win_len().min(mapped as usize);
@@ -289,16 +305,17 @@ fn mirror_in(mut store: impl AsContextMut<Data = Mirror>, mapped: i64) {
     let live = unsafe { std::slice::from_raw_parts(temen_coop_tierup_win_ptr(), len) };
     let paged = temen_coop_paged() != 0;
     let plen = if paged { temen_coop_pagestate_len() } else { 0 };
-    ensure_mirror(&mut store, mem, WIN_BASE as usize + len + plen);
+    let base = (WIN_BASE as usize + len).next_multiple_of(4);
+    ensure_mirror(&mut store, mem, base + plen);
     mem.write(&mut store, WIN_BASE as usize, live).unwrap();
     store.as_context_mut().data_mut().len = len;
     let global = store.as_context().data().mapped.expect("mapped set");
     global.set(&mut store, Val::I64(mapped)).unwrap();
     if paged {
-        // SAFETY: the pending event's page-state table is stable until the deliver call.
-        let table = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
-        let base = WIN_BASE as usize + len;
-        mem.write(&mut store, base, table).unwrap();
+        // SAFETY: the pending event's SoftMMU PTE table is stable until the deliver call.
+        let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
+        let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
+        mem.write(&mut store, base, &table).unwrap();
         let global = store.as_context().data().pagestate;
         let global = global.expect("paged emitted module exports the page-state base global");
         global.set(&mut store, Val::I32(base as i32)).unwrap();
@@ -470,7 +487,10 @@ fn run_emitted_coop(
     let engine = Engine::default();
     let module = WModule::new(&engine, wasm).expect("emitted wasm must validate");
     let mut store: Store<i32> = Store::new(&engine, 0);
-    let pages = ((WIN_BASE as usize + win_len) as u32).div_ceil(1 << 16) + 1;
+    let paged = temen_coop_paged() != 0;
+    let plen = if paged { temen_coop_pagestate_len() } else { 0 };
+    let table_base = (WIN_BASE as usize + win_len).next_multiple_of(4);
+    let pages = ((table_base + plen) as u32).div_ceil(1 << 16) + 1;
     let memory = Memory::new(&mut store, MemoryType::new(pages, None)).unwrap();
     memory
         .write(&mut store, ENV_PTR as usize, &i64::MAX.to_le_bytes())
@@ -478,6 +498,12 @@ fn run_emitted_coop(
     // SAFETY: the paused task is parked inside the event; this thread is the only accessor (FFI_LOCK).
     let live = unsafe { std::slice::from_raw_parts(win_ptr, win_len) };
     memory.write(&mut store, WIN_BASE as usize, live).unwrap();
+    if paged {
+        // SAFETY: pending-event SoftMMU PTE table, stable until the deliver.
+        let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
+        let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
+        memory.write(&mut store, table_base, &table).unwrap();
+    }
     let mut linker: Linker<i32> = Linker::new(&engine);
     linker.define("env", "memory", memory).unwrap();
     let table = wasmi::Table::new(
@@ -513,6 +539,11 @@ fn run_emitted_coop(
         .expect("emitted module exports the live-mapped global")
         .set(&mut store, Val::I64(mapped))
         .unwrap();
+    if paged {
+        if let Some(g) = instance.get_global(&store, "pagestate") {
+            g.set(&mut store, Val::I32(table_base as i32)).unwrap();
+        }
+    }
     let f = instance
         .get_func(&store, entry)
         .unwrap_or_else(|| panic!("{entry} not exported"));
@@ -1121,10 +1152,10 @@ fn call_interp_host(
             g.set(&mut c, Val::I64(cover)).unwrap();
         }
         let plen = temen_coop_pagestate_len();
-        // SAFETY: pending-event page-state table, stable until the deliver.
-        let table =
-            unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) }.to_vec();
-        let table_base = WIN_BASE as usize + win_len;
+        // SAFETY: pending-event SoftMMU PTE table, stable until the deliver.
+        let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
+        let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
+        let table_base = (WIN_BASE as usize + win_len).next_multiple_of(4);
         ensure_mirror(&mut c, mem, table_base + plen);
         mem.write(&mut c, table_base, &table).unwrap();
         for g in c.data().pagestate_globals.clone() {
@@ -1366,12 +1397,13 @@ impl CoopB2Driver {
         // (the browser shares memory, zero-copy; here the emitted module has its own).
         if temen_coop_paged() != 0 {
             let plen = temen_coop_pagestate_len();
-            // SAFETY: pending-event page-state table, stable until the deliver.
-            let table = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
-            let table_base = WIN_BASE as usize + win_len;
+            // SAFETY: pending-event SoftMMU PTE table, stable until the deliver.
+            let raw = unsafe { std::slice::from_raw_parts(temen_coop_pagestate_ptr(), plen) };
+            let table = relocate_ptes_for_wasmi(raw, WIN_BASE);
+            let table_base = (WIN_BASE as usize + win_len).next_multiple_of(4);
             ensure_mirror(&mut self.store, self.memory, table_base + plen);
             self.memory
-                .write(&mut self.store, table_base, table)
+                .write(&mut self.store, table_base, &table)
                 .unwrap();
             for g in self.store.data().pagestate_globals.clone() {
                 g.set(&mut self.store, Val::I32(table_base as i32)).unwrap();
@@ -1439,7 +1471,6 @@ impl CoopB2Driver {
     /// `call.dyn` dispatches through the shared table), deliver results or the trap.
     fn service_jit_invoke(&mut self) {
         self.sync_table();
-        self.prime(temen_coop_mapped());
         let code = temen_coop_jit_code();
         let key = UnitKey::Code(code);
         let inst = match self.store.data().unit_insts.get(&key).copied() {
@@ -1454,6 +1485,9 @@ impl CoopB2Driver {
                 i
             }
         };
+        // Prime AFTER instantiating `inst` (matching `coop-driver.js`) so the freshly registered
+        // unit's `mapped`/`pagestate`/`fuel`/`win` globals receive this event's values on invoke 1.
+        self.prime(temen_coop_mapped());
         let f0 = inst.get_func(&self.store, "f0").expect("unit exports f0");
         let n = temen_coop_argv_len();
         // SAFETY: pending-event operand stash, stable until the deliver.
@@ -5639,10 +5673,10 @@ fn coop_compile_linked_invoke_matches_the_oracle() {
             0,
         );
         assert_eq!(opened, 0, "open (status {})", temen_status());
-        assert_eq!(
-            temen_coop_paged() != 0,
-            paged,
-            "the rodata segment flips the run paged"
+        assert_ne!(
+            temen_coop_paged(),
+            0,
+            "unified SoftMMU runs every emitted session with a PTE table (#3446)"
         );
         let (d, tierups, invokes) = drive_coop_b2_session_allow_trap_counting(&m);
         eprintln!(

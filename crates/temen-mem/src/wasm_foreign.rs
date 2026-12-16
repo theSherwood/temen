@@ -127,7 +127,7 @@ mod imp {
         let id = unsafe { foreign_mint(desc.as_ptr(), initial_pages, maximum_pages) };
         let id = u32::try_from(id).ok()?;
         let ops = ForeignOps { release, ..ops(id) };
-        Some(Region::foreign(id, initial, ops))
+        Some(Region::foreign_with_base(id, initial, base as u32, ops))
     }
 
     /// Borrow an already-registered foreign memory `id` of length `len` bytes as a

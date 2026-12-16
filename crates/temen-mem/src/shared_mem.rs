@@ -59,6 +59,9 @@ pub fn host_page_size() -> u64 {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        // 4 KiB preserves compatibility with existing wasm32 fixtures and guests (e.g. `data ro`
+        // placed 6 KiB from RW scratch), matches `POWERBOX_NULL_GUARD = 16384` (4 pages), and
+        // carves cleanly as 16 frames per 64 KiB wasm `memory.grow` slab with 12 free PTE bits.
         4096
     }
 }
@@ -464,6 +467,17 @@ mod imp {
         pub fn os_section(&self) -> Option<isize> {
             None
         }
+
+        /// Page-aligned host linear pointer for page offset `off` (aligned to `host_page_size()`).
+        #[inline]
+        pub fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
+            let off_usize = usize::try_from(off).ok()?;
+            if off_usize >= self.cap {
+                return None;
+            }
+            // SAFETY: `off_usize < self.cap`, and `self.ptr` maps `[0, self.cap)`.
+            Some(unsafe { self.ptr.add(off_usize) })
+        }
     }
 
     impl Drop for SharedMem {
@@ -594,6 +608,17 @@ mod imp {
         pub fn os_section(&self) -> Option<isize> {
             Some(self.section as isize)
         }
+
+        /// Page-aligned host linear pointer for page offset `off`.
+        #[inline]
+        pub fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
+            let off_usize = usize::try_from(off).ok()?;
+            if off_usize >= self.len {
+                return None;
+            }
+            // SAFETY: `off_usize < self.len`, and `self.ptr` maps at least `[0, self.len)`.
+            Some(unsafe { self.ptr.add(off_usize) })
+        }
     }
 
     impl Drop for SharedMem {
@@ -623,8 +648,9 @@ mod imp {
     impl SharedMem {
         pub fn try_new(len: usize) -> Result<SharedMem, i32> {
             let len_u64 = len as u64;
+            let page = host_page_size();
             Ok(SharedMem {
-                region: Region::new(len_u64.max(1), 4096),
+                region: Region::new(len_u64.max(page), page),
                 len: len_u64,
                 _guard: None,
             })
@@ -685,6 +711,17 @@ mod imp {
         #[inline]
         pub fn os_section(&self) -> Option<isize> {
             None
+        }
+
+        /// Commit and return the fixed `host_page_size()`-aligned linear-memory pointer for `off`.
+        /// On `wasm32`, this fits directly in a SoftMMU `u32` PTE for zero-copy `SharedRegion`
+        /// aliasing and `repeat=2` mirrored circular queues.
+        #[inline]
+        pub fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
+            if off >= self.len {
+                return None;
+            }
+            self.region.ensure_page_ptr(off)
         }
     }
 }

@@ -7,6 +7,7 @@
 //! callback runs the leaf — by comparing the mixed run (emitted `f0` under `wasmi`, `call_interp`
 //! wired to the real bytecode engine) against the full-interpreter oracle.
 
+use crate::support;
 use std::sync::Arc;
 
 use temen_interp::Value;
@@ -127,6 +128,8 @@ fn mixed(m: &temen_ir::Module, arg: i64) -> Result<i64, ()> {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f0 = instance.get_func(&store, "f0").expect("f0");
     let mut results = [Val::I64(0)];
     match f0.call(

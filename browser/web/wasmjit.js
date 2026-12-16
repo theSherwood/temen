@@ -67,11 +67,26 @@ export async function compileJit(ex, moduleBytes, { memory = null } = {}) {
     // `args` must already be correctly typed for the Temen entry's params: a JS Number for an i32
     // param, a BigInt for an i64 param (wasm rejects a mismatched JS type at the call).
     call(args = [], { fuel = DEFAULT_FUEL, winSize = 1 << 16 } = {}) {
-      // Window + env cell in the cdylib's memory (both addressable by the emitted module).
-      const win = Number(ex.temen_alloc(winSize));
+      // SoftMMU (#3446): 4 KiB pages on wasm32, pages 0..4 = 16 KiB NULL guard (0), pages 4.. = RW.
+      const PAGE = 4096;
+      const NULL_PAGES = 16384 / PAGE;
+      const pages = Math.max(NULL_PAGES, Math.ceil(winSize / PAGE));
+      const allocWin = pages * PAGE + PAGE;
+      const rawWin = Number(ex.temen_alloc(allocWin));
+      const win = (rawWin + (PAGE - 1)) & ~(PAGE - 1);
       ex.temen_wasmjit_init_window(win, winSize); // lay the module's data segments into the window
+      const pteBytes = pages * 4;
+      const ptePtr = Number(ex.temen_alloc(pteBytes));
+      const pteView = new Uint32Array(mem.buffer, ptePtr, pages);
+      for (let p = 0; p < pages; p++) {
+        pteView[p] = p < NULL_PAGES ? 0 : (((win + p * PAGE) | 3) >>> 0);
+      }
       const env = Number(ex.temen_alloc(envBytes));
       new DataView(mem.buffer).setBigInt64(env, BigInt(fuel), true);
+      if (instance.exports.fuel) instance.exports.fuel.value = BigInt(fuel);
+      if (instance.exports.mapped) instance.exports.mapped.value = BigInt(pages * PAGE);
+      if (instance.exports.pagestate) instance.exports.pagestate.value = ptePtr;
+      if (instance.exports.win) instance.exports.win.value = win;
       lastTrap = 0;
       try {
         const value = f0(win, env, ...args);
@@ -86,7 +101,8 @@ export async function compileJit(ex, moduleBytes, { memory = null } = {}) {
         }
         throw e;
       } finally {
-        ex.temen_dealloc(win, winSize);
+        ex.temen_dealloc(rawWin, allocWin);
+        ex.temen_dealloc(ptePtr, pteBytes);
         ex.temen_dealloc(env, envBytes);
       }
     },

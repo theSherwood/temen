@@ -181,6 +181,23 @@ fn run_unit_on_wasm(unit: &Module, wasm: &[u8], argv: &[i64]) -> Result<Vec<i64>
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let win_size = unit.memory.map_or(0, |mc| mc.size());
+    if win_size > 0 {
+        let guard = temen_ir::module_null_guard();
+        let null_guard = if win_size >= guard { guard } else { 0 };
+        let pt = temen_wasm_jit::build_identity_pte_table(
+            WIN_BASE,
+            win_size,
+            temen_wasm_jit::default_softmmu_page_log2(),
+            null_guard,
+            &[],
+        );
+        let pt_base: u32 = 0x4000;
+        memory.write(&mut store, pt_base as usize, &pt).unwrap();
+        if let Some(g) = instance.get_global(&store, "pagestate") {
+            g.set(&mut store, Val::I32(pt_base as i32)).unwrap();
+        }
+    }
     let f = instance.get_func(&store, "f0").expect("f0 exported");
 
     let mut params = vec![Val::I32(WIN_BASE as i32), Val::I32(ENV_PTR as i32)];

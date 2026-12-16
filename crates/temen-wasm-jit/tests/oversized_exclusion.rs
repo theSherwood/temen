@@ -14,6 +14,7 @@
 //! multi-megabyte function, the test drives the real exclusion loop with a small cap via
 //! `compile_module_reactor_capped` and a modest `f1`.
 
+use crate::support;
 use std::sync::Arc;
 
 use temen_interp::Value;
@@ -194,6 +195,7 @@ fn run(m: &temen_ir::Module, wasm: &[u8], arg: i64) -> i64 {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, WIN_SIZE);
     let f0 = instance.get_func(&store, "f0").expect("f0");
     let mut results = [Val::I64(0)];
     f0.call(

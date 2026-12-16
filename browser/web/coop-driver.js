@@ -591,14 +591,20 @@ export function windowTier(ex, memory, windowMemory, x) {
     const [p, n, stamp] = x.pagestate();
     if (n > h.tableBytes) throw new Error('pagestate table does not fit the window header');
     if (stamp === undefined || stamp !== copied) {
-      const src = span(memory, p, n);
-      const dst = span(windowMemory, tableAt, n);
-      if (typeof SharedArrayBuffer !== 'undefined' && dst.buffer instanceof SharedArrayBuffer) {
-        for (let i = 0; i < n; i++) {
-          const v = src[i];
+      if (typeof SharedArrayBuffer !== 'undefined' && windowMemory.buffer instanceof SharedArrayBuffer) {
+        // #3446: SoftMMU PTEs are 32-bit words; copy atomically per u32 word so sibling Workers
+        // reading `windowMemory` never observe a torn PTE.
+        const words = n >>> 2;
+        const src = new Int32Array(memory.buffer, p, words);
+        const dst = new Int32Array(windowMemory.buffer, tableAt, words);
+        const sharedSrc = memory.buffer instanceof SharedArrayBuffer;
+        for (let i = 0; i < words; i++) {
+          const v = sharedSrc ? Atomics.load(src, i) : src[i];
           if (Atomics.load(dst, i) !== v) Atomics.store(dst, i, v);
         }
       } else {
+        const src = span(memory, p, n);
+        const dst = span(windowMemory, tableAt, n);
         dst.set(src);
       }
       copied = stamp;

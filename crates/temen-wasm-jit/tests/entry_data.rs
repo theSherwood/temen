@@ -4,6 +4,7 @@
 //! host lays them into the window before running). Both are exercised by emitting under `wasmi`,
 //! initializing the window from `m.data`, and comparing to the tree-walk oracle.
 
+use crate::support;
 use temen_wasm_jit::{analyze_from, compile_jit, DriveMode, Shape};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -65,6 +66,8 @@ fn jit_run(m: &temen_ir::Module, entry: u32, arg: i64) -> i64 {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f = instance
         .get_func(&store, &format!("f{entry}"))
         .expect("entry export");

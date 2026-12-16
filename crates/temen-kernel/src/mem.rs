@@ -289,6 +289,13 @@ pub trait SharedBacking: Send + Sync {
         None
     }
 
+    /// Page-aligned 32-bit linear-memory physical address for page offset `off` when this backing
+    /// lives in the same 32-bit linear address space (`wasm32` engine memory). Used by SoftMMU
+    /// PTE construction for zero-copy `SharedRegion` aliasing and `repeat=2` circular queues.
+    fn ensure_page_phys_u32(&self, _off: u64) -> Option<u32> {
+        None
+    }
+
     /// Snapshot the full logical contents `[0, len)` into a byte buffer.
     fn snapshot_bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.len() as usize];

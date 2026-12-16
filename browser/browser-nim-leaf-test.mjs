@@ -46,8 +46,8 @@ const check = (host, r, suspends) => {
     }
   };
   ended('leaf', r.leaf, 5, 'leaf');
-  if (r.leaf.leafTierups.length !== 1 || r.leaf.paged) {
-    fail(`${host}: the leaf child tiers up once, unpaged: ${r.leaf.leafTierups}, paged ${r.leaf.paged}`);
+  if (r.leaf.leafTierups.length !== 1 || !r.leaf.paged) {
+    fail(`${host}: the leaf child tiers up once under SoftMMU: ${r.leaf.leafTierups}, paged ${r.leaf.paged}`);
   }
   ended('read-only page', r.ro, 5, 'leaf');
   if (r.ro.leafTierups.length !== 1 || !r.ro.paged) {

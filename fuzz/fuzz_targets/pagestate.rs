@@ -19,7 +19,16 @@ use libfuzzer_sys::fuzz_target;
 
 #[path = "../../crates/temen/tests/support/paged.rs"]
 mod paged;
+#[path = "../../crates/temen/tests/support/softmmu_confine.rs"]
+mod softmmu_confine;
 
 fuzz_target!(|data: &[u8]| {
-    let _ = paged::fuzz_one_pagestate(data);
+    let Some((&first, rest)) = data.split_first() else {
+        return;
+    };
+    if first & 1 == 0 {
+        let _ = paged::fuzz_one_pagestate(rest);
+    } else {
+        softmmu_confine::fuzz_one_softmmu_confine(rest);
+    }
 });

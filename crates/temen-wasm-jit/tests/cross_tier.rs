@@ -8,6 +8,7 @@
 //! With a shared window the round trip yields `x+7`; a throwaway callee window would drop both stores
 //! and yield `0` — so the differential against the full interpreter is exactly the shared-window proof.
 
+use crate::support;
 use std::sync::Arc;
 
 use temen_interp::Value;
@@ -191,6 +192,7 @@ fn reactor_run(m: &temen_ir::Module, arg: i64) -> i64 {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, WIN_SIZE);
     let f0 = instance.get_func(&store, "f0").expect("f0");
     let mut results = [Val::I64(0)];
     f0.call(
