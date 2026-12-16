@@ -4,27 +4,29 @@
 //! published sandbox escapes came from). It decodes the bytes itself and never trusts Cranelift's
 //! view of them.
 //!
-//! **x86-64 (SysV + Win64), fail-closed.** A hand-rolled default-deny decoder (owned in-tree so a
-//! codegen surprise is patched here, not upstream) walks each emitted or replayed function. The
-//! validator rejects anything outside an allowlist, recovers the machine CFG and checks every
-//! relocation, and runs an abstract interpretation over the CFG that gives every call its callee's
-//! contract and re-proves every memory access lands in a known region, within its extent — a window
-//! access through a D63-confined or bounded index stays within the reservation. Only a linear check
-//! of the state proposed for each block is trusted (`x86::check`); the claim it carries, and why it
-//! holds, are in DESIGN §2a.
+//! **x86-64 (SysV + Win64) and aarch64 (AAPCS64 + AppleAarch64), fail-closed.** Hand-rolled
+//! default-deny decoders (owned in-tree so a codegen surprise is patched here, not upstream) walk
+//! each emitted or replayed function. The validator rejects anything outside an allowlist,
+//! recovers the machine CFG and checks every relocation, and runs an abstract interpretation over
+//! the CFG that gives every call its callee's contract and re-proves every memory access lands in
+//! a known region, within its extent — a window access through a D63-confined or bounded index
+//! stays within the reservation. Only a linear check of the state proposed for each block is
+//! trusted (`x86::check`, `aarch64::check`); the claim it carries, and why it holds, are in
+//! DESIGN §2a.
 //!
 //! Every `JITModule::define_function_bytes` call goes through [`define_checked`], which accepts
 //! only a [`CheckedCode`] produced by [`check_compiled`] or [`check_bytes`]. On x86-64 (Linux,
-//! macOS, and Windows, `#2820`), a validation failure rejects the compile (`JitError::Rejected`) or
-//! turns a [`CodeDir`](crate::CodeDir) replay into a cache miss. aarch64 (#2642, no decoder yet)
-//! passes through the same gate unchecked until its decoder lands (#2603 D6). The decoder is
-//! cross-checked against iced-x86 (a dev-dependency, never in the product) on real compiled modules
-//! — see the `x86::tests` below.
+//! macOS, and Windows, `#2820`) and aarch64 (`#2642`), a validation failure rejects the compile
+//! (`JitError::Rejected`) or turns a [`CodeDir`](crate::CodeDir) replay into a cache miss. The
+//! x86-64 decoder is cross-checked against iced-x86 (a dev-dependency, never in the product) on
+//! real compiled modules — see `x86::tests` below; the aarch64 decoder and policy are tested
+//! against real Cranelift `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` codegen in
+//! `aarch64::tests`.
 
 /// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 (SysV and
-/// Win64, #2536 / #2603 D6 / #2820); aarch64 (#2642) stays unchecked until its decoder lands.
+/// Win64, #2536 / #2603 D6 / #2820) and aarch64 (AAPCS64 and AppleAarch64, #2642).
 pub const fn enforced() -> bool {
-    cfg!(target_arch = "x86_64")
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
 }
 
 /// Whether a compile gathers what the validator checks code against, each callee's contract: when
@@ -56,36 +58,69 @@ pub(crate) struct WindowLayout {
     pub pages: u64,
 }
 
+/// Target ISA modeled by a validator pass (`#2642`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const HOST: Arch = Arch::X86_64;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const HOST: Arch = Arch::Aarch64;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) const HOST: Arch = Arch::X86_64;
+}
+
 /// The GP registers (x86-64 numbering, a bit each) a SysV-family call clobbers: Cranelift's
 /// `SYSV_CLOBBERS`, shared by a Tail-CC callee, a host function and a libcall — rax, rcx, rdx, rsi,
 /// rdi and r8–r11. rbx, rbp and r12–r15 are callee-saved (#2603 hole 1).
-pub(crate) const SYSV_CLOBBERS: u16 = 0b0000_1111_1100_0111;
+pub(crate) const SYSV_CLOBBERS: u32 = 0b0000_1111_1100_0111;
 
 /// The GP registers (x86-64 numbering, a bit each) a Win64 (`WindowsFastcall`) call clobbers:
 /// Cranelift's `WINDOWS_CLOBBERS` — rax, rcx, rdx and r8–r11. Unlike SysV, rsi and rdi are
 /// callee-saved alongside rbx, rbp and r12–r15 (#2820).
-pub(crate) const WIN64_CLOBBERS: u16 = 0b0000_1111_0000_0111;
+pub(crate) const WIN64_CLOBBERS: u32 = 0b0000_1111_0000_0111;
 
-/// The argument-passing convention a [`Contract`] describes (#2820).
+/// Bit for `x30` (`lr`), clobbered by every `bl`/`blr` call instruction on aarch64 (#2642).
+#[cfg_attr(not(any(target_arch = "aarch64", test)), allow(dead_code))]
+pub(crate) const AARCH64_LR_BIT: u32 = 1u32 << 30;
+
+/// The GP registers (aarch64 numbering, a bit each) an AAPCS64 / Tail-CC call clobbers:
+/// `x0..=x17` (Cranelift's `DEFAULT_AAPCS_CLOBBERS`) plus `x30` (`lr`, overwritten by `bl`/`blr`).
+/// `x19..=x28` and `x29` (`fp`) are callee-saved (#2642).
+#[cfg_attr(not(any(target_arch = "aarch64", test)), allow(dead_code))]
+pub(crate) const AARCH64_CLOBBERS: u32 = 0x0003_FFFF | AARCH64_LR_BIT;
+
+/// The argument-passing convention a [`Contract`] describes (#2820, #2642).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum CallAbi {
-    /// SysV / Tail / PreserveAll integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
+    /// x86-64 SysV / Tail / PreserveAll integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
     #[default]
     SysV,
-    /// Win64 (`WindowsFastcall`): first four integer arguments in `rcx, rdx, r8, r9`, remaining
-    /// arguments on the stack at `[rsp + 32 + (i - 4) * 8]` above the 32-byte home/shadow space.
+    /// x86-64 Win64 (`WindowsFastcall`): first four integer arguments in `rcx, rdx, r8, r9`,
+    /// remaining arguments on the stack at `[rsp + 32 + (i - 4) * 8]` above the 32-byte shadow
+    /// space.
     Win64,
+    /// aarch64 AAPCS64 / AppleAarch64 / PreserveAll integer argument registers (`x0..=x7`).
+    Aapcs64,
+    /// aarch64 Cranelift `CallConv::Tail` integer argument registers (`x2..=x7`; `x0`/`x1` are
+    /// reserved by Cranelift for sret / indirect call target).
+    Aarch64Tail,
 }
 
 /// What a call does to its caller, as far as the validator models it (#2603): the GP registers the
 /// callee may leave changed, the bytes of stack arguments it pops on return (`None` when that isn't
-/// known, so the caller's `rsp` is unknown after the call), its calling-convention argument layout
-/// ([`CallAbi`]), and what each argument must be (#2534).
+/// known, so the caller's stack pointer is unknown after the call), its calling-convention argument
+/// layout ([`CallAbi`]), and what each argument must be (#2534).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Contract {
-    pub clobbers: u16,
+    pub clobbers: u32,
     pub pops: Option<u32>,
-    /// Argument-passing convention (`SysV` or `Win64`, #2820).
+    /// Argument-passing convention (`SysV`, `Win64`, `Aapcs64`, or `Aarch64Tail`).
     pub abi: CallAbi,
     /// The tag each argument must satisfy (#2534): a host function takes some of its arguments as
     /// the window's own and confines guest pointers with them, so a wrong register or stack slot —
@@ -97,17 +132,22 @@ pub(crate) struct Contract {
     /// `RED_ZONE` margin as the pre-check register spills (`STACK_GUARD.md`). The fuel refill and the
     /// `-g` `trap_capture` backtrace call are the two; every other call must be dominated.
     pub safepoint: bool,
-    /// What the callee leaves in `rax` (#2534).
+    /// What the callee leaves in the primary return register (`rax` / `x0`) (#2534).
     pub ret: Ret,
 }
 
 impl Contract {
-    /// Integer argument registers for this callee's calling convention (x86-64 register numbers).
-    #[cfg(target_arch = "x86_64")]
+    /// Integer argument registers for this callee's calling convention.
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+        allow(dead_code)
+    )]
     pub(crate) const fn arg_regs(&self) -> &'static [u8] {
         match self.abi {
             CallAbi::SysV => &[7, 6, 2, 1, 8, 9],
             CallAbi::Win64 => &[1, 2, 8, 9],
+            CallAbi::Aapcs64 => &[0, 1, 2, 3, 4, 5, 6, 7],
+            CallAbi::Aarch64Tail => &[2, 3, 4, 5, 6, 7],
         }
     }
 }
@@ -148,17 +188,20 @@ pub(crate) enum ArgTag {
     /// functions read and write. Only the x86-64 validator's contracts for them name it.
     #[cfg_attr(not(all(test, target_arch = "x86_64")), allow(dead_code))]
     FuelCell,
-    /// This function's frame pointer, the address of its saved `rbp` just below the return address,
-    /// which the `-g` trap capture walks the frame chain from.
+    /// This function's frame pointer, the address of its saved `rbp`/`fp` frame record, which the
+    /// `-g` trap capture walks the frame chain from.
     FramePointer,
 }
 
 /// What the validator knows of a function's own frame at entry (#2603 PR 3): the bytes of incoming
-/// stack arguments it may read above the return address (its own `Contract::pops`, `None` when the
-/// convention doesn't pin them), and, when it returns more than `MAX_REG_RESULTS` results, the
-/// number of result slots it writes through the caller's `sret` pointer (in r8). A trampoline's is
-/// `Frame::UNKNOWN`: no stack extent (trampolines stay `Entry::Host`; see DESIGN §2a).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+/// stack arguments it may read above the return address / entry SP (its own `Contract::pops`,
+/// `None` when the convention doesn't pin them), and, when it returns more than `MAX_REG_RESULTS`
+/// results, the number of result slots it writes through the caller's `sret` pointer. A
+/// trampoline's is `Frame::UNKNOWN`: no stack extent (trampolines stay `Entry::Host`; see DESIGN §2a).
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub stack_args: Option<u32>,
@@ -166,30 +209,40 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    /// A trampoline's frame, or a test's: no known incoming stack args, no sret. Only the x86-64
-    /// tests use it (production always builds a `Frame` from the signature), so it is dead code
-    /// elsewhere — including the aarch64 test build (#2642).
-    #[cfg_attr(not(all(test, target_arch = "x86_64")), allow(dead_code))]
+    /// A trampoline's frame, or a test's: no known incoming stack args, no sret.
+    #[cfg_attr(
+        not(all(test, any(target_arch = "x86_64", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
     pub(crate) const UNKNOWN: Frame = Frame {
         stack_args: None,
         sret_results: None,
     };
 }
 
-/// The contract of a callee with signature `sig`. `Tail` and `SystemV` clobber the SysV
-/// caller-saved registers, `WindowsFastcall` clobbers the Win64 caller-saved registers (preserving
-/// `rsi`/`rdi`) and passes arguments under [`CallAbi::Win64`], and `PreserveAll` clobbers only the
-/// registers it returns in. A `Tail` callee pops its stack arguments; the others leave them to the
-/// caller. `None` for a convention temen never calls.
-pub(crate) fn contract(sig: &cranelift_codegen::ir::Signature) -> Option<Contract> {
+/// The contract of a callee with signature `sig` on `arch` (#2820, #2642).
+pub(crate) fn contract_for(arch: Arch, sig: &cranelift_codegen::ir::Signature) -> Option<Contract> {
     use cranelift_codegen::isa::CallConv;
-    let (clobbers, pops, abi) = match sig.call_conv {
-        CallConv::Tail => (SYSV_CLOBBERS, tail_stack_args(sig), CallAbi::SysV),
-        CallConv::SystemV => (SYSV_CLOBBERS, Some(0), CallAbi::SysV),
-        CallConv::WindowsFastcall => (WIN64_CLOBBERS, Some(0), CallAbi::Win64),
-        CallConv::PreserveAll if sig.returns.is_empty() => (0, Some(0), CallAbi::SysV),
-        CallConv::PreserveAll => (0b0101, Some(0), CallAbi::SysV), // rax, rdx
-        _ => return None,
+    let (clobbers, pops, abi) = match arch {
+        Arch::X86_64 => match sig.call_conv {
+            CallConv::Tail => (SYSV_CLOBBERS, tail_stack_args(sig), CallAbi::SysV),
+            CallConv::SystemV => (SYSV_CLOBBERS, Some(0), CallAbi::SysV),
+            CallConv::WindowsFastcall => (WIN64_CLOBBERS, Some(0), CallAbi::Win64),
+            CallConv::PreserveAll if sig.returns.is_empty() => (0, Some(0), CallAbi::SysV),
+            CallConv::PreserveAll => (0b0101, Some(0), CallAbi::SysV), // rax, rdx
+            _ => return None,
+        },
+        Arch::Aarch64 => match sig.call_conv {
+            CallConv::Tail => (AARCH64_CLOBBERS, tail_stack_args(sig), CallAbi::Aarch64Tail),
+            CallConv::SystemV | CallConv::AppleAarch64 => {
+                (AARCH64_CLOBBERS, Some(0), CallAbi::Aapcs64)
+            }
+            CallConv::PreserveAll if sig.returns.is_empty() => {
+                (AARCH64_LR_BIT, Some(0), CallAbi::Aapcs64)
+            }
+            CallConv::PreserveAll => (AARCH64_LR_BIT | 0b11, Some(0), CallAbi::Aapcs64), // x0, x1, lr
+            _ => return None,
+        },
     };
     // From the signature alone the callee is unidentified, so no argument is constrained; the host
     // functions get their argument tags attached by name in `kernel_engine.rs`.
@@ -202,6 +255,12 @@ pub(crate) fn contract(sig: &cranelift_codegen::ir::Signature) -> Option<Contrac
         safepoint: false,
         ret: Ret::Unknown,
     })
+}
+
+/// The contract of a callee with signature `sig` on the host architecture.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn contract(sig: &cranelift_codegen::ir::Signature) -> Option<Contract> {
+    contract_for(Arch::HOST, sig)
 }
 
 /// The bytes of stack arguments a `Tail` callee with signature `sig` receives, and so pops: Cranelift
@@ -238,8 +297,10 @@ fn tail_stack_args(sig: &cranelift_codegen::ir::Signature) -> Option<u32> {
 /// `kind`'s) and the contract of the callee it names, `None` for anything the module doesn't allow
 /// code to name. What runs at patched bytes is not what the validator reads, so no fact is ever
 /// taken from them (#2603).
-// Only the x86-64 validator reads a relocation (aarch64 is #2642).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reloc {
     pub at: u32,
@@ -249,9 +310,12 @@ pub(crate) struct Reloc {
 }
 
 impl Reloc {
-    /// How many bytes it patches. A kind this table doesn't size is taken as 8, the widest x86-64
+    /// How many bytes it patches. A kind this table doesn't size is taken as 8, the widest
     /// relocation field: over-covering is sound.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn len(&self) -> usize {
         use cranelift_codegen::binemit::Reloc as R;
         match self.kind {
@@ -260,7 +324,12 @@ impl Reloc {
             | R::X86CallPCRel4
             | R::X86CallPLTRel4
             | R::X86GOTPCRel4
-            | R::X86SecRel => 4,
+            | R::X86SecRel
+            | R::Arm64Call
+            | R::Aarch64AdrPrelPgHi21
+            | R::Aarch64AddAbsLo12Nc
+            | R::Aarch64AdrGotPage21
+            | R::Aarch64Ld64GotLo12Nc => 4,
             _ => 8,
         }
     }
@@ -270,11 +339,27 @@ impl Reloc {
 /// what it names — `callee(id)` for a function the module declares, a libcall's from its signature
 /// under `cc` (one that takes guest pointers has none, [`libcall_contract`]), and `None` for anything
 /// else (data, a linker symbol, an offset in a function).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 pub(crate) fn relocs(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
     cc: cranelift_codegen::isa::CallConv,
+) -> Vec<Reloc> {
+    relocs_for(relocs, callee, cc, Arch::HOST)
+}
+
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
+pub(crate) fn relocs_for(
+    relocs: &[cranelift_module::ModuleReloc],
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    arch: Arch,
 ) -> Vec<Reloc> {
     use cranelift_module::ModuleRelocTarget as T;
     relocs
@@ -288,7 +373,7 @@ pub(crate) fn relocs(
                     namespace: 0,
                     index,
                 } => callee(*index),
-                T::LibCall(lc) => libcall_contract(*lc, cc),
+                T::LibCall(lc) => libcall_contract_for(*lc, cc, arch),
                 _ => None,
             },
         })
@@ -299,15 +384,19 @@ pub(crate) fn relocs(
 /// `memcmp`) take raw pointers no tag can prove are the window's, so they have none, and a call to
 /// one is a finding: compiled code reaches guest memory in bulk only through the host helpers,
 /// which confine the spans themselves (#2534). The rest take values only.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn libcall_contract(
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
+fn libcall_contract_for(
     lc: cranelift_codegen::ir::LibCall,
     cc: cranelift_codegen::isa::CallConv,
+    arch: Arch,
 ) -> Option<Contract> {
     use cranelift_codegen::ir::LibCall as L;
     match lc {
         L::Memcpy | L::Memmove | L::Memset | L::Memcmp => None,
-        _ => contract(&lc.signature(cc, cranelift_codegen::ir::types::I64)),
+        _ => contract_for(arch, &lc.signature(cc, cranelift_codegen::ir::types::I64)),
     }
 }
 
@@ -315,16 +404,19 @@ fn libcall_contract(
 /// window's geometry (`None` for a memoryless module), how many entries the fn table holds, the
 /// contract of a function of each type id, which a `call.dyn` whose type check matched reaches, and
 /// the type id of each own function, whose record slot `i` holds for the table's life (#2594).
-// Only the x86-64 validator reads the facts (aarch64 is #2642).
-/// Guest entry ABI checked by the x86-64 validator.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+/// Guest entry ABI checked by the machine-code validator.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Abi {
     /// Legacy 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
     /// `rcx = stack_limit`), retained strictly for hand-assembled x86-64 unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     Legacy,
-    /// `kernel_engine.rs` single-register `KernelVmCtx` Tail-CC ABI (`rdi = vmctx`).
+    /// `kernel_engine.rs` single-register `KernelVmCtx` Tail-CC ABI (`rdi = vmctx` on x86-64,
+    /// `x2 = vmctx` on aarch64).
     /// When `dynamic_window` is true (`BoundMode::DynamicVmCtx`), window accesses must be proven
     /// against runtime `mem_reserved` (`DynConfined` / `DynWinPtr` / `MemGuard`) rather than a
     /// compile-time baked `WindowLayout`.
@@ -332,7 +424,10 @@ pub(crate) enum Abi {
 }
 
 /// Read-only per-library Global Offset Table layout for Stage 4 PIC shared libraries (`#3192`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GotLayout<'a> {
     /// Total valid byte extent of `LibraryGot` (`total_words * 8`).
@@ -343,7 +438,10 @@ pub(crate) struct GotLayout<'a> {
     pub call_sigs: &'a [u32],
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Guest<'a> {
     pub abi: Abi,
@@ -363,8 +461,10 @@ pub(crate) struct Guest<'a> {
 /// (decode + allowlist + CFG + relocations, without the guest memory policy; see DESIGN §2a).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Entry<'a> {
-    // Only the x86-64 validator reads the facts (aarch64 is #2642).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
+        allow(dead_code)
+    )]
     Guest(&'a Guest<'a>),
     Host,
 }
@@ -376,8 +476,7 @@ enum CheckedBytes<'a> {
 }
 
 /// Machine code and relocations that have passed the validator gate (`#2536`), or on targets where
-/// validation is not yet enforced ([`enforced`] is `false`: aarch64 `#2642`), passed through the
-/// same single gate.
+/// validation is not yet enforced ([`enforced`] is `false`), passed through the same single gate.
 ///
 /// Fields are private to `validate`, so [`check_compiled`] and [`check_bytes`] are the sole
 /// constructors and [`define_checked`] is the sole caller of
@@ -413,8 +512,8 @@ impl<'a> CheckedCode<'a> {
     }
 }
 
-/// Run the x86-64 validator when [`enforced`] is true; format findings into a rejection message on
-/// any violation.
+/// Run the host-ISA machine-code validator when [`enforced`] is true; format findings into a
+/// rejection message on any violation.
 fn verify(
     bytes: &[u8],
     relocs: &[cranelift_module::ModuleReloc],
@@ -423,10 +522,13 @@ fn verify(
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
 ) -> Result<(), String> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let checked = self::relocs(relocs, callee, cc);
+        #[cfg(target_arch = "x86_64")]
         let findings = x86::check(bytes, &checked, entry, frame);
+        #[cfg(target_arch = "aarch64")]
+        let findings = aarch64::check(bytes, &checked, entry, frame);
         if !findings.is_empty() {
             let mut msg = String::from("machine-code validator rejected function:");
             for f in findings.iter().take(8) {
@@ -440,7 +542,7 @@ fn verify(
             return Err(msg);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (bytes, relocs, entry, callee, cc, frame);
     Ok(())
 }
@@ -598,16 +700,11 @@ pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod x86 {
-    //! The x86-64 instruction decoder (length + operands + control-transfer + allowlist
-    //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
-    //! memory-access confinement policy (#2535/#2603) they feed.
-
-    use super::{
-        Abi, ArgTag, CallAbi, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout,
-        SYSV_CLOBBERS,
-    };
+/// ISA-independent validator lattice, frame-slot model, and host region tables shared by `x86` and
+/// `aarch64` (`INVARIANTS.md` #15).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+pub(crate) mod common {
+    use super::{Abi, Contract, Guest};
 
     /// A machine-code policy disagreement: `why`, at byte offset `at` in the function.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -616,68 +713,43 @@ pub(crate) mod x86 {
         pub why: String,
     }
 
-    /// x86-64 GP register numbers the entry ABI and the policy refer to by name (Tail CC, §3b).
-    #[cfg_attr(not(test), allow(dead_code))]
-    mod reg {
-        pub const RAX: u8 = 0; // a call's result
-        pub const RCX: u8 = 1; // stack_limit (arg 3)
-        pub const RDX: u8 = 2; // vmctx / trap_out (arg 2)
-        pub const RSP: u8 = 4; // stack pointer
-        pub const RSI: u8 = 6; // fn_table_base (arg 1)
-        pub const RDI: u8 = 7; // mem_base (arg 0)
-        pub const R8: u8 = 8; // sret return-area pointer (arg 4, when present)
-        /// The callee-saved GP registers (SysV): rbx, rbp, r12–r15. A function must leave each as it
-        /// found it (claim item 4); every other GP register a call may clobber.
-        pub const CALLEE_SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
-    }
-
-    /// The largest machine access width (AVX-512 zmm) — used as a sound over-estimate when checking
-    /// that a confined access's displacement rides within the guard slack. (Decoding the exact width
-    /// is a precision refinement; over-estimating only ever rejects, never admits, so it is sound.)
-    const MAX_ACCESS_WIDTH: u64 = 64;
-
     /// The headroom (bytes) the prologue's overflow check reserves below the stack limit
     /// ([`crate::stack_check::RED_ZONE`], the single source of truth so the two cannot drift). A
-    /// guest frame must stay within it (I5): the check proves `rsp − RED_ZONE ≥ limit`, so any
-    /// `rsp` no deeper than `RED_ZONE` below entry addresses memory at or above the limit.
-    const RED_ZONE: i64 = crate::stack_check::RED_ZONE as i64;
+    /// guest frame must stay within it (I5): the check proves `sp − RED_ZONE ≥ limit`, so any
+    /// `sp` no deeper than `RED_ZONE` below entry addresses memory at or above the limit.
+    pub(crate) const RED_ZONE: i64 = crate::stack_check::RED_ZONE as i64;
 
     /// What a GP register holds, for the #2535 window-access policy. A finite lattice: [`Fact::meet`]
     /// is the fact true on *both* predecessors (`Unknown` when they disagree). `Bounded`'s upper
     /// bound widens under meet and is dropped to `Unknown` at a loop header, bounding the fixpoint.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Fact {
-        /// The window base `mem_base` (rdi at entry) — the base of a confined window access.
+    pub(crate) enum Fact {
+        /// The window base `mem_base` — the base of a confined window access.
         MemBase,
-        /// `fn_table_base` (rsi) — the base of a `call.dyn` table access.
+        /// `fn_table_base` — the base of a `call.dyn` table access.
         FnTableBase,
-        /// The `vmctx`/trap-out pointer (rdx).
+        /// The `vmctx`/trap-out pointer.
         Vmctx,
-        /// `stack_limit` (rcx).
+        /// `stack_limit`.
         StackLimit,
-        /// A known constant (e.g. the guard-offset materialization `mov r, imm`).
+        /// A known constant (e.g. the guard-offset materialization).
         Const(i64),
-        /// In `[0, bound) ∪ {guard}` (unsigned): what a `cmov` leaves when it keeps a compared value
-        /// only while it is below `bound` and otherwise takes the constant `guard`. D63's redirect
-        /// (`cmp idx, reserved; cmovae idx, guard_offset`) and br_table's index clamp
-        /// (`cmp idx, n; cmovb n, idx`) are both this shape (#2603).
+        /// In `[0, bound) ∪ {guard}` (unsigned): what a `cmov`/`csel` leaves when it keeps a
+        /// compared value only while it is below `bound` and otherwise takes the constant `guard`.
+        /// D63's redirect and br_table's index clamp are both this shape (#2603).
         Confined { bound: u64, guard: u64 },
         /// Proven in `[0, ub)` (e.g. `and r, (2^k − 1)`).
         Bounded(u64),
-        /// A pointer into the stack, at entry-relative offset `Some(off)` (`rsp` is `Stack(Some(0))`
-        /// at entry, pointing at the return address), or somewhere in it at an unknown offset (`None`).
+        /// A pointer into the stack, at entry-relative offset `Some(off)` (`sp` is `Stack(Some(0))`
+        /// at entry), or somewhere in it at an unknown offset (`None`).
         Stack(Option<i64>),
-        /// The address of function offset `.0`, computed by `lea r, [rip + disp]` (its constant pool
-        /// or a jump table).
+        /// The address of function offset `.0` (constant pool or jump table).
         RipRel(i64),
-        /// One entry of the `n`-entry jump table at function offset `at`, sign-extended: what
-        /// `movsxd e, [t + idx*4]` reads with `t` the table's address and `idx < n`.
+        /// One entry of the `n`-entry jump table at function offset `at`, sign-extended.
         TableEntry { at: u32, n: u32 },
-        /// The jump table's address plus one of its entries: the `jmp` target Cranelift's
-        /// `JmpTableSeq` computes, one of the `n` targets the table at `at` lists.
+        /// The jump table's address plus one of its entries: one of the `n` targets listed at `at`.
         TableTarget { at: u32, n: u32 },
-        /// The address of a callee whose contract is known: one a relocation names (`movabs r, sym`),
-        /// or a host function a fuel cell points to. A call through the register runs the contract.
+        /// The address of a callee whose contract is known: named by a relocation or fuel cell.
         FnAddr(Contract),
         /// The address of an immutable fn-table record, what a slot holds: one of type `ty` when
         /// `Some(ty)`, because the code compared its type id equal to `ty` or because the slot is an
@@ -688,32 +760,34 @@ pub(crate) mod x86 {
         /// A pointer to one of the host cells compiled code reads and writes at fixed offsets.
         Cell(Cell),
         /// #2164 — a demand-paged child's access table (`vmctx::PAGES`), `pages + 1` read-only bytes.
-        /// Its code reads `table[off >> page_shift]` (a `Bounded` index) before each window access.
         PageTable,
-        /// A pointer into the window, `mem_base + o` with `o ≤ .0`: what `lea r, [mem_base +
-        /// confined]` computes for the accesses that share one address.
+        /// A pointer into the window, `mem_base + o` with `o ≤ .0`.
         WinPtr(u64),
-        /// The entry value of a callee-saved register `.0` (rbx, rbp, r12–r15). At every exit the
-        /// register must hold this again, so the caller's value is preserved (claim item 4). It flows
-        /// through a spill slot: the prologue saves it, the epilogue reloads it.
+        /// Materialized pointer `pages + o` into the demand-paged access table with `o ≤ .0`
+        /// (needed on AArch64 where `ldarb` only accepts a base register `[xn]`, `#2642`).
+        #[cfg_attr(not(any(target_arch = "aarch64", test)), allow(dead_code))]
+        PagePtr(u64),
+        /// The entry value of a callee-saved register `.0`. At every exit the register must hold
+        /// this again, so the caller's value is preserved (claim item 4).
         Saved(u8),
-        /// A register whose low byte is below `.0` (2 to 255), its other bits unknown: what a `setcc`
-        /// leaves in a register not known to be below 256. A `movzx` of the byte is then bounded,
-        /// which Cranelift relies on when it drops the fn-table mask of a boolean index, in whatever
-        /// block reads the byte.
+        /// A register whose low byte is below `.0` (2 to 255), its other bits unknown.
+        #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
         LowByte(u16),
-        /// The caller's result-area pointer (`sret`, in r8 at entry) of a function that returns more
-        /// than `MAX_REG_RESULTS` results: the function writes its `.0` eight-byte result slots
-        /// through it, so `[0, .0·8)` is writable host memory the caller granted.
-        #[cfg_attr(not(test), allow(dead_code))]
+        /// A register whose low 32 bits are below `.0` (unsigned), its upper 32 bits unknown
+        /// (produced on AArch64 by a 32-bit `cmp w_r, #k` branch when the upper 32 bits of `x_r`
+        /// are not known zero; zero-extending via `uxtw` recovers `Bounded(.0)` while 64-bit
+        /// `uxtx` stays unconfined, `#2642`).
+        #[cfg_attr(not(any(target_arch = "aarch64", test)), allow(dead_code))]
+        Low32(u32),
+        /// The caller's result-area pointer (`sret`) of a function that returns more than
+        /// `MAX_REG_RESULTS` results: `[0, .0·8)` is writable host memory the caller granted.
         ReturnArea(u32),
-        /// #2534 — the host `jmp_buf` a [`Ret::JmpBuf`] call returned. Code may only hand it to
-        /// `_setjmp` ([`ArgTag::JmpBuf`]); it addresses nothing the code itself may access.
+        /// #2534 — the host `jmp_buf` a [`super::Ret::JmpBuf`] call returned. Code may only hand it
+        /// to `_setjmp` ([`super::ArgTag::JmpBuf`]); it addresses nothing the code itself may access.
         JmpBuf,
-        /// The function's entry return address (at `[0, 8)` on entry). A tail call whose callee
-        /// takes a different stack-argument size reads it from `[0, 8)` and relocates it to
-        /// `[delta, delta + 8)`; `exit_restores` requires `RetAddr` at `[rsp, rsp + 8)` on every
-        /// exit so no return or tail call can run with a forged return address.
+        /// The function's entry return address (at `[0, 8)` on x86-64 entry, or in `x30`/`lr` on
+        /// aarch64 entry). Checked intact at every exit so no return or tail call can run with a
+        /// forged return address.
         RetAddr,
         /// Exact runtime `KernelVmCtx.mem_reserved` (`R`), loaded under `Abi::Kernel`.
         MemReserved,
@@ -729,20 +803,16 @@ pub(crate) mod x86 {
         /// unsigned `< bound` branch refinement (e.g. `off < declared` in §2.2 demand paging)
         /// without losing `margin` across the post-check merge.
         DynConfined { margin: u64, bound: Option<u64> },
-        /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined { margin, .. }` (`margin = .0 >= 1`).
+        /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined { margin, .. }`
+        /// (`margin = .0 >= 1`).
         DynWinPtr(u64),
         /// Exact runtime `KernelVmCtx.fn_table_mask` (`fn_table.len() - 1`, power of two minus 1).
-        /// Masking any value with `FnTableMask` yields [`Fact::FnTableIdx`]. Not a general constant
-        /// or window bound so runtime table resizing cannot widen window bounds.
         FnTableMask,
-        /// A slot index masked with [`Fact::FnTableMask`], proven strictly `< fn_table.len()` for
-        /// the active domain's dispatch table regardless of `table_log2`.
+        /// A slot index masked with [`Fact::FnTableMask`], proven strictly `< fn_table.len()`.
         FnTableIdx,
-        /// Byte offset `FnTableIdx * 8` (produced by `shl FnTableIdx, 3` or `imul FnTableIdx, 8`),
-        /// proven 8-byte aligned and `< fn_table.len() * 8`.
+        /// Byte offset `FnTableIdx * 8`, proven 8-byte aligned and `< fn_table.len() * 8`.
         FnTableOff,
-        /// Materialized pointer to a proven-in-bounds 8-byte `fn_table` slot (when `lea`/`add`
-        /// computes `fn_table + slot * 8` before the 8-byte record-pointer load).
+        /// Materialized pointer to a proven-in-bounds 8-byte `fn_table` slot.
         FnTableSlot,
         /// Stage 4 PIC Global Offset Table pointer (`KernelVmCtx.got`, `KernelFnRecord.got`, or
         /// `GotCallEntry.callee_got`): read-only within `Guest::got` bounds, and the sole value
@@ -755,7 +825,7 @@ pub(crate) mod x86 {
     impl Fact {
         /// The fact true on both incoming paths. It is also the order the checker relies on: `a`
         /// implies `b` exactly when `a.meet(b) == b`.
-        fn meet(self, other: Fact) -> Fact {
+        pub(crate) fn meet(self, other: Fact) -> Fact {
             match (self, other) {
                 (a, b) if a == b => a,
                 (Fact::Bounded(a), Fact::Bounded(b)) => Fact::Bounded(a.max(b)),
@@ -767,10 +837,6 @@ pub(crate) mod x86 {
                         guard: g,
                     }
                 }
-                // `Bounded(a)` is `[0, a)`, a `Confined` with no guard exception, so it joins a
-                // `Confined` cleanly: `[0, a) ∪ ([0, b) ∪ {g}) = [0, max(a, b)) ∪ {g}`. This keeps a
-                // window index confined when one predecessor refined it to a plain bound (#2164: the
-                // paged access check's `cmp off, declared; jb` edge) and another left it `Confined`.
                 (Fact::Bounded(a), Fact::Confined { bound: b, guard: g })
                 | (Fact::Confined { bound: b, guard: g }, Fact::Bounded(a)) => Fact::Confined {
                     bound: a.max(b),
@@ -798,79 +864,88 @@ pub(crate) mod x86 {
                 },
                 (Fact::DynWinPtr(a), Fact::DynWinPtr(b)) => Fact::DynWinPtr(a.min(b)),
                 (Fact::Stack(_), Fact::Stack(_)) => Fact::Stack(None),
-                // A low-byte bound joins whatever bounds the other side's low byte: a `setcc` on one
-                // path and a constant on another still leave a byte below the larger bound.
                 (Fact::LowByte(a), b) | (b, Fact::LowByte(a)) => match a.max(low_byte(b)) {
                     256 => Fact::Unknown,
                     k => Fact::LowByte(k),
                 },
+                (Fact::Low32(a), b) | (b, Fact::Low32(a)) => match low32(b) {
+                    Some(k) => Fact::Low32(a.max(k)),
+                    None => Fact::Unknown,
+                },
                 (Fact::Record(_), Fact::Record(_)) => Fact::Record(None),
                 (Fact::WinPtr(a), Fact::WinPtr(b)) => Fact::WinPtr(a.max(b)),
-                // `Saved` and `ReturnArea` carry a register number / a result count, both
-                // function-wide constants, so two that differ cannot both hold: only `a == b` (above)
-                // survives the meet.
+                (Fact::PagePtr(a), Fact::PagePtr(b)) => Fact::PagePtr(a.max(b)),
                 _ => Fact::Unknown,
             }
         }
     }
 
-    /// The host cells a `vmctx` points to that compiled code reads and writes itself (#2603). The rest
-    /// of its pointers (the powerbox, the scheduler, …) code only passes to host functions.
+    /// The bound below which the low byte of a register holding `f` lies: the byte is at most the
+    /// whole value, and below 256. `256` when nothing bounds it.
+    pub(crate) fn low_byte(f: Fact) -> u16 {
+        match f {
+            Fact::LowByte(k) => k,
+            Fact::Low32(k) => k.min(256) as u16,
+            _ => max_value(f).map_or(256, |m| m.saturating_add(1).min(256) as u16),
+        }
+    }
+
+    /// The exclusive `u32` upper bound of the low 32 bits of a register holding `f`, if known.
+    fn low32(f: Fact) -> Option<u32> {
+        match f {
+            Fact::Low32(k) => Some(k),
+            _ => max_value(f)
+                .and_then(|m| m.checked_add(1))
+                .and_then(|u| u32::try_from(u).ok()),
+        }
+    }
+
+    /// The largest value a register holding `f` can have, when `f` bounds it.
+    pub(crate) fn max_value(f: Fact) -> Option<u64> {
+        match f {
+            Fact::Confined { bound, guard } => Some(bound.saturating_sub(1).max(guard)),
+            Fact::DynConfined {
+                bound: Some(ub), ..
+            }
+            | Fact::Bounded(ub) => ub.checked_sub(1),
+            Fact::Const(c) => u64::try_from(c).ok(),
+            _ => None,
+        }
+    }
+
+    /// The host cells a `vmctx` points to that compiled code reads and writes itself (#2603).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[cfg_attr(not(test), allow(dead_code))]
-    enum Cell {
-        /// The counted-fuel cell (`FuelCell`): `left` read and written, the refill and `remaining`
-        /// functions and `granted` read.
+    #[cfg_attr(not(all(test, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) enum Cell {
         Fuel,
-        /// The §5 kill-path interrupt word, read.
         Epoch,
-        /// The #932 signal `armed` flag, a byte, read.
         SigArmed,
-        /// #2488 — the domain's end word (`VmCtx`'s `end`): read by the check after a host call and
-        /// by a loop's poll, and compared-and-swapped by a raise.
         End,
-        /// `KernelVmCtx.domain_poll`: read-only 8-byte `AtomicU64` safepoint poll word.
         Poll,
-        /// `KernelVmCtx.fuel`: Carrier-owned `temen_kernel::FuelCell` (read/write 8 bytes at +0).
         KernelFuel,
-        /// `KernelVmCtx.carrier_tls`: Carrier-owned `tls: i64` slot (read/write 8 bytes at +0).
         CarrierTls,
     }
 
-    // The tracked spill slots live in a `Vec` (see `State::slots`) keyed by entry-relative offset, so
-    // the count a function can track has no fixed cap. A high-pressure function keeps every one: an
-    // unrolled large copy spills **hundreds** of confined window indices (one chibicc function spills
-    // 532 — #2784), and a fixed cap would drop the overflow and read each later reload as `Unknown`, a
-    // false "unconfined window index" the fail-closed gate (#2536) would reject. The `Vec` is empty at
-    // the many program points with no live spill, where an empty `Vec` neither allocates nor clones a
-    // heap buffer; it grows only where spills are actually live, so the cost is proportional to use.
-    // (An untracked reload still reads `Unknown` — sound — but now only a genuinely untracked store,
-    // never a dropped one, leaves a slot untracked.)
-
-    /// One tracked spill slot: the 8-byte value at entry-relative stack offset `off`. Keying by the
-    /// offset from the entry `rsp` (not by the instruction's `(base, disp)`) gives a slot one identity
-    /// however `rsp` moves and whichever stack pointer addresses it (#2603 hole 6).
+    /// One tracked spill slot: the 8-byte value at entry-relative stack offset `off`.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Slot {
-        off: i64,
-        fact: Fact,
+    pub(crate) struct Slot {
+        pub off: i64,
+        pub fact: Fact,
     }
 
     /// A write to the frame: the bytes `[lo, hi)` of entry-relative offsets, with the fact of the
     /// value when it fills exactly one 8-byte slot (`Unknown` otherwise), or anywhere at all, or
-    /// any data slot (a callee handed a frame pointer it may write through, which spares the
-    /// callee-saved save area, as [`State::clear_data_slots`] does).
+    /// any data slot.
     #[derive(Clone, Copy)]
-    enum FrameWrite {
+    pub(crate) enum FrameWrite {
         At { lo: i64, hi: i64, fact: Fact },
         Anywhere,
         DataAnywhere,
     }
 
     /// Whether `w` keeps every fact `reentry` promises a slot holds across a `_setjmp`'s second
-    /// return (#2801): a write that fills one of those slots exactly must write a value with its
-    /// fact, and no other write may touch it.
-    fn keeps(reentry: &[Slot], w: FrameWrite) -> bool {
+    /// return (#2801).
+    pub(crate) fn keeps(reentry: &[Slot], w: FrameWrite) -> bool {
         reentry.iter().all(|s| match w {
             FrameWrite::At { lo, hi, fact } => {
                 let touches = lo < s.off.saturating_add(8) && s.off < hi;
@@ -882,11 +957,8 @@ pub(crate) mod x86 {
     }
 
     /// The slots a `_setjmp`'s second return can keep, given every write the function makes to its
-    /// frame: on a re-entry each slot holds its latest write, from wherever in the function, so it
-    /// keeps the fact all of its writes imply (the meet over them). That is the JIT's `setjmp` save
-    /// area, which only the stores before the call write, the prologue's callee-saved saves, and
-    /// the entry return address at offset `0` unless overwritten.
-    fn reentry_facts(writes: &[FrameWrite]) -> Vec<Slot> {
+    /// frame.
+    pub(crate) fn reentry_facts(writes: &[FrameWrite]) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for &w in writes {
             if let FrameWrite::At { lo, hi, fact } = w {
@@ -910,6 +982,146 @@ pub(crate) mod x86 {
         slots.retain(|s| s.fact != Fact::Unknown);
         slots
     }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_VMCTX_EPOCH: i32 = 0x10;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_VMCTX_FUEL: i32 = 0x18;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_VMCTX_SIG_ARMED: i32 = 0x20;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_VMCTX_PAGES: i32 = 0x50;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_VMCTX_END: i32 = 0x58;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_FUEL_REFILL_OFF: i32 = 8;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_FUEL_REMAINING_OFF: i32 = 16;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) const LEGACY_FUEL_GRANTED_OFF: i32 = 24;
+
+    /// A vmctx field compiled code may access at offset `disp`: whether it may write it, and what
+    /// an 8-byte load of it yields. `None` for any other offset: host-internal fields (the
+    /// powerbox, `runtime_ctx`, `trampolines`, …) are read only by host functions (#2534).
+    pub(crate) fn vmctx_field(
+        #[cfg_attr(loom, allow(unused_variables))] disp: i64,
+        guest: &Guest,
+    ) -> Option<(bool, Fact)> {
+        match guest.abi {
+            #[cfg(all(test, target_arch = "x86_64"))]
+            Abi::Legacy => Some(match disp {
+                0 => (true, Fact::Unknown),
+                d if d == i64::from(LEGACY_VMCTX_FUEL) => (false, Fact::Cell(Cell::Fuel)),
+                d if d == i64::from(LEGACY_VMCTX_EPOCH) => (false, Fact::Cell(Cell::Epoch)),
+                d if d == i64::from(LEGACY_VMCTX_SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
+                d if d == i64::from(LEGACY_VMCTX_END) => (false, Fact::Cell(Cell::End)),
+                d if d == i64::from(LEGACY_VMCTX_PAGES) => (false, Fact::PageTable),
+                _ => return None,
+            }),
+            #[cfg(not(loom))]
+            Abi::Kernel { .. } => {
+                use crate::kernel_engine as k;
+                Some(match disp {
+                    d if d == i64::from(k::OFF_DOMAIN_POLL) => (false, Fact::Cell(Cell::Poll)),
+                    d if d == i64::from(k::OFF_FUEL) => (false, Fact::Cell(Cell::KernelFuel)),
+                    d if d == i64::from(k::OFF_MEM_BASE) => (false, Fact::MemBase),
+                    d if d == i64::from(k::OFF_MEM_RESERVED) => (false, Fact::MemReserved),
+                    d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
+                    d if d == i64::from(k::OFF_FN_TABLE_MASK) => (false, Fact::FnTableMask),
+                    d if d == i64::from(k::OFF_PAGES) => (false, Fact::PageTable),
+                    d if d == i64::from(k::OFF_GOT) => (true, Fact::Got),
+                    d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
+                    d if d == i64::from(k::OFF_CARRIER_TLS) => {
+                        (false, Fact::Cell(Cell::CarrierTls))
+                    }
+                    d if d == i64::from(k::OFF_STACK_LIMIT) => (false, Fact::StackLimit),
+                    _ => return None,
+                })
+            }
+            #[cfg(loom)]
+            Abi::Kernel { .. } => None,
+        }
+    }
+
+    /// The fields of a host cell compiled code may access: `(offset, width, writable)`.
+    pub(crate) fn cell_fields(c: Cell) -> &'static [(i64, u8, bool)] {
+        match c {
+            #[cfg(all(test, target_arch = "x86_64"))]
+            Cell::Fuel => &[
+                (0, 8, true),
+                (LEGACY_FUEL_REFILL_OFF as i64, 8, false),
+                (LEGACY_FUEL_REMAINING_OFF as i64, 8, false),
+                (LEGACY_FUEL_GRANTED_OFF as i64, 8, false),
+            ],
+            #[cfg(not(all(test, target_arch = "x86_64")))]
+            Cell::Fuel => &[],
+            Cell::Epoch => &[(0, 8, false)],
+            Cell::SigArmed => &[(0, 1, false)],
+            Cell::End => &[(0, 8, true)],
+            Cell::Poll => &[(0, 8, false)],
+            Cell::KernelFuel => &[(0, 8, true)],
+            Cell::CarrierTls => &[(0, 8, true)],
+        }
+    }
+
+    /// Resolve a constant compared against a fn-table record's type word into a `Guest::types`
+    /// index (`u32::MAX` for an unmatched hash under `Abi::Kernel`).
+    pub(crate) fn resolve_type_id(k: u64, guest: &Guest) -> Option<u32> {
+        match guest.abi {
+            #[cfg(all(test, target_arch = "x86_64"))]
+            Abi::Legacy => u32::try_from(k).ok(),
+            Abi::Kernel { .. } => Some(
+                guest
+                    .type_hashes
+                    .iter()
+                    .position(|&h| h == k)
+                    .map_or(u32::MAX, |i| i as u32),
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", all(test, not(loom))))]
+pub(crate) mod aarch64;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod x86 {
+    //! The x86-64 instruction decoder (length + operands + control-transfer + allowlist
+    //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
+    //! memory-access confinement policy (#2535/#2603) they feed.
+
+    use super::common::{
+        cell_fields, keeps, low_byte, max_value, reentry_facts, resolve_type_id, vmctx_field, Cell,
+        Fact, Finding, FrameWrite, Slot, RED_ZONE,
+    };
+    #[cfg(test)]
+    use super::common::{LEGACY_FUEL_REFILL_OFF, LEGACY_FUEL_REMAINING_OFF};
+    #[cfg(all(test, not(loom)))]
+    use super::common::{LEGACY_VMCTX_END, LEGACY_VMCTX_PAGES};
+    use super::{
+        Abi, ArgTag, CallAbi, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout,
+        SYSV_CLOBBERS,
+    };
+
+    /// x86-64 GP register numbers the entry ABI and the policy refer to by name (Tail CC, §3b).
+    #[cfg_attr(not(test), allow(dead_code))]
+    mod reg {
+        pub const RAX: u8 = 0; // a call's result
+        pub const RCX: u8 = 1; // stack_limit (arg 3)
+        pub const RDX: u8 = 2; // vmctx / trap_out (arg 2)
+        pub const RSP: u8 = 4; // stack pointer
+        pub const RSI: u8 = 6; // fn_table_base (arg 1)
+        pub const RDI: u8 = 7; // mem_base (arg 0)
+        pub const R8: u8 = 8; // sret return-area pointer (arg 4, when present)
+        /// The callee-saved GP registers (SysV): rbx, rbp, r12–r15. A function must leave each as it
+        /// found it (claim item 4); every other GP register a call may clobber.
+        pub const CALLEE_SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
+    }
+
+    /// The largest machine access width (AVX-512 zmm) — used as a sound over-estimate when checking
+    /// that a confined access's displacement rides within the guard slack. (Decoding the exact width
+    /// is a precision refinement; over-estimating only ever rejects, never admits, so it is sound.)
+    const MAX_ACCESS_WIDTH: u64 = 64;
 
     /// The abstract state at a program point: a fact per GP register, the tracked spill slots, and
     /// whether the prologue's stack-overflow check (`emit_stack_check`, I5) has run on every path
@@ -2290,28 +2502,6 @@ pub(crate) mod x86 {
             ));
         };
         Ok(Some(rem))
-    }
-
-    /// The bound below which the low byte of a register holding `f` lies: the byte is at most the
-    /// whole value, and below 256. `256` when nothing bounds it.
-    fn low_byte(f: Fact) -> u16 {
-        match f {
-            Fact::LowByte(k) => k,
-            _ => max_value(f).map_or(256, |m| m.saturating_add(1).min(256) as u16),
-        }
-    }
-
-    /// The largest value a register holding `f` can have, when `f` bounds it.
-    fn max_value(f: Fact) -> Option<u64> {
-        match f {
-            Fact::Confined { bound, guard } => Some(bound.saturating_sub(1).max(guard)),
-            Fact::DynConfined {
-                bound: Some(ub), ..
-            }
-            | Fact::Bounded(ub) => ub.checked_sub(1),
-            Fact::Const(c) => u64::try_from(c).ok(),
-            _ => None,
-        }
     }
 
     /// Validate one emitted function's `bytes` against its relocations and what is known of its
@@ -4354,8 +4544,9 @@ pub(crate) mod x86 {
                     _ => Fact::Unknown,
                 };
                 set(&mut state, reg::RSP, rsp);
-                written = c.clobbers | bit(reg::RSP);
-                defined |= !c.clobbers;
+                let c_clob = c.clobbers as u16;
+                written = c_clob | bit(reg::RSP);
+                defined |= !c_clob;
             }
             let mut clob = written & !defined;
             while clob != 0 {
@@ -5000,35 +5191,8 @@ pub(crate) mod x86 {
         } else {
             return None;
         };
-        match guest.abi {
-            #[cfg(test)]
-            Abi::Legacy => u32::try_from(k).ok(),
-            Abi::Kernel { .. } => Some(
-                guest
-                    .type_hashes
-                    .iter()
-                    .position(|&h| h == k)
-                    .map_or(u32::MAX, |i| i as u32),
-            ),
-        }
+        resolve_type_id(k, guest)
     }
-
-    #[cfg(test)]
-    const LEGACY_VMCTX_EPOCH: i32 = 0x10;
-    #[cfg(test)]
-    const LEGACY_VMCTX_FUEL: i32 = 0x18;
-    #[cfg(test)]
-    const LEGACY_VMCTX_SIG_ARMED: i32 = 0x20;
-    #[cfg(test)]
-    const LEGACY_VMCTX_PAGES: i32 = 0x50;
-    #[cfg(test)]
-    const LEGACY_VMCTX_END: i32 = 0x58;
-    #[cfg(test)]
-    const LEGACY_FUEL_REFILL_OFF: i32 = 8;
-    #[cfg(test)]
-    const LEGACY_FUEL_REMAINING_OFF: i32 = 16;
-    #[cfg(test)]
-    const LEGACY_FUEL_GRANTED_OFF: i32 = 24;
 
     /// The contract of the fuel cell's refill (a `PreserveAll` trampoline with no result) and of its
     /// `remaining` (a C function).
@@ -5149,68 +5313,6 @@ pub(crate) mod x86 {
             Some(_) if m.disp < 0 || m.disp % 8 != 0 => Err("fn-table access between two slots"),
             Some(r) => Ok(TableReach::Fixed(r.saturating_add(m.disp as u64))),
         })
-    }
-
-    /// A vmctx field compiled code may access at offset `disp`: whether it may write it, and what
-    /// an 8-byte load of it yields. `None` for any other offset: host-internal fields (the
-    /// powerbox, `runtime_ctx`, `trampolines`, …) are read only by host functions (#2534).
-    fn vmctx_field(disp: i64, guest: &Guest) -> Option<(bool, Fact)> {
-        match guest.abi {
-            #[cfg(test)]
-            Abi::Legacy => Some(match disp {
-                0 => (true, Fact::Unknown),
-                d if d == i64::from(LEGACY_VMCTX_FUEL) => (false, Fact::Cell(Cell::Fuel)),
-                d if d == i64::from(LEGACY_VMCTX_EPOCH) => (false, Fact::Cell(Cell::Epoch)),
-                d if d == i64::from(LEGACY_VMCTX_SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
-                d if d == i64::from(LEGACY_VMCTX_END) => (false, Fact::Cell(Cell::End)),
-                // #2164 — the demand-paged access table (read by `emit_page_check`).
-                d if d == i64::from(LEGACY_VMCTX_PAGES) => (false, Fact::PageTable),
-                _ => return None,
-            }),
-            #[cfg(not(loom))]
-            Abi::Kernel { .. } => {
-                use crate::kernel_engine as k;
-                Some(match disp {
-                    d if d == i64::from(k::OFF_DOMAIN_POLL) => (false, Fact::Cell(Cell::Poll)),
-                    d if d == i64::from(k::OFF_FUEL) => (false, Fact::Cell(Cell::KernelFuel)),
-                    d if d == i64::from(k::OFF_MEM_BASE) => (false, Fact::MemBase),
-                    d if d == i64::from(k::OFF_MEM_RESERVED) => (false, Fact::MemReserved),
-                    d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
-                    d if d == i64::from(k::OFF_FN_TABLE_MASK) => (false, Fact::FnTableMask),
-                    d if d == i64::from(k::OFF_PAGES) => (false, Fact::PageTable),
-                    d if d == i64::from(k::OFF_GOT) => (true, Fact::Got),
-                    d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
-                    d if d == i64::from(k::OFF_CARRIER_TLS) => {
-                        (false, Fact::Cell(Cell::CarrierTls))
-                    }
-                    d if d == i64::from(k::OFF_STACK_LIMIT) => (false, Fact::StackLimit),
-                    _ => return None,
-                })
-            }
-            #[cfg(loom)]
-            Abi::Kernel { .. } => None,
-        }
-    }
-
-    /// The fields of a host cell compiled code may access: `(offset, width, writable)`.
-    fn cell_fields(c: Cell) -> &'static [(i64, u8, bool)] {
-        match c {
-            #[cfg(test)]
-            Cell::Fuel => &[
-                (0, 8, true),
-                (LEGACY_FUEL_REFILL_OFF as i64, 8, false),
-                (LEGACY_FUEL_REMAINING_OFF as i64, 8, false),
-                (LEGACY_FUEL_GRANTED_OFF as i64, 8, false),
-            ],
-            #[cfg(not(test))]
-            Cell::Fuel => &[],
-            Cell::Epoch => &[(0, 8, false)],
-            Cell::SigArmed => &[(0, 1, false)],
-            Cell::End => &[(0, 8, true)],
-            Cell::Poll => &[(0, 8, false)],
-            Cell::KernelFuel => &[(0, 8, true)],
-            Cell::CarrierTls => &[(0, 8, true)],
-        }
     }
 
     /// The contract of what an indirect `call` (or tail-calling `jmp`) reaches: a callee whose
@@ -5383,7 +5485,7 @@ pub(crate) mod x86 {
             Eff::Wr(m) | Eff::Wr32(m) => m,
         };
         let implicit = match d.kind {
-            Kind::DirectCall | Kind::IndirectCall => SYSV_CLOBBERS | bit(reg::RSP),
+            Kind::DirectCall | Kind::IndirectCall => (SYSV_CLOBBERS as u16) | bit(reg::RSP),
             Kind::Ret => bit(reg::RSP),
             _ => 0,
         };
