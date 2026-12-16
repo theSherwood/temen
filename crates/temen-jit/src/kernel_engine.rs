@@ -15046,6 +15046,14 @@ block 0 (vidx: i32, va: i64, vb: i64) {
   return_call.dyn (i64, i64) -> (i64) vidx (va, vb)
 }
 }
+func () -> (i32) {
+block 0 () {
+  v0 = i32.const 0
+  vz = i64.extend_i32_s v0
+  vr = i32.load vz offset=0
+  return vr
+}
+}
 "#;
         let ks_mod = temen_text::parse_module(kitchen_sink).expect("parse kitchen_sink");
         temen_verify::verify_module(&ks_mod).expect("verify kitchen_sink");
@@ -15085,6 +15093,14 @@ block 0 (vidx: i32, va: i64, vb: i64) {
                 &ks_mod,
                 &**isa,
                 BoundMode::BakedImmediate,
+                false,
+                true,
+            );
+            total_funcs += validate_module_aarch64(
+                "kitchen_sink/dynamic_freezable",
+                &ks_mod,
+                &**isa,
+                BoundMode::DynamicVmCtx,
                 false,
                 true,
             );

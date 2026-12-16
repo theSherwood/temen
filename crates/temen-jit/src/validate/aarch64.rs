@@ -4273,6 +4273,24 @@ fn eval_csel(
             //  OR commuted (`rhs >= lhs`): `rhs` OOB (`rn`), `rhs < lhs` in-bounds (`rm`)
             Cond::Ls => check_d63(cmp.lhs, cmp.rhs, false, sn, fn_, fm_)
                 .or_else(|| check_d63(cmp.rhs, cmp.lhs, true, sm, fm_, fn_)),
+            // `eq` / `ne` against `Const(0)`: unsigned `0 >= lim` folds to `lim == 0` (`eq` ->
+            // OOB `rn`, `ne` -> `0 < lim` in-bounds `rm`, and vice versa for `ne`).
+            Cond::Eq => (cmp.lhs.konst == Some(0))
+                .then(|| check_d63(cmp.lhs, cmp.rhs, true, sm, fm_, fn_))
+                .flatten()
+                .or_else(|| {
+                    (cmp.rhs.konst == Some(0))
+                        .then(|| check_d63(cmp.rhs, cmp.lhs, true, sm, fm_, fn_))
+                        .flatten()
+                }),
+            Cond::Ne => (cmp.lhs.konst == Some(0))
+                .then(|| check_d63(cmp.lhs, cmp.rhs, true, sn, fn_, fm_))
+                .flatten()
+                .or_else(|| {
+                    (cmp.rhs.konst == Some(0))
+                        .then(|| check_d63(cmp.rhs, cmp.lhs, true, sn, fn_, fm_))
+                        .flatten()
+                }),
             _ => None,
         };
         if let Some(f) = confined {
