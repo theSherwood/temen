@@ -1578,10 +1578,8 @@ pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Regi
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         let reserved = (1u64 << temen_ir::DEFAULT_RESERVED_LOG2).max(initial);
-        Some(std::sync::Arc::new(temen_mem::Region::sparse_paged(
-            reserved,
-            temen_mem::host_page_size(),
-        )))
+        temen_mem::Region::sparse_paged(reserved, temen_mem::host_page_size())
+            .map(std::sync::Arc::new)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1856,9 +1854,10 @@ pub extern "C" fn temen_x2_open(
                         .reserved_size_log2
                         .unwrap_or(temen_ir::default_reserved_log2()))
                 .max(1u64 << win_log2);
-                cfg.external_region = Some(std::sync::Arc::new(temen_mem::Region::sparse_paged(
-                    reserved, page,
-                )));
+                let Some(pool) = temen_mem::Region::sparse_paged(reserved, page) else {
+                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+                };
+                cfg.external_region = Some(std::sync::Arc::new(pool));
             }
         }
         let table_log2 = if can_emit_root && shimmable {
