@@ -210,6 +210,44 @@ impl CompiledLibrary {
             CompiledLibrary::Cranelift(c) => c.pic_meta.as_deref().map_or(&[], |p| &p.raw_unit_ir),
         }
     }
+
+    /// True if this library compiles Cranelift guest functions lazily on first call (`#3458`).
+    pub fn is_lazy(&self) -> bool {
+        match self {
+            CompiledLibrary::Bytecode(_) => false,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.is_lazy(),
+        }
+    }
+
+    /// Number of Cranelift guest functions compiled by Cranelift so far (`func_count()` for eager
+    /// Cranelift libraries; `0` for bytecode).
+    pub fn lazy_compiled_count(&self) -> usize {
+        match self {
+            CompiledLibrary::Bytecode(_) => 0,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.lazy_compiled_count(),
+        }
+    }
+
+    /// Number of Cranelift guest functions replayed on demand from an on-disk `CodeDir` (`#3458`).
+    pub fn lazy_disk_replays(&self) -> usize {
+        match self {
+            CompiledLibrary::Bytecode(_) => 0,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.lazy_disk_replays(),
+        }
+    }
+
+    /// Flush any newly lazily compiled Cranelift functions in this library to its on-disk
+    /// `CodeDir` (`#3458`). No-op for eager or bytecode libraries.
+    pub fn flush_code_dir(&self) {
+        match self {
+            CompiledLibrary::Bytecode(_) => {}
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.flush_code_dir(),
+        }
+    }
 }
 
 /// Verify `unit` as an object-dialect link unit and compile it once to a PIC `Engine::Bytecode`
@@ -238,11 +276,33 @@ pub fn compile_library_cranelift_cached(
     unit: &LinkUnit,
     code_dir: Option<&temen_jit::CodeDir>,
 ) -> Result<CompiledLibrary, BuildError> {
+    compile_library_cranelift_with_lazy(unit, false, code_dir)
+}
+
+/// Like [`compile_library_cranelift_cached`], deferring compilation and `CodeDir` validation of
+/// every guest function until its first invocation (`#3458`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_library_cranelift_lazy_cached(
+    unit: &LinkUnit,
+    code_dir: Option<&temen_jit::CodeDir>,
+) -> Result<CompiledLibrary, BuildError> {
+    compile_library_cranelift_with_lazy(unit, true, code_dir)
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn compile_library_cranelift_with_lazy(
+    unit: &LinkUnit,
+    lazy: bool,
+    code_dir: Option<&temen_jit::CodeDir>,
+) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
     let digest = link_unit_digest(unit);
-    let mut compiled =
+    let mut compiled = if lazy {
+        temen_jit::kernel_engine::compile_kernel_library_lazy_cached(unit, code_dir, Some(digest))
+    } else {
         temen_jit::kernel_engine::compile_kernel_library_cached(unit, code_dir, Some(digest))
-            .map_err(BuildError::Cranelift)?;
+    }
+    .map_err(BuildError::Cranelift)?;
     if let Some(ref mut pm) = compiled.pic_meta {
         pm.unit_digest = digest;
         pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));

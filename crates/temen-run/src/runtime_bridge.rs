@@ -1602,6 +1602,20 @@ impl JitCodeCache {
     pub fn disk_replays(&self) -> u64 {
         self.runtime.disk_replays()
     }
+
+    /// Enable or disable lazy per-function compilation and `CodeDir` validation (`#3458`) on this
+    /// cache handle.
+    pub fn with_lazy(self, lazy: bool) -> Self {
+        Self {
+            runtime: Arc::new((*self.runtime).clone().with_lazy(lazy)),
+        }
+    }
+
+    /// Flush any newly lazily compiled guest functions in cached modules to the on-disk
+    /// [`temen_jit::CodeDir`] (`#3458`).
+    pub fn flush_code_dir(&self) {
+        self.runtime.flush_code_dir();
+    }
 }
 
 impl std::fmt::Debug for JitCodeCache {

@@ -3409,3 +3409,183 @@ block 0 (v0: i64) {
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
+#[cfg(all(feature = "cranelift", unix, not(target_family = "wasm")))]
+#[test]
+fn pic_lazy_code_dir_persists_sparse_replays_and_runs_multi_lib() {
+    // `#3458`: Stage 4 PIC libraries compiled lazily (`CodeCache::with_disk_dir(...).with_lazy(true)`)
+    // compile only called functions (across cross-lib `call.sym`, intra-lib direct calls, tail
+    // calls, and `ref.func` + `call.dyn`), persist sparse `CodeDir` files on `flush_code_dir()`,
+    // and replay on a warm process with ZERO Cranelift compiles while leaving uncalled functions
+    // uncompiled and unvalidated!
+    let mut lib_a_src = String::from(
+        r#"
+memory 18
+data 65536 "\x0a\x00\x00\x00\x00\x00\x00\x00"
+export 0 func "compute" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vp = data.self 65536
+  vb = i64.load vp
+  vt = call 1 (vx)
+  vr = i64.add vt vb
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v2 = i64.const 2
+  vr = i64.mul vx v2
+  return vr
+}
+}
+"#,
+    );
+    // Add 16 unused functions to lib_a to prove lazy PIC skips them.
+    for i in 2..18 {
+        lib_a_src.push_str(&format!(
+            "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  vk = i64.const {}\n  vr = i64.add vx vk\n  return vr\n}}\n}}\n",
+            i * 7
+        ));
+    }
+
+    let mut lib_b_src = String::from(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "compute" 0
+export 0 func "main" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  ; Cross-lib call.sym + intra-lib direct call + intra-lib ref.func/call.dyn
+  vi0 = i32.const 0
+  va = call.sym 0 vi0 (vx)
+  vb = call 1 (va)
+  vfn = ref.func 2
+  vc = call.dyn (i64) -> (i64) vfn (vb)
+  return vc
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  return_call 3 (vx)
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 1
+  vr = i64.add vx v1
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v3 = i64.const 3
+  vr = i64.add vx v3
+  return vr
+}
+}
+"#,
+    );
+    for i in 4..20 {
+        lib_b_src.push_str(&format!(
+            "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  vk = i64.const {}\n  vr = i64.add vx vk\n  return vr\n}}\n}}\n",
+            i * 11
+        ));
+    }
+
+    let u_a = unit(&lib_a_src);
+    let u_b = unit(&lib_b_src);
+    // Expected: compute(14) = 14*2 + 10 = 38; func1->tail func3: 38 + 3 = 41; call.dyn func2: 41 + 1 = 42.
+
+    let dir_path = std::env::temp_dir().join(format!(
+        "temen-rt-pic-lazy-codedir-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_path);
+
+    // 1. Cold lazy PIC run via CodeCache::with_disk_dir(...).with_lazy(true).
+    let cold_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open cold CodeDir"),
+    )
+    .with_lazy(true);
+    let a1 = cold_cache
+        .get_or_compile_library_cranelift(&u_a)
+        .expect("cold lazy a");
+    let b1 = cold_cache
+        .get_or_compile_library_cranelift(&u_b)
+        .expect("cold lazy b");
+    assert!(a1.is_lazy() && b1.is_lazy());
+    assert_eq!(a1.lazy_compiled_count(), 0);
+    assert_eq!(b1.lazy_compiled_count(), 0);
+    assert_eq!(cold_cache.disk_replays(), 0);
+
+    let prog1 = link_libraries(&[a1.clone(), b1.clone()], Some("main")).expect("link cold");
+    let out1 = run_linked(&prog1, &[14], RunConfig::default());
+    assert_eq!(out1.exit, ContextExit::Returned(vec![42]));
+    // Only the called functions compiled: lib_a = {0, 1} (2/18), lib_b = {0, 1, 2, 3} (4/20).
+    assert_eq!(a1.lazy_compiled_count(), 2);
+    assert_eq!(b1.lazy_compiled_count(), 4);
+    assert_eq!(a1.lazy_disk_replays(), 0);
+    assert_eq!(b1.lazy_disk_replays(), 0);
+    cold_cache.flush_code_dir();
+
+    // 2. Warm lazy PIC run on a brand-new CodeCache: ZERO Cranelift compiles!
+    let warm_cache = CodeCache::with_disk_dir(
+        temen_runtime::CodeDir::open(&dir_path).expect("open warm CodeDir"),
+    )
+    .with_lazy(true);
+    let a2 = warm_cache
+        .get_or_compile_library_cranelift(&u_a)
+        .expect("warm lazy a");
+    let b2 = warm_cache
+        .get_or_compile_library_cranelift(&u_b)
+        .expect("warm lazy b");
+    assert!(a2.is_lazy() && b2.is_lazy());
+    assert_eq!(warm_cache.disk_replays(), 2);
+    // Before running, ZERO guest functions have been validated or compiled!
+    assert_eq!(a2.lazy_compiled_count(), 0);
+    assert_eq!(b2.lazy_compiled_count(), 0);
+    assert_eq!(a2.lazy_disk_replays(), 0);
+    assert_eq!(b2.lazy_disk_replays(), 0);
+
+    let prog2 = link_libraries(&[a2.clone(), b2.clone()], Some("main")).expect("link warm");
+    let out2 = run_linked(&prog2, &[14], RunConfig::default());
+    assert_eq!(out2.exit, ContextExit::Returned(vec![42]));
+    assert_eq!(out2.fuel_used, out1.fuel_used);
+    assert_eq!(
+        a2.lazy_compiled_count(),
+        0,
+        "warm lazy lib_a must compile 0 funcs"
+    );
+    assert_eq!(
+        b2.lazy_compiled_count(),
+        0,
+        "warm lazy lib_b must compile 0 funcs"
+    );
+    assert_eq!(
+        a2.lazy_disk_replays(),
+        2,
+        "warm lazy lib_a replays only its 2 called funcs"
+    );
+    assert_eq!(
+        b2.lazy_disk_replays(),
+        4,
+        "warm lazy lib_b replays only its 4 called funcs"
+    );
+
+    // 3. Second domain instantiated from the same warm LinkedProgram reuses already-replayed code
+    //    with zero extra replays or compiles.
+    let out3 = run_linked(&prog2, &[14], RunConfig::default());
+    assert_eq!(out3.exit, ContextExit::Returned(vec![42]));
+    assert_eq!(a2.lazy_compiled_count(), 0);
+    assert_eq!(b2.lazy_compiled_count(), 0);
+    assert_eq!(a2.lazy_disk_replays(), 2);
+    assert_eq!(b2.lazy_disk_replays(), 4);
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
