@@ -1,18 +1,22 @@
-/* Shared AddressSpace-backed guest allocator core (#3271, Invariant 15).
+/* Shared AddressSpace-backed guest allocator core (#3271, #3447, Invariant 15).
  *
- * Included by both:
+ * Included by:
  *   - `crates/temen-llvm/dlmalloc/libtemen_alloc.c` -> `crates/temen-runtime/assets/libtemen_alloc.temeno`
  *     (the standard compile-once Stage 4 PIC guest allocator: exports `malloc`, `free`, `calloc`,
  *      `realloc`, `aligned_alloc`, `malloc_trim`, `malloc_usable_size`, `temen_alloc_init`;
- *      imports only `vm_map`, `vm_unmap`, `vm_page_size`).
+ *      imports `vm_map`, `vm_map_any`, `vm_unmap`, `vm_page_size`).
  *   - `browser/playground-heap/pg_heap.c` -> `browser/web/assets/pg_heap.temeno`
  *     (the C playground heap, parameterized via `TEMEN_ALLOC_PLAYGROUND` to keep glibc-style
  *      `free()` diagnostics and `POWERBOX_HEAP_BRK`/`TOP` seeding).
+ *   - `crates/temen-llvm/dlmalloc/temen_dlmalloc.c` -> `crates/temen-llvm/dlmalloc/dlmalloc.ll`
+ *     (the whole-program LLVM on-ramp's auto-linked C heap (`link_heap`), parameterized via
+ *      `TEMEN_ALLOC_NO_EXPLICIT` + non-static `DLMALLOC_EXPORT` and `POWERBOX_HEAP_BRK`/`TOP`
+ *      high-water tracking so it coexists cleanly with `libtemen_gc` and all `map_any` allocators).
  *
  * Strictly mechanism-level memory allocation over `AddressSpace`: implements no GC and no object
  * model (`GC.md`). Reclaims freed pages back to `Budget.mem` via `__vm_unmap` (both on large-chunk
- * frees and via `sys_trim` / `release_unused_segments`) and skips `-EEXIST` collisions with
- * `SharedRegion` mappings (#3173).
+ * frees and via `sys_trim` / `release_unused_segments`) and requests VA spans from the kernel
+ * `__vm_map_any` broker so independent allocators never collide.
  */
 #ifndef TEMEN_ALLOC_CORE_H
 #define TEMEN_ALLOC_CORE_H
@@ -154,7 +158,7 @@ static int temen_munmap(void *ptr, size_t req_size) {
   return 0;
 }
 
-#ifndef TEMEN_ALLOC_PLAYGROUND
+#if !defined(TEMEN_ALLOC_PLAYGROUND) && !defined(TEMEN_ALLOC_NO_EXPLICIT)
 /* Optional explicit initialization before the first allocation:
  * - `temen_alloc_init(0, 0)`: explicit zero-config kernel-brokered `map_any` mode.
  * - `temen_alloc_init(base, limit)` (`base != 0`): confine mappings to `[base, limit)` for
@@ -197,9 +201,13 @@ static int temen_alloc_init_impl(size_t base, size_t limit) {
 #endif
 
 /* Configure Doug Lea's dlmalloc 2.8.6 (`malloc.c`, vendored verbatim, MIT-0).
- * All internal entry points remain `static` so the wrapper controls the exact export surface. */
+ * By default all internal entry points remain `static` so the wrapper controls the exact export
+ * surface; `temen_dlmalloc.c` overrides `DLMALLOC_EXPORT` to empty for `gen.sh` internalization. */
 #define USE_DL_PREFIX 1
+#ifndef DLMALLOC_EXPORT
 #define DLMALLOC_EXPORT static
+#define TEMEN_ALLOC_STATIC_USABLE_SIZE 1
+#endif
 #define HAVE_MORECORE 0
 #define HAVE_MMAP 1
 #define HAVE_MREMAP 0
@@ -224,7 +232,9 @@ static int temen_alloc_init_impl(size_t base, size_t limit) {
 #define ABORT __builtin_trap()
 #endif
 
+#ifdef TEMEN_ALLOC_STATIC_USABLE_SIZE
 static size_t dlmalloc_usable_size(void *mem);
+#endif
 #include "malloc.c"
 
 #endif /* TEMEN_ALLOC_CORE_H */

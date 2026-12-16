@@ -239,6 +239,10 @@ fn run_capture(ctx: &Ctx, func: u32, back: Arc<Region>, stdin: &[u8], seed_data:
                 grant_name: "memory".into(),
                 op: 3,
             }),
+            "vm_map_any" => Some(ImportSlotRule::NamedOp {
+                grant_name: "memory".into(),
+                op: 5,
+            }),
             "vm_region_create" => Some(ImportSlotRule::NamedOp {
                 grant_name: "addrspace".into(),
                 op: 5,

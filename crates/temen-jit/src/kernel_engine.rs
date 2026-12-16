@@ -2188,6 +2188,33 @@ impl KernelMemory {
             demand_limit,
         )))
     }
+
+    fn unmap_range_inner(
+        &self,
+        offset: u64,
+        len: u64,
+        release_reservation: bool,
+    ) -> Result<(), i64> {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, _rounded_end) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
+        let span_len = (last - first + 1) * page;
+        if release_reservation {
+            va_reservation_remove(&mut st.reservations, offset, span_len);
+        }
+        self.wp_clear_range(first as usize, (last + 1) as usize);
+        self.window.unmap_to_none(offset, span_len)?;
+        for pg in first..=last {
+            st.backed.remove(&pg);
+            if (pg as usize) < st.prots.len() {
+                st.prots[pg as usize] = PageProt::None;
+            }
+        }
+        self.sync_access_table(first, last, PageProt::None);
+        self.map_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
 }
 
 impl GuestMem for KernelMemory {
@@ -2508,23 +2535,11 @@ impl GuestMem for KernelMemory {
     }
 
     fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
-        let page = self.page_size();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, _rounded_end) =
-            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
-        let span_len = (last - first + 1) * page;
-        va_reservation_remove(&mut st.reservations, offset, span_len);
-        self.wp_clear_range(first as usize, (last + 1) as usize);
-        self.window.unmap_to_none(offset, span_len)?;
-        for pg in first..=last {
-            st.backed.remove(&pg);
-            if (pg as usize) < st.prots.len() {
-                st.prots[pg as usize] = PageProt::None;
-            }
-        }
-        self.sync_access_table(first, last, PageProt::None);
-        self.map_version.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.unmap_range_inner(offset, len, true)
+    }
+
+    fn unmap_region(&self, offset: u64, len: u64) -> Result<(), i64> {
+        self.unmap_range_inner(offset, len, false)
     }
 
     fn tail_anon_bytes(&self, declared: u64) -> u64 {

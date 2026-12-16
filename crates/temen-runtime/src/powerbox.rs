@@ -6596,7 +6596,7 @@ fn dispatch_shared_region(
             };
             let win_off = *args.first().unwrap_or(&0) as u64;
             let len = *args.get(1).unwrap_or(&0) as u64;
-            match mem.unmap_range(win_off, len) {
+            match mem.unmap_region(win_off, len) {
                 Ok(()) => CapResult::ready1(0),
                 Err(e) => CapResult::ready1(e),
             }

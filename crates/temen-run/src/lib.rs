@@ -577,7 +577,7 @@ fn canonical_cap_name(import: &str) -> Option<&'static str> {
         "stream_read" => "stdin",
         "stderr" => "stderr",
         "exit" => "exit",
-        "vm_map" | "vm_unmap" | "vm_protect" | "vm_page_size" => "addrspace",
+        "vm_map" | "vm_unmap" | "vm_protect" | "vm_page_size" | "vm_map_any" => "addrspace",
         "vm_jit_compile"
         | "vm_jit_compile_linked"
         | "vm_jit_invoke2"
