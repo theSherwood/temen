@@ -209,7 +209,30 @@ fn speed_link_micropython_validates_under_red_zone_3400() {
     let bytes = std::fs::read(repo_root.join("browser/web/assets/micropython_snapshot.temen"))
         .expect("read micropython_snapshot.temen");
     let m = temen_encode::decode_module(&bytes).expect("decode micropython_snapshot.temen");
-    let linked = temen_opt::optimize_linked(&m, temen_opt::LinkOpt::Speed);
+    #[allow(unused_mut)]
+    let mut linked = temen_opt::optimize_linked(&m, temen_opt::LinkOpt::Speed);
+    // Windows does not enable `setjmp_rt`; stub the tiny `setjmp`/`longjmp` wrappers so Windows
+    // still compiles and validates every other `--opt:speed` function (including the culprit loop).
+    #[cfg(not(unix))]
+    for f in &mut linked.funcs {
+        let uses_setjmp = f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    temen_ir::Inst::SetJmp { .. } | temen_ir::Inst::LongJmp { .. }
+                )
+            })
+        });
+        if uses_setjmp {
+            f.blocks = vec![Block {
+                parent: 0,
+                captures: vec![],
+                params: f.params.clone(),
+                insts: vec![],
+                term: Terminator::Unreachable,
+            }];
+        }
+    }
     let min_reserved_log2 = linked
         .memory
         .map(|mc| temen_ir::default_reserved_log2().max(mc.size_log2));

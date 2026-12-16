@@ -5931,11 +5931,12 @@ mod tests {
         //     allows block 1 to compare reloaded `slot[16]` against `mem_reserved` and select
         //     rematerialized `slot[8] + 40` in `csel` — AND clobbering `slot[8]` before block 1
         //     MUST break the tie and reject the access.
+        let page_movz = 0xD280_000Au32 | (((crate::mem::page_size() as u32) & 0xffff) << 5);
         let slot_copy_ok = words_to_bytes(&[
             0xD100_83FF, // sub sp, sp, #32
             0xF940_0C48, // ldr x8, [x2, #24]       (MemBase)
             0xF940_1049, // ldr x9, [x2, #32]       (MemReserved)
-            0xD282_000A, // movz x10, #4096
+            page_movz,   // movz x10, #page_size
             0xEB0A_013F, // cmp x9, x10
             0x9A8A_812A, // csel x10, x9, x10, hi   (MemGuard)
             0xF900_07E4, // str x4, [sp, #8]        (slot[8] = x4)
@@ -5961,7 +5962,7 @@ mod tests {
             0xD100_83FF, // sub sp, sp, #32
             0xF940_0C48, // ldr x8, [x2, #24]
             0xF940_1049, // ldr x9, [x2, #32]
-            0xD282_000A, // movz x10, #4096
+            page_movz,   // movz x10, #page_size
             0xEB0A_013F, // cmp x9, x10
             0x9A8A_812A, // csel x10, x9, x10, hi
             0xF900_07E4, // str x4, [sp, #8]
