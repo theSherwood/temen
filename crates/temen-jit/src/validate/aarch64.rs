@@ -1573,6 +1573,11 @@ struct State {
     slots: Vec<Slot>,
     checked: bool,
     copies: Vec<(u8, CopyOf)>,
+    /// Cross-block affine slot-to-slot ties `(dst, src, disp)` (`src < dst`), meaning
+    /// `slot[dst] == slot[src] + disp`, mirroring `validate::x86::State::slot_copies` (#2788,
+    /// #3400) so rematerialized `slot[src] + disp` matches a spilled reload of `slot[dst]` across
+    /// block boundaries.
+    slot_copies: Vec<(i16, i16, i32)>,
 }
 
 impl State {
@@ -1582,6 +1587,7 @@ impl State {
             slots: Vec::new(),
             checked: false,
             copies: Vec::new(),
+            slot_copies: Vec::new(),
         }
     }
 
@@ -1633,17 +1639,23 @@ impl State {
             CopyOf::Slot(o, _) => i64::from(o).saturating_add(8) <= lo || i64::from(o) >= hi,
             CopyOf::Reg(_, _) => true,
         });
+        self.slot_copies.retain(|&(d, s, _)| {
+            (i64::from(d).saturating_add(8) <= lo || i64::from(d) >= hi)
+                && (i64::from(s).saturating_add(8) <= lo || i64::from(s) >= hi)
+        });
     }
 
     fn clear_slots(&mut self) {
         self.slots.clear();
         self.copies.retain(|&(_, c)| matches!(c, CopyOf::Reg(_, _)));
+        self.slot_copies.clear();
     }
 
     fn clear_data_slots(&mut self) {
         self.slots
             .retain(|s| matches!(s.fact, Fact::Saved(_) | Fact::RetAddr));
         self.copies.retain(|&(_, c)| matches!(c, CopyOf::Reg(_, _)));
+        self.slot_copies.clear();
     }
 
     fn meet_from(&mut self, other: &State, widen_header: bool) {
@@ -1697,8 +1709,9 @@ impl State {
             }
         }
         self.slots = next;
-        // Intersect identical copies.
+        // Intersect identical copies and slot-to-slot ties.
         self.copies.retain(|c| other.copies.contains(c));
+        self.slot_copies.retain(|c| other.slot_copies.contains(c));
     }
 
     /// True iff every fact promised by `target` is implied by `self`.
@@ -1718,6 +1731,11 @@ impl State {
         }
         for tc in &target.copies {
             if !self.copies.contains(tc) {
+                return false;
+            }
+        }
+        for tc in &target.slot_copies {
+            if !self.slot_copies.contains(tc) {
                 return false;
             }
         }
@@ -2668,6 +2686,33 @@ fn transfer_slice(
             _ => {}
         }
     }
+    for &(dst_off, src_off, disp) in &state.slot_copies {
+        let dst64 = i64::from(dst_off);
+        let src64 = i64::from(src_off);
+        let sv_dst = if let Some(&(_, s)) = slot_vals.iter().find(|&&(o, _)| o == dst64) {
+            s
+        } else {
+            let s = Sym {
+                id: next_id,
+                off: 0,
+            };
+            next_id += 1;
+            slot_vals.push((dst64, s));
+            s
+        };
+        let sv_src = if let Some(&(_, s)) = slot_vals.iter().find(|&&(o, _)| o == src64) {
+            s
+        } else {
+            let s = Sym {
+                id: next_id,
+                off: 0,
+            };
+            next_id += 1;
+            slot_vals.push((src64, s));
+            s
+        };
+        unify(&mut sym, &mut slot_vals, sv_dst, sv_src, i64::from(disp));
+    }
 
     fn set_reg(
         st: &mut State,
@@ -2743,6 +2788,54 @@ fn transfer_slice(
                 let entry = (dst, CopyOf::Slot(off16, d32));
                 if !st.copies.contains(&entry) {
                     st.copies.push(entry);
+                }
+            }
+        }
+    }
+
+    /// Record cross-block `CopyOf::Slot` ties for all live registers sharing `sv.id` and
+    /// `slot_copies` ties `(dst, src, disp)` (`src < dst`) against every other tracked slot
+    /// sharing `sv.id` after an 8-byte store to `slot_off`.
+    fn record_store_slot_ties(
+        st: &mut State,
+        syms: &[Sym; 32],
+        slot_vals: &[(i64, Sym)],
+        slot_off: i64,
+        sv: Sym,
+    ) {
+        let Ok(off16) = i16::try_from(slot_off) else {
+            return;
+        };
+        for (r, rs) in syms.iter().enumerate().take(31) {
+            if rs.id == sv.id {
+                if let Some(d) = rs
+                    .off
+                    .checked_sub(sv.off)
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    let entry = (r as u8, CopyOf::Slot(off16, d));
+                    if !st.copies.contains(&entry) {
+                        st.copies.push(entry);
+                    }
+                }
+            }
+        }
+        for &(other_off, ov) in slot_vals {
+            if other_off == slot_off || ov.id != sv.id {
+                continue;
+            }
+            let Ok(other16) = i16::try_from(other_off) else {
+                continue;
+            };
+            let (dst16, src16, raw_d) = if off16 > other16 {
+                (off16, other16, sv.off.checked_sub(ov.off))
+            } else {
+                (other16, off16, ov.off.checked_sub(sv.off))
+            };
+            if let Some(d) = raw_d.and_then(|v| i32::try_from(v).ok()) {
+                let entry = (dst16, src16, d);
+                if !st.slot_copies.contains(&entry) {
+                    st.slot_copies.push(entry);
                 }
             }
         }
@@ -2908,22 +3001,7 @@ fn transfer_slice(
                             slot_vals.retain(|&(o, _)| o + 8 <= off || o >= off + 8);
                             if let Some(sv) = reg_sym(&sym, src, false) {
                                 slot_vals.push((off, sv));
-                                if let Ok(off16) = i16::try_from(off) {
-                                    for (r, rs) in sym.iter().enumerate().take(31) {
-                                        if rs.id == sv.id {
-                                            if let Some(d) = rs
-                                                .off
-                                                .checked_sub(sv.off)
-                                                .and_then(|v| i32::try_from(v).ok())
-                                            {
-                                                let entry = (r as u8, CopyOf::Slot(off16, d));
-                                                if !state.copies.contains(&entry) {
-                                                    state.copies.push(entry);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                record_store_slot_ties(&mut state, &sym, &slot_vals, off, sv);
                             }
                             frame_write(FrameWrite::At {
                                 lo: off,
@@ -2941,22 +3019,9 @@ fn transfer_slice(
                             for (slot_off, reg_idx) in [(off, rt), (off.saturating_add(8), rt2)] {
                                 if let Some(sv) = reg_sym(&sym, reg_idx, false) {
                                     slot_vals.push((slot_off, sv));
-                                    if let Ok(off16) = i16::try_from(slot_off) {
-                                        for (r, rs) in sym.iter().enumerate().take(31) {
-                                            if rs.id == sv.id {
-                                                if let Some(d) = rs
-                                                    .off
-                                                    .checked_sub(sv.off)
-                                                    .and_then(|v| i32::try_from(v).ok())
-                                                {
-                                                    let entry = (r as u8, CopyOf::Slot(off16, d));
-                                                    if !state.copies.contains(&entry) {
-                                                        state.copies.push(entry);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    record_store_slot_ties(
+                                        &mut state, &sym, &slot_vals, slot_off, sv,
+                                    );
                                 }
                             }
                             frame_write(FrameWrite::At {
@@ -5860,6 +5925,64 @@ mod tests {
         assert!(
             f.is_empty(),
             "64-bit alignment mask on u32 index under DynamicVmCtx rejected: {f:?}"
+        );
+
+        // 15. Cross-block affine `slot_copies` (`#3400`): `slot[16] = slot[8] + 40` in block 0
+        //     allows block 1 to compare reloaded `slot[16]` against `mem_reserved` and select
+        //     rematerialized `slot[8] + 40` in `csel` — AND clobbering `slot[8]` before block 1
+        //     MUST break the tie and reject the access.
+        let page_movz = 0xD280_000Au32 | (((crate::mem::page_size() as u32) & 0xffff) << 5);
+        let slot_copy_ok = words_to_bytes(&[
+            0xD100_83FF, // sub sp, sp, #32
+            0xF940_0C48, // ldr x8, [x2, #24]       (MemBase)
+            0xF940_1049, // ldr x9, [x2, #32]       (MemReserved)
+            page_movz,   // movz x10, #page_size
+            0xEB0A_013F, // cmp x9, x10
+            0x9A8A_812A, // csel x10, x9, x10, hi   (MemGuard)
+            0xF900_07E4, // str x4, [sp, #8]        (slot[8] = x4)
+            0x9100_A085, // add x5, x4, #40
+            0xF900_0BE5, // str x5, [sp, #16]       (slot[16] = slot[8] + 40)
+            0x1400_0001, // b +4 (force block split)
+            0xF940_07EB, // ldr x11, [sp, #8]
+            0x9100_A16B, // add x11, x11, #40       (x11 = slot[8] + 40)
+            0xF940_0BEC, // ldr x12, [sp, #16]      (x12 = slot[16] == x11)
+            0xEB09_019F, // cmp x12, x9
+            0x9A8B_214D, // csel x13, x10, x11, hs  (selects x11 using x12's comparison)
+            0xF86D_6900, // ldr x0, [x8, x13]
+            0x9100_83FF, // add sp, sp, #32
+            0xD65F_03C0, // ret
+        ]);
+        let f = check(&slot_copy_ok, &[], Entry::Guest(&dyn_guest), frame0);
+        assert!(
+            f.is_empty(),
+            "valid cross-block slot_copies rematerialization rejected: {f:?}"
+        );
+
+        let slot_copy_clobbered = words_to_bytes(&[
+            0xD100_83FF, // sub sp, sp, #32
+            0xF940_0C48, // ldr x8, [x2, #24]
+            0xF940_1049, // ldr x9, [x2, #32]
+            page_movz,   // movz x10, #page_size
+            0xEB0A_013F, // cmp x9, x10
+            0x9A8A_812A, // csel x10, x9, x10, hi
+            0xF900_07E4, // str x4, [sp, #8]
+            0x9100_A085, // add x5, x4, #40
+            0xF900_0BE5, // str x5, [sp, #16]
+            0xF900_07E6, // str x6, [sp, #8]        (CLOBBER slot[8] — breaks tie!)
+            0x1400_0001, // b +4
+            0xF940_07EB, // ldr x11, [sp, #8]       (now x6, NOT x4!)
+            0x9100_A16B, // add x11, x11, #40       (x6 + 40, UNCHECKED!)
+            0xF940_0BEC, // ldr x12, [sp, #16]
+            0xEB09_019F, // cmp x12, x9
+            0x9A8B_214D, // csel x13, x10, x11, hs
+            0xF86D_6900, // ldr x0, [x8, x13]       (MUST REJECT!)
+            0x9100_83FF, // add sp, sp, #32
+            0xD65F_03C0, // ret
+        ]);
+        let f = check(&slot_copy_clobbered, &[], Entry::Guest(&dyn_guest), frame0);
+        assert!(
+            has(&f, "unconfined indexed window access"),
+            "clobbered slot_copies tie escaped rejection: {f:?}"
         );
     }
 

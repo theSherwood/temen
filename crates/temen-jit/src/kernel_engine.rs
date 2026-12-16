@@ -8726,6 +8726,74 @@ impl<'a> FreezeCtx<'a> {
     }
 }
 
+/// Entry-hoisted value lowered either as a direct CLIF SSA `Value` (`!uses_setjmp` functions in
+/// valid D74 dominance order) or as a Cranelift `Variable` (`setjmp` functions whose live state is
+/// laundered across `_setjmp`, or fallback when an unverified IR lacks dominance order).
+#[derive(Clone, Copy)]
+enum SsaVal {
+    Val(Value),
+    Var(Variable),
+}
+
+impl SsaVal {
+    #[inline]
+    fn read(self, b: &mut FunctionBuilder) -> Value {
+        match self {
+            SsaVal::Val(v) => v,
+            SsaVal::Var(var) => b.use_var(var),
+        }
+    }
+
+    #[cfg(setjmp_rt)]
+    #[inline]
+    fn as_var(self) -> Variable {
+        match self {
+            SsaVal::Var(var) => var,
+            SsaVal::Val(_) => unreachable!("setjmp functions always lower with SsaVal::Var"),
+        }
+    }
+}
+
+/// Per-IR-block SSA value table for cross-block captures and freeze stubs (`#3400`).
+///
+/// Using direct CLIF `Value`s when `!uses_setjmp` avoids declaring thousands of Cranelift
+/// `Variable`s on unsealed blocks, which previously forced Cranelift's SSA builder to thread
+/// hundreds of speculative loop-header phi parameters across nested loops and blow past the
+/// 16 KiB red-zone stack-frame limit (`validate::x86::RED_ZONE`).
+enum BlockVals {
+    Ssa(Vec<Vec<Value>>),
+    Vars(Vec<Vec<Variable>>),
+}
+
+impl BlockVals {
+    #[inline]
+    fn read(&self, bi: usize, slot: usize, b: &mut FunctionBuilder) -> Value {
+        match self {
+            BlockVals::Ssa(vals) => vals[bi][slot],
+            BlockVals::Vars(vars) => b.use_var(vars[bi][slot]),
+        }
+    }
+
+    #[inline]
+    fn define(&mut self, bi: usize, slot: usize, val: Value, b: &mut FunctionBuilder) {
+        match self {
+            BlockVals::Ssa(vals) => {
+                debug_assert_eq!(vals[bi].len(), slot);
+                vals[bi].push(val);
+            }
+            BlockVals::Vars(vars) => b.def_var(vars[bi][slot], val),
+        }
+    }
+
+    #[cfg(setjmp_rt)]
+    fn as_vars(&self) -> &[Vec<Variable>] {
+        match self {
+            BlockVals::Vars(vars) => vars,
+            BlockVals::Ssa(_) => unreachable!("setjmp functions always lower with BlockVals::Vars"),
+        }
+    }
+}
+
 /// Specific IR point where a cold `TRAP_FREEZE` stub captures live values.
 #[derive(Clone, Copy)]
 enum FreezeSite<'a> {
@@ -8737,7 +8805,7 @@ enum FreezeSite<'a> {
         target: u32,
         edge_args: &'a [ValIdx],
         vals: &'a [Value],
-        block_vars: &'a [Vec<Variable>],
+        block_vals: &'a BlockVals,
     },
     /// Instruction site `(bi, inst_idx)` inside `lower_inst` or `emit_setjmp`.
     Inst {
@@ -8745,7 +8813,7 @@ enum FreezeSite<'a> {
         inst_idx: usize,
         include_self_operands: bool,
         vals: &'a [Value],
-        block_vars: &'a [Vec<Variable>],
+        block_vals: &'a BlockVals,
     },
 }
 
@@ -8763,15 +8831,15 @@ struct LowerCtx<'a> {
     min_reserved: u64,
     unit_id: u32,
     ref_func_slots: Option<&'a [u32]>,
-    vmctx: Variable,
-    sret: Option<Variable>,
+    vmctx: SsaVal,
+    sret: Option<SsaVal>,
     results: &'a [ValType],
-    mem_base: Option<Variable>,
-    mem_reserved: Option<Variable>,
-    mem_guard: Variable,
+    mem_base: Option<SsaVal>,
+    mem_reserved: Option<SsaVal>,
+    mem_guard: SsaVal,
     /// Precomputed loop-invariant `usub_sat(mem_reserved, need - 1)` values in `entry_setup` for
     /// `BoundMode::DynamicVmCtx`, keyed by `need = width + offset`.
-    dyn_limits: std::collections::HashMap<u64, Variable>,
+    dyn_limits: std::collections::HashMap<u64, SsaVal>,
     /// Register-threaded `FuelCell.remaining`, passed in/out across guest calls (#3288),
     /// decremented inline at IR safepoints, and flushed back to `*vmctx.fuel` only at host
     /// boundaries, `setjmp`, traps, and safepoint slow paths (#3285).
@@ -8780,8 +8848,15 @@ struct LowerCtx<'a> {
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
     /// Shared per-function `[u64; FREEZE_BUF_WORDS]` marshalling buffer for `krt_freeze_frame` (#3458).
     freeze_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
-    /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_var))`.
-    demand_page: Option<(u64, u32, Variable)>,
+    /// Maximum `sret` return buffer size in bytes across all calls in this function (`#3400`).
+    max_sret_bytes: u32,
+    /// Shared per-function `sret` return buffer reused across all `Call`/`CallIndirect`/`CallSym`
+    /// sites (`#3400`).
+    sret_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
+    /// Shared per-function 8-byte output slot reused across `ThreadJoin` and `ContResume` (`#3400`).
+    out_slot_8: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
+    /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_val))`.
+    demand_page: Option<(u64, u32, SsaVal)>,
     /// True when the function contains `Inst::SetJmp`, so every exit drops this frame's checkpoints.
     #[cfg_attr(not(setjmp_rt), allow(dead_code))]
     setjmp_leave: bool,
@@ -8792,7 +8867,7 @@ struct LowerCtx<'a> {
     /// Stage 4 (`#3192`): PIC GOT layout/index maps when compiling a shared library.
     pic: Option<&'a PicLowerInfo>,
     /// Stage 4 (`#3192`): entry-hoisted `vmctx.got` (`Fact::Got`) when `pic.is_some()`.
-    got_var: Option<Variable>,
+    got_var: Option<SsaVal>,
     /// True when `call.dyn` / `return_call.dyn` targets may carry a non-zero `KernelFnRecord.got`
     /// (PIC libraries, or base modules that may dynamically install PIC libraries via `cap_id::JIT`
     /// or `CAP_DYN_TYPE_ID`). Standalone non-PIC modules omit the `rec_got` load and swap branch
@@ -8800,8 +8875,43 @@ struct LowerCtx<'a> {
     has_pic_callees: bool,
     /// Phase 3 (`#3319`): cold-path `TRAP_FREEZE` frame capture context (`Some` when `freezable`).
     freeze: Option<FreezeCtx<'a>>,
-    trap_blk: ClifBlock,
+    trap_blk: core::cell::Cell<Option<ClifBlock>>,
     unwind_blk: ClifBlock,
+}
+
+impl LowerCtx<'_> {
+    fn get_sret_buf(&self, b: &mut FunctionBuilder) -> cranelift_codegen::ir::StackSlot {
+        if let Some(s) = self.sret_buf.get() {
+            return s;
+        }
+        debug_assert!(self.max_sret_bytes > 0);
+        let s = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            self.max_sret_bytes,
+            3,
+        ));
+        self.sret_buf.set(Some(s));
+        s
+    }
+
+    fn get_out_slot_8(&self, b: &mut FunctionBuilder) -> cranelift_codegen::ir::StackSlot {
+        if let Some(s) = self.out_slot_8.get() {
+            return s;
+        }
+        let s = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        self.out_slot_8.set(Some(s));
+        s
+    }
+
+    fn get_trap_blk(&self, b: &mut FunctionBuilder) -> ClifBlock {
+        if let Some(tb) = self.trap_blk.get() {
+            return tb;
+        }
+        let tb = b.create_block();
+        b.append_block_param(tb, I64);
+        self.trap_blk.set(Some(tb));
+        tb
+    }
 }
 
 /// Fail-closed check for whether a module's `fn_table` may ever hold a PIC `KernelFnRecord` with
@@ -9021,6 +9131,146 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
     false
 }
 
+/// Scan `f` for the maximum `sret` return-buffer size in bytes across all calls so `LowerCtx`
+/// can allocate one shared `sret_buf` per function (`#3400`).
+fn collect_max_sret_bytes(m: &IrModule, f: &Func, is_pic: bool) -> u32 {
+    let mut max_results = 0usize;
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            let results: Option<&[ValType]> = match inst {
+                Inst::Call { func, .. } => {
+                    m.funcs.get(*func as usize).map(|c| c.results.as_slice())
+                }
+                Inst::CallIndirect(c) => func_sig(m, c.ty).ok().map(|ft| ft.results.as_slice()),
+                Inst::CallSym(c) if is_pic => {
+                    m.import_op_sig(c.import, 0).map(|ft| ft.results.as_slice())
+                }
+                _ => None,
+            };
+            if let Some(res) = results {
+                if uses_sret(res) {
+                    max_results = max_results.max(res.len());
+                }
+            }
+        }
+    }
+    (max_results * 8) as u32
+}
+
+/// Compute CFG reachability from block `0` and check whether all reachable blocks satisfy D74
+/// dominance-certificate order (`parent < bi`, captures from strict ancestors, edges targeting
+/// blocks whose parent dominates the source). Linear O(N + E) via Euler-tour intervals.
+fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
+    let n = f.blocks.len();
+    let mut reachable = vec![false; n];
+    if n == 0 {
+        return (reachable, true);
+    }
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(bi) = stack.pop() {
+        let mut push = |t: u32| {
+            let ti = t as usize;
+            if ti < n && !reachable[ti] {
+                reachable[ti] = true;
+                stack.push(ti);
+            }
+        };
+        match &f.blocks[bi].term {
+            Terminator::Br { target, .. } => push(*target),
+            Terminator::BrIf {
+                then_blk, else_blk, ..
+            } => {
+                push(*then_blk);
+                push(*else_blk);
+            }
+            Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for &(t, _) in targets {
+                    push(t);
+                }
+                push(default.0);
+            }
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
+
+    for (bi, blk) in f.blocks.iter().enumerate().skip(1) {
+        if !reachable[bi] {
+            continue;
+        }
+        let p = blk.parent as usize;
+        if p >= bi || !reachable[p] {
+            return (reachable, false);
+        }
+    }
+
+    // O(N) Euler-tour numbering over reachable blocks' `parent` tree.
+    let mut size = vec![1u32; n];
+    let mut pre = vec![0u32; n];
+    for bi in (1..n).rev() {
+        if reachable[bi] {
+            let p = f.blocks[bi].parent as usize;
+            size[p] += size[bi];
+        }
+    }
+    let mut cursor = vec![1u32; n];
+    for bi in 1..n {
+        if reachable[bi] {
+            let p = f.blocks[bi].parent as usize;
+            pre[bi] = pre[p] + cursor[p];
+            cursor[p] += size[bi];
+        }
+    }
+    let is_ancestor = |anc: usize, cur: usize| -> bool {
+        pre[anc] <= pre[cur] && pre[cur] < pre[anc] + size[anc]
+    };
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        for &(ab, _) in &blk.captures {
+            let abu = ab as usize;
+            if abu >= bi || !reachable[abu] || !is_ancestor(abu, bi) {
+                return (reachable, false);
+            }
+        }
+        let check_edge = |t: u32| -> bool {
+            let ti = t as usize;
+            if ti == 0 {
+                return true;
+            }
+            if ti >= n || !reachable[ti] {
+                return false;
+            }
+            let tp = f.blocks[ti].parent as usize;
+            is_ancestor(tp, bi)
+        };
+        let edges_ok = match &blk.term {
+            Terminator::Br { target, .. } => check_edge(*target),
+            Terminator::BrIf {
+                then_blk, else_blk, ..
+            } => check_edge(*then_blk) && check_edge(*else_blk),
+            Terminator::BrTable {
+                targets, default, ..
+            } => targets.iter().all(|&(t, _)| check_edge(t)) && check_edge(default.0),
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::Unreachable => true,
+        };
+        if !edges_ok {
+            return (reachable, false);
+        }
+    }
+    (reachable, true)
+}
+
 type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
 type VarLabelsMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
 
@@ -9058,6 +9308,9 @@ fn lower_func(
         return Err(KernelCompileError::Unsupported("setjmp"));
     }
 
+    let (reachable, dom_ok) = compute_reachable_and_dom_ok(f);
+    let use_direct_ssa = !uses_setjmp && dom_ok;
+
     let sret = uses_sret(&f.results);
     let mut ret_tys: Vec<Type> = Vec::with_capacity(1 + if sret { 0 } else { f.results.len() });
     ret_tys.push(I64); // threaded fuel_rem
@@ -9073,32 +9326,39 @@ fn lower_func(
     } else {
         (false, Vec::new())
     };
+    let max_sret_bytes = collect_max_sret_bytes(m, f, pic.is_some());
 
     let mut b = FunctionBuilder::new(clif_func, fb_ctx);
-    let vmctx_var = b.declare_var(I64);
-    let sret_var = sret.then(|| b.declare_var(I64));
-    let mem_base_var = has_mem.then(|| b.declare_var(I64));
-    let mem_reserved_var = has_dyn_mem.then(|| b.declare_var(I64));
-    let mem_guard_var = b.declare_var(I64);
     let fuel_rem_var = b.declare_var(I64);
-    let demand_page_var = (demand_pages > 0 && has_mem).then(|| b.declare_var(I64));
     let fp_var = uses_setjmp.then(|| b.declare_var(I64));
-    let got_var = pic.is_some().then(|| b.declare_var(I64));
 
-    // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
+    let bind_entry = |b: &mut FunctionBuilder, val: Value| -> SsaVal {
+        if use_direct_ssa {
+            SsaVal::Val(val)
+        } else {
+            let var = b.declare_var(I64);
+            b.def_var(var, val);
+            SsaVal::Var(var)
+        }
+    };
+
+    // Pre-create one CLIF block per lowered IR block, plus dedicated unwind block (trap_blk is
+    // created lazily on first `emit_jump_trap` so trap-free functions emit no dead block).
     let entry_setup = b.create_block();
     b.append_block_params_for_function_params(entry_setup);
 
-    let mut clif_blocks: Vec<ClifBlock> = Vec::with_capacity(f.blocks.len());
-    for blk in &f.blocks {
+    let mut clif_blocks: Vec<Option<ClifBlock>> = Vec::with_capacity(f.blocks.len());
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if use_direct_ssa && !reachable[bi] {
+            clif_blocks.push(None);
+            continue;
+        }
         let cb = b.create_block();
         for &pt in &blk.params {
             b.append_block_param(cb, clif_ty(pt)?);
         }
-        clif_blocks.push(cb);
+        clif_blocks.push(Some(cb));
     }
-    let trap_blk = b.create_block();
-    b.append_block_param(trap_blk, I64);
     let unwind_blk = b.create_block();
 
     // Entry setup block: bind vmctx, optional sret, and register-threaded fuel_rem, check stack
@@ -9107,10 +9367,8 @@ fn lower_func(
     b.seal_block(entry_setup);
     let entry_params: Vec<Value> = b.block_params(entry_setup).to_vec();
     let vmctx_val = entry_params[0];
-    b.def_var(vmctx_var, vmctx_val);
-    if let Some(sv) = sret_var {
-        b.def_var(sv, entry_params[1]);
-    }
+    let vmctx_ssa = bind_entry(&mut b, vmctx_val);
+    let sret_ssa = sret.then(|| bind_entry(&mut b, entry_params[1]));
     let fuel_in = entry_params[if sret { 2 } else { 1 }];
 
     // Always-on software stack-overflow check (STACK_GUARD.md) for any function that may make a
@@ -9137,35 +9395,37 @@ fn lower_func(
         rets[0] = b.ins().iconst(I64, -1);
         b.ins().return_(&rets);
         b.switch_to_block(stack_ok);
+        b.seal_block(stack_ov);
+        b.seal_block(stack_ok);
     }
 
     b.def_var(fuel_rem_var, fuel_in);
-    if let Some(mv) = mem_base_var {
+    let mem_base_ssa = has_mem.then(|| {
         let mem_base = b.ins().load(
             I64,
             MemFlags::trusted().with_readonly(),
             vmctx_val,
             OFF_MEM_BASE,
         );
-        b.def_var(mv, mem_base);
-    }
-    if let Some(gv) = got_var {
+        bind_entry(&mut b, mem_base)
+    });
+    let got_ssa = pic.is_some().then(|| {
         let got_ptr = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_GOT);
-        b.def_var(gv, got_ptr);
-    }
+        bind_entry(&mut b, got_ptr)
+    });
     if let Some(fv) = fp_var {
         let fp = b.ins().get_frame_pointer(I64);
         b.def_var(fv, fp);
     }
-    let demand_page = demand_page_var.map(|pv| {
+    let demand_page = (demand_pages > 0 && has_mem).then(|| {
         let tbl = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_PAGES);
-        b.def_var(pv, tbl);
+        let pv = bind_entry(&mut b, tbl);
         let shift = (mem::page_size() as u64).trailing_zeros();
         (demand_pages, shift, pv)
     });
 
     let mut dyn_limits = std::collections::HashMap::with_capacity(mem_needs.len());
-    if let Some(mr_var) = mem_reserved_var {
+    let (mem_reserved_ssa, mem_guard_ssa) = if has_dyn_mem {
         // Marked `readonly` so Cranelift DCE eliminates `OFF_MEM_RESERVED`, `umax`, and any
         // `usub_sat` limit that goes unused when all accesses are elided via `in_window` or
         // handled via `CheckedBases`.
@@ -9175,15 +9435,14 @@ fn lower_func(
             vmctx_val,
             OFF_MEM_RESERVED,
         );
-        b.def_var(mr_var, mem_reserved);
+        let mr_ssa = bind_entry(&mut b, mem_reserved);
         // Both `mem_reserved` and `page_size` are powers of two, so the trailing `PROT_NONE` guard
         // offset `round_up(mem_reserved, page_size)` equals `umax(mem_reserved, page_size)`.
         let page_v = b.ins().iconst(I64, mem::page_size() as i64);
         let mem_guard = b.ins().umax(mem_reserved, page_v);
-        b.def_var(mem_guard_var, mem_guard);
+        let mg_ssa = bind_entry(&mut b, mem_guard);
 
         for &need in &mem_needs {
-            let var = b.declare_var(I64);
             let sub = need - 1;
             let excl = if sub == 0 {
                 mem_reserved
@@ -9196,13 +9455,13 @@ fn lower_func(
                 let diff = b.ins().isub(mem_reserved, sub_v);
                 b.ins().select(ok, diff, zero)
             };
-            b.def_var(var, excl);
-            dyn_limits.insert(need, var);
+            dyn_limits.insert(need, bind_entry(&mut b, excl));
         }
+        (Some(mr_ssa), mg_ssa)
     } else {
         let page_v = b.ins().iconst(I64, mem::page_size() as i64);
-        b.def_var(mem_guard_var, page_v);
-    }
+        (None, bind_entry(&mut b, page_v))
+    };
 
     let freeze = if freezable {
         FreezeCtx::new(m, func_idx, f)
@@ -9221,28 +9480,31 @@ fn lower_func(
         min_reserved,
         unit_id,
         ref_func_slots,
-        vmctx: vmctx_var,
-        sret: sret_var,
+        vmctx: vmctx_ssa,
+        sret: sret_ssa,
         results: &f.results,
-        mem_base: mem_base_var,
-        mem_reserved: mem_reserved_var,
-        mem_guard: mem_guard_var,
+        mem_base: mem_base_ssa,
+        mem_reserved: mem_reserved_ssa,
+        mem_guard: mem_guard_ssa,
         dyn_limits,
         fuel_rem: fuel_rem_var,
         cap_buf: core::cell::Cell::new(None),
         freeze_buf: core::cell::Cell::new(None),
+        max_sret_bytes,
+        sret_buf: core::cell::Cell::new(None),
+        out_slot_8: core::cell::Cell::new(None),
         demand_page,
         setjmp_leave: has_setjmp,
         fp_var,
         pic,
-        got_var,
+        got_var: got_ssa,
         has_pic_callees,
         freeze,
-        trap_blk,
+        trap_blk: core::cell::Cell::new(None),
         unwind_blk,
     };
 
-    let param_start = if sret_var.is_some() { 3 } else { 2 };
+    let param_start = if sret_ssa.is_some() { 3 } else { 2 };
     // Charge function-entry IR safepoint (Invariant 9).
     emit_safepoint(
         &mut b,
@@ -9257,35 +9519,52 @@ fn lower_func(
         .copied()
         .map(BlockArg::Value)
         .collect();
-    b.ins().jump(clif_blocks[0], &init_args);
+    b.ins()
+        .jump(clif_blocks[0].expect("entry block 0 reachable"), &init_args);
 
-    // Track per-block SSA values as Variables so captures from any dominating ancestor block work
-    // seamlessly across CFG diamonds and loops.
-    let mut block_vars: Vec<Vec<Variable>> = Vec::with_capacity(f.blocks.len());
-    for (bi, _blk) in f.blocks.iter().enumerate() {
-        let mut vars = Vec::with_capacity(val_types[bi].len());
-        for &vt in &val_types[bi] {
-            vars.push(b.declare_var(clif_ty(vt)?));
+    // Track per-block SSA values directly as CLIF `Value`s when `!uses_setjmp` and D74 dominance
+    // holds, falling back to Cranelift `Variable`s only when `setjmp` laundering is needed.
+    let mut block_vals = if use_direct_ssa {
+        let mut ssa = Vec::with_capacity(f.blocks.len());
+        for (bi, _) in f.blocks.iter().enumerate() {
+            if reachable[bi] {
+                ssa.push(Vec::with_capacity(val_types[bi].len()));
+            } else {
+                ssa.push(Vec::new());
+            }
         }
-        block_vars.push(vars);
-    }
+        BlockVals::Ssa(ssa)
+    } else {
+        let mut block_vars: Vec<Vec<Variable>> = Vec::with_capacity(f.blocks.len());
+        for (bi, _blk) in f.blocks.iter().enumerate() {
+            let mut vars = Vec::with_capacity(val_types[bi].len());
+            for &vt in &val_types[bi] {
+                vars.push(b.declare_var(clif_ty(vt)?));
+            }
+            block_vars.push(vars);
+        }
+        BlockVals::Vars(block_vars)
+    };
 
     let mut checked = CheckedBases::new(&lctx, uses_setjmp, f.blocks.len());
     for (bi, blk) in f.blocks.iter().enumerate() {
-        b.switch_to_block(clif_blocks[bi]);
+        let Some(cb) = clif_blocks[bi] else {
+            continue;
+        };
+        b.switch_to_block(cb);
         checked.enter(bi, blk.parent as usize);
-        let params: Vec<Value> = b.block_params(clif_blocks[bi]).to_vec();
+        let params: Vec<Value> = b.block_params(cb).to_vec();
         let mut vals: Vec<Value> = Vec::with_capacity(val_types[bi].len());
         let mut ubs: Vec<u64> = Vec::with_capacity(val_types[bi].len());
         for (i, &pv) in params.iter().enumerate() {
-            b.def_var(block_vars[bi][i], pv);
+            block_vals.define(bi, i, pv, &mut b);
             vals.push(pv);
             ubs.push(temen_ir::bounds::UB_TOP);
         }
         for (j, &(anc_blk, anc_val)) in blk.captures.iter().enumerate() {
-            let cv = b.use_var(block_vars[anc_blk as usize][anc_val as usize]);
+            let cv = block_vals.read(anc_blk as usize, anc_val as usize, &mut b);
             let slot = params.len() + j;
-            b.def_var(block_vars[bi][slot], cv);
+            block_vals.define(bi, slot, cv, &mut b);
             vals.push(cv);
             ubs.push(temen_ir::bounds::UB_TOP);
         }
@@ -9299,8 +9578,8 @@ fn lower_func(
             }
             if let Inst::SetJmp { buf } = inst {
                 checked.forget();
-                let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vars)?;
-                b.def_var(block_vars[bi][next_slot], r);
+                let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vals)?;
+                block_vals.define(bi, next_slot, r, &mut b);
                 vals.push(r);
                 ubs.push(temen_ir::bounds::UB_TOP);
                 next_slot += 1;
@@ -9314,7 +9593,7 @@ fn lower_func(
                 inst,
                 &vals,
                 &ubs,
-                &block_vars,
+                &block_vals,
                 &mut checked,
             )?;
             if produced.len() == 1 {
@@ -9341,13 +9620,13 @@ fn lower_func(
                     _ => temen_ir::bounds::ub_of(inst, &ubs),
                 };
                 checked.note(v, inst, &vals);
-                b.def_var(block_vars[bi][next_slot], v);
+                block_vals.define(bi, next_slot, v, &mut b);
                 vals.push(v);
                 ubs.push(ub);
                 next_slot += 1;
             } else {
                 for v in produced {
-                    b.def_var(block_vars[bi][next_slot], v);
+                    block_vals.define(bi, next_slot, v, &mut b);
                     vals.push(v);
                     ubs.push(temen_ir::bounds::UB_TOP);
                     next_slot += 1;
@@ -9371,22 +9650,25 @@ fn lower_func(
             bi as u32,
             &blk.term,
             &vals,
-            &block_vars,
+            &block_vals,
             &clif_blocks,
         )?;
         checked.leave(bi);
     }
 
-    // Trap block: flush register-cached fuel, record software trap code in vmctx.trap_code, and
-    // unwind. `unwind_blk` does not flush because callers jumping directly there via
-    // `emit_check_trap` already flushed before calling the trapping callee.
-    b.switch_to_block(trap_blk);
-    b.set_cold_block(trap_blk);
-    emit_fuel_flush(&mut b, &lctx);
-    let code = b.block_params(trap_blk)[0];
-    let vm = b.use_var(vmctx_var);
-    b.ins().store(MemFlags::trusted(), code, vm, OFF_TRAP_CODE);
-    b.ins().jump(unwind_blk, &[]);
+    // Trap block (only emitted if at least one `emit_jump_trap` created it): flush register-cached
+    // fuel, record software trap code in vmctx.trap_code, and unwind. `unwind_blk` does not flush
+    // because callers jumping directly there via `emit_check_trap` already flushed before calling
+    // the trapping callee.
+    if let Some(trap_blk) = lctx.trap_blk.get() {
+        b.switch_to_block(trap_blk);
+        b.set_cold_block(trap_blk);
+        emit_fuel_flush(&mut b, &lctx);
+        let code = b.block_params(trap_blk)[0];
+        let vm = lctx.vmctx.read(&mut b);
+        b.ins().store(MemFlags::trusted(), code, vm, OFF_TRAP_CODE);
+        b.ins().jump(unwind_blk, &[]);
+    }
 
     b.switch_to_block(unwind_blk);
     b.set_cold_block(unwind_blk);
@@ -9405,7 +9687,7 @@ fn emit_setjmp_leave(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     #[cfg(setjmp_rt)]
     {
         if lctx.setjmp_leave {
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let fp = b.use_var(lctx.fp_var.expect("fp_var set when setjmp_leave"));
             b.ins().call(lctx.thunks.setjmp_leave, &[vm, fp]);
         }
@@ -9426,7 +9708,8 @@ fn emit_jump_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, tc: Value) {
         let fp = b.ins().get_frame_pointer(I64);
         b.ins().call(cap_fn, &[fp]);
     }
-    b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+    let tb = lctx.get_trap_blk(b);
+    b.ins().jump(tb, &[BlockArg::Value(tc)]);
 }
 
 /// Emit `Inst::SetJmp` with `#2537`/`#2652` explicit stack-slot laundering of every live IR value,
@@ -9440,16 +9723,17 @@ fn emit_setjmp(
     inst_idx: usize,
     buf: ValIdx,
     vals: &mut [Value],
-    block_vars: &[Vec<Variable>],
+    block_vals: &BlockVals,
 ) -> Result<Value, KernelCompileError> {
     #[cfg(not(setjmp_rt))]
     {
-        let _ = (b, lctx, f, bi, inst_idx, buf, vals, block_vars);
+        let _ = (b, lctx, f, bi, inst_idx, buf, vals, block_vals);
         Err(KernelCompileError::Unsupported("setjmp"))
     }
     #[cfg(setjmp_rt)]
     {
         const STRIDE: usize = 16; // 16-byte aligned so v128 values fit natively.
+        let block_vars = block_vals.as_vars();
         let bufv = vals[buf as usize];
         let blk = &f.blocks[bi];
 
@@ -9515,29 +9799,29 @@ fn emit_setjmp(
         // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
         //    and `demand_page` table pointer). `fuel_ptr`/`fuel_rem` are flushed before `_setjmp`
         //    and reloaded fresh after it returns (covering both initial return and `longjmp`).
-        let mut ctx_vars = vec![lctx.vmctx, lctx.mem_guard];
+        let mut ctx_vars = vec![lctx.vmctx.as_var(), lctx.mem_guard.as_var()];
         if let Some(mv) = lctx.mem_base {
-            ctx_vars.push(mv);
+            ctx_vars.push(mv.as_var());
         }
         if let Some(mr) = lctx.mem_reserved {
-            ctx_vars.push(mr);
+            ctx_vars.push(mr.as_var());
         }
         if let Some(sv) = lctx.sret {
-            ctx_vars.push(sv);
+            ctx_vars.push(sv.as_var());
         }
         if let Some(fp) = lctx.fp_var {
             ctx_vars.push(fp);
         }
         if let Some((_, _, pv)) = lctx.demand_page {
-            ctx_vars.push(pv);
+            ctx_vars.push(pv.as_var());
         }
         if let Some(gv) = lctx.got_var {
-            ctx_vars.push(gv);
+            ctx_vars.push(gv.as_var());
         }
         let mut lim_keys: Vec<u64> = lctx.dyn_limits.keys().copied().collect();
         lim_keys.sort_unstable();
         for k in lim_keys {
-            ctx_vars.push(lctx.dyn_limits[&k]);
+            ctx_vars.push(lctx.dyn_limits[&k].as_var());
         }
 
         let local_list: Vec<(usize, Type)> = live_local
@@ -9577,7 +9861,7 @@ fn emit_setjmp(
 
         // 4. Flush register-cached fuel, allocate checkpoint slot, and call libc `_setjmp` inline.
         emit_fuel_flush(b, lctx);
-        let vm = b.use_var(lctx.vmctx);
+        let vm = lctx.vmctx.read(b);
         let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
         let c1 = b.ins().call(lctx.thunks.setjmp_slot, &[vm, fp, bufv]);
         let jbuf = b.inst_results(c1)[0];
@@ -9631,9 +9915,9 @@ fn emit_freeze_stub(
     fctx: &FreezeCtx,
     site: FreezeSite<'_>,
 ) {
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let unit_func_v = if let Some(got_var) = lctx.got_var {
-        let got = b.use_var(got_var);
+        let got = got_var.read(b);
         let uid = b.ins().load(
             I64,
             MemFlags::trusted(),
@@ -9662,7 +9946,7 @@ fn emit_freeze_stub(
             target,
             edge_args,
             vals,
-            block_vars,
+            block_vals,
         } => {
             let t = target as usize;
             let mut live = std::collections::BTreeMap::new();
@@ -9675,7 +9959,7 @@ fn emit_freeze_stub(
                 if fctx.strictly_dominates(anc, t) {
                     let reg = fctx.layout.val_regs[anc][av];
                     live.entry(reg)
-                        .or_insert_with(|| b.use_var(block_vars[anc][av]));
+                        .or_insert_with(|| block_vals.read(anc, av, b));
                 }
             });
             (target, 0, live)
@@ -9685,7 +9969,7 @@ fn emit_freeze_stub(
             inst_idx,
             include_self_operands,
             vals,
-            block_vars,
+            block_vals,
         } => {
             let blk = &fctx.f.blocks[bi];
             let defined = vals.len();
@@ -9719,7 +10003,7 @@ fn emit_freeze_stub(
                 } else if fctx.strictly_dominates(ab, bi) {
                     let reg = fctx.layout.val_regs[ab][av];
                     live.entry(reg)
-                        .or_insert_with(|| b.use_var(block_vars[ab][av]));
+                        .or_insert_with(|| block_vals.read(ab, av, b));
                 }
             });
             (bi as u32, inst_idx as u32, live)
@@ -9847,7 +10131,7 @@ fn emit_check_trap_inner(
     cold_cont: bool,
     site: Option<FreezeSite<'_>>,
 ) {
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
     let cont = b.create_block();
     if cold_cont {
@@ -9902,7 +10186,7 @@ fn emit_check_trap_fuel(
         b.set_cold_block(on_trap);
         b.ins().brif(trapped, on_trap, &[], cont, &[]);
         b.switch_to_block(on_trap);
-        let vm = b.use_var(lctx.vmctx);
+        let vm = lctx.vmctx.read(b);
         let code = b.ins().load(I64, MemFlags::trusted(), vm, OFF_TRAP_CODE);
         let is_freeze = b
             .ins()
@@ -9923,7 +10207,7 @@ fn emit_check_trap_fuel(
 /// Flush the register-cached `FuelCell.remaining` back to `*vmctx.fuel`.
 #[inline]
 fn emit_fuel_flush(b: &mut FunctionBuilder, lctx: &LowerCtx) {
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let rem = b.use_var(lctx.fuel_rem);
     b.ins().store(MemFlags::trusted(), rem, fp, 0);
@@ -9933,7 +10217,7 @@ fn emit_fuel_flush(b: &mut FunctionBuilder, lctx: &LowerCtx) {
 /// refill fuel, or migrate this fiber onto another carrier.
 #[inline]
 fn emit_fuel_reload(b: &mut FunctionBuilder, lctx: &LowerCtx) {
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let rem = b.ins().load(I64, MemFlags::trusted(), fp, 0);
     b.def_var(lctx.fuel_rem, rem);
@@ -9955,7 +10239,7 @@ fn emit_safepoint(b: &mut FunctionBuilder, lctx: &LowerCtx, site: Option<FreezeS
 
     b.switch_to_block(slow);
     // `rem == 0`; store `0` so `krt_safepoint_slow` sees the exhausted cell.
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let fp = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FUEL);
     let zero = b.ins().iconst(I64, 0);
     b.ins().store(MemFlags::trusted(), zero, fp, 0);
@@ -10132,15 +10416,20 @@ impl CheckedBases {
                 (r, r)
             }
             BoundMode::DynamicVmCtx => (
-                b.use_var(lctx.mem_reserved.expect("mem_reserved when has_dyn_mem")),
-                b.use_var(lctx.mem_guard),
+                lctx.mem_reserved
+                    .expect("mem_reserved when has_dyn_mem")
+                    .read(b),
+                lctx.mem_guard.read(b),
             ),
         };
         let oob = b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, addr, reserved);
         let confined = b.ins().select_spectre_guard(oob, guard, addr);
-        let mem_base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
+        let mem_base = lctx
+            .mem_base
+            .expect("mem_base declared when has_mem")
+            .read(b);
         let base = b.ins().iadd(mem_base, confined);
         let point = CheckPoint { root, c, base };
         match self.points.iter_mut().find(|p| p.root == root) {
@@ -10173,7 +10462,10 @@ fn emit_confine(
 ) -> Value {
     debug_assert_eq!(ubs.len(), vals.len(), "ubs/vals lockstep");
     let addr = vals[addr_idx as usize];
-    let base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
+    let base = lctx
+        .mem_base
+        .expect("mem_base declared when has_mem")
+        .read(b);
 
     // 1. D36-D38 `in_window` elision: drop bounds check when data-dependency upper bound proves
     //    `[addr + offset, addr + offset + width) ⊆ [0, guaranteed)`. `min_reserved == 0` for PIC
@@ -10213,7 +10505,7 @@ fn emit_confine(
                 let guard_off = lctx.baked_reserved.max(mem::page_size() as u64);
                 b.ins().iconst(I64, guard_off as i64)
             }
-            BoundMode::DynamicVmCtx => b.use_var(lctx.mem_guard),
+            BoundMode::DynamicVmCtx => lctx.mem_guard.read(b),
         };
         return b.ins().iadd(base, guard);
     };
@@ -10245,7 +10537,7 @@ fn emit_confine(
             b.ins().iadd(base, confined)
         }
         BoundMode::DynamicVmCtx => {
-            let guard = b.use_var(lctx.mem_guard);
+            let guard = lctx.mem_guard.read(b);
             let (check_val, lim_key) = if offset == 0 || post_offset {
                 (addr, need)
             } else {
@@ -10260,7 +10552,7 @@ fn emit_confine(
                 let safe_eff = b.ins().select(ovf, sat, sum);
                 (safe_eff, width as u64)
             };
-            let excl_lim = b.use_var(lctx.dyn_limits[&lim_key]);
+            let excl_lim = lctx.dyn_limits[&lim_key].read(b);
             let oob = b
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, check_val, excl_lim);
@@ -10290,7 +10582,10 @@ fn emit_kernel_page_check(
     let Some((pages, shift, table_var)) = lctx.demand_page else {
         return;
     };
-    let base = b.use_var(lctx.mem_base.expect("mem_base declared when has_mem"));
+    let base = lctx
+        .mem_base
+        .expect("mem_base declared when has_mem")
+        .read(b);
     let off = b.ins().isub(phys, base);
     let check = b.create_block();
     let miss = b.create_block();
@@ -10300,7 +10595,7 @@ fn emit_kernel_page_check(
     b.ins().brif(in_window, check, &[], done, &[]);
 
     b.switch_to_block(check);
-    let t = b.use_var(table_var);
+    let t = table_var.read(b);
     let state = |b: &mut FunctionBuilder, at: Value| {
         let index = b.ins().ushr_imm(at, i64::from(shift));
         let byte = b.ins().iadd(t, index);
@@ -10323,7 +10618,7 @@ fn emit_kernel_page_check(
     b.set_cold_block(miss);
     b.switch_to_block(miss);
     emit_fuel_flush(b, lctx);
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let len_v = b.ins().iconst(I64, i64::from(len));
     let flags_v = b.ins().iconst(
         I64,
@@ -10490,7 +10785,7 @@ fn lower_inst(
     inst: &Inst,
     vals: &[Value],
     ubs: &[u64],
-    block_vars: &[Vec<Variable>],
+    block_vals: &BlockVals,
     checked: &mut CheckedBases,
 ) -> Result<Vec<Value>, KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
@@ -10499,14 +10794,14 @@ fn lower_inst(
         inst_idx,
         include_self_operands: true,
         vals,
-        block_vars,
+        block_vals,
     };
     let site_post = FreezeSite::Inst {
         bi,
         inst_idx,
         include_self_operands: false,
         vals,
-        block_vars,
+        block_vals,
     };
     let out: Vec<Value> = match inst {
         Inst::ConstI32(c) => vec![b.ins().iconst(I32, i64::from(*c))],
@@ -10515,7 +10810,7 @@ fn lower_inst(
         Inst::ConstF64(bits) => vec![b.ins().f64const(f64::from_bits(*bits))],
         Inst::RefFunc { func } => {
             if let Some(gv) = lctx.got_var {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let base = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -10541,7 +10836,7 @@ fn lower_inst(
             let Some(gv) = lctx.got_var else {
                 return Err(KernelCompileError::Unsupported("data.self"));
             };
-            let got = b.use_var(gv);
+            let got = gv.read(b);
             let field_off = if *tls {
                 temen_ir::PicLayout::OFF_TLS_BASE
             } else {
@@ -10569,7 +10864,7 @@ fn lower_inst(
                 .data_sym_idx
                 .get(&(name, d.tls))
                 .ok_or(KernelCompileError::Unsupported("data.sym"))?;
-            let got = b.use_var(gv);
+            let got = gv.read(b);
             let base = b.ins().load(
                 I64,
                 MemFlags::trusted().with_readonly(),
@@ -10588,7 +10883,7 @@ fn lower_inst(
             let Some(gv) = lctx.got_var else {
                 return Err(KernelCompileError::Unsupported("data.top"));
             };
-            let got = b.use_var(gv);
+            let got = gv.read(b);
             vec![b.ins().load(
                 I64,
                 MemFlags::trusted().with_readonly(),
@@ -10605,7 +10900,7 @@ fn lower_inst(
                 .ref_sym_idx
                 .get(key)
                 .ok_or(KernelCompileError::Unsupported("ref.sym"))?;
-            let got = b.use_var(gv);
+            let got = gv.read(b);
             let slot64 = b.ins().load(
                 I64,
                 MemFlags::trusted().with_readonly(),
@@ -10847,7 +11142,7 @@ fn lower_inst(
         }
         Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             b.ins()
                 .call(lctx.thunks.mem_copy, &[vm, v(*dst), v(*src), v(*len)]);
             // Without §2.2 demand paging (`ctx.pages.is_null()`), `krt_mem_copy` can only raise
@@ -10858,7 +11153,7 @@ fn lower_inst(
         }
         Inst::MemFill { dst, val, len } => {
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             b.ins()
                 .call(lctx.thunks.mem_fill, &[vm, v(*dst), v(*val), v(*len)]);
             emit_check_trap(b, lctx, lctx.demand_page.is_some().then_some(site_reexec));
@@ -10980,7 +11275,7 @@ fn lower_inst(
                 v(*expected)
             };
             let w64 = b.ins().iconst(I32, i64::from(*ty == IntTy::I64));
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let call = b.ins().call(
                 lctx.thunks.futex_wait,
                 &[vm, v(*addr), exp64, w64, v(*timeout)],
@@ -10994,7 +11289,7 @@ fn lower_inst(
             // Oracle `Mem::confine_for_notify` applies only reservation bounds (no alignment or
             // protection check), enforced in `krt_futex_notify`.
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let call = b
                 .ins()
                 .call(lctx.thunks.futex_notify, &[vm, v(*addr), v(*count)]);
@@ -11004,12 +11299,12 @@ fn lower_inst(
             vec![res]
         }
         Inst::VcpuTlsGet => {
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let ptr = b.ins().load(I64, MemFlags::trusted(), vm, OFF_CARRIER_TLS);
             vec![b.ins().load(I64, MemFlags::trusted(), ptr, 0)]
         }
         Inst::VcpuTlsSet { val } => {
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let ptr = b.ins().load(I64, MemFlags::trusted(), vm, OFF_CARRIER_TLS);
             b.ins().store(MemFlags::trusted(), v(*val), ptr, 0);
             vec![]
@@ -11018,9 +11313,9 @@ fn lower_inst(
         // ---- Threads & fibers ----
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let target_v = if let Some(gv) = lctx.got_var {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let base = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11053,10 +11348,9 @@ fn lower_inst(
         }
         Inst::ThreadJoin { handle } => {
             emit_fuel_flush(b, lctx);
-            let slot =
-                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+            let slot = lctx.get_out_slot_8(b);
             let out_ptr = b.ins().stack_addr(I64, slot, 0);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let call = b
                 .ins()
                 .call(lctx.thunks.thread_join, &[vm, v(*handle), out_ptr]);
@@ -11068,7 +11362,7 @@ fn lower_inst(
         }
         Inst::ContNew { func, arg0 } => {
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let call = b
                 .ins()
                 .call(lctx.thunks.fiber_new, &[vm, v(*func), v(*arg0)]);
@@ -11080,10 +11374,9 @@ fn lower_inst(
         Inst::ContResume { k, arg, block } => {
             emit_safepoint(b, lctx, Some(site_reexec));
             emit_fuel_flush(b, lctx);
-            let slot =
-                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+            let slot = lctx.get_out_slot_8(b);
             let out_ptr = b.ins().stack_addr(I64, slot, 0);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let blk_v = b.ins().iconst(I32, i64::from(*block));
             let call = b.ins().call(
                 lctx.thunks.fiber_resume,
@@ -11097,7 +11390,7 @@ fn lower_inst(
         }
         Inst::Suspend { value } => {
             emit_fuel_flush(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let call = b.ins().call(lctx.thunks.fiber_suspend, &[vm, v(*value)]);
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx, Some(site_post));
@@ -11110,16 +11403,12 @@ fn lower_inst(
             let callee = &lctx.m.funcs[*func as usize];
             let callee_results = &callee.results;
             let sret = uses_sret(callee_results);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args = Vec::with_capacity(2 + usize::from(sret) + args.len());
             call_args.push(vm);
             let sret_slot = if sret {
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    (callee_results.len() * 8) as u32,
-                    3,
-                ));
+                let slot = lctx.get_sret_buf(b);
                 call_args.push(b.ins().stack_addr(I64, slot, 0));
                 Some(slot)
             } else {
@@ -11157,16 +11446,12 @@ fn lower_inst(
             let ft = func_sig(lctx.m, c.ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
             let sret = uses_sret(&ft.results);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
             call_args.push(vm);
             let sret_slot = if sret {
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    (ft.results.len() * 8) as u32,
-                    3,
-                ));
+                let slot = lctx.get_sret_buf(b);
                 call_args.push(b.ins().stack_addr(I64, slot, 0));
                 Some(slot)
             } else {
@@ -11181,7 +11466,7 @@ fn lower_inst(
                 // callers carry their own `got_var`, so same-GOT calls skip `OFF_GOT` writes.
                 let need_swap = match lctx.got_var {
                     Some(gv) => {
-                        let sg = b.use_var(gv);
+                        let sg = gv.read(b);
                         b.ins().icmp(IntCC::NotEqual, rec_got, sg)
                     }
                     None => b.ins().icmp_imm(IntCC::NotEqual, rec_got, 0),
@@ -11210,7 +11495,7 @@ fn lower_inst(
 
                 b.switch_to_block(swap_blk);
                 let saved_got = match lctx.got_var {
-                    Some(gv) => b.use_var(gv),
+                    Some(gv) => gv.read(b),
                     None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
                 };
                 b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
@@ -11270,7 +11555,7 @@ fn lower_inst(
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
             let zero = b.ins().iconst(I32, 0);
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let slot64 = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11320,7 +11605,7 @@ fn lower_inst(
                     .get(&c.import)
                     .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
                 let off = pi.layout.call_sym_off(ci);
-                let my_got = b.use_var(gv);
+                let my_got = gv.read(b);
                 let code_ptr = b
                     .ins()
                     .load(I64, MemFlags::trusted().with_readonly(), my_got, off);
@@ -11330,16 +11615,12 @@ fn lower_inst(
                 let sig = kernel_sig(&ft.params, &ft.results)?;
                 let sig_ref = b.import_signature(sig);
                 let sret = uses_sret(&ft.results);
-                let vm = b.use_var(lctx.vmctx);
+                let vm = lctx.vmctx.read(b);
                 let fuel = b.use_var(lctx.fuel_rem);
                 let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
                 call_args.push(vm);
                 let sret_slot = if sret {
-                    let slot = b.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        (ft.results.len() * 8) as u32,
-                        3,
-                    ));
+                    let slot = lctx.get_sret_buf(b);
                     call_args.push(b.ins().stack_addr(I64, slot, 0));
                     Some(slot)
                 } else {
@@ -11392,7 +11673,7 @@ fn lower_inst(
                 .ok_or(KernelCompileError::InvalidTypeRef(c.ty))?;
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
             if let Some(gv) = lctx.got_var {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let tbase64 = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11445,7 +11726,7 @@ fn lower_inst(
         Inst::ImportAttach { import, handle } => {
             let zero = b.ins().iconst(I32, 0);
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let slot64 = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11481,7 +11762,7 @@ fn lower_inst(
         Inst::CapSelfTypeId { ty } => {
             let zero = b.ins().iconst(I32, 0);
             if let Some(gv) = lctx.got_var {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let tbase64 = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11520,7 +11801,7 @@ fn lower_inst(
         Inst::CapSelfCovers { handle, ty } => {
             let zero = b.ins().iconst(I32, 0);
             if let Some(gv) = lctx.got_var {
-                let got = b.use_var(gv);
+                let got = gv.read(b);
                 let tbase64 = b.ins().load(
                     I64,
                     MemFlags::trusted().with_readonly(),
@@ -11567,7 +11848,7 @@ fn lower_inst(
             #[cfg(setjmp_rt)]
             {
                 emit_fuel_flush(b, lctx);
-                let vm = b.use_var(lctx.vmctx);
+                let vm = lctx.vmctx.read(b);
                 let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
                 b.ins()
                     .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
@@ -12142,7 +12423,7 @@ fn emit_cap_call_val(
         let tid_c = b.ins().iconst(I64, i64::from(type_id));
         let tid_op = b.ins().bor(op_hi, tid_c);
         emit_fuel_flush(b, lctx);
-        let vm = b.use_var(lctx.vmctx);
+        let vm = lctx.vmctx.read(b);
         let inst = b.ins().call(
             lctx.thunks.cap_call_r,
             &[vm, handle_counts, tid_op, a0, a1, a2],
@@ -12173,7 +12454,7 @@ fn emit_cap_call_val(
     }
     emit_fuel_flush(b, lctx);
     let buf_ptr = b.ins().stack_addr(I64, slot, 0);
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let tid = b.ins().iconst(I32, i64::from(type_id));
     let counts_imm = (nargs as u64) | ((nresults as u64) << 32);
     let counts = b.ins().iconst(I64, counts_imm as i64);
@@ -12395,7 +12676,7 @@ fn emit_lazy_direct_resolve(
 ) -> Result<(Value, SigRef), KernelCompileError> {
     let ro = MemFlags::trusted().with_readonly();
     if let Some(gv) = lctx.got_var {
-        let got = b.use_var(gv);
+        let got = gv.read(b);
         let base = b
             .ins()
             .load(I64, ro, got, temen_ir::PicLayout::OFF_REF_FUNC_BASE);
@@ -12412,7 +12693,7 @@ fn emit_lazy_direct_resolve(
         let (code_ptr, _, sig_ref) = emit_indirect_resolve(b, lctx, slot32, &ft)?;
         return Ok((code_ptr, sig_ref));
     }
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let tbl = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
     let disp = i32::try_from(u64::from(func) * 8)
         .map_err(|_| KernelCompileError::Unsupported("lazy fn_table offset > i32::MAX"))?;
@@ -12457,7 +12738,7 @@ fn emit_indirect_resolve(
     ft: &FuncType,
 ) -> Result<(Value, Option<Value>, SigRef), KernelCompileError> {
     let ro = MemFlags::trusted().with_readonly();
-    let vm = b.use_var(lctx.vmctx);
+    let vm = lctx.vmctx.read(b);
     let tbl = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
     let mask = b.ins().load(I64, ro, vm, OFF_FN_TABLE_MASK);
     let idx64 = b.ins().uextend(I64, idx);
@@ -12527,10 +12808,11 @@ fn lower_term(
     cur_blk: u32,
     term: &Terminator,
     vals: &[Value],
-    block_vars: &[Vec<Variable>],
-    clif_blocks: &[ClifBlock],
+    block_vals: &BlockVals,
+    clif_blocks: &[Option<ClifBlock>],
 ) -> Result<(), KernelCompileError> {
     let v = |idx: ValIdx| vals[idx as usize];
+    let cb = |idx: u32| clif_blocks[idx as usize].expect("branch target reachable");
     let edge_args = |args: &[ValIdx]| -> Vec<BlockArg> {
         args.iter().map(|&a| BlockArg::Value(v(a))).collect()
     };
@@ -12544,12 +12826,11 @@ fn lower_term(
                         target: *target,
                         edge_args: args,
                         vals,
-                        block_vars,
+                        block_vals,
                     }),
                 );
             }
-            b.ins()
-                .jump(clif_blocks[*target as usize], &edge_args(args));
+            b.ins().jump(cb(*target), &edge_args(args));
         }
         Terminator::BrIf {
             cond,
@@ -12563,9 +12844,9 @@ fn lower_term(
             if !then_back && !else_back {
                 b.ins().brif(
                     v(*cond),
-                    clif_blocks[*then_blk as usize],
+                    cb(*then_blk),
                     &edge_args(then_args),
-                    clif_blocks[*else_blk as usize],
+                    cb(*else_blk),
                     &edge_args(else_args),
                 );
             } else {
@@ -12582,12 +12863,11 @@ fn lower_term(
                             target: *then_blk,
                             edge_args: then_args,
                             vals,
-                            block_vars,
+                            block_vals,
                         }),
                     );
                 }
-                b.ins()
-                    .jump(clif_blocks[*then_blk as usize], &edge_args(then_args));
+                b.ins().jump(cb(*then_blk), &edge_args(then_args));
 
                 b.switch_to_block(e_tramp);
                 if else_back {
@@ -12598,12 +12878,11 @@ fn lower_term(
                             target: *else_blk,
                             edge_args: else_args,
                             vals,
-                            block_vars,
+                            block_vals,
                         }),
                     );
                 }
-                b.ins()
-                    .jump(clif_blocks[*else_blk as usize], &edge_args(else_args));
+                b.ins().jump(cb(*else_blk), &edge_args(else_args));
             }
         }
         Terminator::BrTable {
@@ -12636,12 +12915,11 @@ fn lower_term(
                             target: t_blk,
                             edge_args: t_args,
                             vals,
-                            block_vars,
+                            block_vals,
                         }),
                     );
                 }
-                b.ins()
-                    .jump(clif_blocks[t_blk as usize], &edge_args(t_args));
+                b.ins().jump(cb(t_blk), &edge_args(t_args));
             }
             b.switch_to_block(def_b);
             if default.0 <= cur_blk {
@@ -12652,18 +12930,17 @@ fn lower_term(
                         target: default.0,
                         edge_args: &default.1,
                         vals,
-                        block_vars,
+                        block_vals,
                     }),
                 );
             }
-            b.ins()
-                .jump(clif_blocks[default.0 as usize], &edge_args(&default.1));
+            b.ins().jump(cb(default.0), &edge_args(&default.1));
         }
         Terminator::Return(rvals) => {
             emit_setjmp_leave(b, lctx);
             let fuel = b.use_var(lctx.fuel_rem);
             if let Some(sv) = lctx.sret {
-                let ptr = b.use_var(sv);
+                let ptr = sv.read(b);
                 for (i, (&rt, &a)) in lctx.results.iter().zip(rvals.iter()).enumerate() {
                     let wide = encode_slot_val(b, rt, v(a));
                     b.ins()
@@ -12693,13 +12970,13 @@ fn lower_term(
                 None
             };
             emit_setjmp_leave(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args =
                 Vec::with_capacity(2 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
             if let Some(sv) = lctx.sret {
-                call_args.push(b.use_var(sv));
+                call_args.push(sv.read(b));
             }
             call_args.push(fuel);
             for &a in args {
@@ -12715,13 +12992,13 @@ fn lower_term(
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             emit_setjmp_leave(b, lctx);
-            let vm = b.use_var(lctx.vmctx);
+            let vm = lctx.vmctx.read(b);
             let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args =
                 Vec::with_capacity(2 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
             if let Some(sv) = lctx.sret {
-                call_args.push(b.use_var(sv));
+                call_args.push(sv.read(b));
             }
             call_args.push(fuel);
             for &a in args {
@@ -12733,7 +13010,7 @@ fn lower_term(
                 // observe a clobbered `vmctx.got`.
                 let same_got = match lctx.got_var {
                     Some(gv) => {
-                        let sg = b.use_var(gv);
+                        let sg = gv.read(b);
                         b.ins().icmp(IntCC::Equal, rec_got, sg)
                     }
                     None => b.ins().icmp_imm(IntCC::Equal, rec_got, 0),
@@ -12746,7 +13023,7 @@ fn lower_term(
                 b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
                 b.switch_to_block(cross_blk);
                 let saved_got = match lctx.got_var {
-                    Some(gv) => b.use_var(gv),
+                    Some(gv) => gv.read(b),
                     None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
                 };
                 b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
@@ -16161,6 +16438,299 @@ block 5 () {
         assert!(
             total >= 200,
             "expected >= 200 aarch64 mutants generated across corpus, got {total}"
+        );
+    }
+
+    /// `#3400`: direct SSA `Value` lowering (`BlockVals::Ssa` + `SsaVal::Val`) prevents Cranelift's
+    /// SSA builder from threading hundreds of speculative loop-header phi parameters across deep
+    /// dominator chains and nested loops (as produced by `temen-link --opt:speed`), keeping the
+    /// emitted stack frame well below `RED_ZONE` (`0x4000`) on both x86-64 and AArch64.
+    #[test]
+    fn direct_ssa_keeps_deep_nested_loop_captures_under_red_zone_3400() {
+        use temen_ir::{Block, Data, LoadOp, Memory};
+
+        // Build a function with 64 chained loop headers (`parent` chain depth ~130) where each
+        // block defines values captured by descendants and loads from linear memory. Under the old
+        // `Variable`-per-value lowering, Cranelift threaded speculative phis for every ancestor
+        // variable across every loop header and blew past `RED_ZONE = 0x4000`.
+        const LOOPS: usize = 64;
+        let mut blocks: Vec<Block> = Vec::with_capacity(1 + LOOPS * 2 + 1);
+        // block 0: params (base: i64, n: i64), defines 8 ancestor values `v2..v9` (derived addrs).
+        let mut b0_insts = Vec::new();
+        for k in 0..8i64 {
+            b0_insts.push(Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                imm: k * 8,
+            });
+        }
+        blocks.push(Block {
+            parent: 0,
+            captures: vec![],
+            params: vec![ValType::I64, ValType::I64],
+            insts: b0_insts,
+            term: Terminator::Br {
+                target: 1,
+                args: vec![1, 0], // (iter = n, acc = base)
+            },
+        });
+        for i in 0..LOOPS {
+            let hdr = (1 + i * 2) as u32;
+            let body = hdr + 1;
+            let next_hdr = body + 1;
+            let parent = if i == 0 { 0 } else { hdr - 2 };
+            let mut caps = vec![(0u32, 1u32), (0u32, 2 + (i as u32 % 8))];
+            if i > 0 {
+                caps.push((hdr - 2, 0));
+                caps.push((hdr - 2, 1));
+            }
+            let c0 = Inst::ConstI64(0);
+            let done_val = (2 + caps.len()) as u32;
+            let cmp = Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 0,
+                b: done_val,
+            };
+            blocks.push(Block {
+                parent,
+                captures: caps,
+                params: vec![ValType::I64, ValType::I64],
+                insts: vec![c0, cmp],
+                term: Terminator::BrIf {
+                    cond: done_val + 1,
+                    then_blk: next_hdr,
+                    then_args: if i + 1 == LOOPS { vec![1] } else { vec![2, 1] },
+                    else_blk: body,
+                    else_args: vec![],
+                },
+            });
+            let body_caps = vec![(hdr, 0), (hdr, 1), (0, 2 + (i as u32 % 8))];
+            let load = Inst::Load {
+                op: LoadOp::I64,
+                addr: 2,
+                offset: 0,
+            };
+            let new_acc = Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 3,
+            };
+            let new_iter = Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                imm: 1,
+            };
+            blocks.push(Block {
+                parent: hdr,
+                captures: body_caps,
+                params: vec![],
+                insts: vec![load, new_acc, new_iter],
+                term: Terminator::Br {
+                    target: hdr,
+                    args: vec![5, 4],
+                },
+            });
+        }
+        blocks.push(Block {
+            parent: (1 + (LOOPS - 1) * 2) as u32,
+            captures: vec![],
+            params: vec![ValType::I64],
+            insts: vec![],
+            term: Terminator::Return(vec![0]),
+        });
+
+        let mut init = Vec::with_capacity(64);
+        for k in 1..=8i64 {
+            init.extend_from_slice(&k.to_le_bytes());
+        }
+        let m = IrModule {
+            memory: Some(Memory { size_log2: 16 }),
+            data: vec![Data {
+                offset: 16384,
+                readonly: false,
+                bytes: init,
+            }],
+            funcs: vec![Func {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![ValType::I64],
+                blocks,
+            }],
+            ..Default::default()
+        };
+        temen_verify::verify_module(&m).expect("deep nested-loop IR must verify");
+
+        for &freezable in &[false, true] {
+            let compiled = compile_kernel_module_with_opts(
+                &m,
+                KernelCompileOpts {
+                    bound_mode: BoundMode::DynamicVmCtx,
+                    freezable,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("deep loop module (freezable={freezable}) rejected: {e:?}"));
+            let mem = KernelMemory::try_new(16, &compiled.initial_data).expect("mem");
+            let poll = AtomicU64::new(0);
+            let mut fuel = FuelCell::metered(1_000_000);
+            let mut tls = 0i64;
+            let out = compiled
+                .run_entry(
+                    0,
+                    &[16384, 2],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("execute");
+            // 64 loops, 2 iterations each; loop i reads `(i % 8) + 1` -> 8*(1+..+8)*2 = 576.
+            assert_eq!(out, vec![16384 + 576]);
+        }
+
+        let isa = make_aarch64_isa("aarch64-unknown-linux-gnu");
+        let per_fn = check_module_aarch64(&m, &*isa, BoundMode::DynamicVmCtx, false, false);
+        assert!(
+            per_fn[0].is_empty(),
+            "aarch64 rejected deep nested-loop module: {:?}",
+            per_fn[0]
+        );
+    }
+
+    /// `#3400`: sharing one per-function `sret_buf` across all `sret` calls (and one `out_slot_8`
+    /// across all `ThreadJoin`/`ContResume` sites) keeps functions with hundreds of `sret` calls
+    /// well below `RED_ZONE = 0x4000` without aliasing results between sequential calls.
+    #[test]
+    fn shared_sret_and_out_slots_keep_many_call_sites_under_red_zone_3400() {
+        use temen_ir::Block;
+
+        // Callee returns 8 i64s (64 bytes via sret): `(x + 1, x + 2, ..., x + 8)`.
+        let callee_results = vec![ValType::I64; 8];
+        let mut callee_insts = Vec::new();
+        let mut callee_rets = Vec::new();
+        for k in 1..=8i64 {
+            callee_insts.push(Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                imm: k,
+            });
+            callee_rets.push(k as u32);
+        }
+        let callee = Func {
+            params: vec![ValType::I64],
+            results: callee_results,
+            blocks: vec![Block {
+                parent: 0,
+                captures: vec![],
+                params: vec![ValType::I64],
+                insts: callee_insts,
+                term: Terminator::Return(callee_rets),
+            }],
+        };
+
+        // Caller makes 320 sequential sret calls (320 * 64 = 20,480 B > 16 KiB RED_ZONE if
+        // each call allocated its own stack slot!) threading `acc` into each call so each call's
+        // 8 results are consumed immediately rather than sunk to function exit by egraph GVN.
+        const CALLS: usize = 320;
+        let mut caller_insts = Vec::new();
+        let mut acc = 0u32; // v0 = input
+        let mut next = 1u32;
+        for _ in 0..CALLS {
+            caller_insts.push(Inst::Call {
+                func: 1,
+                args: vec![acc].into_boxed_slice(),
+            });
+            let r0 = next;
+            next += 8;
+            // XOR all 8 results with `acc` so every result is used and values stay bounded.
+            for k in 0..8u32 {
+                caller_insts.push(Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Xor,
+                    a: acc,
+                    b: r0 + k,
+                });
+                acc = next;
+                next += 1;
+            }
+            // Add 1 so each step advances `acc` deterministically.
+            caller_insts.push(Inst::IntBinImm {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: acc,
+                imm: 1,
+            });
+            acc = next;
+            next += 1;
+        }
+        let caller = Func {
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+            blocks: vec![Block {
+                parent: 0,
+                captures: vec![],
+                params: vec![ValType::I64],
+                insts: caller_insts,
+                term: Terminator::Return(vec![acc]),
+            }],
+        };
+
+        let m = IrModule {
+            funcs: vec![caller, callee],
+            ..Default::default()
+        };
+        temen_verify::verify_module(&m).expect("many-sret module must verify");
+
+        let mut expected = 10i64;
+        for _ in 0..CALLS {
+            let x = expected;
+            for k in 1..=8i64 {
+                expected ^= x.wrapping_add(k);
+            }
+            expected = expected.wrapping_add(1);
+        }
+
+        for &freezable in &[false, true] {
+            let compiled = compile_kernel_module_with_opts(
+                &m,
+                KernelCompileOpts {
+                    bound_mode: BoundMode::DynamicVmCtx,
+                    freezable,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("320 sequential sret calls (freezable={freezable}) must stay under RED_ZONE: {e:?}")
+            });
+            let mem = KernelMemory::empty();
+            let poll = AtomicU64::new(0);
+            let mut fuel = FuelCell::metered(1_000_000);
+            let mut tls = 0i64;
+            let out = compiled
+                .run_entry(
+                    0,
+                    &[10],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::new(StubBridge),
+                )
+                .expect("run");
+            assert_eq!(out, vec![expected]);
+        }
+
+        let isa = make_aarch64_isa("aarch64-unknown-linux-gnu");
+        let per_fn = check_module_aarch64(&m, &*isa, BoundMode::DynamicVmCtx, false, true);
+        assert!(
+            per_fn[0].is_empty(),
+            "aarch64 rejected 320-sret caller: {:?}",
+            per_fn[0]
         );
     }
 }
