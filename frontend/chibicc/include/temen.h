@@ -134,8 +134,16 @@ int __vm_cap_at(int i, int *type_id_out);
 //
 // An unknown name is a clean load error (fail-closed), never a silent no-op.
 
-// --- §13/§14 SharedRegion (guest-minted, shareable, multi-offset-mappable) -----------------
+// --- §13/§14 SharedRegion & AddressSpace VA placement (#3443) ------------------------------
 //
+// Kernel-chosen anonymous VA placement: picks a free, non-overlapping, `align`-aligned span of
+// `len` bytes (`align == 0` uses `__vm_page_size()`), commits & zero-fills with `prot` (READ=1,
+// RW=3), or reserves uncommitted VA at zero `Budget.mem` cost when `prot == 0` (PROT_NONE; commit
+// lazily with `__vm_protect` and release with `__vm_unmap`). Returns the chosen window offset
+// (>= 0) or a negative errno (-EINVAL, -ENOMEM).
+#define VM_PROT_EXCL 0x10
+long __vm_map_any(long len, long align, int prot);
+
 // Mint a fresh zero-filled region of `len` bytes from the AddressSpace capability; returns a region
 // handle (>= 0) or a negative errno (e.g. -EINVAL for a non-positive or over-cap length).
 long __vm_region_create(long len);
@@ -145,6 +153,12 @@ long __vm_region_create(long len);
 // ring-buffer layout. `win_off`/`region_off`/`len` must be region-granule-aligned (see below).
 // Returns 0 or a negative errno.
 long __vm_region_map(int region, long win_off, long region_off, long len, int prot);
+
+// Kernel-chosen SharedRegion VA placement: atomically picks a free, non-overlapping span of
+// `len * repeat` bytes aligned to `__vm_region_page_size(region)` and aliases `repeat` adjacent
+// copies of `[region_off, region_off+len)` (`repeat == 1` normal shared mapping, `repeat == 2`
+// hardware double-mapped circular queue). Returns the chosen window offset (>= 0) or -errno.
+long __vm_region_map_any(int region, long region_off, long len, int prot, int repeat);
 
 // Unmap `[win_off, win_off+len)` (the window pages revert to ordinary, un-aliased backing).
 long __vm_region_unmap(int region, long win_off, long len);

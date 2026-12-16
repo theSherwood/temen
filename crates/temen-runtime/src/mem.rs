@@ -13,13 +13,19 @@ use std::sync::{Arc, OnceLock, RwLock};
 use temen_bytecode::compile::InitialData;
 use temen_bytecode::{BackedPage, MemView};
 use temen_ir::errno;
-use temen_kernel::{BackedRun, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap};
+use temen_kernel::{
+    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
+    BackedRun, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, VaReservation,
+    MAX_VA_RESERVATIONS,
+};
 use temen_mask::Window;
 use temen_mem::{host_page_size, host_region_granularity, Region};
 
 struct MemState {
     prots: Vec<PageProt>,
     backed: BTreeMap<u64, BackedPage>,
+    /// Sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3443`).
+    reservations: Vec<VaReservation>,
     /// True when every page in `[null_guard, mapped)` is `PageProt::Rw` (so `MemView` can omit
     /// per-access `page_prots` checks when not demand-paged).
     all_rw_above_guard: bool,
@@ -241,6 +247,7 @@ impl BytecodeMem {
             state: RwLock::new(MemState {
                 prots,
                 backed: BTreeMap::new(),
+                reservations: Vec::new(),
                 all_rw_above_guard,
             }),
             null_guard,
@@ -299,6 +306,7 @@ impl BytecodeMem {
             state: RwLock::new(MemState {
                 prots: st.prots.clone(),
                 backed: st.backed.clone(),
+                reservations: st.reservations.clone(),
                 all_rw_above_guard: st.all_rw_above_guard,
             }),
             null_guard: self.null_guard,
@@ -773,6 +781,70 @@ impl BytecodeMem {
         }
         Ok(())
     }
+
+    fn map_anon_inner(&self, offset: u64, len: u64, prot: PageProt, excl: bool) -> Result<(), i64> {
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
+        let span_len = (last - first + 1) * page;
+        if excl && va_reservation_overlaps(&st.reservations, offset, rounded_end) {
+            return Err(errno::EEXIST);
+        }
+        for pg in first..=last {
+            if st.backed.contains_key(&pg) {
+                return Err(errno::EEXIST);
+            }
+            if excl
+                && st
+                    .prots
+                    .get(pg as usize)
+                    .is_some_and(|&p| p != PageProt::None)
+            {
+                return Err(errno::EEXIST);
+            }
+        }
+        if prot == PageProt::None {
+            let cur_mapped = self.mapped().min(self.region.len());
+            let zero_end = rounded_end.min(cur_mapped);
+            if zero_end > offset {
+                self.region.zero(offset, zero_end - offset);
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            for pg in first..lim {
+                st.prots[pg as usize] = PageProt::None;
+            }
+            st.recompute_all_rw(self.null_guard, self.mapped(), page);
+            self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+            self.map_version.fetch_add(1, Ordering::Release);
+            return Ok(());
+        }
+        if self.region.can_grow()
+            && rounded_end > self.region.len()
+            && !self.region.grow_to(rounded_end)
+        {
+            return Err(errno::ENOMEM);
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        self.region.zero(offset, span_len);
+        for pg in first..=last {
+            st.prots[pg as usize] = prot;
+        }
+        let old = self.mapped();
+        let new_mapped = if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+            rounded_end
+        } else {
+            old
+        };
+        st.recompute_all_rw(self.null_guard, new_mapped, page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+        self.map_version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
 }
 
 impl GuestMem for BytecodeMem {
@@ -966,42 +1038,88 @@ impl GuestMem for BytecodeMem {
     }
 
     fn map_anon(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        self.map_anon_inner(offset, len, prot, false)
+    }
+
+    fn map_anon_excl(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        self.map_anon_inner(offset, len, prot, true)
+    }
+
+    fn find_free_va(&self, search_lo: u64, search_hi: u64, len: u64, align: u64) -> Option<u64> {
         let page = self.page_size;
+        let eff_align = if align == 0 { page } else { align };
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            len,
+            eff_align,
+            page,
+        )
+    }
+
+    fn map_anon_any(
+        &self,
+        search_lo: u64,
+        search_hi: u64,
+        len: u64,
+        align: u64,
+        prot: PageProt,
+    ) -> Result<u64, i64> {
+        let page = self.page_size;
+        if len == 0 {
+            return Err(errno::EINVAL);
+        }
+        let eff_align = if align == 0 { page } else { align };
+        if !eff_align.is_power_of_two() || eff_align < page {
+            return Err(errno::EINVAL);
+        }
+        let span_len = len
+            .checked_add(page - 1)
+            .map(|x| x & !(page - 1))
+            .ok_or(errno::EINVAL)?;
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) =
-            validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
-        for pg in first..=last {
-            if st.backed.contains_key(&pg) {
-                return Err(errno::EEXIST);
-            }
-        }
-        let span_len = (last - first + 1) * page;
+        let addr = find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            span_len,
+            eff_align,
+            page,
+        )
+        .ok_or(errno::ENOMEM)?;
         if prot == PageProt::None {
-            let cur_mapped = self.mapped().min(self.region.len());
-            let zero_end = rounded_end.min(cur_mapped);
-            if zero_end > offset {
-                self.region.zero(offset, zero_end - offset);
-            }
-            let lim = (st.prots.len() as u64).min(last + 1);
-            for pg in first..lim {
-                st.prots[pg as usize] = PageProt::None;
-            }
-            st.recompute_all_rw(self.null_guard, self.mapped(), page);
-            self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+            va_reservation_insert(&mut st.reservations, addr, span_len, MAX_VA_RESERVATIONS)?;
             self.map_version.fetch_add(1, Ordering::Release);
-            return Ok(());
+            return Ok(addr);
         }
+        let rounded_end = addr.checked_add(span_len).ok_or(errno::EINVAL)?;
         if self.region.can_grow()
             && rounded_end > self.region.len()
             && !self.region.grow_to(rounded_end)
         {
             return Err(errno::ENOMEM);
         }
+        let first = addr / page;
+        let last = rounded_end / page - 1;
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
         }
-        self.region.zero(offset, span_len);
+        self.region.zero(addr, span_len);
         for pg in first..=last {
             st.prots[pg as usize] = prot;
         }
@@ -1015,14 +1133,16 @@ impl GuestMem for BytecodeMem {
         st.recompute_all_rw(self.null_guard, new_mapped, page);
         self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
-        Ok(())
+        Ok(addr)
     }
 
     fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) =
+        let (first, last, _rounded_end) =
             validate_page_range(offset, len, self.reserved, self.null_guard, page)?;
+        let span_len = (last - first + 1) * page;
+        va_reservation_remove(&mut st.reservations, offset, span_len);
         let cur_mapped = self.mapped().min(self.region.len());
         for pg in first..=last {
             let was_backed = st.backed.remove(&pg).is_some();
@@ -1035,7 +1155,6 @@ impl GuestMem for BytecodeMem {
                 st.prots[pg as usize] = PageProt::None;
             }
         }
-        let _ = rounded_end;
         st.recompute_all_rw(self.null_guard, self.mapped(), page);
         self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
         self.map_version.fetch_add(1, Ordering::Release);
@@ -1211,6 +1330,128 @@ impl GuestMem for BytecodeMem {
         };
         st.recompute_all_rw(self.null_guard, new_mapped, page);
         self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+        self.map_version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn map_region_any(
+        &self,
+        search_lo: u64,
+        search_hi: u64,
+        region_off: u64,
+        len: u64,
+        writable: bool,
+        repeat: u32,
+        backing: Arc<dyn SharedBacking>,
+    ) -> Result<u64, i64> {
+        const MAX_REPEAT: u32 = 16;
+        let page = self.page_size;
+        let gran = self.region_page_size().max(page);
+        if len == 0 || repeat == 0 || repeat > MAX_REPEAT {
+            return Err(errno::EINVAL);
+        }
+        if !region_off.is_multiple_of(gran) || !len.is_multiple_of(gran) {
+            return Err(errno::EINVAL);
+        }
+        match region_off.checked_add(len) {
+            Some(end) if end <= backing.len() => {}
+            _ => return Err(errno::EINVAL),
+        }
+        let total_len = len.checked_mul(u64::from(repeat)).ok_or(errno::EINVAL)?;
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let addr = find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            total_len,
+            gran,
+            page,
+        )
+        .ok_or(errno::ENOMEM)?;
+        let rounded_end = addr.checked_add(total_len).ok_or(errno::EINVAL)?;
+        let first = addr / page;
+        let last = rounded_end / page - 1;
+        let total_npages = last - first + 1;
+        if writable {
+            backing.retain_write_mapping_pages(total_npages)?;
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        let prot = if writable { PageProt::Rw } else { PageProt::Ro };
+        let cur_mapped = self.mapped();
+        let zero_lim = cur_mapped.min(self.region.len());
+        let pages_per_copy = len / page;
+        for copy in 0..u64::from(repeat) {
+            let copy_first = first + copy * pages_per_copy;
+            for rel_pg in 0..pages_per_copy {
+                let pg = copy_first + rel_pg;
+                let pg_off = pg * page;
+                if !st.backed.contains_key(&pg) && pg_off < zero_lim {
+                    let zlen = (zero_lim - pg_off).min(page);
+                    self.region.zero(pg_off, zlen);
+                }
+                st.backed.insert(
+                    pg,
+                    BackedPage {
+                        backing: Arc::clone(&backing),
+                        region_off: region_off + rel_pg * page,
+                        writable,
+                        max_writable: writable,
+                    },
+                );
+                st.prots[pg as usize] = prot;
+            }
+        }
+        let new_mapped = if rounded_end > cur_mapped {
+            self.mapped.store(rounded_end, Ordering::Release);
+            rounded_end
+        } else {
+            cur_mapped
+        };
+        st.recompute_all_rw(self.null_guard, new_mapped, page);
+        self.sync_live_pagestate_range(&st, first as usize, (last + 1) as usize);
+        self.map_version.fetch_add(1, Ordering::Release);
+        Ok(addr)
+    }
+
+    fn va_reservations(&self) -> Vec<VaReservation> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .reservations
+            .clone()
+    }
+
+    fn restore_va_reservations(&self, res: &[VaReservation]) -> Result<(), i64> {
+        if res.len() > MAX_VA_RESERVATIONS {
+            return Err(errno::EINVAL);
+        }
+        let page = self.page_size;
+        let mut prev_end = self.null_guard;
+        for r in res {
+            if r.len == 0
+                || !r.start.is_multiple_of(page)
+                || !r.len.is_multiple_of(page)
+                || r.start < prev_end
+            {
+                return Err(errno::EINVAL);
+            }
+            let end = r.start.checked_add(r.len).ok_or(errno::EINVAL)?;
+            if end > self.reserved {
+                return Err(errno::EINVAL);
+            }
+            prev_end = end;
+        }
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.reservations = res.to_vec();
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }

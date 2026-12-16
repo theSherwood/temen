@@ -21,6 +21,7 @@
 //! - `15`: Unread queued cut-internal `LiveOffer` RPCs (`TAG_PENDING_SVC_REQS`, `#3374`)
 //! - `16`: Caller-side in-flight cut-internal `LiveOffer` links (`TAG_PENDING_CALLS`, `#3374`)
 //! - `17`: Caller-side parked cut-internal passive-offer frames (`TAG_PENDING_PASSIVE`, `#3374`, `#3375`)
+//! - `18`: Uncommitted `PROT_NONE` virtual-address reservations (`TAG_VA_RESERVATIONS`, `#3444`)
 
 use crate::{FORMAT_VERSION, PAGE};
 use temen_encode::wire;
@@ -75,6 +76,10 @@ pub const MAX_PENDING_CALLS: usize = 4096;
 /// (DoS guard, `#3374`, `#3375`).
 pub const MAX_PENDING_PASSIVE: usize = 4096;
 
+/// Maximum disjoint uncommitted `PROT_NONE` VA reservations accepted in `TAG_VA_RESERVATIONS`
+/// per domain (DoS guard, `#3444`; matches `temen_kernel::MAX_VA_RESERVATIONS`).
+pub const MAX_VA_RESERVATIONS: usize = 4096;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -93,6 +98,7 @@ const TAG_SVC_NOTIFY: u64 = 14;
 const TAG_PENDING_SVC_REQS: u64 = 15;
 const TAG_PENDING_CALLS: u64 = 16;
 const TAG_PENDING_PASSIVE: u64 = 17;
+const TAG_VA_RESERVATIONS: u64 = 18;
 
 const FVAL_I32: u8 = 0;
 const FVAL_I64: u8 = 1;
@@ -566,6 +572,14 @@ pub struct PendingPassiveCallSnap {
     pub frames: ContextFramesSnap,
 }
 
+/// Captured uncommitted `PROT_NONE` virtual-address reservation (`TAG_VA_RESERVATIONS`,
+/// `#3444`). Reserves `[start, start + len)` at zero `Budget.mem` cost across freeze/thaw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaReservationSnap {
+    pub start: u64,
+    pub len: u64,
+}
+
 /// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeArtifact {
@@ -594,7 +608,7 @@ pub struct RuntimeArtifact {
     /// Canonical host-captured IR execution frames (`TAG_FRAMES`, `#3318`).
     pub context_frames: Vec<ContextFramesSnap>,
     /// Optional parent reference for incremental delta artifacts (`TAG_DELTA_BASE`, `#3314`).
-    /// `None` on every self-contained full `FORMAT_VERSION = 65` snapshot.
+    /// `None` on every self-contained full `FORMAT_VERSION = 66` snapshot.
     pub delta_base: Option<DeltaBaseSnap>,
     /// Cut-internal exclusive passive `DomainWorld`s (`TAG_PASSIVE_DOMAINS`, root depth only,
     /// `#3373`, `#3375`). Indexed at `active_domain_count..` in the cut's unified domain table.
@@ -609,6 +623,8 @@ pub struct RuntimeArtifact {
     /// Caller-side parked cut-internal passive-offer frames (`TAG_PENDING_PASSIVE`, `#3374`,
     /// `#3375`).
     pub pending_passive: Vec<PendingPassiveCallSnap>,
+    /// Uncommitted `PROT_NONE` virtual-address reservations (`TAG_VA_RESERVATIONS`, `#3444`).
+    pub va_reservations: Vec<VaReservationSnap>,
 }
 
 impl RuntimeArtifact {
@@ -1409,6 +1425,19 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 18 — Uncommitted `PROT_NONE` VA reservations (`#3444`).
+    if !art.va_reservations.is_empty() {
+        put_section(&mut out, TAG_VA_RESERVATIONS, |b| {
+            let mut sorted = art.va_reservations.clone();
+            sorted.sort_by_key(|r| r.start);
+            put_uleb(b, sorted.len() as u64);
+            for r in &sorted {
+                put_uleb(b, r.start);
+                put_uleb(b, r.len);
+            }
+        });
+    }
+
     out
 }
 
@@ -1574,10 +1603,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut pending_svc_reqs = Vec::new();
     let mut pending_calls = Vec::new();
     let mut pending_passive = Vec::new();
+    let mut va_reservations = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_PENDING_PASSIVE || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_VA_RESERVATIONS || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -2257,6 +2287,14 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 pending_passive = decode_pending_passive_section(&mut sr)?;
             }
+            TAG_VA_RESERVATIONS => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "va_reservations before header",
+                    ));
+                }
+                va_reservations = decode_va_reservations_section(&mut sr, reserved_log2)?;
+            }
             _ => unreachable!(),
         }
     }
@@ -2422,6 +2460,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         pending_svc_reqs,
         pending_calls,
         pending_passive,
+        va_reservations,
     })
 }
 
@@ -2882,6 +2921,63 @@ fn decode_pending_passive_section(
             target_domain_idx,
             frames,
         });
+    }
+    sr.expect_end()?;
+    Ok(out)
+}
+
+#[inline(never)]
+fn decode_va_reservations_section(
+    sr: &mut Reader<'_>,
+    reserved_log2: u8,
+) -> Result<Vec<VaReservationSnap>, RuntimeSnapshotError> {
+    let n = sr.count(2)?;
+    if n == 0 {
+        return Err(RuntimeSnapshotError::Malformed(
+            "empty va_reservations section",
+        ));
+    }
+    if n > MAX_VA_RESERVATIONS {
+        return Err(RuntimeSnapshotError::Malformed(
+            "va_reservations exceeds MAX_VA_RESERVATIONS",
+        ));
+    }
+    let reserved = if reserved_log2 == 0 {
+        0u64
+    } else {
+        1u64 << reserved_log2
+    };
+    let page = PAGE as u64;
+    let mut out = Vec::with_capacity(n.min(64));
+    let mut prev_end: Option<u64> = None;
+    for _ in 0..n {
+        let start = sr.uleb()?;
+        let len = sr.uleb()?;
+        if len == 0 || start % page != 0 || len % page != 0 {
+            return Err(RuntimeSnapshotError::Malformed(
+                "unaligned or empty va_reservation",
+            ));
+        }
+        if start < page {
+            return Err(RuntimeSnapshotError::Malformed(
+                "va_reservation overlaps null guard",
+            ));
+        }
+        let end = start
+            .checked_add(len)
+            .ok_or(RuntimeSnapshotError::Malformed("va_reservation overflow"))?;
+        if end > reserved {
+            return Err(RuntimeSnapshotError::Malformed(
+                "va_reservation exceeds reserved window",
+            ));
+        }
+        if prev_end.is_some_and(|pe| start < pe) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "overlapping or non-ascending va_reservations",
+            ));
+        }
+        prev_end = Some(end);
+        out.push(VaReservationSnap { start, len });
     }
     sr.expect_end()?;
     Ok(out)
@@ -3607,6 +3703,7 @@ fn encode_with_pages(
         pending_svc_reqs: template.pending_svc_reqs.clone(),
         pending_calls: template.pending_calls.clone(),
         pending_passive: template.pending_passive.clone(),
+        va_reservations: template.va_reservations.clone(),
     };
     encode_runtime_artifact(&art)
 }
@@ -4123,6 +4220,10 @@ mod tests {
                 },
             ],
             pending_passive: vec![],
+            va_reservations: vec![VaReservationSnap {
+                start: 1 << 17,
+                len: 1 << 16,
+            }],
         };
 
         let bytes = encode_runtime_artifact(&art);

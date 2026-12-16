@@ -1339,7 +1339,7 @@ fn func_uses_page_ops(f: &Func) -> bool {
                 i,
                 Inst::CapCall(c) if matches!(
                     (c.type_id, c.op),
-                    (cap_id::ADDRESS_SPACE, 1..=2) | (cap_id::SHARED_REGION, 0..=1)
+                    (cap_id::ADDRESS_SPACE, 1..=2 | 5) | (cap_id::SHARED_REGION, 0..=1 | 9)
                 )
             )
         })
@@ -1366,20 +1366,20 @@ fn module_uses_page_ops(m: &Module) -> bool {
     m.funcs.iter().any(func_uses_page_ops)
 }
 
-/// Whether `f` invokes a §13 `SharedRegion` `map`/`unmap` (iface 4 ops 0/1) — the aliasing subset of
+/// Whether `f` invokes a §13 `SharedRegion` `map`/`unmap`/`map_any` (iface 4 ops 0/1/9) — the aliasing subset of
 /// [`func_uses_page_ops`] that even the #750 paged mode cannot carry: a `Backed` page's bytes live
 /// in the region backing, not the window, so an emitted access reads the wrong bytes no matter what
 /// a trap check decides. Paged mode keeps these module-gated.
 fn func_uses_region_ops(f: &Func) -> bool {
     f.blocks.iter().any(|b| {
         b.insts.iter().any(|i| {
-            matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::SHARED_REGION, 0..=1)))
+            matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::SHARED_REGION, 0..=1 | 9)))
         })
     })
 }
 
-/// Whether any function reaches an `ADDRESS_SPACE` page op at all — `map`/`unmap`/`protect` (iface 5
-/// ops 0–2). The browser's §14 codegen entry and its cooperative tier-up key their **paged** routing
+/// Whether any function reaches an `ADDRESS_SPACE` page op at all — `map`/`unmap`/`protect`/`map_any` (iface 5
+/// ops 0–2, 5). The browser's §14 codegen entry and its cooperative tier-up key their **paged** routing
 /// on this (#1151 Slice 2c; the coop tier since #1919): a unit whose leaves can
 /// remap pages must emit with the per-access page check, since a `map` inside a bounced leaf is
 /// carried only by the post-bounce `"pagestate"`/`"mapped"` refresh (the mask-only tier's scalar
@@ -1389,7 +1389,7 @@ pub fn module_uses_addr_space_page_ops(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
             b.insts.iter().any(|i| {
-                matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::ADDRESS_SPACE, 0..=2)))
+                matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::ADDRESS_SPACE, 0..=2 | 5)))
             })
         })
     })

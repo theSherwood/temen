@@ -42,8 +42,9 @@ use temen_ir::{
     CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::{
+    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
     BackedRun, FuelCell, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, TypeId,
-    MAX_CAP_ARGS,
+    VaReservation, MAX_CAP_ARGS, MAX_VA_RESERVATIONS,
 };
 use temen_snapshot::runtime::{ContextFramesKind, ContextFramesSnap, FrameSnap, FrameVal};
 
@@ -1395,6 +1396,8 @@ impl Drop for KernelBackedPage {
 struct KernelMemState {
     prots: Vec<PageProt>,
     backed: BTreeMap<u64, KernelBackedPage>,
+    /// Sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3443`).
+    reservations: Vec<VaReservation>,
 }
 
 fn validate_kernel_page_range(
@@ -1529,6 +1532,7 @@ impl KernelMemory {
             state: Mutex::new(KernelMemState {
                 prots,
                 backed: BTreeMap::new(),
+                reservations: Vec::new(),
             }),
         }))
     }
@@ -1548,6 +1552,7 @@ impl KernelMemory {
             state: Mutex::new(KernelMemState {
                 prots: Vec::new(),
                 backed: BTreeMap::new(),
+                reservations: Vec::new(),
             }),
         })
     }
@@ -1953,6 +1958,75 @@ impl KernelMemory {
                 span.backing,
             )?;
         }
+        let res = self.va_reservations();
+        if !res.is_empty() {
+            dst.restore_va_reservations(&res)?;
+        }
+        Ok(())
+    }
+
+    fn map_anon_inner(&self, offset: u64, len: u64, prot: PageProt, excl: bool) -> Result<(), i64> {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) =
+            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
+        let span_len = (last - first + 1) * page;
+        if excl && va_reservation_overlaps(&st.reservations, offset, rounded_end) {
+            return Err(errno::EEXIST);
+        }
+        for pg in first..=last {
+            if st.backed.contains_key(&pg) {
+                return Err(errno::EEXIST);
+            }
+            if excl
+                && st
+                    .prots
+                    .get(pg as usize)
+                    .is_some_and(|&p| p != PageProt::None)
+            {
+                return Err(errno::EEXIST);
+            }
+        }
+        if prot == PageProt::None {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
+            let cur_mapped = self.mapped();
+            let unmap_end = rounded_end.min(cur_mapped);
+            if unmap_end > offset {
+                self.window.unmap_to_none(offset, unmap_end - offset)?;
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            for pg in first..lim {
+                st.prots[pg as usize] = PageProt::None;
+            }
+            self.sync_access_table(first, last, PageProt::None);
+            self.map_version.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        let hw = match prot {
+            PageProt::Rw => Prot::Rw,
+            PageProt::Ro => Prot::Ro,
+            PageProt::None => Prot::None,
+        };
+        if prot != PageProt::Rw {
+            self.wp_clear_range(first as usize, (last + 1) as usize);
+        }
+        self.window.map_anon_zeroed(offset, span_len, hw)?;
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        for pg in first..=last {
+            st.prots[pg as usize] = prot;
+        }
+        if prot == PageProt::Rw {
+            self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
+        }
+        self.sync_access_table(first, last, prot);
+        let old = self.mapped();
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2312,31 +2386,77 @@ impl GuestMem for KernelMemory {
     }
 
     fn map_anon(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        self.map_anon_inner(offset, len, prot, false)
+    }
+
+    fn map_anon_excl(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        self.map_anon_inner(offset, len, prot, true)
+    }
+
+    fn find_free_va(&self, search_lo: u64, search_hi: u64, len: u64, align: u64) -> Option<u64> {
         let page = self.page_size();
+        let eff_align = if align == 0 { page } else { align };
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            len,
+            eff_align,
+            page,
+        )
+    }
+
+    fn map_anon_any(
+        &self,
+        search_lo: u64,
+        search_hi: u64,
+        len: u64,
+        align: u64,
+        prot: PageProt,
+    ) -> Result<u64, i64> {
+        let page = self.page_size();
+        if len == 0 {
+            return Err(errno::EINVAL);
+        }
+        let eff_align = if align == 0 { page } else { align };
+        if !eff_align.is_power_of_two() || eff_align < page {
+            return Err(errno::EINVAL);
+        }
+        let span_len = len
+            .checked_add(page - 1)
+            .map(|x| x & !(page - 1))
+            .ok_or(errno::EINVAL)?;
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, rounded_end) =
-            validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
-        for pg in first..=last {
-            if st.backed.contains_key(&pg) {
-                return Err(errno::EEXIST);
-            }
-        }
-        let span_len = (last - first + 1) * page;
+        let addr = find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            span_len,
+            eff_align,
+            page,
+        )
+        .ok_or(errno::ENOMEM)?;
         if prot == PageProt::None {
-            self.wp_clear_range(first as usize, (last + 1) as usize);
-            let cur_mapped = self.mapped();
-            let unmap_end = rounded_end.min(cur_mapped);
-            if unmap_end > offset {
-                self.window.unmap_to_none(offset, unmap_end - offset)?;
-            }
-            let lim = (st.prots.len() as u64).min(last + 1);
-            for pg in first..lim {
-                st.prots[pg as usize] = PageProt::None;
-            }
-            self.sync_access_table(first, last, PageProt::None);
+            va_reservation_insert(&mut st.reservations, addr, span_len, MAX_VA_RESERVATIONS)?;
             self.map_version.fetch_add(1, Ordering::AcqRel);
-            return Ok(());
+            return Ok(addr);
         }
+        let rounded_end = addr.checked_add(span_len).ok_or(errno::EINVAL)?;
+        let first = addr / page;
+        let last = rounded_end / page - 1;
         let hw = match prot {
             PageProt::Rw => Prot::Rw,
             PageProt::Ro => Prot::Ro,
@@ -2345,7 +2465,7 @@ impl GuestMem for KernelMemory {
         if prot != PageProt::Rw {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
-        self.window.map_anon_zeroed(offset, span_len, hw)?;
+        self.window.map_anon_zeroed(addr, span_len, hw)?;
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
@@ -2354,7 +2474,7 @@ impl GuestMem for KernelMemory {
             st.prots[pg as usize] = prot;
         }
         if prot == PageProt::Rw {
-            self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, offset, span_len);
+            self.wp_note_rw_range(&st, first as usize, (last + 1) as usize, addr, span_len);
         }
         self.sync_access_table(first, last, prot);
         let old = self.mapped();
@@ -2362,7 +2482,7 @@ impl GuestMem for KernelMemory {
             self.mapped.store(rounded_end, Ordering::Release);
         }
         self.map_version.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        Ok(addr)
     }
 
     fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
@@ -2371,6 +2491,7 @@ impl GuestMem for KernelMemory {
         let (first, last, _rounded_end) =
             validate_kernel_page_range(offset, len, self.reserved, self.null_guard, page)?;
         let span_len = (last - first + 1) * page;
+        va_reservation_remove(&mut st.reservations, offset, span_len);
         self.wp_clear_range(first as usize, (last + 1) as usize);
         self.window.unmap_to_none(offset, span_len)?;
         for pg in first..=last {
@@ -2468,15 +2589,30 @@ impl GuestMem for KernelMemory {
         if prot != PageProt::Rw {
             self.wp_clear_range(first as usize, (last + 1) as usize);
         }
-        // Commit any unbacked/tail pages in `[first..=last]` without zeroing already-committed or
-        // backed pages, then apply the requested protection.
+        // Commit any currently-uncommitted (`PageProt::None`) private sub-runs in `[first..=last]`
+        // without touching already-committed or backed pages (preserving their bytes and ensuring
+        // Windows `VirtualProtect` never skips a `MEM_RESERVE` hole inside a `PROT_NONE` VA
+        // reservation below `self.mapped()`).
         let old = self.mapped();
-        if rounded_end > old {
-            let commit_start = offset.max(old);
-            if rounded_end > commit_start
-                && !self
-                    .window
-                    .commit_range(commit_start, rounded_end - commit_start)
+        let mut pg = first;
+        while pg <= last {
+            let uncommitted = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None)
+                == PageProt::None
+                && !st.backed.contains_key(&pg);
+            if !uncommitted {
+                pg += 1;
+                continue;
+            }
+            let run_start = pg;
+            while pg <= last
+                && st.prots.get(pg as usize).copied().unwrap_or(PageProt::None) == PageProt::None
+                && !st.backed.contains_key(&pg)
+            {
+                pg += 1;
+            }
+            if !self
+                .window
+                .commit_range(run_start * page, (pg - run_start) * page)
             {
                 return Err(errno::ENOMEM);
             }
@@ -2575,6 +2711,138 @@ impl GuestMem for KernelMemory {
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn map_region_any(
+        &self,
+        search_lo: u64,
+        search_hi: u64,
+        region_off: u64,
+        len: u64,
+        writable: bool,
+        repeat: u32,
+        backing: Arc<dyn SharedBacking>,
+    ) -> Result<u64, i64> {
+        const MAX_REPEAT: u32 = 16;
+        let page = self.page_size();
+        let gran = self.region_page_size().max(page);
+        if len == 0 || repeat == 0 || repeat > MAX_REPEAT {
+            return Err(errno::EINVAL);
+        }
+        if !region_off.is_multiple_of(gran) || !len.is_multiple_of(gran) {
+            return Err(errno::EINVAL);
+        }
+        match region_off.checked_add(len) {
+            Some(end) if end <= backing.len() => {}
+            _ => return Err(errno::EINVAL),
+        }
+        let total_len = len.checked_mul(u64::from(repeat)).ok_or(errno::EINVAL)?;
+        let demand = self.demand_limit.load(Ordering::Acquire);
+        let lo = search_lo.max(self.null_guard).max(demand);
+        let hi = search_hi.min(self.reserved);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let addr = find_free_va_range(
+            &st.prots,
+            |pg| st.backed.contains_key(&pg),
+            st.backed.keys().next_back().copied(),
+            &st.reservations,
+            lo,
+            hi,
+            total_len,
+            gran,
+            page,
+        )
+        .ok_or(errno::ENOMEM)?;
+        let rounded_end = addr.checked_add(total_len).ok_or(errno::EINVAL)?;
+        let first = addr / page;
+        let last = rounded_end / page - 1;
+        let total_npages = last - first + 1;
+        if writable {
+            backing.retain_write_mapping_pages(total_npages)?;
+        }
+        self.wp_clear_range(first as usize, (last + 1) as usize);
+        for copy in 0..repeat {
+            let copy_off = addr + u64::from(copy) * len;
+            if let Err(e) = self.window.map_shared(
+                copy_off,
+                len,
+                region_off,
+                writable,
+                backing.os_fd(),
+                backing.os_section(),
+            ) {
+                if copy > 0 {
+                    let _ = self.window.unmap_to_none(addr, u64::from(copy) * len);
+                }
+                if writable {
+                    backing.release_write_mapping_pages(total_npages);
+                }
+                return Err(e);
+            }
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        let prot = if writable { PageProt::Rw } else { PageProt::Ro };
+        let pages_per_copy = len / page;
+        for copy in 0..u64::from(repeat) {
+            let copy_first = first + copy * pages_per_copy;
+            for rel_pg in 0..pages_per_copy {
+                let pg = copy_first + rel_pg;
+                st.backed.insert(
+                    pg,
+                    KernelBackedPage {
+                        backing: Arc::clone(&backing),
+                        region_off: region_off + rel_pg * page,
+                        writable,
+                        max_writable: writable,
+                    },
+                );
+                st.prots[pg as usize] = prot;
+            }
+        }
+        self.sync_access_table(first, last, prot);
+        let old = self.mapped();
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        self.map_version.fetch_add(1, Ordering::AcqRel);
+        Ok(addr)
+    }
+
+    fn va_reservations(&self) -> Vec<VaReservation> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reservations
+            .clone()
+    }
+
+    fn restore_va_reservations(&self, res: &[VaReservation]) -> Result<(), i64> {
+        if res.len() > MAX_VA_RESERVATIONS {
+            return Err(errno::EINVAL);
+        }
+        let page = self.page_size();
+        let mut prev_end = self.null_guard;
+        for r in res {
+            if r.len == 0
+                || !r.start.is_multiple_of(page)
+                || !r.len.is_multiple_of(page)
+                || r.start < prev_end
+            {
+                return Err(errno::EINVAL);
+            }
+            let end = r.start.checked_add(r.len).ok_or(errno::EINVAL)?;
+            if end > self.reserved {
+                return Err(errno::EINVAL);
+            }
+            prev_end = end;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reservations = res.to_vec();
         self.map_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }

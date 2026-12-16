@@ -948,6 +948,27 @@ impl CapHandler for StdPowerbox {
                     }
                     // page_size() -> i64
                     3 => CapOutcome::Ready(vec![mem.page_size() as i64]),
+                    // map_any(len, align, prot) -> +off | -errno (#3443)
+                    5 => {
+                        let len_i64 = *args.first().unwrap_or(&0);
+                        let align_i64 = *args.get(1).unwrap_or(&0);
+                        if len_i64 <= 0 || align_i64 < 0 {
+                            return CapOutcome::Ready(vec![errno::EINVAL]);
+                        }
+                        let Some(prot) = decode_page_prot(*args.get(2).unwrap_or(&3)) else {
+                            return CapOutcome::Ready(vec![errno::EINVAL]);
+                        };
+                        match mem.map_anon_any(
+                            0,
+                            mem.reserved_size(),
+                            len_i64 as u64,
+                            align_i64 as u64,
+                            prot,
+                        ) {
+                            Ok(addr) => CapOutcome::Ready(vec![addr as i64]),
+                            Err(e) => CapOutcome::Ready(vec![e]),
+                        }
+                    }
                     _ => CapOutcome::Trap(Trap::CapFault),
                 }
             }

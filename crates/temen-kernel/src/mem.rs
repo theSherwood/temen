@@ -44,6 +44,183 @@ pub struct BackedRun {
     pub writable: bool,
 }
 
+/// Maximum number of disjoint uncommitted `PROT_NONE` virtual-address reservations per domain
+/// (`#3443`, `#3444`; DoS guard for both live tracking and snapshot decoding).
+pub const MAX_VA_RESERVATIONS: usize = 4096;
+
+/// Half-open page-aligned virtual-address reservation `[start, start + len)` created via
+/// `AddressSpace::map_any(..., PageProt::None)` (`#3443`).
+///
+/// Reserves virtual address space at zero `Budget.mem` cost until pages within it are committed
+/// via `vm_protect` / `vm_map`, and prevents any other allocator's `map_any` or `SharedRegion`
+/// placement from colliding with the reserved span until `vm_unmap` releases it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VaReservation {
+    pub start: u64,
+    pub len: u64,
+}
+
+/// True if `[start, end)` overlaps any sorted, disjoint interval in `res`.
+pub fn va_reservation_overlaps(res: &[VaReservation], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    let idx = res.partition_point(|r| r.start.saturating_add(r.len) <= start);
+    res.get(idx).is_some_and(|r| r.start < end)
+}
+
+/// Insert a disjoint, page-aligned reservation `[start, start + len)` into a sorted reservation
+/// list, coalescing adjacent intervals and enforcing `max` disjoint entries.
+pub fn va_reservation_insert(
+    res: &mut Vec<VaReservation>,
+    start: u64,
+    len: u64,
+    max: usize,
+) -> Result<(), i64> {
+    if len == 0 {
+        return Err(temen_ir::errno::EINVAL);
+    }
+    let end = start.checked_add(len).ok_or(temen_ir::errno::EINVAL)?;
+    let idx = res.partition_point(|r| r.start < start);
+    if idx > 0 {
+        let prev = res[idx - 1];
+        if prev.start.saturating_add(prev.len) > start {
+            return Err(temen_ir::errno::EEXIST);
+        }
+    }
+    if let Some(next) = res.get(idx) {
+        if next.start < end {
+            return Err(temen_ir::errno::EEXIST);
+        }
+    }
+    let merge_prev = idx > 0 && res[idx - 1].start.saturating_add(res[idx - 1].len) == start;
+    let merge_next = res.get(idx).is_some_and(|next| end == next.start);
+    match (merge_prev, merge_next) {
+        (true, true) => {
+            let next_len = res[idx].len;
+            res[idx - 1].len = res[idx - 1]
+                .len
+                .saturating_add(len)
+                .saturating_add(next_len);
+            res.remove(idx);
+        }
+        (true, false) => {
+            res[idx - 1].len = res[idx - 1].len.saturating_add(len);
+        }
+        (false, true) => {
+            res[idx].start = start;
+            res[idx].len = res[idx].len.saturating_add(len);
+        }
+        (false, false) => {
+            if res.len() >= max {
+                return Err(temen_ir::errno::ENOMEM);
+            }
+            res.insert(idx, VaReservation { start, len });
+        }
+    }
+    Ok(())
+}
+
+/// Remove `[start, start + len)` from a sorted reservation list, trimming or splitting any
+/// overlapping intervals.
+pub fn va_reservation_remove(res: &mut Vec<VaReservation>, start: u64, len: u64) {
+    if len == 0 || res.is_empty() {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut i = res.partition_point(|r| r.start.saturating_add(r.len) <= start);
+    while i < res.len() {
+        let r = res[i];
+        if r.start >= end {
+            break;
+        }
+        let r_end = r.start.saturating_add(r.len);
+        if start <= r.start && r_end <= end {
+            res.remove(i);
+        } else if r.start < start && end < r_end {
+            res[i].len = start - r.start;
+            res.insert(
+                i + 1,
+                VaReservation {
+                    start: end,
+                    len: r_end - end,
+                },
+            );
+            break;
+        } else if start <= r.start {
+            res[i].start = end;
+            res[i].len = r_end - end;
+            break;
+        } else {
+            res[i].len = start - r.start;
+            i += 1;
+        }
+    }
+}
+
+/// Deterministic low-address first-fit search for a free, non-overlapping VA span of `len` bytes
+/// (rounded up to `page`) aligned to `align` inside `[search_lo, search_hi)` (`#3443`).
+///
+/// A page `pg` is occupied if `prots[pg] != PageProt::None`, `is_backed(pg)` is true, or its
+/// byte span overlaps any active [`VaReservation`]. Skips reservations and trailing unmapped tail
+/// pages in O(1).
+#[allow(clippy::too_many_arguments)]
+pub fn find_free_va_range<F>(
+    prots: &[PageProt],
+    is_backed: F,
+    max_backed_pg: Option<u64>,
+    reservations: &[VaReservation],
+    search_lo: u64,
+    search_hi: u64,
+    len: u64,
+    align: u64,
+    page: u64,
+) -> Option<u64>
+where
+    F: Fn(u64) -> bool,
+{
+    if len == 0 || !page.is_power_of_two() || !align.is_power_of_two() || align < page {
+        return None;
+    }
+    let span = len.checked_add(page - 1)? & !(page - 1);
+    if span == 0 || search_lo >= search_hi {
+        return None;
+    }
+    let align_up = |v: u64| -> Option<u64> { v.checked_add(align - 1).map(|x| x & !(align - 1)) };
+    let occupied_hi_pg = (prots.len() as u64).max(max_backed_pg.map_or(0, |m| m.saturating_add(1)));
+    let mut cur = align_up(search_lo)?;
+    while let Some(end) = cur.checked_add(span) {
+        if end > search_hi {
+            return None;
+        }
+        // O(1) skip past any overlapping uncommitted VA reservation.
+        let r_idx = reservations.partition_point(|r| r.start.saturating_add(r.len) <= cur);
+        if let Some(r) = reservations.get(r_idx) {
+            if r.start < end {
+                cur = align_up(r.start.checked_add(r.len)?)?;
+                continue;
+            }
+        }
+        let pg_first = cur / page;
+        let pg_end = (end / page).min(occupied_hi_pg);
+        let mut hit = None;
+        for pg in pg_first..pg_end {
+            let prot_occ = prots.get(pg as usize).is_some_and(|&p| p != PageProt::None);
+            if prot_occ || is_backed(pg) {
+                hit = Some(pg);
+                break;
+            }
+        }
+        if let Some(pg) = hit {
+            let next_byte = pg.checked_add(1)?.checked_mul(page)?;
+            cur = align_up(next_byte)?;
+            continue;
+        }
+        return Some(cur);
+    }
+    None
+}
+
 /// Safe, engine-agnostic handle to a §13 `SharedRegion` backing store (`#![forbid(unsafe_code)]`).
 ///
 /// Implemented in `temen-runtime` over `temen_mem::SharedMem` so `Engine::Bytecode` aliases it
@@ -202,8 +379,43 @@ pub trait GuestMem: Send + Sync {
         Err(temen_ir::errno::EINVAL)
     }
 
+    /// Exclusive variant of [`GuestMem::map_anon`] (`PROT_EXCL = 0x10`): rejects `-EEXIST` if any
+    /// page in `[offset, offset + len)` is already mapped (private anon or `SharedRegion`) or
+    /// overlaps an active uncommitted [`VaReservation`].
+    fn map_anon_excl(&self, _offset: u64, _len: u64, _prot: PageProt) -> Result<(), i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// Non-mutating low-address first-fit query for a free, non-overlapping VA span of `len` bytes
+    /// aligned to `align` (`0` = page size) within `[search_lo, search_hi)`.
+    fn find_free_va(
+        &self,
+        _search_lo: u64,
+        _search_hi: u64,
+        _len: u64,
+        _align: u64,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// `AddressSpace` op 5 (`map_any`): atomically pick a free, non-overlapping, `align`-aligned
+    /// VA range inside `[search_lo, search_hi)`, commit & zero-fill (when `prot != None`) or
+    /// record a zero-`Budget.mem` [`VaReservation`] (when `prot == None`), and return the chosen
+    /// window offset (`#3443`).
+    fn map_anon_any(
+        &self,
+        _search_lo: u64,
+        _search_hi: u64,
+        _len: u64,
+        _align: u64,
+        _prot: PageProt,
+    ) -> Result<u64, i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
     /// `AddressSpace` op 1 / `SharedRegion` op 1 (`unmap`): zero & decommit `[offset, offset + len)`,
-    /// dropping any `SharedRegion` aliases and setting protection to `PageProt::None`.
+    /// dropping any `SharedRegion` aliases, removing any overlapping [`VaReservation`]s, and
+    /// setting protection to `PageProt::None`.
     fn unmap_range(&self, _offset: u64, _len: u64) -> Result<(), i64> {
         Err(temen_ir::errno::EINVAL)
     }
@@ -239,6 +451,34 @@ pub trait GuestMem: Send + Sync {
         _backing: StdArc<dyn SharedBacking>,
     ) -> Result<(), i64> {
         Err(temen_ir::errno::EINVAL)
+    }
+
+    /// `SharedRegion` op 9 (`map_any`): atomically pick a free, non-overlapping VA span of
+    /// `len * repeat` bytes aligned to `region_page_size()` inside `[search_lo, search_hi)`, and
+    /// alias `repeat` adjacent copies of `backing[region_off .. region_off + len)` (`repeat = 1`
+    /// normal shared mapping; `repeat = 2` hardware double-mapped circular queue, `#3443`).
+    #[allow(clippy::too_many_arguments)]
+    fn map_region_any(
+        &self,
+        _search_lo: u64,
+        _search_hi: u64,
+        _region_off: u64,
+        _len: u64,
+        _writable: bool,
+        _repeat: u32,
+        _backing: StdArc<dyn SharedBacking>,
+    ) -> Result<u64, i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// Snapshot active sorted, disjoint uncommitted `PROT_NONE` VA reservations (`#3444`).
+    fn va_reservations(&self) -> Vec<VaReservation> {
+        Vec::new()
+    }
+
+    /// Restore validated sorted, disjoint uncommitted `PROT_NONE` VA reservations on thaw (`#3444`).
+    fn restore_va_reservations(&self, _res: &[VaReservation]) -> Result<(), i64> {
+        Ok(())
     }
 
     /// True if any page of this window is currently aliased to `region_id` (used by
@@ -485,5 +725,92 @@ mod tests {
         assert_eq!(&buf, b"hello");
         assert_eq!(m.read_bytes(14, &mut buf), Err(Trap::MemoryFault));
         assert_eq!(m.write_bytes(14, b"12345"), Err(Trap::MemoryFault));
+    }
+
+    #[test]
+    fn va_reservation_coalesce_split_and_cap() {
+        let p = 4096u64;
+        let mut res = Vec::new();
+        va_reservation_insert(&mut res, 4 * p, 2 * p, 4).unwrap();
+        va_reservation_insert(&mut res, 8 * p, 2 * p, 4).unwrap();
+        // Overlap rejected with -EEXIST.
+        assert_eq!(
+            va_reservation_insert(&mut res, 5 * p, 2 * p, 4),
+            Err(temen_ir::errno::EEXIST)
+        );
+        // Bridge adjacent intervals -> coalesces into single [4p, 10p).
+        va_reservation_insert(&mut res, 6 * p, 2 * p, 4).unwrap();
+        assert_eq!(
+            res,
+            vec![VaReservation {
+                start: 4 * p,
+                len: 6 * p
+            }]
+        );
+        assert!(va_reservation_overlaps(&res, 5 * p, 6 * p));
+        assert!(!va_reservation_overlaps(&res, 10 * p, 12 * p));
+        // Punch a hole in the middle -> splits into [4p, 5p) and [7p, 10p).
+        va_reservation_remove(&mut res, 5 * p, 2 * p);
+        assert_eq!(
+            res,
+            vec![
+                VaReservation {
+                    start: 4 * p,
+                    len: p
+                },
+                VaReservation {
+                    start: 7 * p,
+                    len: 3 * p
+                },
+            ]
+        );
+        // Trim head + tail across both spans.
+        va_reservation_remove(&mut res, 4 * p, 4 * p);
+        assert_eq!(
+            res,
+            vec![VaReservation {
+                start: 8 * p,
+                len: 2 * p
+            }]
+        );
+        // Cap enforcement on disjoint inserts.
+        assert_eq!(
+            va_reservation_insert(&mut res, 12 * p, p, 1),
+            Err(temen_ir::errno::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn find_free_va_range_holes_align_and_reservations() {
+        let p = 4096u64;
+        // Pages 0..4 occupied, 4..8 free, 8..10 occupied, 10..16 reserved.
+        let mut prots = vec![PageProt::None; 10];
+        for pg in [0, 1, 2, 3, 8, 9] {
+            prots[pg] = PageProt::Rw;
+        }
+        let res = vec![VaReservation {
+            start: 10 * p,
+            len: 6 * p,
+        }];
+        // Low-address first-fit finds hole at page 4.
+        assert_eq!(
+            find_free_va_range(&prots, |_| false, None, &res, p, 64 * p, 2 * p, p, p),
+            Some(4 * p)
+        );
+        // Backed page at page 4 forces skip to page 5.
+        assert_eq!(
+            find_free_va_range(&prots, |pg| pg == 4, Some(4), &res, p, 64 * p, 2 * p, p, p),
+            Some(5 * p)
+        );
+        // 32 KiB (8-page) alignment cannot fit at 8p (occupied) or 16p (fits right after reservation).
+        assert_eq!(
+            find_free_va_range(&prots, |_| false, None, &res, p, 64 * p, 4 * p, 8 * p, p),
+            Some(16 * p)
+        );
+        // Bound enforcement returns None when span cannot fit in [search_lo, search_hi).
+        assert_eq!(
+            find_free_va_range(&prots, |_| false, None, &res, p, 16 * p, 5 * p, p, p),
+            None
+        );
     }
 }

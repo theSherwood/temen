@@ -12710,6 +12710,19 @@ fn restore_domain_from_artifact(
                     &cut.region_snaps,
                     live_opt,
                 )?;
+                if !art.va_reservations.is_empty() {
+                    let res: Vec<temen_kernel::VaReservation> = art
+                        .va_reservations
+                        .iter()
+                        .map(|r| temen_kernel::VaReservation {
+                            start: r.start,
+                            len: r.len,
+                        })
+                        .collect();
+                    m.restore_va_reservations(&res).map_err(|_| {
+                        RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
+                    })?;
+                }
                 bytecode_mem = Some(m);
             }
         }
@@ -12731,6 +12744,19 @@ fn restore_domain_from_artifact(
                     &cut.region_snaps,
                     live_opt,
                 )?;
+                if !art.va_reservations.is_empty() {
+                    let res: Vec<temen_kernel::VaReservation> = art
+                        .va_reservations
+                        .iter()
+                        .map(|r| temen_kernel::VaReservation {
+                            start: r.start,
+                            len: r.len,
+                        })
+                        .collect();
+                    km.restore_va_reservations(&res).map_err(|_| {
+                        RuntimeSnapshotError::Malformed("invalid va_reservations in snapshot")
+                    })?;
+                }
                 kernel_mem = Some(km);
             } else {
                 kernel_mem = Some(temen_jit::kernel_engine::KernelMemory::empty());

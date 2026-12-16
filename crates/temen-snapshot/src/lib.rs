@@ -39,7 +39,10 @@
 /// `DurableHandleKind::AnimatedOffer` (`HANDLE_ANIMATED_OFFER`), replace `TAG_ANIMATED_PROVIDERS`
 /// with unified cut-indexed `TAG_PASSIVE_DOMAINS = 13` (`PassiveDomainSnap`), and point
 /// `TAG_PENDING_PASSIVE = 17` (`PendingPassiveCallSnap`) at unified `target_domain_idx`.
-pub const FORMAT_VERSION: u16 = 65;
+/// v66 (`#3444`): add `TAG_VA_RESERVATIONS = 18` (`VaReservationSnap`) to persist uncommitted
+/// `PROT_NONE` virtual-address reservations across freeze/thaw so post-thaw `AddressSpace::map_any`
+/// never collides with a guest allocator's reserved VA span.
+pub const FORMAT_VERSION: u16 = 66;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

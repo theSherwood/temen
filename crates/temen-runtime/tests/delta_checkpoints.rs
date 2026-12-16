@@ -89,6 +89,7 @@ fn minimal_artifact(
         pending_svc_reqs: vec![],
         pending_calls: vec![],
         pending_passive: vec![],
+        va_reservations: vec![],
     }
 }
 
