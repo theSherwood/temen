@@ -4,28 +4,27 @@
 //! published sandbox escapes came from). It decodes the bytes itself and never trusts Cranelift's
 //! view of them.
 //!
-//! **x86-64 SysV, fail-closed.** A hand-rolled default-deny decoder (owned in-tree so a codegen
-//! surprise is patched here, not upstream) walks each emitted or replayed function. The validator
-//! rejects anything outside an allowlist, recovers the machine CFG and checks every relocation, and
-//! runs an abstract interpretation over the CFG that gives every call its callee's contract and
-//! re-proves every memory access lands in a known region, within its extent — a window access
-//! through a D63-confined or bounded index stays within the reservation. Only a linear check of the
-//! state proposed for each block is trusted (`x86::check`); the claim it carries, and why it holds,
-//! are in DESIGN §2a.
+//! **x86-64 (SysV + Win64), fail-closed.** A hand-rolled default-deny decoder (owned in-tree so a
+//! codegen surprise is patched here, not upstream) walks each emitted or replayed function. The
+//! validator rejects anything outside an allowlist, recovers the machine CFG and checks every
+//! relocation, and runs an abstract interpretation over the CFG that gives every call its callee's
+//! contract and re-proves every memory access lands in a known region, within its extent — a window
+//! access through a D63-confined or bounded index stays within the reservation. Only a linear check
+//! of the state proposed for each block is trusted (`x86::check`); the claim it carries, and why it
+//! holds, are in DESIGN §2a.
 //!
 //! Every `JITModule::define_function_bytes` call goes through [`define_checked`], which accepts
-//! only a [`CheckedCode`] produced by [`check_compiled`] or [`check_bytes`]. On x86-64 SysV, a
-//! validation failure rejects the compile (`JitError::Rejected`) or turns a [`CodeDir`](crate::CodeDir)
-//! replay into a cache miss. Windows x86-64 (#2820, Win64 ABI) and aarch64 (#2642, no decoder yet)
-//! pass through the same gate unchecked until their contracts land (#2603 D6). The decoder is
+//! only a [`CheckedCode`] produced by [`check_compiled`] or [`check_bytes`]. On x86-64 (Linux,
+//! macOS, and Windows, `#2820`), a validation failure rejects the compile (`JitError::Rejected`) or
+//! turns a [`CodeDir`](crate::CodeDir) replay into a cache miss. aarch64 (#2642, no decoder yet)
+//! passes through the same gate unchecked until its decoder lands (#2603 D6). The decoder is
 //! cross-checked against iced-x86 (a dev-dependency, never in the product) on real compiled modules
 //! — see the `x86::tests` below.
 
-/// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 SysV
-/// (#2536 / #2603 D6); Windows x86-64 (#2820) and aarch64 (#2642) stay unchecked until their
-/// contracts land.
+/// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 (SysV and
+/// Win64, #2536 / #2603 D6 / #2820); aarch64 (#2642) stays unchecked until its decoder lands.
 pub(crate) const fn enforced() -> bool {
-    cfg!(all(target_arch = "x86_64", not(target_os = "windows")))
+    cfg!(target_arch = "x86_64")
 }
 
 /// Whether a compile gathers what the validator checks code against, each callee's contract: when
@@ -62,17 +61,36 @@ pub(crate) struct WindowLayout {
 /// rdi and r8–r11. rbx, rbp and r12–r15 are callee-saved (#2603 hole 1).
 pub(crate) const SYSV_CLOBBERS: u16 = 0b0000_1111_1100_0111;
 
+/// The GP registers (x86-64 numbering, a bit each) a Win64 (`WindowsFastcall`) call clobbers:
+/// Cranelift's `WINDOWS_CLOBBERS` — rax, rcx, rdx and r8–r11. Unlike SysV, rsi and rdi are
+/// callee-saved alongside rbx, rbp and r12–r15 (#2820).
+pub(crate) const WIN64_CLOBBERS: u16 = 0b0000_1111_0000_0111;
+
+/// The argument-passing convention a [`Contract`] describes (#2820).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum CallAbi {
+    /// SysV / Tail / PreserveAll integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
+    #[default]
+    SysV,
+    /// Win64 (`WindowsFastcall`): first four integer arguments in `rcx, rdx, r8, r9`, remaining
+    /// arguments on the stack at `[rsp + 32 + (i - 4) * 8]` above the 32-byte home/shadow space.
+    Win64,
+}
+
 /// What a call does to its caller, as far as the validator models it (#2603): the GP registers the
 /// callee may leave changed, the bytes of stack arguments it pops on return (`None` when that isn't
-/// known, so the caller's `rsp` is unknown after the call), and what each argument must be (#2534).
+/// known, so the caller's `rsp` is unknown after the call), its calling-convention argument layout
+/// ([`CallAbi`]), and what each argument must be (#2534).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Contract {
     pub clobbers: u16,
     pub pops: Option<u32>,
-    /// The tag each argument register must satisfy (#2534): a host function takes some of its
-    /// arguments as the window's own and confines guest pointers with them, so a wrong register —
+    /// Argument-passing convention (`SysV` or `Win64`, #2820).
+    pub abi: CallAbi,
+    /// The tag each argument must satisfy (#2534): a host function takes some of its arguments as
+    /// the window's own and confines guest pointers with them, so a wrong register or stack slot —
     /// a backend bug — would move the window the host trusts or hand it a forged pointer. Positional
-    /// (argument 0 is the first integer register, SysV order); `&[]` = no argument is constrained.
+    /// in the callee's [`CallAbi`] order; `&[]` = no argument is constrained.
     pub args: &'static [ArgTag],
     /// A **safepoint** call, exempt from the I5 stack-check-domination rule: a bounded call the
     /// prologue or a trap path emits before (or independent of) the overflow check, riding the same
@@ -81,6 +99,17 @@ pub(crate) struct Contract {
     pub safepoint: bool,
     /// What the callee leaves in `rax` (#2534).
     pub ret: Ret,
+}
+
+impl Contract {
+    /// Integer argument registers for this callee's calling convention (x86-64 register numbers).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const fn arg_regs(&self) -> &'static [u8] {
+        match self.abi {
+            CallAbi::SysV => &[7, 6, 2, 1, 8, 9],
+            CallAbi::Win64 => &[1, 2, 8, 9],
+        }
+    }
 }
 
 /// What a call returns, as far as the validator models it (#2534).
@@ -117,14 +146,7 @@ pub(crate) enum ArgTag {
     JmpBuf,
     /// The context's fuel cell (`Cell::Fuel`, read from `vmctx`), which the refill and `remaining`
     /// functions read and write. Only the x86-64 validator's contracts for them name it.
-    #[cfg_attr(
-        not(all(
-            target_arch = "x86_64",
-            any(not(target_os = "windows"), test, feature = "validator-mutants")
-        )),
-        allow(dead_code)
-    )]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, target_arch = "x86_64")), allow(dead_code))]
     FuelCell,
     /// This function's frame pointer, the address of its saved `rbp` just below the return address,
     /// which the `-g` trap capture walks the frame chain from.
@@ -136,13 +158,7 @@ pub(crate) enum ArgTag {
 /// convention doesn't pin them), and, when it returns more than `MAX_REG_RESULTS` results, the
 /// number of result slots it writes through the caller's `sret` pointer (in r8). A trampoline's is
 /// `Frame::UNKNOWN`: no stack extent (trampolines stay `Entry::Host`; see DESIGN §2a).
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub stack_args: Option<u32>,
@@ -160,26 +176,29 @@ impl Frame {
     };
 }
 
-/// The contract of a callee with signature `sig`. Every convention temen calls clobbers the SysV
-/// caller-saved registers, except `PreserveAll`, which clobbers only the registers it returns in. A
-/// `Tail` callee pops its stack arguments; the others leave them to the caller. `None` for a
-/// convention temen never calls.
+/// The contract of a callee with signature `sig`. `Tail` and `SystemV` clobber the SysV
+/// caller-saved registers, `WindowsFastcall` clobbers the Win64 caller-saved registers (preserving
+/// `rsi`/`rdi`) and passes arguments under [`CallAbi::Win64`], and `PreserveAll` clobbers only the
+/// registers it returns in. A `Tail` callee pops its stack arguments; the others leave them to the
+/// caller. `None` for a convention temen never calls.
 pub(crate) fn contract(sig: &cranelift_codegen::ir::Signature) -> Option<Contract> {
     use cranelift_codegen::isa::CallConv;
-    let (clobbers, pops) = match sig.call_conv {
-        CallConv::Tail => (SYSV_CLOBBERS, tail_stack_args(sig)),
-        CallConv::SystemV | CallConv::WindowsFastcall => (SYSV_CLOBBERS, Some(0)),
-        CallConv::PreserveAll if sig.returns.is_empty() => (0, Some(0)),
-        CallConv::PreserveAll => (0b0101, Some(0)), // rax, rdx
+    let (clobbers, pops, abi) = match sig.call_conv {
+        CallConv::Tail => (SYSV_CLOBBERS, tail_stack_args(sig), CallAbi::SysV),
+        CallConv::SystemV => (SYSV_CLOBBERS, Some(0), CallAbi::SysV),
+        CallConv::WindowsFastcall => (WIN64_CLOBBERS, Some(0), CallAbi::Win64),
+        CallConv::PreserveAll if sig.returns.is_empty() => (0, Some(0), CallAbi::SysV),
+        CallConv::PreserveAll => (0b0101, Some(0), CallAbi::SysV), // rax, rdx
         _ => return None,
     };
     // From the signature alone the callee is unidentified, so no argument is constrained; the host
-    // functions get their argument tags attached by name in `lib.rs` (`HostFn::arg_contract`).
+    // functions get their argument tags attached by name in `kernel_engine.rs`.
     Some(Contract {
         clobbers,
         pops,
+        abi,
         args: &[],
-        // Identified-by-name in `lib.rs` (`callee_contracts`); the signature alone never marks one.
+        // Identified-by-name in `kernel_engine.rs`; the signature alone never marks one.
         safepoint: false,
         ret: Ret::Unknown,
     })
@@ -219,14 +238,8 @@ fn tail_stack_args(sig: &cranelift_codegen::ir::Signature) -> Option<u32> {
 /// `kind`'s) and the contract of the callee it names, `None` for anything the module doesn't allow
 /// code to name. What runs at patched bytes is not what the validator reads, so no fact is ever
 /// taken from them (#2603).
-// Only the x86-64 validator reads a relocation (Windows is #2820, aarch64 is #2642).
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+// Only the x86-64 validator reads a relocation (aarch64 is #2642).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reloc {
     pub at: u32,
@@ -238,13 +251,7 @@ pub(crate) struct Reloc {
 impl Reloc {
     /// How many bytes it patches. A kind this table doesn't size is taken as 8, the widest x86-64
     /// relocation field: over-covering is sound.
-    #[cfg_attr(
-        not(all(
-            target_arch = "x86_64",
-            any(not(target_os = "windows"), test, feature = "validator-mutants")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         use cranelift_codegen::binemit::Reloc as R;
         match self.kind {
@@ -263,13 +270,7 @@ impl Reloc {
 /// what it names — `callee(id)` for a function the module declares, a libcall's from its signature
 /// under `cc` (one that takes guest pointers has none, [`libcall_contract`]), and `None` for anything
 /// else (data, a linker symbol, an offset in a function).
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn relocs(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
@@ -298,13 +299,7 @@ pub(crate) fn relocs(
 /// `memcmp`) take raw pointers no tag can prove are the window's, so they have none, and a call to
 /// one is a finding: compiled code reaches guest memory in bulk only through the host helpers,
 /// which confine the spans themselves (#2534). The rest take values only.
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn libcall_contract(
     lc: cranelift_codegen::ir::LibCall,
     cc: cranelift_codegen::isa::CallConv,
@@ -320,15 +315,9 @@ fn libcall_contract(
 /// window's geometry (`None` for a memoryless module), how many entries the fn table holds, the
 /// contract of a function of each type id, which a `call.dyn` whose type check matched reaches, and
 /// the type id of each own function, whose record slot `i` holds for the table's life (#2594).
-// Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
-/// Guest entry ABI checked by the x86-64 SysV validator.
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+// Only the x86-64 validator reads the facts (aarch64 is #2642).
+/// Guest entry ABI checked by the x86-64 validator.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Abi {
     /// Legacy 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
@@ -343,13 +332,7 @@ pub(crate) enum Abi {
 }
 
 /// Read-only per-library Global Offset Table layout for Stage 4 PIC shared libraries (`#3192`).
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GotLayout<'a> {
     /// Total valid byte extent of `LibraryGot` (`total_words * 8`).
@@ -360,13 +343,7 @@ pub(crate) struct GotLayout<'a> {
     pub call_sigs: &'a [u32],
 }
 
-#[cfg_attr(
-    not(all(
-        target_arch = "x86_64",
-        any(not(target_os = "windows"), test, feature = "validator-mutants")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Guest<'a> {
     pub abi: Abi,
@@ -386,14 +363,8 @@ pub(crate) struct Guest<'a> {
 /// (decode + allowlist + CFG + relocations, without the guest memory policy; see DESIGN §2a).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Entry<'a> {
-    // Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
-    #[cfg_attr(
-        not(all(
-            target_arch = "x86_64",
-            any(not(target_os = "windows"), test, feature = "validator-mutants")
-        )),
-        allow(dead_code)
-    )]
+    // Only the x86-64 validator reads the facts (aarch64 is #2642).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     Guest(&'a Guest<'a>),
     Host,
 }
@@ -405,8 +376,8 @@ enum CheckedBytes<'a> {
 }
 
 /// Machine code and relocations that have passed the validator gate (`#2536`), or on targets where
-/// validation is not yet enforced ([`enforced`] is `false`: Windows `#2820`, aarch64 `#2642`),
-/// passed through the same single gate.
+/// validation is not yet enforced ([`enforced`] is `false`: aarch64 `#2642`), passed through the
+/// same single gate.
 ///
 /// Fields are private to `validate`, so [`check_compiled`] and [`check_bytes`] are the sole
 /// constructors and [`define_checked`] is the sole caller of
@@ -442,8 +413,8 @@ impl<'a> CheckedCode<'a> {
     }
 }
 
-/// Run the x86-64 SysV validator when [`enforced`] is true; format findings into a rejection
-/// message on any violation.
+/// Run the x86-64 validator when [`enforced`] is true; format findings into a rejection message on
+/// any violation.
 fn verify(
     bytes: &[u8],
     relocs: &[cranelift_module::ModuleReloc],
@@ -452,7 +423,7 @@ fn verify(
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
 ) -> Result<(), String> {
-    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    #[cfg(target_arch = "x86_64")]
     {
         let checked = self::relocs(relocs, callee, cc);
         let findings = x86::check(bytes, &checked, entry, frame);
@@ -469,7 +440,7 @@ fn verify(
             return Err(msg);
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
+    #[cfg(not(target_arch = "x86_64"))]
     let _ = (bytes, relocs, entry, callee, cc, frame);
     Ok(())
 }
@@ -627,17 +598,15 @@ pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(not(target_os = "windows"), test, feature = "validator-mutants")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86 {
     //! The x86-64 instruction decoder (length + operands + control-transfer + allowlist
     //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
     //! memory-access confinement policy (#2535/#2603) they feed.
 
     use super::{
-        Abi, ArgTag, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout, SYSV_CLOBBERS,
+        Abi, ArgTag, CallAbi, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout,
+        SYSV_CLOBBERS,
     };
 
     /// A machine-code policy disagreement: `why`, at byte offset `at` in the function.
@@ -660,9 +629,6 @@ pub(crate) mod x86 {
         /// The callee-saved GP registers (SysV): rbx, rbp, r12–r15. A function must leave each as it
         /// found it (claim item 4); every other GP register a call may clobber.
         pub const CALLEE_SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
-        /// The integer argument registers a call passes in (SysV/Tail): rdi, rsi, rdx, rcx, r8, r9.
-        /// A native frame pointer handed to a callee rides one of these.
-        pub const ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9];
     }
 
     /// The largest machine access width (AVX-512 zmm) — used as a sound over-estimate when checking
@@ -2755,18 +2721,59 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Check a call's arguments against its callee's contract (#2534): a host function takes from the
-    /// code only the context, the frame buffers and the pointers its contract tags, and derives the
-    /// rest from the context, so a wrong register — a backend bug — would hand it a forged context
-    /// or buffer. Positional over the integer argument registers, in SysV order whatever the callee's
-    /// convention (Win64 is #2820). No contract tags an argument past the fourth, so each tagged one
-    /// is a register on Win64 too.
+    /// The abstract fact for positional argument `i` of a call with contract `c` (#2820):
+    /// reads from `c.arg_regs()[i]` for register arguments, and for `CallAbi::Win64` arguments
+    /// `i >= 4` reads the caller's outgoing stack slot at `[rsp + 32 + (i - 4) * 8]` above the
+    /// 32-byte home/shadow space. Any out-of-range or unknown-`rsp` slot fails closed as `Unknown`.
+    fn call_arg_fact(state: &State, c: &Contract, i: usize) -> Fact {
+        if let Some(&r) = c.arg_regs().get(i) {
+            return state.regs[r as usize];
+        }
+        if c.abi == CallAbi::Win64 {
+            if let Fact::Stack(Some(rsp)) = state.regs[reg::RSP as usize] {
+                if let Some(off) = i
+                    .checked_sub(4)
+                    .and_then(|k| k.checked_mul(8))
+                    .and_then(|d| i64::try_from(d).ok())
+                    .and_then(|d| d.checked_add(32))
+                    .and_then(|d| rsp.checked_add(d))
+                {
+                    if off.checked_add(8).is_some_and(|top| top <= 0) {
+                        return state.slot_get(off);
+                    }
+                }
+            }
+        }
+        Fact::Unknown
+    }
+
+    /// Check a call's arguments against its callee's contract (#2534, #2820): a host function takes
+    /// from the code only the context, the frame buffers and the pointers its contract tags, and
+    /// derives the rest from the context, so a wrong register or stack slot — a backend bug — would
+    /// hand it a forged context or buffer. Positional in the callee's [`CallAbi`] order (`SysV`:
+    /// `rdi, rsi, rdx, rcx, r8, r9`; `Win64`: `rcx, rdx, r8, r9`, then `[rsp + 32 + (i - 4) * 8]`).
     fn check_args(c: &Contract, state: &State, at: usize, findings: &mut Vec<Finding>) {
+        // Win64 callees are permitted by the ABI to spill their four register arguments into the
+        // caller's 32-byte shadow space `[rsp, rsp + 32)`. Verify those bytes live inside this
+        // function's own allocated frame `[rsp, 0)` so a Win64 call cannot overwrite the return
+        // address or caller frame.
+        if c.abi == CallAbi::Win64 {
+            let shadow_ok = matches!(
+                state.regs[reg::RSP as usize],
+                Fact::Stack(Some(cur)) if cur.checked_add(32).is_some_and(|top| top <= 0)
+            );
+            if !shadow_ok {
+                findings.push(Finding {
+                    at,
+                    why: format!(
+                        "Win64 call without 32-byte shadow space in frame (rsp is {:?})",
+                        state.regs[reg::RSP as usize]
+                    ),
+                });
+            }
+        }
         for (i, &tag) in c.args.iter().enumerate() {
-            let Some(&r) = reg::ARG_REGS.get(i) else {
-                break;
-            };
-            let fact = state.regs[r as usize];
+            let fact = call_arg_fact(state, c, i);
             let ok = match tag {
                 ArgTag::Any => true,
                 ArgTag::Vmctx => fact == Fact::Vmctx,
@@ -4236,6 +4243,7 @@ pub(crate) mod x86 {
                 let c = callee.unwrap_or(Contract {
                     clobbers: SYSV_CLOBBERS,
                     pops: None,
+                    abi: CallAbi::SysV,
                     args: &[],
                     safepoint: false,
                     ret: Ret::Unknown,
@@ -4263,15 +4271,17 @@ pub(crate) mod x86 {
                 let mut unexpected = false;
                 let mut buffers = [(0i64, 0i64); 6];
                 let mut nbuf = 0usize;
-                for (i, &r) in reg::ARG_REGS.iter().enumerate() {
-                    let f = fact(&state, r);
+                let nargs = c.arg_regs().len().max(c.args.len());
+                for i in 0..nargs {
+                    let f = call_arg_fact(&state, &c, i);
                     match c.args.get(i) {
                         Some(ArgTag::StackSlot { len, write: true }) => match f {
-                            Fact::Stack(Some(off)) => {
+                            Fact::Stack(Some(off)) if nbuf < buffers.len() => {
                                 buffers[nbuf] = (off, off.saturating_add(i64::from(*len)));
                                 nbuf += 1;
                             }
-                            // A write buffer at an unknown offset: clear conservatively.
+                            // A write buffer at an unknown offset (or past the fixed buffer list):
+                            // clear conservatively.
                             _ => unexpected = true,
                         },
                         // A read buffer: the host doesn't write our stack through it, nor does the
@@ -4283,6 +4293,23 @@ pub(crate) mod x86 {
                         // Past the contract's arguments: scratch, unless the callee is unidentified.
                         // (`ReturnArea`, the caller's own `sret` area, is never one of our slots.)
                         None => unexpected |= conservative && matches!(f, Fact::Stack(_)),
+                    }
+                }
+                if c.abi == CallAbi::Win64 {
+                    // Win64 callees may spill register arguments into the caller's 32-byte home
+                    // space `[rsp, rsp + 32)` and reuse any outgoing stack-argument slots.
+                    if let Fact::Stack(Some(cur)) = fact(&state, reg::RSP) {
+                        let extra = c.args.len().saturating_sub(4).saturating_mul(8) as i64;
+                        let hi = cur.saturating_add(32).saturating_add(extra);
+                        state.clobber(cur, hi);
+                        slot_vals.retain(|&(o, _)| o >= hi || o + 8 <= cur);
+                        frame_write(FrameWrite::At {
+                            lo: cur,
+                            hi,
+                            fact: Fact::Unknown,
+                        });
+                    } else {
+                        unexpected = true;
                     }
                 }
                 if unexpected {
@@ -5012,6 +5039,7 @@ pub(crate) mod x86 {
     const FUEL_REFILL: Contract = Contract {
         clobbers: 0,
         pops: Some(0),
+        abi: CallAbi::SysV,
         args: &[ArgTag::FuelCell],
         // The fuel refill rides the prologue fuel safepoint, before the stack check (I5).
         safepoint: true,
@@ -5021,6 +5049,7 @@ pub(crate) mod x86 {
     const FUEL_REMAINING: Contract = Contract {
         clobbers: SYSV_CLOBBERS,
         pops: Some(0),
+        abi: CallAbi::SysV,
         args: &[ArgTag::FuelCell],
         safepoint: false,
         ret: Ret::Unknown,
@@ -5217,6 +5246,7 @@ pub(crate) mod x86 {
     const FN_TABLE_DISPATCH: Contract = Contract {
         clobbers: SYSV_CLOBBERS,
         pops: Some(0),
+        abi: CallAbi::SysV,
         args: &[],
         safepoint: false,
         ret: Ret::Unknown,
@@ -8392,6 +8422,7 @@ pub(crate) mod x86 {
         const TAIL0: Contract = Contract {
             clobbers: SYSV_CLOBBERS,
             pops: Some(0),
+            abi: CallAbi::SysV,
             args: &[],
             safepoint: false,
             ret: Ret::Unknown,
@@ -8401,6 +8432,7 @@ pub(crate) mod x86 {
         const TAIL16: Contract = Contract {
             clobbers: SYSV_CLOBBERS,
             pops: Some(16),
+            abi: CallAbi::SysV,
             args: &[],
             safepoint: false,
             ret: Ret::Unknown,
@@ -9002,6 +9034,19 @@ pub(crate) mod x86 {
                 Some(Contract {
                     clobbers: SYSV_CLOBBERS,
                     pops: Some(0),
+                    abi: CallAbi::SysV,
+                    args: &[],
+                    safepoint: false,
+                    ret: Ret::Unknown,
+                })
+            );
+            let win64 = super::super::contract(&sig(CallConv::WindowsFastcall, &[I64; 9], &[I64]));
+            assert_eq!(
+                win64,
+                Some(Contract {
+                    clobbers: super::super::WIN64_CLOBBERS,
+                    pops: Some(0),
+                    abi: CallAbi::Win64,
                     args: &[],
                     safepoint: false,
                     ret: Ret::Unknown,
@@ -9080,6 +9125,7 @@ pub(crate) mod x86 {
             let sysv = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9089,6 +9135,7 @@ pub(crate) mod x86 {
             let tail = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(16),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9097,6 +9144,7 @@ pub(crate) mod x86 {
             let preserve = with(Contract {
                 clobbers: 0,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9115,6 +9163,7 @@ pub(crate) mod x86 {
             const CAP: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::Any, ArgTag::Vmctx],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9149,6 +9198,7 @@ pub(crate) mod x86 {
             const SLOT: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::Vmctx],
                 safepoint: false,
                 ret: Ret::JmpBuf,
@@ -9156,6 +9206,7 @@ pub(crate) mod x86 {
             const SETJMP: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::JmpBuf],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9204,6 +9255,7 @@ pub(crate) mod x86 {
             const SETJMP: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: false,
                 ret: Ret::Twice,
@@ -9340,6 +9392,7 @@ pub(crate) mod x86 {
             const CAPTURE: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::FramePointer],
                 safepoint: true,
                 ret: Ret::Unknown,
@@ -9372,6 +9425,7 @@ pub(crate) mod x86 {
             const STATUS: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[
                     ArgTag::Any,
                     ArgTag::Any,
@@ -9443,6 +9497,7 @@ pub(crate) mod x86 {
             let status = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[
                     ArgTag::Any,
                     ArgTag::Any,
@@ -9465,6 +9520,7 @@ pub(crate) mod x86 {
             let plain = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -9523,6 +9579,7 @@ pub(crate) mod x86 {
             let read = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::StackSlot {
                     len: 80,
                     write: false,
@@ -9539,6 +9596,7 @@ pub(crate) mod x86 {
             let write = with(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::StackSlot {
                     len: 80,
                     write: true,
@@ -9563,6 +9621,7 @@ pub(crate) mod x86 {
                     callee: Some(Contract {
                         clobbers: SYSV_CLOBBERS,
                         pops: Some(0),
+                        abi: CallAbi::SysV,
                         args: &[ArgTag::StackSlot {
                             len: 80,
                             write: false,
@@ -10634,7 +10693,6 @@ pub(crate) mod x86 {
             assert!(has(&f, "past the reservation"), "{f:?}");
         }
 
-        #[cfg(not(target_os = "windows"))]
         #[test]
         fn gate_rejects_forbidden_bytes_and_accepts_clean_host_ret() {
             use cranelift_codegen::isa::CallConv;
@@ -11492,6 +11550,7 @@ pub(crate) mod x86 {
             const CALL_CONTRACT: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::Vmctx],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -11699,6 +11758,7 @@ pub(crate) mod x86 {
             const CAP_CALL: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[
                     ArgTag::Vmctx,
                     ArgTag::StackSlot {
@@ -11802,6 +11862,7 @@ pub(crate) mod x86 {
             const CALL_CONTRACT: Contract = Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[ArgTag::Vmctx],
                 safepoint: false,
                 ret: Ret::Unknown,
@@ -12053,6 +12114,7 @@ pub(crate) mod x86 {
             let callee = Some(Contract {
                 clobbers: SYSV_CLOBBERS,
                 pops: Some(0),
+                abi: CallAbi::SysV,
                 args: &[],
                 safepoint: true,
                 ret: Ret::Unknown,
@@ -12167,6 +12229,403 @@ pub(crate) mod x86 {
             copy.slot_write_8(-64, Fact::FnTableBase);
             copy.copy_from(&s);
             assert!(copy == s);
+        }
+
+        /// #2820: Win64 (`WindowsFastcall`) host calls pass arguments 0..3 in `rcx, rdx, r8, r9`,
+        /// arguments `>= 4` at `[rsp + 32 + (i - 4) * 8]` above a 32-byte home/shadow space,
+        /// preserve `rdi`/`rsi`, and may clobber `[rsp, rsp + 32)` + outgoing stack arg slots.
+        #[test]
+        fn win64_call_checks_rcx_rdx_r8_r9_shadow_space_and_preserves_rdi_rsi() {
+            const WIN64_5ARG: Contract = Contract {
+                clobbers: super::super::WIN64_CLOBBERS,
+                pops: Some(0),
+                abi: CallAbi::Win64,
+                args: &[
+                    ArgTag::Vmctx,
+                    ArgTag::StackSlot {
+                        len: 16,
+                        write: true,
+                    },
+                    ArgTag::Any,
+                    ArgTag::Any,
+                    ArgTag::StackSlot {
+                        len: 8,
+                        write: true,
+                    },
+                ],
+                safepoint: false,
+                ret: Ret::Unknown,
+            };
+
+            let build_fn =
+                |alloc: u8, put_vmctx_in_rcx: bool, forge_arg4: bool, read_shadow_spill: bool| {
+                    // Frame: sub rsp, alloc
+                    // [rsp + 0..32)  = Win64 shadow space
+                    // [rsp + 32..40) = arg 4 (status ptr)
+                    // [rsp + 40..48) = status buffer (8 bytes)
+                    // [rsp + 48..64) = write buffer (16 bytes)
+                    // [rsp + 64..72) = spill of vmctx (must survive Win64 call)
+                    let mut body = vec![0x48, 0x83, 0xec, alloc]; // sub rsp, alloc
+                                                                  // Spill vmctx at [rsp + 64] (when alloc >= 72) and also inside shadow space [rsp + 8]
+                    if alloc >= 72 {
+                        body.extend([0x48, 0x89, 0x54, 0x24, 64]); // mov [rsp+64], rdx (vmctx in Legacy ABI)
+                    }
+                    if read_shadow_spill && alloc >= 32 {
+                        body.extend([0x48, 0x89, 0x54, 0x24, 8]); // mov [rsp+8], rdx (inside shadow space!)
+                    }
+                    // Arg 0 (rcx) = vmctx (rdx in Legacy ABI) or forged (r11, Unknown)
+                    if put_vmctx_in_rcx {
+                        body.extend([0x48, 0x89, 0xd1]); // mov rcx, rdx
+                    } else {
+                        body.extend([0x4c, 0x89, 0xd9]); // mov rcx, r11 (forged Unknown)
+                    }
+                    // Arg 1 (rdx) = lea rdx, [rsp + 48] (16-byte write buffer)
+                    body.extend([0x48, 0x8d, 0x54, 0x24, 48]);
+                    // Arg 4 ([rsp + 32]) = lea r10, [rsp + 40] (or forged r11); mov [rsp + 32], ...
+                    // (Use scratch r10 rather than arg-2 r8 so arg 2, tagged Any, stays non-Stack.)
+                    if forge_arg4 {
+                        body.extend([0x4c, 0x89, 0x5c, 0x24, 32]); // mov [rsp+32], r11 (forged Unknown)
+                    } else {
+                        body.extend([0x4c, 0x8d, 0x54, 0x24, 40]); // lea r10, [rsp+40]
+                        body.extend([0x4c, 0x89, 0x54, 0x24, 32]); // mov [rsp+32], r10
+                    }
+                    let call_at = CHECK_LEN + body.len();
+                    body.extend([0xe8, 0, 0, 0, 0]); // call rel32
+                                                     // After Win64 call, rdi (MemBase) and rsi (FnTableBase) must STILL be live!
+                                                     // Load from [rdi + 0] (0-offset window access, valid since rdi == MemBase and G has window).
+                    body.extend([0x48, 0x8b, 0x07]); // mov rax, [rdi]
+                                                     // Reload vmctx from either [rsp + 8] (clobbered shadow space) or [rsp + 64] (preserved spill)
+                                                     // and read vmctx field 0 to prove whether the spill survived.
+                    if read_shadow_spill {
+                        body.extend([0x48, 0x8b, 0x4c, 0x24, 8]); // mov rcx, [rsp+8]
+                        body.extend([0x48, 0x8b, 0x01]); // mov rax, [rcx]
+                    } else if alloc >= 72 {
+                        body.extend([0x48, 0x8b, 0x4c, 0x24, 64]); // mov rcx, [rsp+64]
+                        body.extend([0x48, 0x8b, 0x01]); // mov rax, [rcx]
+                    }
+                    body.extend([0x48, 0x83, 0xc4, alloc]); // add rsp, alloc
+                    body.push(0xc3); // ret
+                    let bytes = checked(&body);
+                    let reloc = Reloc {
+                        at: (call_at + 1) as u32,
+                        kind: R::X86CallPCRel4,
+                        addend: -4,
+                        callee: Some(WIN64_5ARG),
+                    };
+                    (bytes, [reloc])
+                };
+
+            // 1. Valid 5-arg Win64 call: rdi preserved across call, spill at [rsp+64] preserved.
+            let (ok_bytes, ok_relocs) = build_fn(72, true, false, false);
+            let f = check(&ok_bytes, &ok_relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(f.is_empty(), "valid Win64 5-arg call rejected: {f:?}");
+
+            // 2. Forged arg 0 (vmctx not in rcx, even though rdi still held MemBase / rdx had vmctx before).
+            let (bad_rcx, relocs) = build_fn(72, false, false, false);
+            let f = check(&bad_rcx, &relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "call argument 0 is Unknown, not Vmctx"),
+                "forged Win64 rcx was accepted: {f:?}"
+            );
+
+            // 3. Forged arg 4 at [rsp + 32].
+            let (bad_arg4, relocs) = build_fn(72, true, true, false);
+            let f = check(&bad_arg4, &relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "call argument 4 is Unknown, not StackSlot"),
+                "forged Win64 stack arg 4 was accepted: {f:?}"
+            );
+
+            // 4. Spill placed inside Win64 32-byte shadow space [rsp, rsp+32) is clobbered by call.
+            let (shadow_spill, relocs) = build_fn(72, true, false, true);
+            let f = check(&shadow_spill, &relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unrecognized provenance"),
+                "spill inside Win64 shadow space survived call: {f:?}"
+            );
+
+            // 5. Missing 32-byte shadow space (alloc = 16 -> rsp = -16 > -32) is rejected.
+            let (no_shadow, relocs) = build_fn(16, true, false, false);
+            let f = check(&no_shadow, &relocs, Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "Win64 call without 32-byte shadow space"),
+                "Win64 call without shadow space was accepted: {f:?}"
+            );
+        }
+
+        /// #2820: Cross-compile real Cranelift CLIF targeting `x86_64-pc-windows-msvc` on any
+        /// x86-64 host and validate (a) a `CallConv::Tail` guest function calling a 5-argument
+        /// `CallConv::WindowsFastcall` host thunk (`krt_fiber_resume` shape) with live `vmctx`
+        /// across the call, (b) a `CallConv::WindowsFastcall` `Entry::Host` trampoline saving
+        /// Win64 callee-saved XMM registers, and (c) a `CallConv::PreserveAll` trampoline calling
+        /// a `CallConv::WindowsFastcall` C helper.
+        #[test]
+        fn cranelift_win64_cross_compiled_guest_and_trampoline_validate_clean() {
+            use cranelift_codegen::ir::{
+                types, AbiParam, ExtFuncData, ExternalName, InstBuilder, MemFlags, Signature,
+                StackSlotData, StackSlotKind, UserExternalName,
+            };
+            use cranelift_codegen::isa::CallConv;
+            use cranelift_codegen::settings::{self, Configurable};
+            use cranelift_codegen::Context;
+            use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+            let mut flag_builder = settings::builder();
+            flag_builder.set("opt_level", "speed").unwrap();
+            flag_builder.set("enable_probestack", "false").unwrap();
+            let isa = cranelift_codegen::isa::lookup_by_name("x86_64-pc-windows-msvc")
+                .expect("x86_64-pc-windows-msvc ISA available on x86-64 host")
+                .finish(settings::Flags::new(flag_builder))
+                .expect("finish win64 isa");
+
+            // Host thunk signature: krt_fiber_resume(vmctx, handle, val, has_val, status_out) -> i32
+            let mut resume_sig = Signature::new(CallConv::WindowsFastcall);
+            for ty in [types::I64, types::I64, types::I64, types::I32, types::I64] {
+                resume_sig.params.push(AbiParam::new(ty));
+            }
+            resume_sig.returns.push(AbiParam::new(types::I32));
+            let mut resume_contract = super::super::contract(&resume_sig).expect("win64 contract");
+            assert_eq!(resume_contract.abi, CallAbi::Win64);
+            assert_eq!(resume_contract.clobbers, super::super::WIN64_CLOBBERS);
+            resume_contract.args = &[
+                ArgTag::Vmctx,
+                ArgTag::Any,
+                ArgTag::Any,
+                ArgTag::Any,
+                ArgTag::StackSlot {
+                    len: 8,
+                    write: true,
+                },
+            ];
+
+            // (a) Tail-CC guest function (Abi::Kernel: rdi = vmctx) calling Win64 krt_fiber_resume,
+            // then reading OFF_TRAP_CODE from vmctx (which stays live in rdi across the Win64 call!).
+            let mut ctx = Context::new();
+            ctx.func.signature = Signature::new(CallConv::Tail);
+            ctx.func.signature.params.push(AbiParam::new(types::I64)); // vmctx
+            ctx.func.signature.params.push(AbiParam::new(types::I64)); // handle
+            ctx.func.signature.returns.push(AbiParam::new(types::I64));
+            let mut fb_ctx = FunctionBuilderContext::new();
+            {
+                let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                let entry_blk = fb.create_block();
+                let ok_blk = fb.create_block();
+                let ovf_blk = fb.create_block();
+                fb.append_block_params_for_function_params(entry_blk);
+                fb.switch_to_block(entry_blk);
+                let vmctx = fb.block_params(entry_blk)[0];
+                let handle = fb.block_params(entry_blk)[1];
+
+                // Prologue stack-overflow check (I5): sp - RED_ZONE < [vmctx + OFF_STACK_LIMIT]
+                let limit = fb.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    vmctx,
+                    crate::kernel_engine::OFF_STACK_LIMIT,
+                );
+                let sp = fb.ins().get_stack_pointer(types::I64);
+                let margin = fb
+                    .ins()
+                    .iadd_imm(sp, -(crate::stack_check::RED_ZONE as i64));
+                let oob = fb.ins().icmp(
+                    cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+                    margin,
+                    limit,
+                );
+                fb.ins().brif(oob, ovf_blk, &[], ok_blk, &[]);
+
+                fb.switch_to_block(ovf_blk);
+                fb.ins()
+                    .trap(cranelift_codegen::ir::TrapCode::STACK_OVERFLOW);
+
+                fb.switch_to_block(ok_blk);
+                let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let status_ptr = fb.ins().stack_addr(types::I64, slot, 0);
+                let sig_ref = fb.import_signature(resume_sig.clone());
+                let name = fb.func.declare_imported_user_function(UserExternalName {
+                    namespace: 0,
+                    index: 1,
+                });
+                let callee = fb.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature: sig_ref,
+                    colocated: false,
+                    patchable: false,
+                });
+                let zero64 = fb.ins().iconst(types::I64, 0);
+                let zero32 = fb.ins().iconst(types::I32, 0);
+                let call = fb
+                    .ins()
+                    .call(callee, &[vmctx, handle, zero64, zero32, status_ptr]);
+                let rc = fb.inst_results(call)[0];
+                let rc64 = fb.ins().sextend(types::I64, rc);
+                // Read status and vmctx.trap_code after the Win64 call.
+                let st = fb.ins().stack_load(types::I64, slot, 0);
+                let tc = fb.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    vmctx,
+                    crate::kernel_engine::OFF_TRAP_CODE,
+                );
+                let sum = fb.ins().iadd(rc64, st);
+                let out = fb.ins().iadd(sum, tc);
+                fb.ins().return_(&[out]);
+                fb.seal_all_blocks();
+                fb.finalize();
+            }
+
+            let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+            ctx.compile(&*isa, &mut ctrl).expect("compile win64 guest");
+            let code = ctx.take_compiled_code().expect("compiled code");
+            let relocs: Vec<Reloc> = code
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| Reloc {
+                    at: r.offset,
+                    kind: r.kind,
+                    addend: r.addend,
+                    callee: Some(resume_contract),
+                })
+                .collect();
+            let guest = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: false,
+                },
+                window: None,
+                table: 0,
+                types: &[],
+                own: &[],
+                type_hashes: &[],
+                got: None,
+            };
+            let findings = check(
+                code.code_buffer(),
+                &relocs,
+                Entry::Guest(&guest),
+                Frame {
+                    stack_args: Some(0),
+                    sret_results: None,
+                },
+            );
+            assert!(
+                findings.is_empty(),
+                "real Cranelift Win64 guest function rejected: {findings:?}"
+            );
+
+            // (b) Win64 Entry::Host trampoline touching an XMM register across a Tail-CC call
+            // (forces Cranelift to emit Win64 xmm6..15 save/restore instructions).
+            let mut tctx = Context::new();
+            tctx.func.signature = Signature::new(CallConv::WindowsFastcall);
+            tctx.func.signature.params.push(AbiParam::new(types::I64));
+            tctx.func.signature.params.push(AbiParam::new(types::F64));
+            tctx.func.signature.returns.push(AbiParam::new(types::F64));
+            {
+                let mut fb = FunctionBuilder::new(&mut tctx.func, &mut fb_ctx);
+                let blk = fb.create_block();
+                fb.append_block_params_for_function_params(blk);
+                fb.switch_to_block(blk);
+                let p0 = fb.block_params(blk)[0];
+                let f0 = fb.block_params(blk)[1];
+                let mut gsig = Signature::new(CallConv::Tail);
+                gsig.params.push(AbiParam::new(types::I64));
+                gsig.returns.push(AbiParam::new(types::F64));
+                let sig_ref = fb.import_signature(gsig);
+                let name = fb.func.declare_imported_user_function(UserExternalName {
+                    namespace: 0,
+                    index: 2,
+                });
+                let callee = fb.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature: sig_ref,
+                    colocated: false,
+                    patchable: false,
+                });
+                let call = fb.ins().call(callee, &[p0]);
+                let r = fb.inst_results(call)[0];
+                let sum = fb.ins().fadd(f0, r);
+                fb.ins().return_(&[sum]);
+                fb.seal_all_blocks();
+                fb.finalize();
+            }
+            tctx.compile(&*isa, &mut ctrl)
+                .expect("compile win64 host trampoline");
+            let tcode = tctx.take_compiled_code().expect("trampoline code");
+            let trelocs: Vec<Reloc> = tcode
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| Reloc {
+                    at: r.offset,
+                    kind: r.kind,
+                    addend: r.addend,
+                    callee: Some(TAIL0),
+                })
+                .collect();
+            let tfindings = check(tcode.code_buffer(), &trelocs, Entry::Host, Frame::UNKNOWN);
+            assert!(
+                tfindings.is_empty(),
+                "real Cranelift Win64 Entry::Host trampoline rejected: {tfindings:?}"
+            );
+
+            // (c) PreserveAll trampoline forwarding to a WindowsFastcall C helper (Entry::Host).
+            let mut pctx = Context::new();
+            pctx.func.signature = Signature::new(CallConv::PreserveAll);
+            pctx.func.signature.params.push(AbiParam::new(types::I64));
+            {
+                let mut fb = FunctionBuilder::new(&mut pctx.func, &mut fb_ctx);
+                let blk = fb.create_block();
+                fb.append_block_params_for_function_params(blk);
+                fb.switch_to_block(blk);
+                let vmctx = fb.block_params(blk)[0];
+                let mut csig = Signature::new(CallConv::WindowsFastcall);
+                csig.params.push(AbiParam::new(types::I64));
+                let sig_ref = fb.import_signature(csig);
+                let name = fb.func.declare_imported_user_function(UserExternalName {
+                    namespace: 0,
+                    index: 3,
+                });
+                let callee = fb.import_function(ExtFuncData {
+                    name: ExternalName::user(name),
+                    signature: sig_ref,
+                    colocated: false,
+                    patchable: false,
+                });
+                fb.ins().call(callee, &[vmctx]);
+                fb.ins().return_(&[]);
+                fb.seal_all_blocks();
+                fb.finalize();
+            }
+            pctx.compile(&*isa, &mut ctrl)
+                .expect("compile win64 preserve_all trampoline");
+            let pcode = pctx.take_compiled_code().expect("preserve_all code");
+            let prelocs: Vec<Reloc> = pcode
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| Reloc {
+                    at: r.offset,
+                    kind: r.kind,
+                    addend: r.addend,
+                    callee: Some(Contract {
+                        clobbers: super::super::WIN64_CLOBBERS,
+                        pops: Some(0),
+                        abi: CallAbi::Win64,
+                        args: &[ArgTag::Vmctx],
+                        safepoint: true,
+                        ret: Ret::Unknown,
+                    }),
+                })
+                .collect();
+            let pfindings = check(pcode.code_buffer(), &prelocs, Entry::Host, Frame::UNKNOWN);
+            assert!(
+                pfindings.is_empty(),
+                "real Cranelift Win64 PreserveAll trampoline rejected: {pfindings:?}"
+            );
         }
     }
 }

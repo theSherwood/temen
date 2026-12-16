@@ -83,6 +83,7 @@ const G4: Guest<'static> = Guest {
 const CAP: Contract = Contract {
     clobbers: SYSV_CLOBBERS,
     pops: Some(0),
+    abi: CallAbi::SysV,
     args: &[ArgTag::Any, ArgTag::Vmctx],
     safepoint: false,
     ret: Ret::Unknown,

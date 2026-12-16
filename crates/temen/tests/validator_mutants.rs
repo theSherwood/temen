@@ -8,10 +8,8 @@
 //! code (`unclean` — a completeness gap). The validator must reject every mutant and accept every
 //! unmutated function. The claim it carries is *accepted ⇒ the function cannot escape* (DESIGN §2a).
 //!
-//! The validator is x86-64 only (aarch64 is #2642), and it models the SysV convention, so a Win64
-//! host compile's trampolines read their tagged arguments in the wrong registers (#2820) — hence
-//! `not(windows)`, until that lands.
-#![cfg(all(target_arch = "x86_64", not(windows)))]
+//! The validator is x86-64 only (SysV + Win64, #2820; aarch64 is #2642).
+#![cfg(target_arch = "x86_64")]
 
 #[allow(unused_imports)]
 use crate::irgen;

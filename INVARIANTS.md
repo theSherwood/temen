@@ -46,11 +46,11 @@ escape-TCB boundary directly:
 - **Single Cranelift confinement gate:** every guest memory access in `temen-jit`
   (`kernel_engine::emit_confine`) funnels through one branchless `select_spectre_guard` lowering
   (supporting both standardized-VA `BakedImmediate` and `DynamicVmCtx`).
-- **Fail-closed machine-code validator (`#2536` / `#2603` / `#3213`):** every
+- **Fail-closed machine-code validator (`#2536` / `#2603` / `#2820` / `#3213`):** every
   `JITModule::define_function_bytes` call goes through `validate::define_checked(&CheckedCode)` —
-  fail-closed on x86-64 SysV across fresh compiles, lazy compiles, trampolines, and `CodeDir`
-  replays; Windows x86-64 (`#2820`) and aarch64 (`#2642`) pass through the same gate unchecked
-  until their contracts land.
+  fail-closed on x86-64 (Linux/macOS SysV and Windows x64) across fresh compiles, lazy compiles,
+  trampolines, and `CodeDir` replays; aarch64 (`#2642`) passes through the same gate unchecked
+  until its decoder lands.
 - **Browser foreign-window seam (`#3211`):** wasm32 `target_feature = "atomics"` foreign-window
   minting and indirect function-table dispatch live inside `temen-mem::wasm_foreign` (leaving
   `browser/` with zero function-pointer `transmute`s and zero raw `foreign_mint`/`foreign_release`

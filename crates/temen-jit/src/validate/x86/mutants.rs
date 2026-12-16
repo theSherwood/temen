@@ -924,7 +924,7 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
             continue;
         };
         for (i, &tag) in c.args.iter().enumerate() {
-            let Some(&r) = reg::ARG_REGS.get(i).filter(|_| tag != ArgTag::Any) else {
+            let Some(&r) = c.arg_regs().get(i).filter(|_| tag != ArgTag::Any) else {
                 continue;
             };
             let insns = f.cfg.block(b);
