@@ -28,16 +28,12 @@
 
 /* TEMEN guest builtins (lowered by `temen-llvm` to manifest imports or core IR ops). */
 extern long __vm_map(long off, long len, int prot);
+extern long __vm_map_any(long len, long align, int prot);
 extern long __vm_unmap(long off, long len);
 extern long __vm_page_size(void);
 extern int  __vm_wait32(void *addr, int expected, long timeout_ns);
 extern int  __vm_notify(void *addr, int count);
 extern long __vm_vcpu_tls_get(void);
-
-/* Linker/GOT-resolved initial mapped window boundary (same convention as `libtemen_alloc`). */
-#ifndef TEMEN_GC_NO_HEAP_BASE_SYM
-extern char __heap_base[];
-#endif
 
 #define TEMEN_EEXIST         (-17L)
 #define TEMEN_PROT_RW        3
@@ -99,6 +95,7 @@ static volatile int gc_worker_parked[TEMEN_GC_MAX_WORKERS];
 static volatile int gc_active_count = 0;
 
 static size_t gc_page_sz = 0;
+static int    gc_va_explicit = 0;
 static size_t gc_va_base = 0;
 static size_t gc_va_cursor = 0;
 static size_t gc_va_limit = 0; /* 0 = unbounded (bounded only by host Budget.mem) */
@@ -226,20 +223,10 @@ static inline void seg_bit_clear(TemenGcSeg *seg, uint32_t obj_off) {
   seg_bitmap(seg)[g >> 3] &= (uint8_t)~(1u << (g & 7u));
 }
 
-/* ---- Initialization & AddressSpace segment mapping ---- */
+/* ---- Initialization & AddressSpace segment mapping (#3447) ---- */
 static int gc_ensure_inited_locked(void) {
   if (gc_inited) return 1;
-#ifdef TEMEN_GC_NO_HEAP_BASE_SYM
-  return 0;
-#else
-  size_t page = gc_page_size();
-  size_t raw = (size_t)(uintptr_t)__heap_base;
-  if (raw == 0) return 0;
-  size_t base = gc_align_up(raw, page);
-  if (base == 0) return 0;
-  gc_va_base = base;
-  gc_va_cursor = base;
-  gc_va_limit = 0;
+  gc_va_explicit = 0;
   gc_inited = 1;
 #ifndef TEMEN_GC_SINGLE_THREADED
   if (!gc_worker_active[0]) {
@@ -248,7 +235,6 @@ static int gc_ensure_inited_locked(void) {
   }
 #endif
   return 1;
-#endif
 }
 
 int temen_gc_init(size_t base, size_t limit) {
@@ -257,16 +243,24 @@ int temen_gc_init(size_t base, size_t limit) {
     gc_spin_unlock(&gc_alloc_lock);
     return -1;
   }
-  size_t page = gc_page_size();
-  size_t aligned_base = gc_align_up(base, page);
-  size_t aligned_limit = limit == 0 ? 0 : (limit & ~(page - 1u));
-  if (aligned_base == 0 || (limit != 0 && aligned_limit <= aligned_base)) {
-    gc_spin_unlock(&gc_alloc_lock);
-    return -1;
+  if (base == 0 && limit == 0) {
+    gc_va_explicit = 0;
+    gc_va_base = 0;
+    gc_va_cursor = 0;
+    gc_va_limit = 0;
+  } else {
+    size_t page = gc_page_size();
+    size_t aligned_base = gc_align_up(base, page);
+    size_t aligned_limit = limit == 0 ? 0 : (limit & ~(page - 1u));
+    if (aligned_base == 0 || (limit != 0 && aligned_limit <= aligned_base)) {
+      gc_spin_unlock(&gc_alloc_lock);
+      return -1;
+    }
+    gc_va_explicit = 1;
+    gc_va_base = aligned_base;
+    gc_va_cursor = aligned_base;
+    gc_va_limit = aligned_limit;
   }
-  gc_va_base = aligned_base;
-  gc_va_cursor = aligned_base;
-  gc_va_limit = aligned_limit;
   gc_inited = 1;
 #ifndef TEMEN_GC_SINGLE_THREADED
   if (!gc_worker_active[0]) {
@@ -288,12 +282,20 @@ void temen_gc_set_hooks(const TemenGcHooks *hooks) {
   gc_spin_unlock(&gc_alloc_lock);
 }
 
-/* Map `bytes` (page-aligned) via `__vm_map`, probing forward past `-EEXIST` collisions with
- * `SharedRegion`s or co-linked allocators (`libtemen_alloc`). */
-static void *gc_map_pages_locked(size_t bytes) {
+/* Map `bytes` (page-aligned, `align`-aligned power of two) via kernel-brokered `__vm_map_any`
+ * (#3447), or probe inside `[gc_va_base, gc_va_limit)` when `temen_gc_init` pinned an explicit
+ * sub-range. */
+static void *gc_map_pages_locked(size_t bytes, size_t align) {
   size_t page = gc_page_size();
   size_t len = gc_align_up(bytes, page);
   if (len == 0) return 0;
+  if (align < page) align = page;
+  if (!gc_va_explicit) {
+    long rc = __vm_map_any((long)len, (long)align, TEMEN_PROT_RW);
+    if (rc < 0) return 0;
+    gc_mapped_total += len;
+    return (void *)(uintptr_t)rc;
+  }
   size_t cursor = gc_va_cursor;
   for (uint32_t skips = 0; skips < TEMEN_VA_MAX_SKIPS; skips++) {
     if (cursor > ~(size_t)0 - len) return 0;
@@ -328,6 +330,7 @@ static TemenGcSeg *gc_new_segment_locked(uint32_t min_cell_bytes, int is_large) 
   if (gc_seg_count >= TEMEN_GC_MAX_SEGS) return 0;
   size_t page = gc_page_size();
   size_t seg_bytes;
+  size_t seg_align = page;
   uint32_t bitmap_off = (uint32_t)gc_align_up(sizeof(TemenGcSeg), TEMEN_GC_GRANULE);
   uint32_t bitmap_bytes;
   uint32_t data_off;
@@ -337,7 +340,7 @@ static TemenGcSeg *gc_new_segment_locked(uint32_t min_cell_bytes, int is_large) 
     seg_bytes = gc_align_up((size_t)data_off + (size_t)min_cell_bytes, page);
   } else {
     seg_bytes = gc_align_up(TEMEN_GC_SEG_BYTES, page);
-    if (gc_va_limit != 0 && gc_va_limit > gc_va_base) {
+    if (gc_va_explicit && gc_va_limit != 0 && gc_va_limit > gc_va_base) {
       size_t max_span = (gc_va_limit - gc_va_base) & ~(page - 1u);
       if (max_span >= page && seg_bytes > max_span) seg_bytes = max_span;
     }
@@ -347,8 +350,14 @@ static TemenGcSeg *gc_new_segment_locked(uint32_t min_cell_bytes, int is_large) 
     if ((size_t)data_off + (size_t)min_cell_bytes > seg_bytes) {
       seg_bytes = gc_align_up((size_t)data_off + (size_t)min_cell_bytes, page);
     }
+    /* Standard 256 KiB power-of-two segments request `align = seg_bytes` from `map_any` (#3447)
+     * so every standard segment base is naturally `TEMEN_GC_SEG_BYTES`-aligned while smaller
+     * allocators (`libtemen_alloc`) backfill any alignment gaps via `map_any` first-fit reuse. */
+    if (!gc_va_explicit && (seg_bytes & (seg_bytes - 1u)) == 0) {
+      seg_align = seg_bytes;
+    }
   }
-  void *mem = gc_map_pages_locked(seg_bytes);
+  void *mem = gc_map_pages_locked(seg_bytes, seg_align);
   if (!mem) return 0;
   TemenGcSeg *seg = (TemenGcSeg *)mem;
   seg->base = (size_t)(uintptr_t)mem;
@@ -374,8 +383,7 @@ static void gc_unmap_seg_locked(uint32_t idx) {
   if (gc_mapped_total >= size) gc_mapped_total -= size;
   else gc_mapped_total = 0;
   (void)__vm_unmap((long)base, (long)size);
-  /* Retract cursor to lowest freed hole so subsequent probes reuse unmapped VA cleanly. */
-  if (base < gc_va_cursor) gc_va_cursor = base;
+  if (gc_va_explicit && base < gc_va_cursor) gc_va_cursor = base;
 }
 
 /* Binary search for the segment whose `[base + data_off, base + limit)` contains `addr`. */

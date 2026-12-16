@@ -1954,7 +1954,10 @@ fn posix_runtime_build(
     if onramp_check(m).is_err() {
         return None;
     }
-    let uses_vm_map = m.imports.is_empty() || m.imports.iter().any(|im| im.name == "vm_map");
+    let uses_vm_map = m.imports.is_empty()
+        || m.imports
+            .iter()
+            .any(|im| im.name == "vm_map" || im.name == "vm_map_any");
     let (heap_base, heap_end) = if uses_vm_map {
         (0, 0)
     } else {
