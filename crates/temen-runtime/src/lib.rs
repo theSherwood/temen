@@ -1487,15 +1487,21 @@ mod freezable_gate_tests {
     fn direct_scalar_fn_bypasses_virtual_dispatch_and_handles_misses() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        static DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+        static DIRECT_ADD_HITS: AtomicU64 = AtomicU64::new(0);
+        static DIRECT_MUL_HITS: AtomicU64 = AtomicU64::new(0);
         fn direct_add(a: i64, b: i64) -> i64 {
-            DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            DIRECT_ADD_HITS.fetch_add(1, Ordering::Relaxed);
             a + b + 100
+        }
+        fn direct_mul(a: i64, b: i64) -> i64 {
+            DIRECT_MUL_HITS.fetch_add(1, Ordering::Relaxed);
+            a * b + 7
         }
 
         struct DirectTestCap {
             op0_fast_hits: AtomicU64,
             op1_fast_hits: AtomicU64,
+            op2_fast_hits: AtomicU64,
             slow_hits: AtomicU64,
         }
 
@@ -1513,10 +1519,10 @@ mod freezable_gate_tests {
                 self.slow_hits.fetch_add(1, Ordering::Relaxed);
                 let a = args.first().copied().unwrap_or(0);
                 let b = args.get(1).copied().unwrap_or(0);
-                if op == 0 {
-                    CapOutcome::Ready(vec![a + b + 100])
-                } else {
-                    CapOutcome::Ready(vec![a - b])
+                match op {
+                    0 => CapOutcome::Ready(vec![a + b + 100]),
+                    2 => CapOutcome::Ready(vec![a * b + 7]),
+                    _ => CapOutcome::Ready(vec![a - b]),
                 }
             }
 
@@ -1532,12 +1538,19 @@ mod freezable_gate_tests {
                 a0: i64,
                 a1: i64,
             ) -> Option<i64> {
-                if op == 0 {
-                    self.op0_fast_hits.fetch_add(1, Ordering::Relaxed);
-                    Some(a0 + a1 + 100)
-                } else {
-                    self.op1_fast_hits.fetch_add(1, Ordering::Relaxed);
-                    Some(a0 - a1)
+                match op {
+                    0 => {
+                        self.op0_fast_hits.fetch_add(1, Ordering::Relaxed);
+                        Some(a0 + a1 + 100)
+                    }
+                    2 => {
+                        self.op2_fast_hits.fetch_add(1, Ordering::Relaxed);
+                        Some(a0 * a1 + 7)
+                    }
+                    _ => {
+                        self.op1_fast_hits.fetch_add(1, Ordering::Relaxed);
+                        Some(a0 - a1)
+                    }
                 }
             }
 
@@ -1547,16 +1560,17 @@ mod freezable_gate_tests {
                 type_id: u32,
                 op: u32,
             ) -> Option<fn(i64, i64) -> i64> {
-                if type_id == 500 && op == 0 {
-                    Some(direct_add)
-                } else {
-                    None
+                match (type_id, op) {
+                    (500, 0) => Some(direct_add),
+                    (500, 2) => Some(direct_mul),
+                    _ => None,
                 }
             }
         }
 
-        // Loop 10 times calling op 0 (hits direct_scalar_fn), then call op 1 once (must miss
-        // fast_mru and dispatch through op 1 cleanly).
+        // Loop 10 times alternating op 0 (direct_add), op 2 (direct_mul), and op 1 (call_fast
+        // only): every op populates its own slot in FAST_SCALAR_CACHE on call 0 and hits cleanly
+        // without evicting the other ops or falling back to call_ex.
         let src = "\
 func (i32) -> (i64) {
 block 0 (vh: i32) {
@@ -1570,15 +1584,16 @@ block 1 (vh1: i32, vi: i64, vacc: i64) {
 }
 block 2 (vh2: i32, vi2: i64, vacc2: i64) {
   vc = i64.const 1
-  vr = call.cap 500 0 (i64, i64) -> (i64) vh2 (vi2, vc)
-  vnacc = i64.add vacc2 vr
+  vt = i64.const 2
+  vr0 = call.cap 500 0 (i64, i64) -> (i64) vh2 (vi2, vc)
+  vr2 = call.cap 500 2 (i64, i64) -> (i64) vh2 (vi2, vt)
+  vr1 = call.cap 500 1 (i64, i64) -> (i64) vh2 (vr0, vr2)
+  vnacc = i64.add vacc2 vr1
   vni = i64.add vi2 vc
   br 1 (vh2, vni, vnacc)
 }
 block 3 (vh3: i32, vsum: i64) {
-  vk = i64.const 5
-  vsub = call.cap 500 1 (i64, i64) -> (i64) vh3 (vsum, vk)
-  return vsub
+  return vsum
 }
 }
 ";
@@ -1587,9 +1602,11 @@ block 3 (vh3: i32, vsum: i64) {
         let cap = Arc::new(DirectTestCap {
             op0_fast_hits: AtomicU64::new(0),
             op1_fast_hits: AtomicU64::new(0),
+            op2_fast_hits: AtomicU64::new(0),
             slow_hits: AtomicU64::new(0),
         });
-        DIRECT_HITS.store(0, Ordering::Relaxed);
+        DIRECT_ADD_HITS.store(0, Ordering::Relaxed);
+        DIRECT_MUL_HITS.store(0, Ordering::Relaxed);
 
         let eng = compile_cranelift(&m).expect("compile");
         let cfg = RunConfig {
@@ -1606,25 +1623,112 @@ block 3 (vh3: i32, vsum: i64) {
         };
         let handle = temen_ir::handles::pack(0, 1);
         let out = run(eng, 0, &[i64::from(handle)], cfg);
-        // sum_{i=0..10} (i + 1 + 100) - 5 = (45 + 10 + 1000) - 5 = 1050.
-        assert_eq!(out.exit, ContextExit::Returned(vec![1050]));
-        assert!(
-            DIRECT_HITS.load(Ordering::Relaxed) >= 8,
-            "expected direct_scalar_fn hits >= 8, got {}",
-            DIRECT_HITS.load(Ordering::Relaxed)
+        // sum_{i=0..10} ((i + 1 + 100) - (2*i + 7)) = sum_{i=0..10} (94 - i) = 940 - 45 = 895.
+        assert_eq!(out.exit, ContextExit::Returned(vec![895]));
+        assert_eq!(
+            DIRECT_ADD_HITS.load(Ordering::Relaxed),
+            9,
+            "all 9 post-warmup op 0 calls should dispatch via direct_scalar_fn"
+        );
+        assert_eq!(
+            DIRECT_MUL_HITS.load(Ordering::Relaxed),
+            10,
+            "all 10 op 2 calls should dispatch via direct_scalar_fn (handle already in L2)"
         );
         assert_eq!(
             cap.op0_fast_hits.load(Ordering::Relaxed),
             0,
             "direct_scalar_fn must bypass virtual call_fast on op 0"
         );
-        assert!(
-            cap.slow_hits.load(Ordering::Relaxed) >= 1,
-            "initial call populates MRU"
+        assert_eq!(
+            cap.op2_fast_hits.load(Ordering::Relaxed),
+            0,
+            "direct_scalar_fn must bypass virtual call_fast on op 2"
         );
-        assert!(
-            cap.op1_fast_hits.load(Ordering::Relaxed) <= 1,
-            "op 1 called at most once"
+        assert_eq!(
+            cap.op1_fast_hits.load(Ordering::Relaxed),
+            10,
+            "all 10 op 1 calls should dispatch via call_fast (handle already in L2)"
+        );
+        assert_eq!(
+            cap.slow_hits.load(Ordering::Relaxed),
+            1,
+            "only the first call on the handle takes a cold powerbox L2 fill"
+        );
+
+        // Run a second domain on the same thread with the exact same (handle, type_id, op)
+        // mapping to a different direct function: `pb_id` isolation must prevent hitting the
+        // first domain's cached function pointer and must update the slot cleanly.
+        static DIRECT_ALT_HITS: AtomicU64 = AtomicU64::new(0);
+        fn direct_alt(a: i64, b: i64) -> i64 {
+            DIRECT_ALT_HITS.fetch_add(1, Ordering::Relaxed);
+            a + b + 500
+        }
+        struct AltCap;
+        impl CapHandler for AltCap {
+            fn call(
+                &self,
+                _: DomainId,
+                _: ContextId,
+                _: i32,
+                _: u32,
+                op: u32,
+                args: &[i64],
+                _: Option<&dyn GuestMem>,
+            ) -> CapOutcome {
+                let a = args.first().copied().unwrap_or(0);
+                let b = args.get(1).copied().unwrap_or(0);
+                match op {
+                    0 => CapOutcome::Ready(vec![a + b + 500]),
+                    2 => CapOutcome::Ready(vec![a * b + 7]),
+                    _ => CapOutcome::Ready(vec![a - b]),
+                }
+            }
+            fn supports_call_fast(&self) -> bool {
+                true
+            }
+            fn call_fast(&self, _: i32, _: u32, op: u32, a0: i64, a1: i64) -> Option<i64> {
+                match op {
+                    0 => Some(a0 + a1 + 500),
+                    2 => Some(a0 * a1 + 7),
+                    _ => Some(a0 - a1),
+                }
+            }
+            fn direct_scalar_fn(
+                &self,
+                _: i32,
+                type_id: u32,
+                op: u32,
+            ) -> Option<fn(i64, i64) -> i64> {
+                (type_id == 500 && op == 0).then_some(direct_alt)
+            }
+        }
+        DIRECT_ALT_HITS.store(0, Ordering::Relaxed);
+        let eng2 = compile_cranelift(&m).expect("compile");
+        let cfg2 = RunConfig {
+            caps: Arc::new(AltCap),
+            initial_grants: vec![InitialGrant {
+                name: "direct".into(),
+                kind: GrantKind::Host {
+                    type_id: 500,
+                    inner_handle: 1,
+                },
+            }],
+            durable_run: Some(false),
+            ..RunConfig::default()
+        };
+        let out2 = run(eng2, 0, &[i64::from(handle)], cfg2);
+        // sum_{i=0..10} ((i + 1 + 500) - (2*i + 7)) = 895 + 10 * 400 = 4895.
+        assert_eq!(out2.exit, ContextExit::Returned(vec![4895]));
+        assert_eq!(
+            DIRECT_ALT_HITS.load(Ordering::Relaxed),
+            9,
+            "second domain must overwrite FAST_SCALAR_CACHE slot with its own direct_scalar_fn"
+        );
+        assert_eq!(
+            DIRECT_ADD_HITS.load(Ordering::Relaxed),
+            9,
+            "first domain's direct_scalar_fn must never be invoked by the second domain"
         );
     }
 }
