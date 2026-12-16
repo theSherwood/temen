@@ -8243,6 +8243,12 @@ fn attach_parallel_tierup(
         return None;
     }
     let prog = world.runtime.register_parallel_program(world, is_root);
+    if let Some((_, _, ref m)) = prog {
+        let img = world.image();
+        if crate::tierup::foreign_blocks_shared_region_emit(img.bytecode_mem.as_deref(), m) {
+            return None;
+        }
+    }
     if let (false, Some((entry_func, entry_args))) = (is_child_spawn, entry.as_ref()) {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
             if is_root || !child_table_exceeds_natural(world, m) {
@@ -14623,6 +14629,12 @@ impl CoopPump {
         if entry.world.is_durable_run() {
             return;
         }
+        if let Some((_, _, ref m)) = prog {
+            let img = entry.world.image();
+            if crate::tierup::foreign_blocks_shared_region_emit(img.bytecode_mem.as_deref(), m) {
+                return;
+            }
+        }
         if tierup.root.is_empty()
             && tierup.root_fallback.is_none()
             && tierup.leaf.is_none()
@@ -14884,6 +14896,24 @@ impl CoopPump {
     pub fn active_region(&self) -> Option<Arc<temen_mem::Region>> {
         let img = self.active_world().image();
         img.bytecode_mem.as_ref().map(|m| Arc::clone(m.region()))
+    }
+
+    /// Mapped virtual high-water byte length of the root domain's linear memory (`#3446`).
+    pub fn root_mapped_len(&self) -> u64 {
+        self.root_world
+            .image()
+            .bytecode_mem
+            .as_ref()
+            .map_or(0, |m| m.mapped())
+    }
+
+    /// Mapped virtual high-water byte length of the active (paused or root) domain's linear memory (`#3446`).
+    pub fn active_mapped_len(&self) -> u64 {
+        self.active_world()
+            .image()
+            .bytecode_mem
+            .as_ref()
+            .map_or(0, |m| m.mapped())
     }
 
     /// Record the guest-relative fault address observed by an emitted wasm `MemoryFault` guard on

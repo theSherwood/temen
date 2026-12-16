@@ -1869,8 +1869,8 @@ mod sparse {
     /// Frames per second-level table: 4096.
     const L2_LOG2: u32 = 12;
     const L2_LEN: usize = 1 << L2_LOG2;
-    /// Maximum top-level entries: 2^14 (`256 GiB` at 4 KiB frames, `1 TiB` at 16 KiB, `4 TiB` at 64 KiB).
-    const L1_MAX_LOG2: u32 = 14;
+    /// Maximum top-level entries: 2^16 (`1 TiB` at 4 KiB frames, `4 TiB` at 16 KiB, `16 TiB` at 64 KiB).
+    const L1_MAX_LOG2: u32 = 16;
 
     type Table = [AtomicPtr<u8>; L2_LEN];
 

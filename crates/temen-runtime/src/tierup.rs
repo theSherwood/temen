@@ -344,6 +344,41 @@ pub type PageMapInfo = (u64, u64, u64, Vec<(u64, u8)>);
 /// Entry signature `(params, results)` for a compiled §22 guest-JIT unit.
 pub type UnitSig = (Box<[temen_ir::ValType]>, Box<[temen_ir::ValType]>);
 
+/// True if `mem` is backed by a separate `Region::Foreign` `WebAssembly.Memory` AND `m` maps or
+/// already aliases a `SharedRegion` (`cap_id::SHARED_REGION` op `0`/`1`/`9` or `vm_region_map*`
+/// import). Because a `SharedRegion` lives in the engine's `SharedArrayBuffer`, its frames cannot
+/// be addressed from inside a separate foreign `WebAssembly.Memory`'s SoftMMU PTE table — an
+/// emitted frame that bounces to `SharedRegion.map` and then accesses the mapped VA would fault.
+/// In-process `Region::Sparse` (`FramePool`) domains share the engine's linear memory and translate
+/// `SharedRegion` pages directly in SoftMMU PTEs (`false`).
+pub(crate) fn foreign_blocks_shared_region_emit(mem: Option<&BytecodeMem>, m: &Module) -> bool {
+    let Some(mem) = mem else {
+        return false;
+    };
+    if !mem.region().is_foreign() {
+        return false;
+    }
+    if mem.has_untranslatable_alias() {
+        return true;
+    }
+    m.imports.iter().any(|im| {
+        matches!(
+            im.name.as_str(),
+            "vm_region_map" | "vm_region_unmap" | "vm_region_map_any"
+        )
+    }) || m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::CapCall(c)
+                        if c.type_id == cap_id::SHARED_REGION && matches!(c.op, 0 | 1 | 9)
+                )
+            })
+        })
+    })
+}
+
 /// Offer `m` (program index `module`) to `emit` for whole-process leaf execution from `entry`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn offer_leaf(
@@ -357,7 +392,7 @@ pub(crate) fn offer_leaf(
     digest: [u8; 32],
     entry: u32,
 ) -> Option<LeafStart> {
-    if durable || mem.is_some_and(|w| !w.one_span()) {
+    if durable || mem.is_some_and(|w| !w.one_span()) || foreign_blocks_shared_region_emit(mem, m) {
         return None;
     }
     let census = ImageCensus::of(m);
