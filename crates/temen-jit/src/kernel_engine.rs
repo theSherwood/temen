@@ -12482,7 +12482,10 @@ fn emit_indirect_resolve(
 
     b.switch_to_block(good_blk);
     let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
-    let code_ptr = if lctx.lazy {
+    // `#3463`: §22 guest-JIT units (`unit_id != 0`, compiled eagerly) and Stage 4 PIC libraries
+    // share the domain's `KernelFnTable` with lazily compiled base modules / peer PIC libraries,
+    // so `call.dyn` / `return_call.dyn` can target a slot whose `code_ptr` is still null.
+    let code_ptr = if lctx.lazy || lctx.unit_id != 0 || lctx.pic.is_some() {
         let is_null = b.ins().icmp_imm(IntCC::Equal, code_ptr, 0);
         let compile_blk = b.create_block();
         let ready_blk = b.create_block();
