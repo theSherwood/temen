@@ -14873,7 +14873,7 @@ block 0 (vx: i64) {
                     .map(|id| declare_func_in_func_ro(&decls, id, &mut ctx.func)),
             };
             let local_funcs = declare_direct_callees(&decls, f, &func_ids, &mut ctx.func, None);
-            lower_func(
+            match lower_func(
                 m,
                 idx as u32,
                 f,
@@ -14893,8 +14893,17 @@ block 0 (vx: i64) {
                 false,
                 &mut ctx.func,
                 &mut fb_ctx,
-            )
-            .unwrap_or_else(|e| panic!("func {idx}: lower_func failed: {e:?}"));
+            ) {
+                Ok(()) => {}
+                #[cfg(not(setjmp_rt))]
+                Err(KernelCompileError::Unsupported(op))
+                    if op.contains("setjmp") || op.contains("longjmp") =>
+                {
+                    all_findings.push(Vec::new());
+                    continue;
+                }
+                Err(e) => panic!("func {idx}: lower_func failed: {e:?}"),
+            }
 
             ctx.compile(isa, &mut ctrl)
                 .unwrap_or_else(|e| panic!("func {idx}: compile failed: {e:?}"));

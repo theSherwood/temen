@@ -413,7 +413,7 @@ fn libcall_contract_for(
 pub(crate) enum Abi {
     /// Legacy 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
     /// `rcx = stack_limit`), retained strictly for hand-assembled x86-64 unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     Legacy,
     /// `kernel_engine.rs` single-register `KernelVmCtx` Tail-CC ABI (`rdi = vmctx` on x86-64,
     /// `x2 = vmctx` on aarch64).
@@ -915,7 +915,7 @@ pub(crate) mod common {
 
     /// The host cells a `vmctx` points to that compiled code reads and writes itself (#2603).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) enum Cell {
         Fuel,
         Epoch,
@@ -983,21 +983,21 @@ pub(crate) mod common {
         slots
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_VMCTX_EPOCH: i32 = 0x10;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_VMCTX_FUEL: i32 = 0x18;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_VMCTX_SIG_ARMED: i32 = 0x20;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_VMCTX_PAGES: i32 = 0x50;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_VMCTX_END: i32 = 0x58;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_FUEL_REFILL_OFF: i32 = 8;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_FUEL_REMAINING_OFF: i32 = 16;
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) const LEGACY_FUEL_GRANTED_OFF: i32 = 24;
 
     /// A vmctx field compiled code may access at offset `disp`: whether it may write it, and what
@@ -1008,7 +1008,7 @@ pub(crate) mod common {
         guest: &Guest,
     ) -> Option<(bool, Fact)> {
         match guest.abi {
-            #[cfg(test)]
+            #[cfg(all(test, target_arch = "x86_64"))]
             Abi::Legacy => Some(match disp {
                 0 => (true, Fact::Unknown),
                 d if d == i64::from(LEGACY_VMCTX_FUEL) => (false, Fact::Cell(Cell::Fuel)),
@@ -1046,14 +1046,14 @@ pub(crate) mod common {
     /// The fields of a host cell compiled code may access: `(offset, width, writable)`.
     pub(crate) fn cell_fields(c: Cell) -> &'static [(i64, u8, bool)] {
         match c {
-            #[cfg(test)]
+            #[cfg(all(test, target_arch = "x86_64"))]
             Cell::Fuel => &[
                 (0, 8, true),
                 (LEGACY_FUEL_REFILL_OFF as i64, 8, false),
                 (LEGACY_FUEL_REMAINING_OFF as i64, 8, false),
                 (LEGACY_FUEL_GRANTED_OFF as i64, 8, false),
             ],
-            #[cfg(not(test))]
+            #[cfg(not(all(test, target_arch = "x86_64")))]
             Cell::Fuel => &[],
             Cell::Epoch => &[(0, 8, false)],
             Cell::SigArmed => &[(0, 1, false)],
@@ -1068,7 +1068,7 @@ pub(crate) mod common {
     /// index (`u32::MAX` for an unmatched hash under `Abi::Kernel`).
     pub(crate) fn resolve_type_id(k: u64, guest: &Guest) -> Option<u32> {
         match guest.abi {
-            #[cfg(test)]
+            #[cfg(all(test, target_arch = "x86_64"))]
             Abi::Legacy => u32::try_from(k).ok(),
             Abi::Kernel { .. } => Some(
                 guest

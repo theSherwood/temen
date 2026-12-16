@@ -1566,7 +1566,7 @@ impl State {
                     s.regs[reg::X3 as usize] = Fact::ReturnArea(n);
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_arch = "x86_64"))]
             Abi::Legacy => {
                 s.regs[reg::X2 as usize] = Fact::Vmctx;
             }
