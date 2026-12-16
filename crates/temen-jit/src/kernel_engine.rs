@@ -14723,10 +14723,21 @@ block 0 (vx: i64) {
         sb.set("enable_probestack", "false").unwrap();
         sb.set("enable_verifier", "true").unwrap();
         let flags = settings::Flags::new(sb);
-        cranelift_codegen::isa::lookup_by_name(triple)
-            .expect("arm64 backend enabled")
-            .finish(flags)
-            .expect("valid aarch64 ISA")
+        let mut isa_b =
+            cranelift_codegen::isa::lookup_by_name(triple).expect("arm64 backend enabled");
+        if triple.contains("apple") {
+            // Match `cranelift-native` on real Apple Silicon hardware (macos-latest).
+            for feat in [
+                "has_lse",
+                "has_pauth",
+                "has_fp16",
+                "sign_return_address",
+                "sign_return_address_with_bkey",
+            ] {
+                isa_b.enable(feat).unwrap();
+            }
+        }
+        isa_b.finish(flags).expect("valid aarch64 ISA")
     }
 
     fn check_module_aarch64(

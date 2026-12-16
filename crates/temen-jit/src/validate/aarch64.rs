@@ -738,7 +738,7 @@ fn decode_branch_sys(word: u32, pos: usize) -> Decoded {
 
     // System instructions (`11010101_00 ...`): strict allowlist ONLY!
     if (word >> 22) == 0b11_0101_0100 {
-        // Safe hints: NOP, CSDB, BTI (none/c/j/jc), PACIASP, PACIBSP, AUTIASP, AUTIBSP, XPACLRI
+        // Safe hints: NOP, CSDB, BTI (none/c/j/jc), PACI{A,B}{Z,SP}, AUTI{A,B}{Z,SP}, XPACLRI
         if matches!(
             word,
             0xD503_201F // nop
@@ -747,9 +747,13 @@ fn decode_branch_sys(word: u32, pos: usize) -> Decoded {
             | 0xD503_245F // bti c
             | 0xD503_249F // bti j
             | 0xD503_24DF // bti jc
+            | 0xD503_231F // paciaz
             | 0xD503_233F // paciasp
+            | 0xD503_235F // pacibz
             | 0xD503_237F // pacibsp
+            | 0xD503_239F // autiaz
             | 0xD503_23BF // autiasp
+            | 0xD503_23DF // autibz
             | 0xD503_23FF // autibsp
             | 0xD503_20FF // xpaclri
         ) {
@@ -1016,13 +1020,8 @@ fn decode_ldst(word: u32, pos: usize) -> Decoded {
         let v = op1 != 0;
         let opc = (word >> 22) & 3;
 
-        // Check LSE Atomic memory operations (`V=0, op2=0, bit21=1, op4=00`): LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
-        if !v && op2 == 0 && (op3 & 0x20) != 0 && op4 == 0b00 {
-            let a_r = opc; // A=bit23 (in op2? no, bits 23:22 = A:R -> bit23 is op2 bit 0!)
-            let _ = a_r;
-        }
-        // Wait: LSE atomics have `bits[29:24] = 111000`, `bit[21] = 1`, `bits[11:10] = 00`!
-        // `op2` = bits[24:23], so bit24=0, bit23=A (`op2 & 2 == 0`).
+        // LSE Atomic memory operations (`bits[29:24] = 111000`, `V=0`, `bit[24]=0`, `bit[21]=1`,
+        // `bits[11:10]=00`): LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP.
         if !v && (op2 & 2) == 0 && (op3 & 0x20) != 0 && op4 == 0b00 {
             let o3 = (word >> 15) & 1;
             let opc_atom = (word >> 12) & 7;
@@ -5244,8 +5243,21 @@ mod tests {
         let mut fb = settings::builder();
         fb.set("opt_level", "speed").unwrap();
         fb.set("enable_probestack", "false").unwrap();
-        cranelift_codegen::isa::lookup_by_name(triple)
-            .expect("aarch64 ISA enabled via cranelift-codegen/arm64 dev-dep")
+        let mut isa_b = cranelift_codegen::isa::lookup_by_name(triple)
+            .expect("aarch64 ISA enabled via cranelift-codegen/arm64 dev-dep");
+        if triple.contains("apple") {
+            // Match `cranelift-native` on real Apple Silicon hardware (macos-latest).
+            for feat in [
+                "has_lse",
+                "has_pauth",
+                "has_fp16",
+                "sign_return_address",
+                "sign_return_address_with_bkey",
+            ] {
+                isa_b.enable(feat).unwrap();
+            }
+        }
+        isa_b
             .finish(settings::Flags::new(fb))
             .expect("finish aarch64 isa")
     }
