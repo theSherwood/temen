@@ -67,9 +67,10 @@ export async function compileJit(ex, moduleBytes, { memory = null } = {}) {
     // `args` must already be correctly typed for the Temen entry's params: a JS Number for an i32
     // param, a BigInt for an i64 param (wasm rejects a mismatched JS type at the call).
     call(args = [], { fuel = DEFAULT_FUEL, winSize = 1 << 16 } = {}) {
-      // SoftMMU (#3446): 16 KiB pages on wasm32, page 0 = NULL guard (0), pages 1.. = RW identity PTEs.
-      const PAGE = 16384;
-      const pages = Math.max(1, Math.ceil(winSize / PAGE));
+      // SoftMMU (#3446): 4 KiB pages on wasm32, pages 0..4 = 16 KiB NULL guard (0), pages 4.. = RW.
+      const PAGE = 4096;
+      const NULL_PAGES = 16384 / PAGE;
+      const pages = Math.max(NULL_PAGES, Math.ceil(winSize / PAGE));
       const allocWin = pages * PAGE + PAGE;
       const rawWin = Number(ex.temen_alloc(allocWin));
       const win = (rawWin + (PAGE - 1)) & ~(PAGE - 1);
@@ -77,8 +78,9 @@ export async function compileJit(ex, moduleBytes, { memory = null } = {}) {
       const pteBytes = pages * 4;
       const ptePtr = Number(ex.temen_alloc(pteBytes));
       const pteView = new Uint32Array(mem.buffer, ptePtr, pages);
-      pteView[0] = 0;
-      for (let p = 1; p < pages; p++) pteView[p] = ((win + p * PAGE) | 3) >>> 0;
+      for (let p = 0; p < pages; p++) {
+        pteView[p] = p < NULL_PAGES ? 0 : (((win + p * PAGE) | 3) >>> 0);
+      }
       const env = Number(ex.temen_alloc(envBytes));
       new DataView(mem.buffer).setBigInt64(env, BigInt(fuel), true);
       if (instance.exports.fuel) instance.exports.fuel.value = BigInt(fuel);

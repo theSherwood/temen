@@ -59,9 +59,10 @@ pub fn host_page_size() -> u64 {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        // 16 KiB matches `POWERBOX_NULL_GUARD` (16 KiB), Apple Silicon macOS, and every compiled
-        // `.temen` asset while carving cleanly (4 frames per 64 KiB wasm `memory.grow` slab).
-        16384
+        // 4 KiB preserves compatibility with existing wasm32 fixtures and guests (e.g. `data ro`
+        // placed 6 KiB from RW scratch), matches `POWERBOX_NULL_GUARD = 16384` (4 pages), and
+        // carves cleanly as 16 frames per 64 KiB wasm `memory.grow` slab with 12 free PTE bits.
+        4096
     }
 }
 

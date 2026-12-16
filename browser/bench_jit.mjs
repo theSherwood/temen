@@ -62,7 +62,8 @@ if (!entry) { console.error(`emitted module has no f${func}`); process.exit(3); 
 // One window big enough for any kernel's declared memory (chase_rand is 4 MiB), and the env cell
 // (fuel + cross-tier scratch). A huge positive fuel budget so the per-dispatch debit never runs out
 // across all timed reps (the counter is not reset between calls).
-const PAGE = 16384;
+const PAGE = 4096;
+const NULL_PAGES = 16384 / PAGE;
 const WIN_BYTES = 1 << 24; // 16 MiB
 const pages = WIN_BYTES / PAGE;
 const rawWin = Number(ex.temen_alloc(WIN_BYTES + PAGE));
@@ -70,8 +71,9 @@ const win = (rawWin + (PAGE - 1)) & ~(PAGE - 1);
 ex.temen_wasmjit_init_window(win, WIN_BYTES); // lay the module's data segments into the window
 const ptePtr = Number(ex.temen_alloc(pages * 4));
 const pteView = new Uint32Array(ex.memory.buffer, ptePtr, pages);
-pteView[0] = 0;
-for (let p = 1; p < pages; p++) pteView[p] = ((win + p * PAGE) | 3) >>> 0;
+for (let p = 0; p < pages; p++) {
+  pteView[p] = p < NULL_PAGES ? 0 : (((win + p * PAGE) | 3) >>> 0);
+}
 const env = Number(ex.temen_alloc(ex.temen_wasmjit_env_bytes()));
 // Fuel lives in the emitted module's `fuel` global now (register-allocatable — the per-dispatch
 // debit no longer touches linear memory). Seed the generous budget once; it debits monotonically

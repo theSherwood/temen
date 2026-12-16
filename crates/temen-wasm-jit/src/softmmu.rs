@@ -41,14 +41,10 @@ pub const fn softmmu_pte_addr_mask(page_log2: u8) -> u32 {
 }
 
 /// Default SoftMMU page size exponent matching `temen_mem::host_page_size()` for this target:
-/// `14` (16 KiB) on `wasm32`/`wasm64` and Apple Silicon macOS, `12` (4 KiB) elsewhere.
+/// `14` (16 KiB) on Apple Silicon macOS, `12` (4 KiB) elsewhere (Linux, Windows, wasm32/wasm64).
 #[inline]
 pub const fn default_softmmu_page_log2() -> u8 {
-    if cfg!(any(
-        target_arch = "wasm32",
-        target_arch = "wasm64",
-        all(target_os = "macos", target_arch = "aarch64")
-    )) {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         14
     } else {
         12
