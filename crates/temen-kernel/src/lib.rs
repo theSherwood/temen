@@ -46,7 +46,11 @@ pub use domain::{
     DomainTableSnapshot, FiberPoll, FiberResumeClaim, FiberSlotState, HandleSlot, LateHooks,
     NoopLifecycleHooks,
 };
-pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem};
+pub use mem::{
+    find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
+    BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem,
+    VaReservation, MAX_VA_RESERVATIONS,
+};
 pub use serve::{
     HandoffWaitGuard, HandoffWaitToken, QueuedSvcReqSnapshot, ServeQueue, SvcNotifier, SvcReply,
     SvcReplySlot, SvcRequest, HANDOFF_WAKE_BOUND, SVC_QUEUE_CAP,

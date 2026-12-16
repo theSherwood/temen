@@ -4609,6 +4609,7 @@ fn import_sig(import: &str) -> temen_ir::FuncType {
         "vm_unmap" => ft(vec![I64, I64], vec![I64]),
         "vm_protect" => ft(vec![I64, I64, I32], vec![I64]),
         "vm_page_size" => ft(vec![], vec![I64]),
+        "vm_map_any" => ft(vec![I64, I64, I32], vec![I64]),
         // §22 guest-driven JIT (`Jit`): submit serialized IR → code handle (op 0) / call a compiled
         // `(i64,i64)->(i64)` unit (op 1) / release (op 2) / install into the call.dyn table (op 3)
         // / uninstall a slot (op 4) / compile against a guest symbol table (op 5) / describe a link
@@ -4623,6 +4624,7 @@ fn import_sig(import: &str) -> temen_ir::FuncType {
         // alias its bytes into the window (the magic ring buffer / zero-copy child data plane).
         "vm_region_create" => ft(vec![I64], vec![I64]),
         "vm_region_map" => ft(vec![I64, I64, I64, I32], vec![I64]),
+        "vm_region_map_any" => ft(vec![I64, I64, I32, I32], vec![I64]),
         "vm_region_unmap" => ft(vec![I64, I64], vec![I64]),
         "vm_region_page_size" => ft(vec![], vec![I64]),
         "vm_region_close" => ft(vec![], vec![I64]),
@@ -4672,15 +4674,17 @@ fn collect_cap_imports(
 }
 
 /// The §7 import a `<temen.h>` **Memory-capability** builtin needs (`__vm_map`/`unmap`/`protect`/
-/// `page_size` → `vm_map`/`vm_unmap`/`vm_protect`/`vm_page_size`), or `None` if `name` is not one of
-/// them. These reach `Memory` (the 4th powerbox handle, slot 12) — the same cap the heap grows
-/// through, exposed directly so a guest manages window pages itself (the §1a sparse-address-space path).
+/// `page_size`/`map_any` → `vm_map`/`vm_unmap`/`vm_protect`/`vm_page_size`/`vm_map_any`), or `None`
+/// if `name` is not one of them. These reach `Memory` (the 4th powerbox handle, slot 12) — the same
+/// cap the heap grows through, exposed directly so a guest manages window pages itself (the §1a
+/// sparse-address-space path).
 fn vm_memory_builtin_import(name: &str) -> Option<&'static str> {
     Some(match name {
         "__vm_map" => "vm_map",
         "__vm_unmap" => "vm_unmap",
         "__vm_protect" => "vm_protect",
         "__vm_page_size" => "vm_page_size",
+        "__vm_map_any" => "vm_map_any",
         _ => return None,
     })
 }
@@ -4835,6 +4839,7 @@ fn vm_region_builtin_import(name: &str) -> Option<&'static str> {
         // map/unmap/page_size dispatch on a runtime-minted region handle — the dynamic mode
         // (`call.cap`), so they declare no manifest import.
         "__vm_region_map" => "vm_region_map",
+        "__vm_region_map_any" => "vm_region_map_any",
         "__vm_region_unmap" => "vm_region_unmap",
         "__vm_region_page_size" => "vm_region_page_size",
         "__vm_region_close" => "vm_region_close",
@@ -13234,12 +13239,12 @@ fn lower_vm_builtin(
             Ok(true)
         }
         // ---- §3e/§4 Memory capability: `call.cap` on the stashed Memory handle (slot 12) ----
-        "__vm_map" | "__vm_unmap" | "__vm_protect" => {
+        "__vm_map" | "__vm_unmap" | "__vm_protect" | "__vm_map_any" => {
             let import = vm_memory_builtin_import(name).expect("memory builtin");
             let imp = ctx.import_of(import)?;
-            let off = ctx.operand_i64(vm_arg(c, 0)?)?;
-            let len = ctx.operand_i64(vm_arg(c, 1)?)?;
-            let mut args = vec![off, len];
+            let arg0 = ctx.operand_i64(vm_arg(c, 0)?)?;
+            let arg1 = ctx.operand_i64(vm_arg(c, 1)?)?;
+            let mut args = vec![arg0, arg1];
             if name != "__vm_unmap" {
                 args.push(ctx.operand_i32(vm_arg(c, 2)?)?); // prot
             }
@@ -13339,7 +13344,11 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
-        "__vm_region_map" | "__vm_region_unmap" | "__vm_region_page_size" | "__vm_region_close" => {
+        "__vm_region_map"
+        | "__vm_region_map_any"
+        | "__vm_region_unmap"
+        | "__vm_region_page_size"
+        | "__vm_region_close" => {
             let import = vm_region_builtin_import(name).expect("region builtin");
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the region handle (arg 0)
             let args = match name {
@@ -13348,6 +13357,12 @@ fn lower_vm_builtin(
                     ctx.operand_i64(vm_arg(c, 2)?)?, // region_off
                     ctx.operand_i64(vm_arg(c, 3)?)?, // len
                     ctx.operand_i32(vm_arg(c, 4)?)?, // prot
+                ],
+                "__vm_region_map_any" => vec![
+                    ctx.operand_i64(vm_arg(c, 1)?)?, // region_off
+                    ctx.operand_i64(vm_arg(c, 2)?)?, // len
+                    ctx.operand_i32(vm_arg(c, 3)?)?, // prot
+                    ctx.operand_i32(vm_arg(c, 4)?)?, // repeat
                 ],
                 "__vm_region_unmap" => vec![
                     ctx.operand_i64(vm_arg(c, 1)?)?, // win_off
@@ -13360,6 +13375,7 @@ fn lower_vm_builtin(
             // static manifest carries only the fixed-interface imports.
             let op = match import {
                 "vm_region_map" => 0,
+                "vm_region_map_any" => 9, // #3443
                 "vm_region_unmap" => 1,
                 "vm_region_close" => 4, // #2358 / #3263
                 _ => 3,                 // vm_region_page_size

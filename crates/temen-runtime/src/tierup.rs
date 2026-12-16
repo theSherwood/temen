@@ -146,7 +146,7 @@ impl ImageCensus {
                 c.stream_read |= type_id == cap_id::STREAM && op == 0;
                 c.stream_write |= type_id == cap_id::STREAM && op == 1;
                 c.inst_join |= type_id == cap_id::INSTANTIATOR && op == 1;
-                c.page_op |= type_id == cap_id::ADDRESS_SPACE && op <= 2;
+                c.page_op |= type_id == cap_id::ADDRESS_SPACE && (op <= 2 || op == 5);
             }
         }
         c

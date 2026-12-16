@@ -8143,6 +8143,68 @@ int main(void) {
     );
 }
 
+#[test]
+fn vm_memory_map_any_and_region_map_any() {
+    let src = r#"
+long __vm_page_size(void);
+long __vm_map(long off, long len, int prot);
+long __vm_map_any(long len, long align, int prot);
+long __vm_protect(long off, long len, int prot);
+long __vm_unmap(long off, long len);
+long __vm_region_create(long len);
+long __vm_region_page_size(int r);
+long __vm_region_map_any(int r, long region_off, long len, int prot, int repeat);
+long write(int fd, const void *buf, long n);
+
+int main(void) {
+  long ps = __vm_page_size();
+  /* 1. Reserve 256 KiB PROT_NONE, lazily commit page 0, check PROT_EXCL (-17 = -EEXIST). */
+  long res = __vm_map_any(262144, 65536, 0);
+  if (res <= 0 || (res & 65535) != 0) { char e='1'; write(1,&e,1); return 1; }
+  if (__vm_map(res, ps, 3 | 0x10) != -17) { char e='2'; write(1,&e,1); return 1; }
+  if (__vm_protect(res, ps, 3) != 0) { char e='3'; write(1,&e,1); return 1; }
+  volatile long *p = (volatile long *)res;
+  p[0] = 0x123456789ABCDEF0L;
+  if (p[0] != 0x123456789ABCDEF0L) { char e='4'; write(1,&e,1); return 1; }
+
+  /* 2. Mirrored circular queue via __vm_region_map_any(..., repeat=2). */
+  int r = (int)__vm_region_create(65536);
+  if (r < 0) { char e='5'; write(1,&e,1); return 1; }
+  long gran = __vm_region_page_size(r);
+  long ring = __vm_region_map_any(r, 0, gran, 3, 2);
+  if (ring <= 0 || (ring >= res && ring < res + 262144)) { char e='6'; write(1,&e,1); return 1; }
+  volatile unsigned long *straddle = (volatile unsigned long *)(ring + gran - 4);
+  *straddle = 0x1122334455667788UL;
+  volatile unsigned int *head = (volatile unsigned int *)ring;
+  if (*head != 0x11223344U || *straddle != 0x1122334455667788UL) {
+    char e='7'; write(1,&e,1); return 1;
+  }
+  if (__vm_unmap(res, 262144) != 0) { char e='8'; write(1,&e,1); return 1; }
+  char ok = 'Y';
+  write(1, &ok, 1);
+  return 0;
+}
+"#;
+    let Some(bc) = compile_to_ll("vm_mem_any", src) else {
+        return;
+    };
+    let m = temen_llvm::translate_ll_path(&bc)
+        .expect("translate bitcode")
+        .module;
+    let import_names: Vec<&str> = m.imports.iter().map(|i| i.name.as_str()).collect();
+    assert!(
+        import_names.contains(&"vm_map_any") && import_names.contains(&"vm_region_create"),
+        "expected vm_map_any + vm_region_create imports, got {import_names:?}"
+    );
+    temen_verify::verify_module(&m).expect("verify IR");
+    let run = temen_run::run_powerbox(&m, b"").expect("powerbox run");
+    assert_eq!(
+        run.stdout, b"Y",
+        "vm_map_any + vm_region_map_any round-trip marker (got {:?})",
+        run.stdout
+    );
+}
+
 // ---- §12 fibers: `__vm_fiber_new` / `resume` / `suspend` → `cont.new` / `resume` / `suspend` ---
 
 /// A fiber generator yields twice then returns, driven from C exactly like the chibicc oracle

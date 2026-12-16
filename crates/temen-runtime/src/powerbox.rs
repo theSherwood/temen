@@ -6216,6 +6216,17 @@ fn decode_as_prot(bits: i64) -> Option<PageProt> {
     }
 }
 
+/// Optional exclusive flag bit (`PROT_EXCL = 0x10`) accepted by `AddressSpace` op 0 (`map`):
+/// rejects `-EEXIST` when any page in the target range is already mapped (private anon or
+/// `SharedRegion`) or overlaps an active `PROT_NONE` VA reservation (`#3443`).
+const AS_PROT_EXCL: i64 = 0x10;
+
+fn decode_as_prot_and_excl(bits: i64) -> Option<(PageProt, bool)> {
+    let excl = (bits & AS_PROT_EXCL) != 0;
+    let prot = decode_as_prot(bits & !AS_PROT_EXCL)?;
+    Some((prot, excl))
+}
+
 fn confine_subrange(base: u64, size: u64, off: u64, len: u64) -> Option<u64> {
     let end = off.checked_add(len)?;
     if end > size {
@@ -6272,14 +6283,14 @@ fn dispatch_address_space(
     args: &[i64],
 ) -> CapOutcome {
     match op {
-        // op 0: `map(off, len, prot) -> 0 | -errno`
+        // op 0: `map(off, len, prot) -> 0 | -errno` (`prot | 0x10` = `PROT_EXCL`)
         0 => {
             let Some(mem) = world.guest_mem_arc() else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             let off = *args.first().unwrap_or(&0) as u64;
             let len = *args.get(1).unwrap_or(&0) as u64;
-            let Some(prot) = decode_as_prot(*args.get(2).unwrap_or(&3)) else {
+            let Some((prot, excl)) = decode_as_prot_and_excl(*args.get(2).unwrap_or(&3)) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             let Some(at) = confine_subrange(base, size, off, len) else {
@@ -6308,7 +6319,11 @@ fn dispatch_address_space(
                 }
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
-            let res = mem.map_anon(at, len, prot);
+            let res = if excl {
+                mem.map_anon_excl(at, len, prot)
+            } else {
+                mem.map_anon(at, len, prot)
+            };
             let actual_runs = mem.page_runs().len() as u64;
             let map_refund = old_run_n
                 .saturating_add(extra_maps)
@@ -6462,6 +6477,78 @@ fn dispatch_address_space(
             };
             match pb.insert(entry, None) {
                 Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 5: `map_any(len, align, prot) -> +off | -errno` (`#3443`)
+        5 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let len_i64 = *args.first().unwrap_or(&0);
+            let align_i64 = *args.get(1).unwrap_or(&0);
+            if len_i64 <= 0 || align_i64 < 0 {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let len = len_i64 as u64;
+            let align = align_i64 as u64;
+            let Some(prot) = decode_as_prot(*args.get(2).unwrap_or(&3)) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let page = mem.page_size();
+            let eff_align = if align == 0 { page } else { align };
+            if !eff_align.is_power_of_two() || eff_align < page {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let Some(span_len) = len.checked_add(page - 1).map(|x| x & !(page - 1)) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let search_lo = base;
+            let search_hi = base.saturating_add(size);
+            let declared = world.image().initial_mem_bytes;
+            let mut grown = world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if prot == PageProt::None {
+                return match mem.map_anon_any(search_lo, search_hi, span_len, eff_align, prot) {
+                    Ok(addr) => CapOutcome::Ready(vec![(addr - base) as i64]),
+                    Err(e) => CapOutcome::Ready(vec![e]),
+                };
+            }
+            let Some(cand) = mem.find_free_va(search_lo, search_hi, span_len, eff_align) else {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            };
+            let old_runs = mem.page_runs();
+            let old_run_n = old_runs.len() as u64;
+            let proj_runs = projected_run_count(&old_runs, cand, span_len, prot);
+            let extra_maps = proj_runs.saturating_sub(old_run_n);
+            if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
+            let needed = mem.tail_unheld_bytes(declared, cand, span_len);
+            if needed > 0 && !world.budgets.charge_mem(world.domain.budget, needed) {
+                if extra_maps > 0 {
+                    world.runtime.host_caps.refund_maps(extra_maps);
+                }
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
+            let res = mem.map_anon_any(search_lo, search_hi, span_len, eff_align, prot);
+            let actual_runs = mem.page_runs().len() as u64;
+            let map_refund = old_run_n
+                .saturating_add(extra_maps)
+                .saturating_sub(actual_runs);
+            if map_refund > 0 {
+                world.runtime.host_caps.refund_maps(map_refund);
+            }
+            let after = mem.tail_anon_bytes(declared);
+            let refund = grown.saturating_add(needed).saturating_sub(after);
+            if refund > 0 {
+                world.budgets.refund_mem(world.domain.budget, refund);
+            }
+            *grown = after;
+            match res {
+                Ok(addr) => CapOutcome::Ready(vec![(addr - base) as i64]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
         }
@@ -6631,6 +6718,41 @@ fn dispatch_shared_region(
                 expected,
                 timeout_ns,
             }))
+        }
+        // op 9: `map_any(region_off, len, prot, repeat) -> +win_off | -errno` (`#3443`)
+        9 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapResult::ready1(errno::EINVAL);
+            };
+            let region_off_i64 = *args.first().unwrap_or(&0);
+            let len_i64 = *args.get(1).unwrap_or(&0);
+            let prot = *args.get(2).unwrap_or(&0) as i32;
+            let repeat_i64 = *args.get(3).unwrap_or(&1);
+            if region_off_i64 < 0 || len_i64 <= 0 || repeat_i64 <= 0 || repeat_i64 > 16 {
+                return CapResult::ready1(errno::EINVAL);
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            if (prot & PROT_READ) == 0 || (prot & !(PROT_READ | PROT_WRITE)) != 0 {
+                return CapResult::ready1(errno::EINVAL);
+            }
+            let writable = (prot & PROT_WRITE) != 0;
+            if writable && !cap_writable {
+                return CapResult::ready1(errno::EACCES);
+            }
+            let backing: Arc<dyn SharedBacking> = Arc::clone(region) as Arc<dyn SharedBacking>;
+            match mem.map_region_any(
+                0,
+                mem.reserved_size(),
+                region_off_i64 as u64,
+                len_i64 as u64,
+                writable,
+                repeat_i64 as u32,
+                backing,
+            ) {
+                Ok(win_off) => CapResult::ready1(win_off as i64),
+                Err(e) => CapResult::ready1(e),
+            }
         }
         _ => CapResult::ready1(errno::EINVAL),
     }

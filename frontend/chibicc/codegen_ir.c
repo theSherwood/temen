@@ -1156,7 +1156,10 @@ static int gen_builtin_memory(Node *node, int op, int want) {
   int prot = (want == 3) ? gen_expr(a->next->next) : 0;
   int h = dummy_handle();
   int r = nv++;
-  const char *name = op == 0 ? "vm_map" : op == 1 ? "vm_unmap" : "vm_protect";
+  const char *name = op == 0   ? "vm_map"
+                     : op == 1 ? "vm_unmap"
+                     : op == 2 ? "vm_protect"
+                               : "vm_map_any";
   if (want == 3)
     cg("  v%d = call.sym \"%s\" (i64, i64, i32) -> (i64) v%d (v%d, v%d, v%d)\n", r, name,
             h, off, len, prot);
@@ -1493,6 +1496,24 @@ static int gen_builtin_region_map(Node *node) {
   int r = nv++;
   cg("  v%d = call.cap 4 0 (i64, i64, i64, i32) -> (i64) v%d (v%d, v%d, v%d, v%d)\n",
           r, rh, win, roff, len, prot);
+  return r;
+}
+
+static int gen_builtin_region_map_any(Node *node) {
+  int argc = 0;
+  for (Node *a = node->args; a; a = a->next)
+    argc++;
+  if (argc != 5)
+    error_tok(node->tok, "codegen_ir: __vm_region_map_any(r, region_off, len, prot, repeat) expects 5 arguments");
+  Node *a = node->args;
+  int rh = gen_expr(a);
+  int roff = widen_i64(gen_expr(a->next), a->next->ty);
+  int len = widen_i64(gen_expr(a->next->next), a->next->next->ty);
+  int prot = gen_expr(a->next->next->next);
+  int repeat = gen_expr(a->next->next->next->next);
+  int r = nv++;
+  cg("  v%d = call.cap 4 9 (i64, i64, i32, i32) -> (i64) v%d (v%d, v%d, v%d, v%d)\n",
+          r, rh, roff, len, prot, repeat);
   return r;
 }
 
@@ -2236,6 +2257,8 @@ static int gen_expr(Node *node) {
         }
         if (!strcmp(fname, "__vm_map"))
           return gen_builtin_memory(node, 0, 3);
+        if (!strcmp(fname, "__vm_map_any"))
+          return gen_builtin_memory(node, 5, 3);
         if (!strcmp(fname, "__vm_unmap"))
           return gen_builtin_memory(node, 1, 2);
         if (!strcmp(fname, "__vm_protect"))
@@ -2244,6 +2267,8 @@ static int gen_expr(Node *node) {
           return gen_builtin_region_create(node);
         if (!strcmp(fname, "__vm_region_map"))
           return gen_builtin_region_map(node);
+        if (!strcmp(fname, "__vm_region_map_any"))
+          return gen_builtin_region_map_any(node);
         if (!strcmp(fname, "__vm_region_unmap"))
           return gen_builtin_region_unmap(node);
         if (!strcmp(fname, "__vm_region_page_size"))
@@ -3478,8 +3503,8 @@ static void scan_caps(Node *n, unsigned *mask) {
       else if (!strcmp(nm, "exit") || !strcmp(nm, "_exit"))
         *mask |= 1u << 2; // exit
     }
-    if (!strcmp(nm, "__vm_map") || !strcmp(nm, "__vm_unmap") || !strcmp(nm, "__vm_protect") ||
-        !strcmp(nm, "__vm_page_size"))
+    if (!strcmp(nm, "__vm_map") || !strcmp(nm, "__vm_map_any") || !strcmp(nm, "__vm_unmap") ||
+        !strcmp(nm, "__vm_protect") || !strcmp(nm, "__vm_page_size"))
       *mask |= 1u << 3; // memory
     else if (!strcmp(nm, "__vm_region_create"))
       *mask |= 1u << 4; // addrspace

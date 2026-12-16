@@ -908,13 +908,21 @@ pub(crate) fn capture_domain_artifact(
         }
     }
 
-    let (mapped_bytes, pages, reserved_log2) = match world.guest_mem_arc() {
+    let (mapped_bytes, pages, reserved_log2, va_reservations) = match world.guest_mem_arc() {
         Some(mem) => {
             let (m, p) = snapshot_guest_mem(mem.as_ref(), &backed);
             let res_log2 = mem.reserved_size().trailing_zeros() as u8;
-            (m, p, res_log2)
+            let res: Vec<temen_snapshot::runtime::VaReservationSnap> = mem
+                .va_reservations()
+                .into_iter()
+                .map(|r| temen_snapshot::runtime::VaReservationSnap {
+                    start: r.start,
+                    len: r.len,
+                })
+                .collect();
+            (m, p, res_log2, res)
         }
-        None => (0, Vec::new(), 0),
+        None => (0, Vec::new(), 0, Vec::new()),
     };
     let budgets = if is_root {
         snapshot_budget_tree(&world.budgets)
@@ -1105,6 +1113,7 @@ pub(crate) fn capture_domain_artifact(
         pending_svc_reqs,
         pending_calls,
         pending_passive,
+        va_reservations,
     }
 }
 

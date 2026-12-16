@@ -49,6 +49,7 @@ fn minimal_artifact() -> RuntimeArtifact {
         pending_svc_reqs: vec![],
         pending_calls: vec![],
         pending_passive: vec![],
+        va_reservations: vec![],
     }
 }
 
@@ -1110,6 +1111,102 @@ fn v64_revoked_offer_roundtrip_and_fail_closed() {
     };
     assert!(matches!(
         decode_runtime_artifact(&encode_runtime_artifact(&bad_name)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+}
+
+#[test]
+fn v66_va_reservations_roundtrip_and_fail_closed() {
+    use temen_snapshot::runtime::{VaReservationSnap, MAX_VA_RESERVATIONS};
+
+    let mut art = minimal_artifact();
+    art.va_reservations = vec![
+        VaReservationSnap {
+            start: 1 << 16,
+            len: 4 * PAGE as u64,
+        },
+        VaReservationSnap {
+            start: 1 << 17,
+            len: 8 * PAGE as u64,
+        },
+    ];
+    let bytes = encode_runtime_artifact(&art);
+    let dec = decode_runtime_artifact(&bytes).expect("decode v66 va_reservations");
+    assert_eq!(dec, art);
+    assert_eq!(encode_runtime_artifact(&dec), bytes);
+
+    // Null-guard overlap (start == 0) must fail closed.
+    let mut bad_null = art.clone();
+    bad_null.va_reservations = vec![VaReservationSnap {
+        start: 0,
+        len: PAGE as u64,
+    }];
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_null)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Unaligned start or len must fail closed.
+    let mut bad_align = art.clone();
+    bad_align.va_reservations = vec![VaReservationSnap {
+        start: PAGE as u64 + 16,
+        len: PAGE as u64,
+    }];
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_align)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Zero length must fail closed.
+    let mut bad_zero = art.clone();
+    bad_zero.va_reservations = vec![VaReservationSnap {
+        start: 1 << 16,
+        len: 0,
+    }];
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_zero)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Exceeds reserved window (1 << 18) must fail closed.
+    let mut bad_oob = art.clone();
+    bad_oob.va_reservations = vec![VaReservationSnap {
+        start: (1 << 18) - PAGE as u64,
+        len: 2 * PAGE as u64,
+    }];
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_oob)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Overlapping reservations must fail closed.
+    let mut bad_overlap = art.clone();
+    bad_overlap.va_reservations = vec![
+        VaReservationSnap {
+            start: 1 << 16,
+            len: 4 * PAGE as u64,
+        },
+        VaReservationSnap {
+            start: (1 << 16) + 2 * PAGE as u64,
+            len: 4 * PAGE as u64,
+        },
+    ];
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_overlap)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Count exceeding MAX_VA_RESERVATIONS must fail closed.
+    let mut bad_count = minimal_artifact();
+    bad_count.reserved_log2 = 30;
+    bad_count.va_reservations = (0..=MAX_VA_RESERVATIONS)
+        .map(|i| VaReservationSnap {
+            start: ((i as u64) * 2 + 16) * PAGE as u64,
+            len: PAGE as u64,
+        })
+        .collect();
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_count)),
         Err(RuntimeSnapshotError::Malformed(_))
     ));
 }

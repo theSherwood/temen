@@ -3093,3 +3093,653 @@ block 6 () {{
         );
     }
 }
+
+// =================================================================================================
+// #3443 & #3444: AddressSpace::map_any, PROT_NONE reservations, PROT_EXCL,
+// SharedRegion::map_any(..., repeat), and durable TAG_VA_RESERVATIONS freeze/thaw
+// =================================================================================================
+
+#[test]
+fn address_space_map_any_align_holes_excl_and_attenuated() {
+    // Exercises:
+    // 1. `map_any(ps, 0, RW)` picks low-address free VA above initial 64 KiB window and works R/W.
+    // 2. `map_any(ps, 256 KiB, RW)` honors power-of-two alignment (256 KiB).
+    // 3. `vm_map(a1, ps, RW | PROT_EXCL)` returns `-EEXIST` over an already-mapped page.
+    // 4. `vm_unmap(a1, ps)` + `map_any(ps, 0, RW)` deterministically reuses the freed hole `a1`.
+    // 5. `AddressSpace.sub` constrains `map_any` inside `[sub_base, sub_base + 2*ps)` and returns
+    //    `-ENOMEM` once exhausted.
+    let mut m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 28672
+  vl = i64.const 6
+  vas = self.resolve vn vl
+  vsn = i64.const 28688
+  vsl = i64.const 6
+  vsub = self.resolve vsn vsl
+
+  vps = call.cap 3 3 () -> (i64) vas ()
+  v0 = i64.const 0
+  vrw = i32.const 3
+  vexcl = i32.const 19
+
+  va1 = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+  vval = i64.const 1311768467463790320
+  i64.store va1 vval
+  vgot1 = i64.load va1
+
+  valign = i64.const 262144
+  va2 = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, valign, vrw)
+  vmask = i64.const 262143
+  vrem = i64.and va2 vmask
+
+  vdup = call.cap 3 0 (i64, i64, i32) -> (i64) vas (va1, vps, vexcl)
+
+  vu = call.cap 3 1 (i64, i64) -> (i64) vas (va1, vps)
+  va3 = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vs1 = call.cap 3 5 (i64, i64, i32) -> (i64) vsub (vps, v0, vrw)
+  vs2 = call.cap 3 5 (i64, i64, i32) -> (i64) vsub (vps, v0, vrw)
+  vs3 = call.cap 3 5 (i64, i64, i32) -> (i64) vsub (vps, v0, vrw)
+
+  vout = i64.const 32768
+  i64.store vout va1
+  vout8 = i64.const 32776
+  i64.store vout8 vgot1
+  vout16 = i64.const 32784
+  i64.store vout16 va2
+  vout24 = i64.const 32792
+  i64.store vout24 vrem
+  vout32 = i64.const 32800
+  i64.store vout32 vdup
+  vout40 = i64.const 32808
+  i64.store vout40 vu
+  vout48 = i64.const 32816
+  i64.store vout48 va3
+  vout56 = i64.const 32824
+  i64.store vout56 vs1
+  vout64 = i64.const 32832
+  i64.store vout64 vs2
+  vout72 = i64.const 32840
+  i64.store vout72 vs3
+  return vps
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+    push_str(&mut m, 28688, b"submem");
+
+    let sub_sz = 2 * temen_mem::host_page_size();
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _| RunConfig {
+            mode,
+            reserved_size_log2: Some(24),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "submem".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 4_194_304,
+                        size: sub_sz,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |tag, out| {
+            let ContextExit::Returned(vals) = &out.exit else {
+                panic!("{tag}: expected Returned, got {:?}", out.exit);
+            };
+            let ps = vals[0];
+            assert!(ps >= 4096 && (ps & (ps - 1)) == 0, "{tag}: bad ps={ps}");
+            let a1 = read_i64(out, 32768);
+            let got1 = read_i64(out, 32776);
+            let a2 = read_i64(out, 32784);
+            let rem = read_i64(out, 32792);
+            let dup = read_i64(out, 32800);
+            let u = read_i64(out, 32808);
+            let a3 = read_i64(out, 32816);
+            let s1 = read_i64(out, 32824);
+            let s2 = read_i64(out, 32832);
+            let s3 = read_i64(out, 32840);
+            assert_eq!(a1, 65536, "{tag}: first map_any should land at initial end");
+            assert_eq!(got1, 1_311_768_467_463_790_320, "{tag}: r/w data");
+            assert_eq!(rem, 0, "{tag}: 256 KiB alignment violated (a2={a2:#x})");
+            assert!(a2 >= 262_144, "{tag}: aligned VA a2={a2:#x}");
+            assert_eq!(dup, errno::EEXIST, "{tag}: PROT_EXCL must return -EEXIST");
+            assert_eq!(u, 0, "{tag}: unmap must succeed");
+            assert_eq!(a3, a1, "{tag}: map_any must deterministically reuse hole");
+            assert_eq!(
+                s1, 0,
+                "{tag}: attenuated sub map_any returns sub-relative 0"
+            );
+            assert_eq!(s2, ps, "{tag}: attenuated sub second map_any returns +ps");
+            assert_eq!(
+                s3,
+                errno::ENOMEM,
+                "{tag}: attenuated sub exhaustion -> -ENOMEM"
+            );
+        },
+    );
+}
+
+#[test]
+fn address_space_prot_none_reservation_lazy_commit_and_budget() {
+    // Tight memory budget: declared 64 KiB + 128 KiB tail headroom (total 192 KiB).
+    // 1. Reserve 1 MiB PROT_NONE via `map_any` -> MUST succeed at zero Budget.mem cost!
+    // 2. `map_any(ps, 0, RW)` -> MUST NOT collide with [res, res + 1 MiB) (placed after it).
+    // 3. `vm_map(res, ps, RW | PROT_EXCL)` -> MUST fail with `-EEXIST` (reservation holds VA).
+    // 4. `vm_protect(res, ps, RW)` -> lazily commits 1 page inside reservation (below `mapped`!),
+    //    stores/loads cleanly, and charges Budget.mem.
+    // 5. `vm_protect(res, ps, 0)` -> refunds Budget.mem while KEEPING the VA reservation intact
+    //    (a subsequent `map_any(ps, 0, RW)` still avoids `[res, res + 1 MiB)`!).
+    // 6. `vm_unmap(res, 1 MiB)` -> releases VA reservation so `map_any(ps, 0, RW)` can reuse `res`.
+    let mut m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 28672
+  vl = i64.const 6
+  vas = self.resolve vn vl
+
+  vps = call.cap 3 3 () -> (i64) vas ()
+  v0 = i64.const 0
+  vnone = i32.const 0
+  vrw = i32.const 3
+  vexcl = i32.const 19
+  v1m = i64.const 1048576
+  v64k = i64.const 65536
+
+  vres = call.cap 3 5 (i64, i64, i32) -> (i64) vas (v1m, v64k, vnone)
+
+  vother = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vex = call.cap 3 0 (i64, i64, i32) -> (i64) vas (vres, vps, vexcl)
+
+  vp1 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vres, vps, vrw)
+  vmagic = i64.const 1311768465159500612
+  i64.store vres vmagic
+  vread = i64.load vres
+
+  vp2 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vres, vps, vnone)
+  vafter_decommit = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vu = call.cap 3 1 (i64, i64) -> (i64) vas (vres, v1m)
+  vreused = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vout0 = i64.const 32768
+  i64.store vout0 vres
+  vout1 = i64.const 32776
+  i64.store vout1 vother
+  vout2 = i64.const 32784
+  i64.store vout2 vex
+  vout3 = i64.const 32792
+  i64.store vout3 vp1
+  vout4 = i64.const 32800
+  i64.store vout4 vread
+  vout5 = i64.const 32808
+  i64.store vout5 vp2
+  vout6 = i64.const 32816
+  i64.store vout6 vafter_decommit
+  vout7 = i64.const 32824
+  i64.store vout7 vu
+  vout8 = i64.const 32832
+  i64.store vout8 vreused
+  return vps
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    let tight_mem = 65536 + 3 * temen_mem::host_page_size().max(65536);
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _| RunConfig {
+            mode,
+            reserved_size_log2: Some(24),
+            limits: Limits {
+                mem: tight_mem,
+                ..Limits::default()
+            },
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |tag, out| {
+            let ContextExit::Returned(_) = &out.exit else {
+                panic!("{tag}: expected Returned, got {:?}", out.exit);
+            };
+            let res = read_i64(out, 32768);
+            let other = read_i64(out, 32776);
+            let ex = read_i64(out, 32784);
+            let p1 = read_i64(out, 32792);
+            let read = read_i64(out, 32800);
+            let p2 = read_i64(out, 32808);
+            let after_decommit = read_i64(out, 32816);
+            let u = read_i64(out, 32824);
+            let reused = read_i64(out, 32832);
+            assert_eq!(res, 65536, "{tag}: 1 MiB reservation at 64 KiB");
+            assert!(
+                other >= res + 1_048_576,
+                "{tag}: other ({other:#x}) must not collide with reservation [{res:#x}, {:#x})",
+                res + 1_048_576
+            );
+            assert_eq!(
+                ex,
+                errno::EEXIST,
+                "{tag}: PROT_EXCL on reservation -> -EEXIST"
+            );
+            assert_eq!(p1, 0, "{tag}: lazy vm_protect commit inside reservation");
+            assert_eq!(read, 1_311_768_465_159_500_612, "{tag}: committed page r/w");
+            assert_eq!(p2, 0, "{tag}: decommit vm_protect(None)");
+            assert!(
+                after_decommit >= res + 1_048_576,
+                "{tag}: decommit keeps VA reservation (got {after_decommit:#x})"
+            );
+            assert_eq!(u, 0, "{tag}: vm_unmap full reservation");
+            assert_eq!(reused, res, "{tag}: after vm_unmap, map_any reuses res VA");
+        },
+    );
+}
+
+#[test]
+fn shared_region_map_any_single_and_mirrored_circular_queue() {
+    // Exercises `SharedRegion.map_any(region_off, len, prot, repeat)` (op 9):
+    // - `repeat = 1`: maps region at kernel-chosen VA.
+    // - `repeat = 2`: maps two adjacent mirrored aliases `[ring, ring + sz)` and
+    //   `[ring + sz, ring + 2*sz)` for a zero-copy circular queue.
+    // - An 8-byte write straddling `ring + sz - 4` wraps seamlessly into `ring + 0`, and
+    //   an 8-byte load from `ring + sz - 4` reads back the exact 64-bit value!
+    // - A subsequent `map_any` does not collide with either half of `[ring, ring + 2*sz)`.
+    // - Invalid `repeat` (0 or 17) returns `-EINVAL`.
+    let mut m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 28672
+  vl = i64.const 6
+  vas = self.resolve vn vl
+
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vgran = call.cap 4 3 () -> (i64) vreg ()
+  v0 = i64.const 0
+  vrw = i32.const 3
+  vrep1 = i32.const 1
+  vrep2 = i32.const 2
+  vrep0 = i32.const 0
+  vrep17 = i32.const 17
+
+  vbad0 = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vreg (v0, vgran, vrw, vrep0)
+  vbad17 = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vreg (v0, vgran, vrw, vrep17)
+
+  vsingle = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vreg (v0, vgran, vrw, vrep1)
+
+  vring = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vreg (v0, vgran, vrw, vrep2)
+
+  v4 = i64.const 4
+  vstraddle = i64.add vring vgran
+  vstraddle2 = i64.sub vstraddle v4
+  vpat = i64.const 1234605616436508552
+  i64.store vstraddle2 vpat
+
+  vback = i64.load vstraddle2
+  vwrap_hi = i32.load vring
+  vsingle_hi = i32.load vsingle
+
+  vps = call.cap 3 3 () -> (i64) vas ()
+  vnext = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vout0 = i64.const 32768
+  i64.store vout0 vgran
+  vout1 = i64.const 32776
+  i64.store vout1 vbad0
+  vout2 = i64.const 32784
+  i64.store vout2 vbad17
+  vout3 = i64.const 32792
+  i64.store vout3 vsingle
+  vout4 = i64.const 32800
+  i64.store vout4 vring
+  vout5 = i64.const 32808
+  i64.store vout5 vback
+  vout6 = i64.const 32816
+  vwrap_hi64 = i64.extend_i32_u vwrap_hi
+  i64.store vout6 vwrap_hi64
+  vout7 = i64.const 32824
+  vsingle_hi64 = i64.extend_i32_u vsingle_hi
+  i64.store vout7 vsingle_hi64
+  vout8 = i64.const 32832
+  i64.store vout8 vnext
+  return v0
+}
+}
+"#,
+    );
+    push_str(&mut m, 28672, b"memory");
+
+    run_all_engines(
+        &m,
+        &[],
+        |mode, _| RunConfig {
+            mode,
+            reserved_size_log2: Some(24),
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |tag, out| {
+            let ContextExit::Returned(_) = &out.exit else {
+                panic!("{tag}: expected Returned, got {:?}", out.exit);
+            };
+            let gran = read_i64(out, 32768);
+            let bad0 = read_i64(out, 32776);
+            let bad17 = read_i64(out, 32784);
+            let single = read_i64(out, 32792);
+            let ring = read_i64(out, 32800);
+            let back = read_i64(out, 32808);
+            let wrap_hi = read_i64(out, 32816);
+            let single_hi = read_i64(out, 32824);
+            let next = read_i64(out, 32832);
+            assert_eq!(bad0, errno::EINVAL, "{tag}: repeat=0 -> -EINVAL");
+            assert_eq!(bad17, errno::EINVAL, "{tag}: repeat=17 -> -EINVAL");
+            assert!(single >= 65536, "{tag}: single={single:#x}");
+            assert!(
+                ring >= single + gran,
+                "{tag}: ring={ring:#x} vs single={single:#x}"
+            );
+            assert_eq!(back, 0x1122_3344_5566_7788, "{tag}: straddling 8-byte read");
+            assert_eq!(
+                wrap_hi, 0x1122_3344,
+                "{tag}: wrapped high 4 bytes at ring+0"
+            );
+            assert_eq!(
+                single_hi, 0x1122_3344,
+                "{tag}: live alias visible in single mapping"
+            );
+            assert!(
+                next >= ring + 2 * gran || next < ring,
+                "{tag}: next ({next:#x}) must not collide with mirrored ring [{ring:#x}, {:#x})",
+                ring + 2 * gran
+            );
+        },
+    );
+}
+
+#[test]
+fn durable_va_reservations_survive_freeze_thaw_and_external_region_refuses() {
+    // 1. Guest reserves 512 KiB PROT_NONE via `map_any`, commits its first page via `vm_protect`,
+    //    writes a sentinel, triggers freeze via cap 100 op 0, and after thaw:
+    //    - calls `map_any(ps, 0, RW)` -> MUST NOT collide with [res, res + 512 KiB)!
+    //    - calls `vm_protect(res + ps, ps, RW)` -> commits second page inside thawed reservation!
+    //    - verifies sentinel survived and returns 1 if all invariants hold.
+    let (mut dur, _digest) = parse_durable(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 28672
+  vl = i64.const 6
+  vas = self.resolve vn vl
+  vfn = i64.const 28688
+  vfl = i64.const 6
+  vfrz = self.resolve vfn vfl
+
+  vps = call.cap 3 3 () -> (i64) vas ()
+  v0 = i64.const 0
+  vnone = i32.const 0
+  vrw = i32.const 3
+  v512k = i64.const 524288
+  v64k = i64.const 65536
+
+  vres = call.cap 3 5 (i64, i64, i32) -> (i64) vas (v512k, v64k, vnone)
+  vp0 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vres, vps, vrw)
+  vsent = i64.const 72623859790382856
+  i64.store vres vsent
+
+  vtick = call.cap 100 0 (i64) -> (i64) vfrz (vp0)
+
+  vpost = call.cap 3 5 (i64, i64, i32) -> (i64) vas (vps, v0, vrw)
+
+  vres1 = i64.add vres vps
+  vp1 = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vres1, vps, vrw)
+  vsent2 = i64.const 723685415025709073
+  i64.store vres1 vsent2
+  vgot0 = i64.load vres
+  vgot1 = i64.load vres1
+
+  vout0 = i64.const 32768
+  i64.store vout0 vres
+  vout1 = i64.const 32776
+  i64.store vout1 vpost
+  vout2 = i64.const 32784
+  i64.store vout2 vp1
+  vout3 = i64.const 32792
+  i64.store vout3 vgot0
+  vout4 = i64.const 32800
+  i64.store vout4 vgot1
+  return vtick
+}
+}
+"#,
+    );
+    push_str(&mut dur, 28672, b"memory");
+    push_str(&mut dur, 28688, b"freeze");
+    let digest = module_digest(&dur);
+
+    let freeze_on = |cranelift: bool| -> Vec<u8> {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_for_hook = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        let out = run(
+            compile_for(&dur, cranelift),
+            0,
+            &[],
+            RunConfig {
+                mode: if cranelift {
+                    RunMode::Parallel
+                } else {
+                    RunMode::Cooperative
+                },
+                reserved_size_log2: Some(24),
+                module_digest: Some(digest),
+                caps: Arc::new(router),
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "memory".into(),
+                        kind: GrantKind::AddressSpace {
+                            base: 0,
+                            size: u64::MAX,
+                        },
+                    },
+                    InitialGrant {
+                        name: "freeze".into(),
+                        kind: GrantKind::Host {
+                            type_id: 100,
+                            inner_handle: 1,
+                        },
+                    },
+                    InitialGrant {
+                        name: "freeze_auth".into(),
+                        kind: GrantKind::FreezeAuthority,
+                    },
+                ],
+                on_domain_created: Some(Arc::new(move |_id, ctl| {
+                    *cap_for_hook.ctl.lock().unwrap() = Some(ctl);
+                })),
+                ..RunConfig::default()
+            },
+        );
+        out.snapshot.expect("expected snapshot bytes")
+    };
+
+    let mut snaps = vec![("bc", freeze_on(false))];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    snaps.push(("cr", freeze_on(true)));
+
+    for (src_tag, snap) in &snaps {
+        let art =
+            temen_snapshot::runtime::decode_runtime_artifact(snap).expect("decode v66 artifact");
+        assert_eq!(
+            art.va_reservations.len(),
+            1,
+            "{src_tag}: snapshot must record the 512 KiB PROT_NONE reservation"
+        );
+        assert_eq!(art.va_reservations[0].len, 524_288);
+
+        let targets: Vec<(&str, bool)> = {
+            #[allow(unused_mut)]
+            let mut v = vec![("bc", false)];
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            v.push(("cr", true));
+            v
+        };
+        for (dst_tag, dst_cr) in targets {
+            let mut router = CapRouter::new();
+            router.route_type(100, FreezeOnCallCap::new(false));
+            let out = thaw(
+                compile_for(&dur, dst_cr),
+                digest,
+                0,
+                snap,
+                RunConfig {
+                    mode: if dst_cr {
+                        RunMode::Parallel
+                    } else {
+                        RunMode::Cooperative
+                    },
+                    caps: Arc::new(router),
+                    ..RunConfig::default()
+                },
+            )
+            .expect("thaw v66 va_reservations");
+            let ContextExit::Returned(_) = out.exit else {
+                panic!(
+                    "{src_tag}->{dst_tag}: expected Returned, got {:?}",
+                    out.exit
+                );
+            };
+            let res = read_i64(&out, 32768);
+            let post = read_i64(&out, 32776);
+            let p1 = read_i64(&out, 32784);
+            let got0 = read_i64(&out, 32792);
+            let got1 = read_i64(&out, 32800);
+            assert!(
+                post >= res + 524_288,
+                "{src_tag}->{dst_tag}: post-thaw map_any ({post:#x}) collided with thawed reservation [{res:#x}, {:#x})",
+                res + 524_288
+            );
+            assert_eq!(
+                p1, 0,
+                "{src_tag}->{dst_tag}: post-thaw commit in reservation"
+            );
+            assert_eq!(
+                got0, 72_623_859_790_382_856,
+                "{src_tag}->{dst_tag}: pre-freeze bytes"
+            );
+            assert_eq!(
+                got1, 723_685_415_025_709_073,
+                "{src_tag}->{dst_tag}: post-thaw bytes"
+            );
+        }
+    }
+
+    // 2. External `SharedBacking` with `outside_writers = true` mapped via `SharedRegion.map_any`
+    //    must fail closed on freeze (`snapshot == None`).
+    let mut ext_mod = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 28672
+  vl = i64.const 3
+  vreg = self.resolve vn vl
+  vfn = i64.const 28688
+  vfl = i64.const 6
+  vfrz = self.resolve vfn vfl
+
+  v0 = i64.const 0
+  vgran = call.cap 4 3 () -> (i64) vreg ()
+  vrw = i32.const 3
+  vrep1 = i32.const 1
+  va = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vreg (v0, vgran, vrw, vrep1)
+  vtick = call.cap 100 0 (i64) -> (i64) vfrz (va)
+  return vtick
+}
+}
+"#,
+    );
+    push_str(&mut ext_mod, 28672, b"ext");
+    push_str(&mut ext_mod, 28688, b"freeze");
+    let ext_digest = module_digest(&ext_mod);
+    let rt = Runtime::new(Limits::default(), RunMode::Cooperative);
+    let ext_reg = rt
+        .alloc_shared_region(65536, true) // outside_writers = true!
+        .expect("alloc outside_writers shared region");
+    let cap = FreezeOnCallCap::new(true);
+    let cap_hook = Arc::clone(&cap);
+    let mut router = CapRouter::new();
+    router.route_type(100, cap);
+    let out_ext = run_module(
+        &ext_mod,
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Cooperative,
+            reserved_size_log2: Some(24),
+            module_digest: Some(ext_digest),
+            caps: Arc::new(router),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "ext".into(),
+                    kind: GrantKind::SharedRegion(ext_reg),
+                },
+                InitialGrant {
+                    name: "freeze".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 1,
+                    },
+                },
+                InitialGrant {
+                    name: "freeze_auth".into(),
+                    kind: GrantKind::FreezeAuthority,
+                },
+            ],
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_hook.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        },
+    )
+    .expect("run with external outside_writers SharedRegion");
+    assert!(
+        out_ext.snapshot.is_none(),
+        "freeze must fail closed when SharedRegion mapped via map_any has outside_writers == true"
+    );
+}

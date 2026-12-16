@@ -5531,12 +5531,14 @@ pub fn default_cap_resolver(name: &str) -> Option<ResolvedCap> {
         "vm_unmap" => (cap_id::ADDRESS_SPACE, 1),
         "vm_protect" => (cap_id::ADDRESS_SPACE, 2),
         "vm_page_size" => (cap_id::ADDRESS_SPACE, 3),
+        "vm_map_any" => (cap_id::ADDRESS_SPACE, 5),
         // AddressSpace / SharedRegion aliasing (§13/§14).
         "vm_region_create" => (cap_id::ADDRESS_SPACE, 4),
         "vm_region_map" => (cap_id::SHARED_REGION, 0),
         "vm_region_unmap" => (cap_id::SHARED_REGION, 1),
         "vm_region_page_size" => (cap_id::SHARED_REGION, 3),
         "vm_region_close" => (cap_id::SHARED_REGION, 4),
+        "vm_region_map_any" => (cap_id::SHARED_REGION, 9),
         // Guest-driven JIT (§22).
         "vm_jit_compile" => (cap_id::JIT, 0),
         "vm_jit_compile_linked" => (cap_id::JIT, 5),
