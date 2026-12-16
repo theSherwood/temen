@@ -8205,6 +8205,77 @@ int main(void) {
     );
 }
 
+#[test]
+fn link_heap_coexists_with_vm_map_any() {
+    // Regression test (#3428/#3447): calling `__vm_map_any` before the first `malloc` previously
+    // collided with `temen-llvm`'s synthesized `__temen_sbrk` (which fixed-offset `vm_map`'d from
+    // `1 << size_log2` and silently overwrote the `__vm_map_any` span). With `temen_dlmalloc.c`
+    // sharing `temen_alloc_core.h` over `__vm_map_any`/`__vm_unmap`, both get disjoint VA spans.
+    let src = r#"
+long __vm_map_any(long len, long align, int prot);
+long __vm_unmap(long off, long len);
+void *malloc(unsigned long n);
+void free(void *p);
+long write(int fd, const void *buf, long n);
+
+int main(void) {
+  long seg = __vm_map_any(262144, 262144, 3);
+  if (seg <= 0 || (seg & 262143) != 0) { char e='1'; write(1,&e,1); return 1; }
+  volatile unsigned long *gc = (volatile unsigned long *)seg;
+  for (int i = 0; i < 1024; i++) gc[i] = 0xCAFEBABE00000000UL | (unsigned long)i;
+
+  unsigned long *blk = (unsigned long *)malloc(65536);
+  if (!blk) { char e='2'; write(1,&e,1); return 2; }
+  unsigned long ba = (unsigned long)blk;
+  if (ba >= (unsigned long)seg && ba < (unsigned long)seg + 262144) {
+    char e='3'; write(1,&e,1); return 3;
+  }
+  for (int i = 0; i < 8192; i++) blk[i] = 0xDEADBEEF00000000UL | (unsigned long)i;
+
+  /* Verify `malloc` did not clobber the `__vm_map_any` segment, nor vice versa. */
+  for (int i = 0; i < 1024; i++) {
+    if (gc[i] != (0xCAFEBABE00000000UL | (unsigned long)i)) {
+      char e='4'; write(1,&e,1); return 4;
+    }
+  }
+  for (int i = 0; i < 8192; i++) {
+    if (blk[i] != (0xDEADBEEF00000000UL | (unsigned long)i)) {
+      char e='5'; write(1,&e,1); return 5;
+    }
+  }
+  free(blk);
+  if (__vm_unmap(seg, 262144) != 0) { char e='6'; write(1,&e,1); return 6; }
+  char ok = 'Y';
+  write(1, &ok, 1);
+  return 0;
+}
+"#;
+    let Some(bc) = compile_to_ll("link_heap_coexist", src) else {
+        return;
+    };
+    let m = temen_llvm::translate_ll_path(&bc)
+        .expect("translate bitcode")
+        .module;
+    let import_names: Vec<&str> = m.imports.iter().map(|i| i.name.as_str()).collect();
+    assert!(
+        import_names.contains(&"vm_map_any")
+            && import_names.contains(&"vm_unmap")
+            && import_names.contains(&"vm_page_size"),
+        "expected vm_map_any + vm_unmap + vm_page_size imports, got {import_names:?}"
+    );
+    assert!(
+        !import_names.contains(&"vm_map"),
+        "linked C heap should use vm_map_any, not fixed-offset vm_map: {import_names:?}"
+    );
+    temen_verify::verify_module(&m).expect("verify IR");
+    let run = temen_run::run_powerbox(&m, b"").expect("powerbox run");
+    assert_eq!(
+        run.stdout, b"Y",
+        "link_heap + vm_map_any coexistence marker (got {:?})",
+        run.stdout
+    );
+}
+
 /// #3448: Five-allocator coexistence stress test in a single domain:
 ///   1. `libtemen_alloc` (`malloc`/`free`/`malloc_trim`)
 ///   2. `libtemen_gc` (`temen_gc_alloc`/`temen_gc_mark_word`/`temen_gc_collect`)

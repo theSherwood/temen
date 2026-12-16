@@ -98,11 +98,12 @@
 //!   `P + sext_i32(*(i32*)(P+off))`. The table initializer (`trunc(sub(ptrtoint…))`) already folds via
 //!   the constexpr evaluator. Lands **jsmn** (a zero-alloc JSON parser) byte-identical to native.
 //! - **S — `malloc`/heap (the §1a sparse address space).** The C heap is **dlmalloc** (vendored in
-//!   `dlmalloc/`), merged into any program that uses the `malloc` family ([`link_heap`]). It grows the
-//!   heap into the window's reserved tail through the synthesized `__temen_sbrk`, which `vm_map`-commits
-//!   pages on demand via the `Memory` capability (a 4th powerbox handle). (Until #1603 this was a bump
-//!   allocator whose `free` was a no-op, so a guest's peak tracked its total allocation.) Lands
-//!   **heapgrow** (a guest growing past ~16× its initial window) byte-identical to native.
+//!   `dlmalloc/`, sharing `temen_alloc_core.h` with `libtemen_alloc` and `pg_heap`), merged into any
+//!   program that uses the `malloc` family ([`link_heap`]). It obtains and reclaims pages through
+//!   `__vm_map_any` / `__vm_unmap` / `__vm_page_size` on the `AddressSpace` capability so it coexists
+//!   with `libtemen_gc`, `temen_arena`/`temen_pool`/`temen_ring`, and `SharedRegion`s without VA
+//!   collisions. Lands **heapgrow** (a guest growing past ~16× its initial window) byte-identical to
+//!   native.
 //! - **T — multi-value struct returns.** A small by-value struct returned in registers (clang coerces
 //!   it to e.g. `{ i64, i64 }` / `{ i64, ptr }`) maps to an Temen **multi-result** function (§3a):
 //!   `insertvalue`/`extractvalue`/`ret` and multi-result `call`s track the aggregate field-wise in a
@@ -553,7 +554,8 @@ fn translate_impl(
     ba: Option<&blockaddr::BlockAddrs>,
     opts: TranslateOptions,
 ) -> Result<Translated, Error> {
-    let m = &*link_heap(m)?;
+    let (m, linked_heap) = link_heap(m)?;
+    let m = &*m;
     // The RO/writable page-isolation granularity is a per-target knob (native 16 KiB, wasm 64 KiB).
     // Fail closed on a nonsensical value: it must be a power of two and leave room for the §3e args
     // buffer below the globals base (`globals_base == stack_page` for a powerbox program).
@@ -603,11 +605,9 @@ fn translate_impl(
     // §13/§14 SharedRegion builtins (`__vm_region_*`): register their imports; `__vm_region_create`
     // mints from the `AddressSpace` handle, so the program needs it granted (slot 4).
     let uses_vm_region = register_vm_region_imports(m, &defined_names, &mut imports, &mut caps);
-    // The C heap is dlmalloc, merged in by `link_heap`; it grows through the synthesized `__temen_sbrk`.
-    let need_sbrk = calls_external(m, &defined_names, "__temen_sbrk") && has_main;
-    // The `Memory` handle (4th powerbox grant) is needed by the heap *and* the direct Memory
-    // builtins; the heap words are seeded only for the heap.
-    let need_memory_cap = (need_sbrk || uses_vm_memory) && has_main;
+    // The `AddressSpace` handle (4th powerbox grant) is needed by the linked C heap (which imports
+    // `vm_map_any`/`vm_unmap`/`vm_page_size`) and direct Memory builtins.
+    let need_memory_cap = uses_vm_memory && has_main;
     // `printf` is lowered inline (a guest-side format engine → `Stream.write`); it pulls in the
     // `__temen_utoa` helper and (via `cap_import_name`) the `write` import, so it also forces a powerbox.
     let need_printf = calls_external(m, &defined_names, "printf") && has_main;
@@ -710,27 +710,12 @@ fn translate_impl(
         .any(|g| name_str(&g.name).starts_with(serve::IFACE_PREFIX));
     let needs_powerbox_entry = !imports.is_empty()
         || names_iface
-        || need_sbrk
         || uses_blocking
         || has_global_ctors
         || need_getenv
         || need_snprintf
         || uses_fmt_float; // `__vm_fmt_*` writes the float scratch, reserved by the powerbox layout
     let synth = needs_powerbox_entry && has_main;
-    // The heap grows via `Memory.map`; register that import (`__temen_sbrk` emits a
-    // `CallImport "vm_map"`, resolved like any other §7 import at load).
-    if need_sbrk {
-        caps.entry("vm_map".to_string()).or_insert_with(|| {
-            let i = imports.len() as u32;
-            imports.push(temen_ir::Import {
-                name: "vm_map".to_string(),
-                // Interned into the type section at module build (`finalize_import_shapes`).
-                shape: temen_ir::ImportShape::Func(u32::MAX),
-                mode: temen_ir::ImportMode::Required,
-            });
-            i
-        });
-    }
     let base: u32 = synth as u32;
     let mut name2idx: HashMap<String, u32> = HashMap::new();
     for (i, f) in defined.iter().enumerate() {
@@ -934,7 +919,6 @@ fn translate_impl(
     });
     let helpers = Helpers {
         memcpy: take(need_memcpy),
-        sbrk: take(need_sbrk),
         utoa: take(need_printf || need_snprintf),
         // `%s` needs a runtime strlen (synthesized alongside `utoa` for any `printf`); a direct
         // `strlen` call also routes here — `need_strlen` covers both (see above).
@@ -1174,9 +1158,10 @@ fn translate_impl(
         let log2 = (64 - (top - 1).leading_zeros()) as u8;
         temen_ir::Memory { size_log2: log2 }
     });
-    // The guest heap begins at the window's mapped boundary (the first reserved page) and grows up
-    // into the reserved tail as the allocator `vm_map`-commits it (§1a sparse address space).
-    let heap_base = need_sbrk
+    // Seed `POWERBOX_HEAP_BRK`/`TOP` to the window's mapped boundary when the C heap is linked;
+    // `temen_dlmalloc.c` advances them as `__vm_map_any` grows the high-water mark so snapshot
+    // tooling (`qjs_snapshot`) and DAP heap views observe live heap extent.
+    let heap_base = linked_heap
         .then(|| memory.map(|mc| 1u64 << mc.size_log2))
         .flatten();
 
@@ -1211,14 +1196,10 @@ fn translate_impl(
         );
         funcs.insert(0, start);
     }
-    // Append the synthesized helpers in index order (memcpy, sbrk, utoa, …) — matching the
+    // Append the synthesized helpers in index order (memcpy, utoa, …) — matching the
     // indices assigned above.
     if need_memcpy {
         funcs.push(synth_memcpy());
-    }
-    if need_sbrk {
-        let map_sig = intern_sig(&sig_types, import_sig("vm_map")); // #922
-        funcs.push(synth_sbrk(caps["vm_map"], stack_page, scratch, map_sig));
     }
     if need_printf || need_snprintf {
         funcs.push(synth_utoa());
@@ -4439,8 +4420,6 @@ const _: () = assert!(HEAP_TOP == temen_ir::POWERBOX_HEAP_TOP);
 /// `Stream` capability writes (its ABI is a `(buf, len)` window slice, so a scalar char must transit
 /// memory). Reused per call — single-threaded, fully produced-then-consumed within one lowering.
 const STASH_SCRATCH: u64 = HEAP_TOP + 8; // 48
-/// The `prot` bits a guest passes to `Memory.map` for a read-write commit (`PROT_READ|PROT_WRITE`).
-const PROT_RW: i32 = 3;
 /// A scratch buffer (`[FMT_BUF, FMT_BUF_END)`, on the writable page 0) where `printf` formats one
 /// integer conversion: `__temen_utoa` writes the digits backward from `FMT_BUF_END`, and width padding
 /// pre-fills the low end. 64 bytes covers a 64-bit value in any base plus a generous field width.
@@ -5557,139 +5536,6 @@ fn synth_start_argv(
     }
 }
 
-/// Synthesize `__temen_sbrk(increment:i64) -> i64`: the `MORECORE` the on-ramp's C heap grows through
-/// (dlmalloc, merged by [`link_heap`]; #1603). State is two `i64`s in the low scratch, both seeded by
-/// `_start` to the window's mapped boundary: `HEAP_BRK` (the break) and `HEAP_TOP` (the committed
-/// boundary). A break past `HEAP_TOP` commits the pages up to it through the `Memory` capability (§3e/§4
-/// — the §1a "grow past the initial window" capability). When the window cannot grow, the result is
-/// dlmalloc's `MFAIL` (`-1`) and nothing moves, so `malloc` returns NULL. Memory is never given back: a
-/// negative increment, which dlmalloc makes only to undo its own growth, just lowers the break.
-///
-/// dlmalloc calls this only while it holds its global lock, which is also what keeps vCPUs sharing the
-/// heap apart (#1097), so the helper takes no lock of its own.
-///
-/// ```text
-///   entry(inc):           brk = [HEAP_BRK]; new = brk + inc; top = [HEAP_TOP]
-///                         new >u top → grow(brk, new, top) : commit(brk, new, top)
-///   grow(brk, new, top):  limit = page_up(new)
-///                         vm_map(top, limit - top, RW) <s 0 → fail : commit(brk, new, limit)
-///   commit(brk, new, top): [HEAP_TOP] = top; [HEAP_BRK] = new; return brk
-///   fail:                 return -1
-/// ```
-fn synth_sbrk(vm_map_import: u32, stack_page: u64, scratch: u64, map_sig: u32) -> Func {
-    use temen_ir::{LoadOp, StoreOp};
-    let i64bin = |op: BinOp, a: ValIdx, b: ValIdx| Inst::IntBin {
-        ty: IntTy::I64,
-        op,
-        a,
-        b,
-    };
-    let load_i64 = |addr: ValIdx| Inst::Load {
-        op: LoadOp::I64,
-        addr,
-        offset: 0,
-    };
-    let store_i64 = |addr: ValIdx, value: ValIdx| Inst::Store {
-        op: StoreOp::I64,
-        addr,
-        value,
-        offset: 0,
-    };
-    let brk_addr = (scratch + HEAP_BRK) as i64;
-    let top_addr = (scratch + HEAP_TOP) as i64;
-    let page = stack_page as i64; // commit in host-page units (16 KiB native, 64 KiB wasm)
-
-    // entry(inc=0)
-    let entry = Block {
-        parent: 0,
-        captures: vec![],
-        params: vec![ValType::I64],
-        insts: vec![
-            Inst::ConstI64(brk_addr), // v1
-            load_i64(1),              // v2 = brk
-            i64bin(BinOp::Add, 2, 0), // v3 = new
-            Inst::ConstI64(top_addr), // v4
-            load_i64(4),              // v5 = top
-            Inst::IntCmp {
-                ty: IntTy::I64,
-                op: CmpOp::GtU,
-                a: 3,
-                b: 5,
-            }, // v6 = new > top
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 1,
-            then_args: vec![2, 3, 5],
-            else_blk: 2,
-            else_args: vec![2, 3, 5],
-        },
-    };
-
-    // grow(brk=0, new=1, top=2): commit [top, page_up(new)).
-    let grow = Block {
-        parent: 0,
-        captures: vec![],
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
-            Inst::ConstI64(page - 1),    // v3
-            i64bin(BinOp::Add, 1, 3),    // v4 = new + (PAGE-1)
-            Inst::ConstI64(!(page - 1)), // v5
-            i64bin(BinOp::And, 4, 5),    // v6 = limit
-            i64bin(BinOp::Sub, 6, 2),    // v7 = limit - top
-            Inst::ConstI32(PROT_RW),     // v8
-            Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: vm_map_import,
-                op: 0,
-                sig: map_sig, // #922: `vm_map`'s sig, pre-interned by the caller
-                args: vec![2, 7, 8].into(),
-            })), // v9 = 0 or -errno
-            Inst::ConstI64(0),           // v10
-            Inst::IntCmp {
-                ty: IntTy::I64,
-                op: CmpOp::LtS,
-                a: 9,
-                b: 10,
-            }, // v11 = the window cannot grow
-        ],
-        term: Terminator::BrIf {
-            cond: 11,
-            then_blk: 3,
-            then_args: vec![],
-            else_blk: 2,
-            else_args: vec![0, 1, 6],
-        },
-    };
-
-    // commit(brk=0, new=1, top=2)
-    let commit = Block {
-        parent: 0,
-        captures: vec![],
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
-            Inst::ConstI64(top_addr), // v3
-            store_i64(3, 2),          // [HEAP_TOP] = top — no value
-            Inst::ConstI64(brk_addr), // v4
-            store_i64(4, 1),          // [HEAP_BRK] = new — no value
-        ],
-        term: Terminator::Return(vec![0]),
-    };
-
-    let fail = Block {
-        parent: 0,
-        captures: vec![],
-        params: vec![],
-        insts: vec![Inst::ConstI64(-1)], // v0 = MFAIL
-        term: Terminator::Return(vec![0]),
-    };
-
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![entry, grow, commit, fail],
-    }
-}
-
 /// Indices of the synthesized **runtime mem-loop helpers**. A variable-length (or oversized-constant)
 /// `llvm.memset`/`memcpy` calls one of these instead of an inline unroll — the first use of the
 /// synthesized-multi-block-helper machinery (a real CFG with a counted loop, like a tiny libc). The
@@ -5700,8 +5546,6 @@ struct Helpers {
     /// Still synthesized for snprintf/__vm_fmt; the `llvm.memcpy` *intrinsic* lowers to
     /// [`Inst::MemCopy`] (D62), not to this helper.
     memcpy: Option<u32>,
-    /// `__temen_sbrk(increment:i64) -> i64` — the `vm_map`-growing break the dlmalloc heap grows through.
-    sbrk: Option<u32>,
     /// `__temen_utoa(value:i64, base:i64, bufend:i64) -> i64` — unsigned→ASCII for `printf`.
     utoa: Option<u32>,
     /// `__temen_strlen(p:i64) -> i64` — the NUL-terminated byte length, for `printf` `%s`.
@@ -5890,8 +5734,9 @@ fn uses_i128_divrem(m: &LModule) -> bool {
     })
 }
 
-/// The on-ramp's C heap (#1603): dlmalloc 2.8.6, compiled to IR once by `dlmalloc/gen.sh` with every
-/// symbol it defines in the reserved `__temen_dl.` namespace. It grows through `__temen_sbrk`.
+/// The on-ramp's C heap (#1603, #3447): dlmalloc 2.8.6, compiled to IR once by `dlmalloc/gen.sh`
+/// from `temen_dlmalloc.c` (sharing `temen_alloc_core.h`) with every symbol it defines in the
+/// reserved `__temen_dl.` namespace. Pages come from `__vm_map_any` and return via `__vm_unmap`.
 const DLMALLOC_LL: &str = include_str!("../dlmalloc/dlmalloc.ll");
 
 /// The libc heap entry points the dlmalloc unit serves: each libc name → the unit's definition.
@@ -5909,8 +5754,8 @@ const HEAP_API: [(&str, &str); 7] = [
 /// declares any [`HEAP_API`] name without defining it, merge the dlmalloc unit in and alias each such
 /// name to the unit's definition, so its calls (and address-takes) resolve like calls to any defined
 /// function. A name the program defines itself stays its own. Only a program (one defining `main`)
-/// gets a heap: the heap's pages come from the powerbox `Memory` grant, which only `_start` holds.
-fn link_heap(m: Cow<'_, LModule>) -> Result<Cow<'_, LModule>, Error> {
+/// gets a heap: the heap's pages come from the powerbox `AddressSpace` grant (`vm_map_any`/`vm_unmap`).
+fn link_heap(m: Cow<'_, LModule>) -> Result<(Cow<'_, LModule>, bool), Error> {
     let defines = |name: &str| {
         m.functions.iter().any(|f| f.name == name)
             || m.global_aliases
@@ -5918,14 +5763,14 @@ fn link_heap(m: Cow<'_, LModule>) -> Result<Cow<'_, LModule>, Error> {
                 .any(|a| matches!(&a.name, Name::Name(n) if **n == name))
     };
     if !defines("main") {
-        return Ok(m);
+        return Ok((m, false));
     }
     let wanted: Vec<(&str, &str)> = HEAP_API
         .into_iter()
         .filter(|(name, _)| !defines(name) && m.func_declarations.iter().any(|d| d.name == *name))
         .collect();
     if wanted.is_empty() {
-        return Ok(m);
+        return Ok((m, false));
     }
     let unit = ll::parse::parse_module_with_debug(DLMALLOC_LL)
         .map_err(|e| Error::Parse(format!("dlmalloc unit: {e:?}")))?
@@ -5984,7 +5829,7 @@ fn link_heap(m: Cow<'_, LModule>) -> Result<Cow<'_, LModule>, Error> {
             local: true,
         });
     }
-    Ok(Cow::Owned(m))
+    Ok((Cow::Owned(m), true))
 }
 
 fn calls_external(m: &LModule, defined: &HashMap<String, u32>, want: &str) -> bool {
@@ -14367,20 +14212,6 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                 let r = ctx.push(Inst::ConstI32(0));
                 ctx.bind_dest(&c.dest, r);
             }
-            Ok(true)
-        }
-        // `__temen_sbrk(increment)`: the dlmalloc heap's `MORECORE` (`link_heap`) → the synthesized
-        // `vm_map`-growing break. `None` (no powerbox entry) → fail-closed.
-        "__temen_sbrk" => {
-            let Some(f) = ctx.helpers.sbrk else {
-                return Ok(false);
-            };
-            let inc = ctx.operand(&c.arguments[0].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![inc].into(),
-            });
-            ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
         // `memcmp(a,b,n)` / `bcmp(a,b,n)`: the synthesized `__temen_memcmp` (counted unsigned byte

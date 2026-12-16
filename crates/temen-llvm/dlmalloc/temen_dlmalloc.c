@@ -1,37 +1,33 @@
-/* The on-ramp's C heap: Doug Lea's dlmalloc 2.8.6 (`malloc.c`, vendored verbatim, MIT-0), configured
- * for a Temen guest window. `gen.sh` compiles this file to `dlmalloc.ll`, which the on-ramp merges into
- * any guest that calls the `malloc` family without defining it (LLVM.md slice S, #1603).
+/* The on-ramp's C heap: Doug Lea's dlmalloc 2.8.6 (`malloc.c`, vendored verbatim, MIT-0), unified
+ * with `libtemen_alloc` and `pg_heap` on `temen_alloc_core.h` (#3271, #3447, Invariant 15).
+ * `gen.sh` compiles this file to `dlmalloc.ll`, which `link_heap` merges into any whole-program
+ * guest that calls the `malloc` family without defining it.
  *
- * The heap grows through `__temen_sbrk`, which the on-ramp synthesizes: it commits pages above the
- * window's mapped boundary through the `Memory` capability and returns the old break, or `MFAIL`
- * (`(void *)-1`) when the window cannot grow. dlmalloc calls it only while holding its global lock,
- * so it needs no lock of its own. */
+ * Pages come from the kernel VA broker (`__vm_map_any`) and return via `__vm_unmap`, so `malloc`
+ * coexists automatically with `libtemen_gc`, `temen_arena`/`temen_pool`/`temen_ring`, and
+ * `SharedRegion`s without colliding at `1 << size_log2`. */
 #include <stddef.h>
+#include <stdint.h>
 
-void *__temen_sbrk(ptrdiff_t increment);
+/* Keep `POWERBOX_HEAP_BRK`/`TOP` (`POWERBOX_NULL_GUARD + 32`/`40`) tracking the mapped heap
+ * high-water mark so warm-snapshot tooling (`qjs_snapshot`) and the DAP heap view work as before. */
+#define TEMEN_HEAP_BRK ((volatile long *)(16384 + 32))
+#define TEMEN_HEAP_TOP ((volatile long *)(16384 + 40))
 
-/* `dlmalloc`, `dlfree`, … — never the libc names, so clang cannot fold this code's own calls into
- * builtins; the on-ramp aliases the libc names a guest uses onto these. */
-#define USE_DL_PREFIX 1
-/* One contiguous heap grown by `__temen_sbrk`; there is no `mmap` to fall back on, and the window is
- * never given back. */
-#define HAVE_MMAP 0
-#define HAVE_MREMAP 0
-#define MORECORE __temen_sbrk
-#define MORECORE_CONTIGUOUS 1
-#define MORECORE_CANNOT_TRIM 1
-#define DEFAULT_GRANULARITY ((size_t)64U * (size_t)1024U)
-#define malloc_getpagesize ((size_t)4096U)
-/* vCPUs share one heap (#1097): a spin lock on atomics, with no `sched_yield` to call. */
-#define USE_LOCKS 1
-#define USE_SPIN_LOCKS 1
-#define LACKS_SCHED_H 1
-/* Deterministic: no `time()` seed for the chunk magic, and no stdio. */
-#define LACKS_TIME_H 1
-#define NO_MALLOC_STATS 1
-#define NO_MALLINFO 1
-/* A failed allocation returns NULL and leaves `errno` alone: the on-ramp has no `errno` to set (its
- * `__errno_location` traps), so the default `errno = ENOMEM` turned running out of memory into a trap. */
-#define MALLOC_FAILURE_ACTION
+static size_t temen_heap_high = 0;
 
-#include "malloc.c"
+static void temen_on_mmap_locked(size_t addr, size_t size) {
+  size_t end = addr + size;
+  if (end > temen_heap_high) {
+    temen_heap_high = end;
+    *TEMEN_HEAP_BRK = (long)temen_heap_high;
+    *TEMEN_HEAP_TOP = (long)temen_heap_high;
+  }
+}
+
+#define TEMEN_ALLOC_NO_EXPLICIT 1
+#define TEMEN_ALLOC_ON_MMAP(addr, size) temen_on_mmap_locked((addr), (size))
+/* Export `dlmalloc`, `dlfree`, … non-statically so `gen.sh`'s `internalize` pass keeps only the
+ * `HEAP_API` entry points and prefixes every symbol into `__temen_dl.*`. */
+#define DLMALLOC_EXPORT
+#include "temen_alloc_core.h"

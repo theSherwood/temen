@@ -6,10 +6,15 @@ target triple = "x86_64-pc-linux-gnu"
 %__temen_dl.malloc_params = type { i64, i64, i64, i64, i64, i32 }
 %__temen_dl.malloc_state = type { i32, i32, i64, i64, ptr, ptr, ptr, i64, i64, i64, [66 x ptr], [32 x ptr], i64, i64, i64, i32, i32, %__temen_dl.malloc_segment, ptr, i64 }
 %__temen_dl.malloc_segment = type { ptr, i64, ptr, i32 }
+%__temen_dl.malloc_chunk = type { i64, i64, ptr, ptr }
+%__temen_dl.malloc_tree_chunk = type { i64, i64, ptr, ptr, [2 x ptr], ptr, i32 }
 
 @__temen_dl.mparams = internal global %__temen_dl.malloc_params zeroinitializer, align 8
 @__temen_dl._gm_ = internal global %__temen_dl.malloc_state zeroinitializer, align 8
 @__temen_dl.malloc_global_mutex = internal global i32 0, align 4
+@__temen_dl.temen_page_sz = internal unnamed_addr global i64 0, align 8
+@__temen_dl.temen_va_lock_word = internal global i32 0, align 4
+@__temen_dl.temen_heap_high = internal unnamed_addr global i64 0, align 8
 
 ; Function Attrs: nounwind uwtable
 define dso_local ptr @__temen_dl.dlmalloc(i64 noundef %0) local_unnamed_addr #0 {
@@ -17,7 +22,7 @@ define dso_local ptr @__temen_dl.dlmalloc(i64 noundef %0) local_unnamed_addr #0 
   %3 = alloca i64, align 8
   %4 = load i64, ptr @__temen_dl.mparams, align 8
   %5 = icmp eq i64 %4, 0
-  br i1 %5, label %6, label %24
+  br i1 %5, label %6, label %39
 
 6:                                                ; preds = %1
   %7 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
@@ -40,2014 +45,1897 @@ define dso_local ptr @__temen_dl.dlmalloc(i64 noundef %0) local_unnamed_addr #0 
 16:                                               ; preds = %12, %6
   %17 = load i64, ptr @__temen_dl.mparams, align 8
   %18 = icmp eq i64 %17, 0
-  br i1 %18, label %19, label %23
+  br i1 %18, label %19, label %38
 
 19:                                               ; preds = %16
-  call void @llvm.lifetime.start.p0(ptr nonnull %3) #9
-  store i64 65536, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
-  store i64 4096, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 8), align 8
-  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 24), i8 -1, i64 16, i1 false)
-  store i32 2, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 40), align 8
-  store i32 2, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  store i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
-  %20 = ptrtoint ptr %3 to i64
-  %21 = and i64 %20, -16
-  %22 = xor i64 %21, 1431655768
-  store volatile i64 %22, ptr @__temen_dl.mparams, align 8
-  call void @llvm.lifetime.end.p0(ptr nonnull %3) #9
-  br label %23
+  call void @llvm.lifetime.start.p0(i64 8, ptr nonnull %3) #8
+  %20 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %21 = icmp eq i64 %20, 0
+  br i1 %21, label %22, label %29
 
-23:                                               ; preds = %19, %16
+22:                                               ; preds = %19
+  %23 = tail call i64 @__vm_page_size() #8
+  %24 = icmp sgt i64 %23, 4095
+  %25 = tail call i64 @llvm.ctpop.i64(i64 %23), !range !7
+  %26 = icmp ult i64 %25, 2
+  %27 = select i1 %24, i1 %26, i1 false
+  %28 = select i1 %27, i64 %23, i64 4096
+  store i64 %28, ptr @__temen_dl.temen_page_sz, align 8
+  br label %29
+
+29:                                               ; preds = %22, %19
+  %30 = phi i64 [ %28, %22 ], [ %20, %19 ]
+  %31 = tail call i64 @llvm.ctpop.i64(i64 %30), !range !7
+  %32 = icmp ult i64 %31, 2
+  br i1 %32, label %34, label %33
+
+33:                                               ; preds = %29
+  tail call void @llvm.trap()
+  unreachable
+
+34:                                               ; preds = %29
+  store i64 65536, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
+  store i64 %30, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 1), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 3), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 5), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  store i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
+  %35 = ptrtoint ptr %3 to i64
+  %36 = and i64 %35, -16
+  %37 = xor i64 %36, 1431655768
+  store volatile i64 %37, ptr @__temen_dl.mparams, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull %3) #8
+  br label %38
+
+38:                                               ; preds = %34, %16
   store atomic i32 0, ptr @__temen_dl.malloc_global_mutex release, align 4
-  br label %24
+  br label %39
 
-24:                                               ; preds = %23, %1
-  %25 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  %26 = and i32 %25, 2
-  %27 = icmp eq i32 %26, 0
-  br i1 %27, label %38, label %28
+39:                                               ; preds = %38, %1
+  %40 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  %41 = and i32 %40, 2
+  %42 = icmp eq i32 %41, 0
+  br i1 %42, label %53, label %43
 
-28:                                               ; preds = %24
-  %29 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
-  %30 = icmp eq i32 %29, 0
-  br i1 %30, label %38, label %31
+43:                                               ; preds = %39
+  %44 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
+  %45 = icmp eq i32 %44, 0
+  br i1 %45, label %53, label %46
 
-31:                                               ; preds = %37, %28
-  %32 = load volatile i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
-  %33 = icmp eq i32 %32, 0
-  br i1 %33, label %34, label %37
+46:                                               ; preds = %52, %43
+  %47 = load volatile i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
+  %48 = icmp eq i32 %47, 0
+  br i1 %48, label %49, label %52
 
-34:                                               ; preds = %31
-  %35 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
-  %36 = icmp eq i32 %35, 0
-  br i1 %36, label %38, label %37
+49:                                               ; preds = %46
+  %50 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
+  %51 = icmp eq i32 %50, 0
+  br i1 %51, label %53, label %52
 
-37:                                               ; preds = %34, %31
-  br label %31, !llvm.loop !5
+52:                                               ; preds = %49, %46
+  br label %46, !llvm.loop !5
 
-38:                                               ; preds = %34, %28, %24
-  %39 = icmp ult i64 %0, 233
-  br i1 %39, label %40, label %353
+53:                                               ; preds = %49, %43, %39
+  %54 = icmp ult i64 %0, 233
+  br i1 %54, label %55, label %366
 
-40:                                               ; preds = %38
-  %41 = icmp samesign ult i64 %0, 23
-  %42 = add nuw nsw i64 %0, 23
-  %43 = and i64 %42, 496
-  %44 = select i1 %41, i64 32, i64 %43
-  %45 = lshr exact i64 %44, 3
-  %46 = trunc nuw nsw i64 %45 to i32
-  %47 = load i32, ptr @__temen_dl._gm_, align 8
-  %48 = lshr i32 %47, %46
-  %49 = and i32 %48, 3
-  %50 = icmp eq i32 %49, 0
-  br i1 %50, label %85, label %51
+55:                                               ; preds = %53
+  %56 = icmp ult i64 %0, 23
+  %57 = add nuw nsw i64 %0, 23
+  %58 = and i64 %57, 496
+  %59 = select i1 %56, i64 32, i64 %58
+  %60 = lshr exact i64 %59, 3
+  %61 = trunc i64 %60 to i32
+  %62 = load i32, ptr @__temen_dl._gm_, align 8
+  %63 = lshr i32 %62, %61
+  %64 = and i32 %63, 3
+  %65 = icmp eq i32 %64, 0
+  br i1 %65, label %100, label %66
 
-51:                                               ; preds = %40
-  %52 = and i32 %48, 1
-  %53 = or disjoint i32 %52, %46
-  %54 = xor i32 %53, 1
-  %55 = shl nuw nsw i32 %54, 1
-  %56 = zext nneg i32 %55 to i64
-  %57 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %56
-  %58 = getelementptr inbounds nuw i8, ptr %57, i64 16
-  %59 = load ptr, ptr %58, align 8
-  %60 = getelementptr inbounds nuw i8, ptr %59, i64 16
-  %61 = load ptr, ptr %60, align 8
-  %62 = icmp eq ptr %57, %61
-  br i1 %62, label %63, label %67
+66:                                               ; preds = %55
+  %67 = and i32 %63, 1
+  %68 = or disjoint i32 %67, %61
+  %69 = xor i32 %68, 1
+  %70 = shl nuw nsw i32 %69, 1
+  %71 = zext nneg i32 %70 to i64
+  %72 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %71
+  %73 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %72, i64 0, i32 2
+  %74 = load ptr, ptr %73, align 8
+  %75 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %74, i64 0, i32 2
+  %76 = load ptr, ptr %75, align 8
+  %77 = icmp eq ptr %72, %76
+  br i1 %77, label %78, label %82
 
-63:                                               ; preds = %51
-  %64 = shl nuw i32 1, %54
-  %65 = xor i32 %64, -1
-  %66 = and i32 %47, %65
-  store i32 %66, ptr @__temen_dl._gm_, align 8
-  br label %76
+78:                                               ; preds = %66
+  %79 = shl nuw i32 1, %69
+  %80 = xor i32 %79, -1
+  %81 = and i32 %62, %80
+  store i32 %81, ptr @__temen_dl._gm_, align 8
+  br label %91
 
-67:                                               ; preds = %51
-  %68 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %69 = icmp ult ptr %61, %68
-  br i1 %69, label %75, label %70, !prof !7
+82:                                               ; preds = %66
+  %83 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %84 = icmp ult ptr %76, %83
+  br i1 %84, label %90, label %85, !prof !8
 
-70:                                               ; preds = %67
-  %71 = getelementptr inbounds nuw i8, ptr %61, i64 24
-  %72 = load ptr, ptr %71, align 8
-  %73 = icmp eq ptr %72, %59
-  br i1 %73, label %74, label %75, !prof !8
+85:                                               ; preds = %82
+  %86 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %76, i64 0, i32 3
+  %87 = load ptr, ptr %86, align 8
+  %88 = icmp eq ptr %87, %74
+  br i1 %88, label %89, label %90, !prof !9
 
-74:                                               ; preds = %70
-  store ptr %57, ptr %71, align 8
-  store ptr %61, ptr %58, align 8
-  br label %76
+89:                                               ; preds = %85
+  store ptr %72, ptr %86, align 8
+  store ptr %76, ptr %73, align 8
+  br label %91
 
-75:                                               ; preds = %70, %67
-  call void @abort() #10
+90:                                               ; preds = %85, %82
+  call void @llvm.trap()
   unreachable
 
-76:                                               ; preds = %74, %63
-  %77 = shl nuw nsw i32 %54, 3
-  %78 = zext nneg i32 %77 to i64
-  %79 = or disjoint i64 %78, 3
-  %80 = getelementptr inbounds nuw i8, ptr %59, i64 8
-  store i64 %79, ptr %80, align 8
-  %81 = getelementptr inbounds nuw i8, ptr %59, i64 %78
-  %82 = getelementptr inbounds nuw i8, ptr %81, i64 8
-  %83 = load i64, ptr %82, align 8
-  %84 = or i64 %83, 1
-  store i64 %84, ptr %82, align 8
-  br label %1176
+91:                                               ; preds = %89, %78
+  %92 = shl nuw nsw i32 %69, 3
+  %93 = zext nneg i32 %92 to i64
+  %94 = or disjoint i64 %93, 3
+  %95 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %74, i64 0, i32 1
+  store i64 %94, ptr %95, align 8
+  %96 = getelementptr inbounds i8, ptr %74, i64 %93
+  %97 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %96, i64 0, i32 1
+  %98 = load i64, ptr %97, align 8
+  %99 = or i64 %98, 1
+  store i64 %99, ptr %97, align 8
+  br label %1143
 
-85:                                               ; preds = %40
-  %86 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %87 = icmp ugt i64 %44, %86
-  br i1 %87, label %88, label %702
+100:                                              ; preds = %55
+  %101 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %102 = icmp ugt i64 %59, %101
+  br i1 %102, label %103, label %713
 
-88:                                               ; preds = %85
-  %89 = icmp eq i32 %48, 0
-  br i1 %89, label %164, label %90
+103:                                              ; preds = %100
+  %104 = icmp eq i32 %63, 0
+  br i1 %104, label %179, label %105
 
-90:                                               ; preds = %88
-  %91 = shl i32 %48, %46
-  %92 = shl nuw i32 2, %46
-  %93 = sub i32 0, %92
-  %94 = or i32 %92, %93
-  %95 = and i32 %91, %94
-  %96 = call range(i32 2, 33) i32 @llvm.cttz.i32(i32 %95, i1 true)
-  %97 = shl nuw nsw i32 %96, 1
-  %98 = zext nneg i32 %97 to i64
-  %99 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %98
-  %100 = getelementptr inbounds nuw i8, ptr %99, i64 16
-  %101 = load ptr, ptr %100, align 8
-  %102 = getelementptr inbounds nuw i8, ptr %101, i64 16
-  %103 = load ptr, ptr %102, align 8
-  %104 = icmp eq ptr %99, %103
-  br i1 %104, label %105, label %109
+105:                                              ; preds = %103
+  %106 = shl i32 %63, %61
+  %107 = shl nuw i32 2, %61
+  %108 = sub i32 0, %107
+  %109 = or i32 %107, %108
+  %110 = and i32 %106, %109
+  %111 = call i32 @llvm.cttz.i32(i32 %110, i1 true), !range !10
+  %112 = shl nuw nsw i32 %111, 1
+  %113 = zext nneg i32 %112 to i64
+  %114 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %113
+  %115 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %114, i64 0, i32 2
+  %116 = load ptr, ptr %115, align 8
+  %117 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %116, i64 0, i32 2
+  %118 = load ptr, ptr %117, align 8
+  %119 = icmp eq ptr %114, %118
+  br i1 %119, label %120, label %124
 
-105:                                              ; preds = %90
-  %106 = shl nuw i32 1, %96
-  %107 = xor i32 %106, -1
-  %108 = and i32 %47, %107
-  store i32 %108, ptr @__temen_dl._gm_, align 8
-  br label %118
+120:                                              ; preds = %105
+  %121 = shl nuw i32 1, %111
+  %122 = xor i32 %121, -1
+  %123 = and i32 %62, %122
+  store i32 %123, ptr @__temen_dl._gm_, align 8
+  br label %133
 
-109:                                              ; preds = %90
-  %110 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %111 = icmp ult ptr %103, %110
-  br i1 %111, label %117, label %112, !prof !7
+124:                                              ; preds = %105
+  %125 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %126 = icmp ult ptr %118, %125
+  br i1 %126, label %132, label %127, !prof !8
 
-112:                                              ; preds = %109
-  %113 = getelementptr inbounds nuw i8, ptr %103, i64 24
-  %114 = load ptr, ptr %113, align 8
-  %115 = icmp eq ptr %114, %101
-  br i1 %115, label %116, label %117, !prof !8
+127:                                              ; preds = %124
+  %128 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %118, i64 0, i32 3
+  %129 = load ptr, ptr %128, align 8
+  %130 = icmp eq ptr %129, %116
+  br i1 %130, label %131, label %132, !prof !9
 
-116:                                              ; preds = %112
-  store ptr %99, ptr %113, align 8
-  store ptr %103, ptr %100, align 8
-  br label %118
+131:                                              ; preds = %127
+  store ptr %114, ptr %128, align 8
+  store ptr %118, ptr %115, align 8
+  br label %133
 
-117:                                              ; preds = %112, %109
-  call void @abort() #10
+132:                                              ; preds = %127, %124
+  call void @llvm.trap()
   unreachable
 
-118:                                              ; preds = %116, %105
-  %119 = shl nuw nsw i32 %96, 3
-  %120 = zext nneg i32 %119 to i64
-  %121 = sub nsw i64 %120, %44
-  %122 = icmp ult i64 %121, 32
-  %123 = getelementptr inbounds nuw i8, ptr %101, i64 8
-  br i1 %122, label %124, label %130
+133:                                              ; preds = %131, %120
+  %134 = shl nuw nsw i32 %111, 3
+  %135 = zext nneg i32 %134 to i64
+  %136 = sub nsw i64 %135, %59
+  %137 = icmp ult i64 %136, 32
+  %138 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %116, i64 0, i32 1
+  br i1 %137, label %139, label %145
 
-124:                                              ; preds = %118
-  %125 = or disjoint i64 %120, 3
-  store i64 %125, ptr %123, align 8
-  %126 = getelementptr inbounds nuw i8, ptr %101, i64 %120
-  %127 = getelementptr inbounds nuw i8, ptr %126, i64 8
-  %128 = load i64, ptr %127, align 8
-  %129 = or i64 %128, 1
-  store i64 %129, ptr %127, align 8
-  br label %1176
+139:                                              ; preds = %133
+  %140 = or disjoint i64 %135, 3
+  store i64 %140, ptr %138, align 8
+  %141 = getelementptr inbounds i8, ptr %116, i64 %135
+  %142 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %141, i64 0, i32 1
+  %143 = load i64, ptr %142, align 8
+  %144 = or i64 %143, 1
+  store i64 %144, ptr %142, align 8
+  br label %1143
 
-130:                                              ; preds = %118
-  %131 = or disjoint i64 %44, 3
-  store i64 %131, ptr %123, align 8
-  %132 = getelementptr inbounds nuw i8, ptr %101, i64 %44
-  %133 = or disjoint i64 %121, 1
-  %134 = getelementptr inbounds nuw i8, ptr %132, i64 8
-  store i64 %133, ptr %134, align 8
-  %135 = getelementptr inbounds nuw i8, ptr %101, i64 %120
-  store i64 %121, ptr %135, align 8
-  %136 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %137 = icmp eq i64 %136, 0
-  br i1 %137, label %163, label %138
+145:                                              ; preds = %133
+  %146 = or disjoint i64 %59, 3
+  store i64 %146, ptr %138, align 8
+  %147 = getelementptr inbounds i8, ptr %116, i64 %59
+  %148 = or disjoint i64 %136, 1
+  %149 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %147, i64 0, i32 1
+  store i64 %148, ptr %149, align 8
+  %150 = getelementptr inbounds i8, ptr %116, i64 %135
+  store i64 %136, ptr %150, align 8
+  %151 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %152 = icmp eq i64 %151, 0
+  br i1 %152, label %178, label %153
 
-138:                                              ; preds = %130
-  %139 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %140 = lshr i64 %136, 3
-  %141 = trunc i64 %140 to i32
-  %142 = shl nuw nsw i64 %140, 1
-  %143 = and i64 %142, 4294967294
-  %144 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %143
-  %145 = load i32, ptr @__temen_dl._gm_, align 8
-  %146 = shl nuw i32 1, %141
-  %147 = and i32 %145, %146
-  %148 = icmp eq i32 %147, 0
-  br i1 %148, label %149, label %151
+153:                                              ; preds = %145
+  %154 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %155 = lshr i64 %151, 3
+  %156 = trunc i64 %155 to i32
+  %157 = shl nuw nsw i64 %155, 1
+  %158 = and i64 %157, 4294967294
+  %159 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %158
+  %160 = load i32, ptr @__temen_dl._gm_, align 8
+  %161 = shl nuw i32 1, %156
+  %162 = and i32 %160, %161
+  %163 = icmp eq i32 %162, 0
+  br i1 %163, label %164, label %166
 
-149:                                              ; preds = %138
-  %150 = or i32 %145, %146
-  store i32 %150, ptr @__temen_dl._gm_, align 8
-  br label %157
+164:                                              ; preds = %153
+  %165 = or i32 %160, %161
+  store i32 %165, ptr @__temen_dl._gm_, align 8
+  br label %172
 
-151:                                              ; preds = %138
-  %152 = getelementptr inbounds nuw i8, ptr %144, i64 16
-  %153 = load ptr, ptr %152, align 8
-  %154 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %155 = icmp ult ptr %153, %154
-  br i1 %155, label %156, label %157, !prof !7
+166:                                              ; preds = %153
+  %167 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %159, i64 0, i32 2
+  %168 = load ptr, ptr %167, align 8
+  %169 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %170 = icmp ult ptr %168, %169
+  br i1 %170, label %171, label %172, !prof !8
 
-156:                                              ; preds = %151
-  call void @abort() #10
+171:                                              ; preds = %166
+  call void @llvm.trap()
   unreachable
 
-157:                                              ; preds = %151, %149
-  %158 = phi ptr [ %144, %149 ], [ %153, %151 ]
-  %159 = getelementptr inbounds nuw i8, ptr %144, i64 16
-  store ptr %139, ptr %159, align 8
-  %160 = getelementptr inbounds nuw i8, ptr %158, i64 24
-  store ptr %139, ptr %160, align 8
-  %161 = getelementptr inbounds nuw i8, ptr %139, i64 16
-  store ptr %158, ptr %161, align 8
-  %162 = getelementptr inbounds nuw i8, ptr %139, i64 24
-  store ptr %144, ptr %162, align 8
-  br label %163
+172:                                              ; preds = %166, %164
+  %173 = phi ptr [ %159, %164 ], [ %168, %166 ]
+  %174 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %159, i64 0, i32 2
+  store ptr %154, ptr %174, align 8
+  %175 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %173, i64 0, i32 3
+  store ptr %154, ptr %175, align 8
+  %176 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %154, i64 0, i32 2
+  store ptr %173, ptr %176, align 8
+  %177 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %154, i64 0, i32 3
+  store ptr %159, ptr %177, align 8
+  br label %178
 
-163:                                              ; preds = %157, %130
-  store i64 %121, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %132, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  br label %1176
+178:                                              ; preds = %172, %145
+  store i64 %136, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %147, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  br label %1143
 
-164:                                              ; preds = %88
-  %165 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %166 = icmp eq i32 %165, 0
-  br i1 %166, label %702, label %167
+179:                                              ; preds = %103
+  %180 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %181 = icmp eq i32 %180, 0
+  br i1 %181, label %713, label %182
 
-167:                                              ; preds = %164
-  %168 = call range(i32 0, 33) i32 @llvm.cttz.i32(i32 %165, i1 true)
-  %169 = zext nneg i32 %168 to i64
-  %170 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %169
-  %171 = load ptr, ptr %170, align 8
-  %172 = getelementptr inbounds nuw i8, ptr %171, i64 8
-  %173 = load i64, ptr %172, align 8
-  %174 = and i64 %173, -8
-  %175 = sub i64 %174, %44
-  br label %176
+182:                                              ; preds = %179
+  %183 = call i32 @llvm.cttz.i32(i32 %180, i1 true), !range !11
+  %184 = zext nneg i32 %183 to i64
+  %185 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %184
+  %186 = load ptr, ptr %185, align 8
+  %187 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %186, i64 0, i32 1
+  %188 = load i64, ptr %187, align 8
+  %189 = and i64 %188, -8
+  %190 = sub i64 %189, %59
+  br label %191
 
-176:                                              ; preds = %187, %167
-  %177 = phi i64 [ %175, %167 ], [ %194, %187 ]
-  %178 = phi ptr [ %171, %167 ], [ %195, %187 ]
-  %179 = phi ptr [ %171, %167 ], [ %188, %187 ]
-  %180 = getelementptr inbounds nuw i8, ptr %179, i64 32
-  %181 = load ptr, ptr %180, align 8
-  %182 = icmp eq ptr %181, null
-  br i1 %182, label %183, label %187
+191:                                              ; preds = %202, %182
+  %192 = phi i64 [ %190, %182 ], [ %209, %202 ]
+  %193 = phi ptr [ %186, %182 ], [ %210, %202 ]
+  %194 = phi ptr [ %186, %182 ], [ %203, %202 ]
+  %195 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %194, i64 0, i32 4
+  %196 = load ptr, ptr %195, align 8
+  %197 = icmp eq ptr %196, null
+  br i1 %197, label %198, label %202
 
-183:                                              ; preds = %176
-  %184 = getelementptr inbounds nuw i8, ptr %179, i64 40
-  %185 = load ptr, ptr %184, align 8
-  %186 = icmp eq ptr %185, null
-  br i1 %186, label %196, label %187
+198:                                              ; preds = %191
+  %199 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %194, i64 0, i32 4, i64 1
+  %200 = load ptr, ptr %199, align 8
+  %201 = icmp eq ptr %200, null
+  br i1 %201, label %211, label %202
 
-187:                                              ; preds = %183, %176
-  %188 = phi ptr [ %185, %183 ], [ %181, %176 ]
-  %189 = getelementptr inbounds nuw i8, ptr %188, i64 8
-  %190 = load i64, ptr %189, align 8
-  %191 = and i64 %190, -8
-  %192 = sub i64 %191, %44
-  %193 = icmp ult i64 %192, %177
-  %194 = call i64 @llvm.umin.i64(i64 %192, i64 %177)
-  %195 = select i1 %193, ptr %188, ptr %178
-  br label %176, !llvm.loop !9
+202:                                              ; preds = %198, %191
+  %203 = phi ptr [ %200, %198 ], [ %196, %191 ]
+  %204 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %203, i64 0, i32 1
+  %205 = load i64, ptr %204, align 8
+  %206 = and i64 %205, -8
+  %207 = sub i64 %206, %59
+  %208 = icmp ult i64 %207, %192
+  %209 = call i64 @llvm.umin.i64(i64 %207, i64 %192)
+  %210 = select i1 %208, ptr %203, ptr %193
+  br label %191, !llvm.loop !12
 
-196:                                              ; preds = %183
-  %197 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %198 = icmp ult ptr %178, %197
-  br i1 %198, label %350, label %199, !prof !7
+211:                                              ; preds = %198
+  %212 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %213 = icmp ult ptr %193, %212
+  br i1 %213, label %363, label %214, !prof !8
 
-199:                                              ; preds = %196
-  %200 = getelementptr inbounds nuw i8, ptr %178, i64 %44
-  %201 = getelementptr inbounds nuw i8, ptr %178, i64 48
-  %202 = load ptr, ptr %201, align 8
-  %203 = getelementptr inbounds nuw i8, ptr %178, i64 24
-  %204 = load ptr, ptr %203, align 8
-  %205 = icmp eq ptr %204, %178
-  br i1 %205, label %220, label %206
+214:                                              ; preds = %211
+  %215 = getelementptr inbounds i8, ptr %193, i64 %59
+  %216 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 5
+  %217 = load ptr, ptr %216, align 8
+  %218 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 3
+  %219 = load ptr, ptr %218, align 8
+  %220 = icmp eq ptr %219, %193
+  br i1 %220, label %235, label %221
 
-206:                                              ; preds = %199
-  %207 = getelementptr inbounds nuw i8, ptr %178, i64 16
-  %208 = load ptr, ptr %207, align 8
-  %209 = icmp ult ptr %208, %197
-  br i1 %209, label %219, label %210, !prof !7
+221:                                              ; preds = %214
+  %222 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 2
+  %223 = load ptr, ptr %222, align 8
+  %224 = icmp ult ptr %223, %212
+  br i1 %224, label %234, label %225, !prof !8
 
-210:                                              ; preds = %206
-  %211 = getelementptr inbounds nuw i8, ptr %208, i64 24
-  %212 = load ptr, ptr %211, align 8
-  %213 = icmp eq ptr %212, %178
-  br i1 %213, label %214, label %219, !prof !8
+225:                                              ; preds = %221
+  %226 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %223, i64 0, i32 3
+  %227 = load ptr, ptr %226, align 8
+  %228 = icmp eq ptr %227, %193
+  br i1 %228, label %229, label %234, !prof !9
 
-214:                                              ; preds = %210
-  %215 = getelementptr inbounds nuw i8, ptr %204, i64 16
-  %216 = load ptr, ptr %215, align 8
-  %217 = icmp eq ptr %216, %178
-  br i1 %217, label %218, label %219, !prof !8
+229:                                              ; preds = %225
+  %230 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %219, i64 0, i32 2
+  %231 = load ptr, ptr %230, align 8
+  %232 = icmp eq ptr %231, %193
+  br i1 %232, label %233, label %234, !prof !9
 
-218:                                              ; preds = %214
-  store ptr %204, ptr %211, align 8
-  store ptr %208, ptr %215, align 8
-  br label %248
+233:                                              ; preds = %229
+  store ptr %219, ptr %226, align 8
+  store ptr %223, ptr %230, align 8
+  br label %263
 
-219:                                              ; preds = %214, %210, %206
-  call void @abort() #10
+234:                                              ; preds = %229, %225, %221
+  call void @llvm.trap()
   unreachable
 
-220:                                              ; preds = %199
-  %221 = getelementptr inbounds nuw i8, ptr %178, i64 40
-  %222 = load ptr, ptr %221, align 8
-  %223 = icmp eq ptr %222, null
-  br i1 %223, label %224, label %228
+235:                                              ; preds = %214
+  %236 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 4, i64 1
+  %237 = load ptr, ptr %236, align 8
+  %238 = icmp eq ptr %237, null
+  br i1 %238, label %239, label %243
 
-224:                                              ; preds = %220
-  %225 = getelementptr inbounds nuw i8, ptr %178, i64 32
-  %226 = load ptr, ptr %225, align 8
-  %227 = icmp eq ptr %226, null
-  br i1 %227, label %248, label %228
+239:                                              ; preds = %235
+  %240 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 4
+  %241 = load ptr, ptr %240, align 8
+  %242 = icmp eq ptr %241, null
+  br i1 %242, label %263, label %243
 
-228:                                              ; preds = %224, %220
-  %229 = phi ptr [ %221, %220 ], [ %225, %224 ]
-  %230 = phi ptr [ %222, %220 ], [ %226, %224 ]
-  br label %231
+243:                                              ; preds = %239, %235
+  %244 = phi ptr [ %240, %239 ], [ %236, %235 ]
+  %245 = phi ptr [ %241, %239 ], [ %237, %235 ]
+  br label %246
 
-231:                                              ; preds = %241, %228
-  %232 = phi ptr [ %229, %228 ], [ %242, %241 ]
-  %233 = phi ptr [ %230, %228 ], [ %243, %241 ]
-  %234 = getelementptr inbounds nuw i8, ptr %233, i64 40
-  %235 = load ptr, ptr %234, align 8
-  %236 = icmp eq ptr %235, null
-  br i1 %236, label %237, label %241
+246:                                              ; preds = %256, %243
+  %247 = phi ptr [ %244, %243 ], [ %257, %256 ]
+  %248 = phi ptr [ %245, %243 ], [ %258, %256 ]
+  %249 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %248, i64 0, i32 4, i64 1
+  %250 = load ptr, ptr %249, align 8
+  %251 = icmp eq ptr %250, null
+  br i1 %251, label %252, label %256
 
-237:                                              ; preds = %231
-  %238 = getelementptr inbounds nuw i8, ptr %233, i64 32
-  %239 = load ptr, ptr %238, align 8
-  %240 = icmp eq ptr %239, null
-  br i1 %240, label %244, label %241
+252:                                              ; preds = %246
+  %253 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %248, i64 0, i32 4
+  %254 = load ptr, ptr %253, align 8
+  %255 = icmp eq ptr %254, null
+  br i1 %255, label %259, label %256
 
-241:                                              ; preds = %237, %231
-  %242 = phi ptr [ %234, %231 ], [ %238, %237 ]
-  %243 = phi ptr [ %235, %231 ], [ %239, %237 ]
-  br label %231, !llvm.loop !10
+256:                                              ; preds = %252, %246
+  %257 = phi ptr [ %249, %246 ], [ %253, %252 ]
+  %258 = phi ptr [ %250, %246 ], [ %254, %252 ]
+  br label %246, !llvm.loop !13
 
-244:                                              ; preds = %237
-  %245 = icmp ult ptr %232, %197
-  br i1 %245, label %247, label %246, !prof !7
+259:                                              ; preds = %252
+  %260 = icmp ult ptr %247, %212
+  br i1 %260, label %262, label %261, !prof !8
 
-246:                                              ; preds = %244
-  store ptr null, ptr %232, align 8
-  br label %248
+261:                                              ; preds = %259
+  store ptr null, ptr %247, align 8
+  br label %263
 
-247:                                              ; preds = %244
-  call void @abort() #10
+262:                                              ; preds = %259
+  call void @llvm.trap()
   unreachable
 
-248:                                              ; preds = %246, %224, %218
-  %249 = phi ptr [ %204, %218 ], [ %233, %246 ], [ null, %224 ]
-  %250 = icmp eq ptr %202, null
-  br i1 %250, label %306, label %251
+263:                                              ; preds = %261, %239, %233
+  %264 = phi ptr [ %219, %233 ], [ %248, %261 ], [ null, %239 ]
+  %265 = icmp eq ptr %217, null
+  br i1 %265, label %319, label %266
 
-251:                                              ; preds = %248
-  %252 = getelementptr inbounds nuw i8, ptr %178, i64 56
-  %253 = load i32, ptr %252, align 8
-  %254 = zext i32 %253 to i64
-  %255 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %254
-  %256 = load ptr, ptr %255, align 8
-  %257 = icmp eq ptr %178, %256
-  br i1 %257, label %258, label %268
+266:                                              ; preds = %263
+  %267 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 6
+  %268 = load i32, ptr %267, align 8
+  %269 = zext i32 %268 to i64
+  %270 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %269
+  %271 = load ptr, ptr %270, align 8
+  %272 = icmp eq ptr %193, %271
+  br i1 %272, label %273, label %283
 
-258:                                              ; preds = %251
-  store ptr %249, ptr %255, align 8
-  %259 = icmp eq ptr %249, null
-  br i1 %259, label %262, label %260
+273:                                              ; preds = %266
+  store ptr %264, ptr %270, align 8
+  %274 = icmp eq ptr %264, null
+  br i1 %274, label %277, label %275
 
-260:                                              ; preds = %258
-  %261 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  br label %281
+275:                                              ; preds = %273
+  %276 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  br label %294
 
-262:                                              ; preds = %258
-  %263 = load i32, ptr %252, align 8
-  %264 = shl nuw i32 1, %263
-  %265 = xor i32 %264, -1
-  %266 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %267 = and i32 %266, %265
-  store i32 %267, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %306
+277:                                              ; preds = %273
+  %278 = load i32, ptr %267, align 8
+  %279 = shl nuw i32 1, %278
+  %280 = xor i32 %279, -1
+  %281 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %282 = and i32 %281, %280
+  store i32 %282, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %319
 
-268:                                              ; preds = %251
-  %269 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %270 = icmp ult ptr %202, %269
-  br i1 %270, label %278, label %271, !prof !7
+283:                                              ; preds = %266
+  %284 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %285 = icmp ult ptr %217, %284
+  br i1 %285, label %293, label %286, !prof !8
 
-271:                                              ; preds = %268
-  %272 = getelementptr inbounds nuw i8, ptr %202, i64 32
-  %273 = load ptr, ptr %272, align 8
-  %274 = icmp eq ptr %273, %178
-  br i1 %274, label %275, label %276
+286:                                              ; preds = %283
+  %287 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 4
+  %288 = load ptr, ptr %287, align 8
+  %289 = icmp eq ptr %288, %193
+  %290 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 4, i64 1
+  %291 = select i1 %289, ptr %287, ptr %290
+  store ptr %264, ptr %291, align 8
+  %292 = icmp eq ptr %264, null
+  br i1 %292, label %319, label %294
 
-275:                                              ; preds = %271
-  store ptr %249, ptr %272, align 8
-  br label %279
-
-276:                                              ; preds = %271
-  %277 = getelementptr inbounds nuw i8, ptr %202, i64 40
-  store ptr %249, ptr %277, align 8
-  br label %279
-
-278:                                              ; preds = %268
-  call void @abort() #10
+293:                                              ; preds = %283
+  call void @llvm.trap()
   unreachable
 
-279:                                              ; preds = %276, %275
-  %280 = icmp eq ptr %249, null
-  br i1 %280, label %306, label %281
+294:                                              ; preds = %286, %275
+  %295 = phi ptr [ %276, %275 ], [ %284, %286 ]
+  %296 = icmp ult ptr %264, %295
+  br i1 %296, label %318, label %297, !prof !8
 
-281:                                              ; preds = %279, %260
-  %282 = phi ptr [ %261, %260 ], [ %269, %279 ]
-  %283 = icmp ult ptr %249, %282
-  br i1 %283, label %305, label %284, !prof !7
+297:                                              ; preds = %294
+  %298 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %264, i64 0, i32 5
+  store ptr %217, ptr %298, align 8
+  %299 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 4
+  %300 = load ptr, ptr %299, align 8
+  %301 = icmp eq ptr %300, null
+  br i1 %301, label %308, label %302
 
-284:                                              ; preds = %281
-  %285 = getelementptr inbounds nuw i8, ptr %249, i64 48
-  store ptr %202, ptr %285, align 8
-  %286 = getelementptr inbounds nuw i8, ptr %178, i64 32
-  %287 = load ptr, ptr %286, align 8
-  %288 = icmp eq ptr %287, null
-  br i1 %288, label %295, label %289
+302:                                              ; preds = %297
+  %303 = icmp ult ptr %300, %295
+  br i1 %303, label %307, label %304, !prof !8
 
-289:                                              ; preds = %284
-  %290 = icmp ult ptr %287, %282
-  br i1 %290, label %294, label %291, !prof !7
+304:                                              ; preds = %302
+  %305 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %264, i64 0, i32 4
+  store ptr %300, ptr %305, align 8
+  %306 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %300, i64 0, i32 5
+  store ptr %264, ptr %306, align 8
+  br label %308
 
-291:                                              ; preds = %289
-  %292 = getelementptr inbounds nuw i8, ptr %249, i64 32
-  store ptr %287, ptr %292, align 8
-  %293 = getelementptr inbounds nuw i8, ptr %287, i64 48
-  store ptr %249, ptr %293, align 8
-  br label %295
-
-294:                                              ; preds = %289
-  call void @abort() #10
+307:                                              ; preds = %302
+  call void @llvm.trap()
   unreachable
 
-295:                                              ; preds = %291, %284
-  %296 = getelementptr inbounds nuw i8, ptr %178, i64 40
-  %297 = load ptr, ptr %296, align 8
-  %298 = icmp eq ptr %297, null
-  br i1 %298, label %306, label %299
+308:                                              ; preds = %304, %297
+  %309 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 4, i64 1
+  %310 = load ptr, ptr %309, align 8
+  %311 = icmp eq ptr %310, null
+  br i1 %311, label %319, label %312
 
-299:                                              ; preds = %295
-  %300 = icmp ult ptr %297, %282
-  br i1 %300, label %304, label %301, !prof !7
+312:                                              ; preds = %308
+  %313 = icmp ult ptr %310, %295
+  br i1 %313, label %317, label %314, !prof !8
 
-301:                                              ; preds = %299
-  %302 = getelementptr inbounds nuw i8, ptr %249, i64 40
-  store ptr %297, ptr %302, align 8
-  %303 = getelementptr inbounds nuw i8, ptr %297, i64 48
-  store ptr %249, ptr %303, align 8
-  br label %306
+314:                                              ; preds = %312
+  %315 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %264, i64 0, i32 4, i64 1
+  store ptr %310, ptr %315, align 8
+  %316 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %310, i64 0, i32 5
+  store ptr %264, ptr %316, align 8
+  br label %319
 
-304:                                              ; preds = %299
-  call void @abort() #10
+317:                                              ; preds = %312
+  call void @llvm.trap()
   unreachable
 
-305:                                              ; preds = %281
-  call void @abort() #10
+318:                                              ; preds = %294
+  call void @llvm.trap()
   unreachable
 
-306:                                              ; preds = %301, %295, %279, %262, %248
-  %307 = icmp ult i64 %177, 32
-  br i1 %307, label %308, label %316
+319:                                              ; preds = %314, %308, %286, %277, %263
+  %320 = icmp ult i64 %192, 32
+  br i1 %320, label %321, label %329
 
-308:                                              ; preds = %306
-  %309 = add nuw nsw i64 %177, %44
-  %310 = or i64 %309, 3
-  %311 = getelementptr inbounds nuw i8, ptr %178, i64 8
-  store i64 %310, ptr %311, align 8
-  %312 = getelementptr inbounds nuw i8, ptr %178, i64 %309
-  %313 = getelementptr inbounds nuw i8, ptr %312, i64 8
-  %314 = load i64, ptr %313, align 8
-  %315 = or i64 %314, 1
-  store i64 %315, ptr %313, align 8
-  br label %351
+321:                                              ; preds = %319
+  %322 = add nuw nsw i64 %192, %59
+  %323 = or i64 %322, 3
+  %324 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 1
+  store i64 %323, ptr %324, align 8
+  %325 = getelementptr inbounds i8, ptr %193, i64 %322
+  %326 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %325, i64 0, i32 1
+  %327 = load i64, ptr %326, align 8
+  %328 = or i64 %327, 1
+  store i64 %328, ptr %326, align 8
+  br label %364
 
-316:                                              ; preds = %306
-  %317 = or disjoint i64 %44, 3
-  %318 = getelementptr inbounds nuw i8, ptr %178, i64 8
-  store i64 %317, ptr %318, align 8
-  %319 = or i64 %177, 1
-  %320 = getelementptr inbounds nuw i8, ptr %200, i64 8
-  store i64 %319, ptr %320, align 8
-  %321 = getelementptr inbounds nuw i8, ptr %200, i64 %177
-  store i64 %177, ptr %321, align 8
-  %322 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %323 = icmp eq i64 %322, 0
-  br i1 %323, label %349, label %324
+329:                                              ; preds = %319
+  %330 = or disjoint i64 %59, 3
+  %331 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %193, i64 0, i32 1
+  store i64 %330, ptr %331, align 8
+  %332 = or i64 %192, 1
+  %333 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %215, i64 0, i32 1
+  store i64 %332, ptr %333, align 8
+  %334 = getelementptr inbounds i8, ptr %215, i64 %192
+  store i64 %192, ptr %334, align 8
+  %335 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %336 = icmp eq i64 %335, 0
+  br i1 %336, label %362, label %337
 
-324:                                              ; preds = %316
-  %325 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %326 = lshr i64 %322, 3
-  %327 = trunc i64 %326 to i32
-  %328 = shl nuw nsw i64 %326, 1
-  %329 = and i64 %328, 4294967294
-  %330 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %329
-  %331 = load i32, ptr @__temen_dl._gm_, align 8
-  %332 = shl nuw i32 1, %327
-  %333 = and i32 %331, %332
-  %334 = icmp eq i32 %333, 0
-  br i1 %334, label %335, label %337
+337:                                              ; preds = %329
+  %338 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %339 = lshr i64 %335, 3
+  %340 = trunc i64 %339 to i32
+  %341 = shl nuw nsw i64 %339, 1
+  %342 = and i64 %341, 4294967294
+  %343 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %342
+  %344 = load i32, ptr @__temen_dl._gm_, align 8
+  %345 = shl nuw i32 1, %340
+  %346 = and i32 %344, %345
+  %347 = icmp eq i32 %346, 0
+  br i1 %347, label %348, label %350
 
-335:                                              ; preds = %324
-  %336 = or i32 %331, %332
-  store i32 %336, ptr @__temen_dl._gm_, align 8
-  br label %343
+348:                                              ; preds = %337
+  %349 = or i32 %344, %345
+  store i32 %349, ptr @__temen_dl._gm_, align 8
+  br label %356
 
-337:                                              ; preds = %324
-  %338 = getelementptr inbounds nuw i8, ptr %330, i64 16
-  %339 = load ptr, ptr %338, align 8
-  %340 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %341 = icmp ult ptr %339, %340
-  br i1 %341, label %342, label %343, !prof !7
+350:                                              ; preds = %337
+  %351 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %343, i64 0, i32 2
+  %352 = load ptr, ptr %351, align 8
+  %353 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %354 = icmp ult ptr %352, %353
+  br i1 %354, label %355, label %356, !prof !8
 
-342:                                              ; preds = %337
-  call void @abort() #10
+355:                                              ; preds = %350
+  call void @llvm.trap()
   unreachable
 
-343:                                              ; preds = %337, %335
-  %344 = phi ptr [ %330, %335 ], [ %339, %337 ]
-  %345 = getelementptr inbounds nuw i8, ptr %330, i64 16
-  store ptr %325, ptr %345, align 8
-  %346 = getelementptr inbounds nuw i8, ptr %344, i64 24
-  store ptr %325, ptr %346, align 8
-  %347 = getelementptr inbounds nuw i8, ptr %325, i64 16
-  store ptr %344, ptr %347, align 8
-  %348 = getelementptr inbounds nuw i8, ptr %325, i64 24
-  store ptr %330, ptr %348, align 8
-  br label %349
+356:                                              ; preds = %350, %348
+  %357 = phi ptr [ %343, %348 ], [ %352, %350 ]
+  %358 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %343, i64 0, i32 2
+  store ptr %338, ptr %358, align 8
+  %359 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %357, i64 0, i32 3
+  store ptr %338, ptr %359, align 8
+  %360 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %338, i64 0, i32 2
+  store ptr %357, ptr %360, align 8
+  %361 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %338, i64 0, i32 3
+  store ptr %343, ptr %361, align 8
+  br label %362
 
-349:                                              ; preds = %343, %316
-  store i64 %177, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %200, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  br label %351
+362:                                              ; preds = %356, %329
+  store i64 %192, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %215, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  br label %364
 
-350:                                              ; preds = %196
-  call void @abort() #10
+363:                                              ; preds = %211
+  call void @llvm.trap()
   unreachable
 
-351:                                              ; preds = %349, %308
-  %352 = getelementptr inbounds nuw i8, ptr %178, i64 16
-  br label %1176
+364:                                              ; preds = %362, %321
+  %365 = getelementptr inbounds i8, ptr %193, i64 16
+  br label %1143
 
-353:                                              ; preds = %38
-  %354 = icmp ugt i64 %0, -129
-  br i1 %354, label %702, label %355
+366:                                              ; preds = %53
+  %367 = icmp ugt i64 %0, -129
+  br i1 %367, label %713, label %368
 
-355:                                              ; preds = %353
-  %356 = add nuw i64 %0, 23
-  %357 = and i64 %356, -16
-  %358 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %359 = icmp eq i32 %358, 0
-  br i1 %359, label %702, label %360
+368:                                              ; preds = %366
+  %369 = add nuw i64 %0, 23
+  %370 = and i64 %369, -16
+  %371 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %372 = icmp eq i32 %371, 0
+  br i1 %372, label %713, label %373
 
-360:                                              ; preds = %355
-  %361 = sub i64 0, %357
-  %362 = lshr i64 %356, 8
-  %363 = trunc i64 %362 to i32
-  %364 = icmp eq i32 %363, 0
-  br i1 %364, label %377, label %365
+373:                                              ; preds = %368
+  %374 = sub i64 0, %370
+  %375 = lshr i64 %369, 8
+  %376 = trunc i64 %375 to i32
+  %377 = icmp eq i32 %376, 0
+  br i1 %377, label %390, label %378
 
-365:                                              ; preds = %360
-  %366 = icmp ugt i32 %363, 65535
-  br i1 %366, label %377, label %367
+378:                                              ; preds = %373
+  %379 = icmp ugt i32 %376, 65535
+  br i1 %379, label %390, label %380
 
-367:                                              ; preds = %365
-  %368 = call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %363, i1 true)
-  %369 = shl nuw nsw i32 %368, 1
-  %370 = sub nuw nsw i32 38, %368
-  %371 = zext nneg i32 %370 to i64
-  %372 = lshr i64 %357, %371
-  %373 = trunc i64 %372 to i32
-  %374 = and i32 %373, 1
-  %375 = or disjoint i32 %374, %369
-  %376 = xor i32 %375, 62
-  br label %377
+380:                                              ; preds = %378
+  %381 = call i32 @llvm.ctlz.i32(i32 %376, i1 true), !range !14
+  %382 = shl nuw nsw i32 %381, 1
+  %383 = sub nuw nsw i32 38, %381
+  %384 = zext nneg i32 %383 to i64
+  %385 = lshr i64 %370, %384
+  %386 = trunc i64 %385 to i32
+  %387 = and i32 %386, 1
+  %388 = or disjoint i32 %387, %382
+  %389 = xor i32 %388, 62
+  br label %390
 
-377:                                              ; preds = %367, %365, %360
-  %378 = phi i32 [ %376, %367 ], [ 0, %360 ], [ 31, %365 ]
-  %379 = zext nneg i32 %378 to i64
-  %380 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %379
-  %381 = load ptr, ptr %380, align 8
-  %382 = icmp eq ptr %381, null
-  br i1 %382, label %419, label %383
+390:                                              ; preds = %380, %378, %373
+  %391 = phi i32 [ %389, %380 ], [ 0, %373 ], [ 31, %378 ]
+  %392 = zext nneg i32 %391 to i64
+  %393 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %392
+  %394 = load ptr, ptr %393, align 8
+  %395 = icmp eq ptr %394, null
+  br i1 %395, label %431, label %396
 
-383:                                              ; preds = %377
-  %384 = icmp eq i32 %378, 31
-  %385 = lshr i32 %378, 1
-  %386 = add nuw nsw i32 %385, 6
-  %387 = zext nneg i32 %386 to i64
-  %388 = sub nuw nsw i64 63, %387
-  %389 = select i1 %384, i64 0, i64 %388
-  %390 = shl i64 %357, %389
-  br label %391
+396:                                              ; preds = %390
+  %397 = icmp eq i32 %391, 31
+  %398 = lshr i32 %391, 1
+  %399 = add nuw nsw i32 %398, 6
+  %400 = zext nneg i32 %399 to i64
+  %401 = sub nuw nsw i64 63, %400
+  %402 = select i1 %397, i64 0, i64 %401
+  %403 = shl i64 %370, %402
+  br label %404
 
-391:                                              ; preds = %404, %383
-  %392 = phi ptr [ null, %383 ], [ %416, %404 ]
-  %393 = phi i64 [ %390, %383 ], [ %418, %404 ]
-  %394 = phi ptr [ %381, %383 ], [ %412, %404 ]
-  %395 = phi i64 [ %361, %383 ], [ %405, %404 ]
-  %396 = phi ptr [ null, %383 ], [ %406, %404 ]
-  %397 = getelementptr inbounds nuw i8, ptr %394, i64 8
-  %398 = load i64, ptr %397, align 8
-  %399 = and i64 %398, -8
-  %400 = sub i64 %399, %357
-  %401 = icmp ult i64 %400, %395
-  br i1 %401, label %402, label %404
+404:                                              ; preds = %417, %396
+  %405 = phi ptr [ null, %396 ], [ %428, %417 ]
+  %406 = phi i64 [ %403, %396 ], [ %430, %417 ]
+  %407 = phi ptr [ %394, %396 ], [ %424, %417 ]
+  %408 = phi i64 [ %374, %396 ], [ %418, %417 ]
+  %409 = phi ptr [ null, %396 ], [ %419, %417 ]
+  %410 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %407, i64 0, i32 1
+  %411 = load i64, ptr %410, align 8
+  %412 = and i64 %411, -8
+  %413 = sub i64 %412, %370
+  %414 = icmp ult i64 %413, %408
+  br i1 %414, label %415, label %417
 
-402:                                              ; preds = %391
-  %403 = icmp eq i64 %400, 0
-  br i1 %403, label %441, label %404
+415:                                              ; preds = %404
+  %416 = icmp eq i64 %413, 0
+  br i1 %416, label %453, label %417
 
-404:                                              ; preds = %402, %391
-  %405 = phi i64 [ %400, %402 ], [ %395, %391 ]
-  %406 = phi ptr [ %394, %402 ], [ %396, %391 ]
-  %407 = getelementptr inbounds nuw i8, ptr %394, i64 32
-  %408 = getelementptr inbounds nuw i8, ptr %394, i64 40
-  %409 = load ptr, ptr %408, align 8
-  %410 = lshr i64 %393, 63
-  %411 = getelementptr inbounds nuw ptr, ptr %407, i64 %410
-  %412 = load ptr, ptr %411, align 8
-  %413 = icmp eq ptr %409, null
-  %414 = icmp eq ptr %409, %412
-  %415 = or i1 %413, %414
-  %416 = select i1 %415, ptr %392, ptr %409
-  %417 = icmp eq ptr %412, null
-  %418 = shl i64 %393, 1
-  br i1 %417, label %419, label %391
+417:                                              ; preds = %415, %404
+  %418 = phi i64 [ %413, %415 ], [ %408, %404 ]
+  %419 = phi ptr [ %407, %415 ], [ %409, %404 ]
+  %420 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %407, i64 0, i32 4, i64 1
+  %421 = load ptr, ptr %420, align 8
+  %422 = lshr i64 %406, 63
+  %423 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %407, i64 0, i32 4, i64 %422
+  %424 = load ptr, ptr %423, align 8
+  %425 = icmp eq ptr %421, null
+  %426 = icmp eq ptr %421, %424
+  %427 = or i1 %425, %426
+  %428 = select i1 %427, ptr %405, ptr %421
+  %429 = icmp eq ptr %424, null
+  %430 = shl i64 %406, 1
+  br i1 %429, label %431, label %404
 
-419:                                              ; preds = %404, %377
-  %420 = phi ptr [ null, %377 ], [ %416, %404 ]
-  %421 = phi i64 [ %361, %377 ], [ %405, %404 ]
-  %422 = phi ptr [ null, %377 ], [ %406, %404 ]
-  %423 = icmp eq ptr %420, null
-  %424 = icmp eq ptr %422, null
-  %425 = select i1 %423, i1 %424, i1 false
-  br i1 %425, label %426, label %437
+431:                                              ; preds = %417, %390
+  %432 = phi ptr [ null, %390 ], [ %428, %417 ]
+  %433 = phi i64 [ %374, %390 ], [ %418, %417 ]
+  %434 = phi ptr [ null, %390 ], [ %419, %417 ]
+  %435 = icmp eq ptr %432, null
+  %436 = icmp eq ptr %434, null
+  %437 = select i1 %435, i1 %436, i1 false
+  br i1 %437, label %438, label %449
 
-426:                                              ; preds = %419
-  %427 = shl i32 2, %378
-  %428 = sub i32 0, %427
-  %429 = or i32 %427, %428
-  %430 = and i32 %429, %358
-  %431 = icmp eq i32 %430, 0
-  br i1 %431, label %702, label %432
+438:                                              ; preds = %431
+  %439 = shl i32 2, %391
+  %440 = sub i32 0, %439
+  %441 = or i32 %439, %440
+  %442 = and i32 %441, %371
+  %443 = icmp eq i32 %442, 0
+  br i1 %443, label %713, label %444
 
-432:                                              ; preds = %426
-  %433 = call range(i32 1, 33) i32 @llvm.cttz.i32(i32 %430, i1 true)
-  %434 = zext nneg i32 %433 to i64
-  %435 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %434
-  %436 = load ptr, ptr %435, align 8
-  br label %437
+444:                                              ; preds = %438
+  %445 = call i32 @llvm.cttz.i32(i32 %442, i1 true), !range !15
+  %446 = zext nneg i32 %445 to i64
+  %447 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %446
+  %448 = load ptr, ptr %447, align 8
+  br label %449
 
-437:                                              ; preds = %432, %419
-  %438 = phi ptr [ %422, %419 ], [ null, %432 ]
-  %439 = phi ptr [ %420, %419 ], [ %436, %432 ]
-  %440 = icmp eq ptr %439, null
-  br i1 %440, label %465, label %441
+449:                                              ; preds = %444, %431
+  %450 = phi ptr [ %434, %431 ], [ null, %444 ]
+  %451 = phi ptr [ %432, %431 ], [ %448, %444 ]
+  %452 = icmp eq ptr %451, null
+  br i1 %452, label %477, label %453
 
-441:                                              ; preds = %437, %402
-  %442 = phi ptr [ %438, %437 ], [ %394, %402 ]
-  %443 = phi i64 [ %421, %437 ], [ 0, %402 ]
-  %444 = phi ptr [ %439, %437 ], [ %394, %402 ]
-  br label %445
+453:                                              ; preds = %449, %415
+  %454 = phi ptr [ %450, %449 ], [ %407, %415 ]
+  %455 = phi i64 [ %433, %449 ], [ 0, %415 ]
+  %456 = phi ptr [ %451, %449 ], [ %407, %415 ]
+  br label %457
 
-445:                                              ; preds = %462, %441
-  %446 = phi ptr [ %455, %462 ], [ %442, %441 ]
-  %447 = phi i64 [ %454, %462 ], [ %443, %441 ]
-  %448 = phi ptr [ %463, %462 ], [ %444, %441 ]
-  %449 = getelementptr inbounds nuw i8, ptr %448, i64 8
-  %450 = load i64, ptr %449, align 8
-  %451 = and i64 %450, -8
-  %452 = sub i64 %451, %357
-  %453 = icmp ult i64 %452, %447
-  %454 = call i64 @llvm.umin.i64(i64 %452, i64 %447)
-  %455 = select i1 %453, ptr %448, ptr %446
-  %456 = getelementptr inbounds nuw i8, ptr %448, i64 32
-  %457 = load ptr, ptr %456, align 8
-  %458 = icmp eq ptr %457, null
-  br i1 %458, label %459, label %462
+457:                                              ; preds = %474, %453
+  %458 = phi ptr [ %467, %474 ], [ %454, %453 ]
+  %459 = phi i64 [ %466, %474 ], [ %455, %453 ]
+  %460 = phi ptr [ %475, %474 ], [ %456, %453 ]
+  %461 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %460, i64 0, i32 1
+  %462 = load i64, ptr %461, align 8
+  %463 = and i64 %462, -8
+  %464 = sub i64 %463, %370
+  %465 = icmp ult i64 %464, %459
+  %466 = call i64 @llvm.umin.i64(i64 %464, i64 %459)
+  %467 = select i1 %465, ptr %460, ptr %458
+  %468 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %460, i64 0, i32 4
+  %469 = load ptr, ptr %468, align 8
+  %470 = icmp eq ptr %469, null
+  br i1 %470, label %471, label %474
 
-459:                                              ; preds = %445
-  %460 = getelementptr inbounds nuw i8, ptr %448, i64 40
-  %461 = load ptr, ptr %460, align 8
-  br label %462
+471:                                              ; preds = %457
+  %472 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %460, i64 0, i32 4, i64 1
+  %473 = load ptr, ptr %472, align 8
+  br label %474
 
-462:                                              ; preds = %459, %445
-  %463 = phi ptr [ %461, %459 ], [ %457, %445 ]
-  %464 = icmp eq ptr %463, null
-  br i1 %464, label %465, label %445, !llvm.loop !11
+474:                                              ; preds = %471, %457
+  %475 = phi ptr [ %473, %471 ], [ %469, %457 ]
+  %476 = icmp eq ptr %475, null
+  br i1 %476, label %477, label %457, !llvm.loop !16
 
-465:                                              ; preds = %462, %437
-  %466 = phi i64 [ %421, %437 ], [ %454, %462 ]
-  %467 = phi ptr [ %438, %437 ], [ %455, %462 ]
-  %468 = icmp eq ptr %467, null
-  br i1 %468, label %702, label %469
+477:                                              ; preds = %474, %449
+  %478 = phi i64 [ %433, %449 ], [ %466, %474 ]
+  %479 = phi ptr [ %450, %449 ], [ %467, %474 ]
+  %480 = icmp eq ptr %479, null
+  br i1 %480, label %713, label %481
 
-469:                                              ; preds = %465
-  %470 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %471 = sub i64 %470, %357
-  %472 = icmp ult i64 %466, %471
-  br i1 %472, label %473, label %702
+481:                                              ; preds = %477
+  %482 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %483 = sub i64 %482, %370
+  %484 = icmp ult i64 %478, %483
+  br i1 %484, label %485, label %713
 
-473:                                              ; preds = %469
-  %474 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %475 = icmp ult ptr %467, %474
-  br i1 %475, label %699, label %476, !prof !7
+485:                                              ; preds = %481
+  %486 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %487 = icmp ult ptr %479, %486
+  br i1 %487, label %710, label %488, !prof !8
 
-476:                                              ; preds = %473
-  %477 = getelementptr inbounds nuw i8, ptr %467, i64 %357
-  %478 = getelementptr inbounds nuw i8, ptr %467, i64 48
-  %479 = load ptr, ptr %478, align 8
-  %480 = getelementptr inbounds nuw i8, ptr %467, i64 24
-  %481 = load ptr, ptr %480, align 8
-  %482 = icmp eq ptr %481, %467
-  br i1 %482, label %497, label %483
+488:                                              ; preds = %485
+  %489 = getelementptr inbounds i8, ptr %479, i64 %370
+  %490 = icmp slt i64 %370, 1
+  br i1 %490, label %710, label %491, !prof !8
 
-483:                                              ; preds = %476
-  %484 = getelementptr inbounds nuw i8, ptr %467, i64 16
-  %485 = load ptr, ptr %484, align 8
-  %486 = icmp ult ptr %485, %474
-  br i1 %486, label %496, label %487, !prof !7
-
-487:                                              ; preds = %483
-  %488 = getelementptr inbounds nuw i8, ptr %485, i64 24
-  %489 = load ptr, ptr %488, align 8
-  %490 = icmp eq ptr %489, %467
-  br i1 %490, label %491, label %496, !prof !8
-
-491:                                              ; preds = %487
-  %492 = getelementptr inbounds nuw i8, ptr %481, i64 16
+491:                                              ; preds = %488
+  %492 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 5
   %493 = load ptr, ptr %492, align 8
-  %494 = icmp eq ptr %493, %467
-  br i1 %494, label %495, label %496, !prof !8
+  %494 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 3
+  %495 = load ptr, ptr %494, align 8
+  %496 = icmp eq ptr %495, %479
+  br i1 %496, label %511, label %497
 
-495:                                              ; preds = %491
-  store ptr %481, ptr %488, align 8
-  store ptr %485, ptr %492, align 8
-  br label %525
-
-496:                                              ; preds = %491, %487, %483
-  call void @abort() #10
-  unreachable
-
-497:                                              ; preds = %476
-  %498 = getelementptr inbounds nuw i8, ptr %467, i64 40
+497:                                              ; preds = %491
+  %498 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 2
   %499 = load ptr, ptr %498, align 8
-  %500 = icmp eq ptr %499, null
-  br i1 %500, label %501, label %505
+  %500 = icmp ult ptr %499, %486
+  br i1 %500, label %510, label %501, !prof !8
 
 501:                                              ; preds = %497
-  %502 = getelementptr inbounds nuw i8, ptr %467, i64 32
+  %502 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %499, i64 0, i32 3
   %503 = load ptr, ptr %502, align 8
-  %504 = icmp eq ptr %503, null
-  br i1 %504, label %525, label %505
+  %504 = icmp eq ptr %503, %479
+  br i1 %504, label %505, label %510, !prof !9
 
-505:                                              ; preds = %501, %497
-  %506 = phi ptr [ %498, %497 ], [ %502, %501 ]
-  %507 = phi ptr [ %499, %497 ], [ %503, %501 ]
-  br label %508
+505:                                              ; preds = %501
+  %506 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %495, i64 0, i32 2
+  %507 = load ptr, ptr %506, align 8
+  %508 = icmp eq ptr %507, %479
+  br i1 %508, label %509, label %510, !prof !9
 
-508:                                              ; preds = %518, %505
-  %509 = phi ptr [ %506, %505 ], [ %519, %518 ]
-  %510 = phi ptr [ %507, %505 ], [ %520, %518 ]
-  %511 = getelementptr inbounds nuw i8, ptr %510, i64 40
-  %512 = load ptr, ptr %511, align 8
-  %513 = icmp eq ptr %512, null
-  br i1 %513, label %514, label %518
+509:                                              ; preds = %505
+  store ptr %495, ptr %502, align 8
+  store ptr %499, ptr %506, align 8
+  br label %539
 
-514:                                              ; preds = %508
-  %515 = getelementptr inbounds nuw i8, ptr %510, i64 32
-  %516 = load ptr, ptr %515, align 8
-  %517 = icmp eq ptr %516, null
-  br i1 %517, label %521, label %518
-
-518:                                              ; preds = %514, %508
-  %519 = phi ptr [ %511, %508 ], [ %515, %514 ]
-  %520 = phi ptr [ %512, %508 ], [ %516, %514 ]
-  br label %508, !llvm.loop !12
-
-521:                                              ; preds = %514
-  %522 = icmp ult ptr %509, %474
-  br i1 %522, label %524, label %523, !prof !7
-
-523:                                              ; preds = %521
-  store ptr null, ptr %509, align 8
-  br label %525
-
-524:                                              ; preds = %521
-  call void @abort() #10
+510:                                              ; preds = %505, %501, %497
+  call void @llvm.trap()
   unreachable
 
-525:                                              ; preds = %523, %501, %495
-  %526 = phi ptr [ %481, %495 ], [ %510, %523 ], [ null, %501 ]
-  %527 = icmp eq ptr %479, null
-  br i1 %527, label %583, label %528
+511:                                              ; preds = %491
+  %512 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 4, i64 1
+  %513 = load ptr, ptr %512, align 8
+  %514 = icmp eq ptr %513, null
+  br i1 %514, label %515, label %519
 
-528:                                              ; preds = %525
-  %529 = getelementptr inbounds nuw i8, ptr %467, i64 56
-  %530 = load i32, ptr %529, align 8
-  %531 = zext i32 %530 to i64
-  %532 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %531
-  %533 = load ptr, ptr %532, align 8
-  %534 = icmp eq ptr %467, %533
-  br i1 %534, label %535, label %545
+515:                                              ; preds = %511
+  %516 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 4
+  %517 = load ptr, ptr %516, align 8
+  %518 = icmp eq ptr %517, null
+  br i1 %518, label %539, label %519
+
+519:                                              ; preds = %515, %511
+  %520 = phi ptr [ %516, %515 ], [ %512, %511 ]
+  %521 = phi ptr [ %517, %515 ], [ %513, %511 ]
+  br label %522
+
+522:                                              ; preds = %532, %519
+  %523 = phi ptr [ %520, %519 ], [ %533, %532 ]
+  %524 = phi ptr [ %521, %519 ], [ %534, %532 ]
+  %525 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %524, i64 0, i32 4, i64 1
+  %526 = load ptr, ptr %525, align 8
+  %527 = icmp eq ptr %526, null
+  br i1 %527, label %528, label %532
+
+528:                                              ; preds = %522
+  %529 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %524, i64 0, i32 4
+  %530 = load ptr, ptr %529, align 8
+  %531 = icmp eq ptr %530, null
+  br i1 %531, label %535, label %532
+
+532:                                              ; preds = %528, %522
+  %533 = phi ptr [ %525, %522 ], [ %529, %528 ]
+  %534 = phi ptr [ %526, %522 ], [ %530, %528 ]
+  br label %522, !llvm.loop !17
 
 535:                                              ; preds = %528
-  store ptr %526, ptr %532, align 8
-  %536 = icmp eq ptr %526, null
-  br i1 %536, label %539, label %537
+  %536 = icmp ult ptr %523, %486
+  br i1 %536, label %538, label %537, !prof !8
 
 537:                                              ; preds = %535
-  %538 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  br label %558
+  store ptr null, ptr %523, align 8
+  br label %539
 
-539:                                              ; preds = %535
-  %540 = load i32, ptr %529, align 8
-  %541 = shl nuw i32 1, %540
-  %542 = xor i32 %541, -1
-  %543 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %544 = and i32 %543, %542
-  store i32 %544, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %583
-
-545:                                              ; preds = %528
-  %546 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %547 = icmp ult ptr %479, %546
-  br i1 %547, label %555, label %548, !prof !7
-
-548:                                              ; preds = %545
-  %549 = getelementptr inbounds nuw i8, ptr %479, i64 32
-  %550 = load ptr, ptr %549, align 8
-  %551 = icmp eq ptr %550, %467
-  br i1 %551, label %552, label %553
-
-552:                                              ; preds = %548
-  store ptr %526, ptr %549, align 8
-  br label %556
-
-553:                                              ; preds = %548
-  %554 = getelementptr inbounds nuw i8, ptr %479, i64 40
-  store ptr %526, ptr %554, align 8
-  br label %556
-
-555:                                              ; preds = %545
-  call void @abort() #10
+538:                                              ; preds = %535
+  call void @llvm.trap()
   unreachable
 
-556:                                              ; preds = %553, %552
-  %557 = icmp eq ptr %526, null
-  br i1 %557, label %583, label %558
+539:                                              ; preds = %537, %515, %509
+  %540 = phi ptr [ %495, %509 ], [ %524, %537 ], [ null, %515 ]
+  %541 = icmp eq ptr %493, null
+  br i1 %541, label %595, label %542
 
-558:                                              ; preds = %556, %537
-  %559 = phi ptr [ %538, %537 ], [ %546, %556 ]
-  %560 = icmp ult ptr %526, %559
-  br i1 %560, label %582, label %561, !prof !7
+542:                                              ; preds = %539
+  %543 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 6
+  %544 = load i32, ptr %543, align 8
+  %545 = zext i32 %544 to i64
+  %546 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %545
+  %547 = load ptr, ptr %546, align 8
+  %548 = icmp eq ptr %479, %547
+  br i1 %548, label %549, label %559
 
-561:                                              ; preds = %558
-  %562 = getelementptr inbounds nuw i8, ptr %526, i64 48
-  store ptr %479, ptr %562, align 8
-  %563 = getelementptr inbounds nuw i8, ptr %467, i64 32
+549:                                              ; preds = %542
+  store ptr %540, ptr %546, align 8
+  %550 = icmp eq ptr %540, null
+  br i1 %550, label %553, label %551
+
+551:                                              ; preds = %549
+  %552 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  br label %570
+
+553:                                              ; preds = %549
+  %554 = load i32, ptr %543, align 8
+  %555 = shl nuw i32 1, %554
+  %556 = xor i32 %555, -1
+  %557 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %558 = and i32 %557, %556
+  store i32 %558, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %595
+
+559:                                              ; preds = %542
+  %560 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %561 = icmp ult ptr %493, %560
+  br i1 %561, label %569, label %562, !prof !8
+
+562:                                              ; preds = %559
+  %563 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %493, i64 0, i32 4
   %564 = load ptr, ptr %563, align 8
-  %565 = icmp eq ptr %564, null
-  br i1 %565, label %572, label %566
+  %565 = icmp eq ptr %564, %479
+  %566 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %493, i64 0, i32 4, i64 1
+  %567 = select i1 %565, ptr %563, ptr %566
+  store ptr %540, ptr %567, align 8
+  %568 = icmp eq ptr %540, null
+  br i1 %568, label %595, label %570
 
-566:                                              ; preds = %561
-  %567 = icmp ult ptr %564, %559
-  br i1 %567, label %571, label %568, !prof !7
-
-568:                                              ; preds = %566
-  %569 = getelementptr inbounds nuw i8, ptr %526, i64 32
-  store ptr %564, ptr %569, align 8
-  %570 = getelementptr inbounds nuw i8, ptr %564, i64 48
-  store ptr %526, ptr %570, align 8
-  br label %572
-
-571:                                              ; preds = %566
-  call void @abort() #10
+569:                                              ; preds = %559
+  call void @llvm.trap()
   unreachable
 
-572:                                              ; preds = %568, %561
-  %573 = getelementptr inbounds nuw i8, ptr %467, i64 40
-  %574 = load ptr, ptr %573, align 8
-  %575 = icmp eq ptr %574, null
-  br i1 %575, label %583, label %576
+570:                                              ; preds = %562, %551
+  %571 = phi ptr [ %552, %551 ], [ %560, %562 ]
+  %572 = icmp ult ptr %540, %571
+  br i1 %572, label %594, label %573, !prof !8
 
-576:                                              ; preds = %572
-  %577 = icmp ult ptr %574, %559
-  br i1 %577, label %581, label %578, !prof !7
+573:                                              ; preds = %570
+  %574 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %540, i64 0, i32 5
+  store ptr %493, ptr %574, align 8
+  %575 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 4
+  %576 = load ptr, ptr %575, align 8
+  %577 = icmp eq ptr %576, null
+  br i1 %577, label %584, label %578
 
-578:                                              ; preds = %576
-  %579 = getelementptr inbounds nuw i8, ptr %526, i64 40
-  store ptr %574, ptr %579, align 8
-  %580 = getelementptr inbounds nuw i8, ptr %574, i64 48
-  store ptr %526, ptr %580, align 8
-  br label %583
+578:                                              ; preds = %573
+  %579 = icmp ult ptr %576, %571
+  br i1 %579, label %583, label %580, !prof !8
 
-581:                                              ; preds = %576
-  call void @abort() #10
+580:                                              ; preds = %578
+  %581 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %540, i64 0, i32 4
+  store ptr %576, ptr %581, align 8
+  %582 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %576, i64 0, i32 5
+  store ptr %540, ptr %582, align 8
+  br label %584
+
+583:                                              ; preds = %578
+  call void @llvm.trap()
   unreachable
 
-582:                                              ; preds = %558
-  call void @abort() #10
+584:                                              ; preds = %580, %573
+  %585 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 4, i64 1
+  %586 = load ptr, ptr %585, align 8
+  %587 = icmp eq ptr %586, null
+  br i1 %587, label %595, label %588
+
+588:                                              ; preds = %584
+  %589 = icmp ult ptr %586, %571
+  br i1 %589, label %593, label %590, !prof !8
+
+590:                                              ; preds = %588
+  %591 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %540, i64 0, i32 4, i64 1
+  store ptr %586, ptr %591, align 8
+  %592 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %586, i64 0, i32 5
+  store ptr %540, ptr %592, align 8
+  br label %595
+
+593:                                              ; preds = %588
+  call void @llvm.trap()
   unreachable
 
-583:                                              ; preds = %578, %572, %556, %539, %525
-  %584 = icmp ult i64 %466, 32
-  br i1 %584, label %585, label %593
-
-585:                                              ; preds = %583
-  %586 = add nuw i64 %466, %357
-  %587 = or i64 %586, 3
-  %588 = getelementptr inbounds nuw i8, ptr %467, i64 8
-  store i64 %587, ptr %588, align 8
-  %589 = getelementptr inbounds nuw i8, ptr %467, i64 %586
-  %590 = getelementptr inbounds nuw i8, ptr %589, i64 8
-  %591 = load i64, ptr %590, align 8
-  %592 = or i64 %591, 1
-  store i64 %592, ptr %590, align 8
-  br label %700
-
-593:                                              ; preds = %583
-  %594 = or disjoint i64 %357, 3
-  %595 = getelementptr inbounds nuw i8, ptr %467, i64 8
-  store i64 %594, ptr %595, align 8
-  %596 = or i64 %466, 1
-  %597 = getelementptr inbounds nuw i8, ptr %477, i64 8
-  store i64 %596, ptr %597, align 8
-  %598 = getelementptr inbounds nuw i8, ptr %477, i64 %466
-  store i64 %466, ptr %598, align 8
-  %599 = icmp ult i64 %466, 256
-  br i1 %599, label %600, label %623
-
-600:                                              ; preds = %593
-  %601 = lshr i64 %466, 3
-  %602 = trunc nuw nsw i64 %601 to i32
-  %603 = shl nuw nsw i64 %601, 4
-  %604 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %603
-  %605 = load i32, ptr @__temen_dl._gm_, align 8
-  %606 = shl nuw i32 1, %602
-  %607 = and i32 %605, %606
-  %608 = icmp eq i32 %607, 0
-  br i1 %608, label %609, label %611
-
-609:                                              ; preds = %600
-  %610 = or i32 %605, %606
-  store i32 %610, ptr @__temen_dl._gm_, align 8
-  br label %617
-
-611:                                              ; preds = %600
-  %612 = getelementptr inbounds nuw i8, ptr %604, i64 16
-  %613 = load ptr, ptr %612, align 8
-  %614 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %615 = icmp ult ptr %613, %614
-  br i1 %615, label %616, label %617, !prof !7
-
-616:                                              ; preds = %611
-  call void @abort() #10
+594:                                              ; preds = %570
+  call void @llvm.trap()
   unreachable
 
-617:                                              ; preds = %611, %609
-  %618 = phi ptr [ %604, %609 ], [ %613, %611 ]
-  %619 = getelementptr inbounds nuw i8, ptr %604, i64 16
-  store ptr %477, ptr %619, align 8
-  %620 = getelementptr inbounds nuw i8, ptr %618, i64 24
-  store ptr %477, ptr %620, align 8
-  %621 = getelementptr inbounds nuw i8, ptr %477, i64 16
-  store ptr %618, ptr %621, align 8
-  %622 = getelementptr inbounds nuw i8, ptr %477, i64 24
-  store ptr %604, ptr %622, align 8
-  br label %700
+595:                                              ; preds = %590, %584, %562, %553, %539
+  %596 = icmp ult i64 %478, 32
+  br i1 %596, label %597, label %605
 
-623:                                              ; preds = %593
-  %624 = lshr i64 %466, 8
-  %625 = trunc i64 %624 to i32
-  %626 = icmp eq i32 %625, 0
-  br i1 %626, label %639, label %627
+597:                                              ; preds = %595
+  %598 = add nuw i64 %478, %370
+  %599 = or i64 %598, 3
+  %600 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 1
+  store i64 %599, ptr %600, align 8
+  %601 = getelementptr inbounds i8, ptr %479, i64 %598
+  %602 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %601, i64 0, i32 1
+  %603 = load i64, ptr %602, align 8
+  %604 = or i64 %603, 1
+  store i64 %604, ptr %602, align 8
+  br label %711
 
-627:                                              ; preds = %623
-  %628 = icmp ugt i32 %625, 65535
-  br i1 %628, label %639, label %629
+605:                                              ; preds = %595
+  %606 = or disjoint i64 %370, 3
+  %607 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %479, i64 0, i32 1
+  store i64 %606, ptr %607, align 8
+  %608 = or i64 %478, 1
+  %609 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %489, i64 0, i32 1
+  store i64 %608, ptr %609, align 8
+  %610 = getelementptr inbounds i8, ptr %489, i64 %478
+  store i64 %478, ptr %610, align 8
+  %611 = icmp ult i64 %478, 256
+  br i1 %611, label %612, label %635
 
-629:                                              ; preds = %627
-  %630 = call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %625, i1 true)
-  %631 = shl nuw nsw i32 %630, 1
-  %632 = sub nuw nsw i32 38, %630
-  %633 = zext nneg i32 %632 to i64
-  %634 = lshr i64 %466, %633
-  %635 = trunc i64 %634 to i32
-  %636 = and i32 %635, 1
-  %637 = or disjoint i32 %636, %631
-  %638 = xor i32 %637, 62
-  br label %639
+612:                                              ; preds = %605
+  %613 = lshr i64 %478, 3
+  %614 = trunc i64 %613 to i32
+  %615 = shl nuw nsw i64 %613, 1
+  %616 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %615
+  %617 = load i32, ptr @__temen_dl._gm_, align 8
+  %618 = shl nuw i32 1, %614
+  %619 = and i32 %617, %618
+  %620 = icmp eq i32 %619, 0
+  br i1 %620, label %621, label %623
 
-639:                                              ; preds = %629, %627, %623
-  %640 = phi i32 [ %638, %629 ], [ 0, %623 ], [ 31, %627 ]
-  %641 = zext nneg i32 %640 to i64
-  %642 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %641
-  %643 = getelementptr inbounds nuw i8, ptr %477, i64 56
-  store i32 %640, ptr %643, align 8
-  %644 = getelementptr inbounds nuw i8, ptr %477, i64 32
-  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %644, i8 0, i64 16, i1 false)
-  %645 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %646 = shl nuw i32 1, %640
-  %647 = and i32 %645, %646
-  %648 = icmp eq i32 %647, 0
-  br i1 %648, label %649, label %654
+621:                                              ; preds = %612
+  %622 = or i32 %617, %618
+  store i32 %622, ptr @__temen_dl._gm_, align 8
+  br label %629
 
-649:                                              ; preds = %639
-  %650 = or i32 %645, %646
-  store i32 %650, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  store ptr %477, ptr %642, align 8
-  %651 = getelementptr inbounds nuw i8, ptr %477, i64 48
-  store ptr %642, ptr %651, align 8
-  %652 = getelementptr inbounds nuw i8, ptr %477, i64 24
-  store ptr %477, ptr %652, align 8
-  %653 = getelementptr inbounds nuw i8, ptr %477, i64 16
-  store ptr %477, ptr %653, align 8
-  br label %700
+623:                                              ; preds = %612
+  %624 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %616, i64 0, i32 2
+  %625 = load ptr, ptr %624, align 8
+  %626 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %627 = icmp ult ptr %625, %626
+  br i1 %627, label %628, label %629, !prof !8
 
-654:                                              ; preds = %639
-  %655 = load ptr, ptr %642, align 8
-  %656 = icmp eq i32 %640, 31
-  %657 = lshr i32 %640, 1
-  %658 = add nuw nsw i32 %657, 6
-  %659 = zext nneg i32 %658 to i64
-  %660 = sub nuw nsw i64 63, %659
-  %661 = select i1 %656, i64 0, i64 %660
-  %662 = shl i64 %466, %661
-  br label %663
-
-663:                                              ; preds = %670, %654
-  %664 = phi ptr [ %655, %654 ], [ %675, %670 ]
-  %665 = phi i64 [ %662, %654 ], [ %674, %670 ]
-  %666 = getelementptr inbounds nuw i8, ptr %664, i64 8
-  %667 = load i64, ptr %666, align 8
-  %668 = and i64 %667, -8
-  %669 = icmp eq i64 %668, %466
-  br i1 %669, label %686, label %670
-
-670:                                              ; preds = %663
-  %671 = getelementptr inbounds nuw i8, ptr %664, i64 32
-  %672 = lshr i64 %665, 63
-  %673 = getelementptr inbounds nuw ptr, ptr %671, i64 %672
-  %674 = shl i64 %665, 1
-  %675 = load ptr, ptr %673, align 8
-  %676 = icmp eq ptr %675, null
-  br i1 %676, label %677, label %663
-
-677:                                              ; preds = %670
-  %678 = getelementptr inbounds nuw ptr, ptr %671, i64 %672
-  %679 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %680 = icmp ult ptr %678, %679
-  br i1 %680, label %685, label %681, !prof !7
-
-681:                                              ; preds = %677
-  store ptr %477, ptr %678, align 8
-  %682 = getelementptr inbounds nuw i8, ptr %477, i64 48
-  store ptr %664, ptr %682, align 8
-  %683 = getelementptr inbounds nuw i8, ptr %477, i64 24
-  store ptr %477, ptr %683, align 8
-  %684 = getelementptr inbounds nuw i8, ptr %477, i64 16
-  store ptr %477, ptr %684, align 8
-  br label %700
-
-685:                                              ; preds = %677
-  call void @abort() #10
+628:                                              ; preds = %623
+  call void @llvm.trap()
   unreachable
 
-686:                                              ; preds = %663
-  %687 = getelementptr inbounds nuw i8, ptr %664, i64 16
-  %688 = load ptr, ptr %687, align 8
-  %689 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %690 = icmp uge ptr %664, %689
-  %691 = icmp uge ptr %688, %689
-  %692 = select i1 %690, i1 %691, i1 false, !prof !8
-  br i1 %692, label %693, label %698, !prof !8
+629:                                              ; preds = %623, %621
+  %630 = phi ptr [ %616, %621 ], [ %625, %623 ]
+  %631 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %616, i64 0, i32 2
+  store ptr %489, ptr %631, align 8
+  %632 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %630, i64 0, i32 3
+  store ptr %489, ptr %632, align 8
+  %633 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %489, i64 0, i32 2
+  store ptr %630, ptr %633, align 8
+  %634 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %489, i64 0, i32 3
+  store ptr %616, ptr %634, align 8
+  br label %711
 
-693:                                              ; preds = %686
-  %694 = getelementptr inbounds nuw i8, ptr %688, i64 24
-  store ptr %477, ptr %694, align 8
-  store ptr %477, ptr %687, align 8
-  %695 = getelementptr inbounds nuw i8, ptr %477, i64 16
-  store ptr %688, ptr %695, align 8
-  %696 = getelementptr inbounds nuw i8, ptr %477, i64 24
-  store ptr %664, ptr %696, align 8
-  %697 = getelementptr inbounds nuw i8, ptr %477, i64 48
-  store ptr null, ptr %697, align 8
-  br label %700
+635:                                              ; preds = %605
+  %636 = lshr i64 %478, 8
+  %637 = trunc i64 %636 to i32
+  %638 = icmp eq i32 %637, 0
+  br i1 %638, label %651, label %639
 
-698:                                              ; preds = %686
-  call void @abort() #10
+639:                                              ; preds = %635
+  %640 = icmp ugt i32 %637, 65535
+  br i1 %640, label %651, label %641
+
+641:                                              ; preds = %639
+  %642 = call i32 @llvm.ctlz.i32(i32 %637, i1 true), !range !14
+  %643 = shl nuw nsw i32 %642, 1
+  %644 = sub nuw nsw i32 38, %642
+  %645 = zext nneg i32 %644 to i64
+  %646 = lshr i64 %478, %645
+  %647 = trunc i64 %646 to i32
+  %648 = and i32 %647, 1
+  %649 = or disjoint i32 %648, %643
+  %650 = xor i32 %649, 62
+  br label %651
+
+651:                                              ; preds = %641, %639, %635
+  %652 = phi i32 [ %650, %641 ], [ 0, %635 ], [ 31, %639 ]
+  %653 = zext nneg i32 %652 to i64
+  %654 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %653
+  %655 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 6
+  store i32 %652, ptr %655, align 8
+  %656 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 4
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %656, i8 0, i64 16, i1 false)
+  %657 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %658 = shl nuw i32 1, %652
+  %659 = and i32 %657, %658
+  %660 = icmp eq i32 %659, 0
+  br i1 %660, label %661, label %666
+
+661:                                              ; preds = %651
+  %662 = or i32 %657, %658
+  store i32 %662, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %489, ptr %654, align 8
+  %663 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 5
+  store ptr %654, ptr %663, align 8
+  %664 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 3
+  store ptr %489, ptr %664, align 8
+  %665 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 2
+  store ptr %489, ptr %665, align 8
+  br label %711
+
+666:                                              ; preds = %651
+  %667 = load ptr, ptr %654, align 8
+  %668 = icmp eq i32 %652, 31
+  %669 = lshr i32 %652, 1
+  %670 = add nuw nsw i32 %669, 6
+  %671 = zext nneg i32 %670 to i64
+  %672 = sub nuw nsw i64 63, %671
+  %673 = select i1 %668, i64 0, i64 %672
+  %674 = shl i64 %478, %673
+  br label %675
+
+675:                                              ; preds = %682, %666
+  %676 = phi ptr [ %667, %666 ], [ %686, %682 ]
+  %677 = phi i64 [ %674, %666 ], [ %685, %682 ]
+  %678 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %676, i64 0, i32 1
+  %679 = load i64, ptr %678, align 8
+  %680 = and i64 %679, -8
+  %681 = icmp eq i64 %680, %478
+  br i1 %681, label %697, label %682
+
+682:                                              ; preds = %675
+  %683 = lshr i64 %677, 63
+  %684 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %676, i64 0, i32 4, i64 %683
+  %685 = shl i64 %677, 1
+  %686 = load ptr, ptr %684, align 8
+  %687 = icmp eq ptr %686, null
+  br i1 %687, label %688, label %675
+
+688:                                              ; preds = %682
+  %689 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %676, i64 0, i32 4, i64 %683
+  %690 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %691 = icmp ult ptr %689, %690
+  br i1 %691, label %696, label %692, !prof !8
+
+692:                                              ; preds = %688
+  store ptr %489, ptr %689, align 8
+  %693 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 5
+  store ptr %676, ptr %693, align 8
+  %694 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 3
+  store ptr %489, ptr %694, align 8
+  %695 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 2
+  store ptr %489, ptr %695, align 8
+  br label %711
+
+696:                                              ; preds = %688
+  call void @llvm.trap()
   unreachable
 
-699:                                              ; preds = %473
-  call void @abort() #10
+697:                                              ; preds = %675
+  %698 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %676, i64 0, i32 2
+  %699 = load ptr, ptr %698, align 8
+  %700 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %701 = icmp uge ptr %676, %700
+  %702 = icmp uge ptr %699, %700
+  %703 = select i1 %701, i1 %702, i1 false
+  br i1 %703, label %704, label %709, !prof !9
+
+704:                                              ; preds = %697
+  %705 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %699, i64 0, i32 3
+  store ptr %489, ptr %705, align 8
+  store ptr %489, ptr %698, align 8
+  %706 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 2
+  store ptr %699, ptr %706, align 8
+  %707 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 3
+  store ptr %676, ptr %707, align 8
+  %708 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 5
+  store ptr null, ptr %708, align 8
+  br label %711
+
+709:                                              ; preds = %697
+  call void @llvm.trap()
   unreachable
 
-700:                                              ; preds = %693, %681, %649, %617, %585
-  %701 = getelementptr inbounds nuw i8, ptr %467, i64 16
-  br label %1176
+710:                                              ; preds = %488, %485
+  call void @llvm.trap()
+  unreachable
 
-702:                                              ; preds = %469, %465, %426, %355, %353, %164, %85
-  %703 = phi i64 [ -1, %353 ], [ %357, %355 ], [ %44, %85 ], [ %44, %164 ], [ %357, %469 ], [ %357, %465 ], [ %357, %426 ]
-  %704 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %705 = icmp ugt i64 %703, %704
-  br i1 %705, label %726, label %706
+711:                                              ; preds = %704, %692, %661, %629, %597
+  %712 = getelementptr inbounds i8, ptr %479, i64 16
+  br label %1143
 
-706:                                              ; preds = %702
-  %707 = sub nuw i64 %704, %703
-  %708 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %709 = icmp ugt i64 %707, 31
-  br i1 %709, label %710, label %717
+713:                                              ; preds = %481, %477, %438, %368, %366, %179, %100
+  %714 = phi i64 [ %370, %368 ], [ -1, %366 ], [ %59, %179 ], [ %59, %100 ], [ %370, %481 ], [ %370, %477 ], [ %370, %438 ]
+  %715 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %716 = icmp ugt i64 %714, %715
+  br i1 %716, label %737, label %717
 
-710:                                              ; preds = %706
-  %711 = getelementptr inbounds nuw i8, ptr %708, i64 %703
-  store ptr %711, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  store i64 %707, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %712 = or i64 %707, 1
-  %713 = getelementptr inbounds nuw i8, ptr %711, i64 8
-  store i64 %712, ptr %713, align 8
-  %714 = getelementptr inbounds nuw i8, ptr %708, i64 %704
-  store i64 %707, ptr %714, align 8
-  %715 = or i64 %703, 3
-  %716 = getelementptr inbounds nuw i8, ptr %708, i64 8
-  store i64 %715, ptr %716, align 8
-  br label %724
+717:                                              ; preds = %713
+  %718 = sub i64 %715, %714
+  %719 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %720 = icmp ugt i64 %718, 31
+  br i1 %720, label %721, label %728
 
-717:                                              ; preds = %706
-  store i64 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr null, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %718 = or i64 %704, 3
-  %719 = getelementptr inbounds nuw i8, ptr %708, i64 8
-  store i64 %718, ptr %719, align 8
-  %720 = getelementptr inbounds nuw i8, ptr %708, i64 %704
-  %721 = getelementptr inbounds nuw i8, ptr %720, i64 8
-  %722 = load i64, ptr %721, align 8
-  %723 = or i64 %722, 1
-  store i64 %723, ptr %721, align 8
-  br label %724
+721:                                              ; preds = %717
+  %722 = getelementptr inbounds i8, ptr %719, i64 %714
+  store ptr %722, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  store i64 %718, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %723 = or i64 %718, 1
+  %724 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %722, i64 0, i32 1
+  store i64 %723, ptr %724, align 8
+  %725 = getelementptr inbounds i8, ptr %719, i64 %715
+  store i64 %718, ptr %725, align 8
+  %726 = or i64 %714, 3
+  %727 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %719, i64 0, i32 1
+  store i64 %726, ptr %727, align 8
+  br label %735
 
-724:                                              ; preds = %717, %710
-  %725 = getelementptr inbounds nuw i8, ptr %708, i64 16
-  br label %1176
+728:                                              ; preds = %717
+  store i64 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr null, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %729 = or i64 %715, 3
+  %730 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %719, i64 0, i32 1
+  store i64 %729, ptr %730, align 8
+  %731 = getelementptr inbounds i8, ptr %719, i64 %715
+  %732 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %731, i64 0, i32 1
+  %733 = load i64, ptr %732, align 8
+  %734 = or i64 %733, 1
+  store i64 %734, ptr %732, align 8
+  br label %735
 
-726:                                              ; preds = %702
-  %727 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %728 = icmp ult i64 %703, %727
-  br i1 %728, label %729, label %738
+735:                                              ; preds = %728, %721
+  %736 = getelementptr inbounds i8, ptr %719, i64 16
+  br label %1143
 
-729:                                              ; preds = %726
-  %730 = sub nuw i64 %727, %703
-  store i64 %730, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %731 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %732 = getelementptr inbounds nuw i8, ptr %731, i64 %703
-  store ptr %732, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %733 = or i64 %730, 1
-  %734 = getelementptr inbounds nuw i8, ptr %732, i64 8
-  store i64 %733, ptr %734, align 8
-  %735 = or i64 %703, 3
-  %736 = getelementptr inbounds nuw i8, ptr %731, i64 8
-  store i64 %735, ptr %736, align 8
-  %737 = getelementptr inbounds nuw i8, ptr %731, i64 16
-  br label %1176
+737:                                              ; preds = %713
+  %738 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %739 = icmp ult i64 %714, %738
+  br i1 %739, label %740, label %749
 
-738:                                              ; preds = %726
-  %739 = load i64, ptr @__temen_dl.mparams, align 8
-  %740 = icmp eq i64 %739, 0
-  br i1 %740, label %741, label %759
+740:                                              ; preds = %737
+  %741 = sub i64 %738, %714
+  store i64 %741, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %742 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %743 = getelementptr inbounds i8, ptr %742, i64 %714
+  store ptr %743, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %744 = or i64 %741, 1
+  %745 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %743, i64 0, i32 1
+  store i64 %744, ptr %745, align 8
+  %746 = or i64 %714, 3
+  %747 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %742, i64 0, i32 1
+  store i64 %746, ptr %747, align 8
+  %748 = getelementptr inbounds i8, ptr %742, i64 16
+  br label %1143
 
-741:                                              ; preds = %738
-  %742 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %743 = icmp eq i32 %742, 0
-  br i1 %743, label %751, label %744
+749:                                              ; preds = %737
+  %750 = load i64, ptr @__temen_dl.mparams, align 8
+  %751 = icmp eq i64 %750, 0
+  br i1 %751, label %752, label %786
 
-744:                                              ; preds = %750, %741
-  %745 = load volatile i32, ptr @__temen_dl.malloc_global_mutex, align 4
-  %746 = icmp eq i32 %745, 0
-  br i1 %746, label %747, label %750
+752:                                              ; preds = %749
+  %753 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
+  %754 = icmp eq i32 %753, 0
+  br i1 %754, label %762, label %755
 
-747:                                              ; preds = %744
-  %748 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %749 = icmp eq i32 %748, 0
-  br i1 %749, label %751, label %750
+755:                                              ; preds = %761, %752
+  %756 = load volatile i32, ptr @__temen_dl.malloc_global_mutex, align 4
+  %757 = icmp eq i32 %756, 0
+  br i1 %757, label %758, label %761
 
-750:                                              ; preds = %747, %744
-  br label %744, !llvm.loop !5
+758:                                              ; preds = %755
+  %759 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
+  %760 = icmp eq i32 %759, 0
+  br i1 %760, label %762, label %761
 
-751:                                              ; preds = %747, %741
-  %752 = load i64, ptr @__temen_dl.mparams, align 8
-  %753 = icmp eq i64 %752, 0
-  br i1 %753, label %754, label %758
+761:                                              ; preds = %758, %755
+  br label %755, !llvm.loop !5
 
-754:                                              ; preds = %751
-  call void @llvm.lifetime.start.p0(ptr nonnull %2) #9
-  store i64 65536, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
-  store i64 4096, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 8), align 8
-  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 24), i8 -1, i64 16, i1 false)
-  store i32 2, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 40), align 8
-  store i32 2, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  store i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
-  %755 = ptrtoint ptr %2 to i64
-  %756 = and i64 %755, -16
-  %757 = xor i64 %756, 1431655768
-  store volatile i64 %757, ptr @__temen_dl.mparams, align 8
-  call void @llvm.lifetime.end.p0(ptr nonnull %2) #9
-  br label %758
+762:                                              ; preds = %758, %752
+  %763 = load i64, ptr @__temen_dl.mparams, align 8
+  %764 = icmp eq i64 %763, 0
+  br i1 %764, label %765, label %784
 
-758:                                              ; preds = %754, %751
+765:                                              ; preds = %762
+  call void @llvm.lifetime.start.p0(i64 8, ptr nonnull %2) #8
+  %766 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %767 = icmp eq i64 %766, 0
+  br i1 %767, label %768, label %775
+
+768:                                              ; preds = %765
+  %769 = call i64 @__vm_page_size() #8
+  %770 = icmp sgt i64 %769, 4095
+  %771 = call i64 @llvm.ctpop.i64(i64 %769), !range !7
+  %772 = icmp ult i64 %771, 2
+  %773 = select i1 %770, i1 %772, i1 false
+  %774 = select i1 %773, i64 %769, i64 4096
+  store i64 %774, ptr @__temen_dl.temen_page_sz, align 8
+  br label %775
+
+775:                                              ; preds = %768, %765
+  %776 = phi i64 [ %774, %768 ], [ %766, %765 ]
+  %777 = call i64 @llvm.ctpop.i64(i64 %776), !range !7
+  %778 = icmp ult i64 %777, 2
+  br i1 %778, label %780, label %779
+
+779:                                              ; preds = %775
+  call void @llvm.trap()
+  unreachable
+
+780:                                              ; preds = %775
+  store i64 65536, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
+  store i64 %776, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 1), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 3), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 5), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  store i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
+  %781 = ptrtoint ptr %2 to i64
+  %782 = and i64 %781, -16
+  %783 = xor i64 %782, 1431655768
+  store volatile i64 %783, ptr @__temen_dl.mparams, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull %2) #8
+  br label %784
+
+784:                                              ; preds = %780, %762
   store atomic i32 0, ptr @__temen_dl.malloc_global_mutex release, align 4
-  br label %759
+  %785 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  br label %786
 
-759:                                              ; preds = %758, %738
-  %760 = add i64 %703, 96
-  %761 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
-  %762 = add i64 %703, 95
-  %763 = add i64 %761, %762
-  %764 = sub i64 0, %761
-  %765 = and i64 %763, %764
-  %766 = icmp ugt i64 %765, %703
-  br i1 %766, label %767, label %1176
+786:                                              ; preds = %784, %749
+  %787 = phi i64 [ %785, %784 ], [ %738, %749 ]
+  %788 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  %789 = and i32 %788, 1
+  %790 = icmp eq i32 %789, 0
+  %791 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 3), align 8
+  %792 = icmp ugt i64 %791, %714
+  %793 = select i1 %790, i1 true, i1 %792
+  %794 = icmp eq i64 %787, 0
+  %795 = select i1 %793, i1 true, i1 %794
+  br i1 %795, label %843, label %796
 
-767:                                              ; preds = %759
-  %768 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 872), align 8
-  %769 = icmp eq i64 %768, 0
-  br i1 %769, label %776, label %770
+796:                                              ; preds = %786
+  %797 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 1), align 8
+  %798 = add i64 %714, 62
+  %799 = add i64 %798, %797
+  %800 = sub i64 0, %797
+  %801 = and i64 %799, %800
+  %802 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 14), align 8
+  %803 = icmp eq i64 %802, 0
+  br i1 %803, label %812, label %804
 
-770:                                              ; preds = %767
-  %771 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 856), align 8
-  %772 = add i64 %771, %765
-  %773 = icmp ule i64 %772, %771
-  %774 = icmp ugt i64 %772, %768
-  %775 = or i1 %773, %774
-  br i1 %775, label %1176, label %776
+804:                                              ; preds = %796
+  %805 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %806 = add i64 %805, %801
+  %807 = icmp ugt i64 %806, %805
+  %808 = icmp ule i64 %806, %802
+  %809 = and i1 %807, %808
+  %810 = icmp ugt i64 %801, %714
+  %811 = select i1 %809, i1 %810, i1 false
+  br i1 %811, label %814, label %843
 
-776:                                              ; preds = %770, %767
-  %777 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  %778 = and i32 %777, 4
-  %779 = icmp eq i32 %778, 0
-  br i1 %779, label %780, label %888
+812:                                              ; preds = %796
+  %813 = icmp ugt i64 %801, %714
+  br i1 %813, label %814, label %843
 
-780:                                              ; preds = %776
-  %781 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %782 = icmp eq ptr %781, null
-  br i1 %782, label %796, label %783
+814:                                              ; preds = %812, %804
+  %815 = call fastcc ptr @__temen_dl.temen_mmap(i64 noundef %801)
+  %816 = icmp eq ptr %815, inttoptr (i64 -1 to ptr)
+  br i1 %816, label %843, label %817
 
-783:                                              ; preds = %792, %780
-  %784 = phi ptr [ %794, %792 ], [ getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), %780 ]
-  %785 = load ptr, ptr %784, align 8
-  %786 = icmp ult ptr %781, %785
-  br i1 %786, label %792, label %787
+817:                                              ; preds = %814
+  %818 = getelementptr inbounds i8, ptr %815, i64 16
+  %819 = ptrtoint ptr %818 to i64
+  %820 = sub i64 0, %819
+  %821 = and i64 %820, 15
+  %822 = sub i64 %801, %821
+  %823 = add i64 %822, -32
+  %824 = getelementptr inbounds i8, ptr %815, i64 %821
+  store i64 %821, ptr %824, align 8
+  %825 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %824, i64 0, i32 1
+  store i64 %823, ptr %825, align 8
+  %826 = getelementptr inbounds i8, ptr %824, i64 %823
+  %827 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %826, i64 0, i32 1
+  store i64 11, ptr %827, align 8
+  %828 = getelementptr i8, ptr %815, i64 %801
+  %829 = getelementptr i8, ptr %828, i64 -16
+  store i64 0, ptr %829, align 8
+  %830 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %831 = icmp eq ptr %830, null
+  %832 = icmp ult ptr %815, %830
+  %833 = or i1 %831, %832
+  br i1 %833, label %834, label %835
 
-787:                                              ; preds = %783
-  %788 = getelementptr inbounds nuw i8, ptr %784, i64 8
-  %789 = load i64, ptr %788, align 8
-  %790 = getelementptr inbounds nuw i8, ptr %785, i64 %789
-  %791 = icmp ult ptr %781, %790
-  br i1 %791, label %796, label %792
+834:                                              ; preds = %817
+  store ptr %815, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  br label %835
 
-792:                                              ; preds = %787, %783
-  %793 = getelementptr inbounds nuw i8, ptr %784, i64 16
-  %794 = load ptr, ptr %793, align 8
-  %795 = icmp eq ptr %794, null
-  br i1 %795, label %796, label %783
+835:                                              ; preds = %834, %817
+  %836 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %837 = add i64 %836, %801
+  store i64 %837, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %838 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 13), align 8
+  %839 = icmp ugt i64 %837, %838
+  br i1 %839, label %840, label %841
 
-796:                                              ; preds = %792, %787, %780
-  %797 = phi ptr [ null, %780 ], [ %784, %787 ], [ null, %792 ]
-  %798 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %799 = icmp eq i32 %798, 0
-  br i1 %799, label %807, label %800
+840:                                              ; preds = %835
+  store i64 %837, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 13), align 8
+  br label %841
 
-800:                                              ; preds = %806, %796
-  %801 = load volatile i32, ptr @__temen_dl.malloc_global_mutex, align 4
-  %802 = icmp eq i32 %801, 0
-  br i1 %802, label %803, label %806
+841:                                              ; preds = %840, %835
+  %842 = getelementptr inbounds i8, ptr %824, i64 16
+  br label %1143
 
-803:                                              ; preds = %800
-  %804 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %805 = icmp eq i32 %804, 0
-  br i1 %805, label %807, label %806
+843:                                              ; preds = %814, %812, %804, %786
+  %844 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
+  %845 = add i64 %714, 95
+  %846 = add i64 %845, %844
+  %847 = sub i64 0, %844
+  %848 = and i64 %846, %847
+  %849 = icmp ugt i64 %848, %714
+  br i1 %849, label %850, label %1143
 
-806:                                              ; preds = %803, %800
-  br label %800, !llvm.loop !5
+850:                                              ; preds = %843
+  %851 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 14), align 8
+  %852 = icmp eq i64 %851, 0
+  br i1 %852, label %859, label %853
 
-807:                                              ; preds = %803, %796
-  %808 = icmp eq ptr %797, null
-  br i1 %808, label %809, label %841
+853:                                              ; preds = %850
+  %854 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %855 = add i64 %854, %848
+  %856 = icmp ugt i64 %855, %854
+  %857 = icmp ule i64 %855, %851
+  %858 = and i1 %856, %857
+  br i1 %858, label %859, label %1143
 
-809:                                              ; preds = %807
-  %810 = call ptr @__temen_sbrk(i64 noundef 0) #9
-  %811 = icmp eq ptr %810, inttoptr (i64 -1 to ptr)
-  br i1 %811, label %881, label %812
+859:                                              ; preds = %853, %850
+  %860 = call fastcc ptr @__temen_dl.temen_mmap(i64 noundef %848)
+  %861 = icmp ne ptr %860, inttoptr (i64 -1 to ptr)
+  %862 = zext i1 %861 to i32
+  %863 = select i1 %861, i64 %848, i64 0
+  br i1 %861, label %864, label %1143
 
-812:                                              ; preds = %809
-  %813 = ptrtoint ptr %810 to i64
-  %814 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 8), align 8
-  %815 = add i64 %814, -1
-  %816 = and i64 %815, %813
-  %817 = icmp eq i64 %816, 0
-  br i1 %817, label %824, label %818
+864:                                              ; preds = %859
+  %865 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %866 = add i64 %865, %848
+  store i64 %866, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %867 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 13), align 8
+  %868 = icmp ugt i64 %866, %867
+  br i1 %868, label %869, label %870
 
-818:                                              ; preds = %812
-  %819 = add i64 %815, %813
-  %820 = sub i64 0, %814
-  %821 = and i64 %819, %820
-  %822 = sub i64 %765, %813
-  %823 = add i64 %822, %821
-  br label %824
+869:                                              ; preds = %864
+  store i64 %866, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 13), align 8
+  br label %870
 
-824:                                              ; preds = %818, %812
-  %825 = phi i64 [ %765, %812 ], [ %823, %818 ]
-  %826 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 856), align 8
-  %827 = add i64 %826, %825
-  %828 = icmp ugt i64 %825, %703
-  %829 = icmp ult i64 %825, 9223372036854775807
-  %830 = and i1 %828, %829
-  br i1 %830, label %831, label %881
+870:                                              ; preds = %869, %864
+  %871 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %872 = icmp eq ptr %871, null
+  br i1 %872, label %873, label %917
 
-831:                                              ; preds = %824
-  %832 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 872), align 8
-  %833 = icmp eq i64 %832, 0
-  br i1 %833, label %838, label %834
+873:                                              ; preds = %870
+  %874 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %875 = icmp eq ptr %874, null
+  %876 = icmp ult ptr %860, %874
+  %877 = or i1 %875, %876
+  br i1 %877, label %878, label %879
 
-834:                                              ; preds = %831
-  %835 = icmp ule i64 %827, %826
-  %836 = icmp ugt i64 %827, %832
-  %837 = or i1 %835, %836
-  br i1 %837, label %881, label %838
+878:                                              ; preds = %873
+  store ptr %860, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  br label %879
 
-838:                                              ; preds = %834, %831
-  %839 = call ptr @__temen_sbrk(i64 noundef %825) #9
-  %840 = icmp eq ptr %839, %810
-  br i1 %840, label %885, label %858
-
-841:                                              ; preds = %807
-  %842 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %843 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
-  %844 = sub i64 %762, %842
-  %845 = add i64 %844, %843
-  %846 = sub i64 0, %843
-  %847 = and i64 %845, %846
-  %848 = icmp ult i64 %847, 9223372036854775807
-  br i1 %848, label %849, label %881
-
-849:                                              ; preds = %841
-  %850 = call ptr @__temen_sbrk(i64 noundef %847) #9
-  %851 = load ptr, ptr %797, align 8
-  %852 = getelementptr inbounds nuw i8, ptr %797, i64 8
-  %853 = load i64, ptr %852, align 8
-  %854 = getelementptr inbounds nuw i8, ptr %851, i64 %853
-  %855 = icmp eq ptr %850, %854
-  br i1 %855, label %856, label %858
-
-856:                                              ; preds = %849
-  %857 = icmp eq ptr %850, inttoptr (i64 -1 to ptr)
-  br i1 %857, label %881, label %885
-
-858:                                              ; preds = %849, %838
-  %859 = phi i64 [ %825, %838 ], [ %847, %849 ]
-  %860 = phi ptr [ %839, %838 ], [ %850, %849 ]
-  %861 = sub nsw i64 0, %859
-  %862 = icmp ne ptr %860, inttoptr (i64 -1 to ptr)
-  %863 = icmp ult i64 %859, %760
-  %864 = and i1 %863, %862
-  br i1 %864, label %865, label %879
-
-865:                                              ; preds = %858
-  %866 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
-  %867 = sub i64 %762, %859
-  %868 = add i64 %867, %866
-  %869 = sub i64 0, %866
-  %870 = and i64 %868, %869
-  %871 = icmp ult i64 %870, 9223372036854775807
-  br i1 %871, label %872, label %885
-
-872:                                              ; preds = %865
-  %873 = call ptr @__temen_sbrk(i64 noundef %870) #9
-  %874 = icmp eq ptr %873, inttoptr (i64 -1 to ptr)
-  br i1 %874, label %877, label %875
-
-875:                                              ; preds = %872
-  %876 = add nuw i64 %870, %859
-  br label %885
-
-877:                                              ; preds = %872
-  %878 = call ptr @__temen_sbrk(i64 noundef %861) #9
+879:                                              ; preds = %878, %873
+  store ptr %860, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), align 8
+  store i64 %848, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 1), align 8
+  store i32 1, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 3), align 8
+  %880 = load i64, ptr @__temen_dl.mparams, align 8
+  store i64 %880, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 9), align 8
+  store i64 4095, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 8), align 8
   br label %881
 
-879:                                              ; preds = %858
-  %880 = icmp eq ptr %860, inttoptr (i64 -1 to ptr)
-  br i1 %880, label %881, label %885
+881:                                              ; preds = %881, %879
+  %882 = phi i64 [ 0, %879 ], [ %902, %881 ]
+  %883 = shl nuw nsw i64 %882, 1
+  %884 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %883
+  %885 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %884, i64 0, i32 3
+  store ptr %884, ptr %885, align 8
+  %886 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %884, i64 0, i32 2
+  store ptr %884, ptr %886, align 8
+  %887 = shl nuw i64 %882, 1
+  %888 = or disjoint i64 %887, 2
+  %889 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %888
+  %890 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %889, i64 0, i32 3
+  store ptr %889, ptr %890, align 8
+  %891 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %889, i64 0, i32 2
+  store ptr %889, ptr %891, align 8
+  %892 = shl nuw i64 %882, 1
+  %893 = or disjoint i64 %892, 4
+  %894 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %893
+  %895 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %894, i64 0, i32 3
+  store ptr %894, ptr %895, align 8
+  %896 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %894, i64 0, i32 2
+  store ptr %894, ptr %896, align 8
+  %897 = shl nuw i64 %882, 1
+  %898 = or disjoint i64 %897, 6
+  %899 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %898
+  %900 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %899, i64 0, i32 3
+  store ptr %899, ptr %900, align 8
+  %901 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %899, i64 0, i32 2
+  store ptr %899, ptr %901, align 8
+  %902 = add nuw nsw i64 %882, 4
+  %903 = icmp eq i64 %902, 32
+  br i1 %903, label %904, label %881, !llvm.loop !18
 
-881:                                              ; preds = %879, %877, %856, %841, %834, %824, %809
-  %882 = phi i64 [ 0, %879 ], [ %847, %856 ], [ 0, %877 ], [ 0, %834 ], [ 0, %809 ], [ 0, %824 ], [ 0, %841 ]
-  %883 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  %884 = or i32 %883, 4
-  store i32 %884, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  br label %885
+904:                                              ; preds = %881
+  %905 = add i64 %863, -80
+  %906 = getelementptr inbounds i8, ptr %860, i64 16
+  %907 = ptrtoint ptr %906 to i64
+  %908 = sub i64 0, %907
+  %909 = and i64 %908, 15
+  %910 = getelementptr inbounds i8, ptr %860, i64 %909
+  %911 = sub i64 %905, %909
+  store ptr %910, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  store i64 %911, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %912 = or i64 %911, 1
+  %913 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %910, i64 0, i32 1
+  store i64 %912, ptr %913, align 8
+  %914 = getelementptr inbounds i8, ptr %860, i64 %905
+  %915 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %914, i64 0, i32 1
+  store i64 80, ptr %915, align 8
+  %916 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i64 %916, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  br label %1131
 
-885:                                              ; preds = %881, %879, %875, %865, %856, %838
-  %886 = phi i64 [ %847, %856 ], [ %882, %881 ], [ %859, %879 ], [ %825, %838 ], [ %876, %875 ], [ %859, %865 ]
-  %887 = phi ptr [ %850, %856 ], [ inttoptr (i64 -1 to ptr), %881 ], [ %860, %879 ], [ %810, %838 ], [ %860, %875 ], [ %860, %865 ]
-  store atomic i32 0, ptr @__temen_dl.malloc_global_mutex release, align 4
-  br label %888
+917:                                              ; preds = %924, %870
+  %918 = phi ptr [ %926, %924 ], [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %870 ]
+  %919 = load ptr, ptr %918, align 8
+  %920 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %918, i64 0, i32 1
+  %921 = load i64, ptr %920, align 8
+  %922 = getelementptr inbounds i8, ptr %919, i64 %921
+  %923 = icmp eq ptr %860, %922
+  br i1 %923, label %928, label %924
 
-888:                                              ; preds = %885, %776
-  %889 = phi i64 [ 0, %776 ], [ %886, %885 ]
-  %890 = phi ptr [ inttoptr (i64 -1 to ptr), %776 ], [ %887, %885 ]
-  %891 = icmp eq ptr %890, inttoptr (i64 -1 to ptr)
-  %892 = icmp ult i64 %765, 9223372036854775807
-  %893 = and i1 %892, %891
-  br i1 %893, label %894, label %918
+924:                                              ; preds = %917
+  %925 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %918, i64 0, i32 2
+  %926 = load ptr, ptr %925, align 8
+  %927 = icmp eq ptr %926, null
+  br i1 %927, label %954, label %917, !llvm.loop !19
 
-894:                                              ; preds = %888
-  %895 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %896 = icmp eq i32 %895, 0
-  br i1 %896, label %904, label %897
+928:                                              ; preds = %917
+  %929 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %918, i64 0, i32 3
+  %930 = load i32, ptr %929, align 8
+  %931 = and i32 %930, 9
+  %932 = icmp ne i32 %931, 1
+  %933 = icmp ult ptr %871, %919
+  %934 = or i1 %933, %932
+  %935 = icmp uge ptr %871, %860
+  %936 = or i1 %935, %934
+  br i1 %936, label %954, label %937
 
-897:                                              ; preds = %903, %894
-  %898 = load volatile i32, ptr @__temen_dl.malloc_global_mutex, align 4
-  %899 = icmp eq i32 %898, 0
-  br i1 %899, label %900, label %903
+937:                                              ; preds = %928
+  %938 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %918, i64 0, i32 1
+  %939 = add i64 %921, %863
+  store i64 %939, ptr %938, align 8
+  %940 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %941 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %942 = add i64 %941, %863
+  %943 = getelementptr inbounds i8, ptr %940, i64 16
+  %944 = ptrtoint ptr %943 to i64
+  %945 = sub i64 0, %944
+  %946 = and i64 %945, 15
+  %947 = getelementptr inbounds i8, ptr %940, i64 %946
+  %948 = sub i64 %942, %946
+  store ptr %947, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  store i64 %948, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %949 = or i64 %948, 1
+  %950 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %947, i64 0, i32 1
+  store i64 %949, ptr %950, align 8
+  %951 = getelementptr inbounds i8, ptr %940, i64 %942
+  %952 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %951, i64 0, i32 1
+  store i64 80, ptr %952, align 8
+  %953 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i64 %953, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  br label %1131
 
-900:                                              ; preds = %897
-  %901 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
-  %902 = icmp eq i32 %901, 0
-  br i1 %902, label %904, label %903
+954:                                              ; preds = %928, %924
+  %955 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %956 = icmp ult ptr %860, %955
+  br i1 %956, label %957, label %958
 
-903:                                              ; preds = %900, %897
-  br label %897, !llvm.loop !5
+957:                                              ; preds = %954
+  store ptr %860, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  br label %958
 
-904:                                              ; preds = %900, %894
-  %905 = call ptr @__temen_sbrk(i64 noundef %765) #9
-  %906 = call ptr @__temen_sbrk(i64 noundef 0) #9
-  store atomic i32 0, ptr @__temen_dl.malloc_global_mutex release, align 4
-  %907 = icmp ne ptr %905, inttoptr (i64 -1 to ptr)
-  %908 = icmp ne ptr %906, inttoptr (i64 -1 to ptr)
-  %909 = select i1 %907, i1 %908, i1 false
-  %910 = icmp ult ptr %905, %906
-  %911 = select i1 %909, i1 %910, i1 false
-  br i1 %911, label %912, label %1176
+958:                                              ; preds = %957, %954
+  %959 = getelementptr inbounds i8, ptr %860, i64 %863
+  br label %960
 
-912:                                              ; preds = %904
-  %913 = ptrtoint ptr %906 to i64
-  %914 = ptrtoint ptr %905 to i64
-  %915 = sub i64 %913, %914
-  %916 = add i64 %703, 80
-  %917 = icmp ugt i64 %915, %916
-  br i1 %917, label %919, label %1176
+960:                                              ; preds = %964, %958
+  %961 = phi ptr [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %958 ], [ %966, %964 ]
+  %962 = load ptr, ptr %961, align 8
+  %963 = icmp eq ptr %962, %959
+  br i1 %963, label %968, label %964
 
-918:                                              ; preds = %888
-  br i1 %891, label %1176, label %919
+964:                                              ; preds = %960
+  %965 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %961, i64 0, i32 2
+  %966 = load ptr, ptr %965, align 8
+  %967 = icmp eq ptr %966, null
+  br i1 %967, label %973, label %960, !llvm.loop !20
 
-919:                                              ; preds = %918, %912
-  %920 = phi ptr [ %890, %918 ], [ %905, %912 ]
-  %921 = phi i64 [ %889, %918 ], [ %915, %912 ]
-  %922 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 856), align 8
-  %923 = add i64 %922, %921
-  store i64 %923, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 856), align 8
-  %924 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 864), align 8
-  %925 = icmp ugt i64 %923, %924
-  br i1 %925, label %926, label %927
+968:                                              ; preds = %960
+  %969 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %961, i64 0, i32 3
+  %970 = load i32, ptr %969, align 8
+  %971 = and i32 %970, 9
+  %972 = icmp eq i32 %971, 1
+  br i1 %972, label %1126, label %973
 
-926:                                              ; preds = %919
-  store i64 %923, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 864), align 8
-  br label %927
+973:                                              ; preds = %968, %964
+  br label %974
 
-927:                                              ; preds = %926, %919
-  %928 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %929 = icmp eq ptr %928, null
-  br i1 %929, label %930, label %950
+974:                                              ; preds = %983, %973
+  %975 = phi ptr [ %985, %983 ], [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %973 ]
+  %976 = load ptr, ptr %975, align 8
+  %977 = icmp ugt ptr %976, %871
+  br i1 %977, label %983, label %978
 
-930:                                              ; preds = %927
-  %931 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %932 = icmp eq ptr %931, null
-  %933 = icmp ult ptr %920, %931
-  %934 = or i1 %932, %933
-  br i1 %934, label %935, label %936
+978:                                              ; preds = %974
+  %979 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %975, i64 0, i32 1
+  %980 = load i64, ptr %979, align 8
+  %981 = getelementptr inbounds i8, ptr %976, i64 %980
+  %982 = icmp ugt ptr %981, %871
+  br i1 %982, label %986, label %983
 
-935:                                              ; preds = %930
-  store ptr %920, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  br label %936
+983:                                              ; preds = %978, %974
+  %984 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %975, i64 0, i32 2
+  %985 = load ptr, ptr %984, align 8, !nonnull !21, !noundef !21
+  br label %974
 
-936:                                              ; preds = %935, %930
-  store ptr %920, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), align 8
-  store i64 %921, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 896), align 8
-  store i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 912), align 8
-  %937 = load i64, ptr @__temen_dl.mparams, align 8
-  store i64 %937, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 64), align 8
-  store i64 -1, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 56), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 96), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 88), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 88), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 112), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 88), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 104), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 104), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 128), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 104), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 120), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 120), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 144), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 120), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 136), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 136), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 160), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 136), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 152), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 152), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 176), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 152), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 168), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 168), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 192), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 168), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 184), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 184), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 208), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 184), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 200), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 200), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 224), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 200), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 216), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 216), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 240), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 216), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 232), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 232), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 256), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 232), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 248), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 248), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 272), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 248), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 264), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 264), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 288), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 264), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 280), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 280), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 304), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 280), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 296), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 296), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 320), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 296), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 312), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 312), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 336), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 312), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 328), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 328), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 352), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 328), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 344), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 344), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 368), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 344), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 360), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 360), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 384), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 360), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 376), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 376), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 400), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 376), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 392), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 392), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 416), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 392), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 408), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 408), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 432), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 408), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 424), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 424), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 448), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 424), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 440), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 440), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 464), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 440), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 456), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 456), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 480), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 456), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 472), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 472), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 496), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 472), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 488), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 488), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 512), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 488), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 504), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 504), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 528), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 504), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 520), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 520), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 544), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 520), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 536), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 536), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 560), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 536), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 552), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 552), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 576), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 552), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 568), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 568), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 592), align 8
-  store ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 568), ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 584), align 8
-  %938 = add i64 %921, -80
-  %939 = getelementptr inbounds nuw i8, ptr %920, i64 16
-  %940 = ptrtoint ptr %939 to i64
-  %941 = sub i64 0, %940
-  %942 = and i64 %941, 15
-  %943 = getelementptr inbounds nuw i8, ptr %920, i64 %942
-  %944 = sub i64 %938, %942
-  store ptr %943, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  store i64 %944, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %945 = or i64 %944, 1
-  %946 = getelementptr inbounds nuw i8, ptr %943, i64 8
-  store i64 %945, ptr %946, align 8
-  %947 = getelementptr inbounds nuw i8, ptr %920, i64 %938
-  %948 = getelementptr inbounds nuw i8, ptr %947, i64 8
-  store i64 80, ptr %948, align 8
-  %949 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 32), align 8
-  store i64 %949, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 48), align 8
-  br label %1164
+986:                                              ; preds = %978
+  %987 = getelementptr inbounds i8, ptr %981, i64 -95
+  %988 = getelementptr inbounds i8, ptr %981, i64 -79
+  %989 = ptrtoint ptr %988 to i64
+  %990 = sub i64 0, %989
+  %991 = and i64 %990, 15
+  %992 = getelementptr inbounds i8, ptr %987, i64 %991
+  %993 = getelementptr inbounds i8, ptr %871, i64 32
+  %994 = icmp ult ptr %992, %993
+  %995 = select i1 %994, ptr %871, ptr %992
+  %996 = getelementptr inbounds i8, ptr %995, i64 16
+  %997 = getelementptr inbounds i8, ptr %995, i64 48
+  %998 = add i64 %863, -80
+  %999 = getelementptr inbounds i8, ptr %860, i64 16
+  %1000 = ptrtoint ptr %999 to i64
+  %1001 = sub i64 0, %1000
+  %1002 = and i64 %1001, 15
+  %1003 = getelementptr inbounds i8, ptr %860, i64 %1002
+  %1004 = sub i64 %998, %1002
+  store ptr %1003, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  store i64 %1004, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %1005 = or i64 %1004, 1
+  %1006 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1003, i64 0, i32 1
+  store i64 %1005, ptr %1006, align 8
+  %1007 = getelementptr inbounds i8, ptr %860, i64 %998
+  %1008 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1007, i64 0, i32 1
+  store i64 80, ptr %1008, align 8
+  %1009 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i64 %1009, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  %1010 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %995, i64 0, i32 1
+  store i64 51, ptr %1010, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 8 dereferenceable(32) %996, ptr noundef nonnull align 8 dereferenceable(32) getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), i64 32, i1 false)
+  store ptr %860, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), align 8
+  store i64 %863, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 1), align 8
+  store i32 %862, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 3), align 8
+  store ptr %996, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 2), align 8
+  br label %1011
 
-950:                                              ; preds = %957, %927
-  %951 = phi ptr [ %959, %957 ], [ getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), %927 ]
-  %952 = load ptr, ptr %951, align 8
-  %953 = getelementptr inbounds nuw i8, ptr %951, i64 8
-  %954 = load i64, ptr %953, align 8
-  %955 = getelementptr inbounds nuw i8, ptr %952, i64 %954
-  %956 = icmp eq ptr %920, %955
-  br i1 %956, label %961, label %957
+1011:                                             ; preds = %1011, %986
+  %1012 = phi ptr [ %997, %986 ], [ %1013, %1011 ]
+  %1013 = getelementptr inbounds i8, ptr %1012, i64 8
+  store i64 11, ptr %1013, align 8
+  %1014 = getelementptr inbounds i8, ptr %1012, i64 16
+  %1015 = icmp ult ptr %1014, %981
+  br i1 %1015, label %1011, label %1016
 
-957:                                              ; preds = %950
-  %958 = getelementptr inbounds nuw i8, ptr %951, i64 16
-  %959 = load ptr, ptr %958, align 8
-  %960 = icmp eq ptr %959, null
-  br i1 %960, label %987, label %950, !llvm.loop !13
+1016:                                             ; preds = %1011
+  %1017 = icmp eq ptr %995, %871
+  br i1 %1017, label %1131, label %1018
 
-961:                                              ; preds = %950
-  %962 = getelementptr inbounds nuw i8, ptr %951, i64 24
-  %963 = load i32, ptr %962, align 8
-  %964 = and i32 %963, 8
-  %965 = icmp eq i32 %964, 0
-  %966 = icmp uge ptr %928, %952
-  %967 = and i1 %966, %965
-  %968 = icmp ult ptr %928, %920
-  %969 = and i1 %968, %967
-  br i1 %969, label %970, label %987
+1018:                                             ; preds = %1016
+  %1019 = ptrtoint ptr %995 to i64
+  %1020 = ptrtoint ptr %871 to i64
+  %1021 = sub i64 %1019, %1020
+  %1022 = getelementptr inbounds i8, ptr %871, i64 %1021
+  %1023 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1022, i64 0, i32 1
+  %1024 = load i64, ptr %1023, align 8
+  %1025 = and i64 %1024, -2
+  store i64 %1025, ptr %1023, align 8
+  %1026 = or i64 %1021, 1
+  %1027 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %871, i64 0, i32 1
+  store i64 %1026, ptr %1027, align 8
+  store i64 %1021, ptr %1022, align 8
+  %1028 = icmp ult i64 %1021, 256
+  br i1 %1028, label %1029, label %1052
 
-970:                                              ; preds = %961
-  %971 = getelementptr inbounds nuw i8, ptr %951, i64 8
-  %972 = add i64 %954, %921
-  store i64 %972, ptr %971, align 8
-  %973 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %974 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %975 = add i64 %974, %921
-  %976 = getelementptr inbounds nuw i8, ptr %973, i64 16
-  %977 = ptrtoint ptr %976 to i64
-  %978 = sub i64 0, %977
-  %979 = and i64 %978, 15
-  %980 = getelementptr inbounds nuw i8, ptr %973, i64 %979
-  %981 = sub i64 %975, %979
-  store ptr %980, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  store i64 %981, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %982 = or i64 %981, 1
-  %983 = getelementptr inbounds nuw i8, ptr %980, i64 8
-  store i64 %982, ptr %983, align 8
-  %984 = getelementptr inbounds nuw i8, ptr %973, i64 %975
-  %985 = getelementptr inbounds nuw i8, ptr %984, i64 8
-  store i64 80, ptr %985, align 8
-  %986 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 32), align 8
-  store i64 %986, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 48), align 8
-  br label %1164
+1029:                                             ; preds = %1018
+  %1030 = lshr i64 %1021, 3
+  %1031 = trunc i64 %1030 to i32
+  %1032 = shl nuw nsw i64 %1030, 1
+  %1033 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %1032
+  %1034 = load i32, ptr @__temen_dl._gm_, align 8
+  %1035 = shl nuw i32 1, %1031
+  %1036 = and i32 %1034, %1035
+  %1037 = icmp eq i32 %1036, 0
+  br i1 %1037, label %1038, label %1040
 
-987:                                              ; preds = %961, %957
-  %988 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %989 = icmp ult ptr %920, %988
-  br i1 %989, label %990, label %991
+1038:                                             ; preds = %1029
+  %1039 = or i32 %1034, %1035
+  store i32 %1039, ptr @__temen_dl._gm_, align 8
+  br label %1046
 
-990:                                              ; preds = %987
-  store ptr %920, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  br label %991
+1040:                                             ; preds = %1029
+  %1041 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1033, i64 0, i32 2
+  %1042 = load ptr, ptr %1041, align 8
+  %1043 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %1044 = icmp ult ptr %1042, %1043
+  br i1 %1044, label %1045, label %1046, !prof !8
 
-991:                                              ; preds = %990, %987
-  %992 = getelementptr inbounds nuw i8, ptr %920, i64 %921
-  br label %993
-
-993:                                              ; preds = %997, %991
-  %994 = phi ptr [ getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), %991 ], [ %999, %997 ]
-  %995 = load ptr, ptr %994, align 8
-  %996 = icmp eq ptr %995, %992
-  br i1 %996, label %1001, label %997
-
-997:                                              ; preds = %993
-  %998 = getelementptr inbounds nuw i8, ptr %994, i64 16
-  %999 = load ptr, ptr %998, align 8
-  %1000 = icmp eq ptr %999, null
-  br i1 %1000, label %1006, label %993, !llvm.loop !14
-
-1001:                                             ; preds = %993
-  %1002 = getelementptr inbounds nuw i8, ptr %994, i64 24
-  %1003 = load i32, ptr %1002, align 8
-  %1004 = and i32 %1003, 8
-  %1005 = icmp eq i32 %1004, 0
-  br i1 %1005, label %1159, label %1006
-
-1006:                                             ; preds = %1001, %997
-  br label %1007
-
-1007:                                             ; preds = %1016, %1006
-  %1008 = phi ptr [ %1018, %1016 ], [ getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), %1006 ]
-  %1009 = load ptr, ptr %1008, align 8
-  %1010 = icmp ult ptr %928, %1009
-  br i1 %1010, label %1016, label %1011
-
-1011:                                             ; preds = %1007
-  %1012 = getelementptr inbounds nuw i8, ptr %1008, i64 8
-  %1013 = load i64, ptr %1012, align 8
-  %1014 = getelementptr inbounds nuw i8, ptr %1009, i64 %1013
-  %1015 = icmp ult ptr %928, %1014
-  br i1 %1015, label %1019, label %1016
-
-1016:                                             ; preds = %1011, %1007
-  %1017 = getelementptr inbounds nuw i8, ptr %1008, i64 16
-  %1018 = load ptr, ptr %1017, align 8, !nonnull !15, !noundef !15
-  br label %1007
-
-1019:                                             ; preds = %1011
-  %1020 = getelementptr inbounds i8, ptr %1014, i64 -95
-  %1021 = getelementptr inbounds i8, ptr %1014, i64 -79
-  %1022 = ptrtoint ptr %1021 to i64
-  %1023 = sub i64 0, %1022
-  %1024 = and i64 %1023, 15
-  %1025 = getelementptr inbounds nuw i8, ptr %1020, i64 %1024
-  %1026 = getelementptr inbounds nuw i8, ptr %928, i64 32
-  %1027 = icmp ult ptr %1025, %1026
-  %1028 = select i1 %1027, ptr %928, ptr %1025
-  %1029 = getelementptr inbounds nuw i8, ptr %1028, i64 16
-  %1030 = getelementptr inbounds nuw i8, ptr %1028, i64 48
-  %1031 = add i64 %921, -80
-  %1032 = getelementptr inbounds nuw i8, ptr %920, i64 16
-  %1033 = ptrtoint ptr %1032 to i64
-  %1034 = sub i64 0, %1033
-  %1035 = and i64 %1034, 15
-  %1036 = getelementptr inbounds nuw i8, ptr %920, i64 %1035
-  %1037 = sub i64 %1031, %1035
-  store ptr %1036, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  store i64 %1037, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %1038 = or i64 %1037, 1
-  %1039 = getelementptr inbounds nuw i8, ptr %1036, i64 8
-  store i64 %1038, ptr %1039, align 8
-  %1040 = getelementptr inbounds nuw i8, ptr %920, i64 %1031
-  %1041 = getelementptr inbounds nuw i8, ptr %1040, i64 8
-  store i64 80, ptr %1041, align 8
-  %1042 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 32), align 8
-  store i64 %1042, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 48), align 8
-  %1043 = getelementptr inbounds nuw i8, ptr %1028, i64 8
-  store i64 51, ptr %1043, align 8
-  call void @llvm.memcpy.p0.p0.i64(ptr noundef nonnull align 8 dereferenceable(32) %1029, ptr noundef nonnull align 8 dereferenceable(32) getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), i64 32, i1 false)
-  store ptr %920, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 888), align 8
-  store i64 %921, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 896), align 8
-  store i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 912), align 8
-  store ptr %1029, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 904), align 8
-  br label %1044
-
-1044:                                             ; preds = %1044, %1019
-  %1045 = phi ptr [ %1030, %1019 ], [ %1046, %1044 ]
-  %1046 = getelementptr inbounds nuw i8, ptr %1045, i64 8
-  store i64 11, ptr %1046, align 8
-  %1047 = getelementptr inbounds nuw i8, ptr %1045, i64 16
-  %1048 = icmp ult ptr %1047, %1014
-  br i1 %1048, label %1044, label %1049
-
-1049:                                             ; preds = %1044
-  %1050 = icmp eq ptr %1028, %928
-  br i1 %1050, label %1164, label %1051
-
-1051:                                             ; preds = %1049
-  %1052 = ptrtoint ptr %1028 to i64
-  %1053 = ptrtoint ptr %928 to i64
-  %1054 = sub i64 %1052, %1053
-  %1055 = getelementptr inbounds nuw i8, ptr %928, i64 %1054
-  %1056 = getelementptr inbounds nuw i8, ptr %1055, i64 8
-  %1057 = load i64, ptr %1056, align 8
-  %1058 = and i64 %1057, -2
-  store i64 %1058, ptr %1056, align 8
-  %1059 = or i64 %1054, 1
-  %1060 = getelementptr inbounds nuw i8, ptr %928, i64 8
-  store i64 %1059, ptr %1060, align 8
-  store i64 %1054, ptr %1055, align 8
-  %1061 = icmp ult i64 %1054, 256
-  br i1 %1061, label %1062, label %1083
-
-1062:                                             ; preds = %1051
-  %1063 = lshr i64 %1054, 3
-  %1064 = trunc nuw nsw i64 %1063 to i32
-  %1065 = shl nuw nsw i64 %1063, 4
-  %1066 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %1065
-  %1067 = load i32, ptr @__temen_dl._gm_, align 8
-  %1068 = shl nuw i32 1, %1064
-  %1069 = and i32 %1067, %1068
-  %1070 = icmp eq i32 %1069, 0
-  br i1 %1070, label %1071, label %1073
-
-1071:                                             ; preds = %1062
-  %1072 = or i32 %1067, %1068
-  store i32 %1072, ptr @__temen_dl._gm_, align 8
-  br label %1079
-
-1073:                                             ; preds = %1062
-  %1074 = getelementptr inbounds nuw i8, ptr %1066, i64 16
-  %1075 = load ptr, ptr %1074, align 8
-  %1076 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %1077 = icmp ult ptr %1075, %1076
-  br i1 %1077, label %1078, label %1079, !prof !7
-
-1078:                                             ; preds = %1073
-  call void @abort() #10
+1045:                                             ; preds = %1040
+  call void @llvm.trap()
   unreachable
 
-1079:                                             ; preds = %1073, %1071
-  %1080 = phi ptr [ %1066, %1071 ], [ %1075, %1073 ]
-  %1081 = getelementptr inbounds nuw i8, ptr %1066, i64 16
-  store ptr %928, ptr %1081, align 8
-  %1082 = getelementptr inbounds nuw i8, ptr %1080, i64 24
-  store ptr %928, ptr %1082, align 8
-  br label %1152
+1046:                                             ; preds = %1040, %1038
+  %1047 = phi ptr [ %1033, %1038 ], [ %1042, %1040 ]
+  %1048 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1033, i64 0, i32 2
+  store ptr %871, ptr %1048, align 8
+  %1049 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1047, i64 0, i32 3
+  store ptr %871, ptr %1049, align 8
+  %1050 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %871, i64 0, i32 2
+  store ptr %1047, ptr %1050, align 8
+  %1051 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %871, i64 0, i32 3
+  store ptr %1033, ptr %1051, align 8
+  br label %1131
 
-1083:                                             ; preds = %1051
-  %1084 = lshr i64 %1054, 8
-  %1085 = trunc i64 %1084 to i32
-  %1086 = icmp eq i32 %1085, 0
-  br i1 %1086, label %1099, label %1087
+1052:                                             ; preds = %1018
+  %1053 = lshr i64 %1021, 8
+  %1054 = trunc i64 %1053 to i32
+  %1055 = icmp eq i32 %1054, 0
+  br i1 %1055, label %1068, label %1056
 
-1087:                                             ; preds = %1083
-  %1088 = icmp ugt i32 %1085, 65535
-  br i1 %1088, label %1099, label %1089
+1056:                                             ; preds = %1052
+  %1057 = icmp ugt i32 %1054, 65535
+  br i1 %1057, label %1068, label %1058
 
-1089:                                             ; preds = %1087
-  %1090 = call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %1085, i1 true)
-  %1091 = shl nuw nsw i32 %1090, 1
-  %1092 = sub nuw nsw i32 38, %1090
-  %1093 = zext nneg i32 %1092 to i64
-  %1094 = lshr i64 %1054, %1093
-  %1095 = trunc i64 %1094 to i32
-  %1096 = and i32 %1095, 1
-  %1097 = or disjoint i32 %1096, %1091
-  %1098 = xor i32 %1097, 62
-  br label %1099
+1058:                                             ; preds = %1056
+  %1059 = call i32 @llvm.ctlz.i32(i32 %1054, i1 true), !range !14
+  %1060 = shl nuw nsw i32 %1059, 1
+  %1061 = sub nuw nsw i32 38, %1059
+  %1062 = zext nneg i32 %1061 to i64
+  %1063 = lshr i64 %1021, %1062
+  %1064 = trunc i64 %1063 to i32
+  %1065 = and i32 %1064, 1
+  %1066 = or disjoint i32 %1065, %1060
+  %1067 = xor i32 %1066, 62
+  br label %1068
 
-1099:                                             ; preds = %1089, %1087, %1083
-  %1100 = phi i32 [ %1098, %1089 ], [ 0, %1083 ], [ 31, %1087 ]
-  %1101 = zext nneg i32 %1100 to i64
-  %1102 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %1101
-  %1103 = getelementptr inbounds nuw i8, ptr %928, i64 56
-  store i32 %1100, ptr %1103, align 8
-  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %1026, i8 0, i64 16, i1 false)
-  %1104 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %1105 = shl nuw i32 1, %1100
-  %1106 = and i32 %1104, %1105
-  %1107 = icmp eq i32 %1106, 0
-  br i1 %1107, label %1108, label %1111
+1068:                                             ; preds = %1058, %1056, %1052
+  %1069 = phi i32 [ %1067, %1058 ], [ 0, %1052 ], [ 31, %1056 ]
+  %1070 = zext nneg i32 %1069 to i64
+  %1071 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %1070
+  %1072 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 6
+  store i32 %1069, ptr %1072, align 8
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %993, i8 0, i64 16, i1 false)
+  %1073 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %1074 = shl nuw i32 1, %1069
+  %1075 = and i32 %1073, %1074
+  %1076 = icmp eq i32 %1075, 0
+  br i1 %1076, label %1077, label %1082
 
-1108:                                             ; preds = %1099
-  %1109 = or i32 %1104, %1105
-  store i32 %1109, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  store ptr %928, ptr %1102, align 8
-  %1110 = getelementptr inbounds nuw i8, ptr %928, i64 48
-  store ptr %1102, ptr %1110, align 8
-  br label %1152
+1077:                                             ; preds = %1068
+  %1078 = or i32 %1073, %1074
+  store i32 %1078, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %871, ptr %1071, align 8
+  %1079 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 5
+  store ptr %1071, ptr %1079, align 8
+  %1080 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 3
+  store ptr %871, ptr %1080, align 8
+  %1081 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 2
+  store ptr %871, ptr %1081, align 8
+  br label %1131
 
-1111:                                             ; preds = %1099
-  %1112 = load ptr, ptr %1102, align 8
-  %1113 = icmp eq i32 %1100, 31
-  %1114 = lshr i32 %1100, 1
-  %1115 = add nuw nsw i32 %1114, 6
-  %1116 = zext nneg i32 %1115 to i64
-  %1117 = sub nuw nsw i64 63, %1116
-  %1118 = select i1 %1113, i64 0, i64 %1117
-  %1119 = shl i64 %1054, %1118
-  br label %1120
+1082:                                             ; preds = %1068
+  %1083 = load ptr, ptr %1071, align 8
+  %1084 = icmp eq i32 %1069, 31
+  %1085 = lshr i32 %1069, 1
+  %1086 = add nuw nsw i32 %1085, 6
+  %1087 = zext nneg i32 %1086 to i64
+  %1088 = sub nuw nsw i64 63, %1087
+  %1089 = select i1 %1084, i64 0, i64 %1088
+  %1090 = shl i64 %1021, %1089
+  br label %1091
 
-1120:                                             ; preds = %1127, %1111
-  %1121 = phi ptr [ %1112, %1111 ], [ %1132, %1127 ]
-  %1122 = phi i64 [ %1119, %1111 ], [ %1131, %1127 ]
-  %1123 = getelementptr inbounds nuw i8, ptr %1121, i64 8
-  %1124 = load i64, ptr %1123, align 8
-  %1125 = and i64 %1124, -8
-  %1126 = icmp eq i64 %1125, %1054
-  br i1 %1126, label %1141, label %1127
+1091:                                             ; preds = %1098, %1082
+  %1092 = phi ptr [ %1083, %1082 ], [ %1102, %1098 ]
+  %1093 = phi i64 [ %1090, %1082 ], [ %1101, %1098 ]
+  %1094 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %1092, i64 0, i32 1
+  %1095 = load i64, ptr %1094, align 8
+  %1096 = and i64 %1095, -8
+  %1097 = icmp eq i64 %1096, %1021
+  br i1 %1097, label %1113, label %1098
 
-1127:                                             ; preds = %1120
-  %1128 = getelementptr inbounds nuw i8, ptr %1121, i64 32
-  %1129 = lshr i64 %1122, 63
-  %1130 = getelementptr inbounds nuw ptr, ptr %1128, i64 %1129
-  %1131 = shl i64 %1122, 1
-  %1132 = load ptr, ptr %1130, align 8
-  %1133 = icmp eq ptr %1132, null
-  br i1 %1133, label %1134, label %1120
+1098:                                             ; preds = %1091
+  %1099 = lshr i64 %1093, 63
+  %1100 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %1092, i64 0, i32 4, i64 %1099
+  %1101 = shl i64 %1093, 1
+  %1102 = load ptr, ptr %1100, align 8
+  %1103 = icmp eq ptr %1102, null
+  br i1 %1103, label %1104, label %1091
 
-1134:                                             ; preds = %1127
-  %1135 = getelementptr inbounds nuw ptr, ptr %1128, i64 %1129
-  %1136 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %1137 = icmp ult ptr %1135, %1136
-  br i1 %1137, label %1140, label %1138, !prof !7
+1104:                                             ; preds = %1098
+  %1105 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %1092, i64 0, i32 4, i64 %1099
+  %1106 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %1107 = icmp ult ptr %1105, %1106
+  br i1 %1107, label %1112, label %1108, !prof !8
 
-1138:                                             ; preds = %1134
-  store ptr %928, ptr %1135, align 8
-  %1139 = getelementptr inbounds nuw i8, ptr %928, i64 48
-  store ptr %1121, ptr %1139, align 8
-  br label %1152
+1108:                                             ; preds = %1104
+  store ptr %871, ptr %1105, align 8
+  %1109 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 5
+  store ptr %1092, ptr %1109, align 8
+  %1110 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 3
+  store ptr %871, ptr %1110, align 8
+  %1111 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 2
+  store ptr %871, ptr %1111, align 8
+  br label %1131
 
-1140:                                             ; preds = %1134
-  call void @abort() #10
+1112:                                             ; preds = %1104
+  call void @llvm.trap()
   unreachable
 
-1141:                                             ; preds = %1120
-  %1142 = getelementptr inbounds nuw i8, ptr %1121, i64 16
-  %1143 = load ptr, ptr %1142, align 8
-  %1144 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %1145 = icmp uge ptr %1121, %1144
-  %1146 = icmp uge ptr %1143, %1144
-  %1147 = select i1 %1145, i1 %1146, i1 false, !prof !8
-  br i1 %1147, label %1148, label %1151, !prof !8
+1113:                                             ; preds = %1091
+  %1114 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %1092, i64 0, i32 2
+  %1115 = load ptr, ptr %1114, align 8
+  %1116 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %1117 = icmp uge ptr %1092, %1116
+  %1118 = icmp uge ptr %1115, %1116
+  %1119 = select i1 %1117, i1 %1118, i1 false
+  br i1 %1119, label %1120, label %1125, !prof !9
 
-1148:                                             ; preds = %1141
-  %1149 = getelementptr inbounds nuw i8, ptr %1143, i64 24
-  store ptr %928, ptr %1149, align 8
-  store ptr %928, ptr %1142, align 8
-  %1150 = getelementptr inbounds nuw i8, ptr %928, i64 16
-  store ptr %1143, ptr %1150, align 8
-  br label %1152
+1120:                                             ; preds = %1113
+  %1121 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %1115, i64 0, i32 3
+  store ptr %871, ptr %1121, align 8
+  store ptr %871, ptr %1114, align 8
+  %1122 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 2
+  store ptr %1115, ptr %1122, align 8
+  %1123 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 3
+  store ptr %1092, ptr %1123, align 8
+  %1124 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %871, i64 0, i32 5
+  store ptr null, ptr %1124, align 8
+  br label %1131
 
-1151:                                             ; preds = %1141
-  call void @abort() #10
+1125:                                             ; preds = %1113
+  call void @llvm.trap()
   unreachable
 
-1152:                                             ; preds = %1148, %1138, %1108, %1079
-  %1153 = phi i64 [ 24, %1138 ], [ 16, %1079 ], [ 24, %1148 ], [ 24, %1108 ]
-  %1154 = phi ptr [ %928, %1138 ], [ %1080, %1079 ], [ %1121, %1148 ], [ %928, %1108 ]
-  %1155 = phi i64 [ 16, %1138 ], [ 24, %1079 ], [ 48, %1148 ], [ 16, %1108 ]
-  %1156 = phi ptr [ %928, %1138 ], [ %1066, %1079 ], [ null, %1148 ], [ %928, %1108 ]
-  %1157 = getelementptr inbounds nuw i8, ptr %928, i64 %1153
-  store ptr %1154, ptr %1157, align 8
-  %1158 = getelementptr inbounds nuw i8, ptr %928, i64 %1155
-  store ptr %1156, ptr %1158, align 8
-  br label %1164
+1126:                                             ; preds = %968
+  store ptr %860, ptr %961, align 8
+  %1127 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %961, i64 0, i32 1
+  %1128 = load i64, ptr %1127, align 8
+  %1129 = add i64 %1128, %863
+  store i64 %1129, ptr %1127, align 8
+  %1130 = call fastcc ptr @__temen_dl.prepend_alloc(ptr noundef %860, ptr noundef %959, i64 noundef %714)
+  br label %1143
 
-1159:                                             ; preds = %1001
-  store ptr %920, ptr %994, align 8
-  %1160 = getelementptr inbounds nuw i8, ptr %994, i64 8
-  %1161 = load i64, ptr %1160, align 8
-  %1162 = add i64 %1161, %921
-  store i64 %1162, ptr %1160, align 8
-  %1163 = call fastcc ptr @__temen_dl.prepend_alloc(ptr noundef %920, ptr noundef %995, i64 noundef range(i64 -1, -105) %703)
-  br label %1176
+1131:                                             ; preds = %1120, %1108, %1077, %1046, %1016, %937, %904
+  %1132 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %1133 = icmp ugt i64 %1132, %714
+  br i1 %1133, label %1134, label %1143
 
-1164:                                             ; preds = %1152, %1049, %970, %936
-  %1165 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %1166 = icmp ult i64 %703, %1165
-  br i1 %1166, label %1167, label %1176
+1134:                                             ; preds = %1131
+  %1135 = sub i64 %1132, %714
+  store i64 %1135, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %1136 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %1137 = getelementptr inbounds i8, ptr %1136, i64 %714
+  store ptr %1137, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %1138 = or i64 %1135, 1
+  %1139 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1137, i64 0, i32 1
+  store i64 %1138, ptr %1139, align 8
+  %1140 = or i64 %714, 3
+  %1141 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %1136, i64 0, i32 1
+  store i64 %1140, ptr %1141, align 8
+  %1142 = getelementptr inbounds i8, ptr %1136, i64 16
+  br label %1143
 
-1167:                                             ; preds = %1164
-  %1168 = sub nuw i64 %1165, %703
-  store i64 %1168, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %1169 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %1170 = getelementptr inbounds nuw i8, ptr %1169, i64 %703
-  store ptr %1170, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %1171 = or i64 %1168, 1
-  %1172 = getelementptr inbounds nuw i8, ptr %1170, i64 8
-  store i64 %1171, ptr %1172, align 8
-  %1173 = or i64 %703, 3
-  %1174 = getelementptr inbounds nuw i8, ptr %1169, i64 8
-  store i64 %1173, ptr %1174, align 8
-  %1175 = getelementptr inbounds nuw i8, ptr %1169, i64 16
-  br label %1176
+1143:                                             ; preds = %1134, %1131, %1126, %859, %853, %843, %841, %740, %735, %711, %364, %178, %139, %91
+  %1144 = phi ptr [ %736, %735 ], [ %748, %740 ], [ %712, %711 ], [ %1142, %1134 ], [ %1130, %1126 ], [ null, %853 ], [ %842, %841 ], [ null, %843 ], [ null, %1131 ], [ null, %859 ], [ %365, %364 ], [ %117, %139 ], [ %117, %178 ], [ %75, %91 ]
+  %1145 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  %1146 = and i32 %1145, 2
+  %1147 = icmp eq i32 %1146, 0
+  br i1 %1147, label %1149, label %1148
 
-1176:                                             ; preds = %1167, %1164, %1159, %918, %912, %904, %770, %759, %729, %724, %700, %351, %163, %124, %76
-  %1177 = phi ptr [ %725, %724 ], [ %737, %729 ], [ %701, %700 ], [ null, %904 ], [ null, %759 ], [ %1175, %1167 ], [ null, %770 ], [ %1163, %1159 ], [ null, %1164 ], [ null, %918 ], [ null, %912 ], [ %102, %163 ], [ %102, %124 ], [ %352, %351 ], [ %60, %76 ]
-  %1178 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  %1179 = and i32 %1178, 2
-  %1180 = icmp eq i32 %1179, 0
-  br i1 %1180, label %1182, label %1181
+1148:                                             ; preds = %1143
+  store atomic i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16) release, align 4
+  br label %1149
 
-1181:                                             ; preds = %1176
-  store atomic i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884) release, align 4
-  br label %1182
-
-1182:                                             ; preds = %1181, %1176
-  ret ptr %1177
+1149:                                             ; preds = %1148, %1143
+  ret ptr %1144
 }
 
 ; Function Attrs: nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
-declare void @llvm.lifetime.start.p0(ptr captures(none)) #1
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) #1
 
-; Function Attrs: cold nofree noreturn nounwind
-declare void @abort() local_unnamed_addr #2
+; Function Attrs: cold noreturn nounwind memory(inaccessiblemem: write)
+declare void @llvm.trap() #2
 
 ; Function Attrs: nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
-declare void @llvm.lifetime.end.p0(ptr captures(none)) #1
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) #1
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
 declare i32 @llvm.cttz.i32(i32, i1 immarg) #3
 
-; Function Attrs: nofree nounwind uwtable
-define dso_local void @__temen_dl.dlfree(ptr noundef %0) local_unnamed_addr #4 {
+; Function Attrs: nounwind uwtable
+define dso_local void @__temen_dl.dlfree(ptr noundef %0) local_unnamed_addr #0 {
   %2 = icmp eq ptr %0, null
-  br i1 %2, label %499, label %3
+  br i1 %2, label %544, label %3
 
 3:                                                ; preds = %1
   %4 = getelementptr inbounds i8, ptr %0, i64 -16
-  %5 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
+  %5 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
   %6 = and i32 %5, 2
   %7 = icmp eq i32 %6, 0
   br i1 %7, label %18, label %8
 
 8:                                                ; preds = %3
-  %9 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %9 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %10 = icmp eq i32 %9, 0
   br i1 %10, label %18, label %11
 
 11:                                               ; preds = %17, %8
-  %12 = load volatile i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
+  %12 = load volatile i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
   %13 = icmp eq i32 %12, 0
   br i1 %13, label %14, label %17
 
 14:                                               ; preds = %11
-  %15 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %15 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %16 = icmp eq i32 %15, 0
   br i1 %16, label %18, label %17
 
@@ -2055,852 +1943,1637 @@ define dso_local void @__temen_dl.dlfree(ptr noundef %0) local_unnamed_addr #4 {
   br label %11, !llvm.loop !5
 
 18:                                               ; preds = %14, %8, %3
-  %19 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %19 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %20 = icmp ult ptr %4, %19
-  br i1 %20, label %493, label %21, !prof !7
+  br i1 %20, label %538, label %21, !prof !8
 
 21:                                               ; preds = %18
   %22 = getelementptr inbounds i8, ptr %0, i64 -8
   %23 = load i64, ptr %22, align 8
   %24 = and i64 %23, 3
   %25 = icmp eq i64 %24, 1
-  br i1 %25, label %493, label %26, !prof !7
+  br i1 %25, label %538, label %26, !prof !8
 
 26:                                               ; preds = %21
   %27 = and i64 %23, -8
   %28 = getelementptr inbounds i8, ptr %4, i64 %27
   %29 = and i64 %23, 1
   %30 = icmp eq i64 %29, 0
-  br i1 %30, label %31, label %195
+  br i1 %30, label %31, label %236
 
 31:                                               ; preds = %26
   %32 = load i64, ptr %4, align 8
   %33 = and i64 %23, 2
   %34 = icmp eq i64 %33, 0
-  br i1 %34, label %494, label %35
+  br i1 %34, label %35, label %78
 
 35:                                               ; preds = %31
-  %36 = sub i64 0, %32
-  %37 = getelementptr inbounds i8, ptr %4, i64 %36
-  %38 = add i64 %32, %27
-  %39 = icmp ult ptr %37, %19
-  br i1 %39, label %493, label %40, !prof !7
+  %36 = add i64 %27, 32
+  %37 = add i64 %36, %32
+  %38 = sub i64 0, %32
+  %39 = getelementptr inbounds i8, ptr %4, i64 %38
+  %40 = icmp eq i64 %37, 0
+  br i1 %40, label %75, label %41
 
-40:                                               ; preds = %35
-  %41 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %42 = icmp eq ptr %37, %41
-  br i1 %42, label %185, label %43
+41:                                               ; preds = %35
+  %42 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %43 = icmp eq i32 %42, 0
+  br i1 %43, label %51, label %44
 
-43:                                               ; preds = %40
-  %44 = icmp ult i64 %32, 256
-  br i1 %44, label %45, label %81
+44:                                               ; preds = %47, %41
+  %45 = load volatile i32, ptr @__temen_dl.temen_va_lock_word, align 4
+  %46 = icmp eq i32 %45, 0
+  br i1 %46, label %48, label %47
 
-45:                                               ; preds = %43
-  %46 = lshr i64 %32, 3
-  %47 = getelementptr inbounds nuw i8, ptr %37, i64 16
-  %48 = load ptr, ptr %47, align 8
-  %49 = getelementptr inbounds nuw i8, ptr %37, i64 24
-  %50 = load ptr, ptr %49, align 8
-  %51 = trunc nuw nsw i64 %46 to i32
-  %52 = shl nuw nsw i64 %46, 4
-  %53 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %52
-  %54 = icmp eq ptr %48, %53
-  br i1 %54, label %61, label %55
+47:                                               ; preds = %48, %44
+  br label %44, !llvm.loop !22
 
-55:                                               ; preds = %45
-  %56 = icmp ult ptr %48, %19
-  br i1 %56, label %80, label %57
+48:                                               ; preds = %44
+  %49 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %50 = icmp eq i32 %49, 0
+  br i1 %50, label %51, label %47
 
-57:                                               ; preds = %55
-  %58 = getelementptr inbounds nuw i8, ptr %48, i64 24
-  %59 = load ptr, ptr %58, align 8
-  %60 = icmp eq ptr %59, %37
-  br i1 %60, label %61, label %80, !prof !8
+51:                                               ; preds = %48, %41
+  %52 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %53 = icmp eq i64 %52, 0
+  br i1 %53, label %54, label %61
 
-61:                                               ; preds = %57, %45
-  %62 = icmp eq ptr %50, %48
-  br i1 %62, label %63, label %68
+54:                                               ; preds = %51
+  %55 = tail call i64 @__vm_page_size() #8
+  %56 = icmp sgt i64 %55, 4095
+  %57 = tail call i64 @llvm.ctpop.i64(i64 %55), !range !7
+  %58 = icmp ult i64 %57, 2
+  %59 = select i1 %56, i1 %58, i1 false
+  %60 = select i1 %59, i64 %55, i64 4096
+  store i64 %60, ptr @__temen_dl.temen_page_sz, align 8
+  br label %61
 
-63:                                               ; preds = %61
-  %64 = shl nuw i32 1, %51
-  %65 = xor i32 %64, -1
-  %66 = load i32, ptr @__temen_dl._gm_, align 8
-  %67 = and i32 %66, %65
-  store i32 %67, ptr @__temen_dl._gm_, align 8
-  br label %195
+61:                                               ; preds = %54, %51
+  %62 = phi i64 [ %60, %54 ], [ %52, %51 ]
+  %63 = sub i64 0, %62
+  %64 = icmp ugt i64 %37, %63
+  %65 = add i64 %37, -1
+  %66 = add i64 %65, %62
+  %67 = and i64 %66, %63
+  %68 = icmp eq i64 %67, 0
+  %69 = or i1 %64, %68
+  br i1 %69, label %70, label %71
 
-68:                                               ; preds = %61
-  %69 = icmp eq ptr %50, %53
-  br i1 %69, label %76, label %70
+70:                                               ; preds = %61
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %539
 
-70:                                               ; preds = %68
-  %71 = icmp ult ptr %50, %19
-  br i1 %71, label %79, label %72
+71:                                               ; preds = %61
+  %72 = ptrtoint ptr %39 to i64
+  %73 = tail call i64 @__vm_unmap(i64 noundef %72, i64 noundef %67) #8
+  %74 = icmp eq i64 %73, 0
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br i1 %74, label %75, label %539
 
-72:                                               ; preds = %70
-  %73 = getelementptr inbounds nuw i8, ptr %50, i64 16
-  %74 = load ptr, ptr %73, align 8
-  %75 = icmp eq ptr %74, %37
-  br i1 %75, label %76, label %79, !prof !8
+75:                                               ; preds = %71, %35
+  %76 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %77 = sub i64 %76, %37
+  store i64 %77, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  br label %539
 
-76:                                               ; preds = %72, %68
-  %77 = getelementptr inbounds nuw i8, ptr %48, i64 24
-  store ptr %50, ptr %77, align 8
-  %78 = getelementptr inbounds nuw i8, ptr %50, i64 16
-  store ptr %48, ptr %78, align 8
-  br label %195
+78:                                               ; preds = %31
+  %79 = sub i64 0, %32
+  %80 = getelementptr inbounds i8, ptr %4, i64 %79
+  %81 = add i64 %32, %27
+  %82 = icmp ult ptr %80, %19
+  br i1 %82, label %538, label %83, !prof !8
 
-79:                                               ; preds = %72, %70
-  tail call void @abort() #10
-  unreachable
+83:                                               ; preds = %78
+  %84 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %85 = icmp eq ptr %80, %84
+  br i1 %85, label %226, label %86
 
-80:                                               ; preds = %57, %55
-  tail call void @abort() #10
-  unreachable
+86:                                               ; preds = %83
+  %87 = icmp ult i64 %32, 256
+  br i1 %87, label %88, label %124
 
-81:                                               ; preds = %43
-  %82 = getelementptr inbounds nuw i8, ptr %37, i64 48
-  %83 = load ptr, ptr %82, align 8
-  %84 = getelementptr inbounds nuw i8, ptr %37, i64 24
-  %85 = load ptr, ptr %84, align 8
-  %86 = icmp eq ptr %85, %37
-  br i1 %86, label %101, label %87
-
-87:                                               ; preds = %81
-  %88 = getelementptr inbounds nuw i8, ptr %37, i64 16
-  %89 = load ptr, ptr %88, align 8
-  %90 = icmp ult ptr %89, %19
-  br i1 %90, label %100, label %91, !prof !7
-
-91:                                               ; preds = %87
-  %92 = getelementptr inbounds nuw i8, ptr %89, i64 24
+88:                                               ; preds = %86
+  %89 = lshr i64 %32, 3
+  %90 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %80, i64 0, i32 2
+  %91 = load ptr, ptr %90, align 8
+  %92 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %80, i64 0, i32 3
   %93 = load ptr, ptr %92, align 8
-  %94 = icmp eq ptr %93, %37
-  br i1 %94, label %95, label %100, !prof !8
+  %94 = trunc i64 %89 to i32
+  %95 = shl nuw nsw i64 %89, 1
+  %96 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %95
+  %97 = icmp eq ptr %91, %96
+  br i1 %97, label %104, label %98
 
-95:                                               ; preds = %91
-  %96 = getelementptr inbounds nuw i8, ptr %85, i64 16
-  %97 = load ptr, ptr %96, align 8
-  %98 = icmp eq ptr %97, %37
-  br i1 %98, label %99, label %100, !prof !8
+98:                                               ; preds = %88
+  %99 = icmp ult ptr %91, %19
+  br i1 %99, label %123, label %100
 
-99:                                               ; preds = %95
-  store ptr %85, ptr %92, align 8
-  store ptr %89, ptr %96, align 8
-  br label %129
+100:                                              ; preds = %98
+  %101 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %91, i64 0, i32 3
+  %102 = load ptr, ptr %101, align 8
+  %103 = icmp eq ptr %102, %80
+  br i1 %103, label %104, label %123, !prof !9
 
-100:                                              ; preds = %95, %91, %87
-  tail call void @abort() #10
+104:                                              ; preds = %100, %88
+  %105 = icmp eq ptr %93, %91
+  br i1 %105, label %106, label %111
+
+106:                                              ; preds = %104
+  %107 = shl nuw i32 1, %94
+  %108 = xor i32 %107, -1
+  %109 = load i32, ptr @__temen_dl._gm_, align 8
+  %110 = and i32 %109, %108
+  store i32 %110, ptr @__temen_dl._gm_, align 8
+  br label %236
+
+111:                                              ; preds = %104
+  %112 = icmp eq ptr %93, %96
+  br i1 %112, label %119, label %113
+
+113:                                              ; preds = %111
+  %114 = icmp ult ptr %93, %19
+  br i1 %114, label %122, label %115
+
+115:                                              ; preds = %113
+  %116 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %93, i64 0, i32 2
+  %117 = load ptr, ptr %116, align 8
+  %118 = icmp eq ptr %117, %80
+  br i1 %118, label %119, label %122, !prof !9
+
+119:                                              ; preds = %115, %111
+  %120 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %91, i64 0, i32 3
+  store ptr %93, ptr %120, align 8
+  %121 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %93, i64 0, i32 2
+  store ptr %91, ptr %121, align 8
+  br label %236
+
+122:                                              ; preds = %115, %113
+  tail call void @llvm.trap()
   unreachable
 
-101:                                              ; preds = %81
-  %102 = getelementptr inbounds nuw i8, ptr %37, i64 40
-  %103 = load ptr, ptr %102, align 8
-  %104 = icmp eq ptr %103, null
-  br i1 %104, label %105, label %109
-
-105:                                              ; preds = %101
-  %106 = getelementptr inbounds nuw i8, ptr %37, i64 32
-  %107 = load ptr, ptr %106, align 8
-  %108 = icmp eq ptr %107, null
-  br i1 %108, label %129, label %109
-
-109:                                              ; preds = %105, %101
-  %110 = phi ptr [ %102, %101 ], [ %106, %105 ]
-  %111 = phi ptr [ %103, %101 ], [ %107, %105 ]
-  br label %112
-
-112:                                              ; preds = %118, %109
-  %113 = phi ptr [ %110, %109 ], [ %119, %118 ]
-  %114 = phi ptr [ %111, %109 ], [ %120, %118 ]
-  %115 = getelementptr inbounds nuw i8, ptr %114, i64 40
-  %116 = load ptr, ptr %115, align 8
-  %117 = icmp eq ptr %116, null
-  br i1 %117, label %121, label %118
-
-118:                                              ; preds = %121, %112
-  %119 = phi ptr [ %115, %112 ], [ %122, %121 ]
-  %120 = phi ptr [ %116, %112 ], [ %123, %121 ]
-  br label %112, !llvm.loop !16
-
-121:                                              ; preds = %112
-  %122 = getelementptr inbounds nuw i8, ptr %114, i64 32
-  %123 = load ptr, ptr %122, align 8
-  %124 = icmp eq ptr %123, null
-  br i1 %124, label %125, label %118
-
-125:                                              ; preds = %121
-  %126 = icmp ult ptr %113, %19
-  br i1 %126, label %128, label %127, !prof !7
-
-127:                                              ; preds = %125
-  store ptr null, ptr %113, align 8
-  br label %129
-
-128:                                              ; preds = %125
-  tail call void @abort() #10
+123:                                              ; preds = %100, %98
+  tail call void @llvm.trap()
   unreachable
 
-129:                                              ; preds = %127, %105, %99
-  %130 = phi ptr [ %85, %99 ], [ %114, %127 ], [ null, %105 ]
-  %131 = icmp eq ptr %83, null
-  br i1 %131, label %195, label %132
+124:                                              ; preds = %86
+  %125 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 5
+  %126 = load ptr, ptr %125, align 8
+  %127 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 3
+  %128 = load ptr, ptr %127, align 8
+  %129 = icmp eq ptr %128, %80
+  br i1 %129, label %144, label %130
 
-132:                                              ; preds = %129
-  %133 = getelementptr inbounds nuw i8, ptr %37, i64 56
-  %134 = load i32, ptr %133, align 8
-  %135 = zext i32 %134 to i64
-  %136 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %135
-  %137 = load ptr, ptr %136, align 8
-  %138 = icmp eq ptr %37, %137
-  br i1 %138, label %139, label %147
+130:                                              ; preds = %124
+  %131 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 2
+  %132 = load ptr, ptr %131, align 8
+  %133 = icmp ult ptr %132, %19
+  br i1 %133, label %143, label %134, !prof !8
 
-139:                                              ; preds = %132
-  store ptr %130, ptr %136, align 8
-  %140 = icmp eq ptr %130, null
-  br i1 %140, label %141, label %160
+134:                                              ; preds = %130
+  %135 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %132, i64 0, i32 3
+  %136 = load ptr, ptr %135, align 8
+  %137 = icmp eq ptr %136, %80
+  br i1 %137, label %138, label %143, !prof !9
 
-141:                                              ; preds = %139
-  %142 = load i32, ptr %133, align 8
-  %143 = shl nuw i32 1, %142
-  %144 = xor i32 %143, -1
-  %145 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %146 = and i32 %145, %144
-  store i32 %146, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %195
+138:                                              ; preds = %134
+  %139 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %128, i64 0, i32 2
+  %140 = load ptr, ptr %139, align 8
+  %141 = icmp eq ptr %140, %80
+  br i1 %141, label %142, label %143, !prof !9
 
-147:                                              ; preds = %132
-  %148 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %149 = icmp ult ptr %83, %148
-  br i1 %149, label %157, label %150, !prof !7
+142:                                              ; preds = %138
+  store ptr %128, ptr %135, align 8
+  store ptr %132, ptr %139, align 8
+  br label %172
 
-150:                                              ; preds = %147
-  %151 = getelementptr inbounds nuw i8, ptr %83, i64 32
-  %152 = load ptr, ptr %151, align 8
-  %153 = icmp eq ptr %152, %37
-  br i1 %153, label %154, label %155
-
-154:                                              ; preds = %150
-  store ptr %130, ptr %151, align 8
-  br label %158
-
-155:                                              ; preds = %150
-  %156 = getelementptr inbounds nuw i8, ptr %83, i64 40
-  store ptr %130, ptr %156, align 8
-  br label %158
-
-157:                                              ; preds = %147
-  tail call void @abort() #10
+143:                                              ; preds = %138, %134, %130
+  tail call void @llvm.trap()
   unreachable
 
-158:                                              ; preds = %155, %154
-  %159 = icmp eq ptr %130, null
-  br i1 %159, label %195, label %160
+144:                                              ; preds = %124
+  %145 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 4, i64 1
+  %146 = load ptr, ptr %145, align 8
+  %147 = icmp eq ptr %146, null
+  br i1 %147, label %148, label %152
 
-160:                                              ; preds = %158, %139
-  %161 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %162 = icmp ult ptr %130, %161
-  br i1 %162, label %184, label %163, !prof !7
+148:                                              ; preds = %144
+  %149 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 4
+  %150 = load ptr, ptr %149, align 8
+  %151 = icmp eq ptr %150, null
+  br i1 %151, label %172, label %152
 
-163:                                              ; preds = %160
-  %164 = getelementptr inbounds nuw i8, ptr %130, i64 48
-  store ptr %83, ptr %164, align 8
-  %165 = getelementptr inbounds nuw i8, ptr %37, i64 32
+152:                                              ; preds = %148, %144
+  %153 = phi ptr [ %149, %148 ], [ %145, %144 ]
+  %154 = phi ptr [ %150, %148 ], [ %146, %144 ]
+  br label %155
+
+155:                                              ; preds = %161, %152
+  %156 = phi ptr [ %153, %152 ], [ %162, %161 ]
+  %157 = phi ptr [ %154, %152 ], [ %163, %161 ]
+  %158 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %157, i64 0, i32 4, i64 1
+  %159 = load ptr, ptr %158, align 8
+  %160 = icmp eq ptr %159, null
+  br i1 %160, label %164, label %161
+
+161:                                              ; preds = %164, %155
+  %162 = phi ptr [ %158, %155 ], [ %165, %164 ]
+  %163 = phi ptr [ %159, %155 ], [ %166, %164 ]
+  br label %155, !llvm.loop !23
+
+164:                                              ; preds = %155
+  %165 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %157, i64 0, i32 4
   %166 = load ptr, ptr %165, align 8
   %167 = icmp eq ptr %166, null
-  br i1 %167, label %174, label %168
+  br i1 %167, label %168, label %161
 
-168:                                              ; preds = %163
-  %169 = icmp ult ptr %166, %161
-  br i1 %169, label %173, label %170, !prof !7
+168:                                              ; preds = %164
+  %169 = icmp ult ptr %156, %19
+  br i1 %169, label %171, label %170, !prof !8
 
 170:                                              ; preds = %168
-  %171 = getelementptr inbounds nuw i8, ptr %130, i64 32
-  store ptr %166, ptr %171, align 8
-  %172 = getelementptr inbounds nuw i8, ptr %166, i64 48
-  store ptr %130, ptr %172, align 8
-  br label %174
+  store ptr null, ptr %156, align 8
+  br label %172
 
-173:                                              ; preds = %168
-  tail call void @abort() #10
+171:                                              ; preds = %168
+  tail call void @llvm.trap()
   unreachable
 
-174:                                              ; preds = %170, %163
-  %175 = getelementptr inbounds nuw i8, ptr %37, i64 40
-  %176 = load ptr, ptr %175, align 8
-  %177 = icmp eq ptr %176, null
-  br i1 %177, label %195, label %178
+172:                                              ; preds = %170, %148, %142
+  %173 = phi ptr [ %128, %142 ], [ %157, %170 ], [ null, %148 ]
+  %174 = icmp eq ptr %126, null
+  br i1 %174, label %236, label %175
 
-178:                                              ; preds = %174
-  %179 = icmp ult ptr %176, %161
-  br i1 %179, label %183, label %180, !prof !7
+175:                                              ; preds = %172
+  %176 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 6
+  %177 = load i32, ptr %176, align 8
+  %178 = zext i32 %177 to i64
+  %179 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %178
+  %180 = load ptr, ptr %179, align 8
+  %181 = icmp eq ptr %80, %180
+  br i1 %181, label %182, label %190
 
-180:                                              ; preds = %178
-  %181 = getelementptr inbounds nuw i8, ptr %130, i64 40
-  store ptr %176, ptr %181, align 8
-  %182 = getelementptr inbounds nuw i8, ptr %176, i64 48
-  store ptr %130, ptr %182, align 8
-  br label %195
+182:                                              ; preds = %175
+  store ptr %173, ptr %179, align 8
+  %183 = icmp eq ptr %173, null
+  br i1 %183, label %184, label %201
 
-183:                                              ; preds = %178
-  tail call void @abort() #10
+184:                                              ; preds = %182
+  %185 = load i32, ptr %176, align 8
+  %186 = shl nuw i32 1, %185
+  %187 = xor i32 %186, -1
+  %188 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %189 = and i32 %188, %187
+  store i32 %189, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %236
+
+190:                                              ; preds = %175
+  %191 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %192 = icmp ult ptr %126, %191
+  br i1 %192, label %200, label %193, !prof !8
+
+193:                                              ; preds = %190
+  %194 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %126, i64 0, i32 4
+  %195 = load ptr, ptr %194, align 8
+  %196 = icmp eq ptr %195, %80
+  %197 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %126, i64 0, i32 4, i64 1
+  %198 = select i1 %196, ptr %194, ptr %197
+  store ptr %173, ptr %198, align 8
+  %199 = icmp eq ptr %173, null
+  br i1 %199, label %236, label %201
+
+200:                                              ; preds = %190
+  tail call void @llvm.trap()
   unreachable
 
-184:                                              ; preds = %160
-  tail call void @abort() #10
+201:                                              ; preds = %193, %182
+  %202 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %203 = icmp ult ptr %173, %202
+  br i1 %203, label %225, label %204, !prof !8
+
+204:                                              ; preds = %201
+  %205 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %173, i64 0, i32 5
+  store ptr %126, ptr %205, align 8
+  %206 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 4
+  %207 = load ptr, ptr %206, align 8
+  %208 = icmp eq ptr %207, null
+  br i1 %208, label %215, label %209
+
+209:                                              ; preds = %204
+  %210 = icmp ult ptr %207, %202
+  br i1 %210, label %214, label %211, !prof !8
+
+211:                                              ; preds = %209
+  %212 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %173, i64 0, i32 4
+  store ptr %207, ptr %212, align 8
+  %213 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %207, i64 0, i32 5
+  store ptr %173, ptr %213, align 8
+  br label %215
+
+214:                                              ; preds = %209
+  tail call void @llvm.trap()
   unreachable
 
-185:                                              ; preds = %40
-  %186 = getelementptr inbounds nuw i8, ptr %28, i64 8
-  %187 = load i64, ptr %186, align 8
-  %188 = and i64 %187, 3
-  %189 = icmp eq i64 %188, 3
-  br i1 %189, label %190, label %195
+215:                                              ; preds = %211, %204
+  %216 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %80, i64 0, i32 4, i64 1
+  %217 = load ptr, ptr %216, align 8
+  %218 = icmp eq ptr %217, null
+  br i1 %218, label %236, label %219
 
-190:                                              ; preds = %185
-  store i64 %38, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %191 = load i64, ptr %186, align 8
-  %192 = and i64 %191, -2
-  store i64 %192, ptr %186, align 8
-  %193 = or i64 %38, 1
-  %194 = getelementptr inbounds nuw i8, ptr %37, i64 8
-  store i64 %193, ptr %194, align 8
-  store i64 %38, ptr %28, align 8
-  br label %494
+219:                                              ; preds = %215
+  %220 = icmp ult ptr %217, %202
+  br i1 %220, label %224, label %221, !prof !8
 
-195:                                              ; preds = %185, %180, %174, %158, %141, %129, %76, %63, %26
-  %196 = phi i64 [ %27, %26 ], [ %38, %129 ], [ %38, %174 ], [ %38, %180 ], [ %38, %158 ], [ %38, %76 ], [ %38, %63 ], [ %38, %185 ], [ %38, %141 ]
-  %197 = phi ptr [ %4, %26 ], [ %37, %129 ], [ %37, %174 ], [ %37, %180 ], [ %37, %158 ], [ %37, %76 ], [ %37, %63 ], [ %37, %185 ], [ %37, %141 ]
-  %198 = icmp ult ptr %197, %28
-  br i1 %198, label %199, label %493, !prof !8
+221:                                              ; preds = %219
+  %222 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %173, i64 0, i32 4, i64 1
+  store ptr %217, ptr %222, align 8
+  %223 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 5
+  store ptr %173, ptr %223, align 8
+  br label %236
 
-199:                                              ; preds = %195
-  %200 = getelementptr inbounds nuw i8, ptr %28, i64 8
-  %201 = load i64, ptr %200, align 8
-  %202 = and i64 %201, 1
-  %203 = icmp eq i64 %202, 0
-  br i1 %203, label %493, label %204, !prof !7
-
-204:                                              ; preds = %199
-  %205 = and i64 %201, 2
-  %206 = icmp eq i64 %205, 0
-  br i1 %206, label %207, label %382
-
-207:                                              ; preds = %204
-  %208 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %209 = icmp eq ptr %28, %208
-  br i1 %209, label %210, label %218
-
-210:                                              ; preds = %207
-  %211 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %212 = add i64 %211, %196
-  store i64 %212, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  store ptr %197, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %213 = or i64 %212, 1
-  %214 = getelementptr inbounds nuw i8, ptr %197, i64 8
-  store i64 %213, ptr %214, align 8
-  %215 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %216 = icmp eq ptr %197, %215
-  br i1 %216, label %217, label %494
-
-217:                                              ; preds = %210
-  store ptr null, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  store i64 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  br label %494
-
-218:                                              ; preds = %207
-  %219 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %220 = icmp eq ptr %28, %219
-  br i1 %220, label %221, label %227
-
-221:                                              ; preds = %218
-  %222 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %223 = add i64 %222, %196
-  store i64 %223, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %197, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %224 = or i64 %223, 1
-  %225 = getelementptr inbounds nuw i8, ptr %197, i64 8
-  store i64 %224, ptr %225, align 8
-  %226 = getelementptr inbounds nuw i8, ptr %197, i64 %223
-  store i64 %223, ptr %226, align 8
-  br label %494
-
-227:                                              ; preds = %218
-  %228 = and i64 %201, -8
-  %229 = add i64 %228, %196
-  %230 = icmp ult i64 %201, 256
-  br i1 %230, label %231, label %269
-
-231:                                              ; preds = %227
-  %232 = lshr i64 %201, 3
-  %233 = getelementptr inbounds nuw i8, ptr %28, i64 16
-  %234 = load ptr, ptr %233, align 8
-  %235 = getelementptr inbounds nuw i8, ptr %28, i64 24
-  %236 = load ptr, ptr %235, align 8
-  %237 = trunc nuw nsw i64 %232 to i32
-  %238 = shl nuw nsw i64 %232, 4
-  %239 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %238
-  %240 = icmp eq ptr %234, %239
-  br i1 %240, label %248, label %241
-
-241:                                              ; preds = %231
-  %242 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %243 = icmp ult ptr %234, %242
-  br i1 %243, label %268, label %244
-
-244:                                              ; preds = %241
-  %245 = getelementptr inbounds nuw i8, ptr %234, i64 24
-  %246 = load ptr, ptr %245, align 8
-  %247 = icmp eq ptr %246, %28
-  br i1 %247, label %248, label %268, !prof !8
-
-248:                                              ; preds = %244, %231
-  %249 = icmp eq ptr %236, %234
-  br i1 %249, label %250, label %255
-
-250:                                              ; preds = %248
-  %251 = shl nuw i32 1, %237
-  %252 = xor i32 %251, -1
-  %253 = load i32, ptr @__temen_dl._gm_, align 8
-  %254 = and i32 %253, %252
-  store i32 %254, ptr @__temen_dl._gm_, align 8
-  br label %375
-
-255:                                              ; preds = %248
-  %256 = icmp eq ptr %236, %239
-  br i1 %256, label %264, label %257
-
-257:                                              ; preds = %255
-  %258 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %259 = icmp ult ptr %236, %258
-  br i1 %259, label %267, label %260
-
-260:                                              ; preds = %257
-  %261 = getelementptr inbounds nuw i8, ptr %236, i64 16
-  %262 = load ptr, ptr %261, align 8
-  %263 = icmp eq ptr %262, %28
-  br i1 %263, label %264, label %267, !prof !8
-
-264:                                              ; preds = %260, %255
-  %265 = getelementptr inbounds nuw i8, ptr %234, i64 24
-  store ptr %236, ptr %265, align 8
-  %266 = getelementptr inbounds nuw i8, ptr %236, i64 16
-  store ptr %234, ptr %266, align 8
-  br label %375
-
-267:                                              ; preds = %260, %257
-  tail call void @abort() #10
+224:                                              ; preds = %219
+  tail call void @llvm.trap()
   unreachable
 
-268:                                              ; preds = %244, %241
-  tail call void @abort() #10
+225:                                              ; preds = %201
+  tail call void @llvm.trap()
   unreachable
 
-269:                                              ; preds = %227
-  %270 = getelementptr inbounds nuw i8, ptr %28, i64 48
-  %271 = load ptr, ptr %270, align 8
-  %272 = getelementptr inbounds nuw i8, ptr %28, i64 24
-  %273 = load ptr, ptr %272, align 8
-  %274 = icmp eq ptr %273, %28
-  br i1 %274, label %290, label %275
+226:                                              ; preds = %83
+  %227 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %28, i64 0, i32 1
+  %228 = load i64, ptr %227, align 8
+  %229 = and i64 %228, 3
+  %230 = icmp eq i64 %229, 3
+  br i1 %230, label %231, label %236
 
-275:                                              ; preds = %269
-  %276 = getelementptr inbounds nuw i8, ptr %28, i64 16
-  %277 = load ptr, ptr %276, align 8
-  %278 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %279 = icmp ult ptr %277, %278
-  br i1 %279, label %289, label %280, !prof !7
+231:                                              ; preds = %226
+  store i64 %81, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %232 = load i64, ptr %227, align 8
+  %233 = and i64 %232, -2
+  store i64 %233, ptr %227, align 8
+  %234 = or i64 %81, 1
+  %235 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %80, i64 0, i32 1
+  store i64 %234, ptr %235, align 8
+  store i64 %81, ptr %28, align 8
+  br label %539
 
-280:                                              ; preds = %275
-  %281 = getelementptr inbounds nuw i8, ptr %277, i64 24
+236:                                              ; preds = %226, %221, %215, %193, %184, %172, %119, %106, %26
+  %237 = phi i64 [ %27, %26 ], [ %81, %172 ], [ %81, %215 ], [ %81, %221 ], [ %81, %193 ], [ %81, %119 ], [ %81, %106 ], [ %81, %226 ], [ %81, %184 ]
+  %238 = phi ptr [ %4, %26 ], [ %80, %172 ], [ %80, %215 ], [ %80, %221 ], [ %80, %193 ], [ %80, %119 ], [ %80, %106 ], [ %80, %226 ], [ %80, %184 ]
+  %239 = icmp ult ptr %238, %28
+  br i1 %239, label %240, label %538, !prof !9
+
+240:                                              ; preds = %236
+  %241 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %28, i64 0, i32 1
+  %242 = load i64, ptr %241, align 8
+  %243 = and i64 %242, 1
+  %244 = icmp eq i64 %243, 0
+  br i1 %244, label %538, label %245, !prof !8
+
+245:                                              ; preds = %240
+  %246 = and i64 %242, 2
+  %247 = icmp eq i64 %246, 0
+  br i1 %247, label %248, label %426
+
+248:                                              ; preds = %245
+  %249 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %250 = icmp eq ptr %28, %249
+  br i1 %250, label %251, label %264
+
+251:                                              ; preds = %248
+  %252 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %253 = add i64 %252, %237
+  store i64 %253, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  store ptr %238, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %254 = or i64 %253, 1
+  %255 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 1
+  store i64 %254, ptr %255, align 8
+  %256 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %257 = icmp eq ptr %238, %256
+  br i1 %257, label %258, label %259
+
+258:                                              ; preds = %251
+  store ptr null, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  store i64 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  br label %259
+
+259:                                              ; preds = %258, %251
+  %260 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  %261 = icmp ugt i64 %253, %260
+  br i1 %261, label %262, label %539
+
+262:                                              ; preds = %259
+  %263 = tail call fastcc i32 @__temen_dl.sys_trim(i64 noundef 0)
+  br label %539
+
+264:                                              ; preds = %248
+  %265 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %266 = icmp eq ptr %28, %265
+  br i1 %266, label %267, label %273
+
+267:                                              ; preds = %264
+  %268 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %269 = add i64 %268, %237
+  store i64 %269, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %238, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %270 = or i64 %269, 1
+  %271 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 1
+  store i64 %270, ptr %271, align 8
+  %272 = getelementptr inbounds i8, ptr %238, i64 %269
+  store i64 %269, ptr %272, align 8
+  br label %539
+
+273:                                              ; preds = %264
+  %274 = and i64 %242, -8
+  %275 = add i64 %274, %237
+  %276 = icmp ult i64 %242, 256
+  br i1 %276, label %277, label %315
+
+277:                                              ; preds = %273
+  %278 = lshr i64 %242, 3
+  %279 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %28, i64 0, i32 2
+  %280 = load ptr, ptr %279, align 8
+  %281 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %28, i64 0, i32 3
   %282 = load ptr, ptr %281, align 8
-  %283 = icmp eq ptr %282, %28
-  br i1 %283, label %284, label %289, !prof !8
+  %283 = trunc i64 %278 to i32
+  %284 = shl nuw nsw i64 %278, 1
+  %285 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %284
+  %286 = icmp eq ptr %280, %285
+  br i1 %286, label %294, label %287
 
-284:                                              ; preds = %280
-  %285 = getelementptr inbounds nuw i8, ptr %273, i64 16
-  %286 = load ptr, ptr %285, align 8
-  %287 = icmp eq ptr %286, %28
-  br i1 %287, label %288, label %289, !prof !8
+287:                                              ; preds = %277
+  %288 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %289 = icmp ult ptr %280, %288
+  br i1 %289, label %314, label %290
 
-288:                                              ; preds = %284
-  store ptr %273, ptr %281, align 8
-  store ptr %277, ptr %285, align 8
-  br label %319
-
-289:                                              ; preds = %284, %280, %275
-  tail call void @abort() #10
-  unreachable
-
-290:                                              ; preds = %269
-  %291 = getelementptr inbounds nuw i8, ptr %28, i64 40
+290:                                              ; preds = %287
+  %291 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %280, i64 0, i32 3
   %292 = load ptr, ptr %291, align 8
-  %293 = icmp eq ptr %292, null
-  br i1 %293, label %294, label %298
+  %293 = icmp eq ptr %292, %28
+  br i1 %293, label %294, label %314, !prof !9
 
-294:                                              ; preds = %290
-  %295 = getelementptr inbounds nuw i8, ptr %28, i64 32
-  %296 = load ptr, ptr %295, align 8
-  %297 = icmp eq ptr %296, null
-  br i1 %297, label %319, label %298
+294:                                              ; preds = %290, %277
+  %295 = icmp eq ptr %282, %280
+  br i1 %295, label %296, label %301
 
-298:                                              ; preds = %294, %290
-  %299 = phi ptr [ %291, %290 ], [ %295, %294 ]
-  %300 = phi ptr [ %292, %290 ], [ %296, %294 ]
-  br label %301
+296:                                              ; preds = %294
+  %297 = shl nuw i32 1, %283
+  %298 = xor i32 %297, -1
+  %299 = load i32, ptr @__temen_dl._gm_, align 8
+  %300 = and i32 %299, %298
+  store i32 %300, ptr @__temen_dl._gm_, align 8
+  br label %419
 
-301:                                              ; preds = %307, %298
-  %302 = phi ptr [ %299, %298 ], [ %308, %307 ]
-  %303 = phi ptr [ %300, %298 ], [ %309, %307 ]
-  %304 = getelementptr inbounds nuw i8, ptr %303, i64 40
-  %305 = load ptr, ptr %304, align 8
-  %306 = icmp eq ptr %305, null
-  br i1 %306, label %310, label %307
+301:                                              ; preds = %294
+  %302 = icmp eq ptr %282, %285
+  br i1 %302, label %310, label %303
 
-307:                                              ; preds = %310, %301
-  %308 = phi ptr [ %304, %301 ], [ %311, %310 ]
-  %309 = phi ptr [ %305, %301 ], [ %312, %310 ]
-  br label %301, !llvm.loop !17
+303:                                              ; preds = %301
+  %304 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %305 = icmp ult ptr %282, %304
+  br i1 %305, label %313, label %306
 
-310:                                              ; preds = %301
-  %311 = getelementptr inbounds nuw i8, ptr %303, i64 32
-  %312 = load ptr, ptr %311, align 8
-  %313 = icmp eq ptr %312, null
-  br i1 %313, label %314, label %307
+306:                                              ; preds = %303
+  %307 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %282, i64 0, i32 2
+  %308 = load ptr, ptr %307, align 8
+  %309 = icmp eq ptr %308, %28
+  br i1 %309, label %310, label %313, !prof !9
 
-314:                                              ; preds = %310
-  %315 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %316 = icmp ult ptr %302, %315
-  br i1 %316, label %318, label %317, !prof !7
+310:                                              ; preds = %306, %301
+  %311 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %280, i64 0, i32 3
+  store ptr %282, ptr %311, align 8
+  %312 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %282, i64 0, i32 2
+  store ptr %280, ptr %312, align 8
+  br label %419
 
-317:                                              ; preds = %314
-  store ptr null, ptr %302, align 8
-  br label %319
-
-318:                                              ; preds = %314
-  tail call void @abort() #10
+313:                                              ; preds = %306, %303
+  tail call void @llvm.trap()
   unreachable
 
-319:                                              ; preds = %317, %294, %288
-  %320 = phi ptr [ %273, %288 ], [ %303, %317 ], [ null, %294 ]
-  %321 = icmp eq ptr %271, null
-  br i1 %321, label %375, label %322
+314:                                              ; preds = %290, %287
+  tail call void @llvm.trap()
+  unreachable
 
-322:                                              ; preds = %319
-  %323 = getelementptr inbounds nuw i8, ptr %28, i64 56
-  %324 = load i32, ptr %323, align 8
-  %325 = zext i32 %324 to i64
-  %326 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %325
-  %327 = load ptr, ptr %326, align 8
-  %328 = icmp eq ptr %28, %327
-  br i1 %328, label %329, label %337
+315:                                              ; preds = %273
+  %316 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 5
+  %317 = load ptr, ptr %316, align 8
+  %318 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 3
+  %319 = load ptr, ptr %318, align 8
+  %320 = icmp eq ptr %319, %28
+  br i1 %320, label %336, label %321
 
-329:                                              ; preds = %322
-  store ptr %320, ptr %326, align 8
-  %330 = icmp eq ptr %320, null
-  br i1 %330, label %331, label %350
+321:                                              ; preds = %315
+  %322 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 2
+  %323 = load ptr, ptr %322, align 8
+  %324 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %325 = icmp ult ptr %323, %324
+  br i1 %325, label %335, label %326, !prof !8
 
-331:                                              ; preds = %329
-  %332 = load i32, ptr %323, align 8
-  %333 = shl nuw i32 1, %332
-  %334 = xor i32 %333, -1
-  %335 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %336 = and i32 %335, %334
-  store i32 %336, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %375
+326:                                              ; preds = %321
+  %327 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %323, i64 0, i32 3
+  %328 = load ptr, ptr %327, align 8
+  %329 = icmp eq ptr %328, %28
+  br i1 %329, label %330, label %335, !prof !9
 
-337:                                              ; preds = %322
-  %338 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %339 = icmp ult ptr %271, %338
-  br i1 %339, label %347, label %340, !prof !7
+330:                                              ; preds = %326
+  %331 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %319, i64 0, i32 2
+  %332 = load ptr, ptr %331, align 8
+  %333 = icmp eq ptr %332, %28
+  br i1 %333, label %334, label %335, !prof !9
 
-340:                                              ; preds = %337
-  %341 = getelementptr inbounds nuw i8, ptr %271, i64 32
+334:                                              ; preds = %330
+  store ptr %319, ptr %327, align 8
+  store ptr %323, ptr %331, align 8
+  br label %365
+
+335:                                              ; preds = %330, %326, %321
+  tail call void @llvm.trap()
+  unreachable
+
+336:                                              ; preds = %315
+  %337 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 4, i64 1
+  %338 = load ptr, ptr %337, align 8
+  %339 = icmp eq ptr %338, null
+  br i1 %339, label %340, label %344
+
+340:                                              ; preds = %336
+  %341 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 4
   %342 = load ptr, ptr %341, align 8
-  %343 = icmp eq ptr %342, %28
-  br i1 %343, label %344, label %345
+  %343 = icmp eq ptr %342, null
+  br i1 %343, label %365, label %344
 
-344:                                              ; preds = %340
-  store ptr %320, ptr %341, align 8
-  br label %348
+344:                                              ; preds = %340, %336
+  %345 = phi ptr [ %341, %340 ], [ %337, %336 ]
+  %346 = phi ptr [ %342, %340 ], [ %338, %336 ]
+  br label %347
 
-345:                                              ; preds = %340
-  %346 = getelementptr inbounds nuw i8, ptr %271, i64 40
-  store ptr %320, ptr %346, align 8
-  br label %348
+347:                                              ; preds = %353, %344
+  %348 = phi ptr [ %345, %344 ], [ %354, %353 ]
+  %349 = phi ptr [ %346, %344 ], [ %355, %353 ]
+  %350 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %349, i64 0, i32 4, i64 1
+  %351 = load ptr, ptr %350, align 8
+  %352 = icmp eq ptr %351, null
+  br i1 %352, label %356, label %353
 
-347:                                              ; preds = %337
-  tail call void @abort() #10
+353:                                              ; preds = %356, %347
+  %354 = phi ptr [ %350, %347 ], [ %357, %356 ]
+  %355 = phi ptr [ %351, %347 ], [ %358, %356 ]
+  br label %347, !llvm.loop !24
+
+356:                                              ; preds = %347
+  %357 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %349, i64 0, i32 4
+  %358 = load ptr, ptr %357, align 8
+  %359 = icmp eq ptr %358, null
+  br i1 %359, label %360, label %353
+
+360:                                              ; preds = %356
+  %361 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %362 = icmp ult ptr %348, %361
+  br i1 %362, label %364, label %363, !prof !8
+
+363:                                              ; preds = %360
+  store ptr null, ptr %348, align 8
+  br label %365
+
+364:                                              ; preds = %360
+  tail call void @llvm.trap()
   unreachable
 
-348:                                              ; preds = %345, %344
-  %349 = icmp eq ptr %320, null
-  br i1 %349, label %375, label %350
+365:                                              ; preds = %363, %340, %334
+  %366 = phi ptr [ %319, %334 ], [ %349, %363 ], [ null, %340 ]
+  %367 = icmp eq ptr %317, null
+  br i1 %367, label %419, label %368
 
-350:                                              ; preds = %348, %329
-  %351 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %352 = icmp ult ptr %320, %351
-  br i1 %352, label %374, label %353, !prof !7
+368:                                              ; preds = %365
+  %369 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 6
+  %370 = load i32, ptr %369, align 8
+  %371 = zext i32 %370 to i64
+  %372 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %371
+  %373 = load ptr, ptr %372, align 8
+  %374 = icmp eq ptr %28, %373
+  br i1 %374, label %375, label %383
 
-353:                                              ; preds = %350
-  %354 = getelementptr inbounds nuw i8, ptr %320, i64 48
-  store ptr %271, ptr %354, align 8
-  %355 = getelementptr inbounds nuw i8, ptr %28, i64 32
-  %356 = load ptr, ptr %355, align 8
-  %357 = icmp eq ptr %356, null
-  br i1 %357, label %364, label %358
+375:                                              ; preds = %368
+  store ptr %366, ptr %372, align 8
+  %376 = icmp eq ptr %366, null
+  br i1 %376, label %377, label %394
 
-358:                                              ; preds = %353
-  %359 = icmp ult ptr %356, %351
-  br i1 %359, label %363, label %360, !prof !7
+377:                                              ; preds = %375
+  %378 = load i32, ptr %369, align 8
+  %379 = shl nuw i32 1, %378
+  %380 = xor i32 %379, -1
+  %381 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %382 = and i32 %381, %380
+  store i32 %382, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %419
 
-360:                                              ; preds = %358
-  %361 = getelementptr inbounds nuw i8, ptr %320, i64 32
-  store ptr %356, ptr %361, align 8
-  %362 = getelementptr inbounds nuw i8, ptr %356, i64 48
-  store ptr %320, ptr %362, align 8
-  br label %364
+383:                                              ; preds = %368
+  %384 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %385 = icmp ult ptr %317, %384
+  br i1 %385, label %393, label %386, !prof !8
 
-363:                                              ; preds = %358
-  tail call void @abort() #10
+386:                                              ; preds = %383
+  %387 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %317, i64 0, i32 4
+  %388 = load ptr, ptr %387, align 8
+  %389 = icmp eq ptr %388, %28
+  %390 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %317, i64 0, i32 4, i64 1
+  %391 = select i1 %389, ptr %387, ptr %390
+  store ptr %366, ptr %391, align 8
+  %392 = icmp eq ptr %366, null
+  br i1 %392, label %419, label %394
+
+393:                                              ; preds = %383
+  tail call void @llvm.trap()
   unreachable
 
-364:                                              ; preds = %360, %353
-  %365 = getelementptr inbounds nuw i8, ptr %28, i64 40
-  %366 = load ptr, ptr %365, align 8
-  %367 = icmp eq ptr %366, null
-  br i1 %367, label %375, label %368
+394:                                              ; preds = %386, %375
+  %395 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %396 = icmp ult ptr %366, %395
+  br i1 %396, label %418, label %397, !prof !8
 
-368:                                              ; preds = %364
-  %369 = icmp ult ptr %366, %351
-  br i1 %369, label %373, label %370, !prof !7
+397:                                              ; preds = %394
+  %398 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %366, i64 0, i32 5
+  store ptr %317, ptr %398, align 8
+  %399 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 4
+  %400 = load ptr, ptr %399, align 8
+  %401 = icmp eq ptr %400, null
+  br i1 %401, label %408, label %402
 
-370:                                              ; preds = %368
-  %371 = getelementptr inbounds nuw i8, ptr %320, i64 40
-  store ptr %366, ptr %371, align 8
-  %372 = getelementptr inbounds nuw i8, ptr %366, i64 48
-  store ptr %320, ptr %372, align 8
-  br label %375
+402:                                              ; preds = %397
+  %403 = icmp ult ptr %400, %395
+  br i1 %403, label %407, label %404, !prof !8
 
-373:                                              ; preds = %368
-  tail call void @abort() #10
+404:                                              ; preds = %402
+  %405 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %366, i64 0, i32 4
+  store ptr %400, ptr %405, align 8
+  %406 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %400, i64 0, i32 5
+  store ptr %366, ptr %406, align 8
+  br label %408
+
+407:                                              ; preds = %402
+  tail call void @llvm.trap()
   unreachable
 
-374:                                              ; preds = %350
-  tail call void @abort() #10
+408:                                              ; preds = %404, %397
+  %409 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %28, i64 0, i32 4, i64 1
+  %410 = load ptr, ptr %409, align 8
+  %411 = icmp eq ptr %410, null
+  br i1 %411, label %419, label %412
+
+412:                                              ; preds = %408
+  %413 = icmp ult ptr %410, %395
+  br i1 %413, label %417, label %414, !prof !8
+
+414:                                              ; preds = %412
+  %415 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %366, i64 0, i32 4, i64 1
+  store ptr %410, ptr %415, align 8
+  %416 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %410, i64 0, i32 5
+  store ptr %366, ptr %416, align 8
+  br label %419
+
+417:                                              ; preds = %412
+  tail call void @llvm.trap()
   unreachable
 
-375:                                              ; preds = %370, %364, %348, %331, %319, %264, %250
-  %376 = or i64 %229, 1
-  %377 = getelementptr inbounds nuw i8, ptr %197, i64 8
-  store i64 %376, ptr %377, align 8
-  %378 = getelementptr inbounds nuw i8, ptr %197, i64 %229
-  store i64 %229, ptr %378, align 8
-  %379 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %380 = icmp eq ptr %197, %379
-  br i1 %380, label %381, label %387
-
-381:                                              ; preds = %375
-  store i64 %229, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  br label %494
-
-382:                                              ; preds = %204
-  %383 = and i64 %201, -2
-  store i64 %383, ptr %200, align 8
-  %384 = or i64 %196, 1
-  %385 = getelementptr inbounds nuw i8, ptr %197, i64 8
-  store i64 %384, ptr %385, align 8
-  %386 = getelementptr inbounds nuw i8, ptr %197, i64 %196
-  store i64 %196, ptr %386, align 8
-  br label %387
-
-387:                                              ; preds = %382, %375
-  %388 = phi i64 [ %196, %382 ], [ %229, %375 ]
-  %389 = icmp ult i64 %388, 256
-  br i1 %389, label %390, label %413
-
-390:                                              ; preds = %387
-  %391 = lshr i64 %388, 3
-  %392 = trunc nuw nsw i64 %391 to i32
-  %393 = shl nuw nsw i64 %391, 4
-  %394 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %393
-  %395 = load i32, ptr @__temen_dl._gm_, align 8
-  %396 = shl nuw i32 1, %392
-  %397 = and i32 %395, %396
-  %398 = icmp eq i32 %397, 0
-  br i1 %398, label %399, label %401
-
-399:                                              ; preds = %390
-  %400 = or i32 %395, %396
-  store i32 %400, ptr @__temen_dl._gm_, align 8
-  br label %407
-
-401:                                              ; preds = %390
-  %402 = getelementptr inbounds nuw i8, ptr %394, i64 16
-  %403 = load ptr, ptr %402, align 8
-  %404 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %405 = icmp ult ptr %403, %404
-  br i1 %405, label %406, label %407, !prof !7
-
-406:                                              ; preds = %401
-  tail call void @abort() #10
+418:                                              ; preds = %394
+  tail call void @llvm.trap()
   unreachable
 
-407:                                              ; preds = %401, %399
-  %408 = phi ptr [ %394, %399 ], [ %403, %401 ]
-  %409 = getelementptr inbounds nuw i8, ptr %394, i64 16
-  store ptr %197, ptr %409, align 8
-  %410 = getelementptr inbounds nuw i8, ptr %408, i64 24
-  store ptr %197, ptr %410, align 8
-  %411 = getelementptr inbounds nuw i8, ptr %197, i64 16
-  store ptr %408, ptr %411, align 8
-  %412 = getelementptr inbounds nuw i8, ptr %197, i64 24
-  store ptr %394, ptr %412, align 8
-  br label %494
+419:                                              ; preds = %414, %408, %386, %377, %365, %310, %296
+  %420 = or i64 %275, 1
+  %421 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 1
+  store i64 %420, ptr %421, align 8
+  %422 = getelementptr inbounds i8, ptr %238, i64 %275
+  store i64 %275, ptr %422, align 8
+  %423 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %424 = icmp eq ptr %238, %423
+  br i1 %424, label %425, label %431
 
-413:                                              ; preds = %387
-  %414 = lshr i64 %388, 8
-  %415 = trunc i64 %414 to i32
-  %416 = icmp eq i32 %415, 0
-  br i1 %416, label %429, label %417
+425:                                              ; preds = %419
+  store i64 %275, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  br label %539
 
-417:                                              ; preds = %413
-  %418 = icmp ugt i32 %415, 65535
-  br i1 %418, label %429, label %419
+426:                                              ; preds = %245
+  %427 = and i64 %242, -2
+  store i64 %427, ptr %241, align 8
+  %428 = or i64 %237, 1
+  %429 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 1
+  store i64 %428, ptr %429, align 8
+  %430 = getelementptr inbounds i8, ptr %238, i64 %237
+  store i64 %237, ptr %430, align 8
+  br label %431
 
-419:                                              ; preds = %417
-  %420 = tail call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %415, i1 true)
-  %421 = shl nuw nsw i32 %420, 1
-  %422 = sub nuw nsw i32 38, %420
-  %423 = zext nneg i32 %422 to i64
-  %424 = lshr i64 %388, %423
-  %425 = trunc i64 %424 to i32
-  %426 = and i32 %425, 1
-  %427 = or disjoint i32 %426, %421
-  %428 = xor i32 %427, 62
-  br label %429
+431:                                              ; preds = %426, %419
+  %432 = phi i64 [ %237, %426 ], [ %275, %419 ]
+  %433 = icmp ult i64 %432, 256
+  br i1 %433, label %434, label %457
 
-429:                                              ; preds = %419, %417, %413
-  %430 = phi i32 [ %428, %419 ], [ 0, %413 ], [ 31, %417 ]
-  %431 = zext nneg i32 %430 to i64
-  %432 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %431
-  %433 = getelementptr inbounds nuw i8, ptr %197, i64 56
-  store i32 %430, ptr %433, align 8
-  %434 = getelementptr inbounds nuw i8, ptr %197, i64 32
-  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %434, i8 0, i64 16, i1 false)
-  %435 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %436 = shl nuw i32 1, %430
-  %437 = and i32 %435, %436
-  %438 = icmp eq i32 %437, 0
-  br i1 %438, label %439, label %441
+434:                                              ; preds = %431
+  %435 = lshr i64 %432, 3
+  %436 = trunc i64 %435 to i32
+  %437 = shl nuw nsw i64 %435, 1
+  %438 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %437
+  %439 = load i32, ptr @__temen_dl._gm_, align 8
+  %440 = shl nuw i32 1, %436
+  %441 = and i32 %439, %440
+  %442 = icmp eq i32 %441, 0
+  br i1 %442, label %443, label %445
 
-439:                                              ; preds = %429
-  %440 = or i32 %435, %436
-  store i32 %440, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  store ptr %197, ptr %432, align 8
-  br label %480
+443:                                              ; preds = %434
+  %444 = or i32 %439, %440
+  store i32 %444, ptr @__temen_dl._gm_, align 8
+  br label %451
 
-441:                                              ; preds = %429
-  %442 = load ptr, ptr %432, align 8
-  %443 = icmp eq i32 %430, 31
-  %444 = lshr i32 %430, 1
-  %445 = add nuw nsw i32 %444, 6
-  %446 = zext nneg i32 %445 to i64
-  %447 = sub nuw nsw i64 63, %446
-  %448 = select i1 %443, i64 0, i64 %447
-  %449 = shl i64 %388, %448
-  br label %450
+445:                                              ; preds = %434
+  %446 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %438, i64 0, i32 2
+  %447 = load ptr, ptr %446, align 8
+  %448 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %449 = icmp ult ptr %447, %448
+  br i1 %449, label %450, label %451, !prof !8
 
-450:                                              ; preds = %457, %441
-  %451 = phi ptr [ %442, %441 ], [ %462, %457 ]
-  %452 = phi i64 [ %449, %441 ], [ %461, %457 ]
-  %453 = getelementptr inbounds nuw i8, ptr %451, i64 8
-  %454 = load i64, ptr %453, align 8
-  %455 = and i64 %454, -8
-  %456 = icmp eq i64 %455, %388
-  br i1 %456, label %470, label %457
-
-457:                                              ; preds = %450
-  %458 = getelementptr inbounds nuw i8, ptr %451, i64 32
-  %459 = lshr i64 %452, 63
-  %460 = getelementptr inbounds nuw ptr, ptr %458, i64 %459
-  %461 = shl i64 %452, 1
-  %462 = load ptr, ptr %460, align 8
-  %463 = icmp eq ptr %462, null
-  br i1 %463, label %464, label %450
-
-464:                                              ; preds = %457
-  %465 = getelementptr inbounds nuw ptr, ptr %458, i64 %459
-  %466 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %467 = icmp ult ptr %465, %466
-  br i1 %467, label %469, label %468, !prof !7
-
-468:                                              ; preds = %464
-  store ptr %197, ptr %465, align 8
-  br label %480
-
-469:                                              ; preds = %464
-  tail call void @abort() #10
+450:                                              ; preds = %445
+  tail call void @llvm.trap()
   unreachable
 
-470:                                              ; preds = %450
-  %471 = getelementptr inbounds nuw i8, ptr %451, i64 16
-  %472 = load ptr, ptr %471, align 8
-  %473 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %474 = icmp uge ptr %451, %473
-  %475 = icmp uge ptr %472, %473
-  %476 = select i1 %474, i1 %475, i1 false, !prof !8
-  br i1 %476, label %477, label %479, !prof !8
+451:                                              ; preds = %445, %443
+  %452 = phi ptr [ %438, %443 ], [ %447, %445 ]
+  %453 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %438, i64 0, i32 2
+  store ptr %238, ptr %453, align 8
+  %454 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %452, i64 0, i32 3
+  store ptr %238, ptr %454, align 8
+  %455 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 2
+  store ptr %452, ptr %455, align 8
+  %456 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %238, i64 0, i32 3
+  store ptr %438, ptr %456, align 8
+  br label %539
 
-477:                                              ; preds = %470
-  %478 = getelementptr inbounds nuw i8, ptr %472, i64 24
-  store ptr %197, ptr %478, align 8
-  store ptr %197, ptr %471, align 8
-  br label %480
+457:                                              ; preds = %431
+  %458 = lshr i64 %432, 8
+  %459 = trunc i64 %458 to i32
+  %460 = icmp eq i32 %459, 0
+  br i1 %460, label %473, label %461
 
-479:                                              ; preds = %470
-  tail call void @abort() #10
+461:                                              ; preds = %457
+  %462 = icmp ugt i32 %459, 65535
+  br i1 %462, label %473, label %463
+
+463:                                              ; preds = %461
+  %464 = tail call i32 @llvm.ctlz.i32(i32 %459, i1 true), !range !14
+  %465 = shl nuw nsw i32 %464, 1
+  %466 = sub nuw nsw i32 38, %464
+  %467 = zext nneg i32 %466 to i64
+  %468 = lshr i64 %432, %467
+  %469 = trunc i64 %468 to i32
+  %470 = and i32 %469, 1
+  %471 = or disjoint i32 %470, %465
+  %472 = xor i32 %471, 62
+  br label %473
+
+473:                                              ; preds = %463, %461, %457
+  %474 = phi i32 [ %472, %463 ], [ 0, %457 ], [ 31, %461 ]
+  %475 = zext nneg i32 %474 to i64
+  %476 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %475
+  %477 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 6
+  store i32 %474, ptr %477, align 8
+  %478 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 4
+  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %478, i8 0, i64 16, i1 false)
+  %479 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %480 = shl nuw i32 1, %474
+  %481 = and i32 %479, %480
+  %482 = icmp eq i32 %481, 0
+  br i1 %482, label %483, label %488
+
+483:                                              ; preds = %473
+  %484 = or i32 %479, %480
+  store i32 %484, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %238, ptr %476, align 8
+  %485 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 5
+  store ptr %476, ptr %485, align 8
+  %486 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 3
+  store ptr %238, ptr %486, align 8
+  %487 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 2
+  store ptr %238, ptr %487, align 8
+  br label %532
+
+488:                                              ; preds = %473
+  %489 = load ptr, ptr %476, align 8
+  %490 = icmp eq i32 %474, 31
+  %491 = lshr i32 %474, 1
+  %492 = add nuw nsw i32 %491, 6
+  %493 = zext nneg i32 %492 to i64
+  %494 = sub nuw nsw i64 63, %493
+  %495 = select i1 %490, i64 0, i64 %494
+  %496 = shl i64 %432, %495
+  br label %497
+
+497:                                              ; preds = %504, %488
+  %498 = phi ptr [ %489, %488 ], [ %508, %504 ]
+  %499 = phi i64 [ %496, %488 ], [ %507, %504 ]
+  %500 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %498, i64 0, i32 1
+  %501 = load i64, ptr %500, align 8
+  %502 = and i64 %501, -8
+  %503 = icmp eq i64 %502, %432
+  br i1 %503, label %519, label %504
+
+504:                                              ; preds = %497
+  %505 = lshr i64 %499, 63
+  %506 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %498, i64 0, i32 4, i64 %505
+  %507 = shl i64 %499, 1
+  %508 = load ptr, ptr %506, align 8
+  %509 = icmp eq ptr %508, null
+  br i1 %509, label %510, label %497
+
+510:                                              ; preds = %504
+  %511 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %498, i64 0, i32 4, i64 %505
+  %512 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %513 = icmp ult ptr %511, %512
+  br i1 %513, label %518, label %514, !prof !8
+
+514:                                              ; preds = %510
+  store ptr %238, ptr %511, align 8
+  %515 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 5
+  store ptr %498, ptr %515, align 8
+  %516 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 3
+  store ptr %238, ptr %516, align 8
+  %517 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 2
+  store ptr %238, ptr %517, align 8
+  br label %532
+
+518:                                              ; preds = %510
+  tail call void @llvm.trap()
   unreachable
 
-480:                                              ; preds = %477, %468, %439
-  %481 = phi i64 [ 48, %468 ], [ 16, %477 ], [ 48, %439 ]
-  %482 = phi ptr [ %451, %468 ], [ %472, %477 ], [ %432, %439 ]
-  %483 = phi ptr [ %197, %468 ], [ %451, %477 ], [ %197, %439 ]
-  %484 = phi i64 [ 16, %468 ], [ 48, %477 ], [ 16, %439 ]
-  %485 = phi ptr [ %197, %468 ], [ null, %477 ], [ %197, %439 ]
-  %486 = getelementptr inbounds nuw i8, ptr %197, i64 %481
-  store ptr %482, ptr %486, align 8
-  %487 = getelementptr inbounds nuw i8, ptr %197, i64 24
-  store ptr %483, ptr %487, align 8
-  %488 = getelementptr inbounds nuw i8, ptr %197, i64 %484
-  store ptr %485, ptr %488, align 8
-  %489 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 56), align 8
-  %490 = add i64 %489, -1
-  %491 = icmp eq i64 %490, 0
-  %492 = select i1 %491, i64 -1, i64 %490
-  store i64 %492, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 56), align 8
-  br label %494
+519:                                              ; preds = %497
+  %520 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %498, i64 0, i32 2
+  %521 = load ptr, ptr %520, align 8
+  %522 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %523 = icmp uge ptr %498, %522
+  %524 = icmp uge ptr %521, %522
+  %525 = select i1 %523, i1 %524, i1 false, !prof !9
+  br i1 %525, label %526, label %531, !prof !9
 
-493:                                              ; preds = %199, %195, %35, %21, %18
-  tail call void @abort() #10
+526:                                              ; preds = %519
+  %527 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %521, i64 0, i32 3
+  store ptr %238, ptr %527, align 8
+  store ptr %238, ptr %520, align 8
+  %528 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 2
+  store ptr %521, ptr %528, align 8
+  %529 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 3
+  store ptr %498, ptr %529, align 8
+  %530 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %238, i64 0, i32 5
+  store ptr null, ptr %530, align 8
+  br label %532
+
+531:                                              ; preds = %519
+  tail call void @llvm.trap()
   unreachable
 
-494:                                              ; preds = %480, %407, %381, %221, %217, %210, %190, %31
-  %495 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
-  %496 = and i32 %495, 2
-  %497 = icmp eq i32 %496, 0
-  br i1 %497, label %499, label %498
+532:                                              ; preds = %526, %514, %483
+  %533 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 8), align 8
+  %534 = add i64 %533, -1
+  store i64 %534, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 8), align 8
+  %535 = icmp eq i64 %534, 0
+  br i1 %535, label %536, label %539
 
-498:                                              ; preds = %494
-  store atomic i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884) release, align 4
-  br label %499
+536:                                              ; preds = %532
+  %537 = tail call fastcc i64 @__temen_dl.release_unused_segments()
+  br label %539
 
-499:                                              ; preds = %498, %494, %1
+538:                                              ; preds = %240, %236, %78, %21, %18
+  tail call void @llvm.trap()
+  unreachable
+
+539:                                              ; preds = %536, %532, %451, %425, %267, %262, %259, %231, %75, %71, %70
+  %540 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  %541 = and i32 %540, 2
+  %542 = icmp eq i32 %541, 0
+  br i1 %542, label %544, label %543
+
+543:                                              ; preds = %539
+  store atomic i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16) release, align 4
+  br label %544
+
+544:                                              ; preds = %543, %539, %1
   ret void
+}
+
+; Function Attrs: nounwind uwtable
+define internal fastcc i32 @__temen_dl.temen_munmap(ptr noundef %0, i64 noundef %1) unnamed_addr #0 {
+  %3 = icmp eq i64 %1, 0
+  br i1 %3, label %39, label %4
+
+4:                                                ; preds = %2
+  %5 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %6 = icmp eq i32 %5, 0
+  br i1 %6, label %14, label %7
+
+7:                                                ; preds = %10, %4
+  %8 = load volatile i32, ptr @__temen_dl.temen_va_lock_word, align 4
+  %9 = icmp eq i32 %8, 0
+  br i1 %9, label %11, label %10
+
+10:                                               ; preds = %11, %7
+  br label %7, !llvm.loop !22
+
+11:                                               ; preds = %7
+  %12 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %13 = icmp eq i32 %12, 0
+  br i1 %13, label %14, label %10
+
+14:                                               ; preds = %11, %4
+  %15 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %16 = icmp eq i64 %15, 0
+  br i1 %16, label %17, label %24
+
+17:                                               ; preds = %14
+  %18 = tail call i64 @__vm_page_size() #8
+  %19 = icmp sgt i64 %18, 4095
+  %20 = tail call i64 @llvm.ctpop.i64(i64 %18), !range !7
+  %21 = icmp ult i64 %20, 2
+  %22 = select i1 %19, i1 %21, i1 false
+  %23 = select i1 %22, i64 %18, i64 4096
+  store i64 %23, ptr @__temen_dl.temen_page_sz, align 8
+  br label %24
+
+24:                                               ; preds = %17, %14
+  %25 = phi i64 [ %23, %17 ], [ %15, %14 ]
+  %26 = sub i64 0, %25
+  %27 = icmp ult i64 %26, %1
+  %28 = add i64 %1, -1
+  %29 = add i64 %28, %25
+  %30 = and i64 %29, %26
+  %31 = icmp eq i64 %30, 0
+  %32 = or i1 %27, %31
+  br i1 %32, label %33, label %34
+
+33:                                               ; preds = %24
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %39
+
+34:                                               ; preds = %24
+  %35 = ptrtoint ptr %0 to i64
+  %36 = tail call i64 @__vm_unmap(i64 noundef %35, i64 noundef %30) #8
+  %37 = icmp ne i64 %36, 0
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  %38 = sext i1 %37 to i32
+  br label %39
+
+39:                                               ; preds = %34, %33, %2
+  %40 = phi i32 [ 0, %2 ], [ -1, %33 ], [ %38, %34 ]
+  ret i32 %40
+}
+
+; Function Attrs: nounwind uwtable
+define internal fastcc noundef i32 @__temen_dl.sys_trim(i64 noundef %0) unnamed_addr #0 {
+  %2 = alloca i64, align 8
+  %3 = load i64, ptr @__temen_dl.mparams, align 8
+  %4 = icmp eq i64 %3, 0
+  br i1 %4, label %5, label %38
+
+5:                                                ; preds = %1
+  %6 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
+  %7 = icmp eq i32 %6, 0
+  br i1 %7, label %15, label %8
+
+8:                                                ; preds = %14, %5
+  %9 = load volatile i32, ptr @__temen_dl.malloc_global_mutex, align 4
+  %10 = icmp eq i32 %9, 0
+  br i1 %10, label %11, label %14
+
+11:                                               ; preds = %8
+  %12 = atomicrmw xchg ptr @__temen_dl.malloc_global_mutex, i32 1 seq_cst, align 4
+  %13 = icmp eq i32 %12, 0
+  br i1 %13, label %15, label %14
+
+14:                                               ; preds = %11, %8
+  br label %8, !llvm.loop !5
+
+15:                                               ; preds = %11, %5
+  %16 = load i64, ptr @__temen_dl.mparams, align 8
+  %17 = icmp eq i64 %16, 0
+  br i1 %17, label %18, label %37
+
+18:                                               ; preds = %15
+  call void @llvm.lifetime.start.p0(i64 8, ptr nonnull %2) #8
+  %19 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %20 = icmp eq i64 %19, 0
+  br i1 %20, label %21, label %28
+
+21:                                               ; preds = %18
+  %22 = tail call i64 @__vm_page_size() #8
+  %23 = icmp sgt i64 %22, 4095
+  %24 = tail call i64 @llvm.ctpop.i64(i64 %22), !range !7
+  %25 = icmp ult i64 %24, 2
+  %26 = select i1 %23, i1 %25, i1 false
+  %27 = select i1 %26, i64 %22, i64 4096
+  store i64 %27, ptr @__temen_dl.temen_page_sz, align 8
+  br label %28
+
+28:                                               ; preds = %21, %18
+  %29 = phi i64 [ %27, %21 ], [ %19, %18 ]
+  %30 = tail call i64 @llvm.ctpop.i64(i64 %29), !range !7
+  %31 = icmp ult i64 %30, 2
+  br i1 %31, label %33, label %32
+
+32:                                               ; preds = %28
+  tail call void @llvm.trap()
+  unreachable
+
+33:                                               ; preds = %28
+  store i64 65536, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
+  store i64 %29, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 1), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 3), align 8
+  store i64 131072, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 5), align 8
+  store i32 7, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
+  store i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
+  %34 = ptrtoint ptr %2 to i64
+  %35 = and i64 %34, -16
+  %36 = xor i64 %35, 1431655768
+  store volatile i64 %36, ptr @__temen_dl.mparams, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull %2) #8
+  br label %37
+
+37:                                               ; preds = %33, %15
+  store atomic i32 0, ptr @__temen_dl.malloc_global_mutex release, align 4
+  br label %38
+
+38:                                               ; preds = %37, %1
+  %39 = icmp ult i64 %0, -128
+  br i1 %39, label %40, label %126
+
+40:                                               ; preds = %38
+  %41 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %42 = icmp eq ptr %41, null
+  br i1 %42, label %126, label %43
+
+43:                                               ; preds = %40
+  %44 = add nuw i64 %0, 80
+  %45 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %46 = icmp ugt i64 %45, %44
+  br i1 %46, label %47, label %116
+
+47:                                               ; preds = %43
+  %48 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
+  %49 = sub i64 %45, %0
+  %50 = add i64 %49, -81
+  %51 = add i64 %50, %48
+  %52 = udiv i64 %51, %48
+  %53 = add i64 %52, -1
+  %54 = mul i64 %53, %48
+  br label %55
+
+55:                                               ; preds = %64, %47
+  %56 = phi ptr [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %47 ], [ %66, %64 ]
+  %57 = load ptr, ptr %56, align 8
+  %58 = icmp ugt ptr %57, %41
+  br i1 %58, label %64, label %59
+
+59:                                               ; preds = %55
+  %60 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %56, i64 0, i32 1
+  %61 = load i64, ptr %60, align 8
+  %62 = getelementptr inbounds i8, ptr %57, i64 %61
+  %63 = icmp ugt ptr %62, %41
+  br i1 %63, label %68, label %64
+
+64:                                               ; preds = %59, %55
+  %65 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %56, i64 0, i32 2
+  %66 = load ptr, ptr %65, align 8
+  %67 = icmp eq ptr %66, null
+  br i1 %67, label %68, label %55
+
+68:                                               ; preds = %64, %59
+  %69 = phi ptr [ %56, %59 ], [ null, %64 ]
+  %70 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %69, i64 0, i32 3
+  %71 = load i32, ptr %70, align 8
+  %72 = and i32 %71, 9
+  %73 = icmp eq i32 %72, 1
+  br i1 %73, label %74, label %116
+
+74:                                               ; preds = %68
+  %75 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %69, i64 0, i32 1
+  %76 = load i64, ptr %75, align 8
+  %77 = icmp ult i64 %76, %54
+  br i1 %77, label %116, label %78
+
+78:                                               ; preds = %74
+  %79 = load ptr, ptr %69, align 8
+  %80 = getelementptr inbounds i8, ptr %79, i64 %76
+  br label %81
+
+81:                                               ; preds = %86, %78
+  %82 = phi ptr [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %78 ], [ %88, %86 ]
+  %83 = icmp uge ptr %82, %79
+  %84 = icmp ult ptr %82, %80
+  %85 = select i1 %83, i1 %84, i1 false
+  br i1 %85, label %116, label %86
+
+86:                                               ; preds = %81
+  %87 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %82, i64 0, i32 2
+  %88 = load ptr, ptr %87, align 8
+  %89 = icmp eq ptr %88, null
+  br i1 %89, label %90, label %81
+
+90:                                               ; preds = %86
+  %91 = sub i64 %76, %54
+  %92 = getelementptr inbounds i8, ptr %79, i64 %91
+  %93 = call fastcc i32 @__temen_dl.temen_munmap(ptr noundef %92, i64 noundef %54), !range !25
+  %94 = icmp ne i32 %93, 0
+  %95 = icmp eq i64 %54, 0
+  %96 = or i1 %95, %94
+  br i1 %96, label %116, label %97
+
+97:                                               ; preds = %90
+  %98 = load i64, ptr %75, align 8
+  %99 = sub i64 %98, %54
+  store i64 %99, ptr %75, align 8
+  %100 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %101 = sub i64 %100, %54
+  store i64 %101, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %102 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %103 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %104 = sub i64 %103, %54
+  %105 = getelementptr inbounds i8, ptr %102, i64 16
+  %106 = ptrtoint ptr %105 to i64
+  %107 = sub i64 0, %106
+  %108 = and i64 %107, 15
+  %109 = getelementptr inbounds i8, ptr %102, i64 %108
+  %110 = sub i64 %104, %108
+  store ptr %109, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  store i64 %110, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %111 = or i64 %110, 1
+  %112 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %109, i64 0, i32 1
+  store i64 %111, ptr %112, align 8
+  %113 = getelementptr inbounds i8, ptr %102, i64 %104
+  %114 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %113, i64 0, i32 1
+  store i64 80, ptr %114, align 8
+  %115 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 4), align 8
+  store i64 %115, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  br label %116
+
+116:                                              ; preds = %97, %90, %81, %74, %68, %43
+  %117 = phi i64 [ 0, %43 ], [ %54, %97 ], [ 0, %68 ], [ 0, %90 ], [ 0, %74 ], [ 0, %81 ]
+  %118 = call fastcc i64 @__temen_dl.release_unused_segments()
+  %119 = sub i64 0, %118
+  %120 = icmp eq i64 %117, %119
+  br i1 %120, label %121, label %126
+
+121:                                              ; preds = %116
+  %122 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %123 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  %124 = icmp ugt i64 %122, %123
+  br i1 %124, label %125, label %126
+
+125:                                              ; preds = %121
+  store i64 -1, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 7), align 8
+  br label %126
+
+126:                                              ; preds = %125, %121, %116, %40, %38
+  %127 = phi i32 [ 0, %125 ], [ 0, %121 ], [ 1, %116 ], [ 0, %40 ], [ 0, %38 ]
+  ret i32 %127
 }
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
 declare i32 @llvm.ctlz.i32(i32, i1 immarg) #3
+
+; Function Attrs: nounwind uwtable
+define internal fastcc i64 @__temen_dl.release_unused_segments() unnamed_addr #0 {
+  %1 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17, i32 2), align 8
+  %2 = icmp eq ptr %1, null
+  br i1 %2, label %262, label %3
+
+3:                                                ; preds = %258, %0
+  %4 = phi i64 [ %260, %258 ], [ 0, %0 ]
+  %5 = phi i32 [ %13, %258 ], [ 0, %0 ]
+  %6 = phi ptr [ %259, %258 ], [ getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 17), %0 ]
+  %7 = phi ptr [ %12, %258 ], [ %1, %0 ]
+  %8 = load ptr, ptr %7, align 8
+  %9 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %7, i64 0, i32 1
+  %10 = load i64, ptr %9, align 8
+  %11 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %7, i64 0, i32 2
+  %12 = load ptr, ptr %11, align 8
+  %13 = add nuw nsw i32 %5, 1
+  %14 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %7, i64 0, i32 3
+  %15 = load i32, ptr %14, align 8
+  %16 = and i32 %15, 9
+  %17 = icmp eq i32 %16, 1
+  br i1 %17, label %18, label %258
+
+18:                                               ; preds = %3
+  %19 = getelementptr inbounds i8, ptr %8, i64 16
+  %20 = ptrtoint ptr %19 to i64
+  %21 = sub i64 0, %20
+  %22 = and i64 %21, 15
+  %23 = getelementptr inbounds i8, ptr %8, i64 %22
+  %24 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %23, i64 0, i32 1
+  %25 = load i64, ptr %24, align 8
+  %26 = and i64 %25, -8
+  %27 = and i64 %25, 3
+  %28 = icmp ne i64 %27, 1
+  %29 = getelementptr inbounds i8, ptr %23, i64 %26
+  %30 = getelementptr inbounds i8, ptr %8, i64 %10
+  %31 = getelementptr inbounds i8, ptr %30, i64 -80
+  %32 = icmp ult ptr %29, %31
+  %33 = select i1 %28, i1 true, i1 %32
+  br i1 %33, label %258, label %34
+
+34:                                               ; preds = %18
+  %35 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %36 = icmp eq ptr %23, %35
+  br i1 %36, label %37, label %38
+
+37:                                               ; preds = %34
+  store ptr null, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  store i64 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  br label %142
+
+38:                                               ; preds = %34
+  %39 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 5
+  %40 = load ptr, ptr %39, align 8
+  %41 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 3
+  %42 = load ptr, ptr %41, align 8
+  %43 = icmp eq ptr %42, %23
+  br i1 %43, label %59, label %44
+
+44:                                               ; preds = %38
+  %45 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 2
+  %46 = load ptr, ptr %45, align 8
+  %47 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %48 = icmp ult ptr %46, %47
+  br i1 %48, label %58, label %49, !prof !8
+
+49:                                               ; preds = %44
+  %50 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %46, i64 0, i32 3
+  %51 = load ptr, ptr %50, align 8
+  %52 = icmp eq ptr %51, %23
+  br i1 %52, label %53, label %58, !prof !9
+
+53:                                               ; preds = %49
+  %54 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %42, i64 0, i32 2
+  %55 = load ptr, ptr %54, align 8
+  %56 = icmp eq ptr %55, %23
+  br i1 %56, label %57, label %58, !prof !9
+
+57:                                               ; preds = %53
+  store ptr %42, ptr %50, align 8
+  store ptr %46, ptr %54, align 8
+  br label %88
+
+58:                                               ; preds = %53, %49, %44
+  tail call void @llvm.trap()
+  unreachable
+
+59:                                               ; preds = %38
+  %60 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 4, i64 1
+  %61 = load ptr, ptr %60, align 8
+  %62 = icmp eq ptr %61, null
+  br i1 %62, label %63, label %67
+
+63:                                               ; preds = %59
+  %64 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 4
+  %65 = load ptr, ptr %64, align 8
+  %66 = icmp eq ptr %65, null
+  br i1 %66, label %88, label %67
+
+67:                                               ; preds = %63, %59
+  %68 = phi ptr [ %64, %63 ], [ %60, %59 ]
+  %69 = phi ptr [ %65, %63 ], [ %61, %59 ]
+  br label %70
+
+70:                                               ; preds = %76, %67
+  %71 = phi ptr [ %68, %67 ], [ %77, %76 ]
+  %72 = phi ptr [ %69, %67 ], [ %78, %76 ]
+  %73 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %72, i64 0, i32 4, i64 1
+  %74 = load ptr, ptr %73, align 8
+  %75 = icmp eq ptr %74, null
+  br i1 %75, label %79, label %76
+
+76:                                               ; preds = %79, %70
+  %77 = phi ptr [ %73, %70 ], [ %80, %79 ]
+  %78 = phi ptr [ %74, %70 ], [ %81, %79 ]
+  br label %70, !llvm.loop !26
+
+79:                                               ; preds = %70
+  %80 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %72, i64 0, i32 4
+  %81 = load ptr, ptr %80, align 8
+  %82 = icmp eq ptr %81, null
+  br i1 %82, label %83, label %76
+
+83:                                               ; preds = %79
+  %84 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %85 = icmp ult ptr %71, %84
+  br i1 %85, label %87, label %86, !prof !8
+
+86:                                               ; preds = %83
+  store ptr null, ptr %71, align 8
+  br label %88
+
+87:                                               ; preds = %83
+  tail call void @llvm.trap()
+  unreachable
+
+88:                                               ; preds = %86, %63, %57
+  %89 = phi ptr [ %42, %57 ], [ %72, %86 ], [ null, %63 ]
+  %90 = icmp eq ptr %40, null
+  br i1 %90, label %142, label %91
+
+91:                                               ; preds = %88
+  %92 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 6
+  %93 = load i32, ptr %92, align 8
+  %94 = zext i32 %93 to i64
+  %95 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %94
+  %96 = load ptr, ptr %95, align 8
+  %97 = icmp eq ptr %23, %96
+  br i1 %97, label %98, label %106
+
+98:                                               ; preds = %91
+  store ptr %89, ptr %95, align 8
+  %99 = icmp eq ptr %89, null
+  br i1 %99, label %100, label %117
+
+100:                                              ; preds = %98
+  %101 = load i32, ptr %92, align 8
+  %102 = shl nuw i32 1, %101
+  %103 = xor i32 %102, -1
+  %104 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %105 = and i32 %104, %103
+  store i32 %105, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %142
+
+106:                                              ; preds = %91
+  %107 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %108 = icmp ult ptr %40, %107
+  br i1 %108, label %116, label %109, !prof !8
+
+109:                                              ; preds = %106
+  %110 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %40, i64 0, i32 4
+  %111 = load ptr, ptr %110, align 8
+  %112 = icmp eq ptr %111, %23
+  %113 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %40, i64 0, i32 4, i64 1
+  %114 = select i1 %112, ptr %110, ptr %113
+  store ptr %89, ptr %114, align 8
+  %115 = icmp eq ptr %89, null
+  br i1 %115, label %142, label %117
+
+116:                                              ; preds = %106
+  tail call void @llvm.trap()
+  unreachable
+
+117:                                              ; preds = %109, %98
+  %118 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %119 = icmp ult ptr %89, %118
+  br i1 %119, label %141, label %120, !prof !8
+
+120:                                              ; preds = %117
+  %121 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %89, i64 0, i32 5
+  store ptr %40, ptr %121, align 8
+  %122 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 4
+  %123 = load ptr, ptr %122, align 8
+  %124 = icmp eq ptr %123, null
+  br i1 %124, label %131, label %125
+
+125:                                              ; preds = %120
+  %126 = icmp ult ptr %123, %118
+  br i1 %126, label %130, label %127, !prof !8
+
+127:                                              ; preds = %125
+  %128 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %89, i64 0, i32 4
+  store ptr %123, ptr %128, align 8
+  %129 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %123, i64 0, i32 5
+  store ptr %89, ptr %129, align 8
+  br label %131
+
+130:                                              ; preds = %125
+  tail call void @llvm.trap()
+  unreachable
+
+131:                                              ; preds = %127, %120
+  %132 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 4, i64 1
+  %133 = load ptr, ptr %132, align 8
+  %134 = icmp eq ptr %133, null
+  br i1 %134, label %142, label %135
+
+135:                                              ; preds = %131
+  %136 = icmp ult ptr %133, %118
+  br i1 %136, label %140, label %137, !prof !8
+
+137:                                              ; preds = %135
+  %138 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %89, i64 0, i32 4, i64 1
+  store ptr %133, ptr %138, align 8
+  %139 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %133, i64 0, i32 5
+  store ptr %89, ptr %139, align 8
+  br label %142
+
+140:                                              ; preds = %135
+  tail call void @llvm.trap()
+  unreachable
+
+141:                                              ; preds = %117
+  tail call void @llvm.trap()
+  unreachable
+
+142:                                              ; preds = %137, %131, %109, %100, %88, %37
+  %143 = icmp eq i64 %10, 0
+  br i1 %143, label %178, label %144
+
+144:                                              ; preds = %142
+  %145 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %146 = icmp eq i32 %145, 0
+  br i1 %146, label %154, label %147
+
+147:                                              ; preds = %150, %144
+  %148 = load volatile i32, ptr @__temen_dl.temen_va_lock_word, align 4
+  %149 = icmp eq i32 %148, 0
+  br i1 %149, label %151, label %150
+
+150:                                              ; preds = %151, %147
+  br label %147, !llvm.loop !22
+
+151:                                              ; preds = %147
+  %152 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %153 = icmp eq i32 %152, 0
+  br i1 %153, label %154, label %150
+
+154:                                              ; preds = %151, %144
+  %155 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %156 = icmp eq i64 %155, 0
+  br i1 %156, label %157, label %164
+
+157:                                              ; preds = %154
+  %158 = tail call i64 @__vm_page_size() #8
+  %159 = icmp sgt i64 %158, 4095
+  %160 = tail call i64 @llvm.ctpop.i64(i64 %158), !range !7
+  %161 = icmp ult i64 %160, 2
+  %162 = select i1 %159, i1 %161, i1 false
+  %163 = select i1 %162, i64 %158, i64 4096
+  store i64 %163, ptr @__temen_dl.temen_page_sz, align 8
+  br label %164
+
+164:                                              ; preds = %157, %154
+  %165 = phi i64 [ %163, %157 ], [ %155, %154 ]
+  %166 = sub i64 0, %165
+  %167 = icmp ugt i64 %10, %166
+  %168 = add i64 %10, -1
+  %169 = add i64 %168, %165
+  %170 = and i64 %169, %166
+  %171 = icmp eq i64 %170, 0
+  %172 = or i1 %167, %171
+  br i1 %172, label %173, label %174
+
+173:                                              ; preds = %164
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %183
+
+174:                                              ; preds = %164
+  %175 = ptrtoint ptr %8 to i64
+  %176 = tail call i64 @__vm_unmap(i64 noundef %175, i64 noundef %170) #8
+  %177 = icmp eq i64 %176, 0
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br i1 %177, label %178, label %183
+
+178:                                              ; preds = %174, %142
+  %179 = add i64 %10, %4
+  %180 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %181 = sub i64 %180, %10
+  store i64 %181, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %182 = getelementptr inbounds %__temen_dl.malloc_segment, ptr %6, i64 0, i32 2
+  store ptr %12, ptr %182, align 8
+  br label %258
+
+183:                                              ; preds = %174, %173
+  %184 = lshr i64 %25, 8
+  %185 = trunc i64 %184 to i32
+  %186 = icmp eq i32 %185, 0
+  br i1 %186, label %199, label %187
+
+187:                                              ; preds = %183
+  %188 = icmp ugt i32 %185, 65535
+  br i1 %188, label %199, label %189
+
+189:                                              ; preds = %187
+  %190 = tail call i32 @llvm.ctlz.i32(i32 %185, i1 true), !range !14
+  %191 = shl nuw nsw i32 %190, 1
+  %192 = sub nuw nsw i32 38, %190
+  %193 = zext nneg i32 %192 to i64
+  %194 = lshr i64 %26, %193
+  %195 = trunc i64 %194 to i32
+  %196 = and i32 %195, 1
+  %197 = or disjoint i32 %196, %191
+  %198 = xor i32 %197, 62
+  br label %199
+
+199:                                              ; preds = %189, %187, %183
+  %200 = phi i32 [ %198, %189 ], [ 0, %183 ], [ 31, %187 ]
+  %201 = zext nneg i32 %200 to i64
+  %202 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %201
+  %203 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 6
+  store i32 %200, ptr %203, align 8
+  %204 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 4
+  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %204, i8 0, i64 16, i1 false)
+  %205 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %206 = shl nuw i32 1, %200
+  %207 = and i32 %205, %206
+  %208 = icmp eq i32 %207, 0
+  br i1 %208, label %209, label %214
+
+209:                                              ; preds = %199
+  %210 = or i32 %205, %206
+  store i32 %210, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %23, ptr %202, align 8
+  %211 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 5
+  store ptr %202, ptr %211, align 8
+  %212 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 3
+  store ptr %23, ptr %212, align 8
+  %213 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 2
+  store ptr %23, ptr %213, align 8
+  br label %258
+
+214:                                              ; preds = %199
+  %215 = load ptr, ptr %202, align 8
+  %216 = icmp eq i32 %200, 31
+  %217 = lshr i32 %200, 1
+  %218 = add nuw nsw i32 %217, 6
+  %219 = zext nneg i32 %218 to i64
+  %220 = sub nuw nsw i64 63, %219
+  %221 = select i1 %216, i64 0, i64 %220
+  %222 = shl i64 %26, %221
+  br label %223
+
+223:                                              ; preds = %230, %214
+  %224 = phi ptr [ %215, %214 ], [ %234, %230 ]
+  %225 = phi i64 [ %222, %214 ], [ %233, %230 ]
+  %226 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %224, i64 0, i32 1
+  %227 = load i64, ptr %226, align 8
+  %228 = and i64 %227, -8
+  %229 = icmp eq i64 %228, %26
+  br i1 %229, label %245, label %230
+
+230:                                              ; preds = %223
+  %231 = lshr i64 %225, 63
+  %232 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %224, i64 0, i32 4, i64 %231
+  %233 = shl i64 %225, 1
+  %234 = load ptr, ptr %232, align 8
+  %235 = icmp eq ptr %234, null
+  br i1 %235, label %236, label %223
+
+236:                                              ; preds = %230
+  %237 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %224, i64 0, i32 4, i64 %231
+  %238 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %239 = icmp ult ptr %237, %238
+  br i1 %239, label %244, label %240, !prof !8
+
+240:                                              ; preds = %236
+  store ptr %23, ptr %237, align 8
+  %241 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 5
+  store ptr %224, ptr %241, align 8
+  %242 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 3
+  store ptr %23, ptr %242, align 8
+  %243 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 2
+  store ptr %23, ptr %243, align 8
+  br label %258
+
+244:                                              ; preds = %236
+  tail call void @llvm.trap()
+  unreachable
+
+245:                                              ; preds = %223
+  %246 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %224, i64 0, i32 2
+  %247 = load ptr, ptr %246, align 8
+  %248 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %249 = icmp uge ptr %224, %248
+  %250 = icmp uge ptr %247, %248
+  %251 = select i1 %249, i1 %250, i1 false
+  br i1 %251, label %252, label %257, !prof !9
+
+252:                                              ; preds = %245
+  %253 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %247, i64 0, i32 3
+  store ptr %23, ptr %253, align 8
+  store ptr %23, ptr %246, align 8
+  %254 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 2
+  store ptr %247, ptr %254, align 8
+  %255 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 3
+  store ptr %224, ptr %255, align 8
+  %256 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %23, i64 0, i32 5
+  store ptr null, ptr %256, align 8
+  br label %258
+
+257:                                              ; preds = %245
+  tail call void @llvm.trap()
+  unreachable
+
+258:                                              ; preds = %252, %240, %209, %178, %18, %3
+  %259 = phi ptr [ %7, %3 ], [ %7, %18 ], [ %6, %178 ], [ %7, %252 ], [ %7, %209 ], [ %7, %240 ]
+  %260 = phi i64 [ %4, %3 ], [ %4, %18 ], [ %179, %178 ], [ %4, %252 ], [ %4, %209 ], [ %4, %240 ]
+  %261 = icmp eq ptr %12, null
+  br i1 %261, label %262, label %3, !llvm.loop !27
+
+262:                                              ; preds = %258, %0
+  %263 = phi i32 [ 0, %0 ], [ %13, %258 ]
+  %264 = phi i64 [ 0, %0 ], [ %260, %258 ]
+  %265 = tail call i32 @llvm.umax.i32(i32 %263, i32 4095)
+  %266 = zext nneg i32 %265 to i64
+  store i64 %266, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 8), align 8
+  ret i64 %264
+}
 
 ; Function Attrs: nounwind uwtable
 define dso_local ptr @__temen_dl.dlcalloc(i64 noundef %0, i64 noundef %1) local_unnamed_addr #0 {
@@ -2911,8 +3584,8 @@ define dso_local ptr @__temen_dl.dlcalloc(i64 noundef %0, i64 noundef %1) local_
   %5 = tail call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %0, i64 %1)
   %6 = extractvalue { i64, i1 } %5, 0
   %7 = or i64 %1, %0
-  %8 = icmp ugt i64 %7, 65535
-  br i1 %8, label %9, label %12
+  %8 = icmp ult i64 %7, 65536
+  br i1 %8, label %12, label %9
 
 9:                                                ; preds = %4
   %10 = extractvalue { i64, i1 } %5, 1
@@ -2941,7 +3614,7 @@ define dso_local ptr @__temen_dl.dlcalloc(i64 noundef %0, i64 noundef %1) local_
 }
 
 ; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: write)
-declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg) #5
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) #4
 
 ; Function Attrs: nounwind uwtable
 define dso_local ptr @__temen_dl.dlrealloc(ptr noundef %0, i64 noundef %1) local_unnamed_addr #0 {
@@ -2962,23 +3635,23 @@ define dso_local ptr @__temen_dl.dlrealloc(ptr noundef %0, i64 noundef %1) local
   %11 = and i64 %10, -16
   %12 = select i1 %9, i64 32, i64 %11
   %13 = getelementptr inbounds i8, ptr %0, i64 -16
-  %14 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
+  %14 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
   %15 = and i32 %14, 2
   %16 = icmp eq i32 %15, 0
   br i1 %16, label %27, label %17
 
 17:                                               ; preds = %8
-  %18 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %18 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %19 = icmp eq i32 %18, 0
   br i1 %19, label %27, label %20
 
 20:                                               ; preds = %26, %17
-  %21 = load volatile i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
+  %21 = load volatile i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
   %22 = icmp eq i32 %21, 0
   br i1 %22, label %23, label %26
 
 23:                                               ; preds = %20
-  %24 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %24 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %25 = icmp eq i32 %24, 0
   br i1 %25, label %27, label %26
 
@@ -2986,14 +3659,14 @@ define dso_local ptr @__temen_dl.dlrealloc(ptr noundef %0, i64 noundef %1) local
   br label %20, !llvm.loop !5
 
 27:                                               ; preds = %23, %17, %8
-  %28 = tail call fastcc ptr @__temen_dl.try_realloc_chunk(ptr noundef %13, i64 noundef %12)
-  %29 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
+  %28 = tail call fastcc ptr @__temen_dl.try_realloc_chunk(ptr noundef nonnull %13, i64 noundef %12)
+  %29 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
   %30 = and i32 %29, 2
   %31 = icmp eq i32 %30, 0
   br i1 %31, label %33, label %32
 
 32:                                               ; preds = %27
-  store atomic i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884) release, align 4
+  store atomic i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16) release, align 4
   br label %33
 
 33:                                               ; preds = %32, %27
@@ -3001,7 +3674,7 @@ define dso_local ptr @__temen_dl.dlrealloc(ptr noundef %0, i64 noundef %1) local
   br i1 %34, label %37, label %35
 
 35:                                               ; preds = %33
-  %36 = getelementptr inbounds nuw i8, ptr %28, i64 16
+  %36 = getelementptr inbounds i8, ptr %28, i64 16
   br label %49
 
 37:                                               ; preds = %33
@@ -3027,27 +3700,27 @@ define dso_local ptr @__temen_dl.dlrealloc(ptr noundef %0, i64 noundef %1) local
   ret ptr %50
 }
 
-; Function Attrs: nofree nounwind uwtable
-define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef nonnull %0, i64 noundef range(i64 16, -105) %1) unnamed_addr #4 {
-  %3 = getelementptr inbounds nuw i8, ptr %0, i64 8
+; Function Attrs: nounwind uwtable
+define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef %0, i64 noundef %1) unnamed_addr #0 {
+  %3 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %0, i64 0, i32 1
   %4 = load i64, ptr %3, align 8
   %5 = and i64 %4, -8
-  %6 = getelementptr inbounds nuw i8, ptr %0, i64 %5
-  %7 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %8 = icmp ult ptr %0, %7
+  %6 = getelementptr inbounds i8, ptr %0, i64 %5
+  %7 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %8 = icmp ule ptr %7, %0
   %9 = and i64 %4, 3
-  %10 = icmp eq i64 %9, 1
-  %11 = icmp eq i64 %5, 0
-  %12 = or i1 %10, %11
-  %13 = select i1 %8, i1 true, i1 %12, !prof !18
-  br i1 %13, label %266, label %14, !prof !19
+  %10 = icmp ne i64 %9, 1
+  %11 = select i1 %8, i1 %10, i1 false
+  %12 = icmp sgt i64 %5, 0
+  %13 = select i1 %11, i1 %12, i1 false
+  br i1 %13, label %14, label %264, !prof !28
 
 14:                                               ; preds = %2
-  %15 = getelementptr inbounds nuw i8, ptr %6, i64 8
+  %15 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %6, i64 0, i32 1
   %16 = load i64, ptr %15, align 8
   %17 = and i64 %16, 1
   %18 = icmp eq i64 %17, 0
-  br i1 %18, label %266, label %19, !prof !7
+  br i1 %18, label %264, label %19, !prof !8
 
 19:                                               ; preds = %14
   %20 = icmp eq i64 %9, 0
@@ -3055,7 +3728,7 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
 
 21:                                               ; preds = %19
   %22 = icmp ult i64 %1, 256
-  br i1 %22, label %267, label %23
+  br i1 %22, label %265, label %23
 
 23:                                               ; preds = %21
   %24 = add nuw i64 %1, 8
@@ -3063,92 +3736,92 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   br i1 %25, label %31, label %26
 
 26:                                               ; preds = %23
-  %27 = sub nuw i64 %5, %1
-  %28 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl.mparams, i64 16), align 8
+  %27 = sub i64 %5, %1
+  %28 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_params, ptr @__temen_dl.mparams, i64 0, i32 2), align 8
   %29 = shl i64 %28, 1
   %30 = icmp ugt i64 %27, %29
-  br i1 %30, label %31, label %267
+  br i1 %30, label %31, label %265
 
 31:                                               ; preds = %26, %23
-  br label %267
+  br label %265
 
 32:                                               ; preds = %19
   %33 = icmp ult i64 %5, %1
   br i1 %33, label %46, label %34
 
 34:                                               ; preds = %32
-  %35 = sub nuw i64 %5, %1
+  %35 = sub nsw i64 %5, %1
   %36 = icmp ugt i64 %35, 31
-  br i1 %36, label %37, label %267
+  br i1 %36, label %37, label %265
 
 37:                                               ; preds = %34
-  %38 = getelementptr inbounds nuw i8, ptr %0, i64 %1
+  %38 = getelementptr inbounds i8, ptr %0, i64 %1
   %39 = and i64 %4, 1
-  %40 = or i64 %1, %39
+  %40 = or i64 %39, %1
   %41 = or i64 %40, 2
   store i64 %41, ptr %3, align 8
-  %42 = getelementptr inbounds nuw i8, ptr %38, i64 8
+  %42 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %38, i64 0, i32 1
   %43 = or i64 %35, 3
   store i64 %43, ptr %42, align 8
   %44 = load i64, ptr %15, align 8
   %45 = or i64 %44, 1
   store i64 %45, ptr %15, align 8
-  tail call fastcc void @__temen_dl.dispose_chunk(ptr noundef nonnull %38, i64 noundef %35)
-  br label %267
+  tail call fastcc void @__temen_dl.dispose_chunk(ptr noundef %38, i64 noundef %35)
+  br label %265
 
 46:                                               ; preds = %32
-  %47 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
+  %47 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
   %48 = icmp eq ptr %6, %47
   br i1 %48, label %49, label %61
 
 49:                                               ; preds = %46
-  %50 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
+  %50 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
   %51 = add i64 %50, %5
   %52 = icmp ugt i64 %51, %1
-  br i1 %52, label %53, label %267
+  br i1 %52, label %53, label %265
 
 53:                                               ; preds = %49
-  %54 = sub nuw i64 %51, %1
-  %55 = getelementptr inbounds nuw i8, ptr %0, i64 %1
+  %54 = sub i64 %51, %1
+  %55 = getelementptr inbounds i8, ptr %0, i64 %1
   %56 = and i64 %4, 1
-  %57 = or i64 %1, %56
+  %57 = or i64 %56, %1
   %58 = or i64 %57, 2
   store i64 %58, ptr %3, align 8
-  %59 = getelementptr inbounds nuw i8, ptr %55, i64 8
+  %59 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %55, i64 0, i32 1
   %60 = or i64 %54, 1
   store i64 %60, ptr %59, align 8
-  store ptr %55, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  store i64 %54, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  br label %267
+  store ptr %55, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  store i64 %54, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  br label %265
 
 61:                                               ; preds = %46
-  %62 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
+  %62 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
   %63 = icmp eq ptr %6, %62
   br i1 %63, label %64, label %93
 
 64:                                               ; preds = %61
-  %65 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
+  %65 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
   %66 = add i64 %65, %5
   %67 = icmp ult i64 %66, %1
-  br i1 %67, label %267, label %68
+  br i1 %67, label %265, label %68
 
 68:                                               ; preds = %64
-  %69 = sub nuw i64 %66, %1
+  %69 = sub i64 %66, %1
   %70 = icmp ugt i64 %69, 31
   br i1 %70, label %71, label %82
 
 71:                                               ; preds = %68
-  %72 = getelementptr inbounds nuw i8, ptr %0, i64 %1
-  %73 = getelementptr inbounds nuw i8, ptr %0, i64 %66
+  %72 = getelementptr inbounds i8, ptr %0, i64 %1
+  %73 = getelementptr inbounds i8, ptr %0, i64 %66
   %74 = and i64 %4, 1
-  %75 = or i64 %1, %74
+  %75 = or i64 %74, %1
   %76 = or i64 %75, 2
   store i64 %76, ptr %3, align 8
-  %77 = getelementptr inbounds nuw i8, ptr %72, i64 8
+  %77 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %72, i64 0, i32 1
   %78 = or i64 %69, 1
   store i64 %78, ptr %77, align 8
   store i64 %69, ptr %73, align 8
-  %79 = getelementptr inbounds nuw i8, ptr %73, i64 8
+  %79 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %73, i64 0, i32 1
   %80 = load i64, ptr %79, align 8
   %81 = and i64 %80, -2
   store i64 %81, ptr %79, align 8
@@ -3159,8 +3832,8 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   %84 = or i64 %83, %66
   %85 = or i64 %84, 2
   store i64 %85, ptr %3, align 8
-  %86 = getelementptr inbounds nuw i8, ptr %0, i64 %66
-  %87 = getelementptr inbounds nuw i8, ptr %86, i64 8
+  %86 = getelementptr inbounds i8, ptr %0, i64 %66
+  %87 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %86, i64 0, i32 1
   %88 = load i64, ptr %87, align 8
   %89 = or i64 %88, 1
   store i64 %89, ptr %87, align 8
@@ -3169,35 +3842,35 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
 90:                                               ; preds = %82, %71
   %91 = phi i64 [ 0, %82 ], [ %69, %71 ]
   %92 = phi ptr [ null, %82 ], [ %72, %71 ]
-  store i64 %91, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %92, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  br label %267
+  store i64 %91, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %92, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  br label %265
 
 93:                                               ; preds = %61
   %94 = and i64 %16, 2
   %95 = icmp eq i64 %94, 0
-  br i1 %95, label %96, label %267
+  br i1 %95, label %96, label %265
 
 96:                                               ; preds = %93
   %97 = and i64 %16, -8
   %98 = add i64 %97, %5
   %99 = icmp ult i64 %98, %1
-  br i1 %99, label %267, label %100
+  br i1 %99, label %265, label %100
 
 100:                                              ; preds = %96
-  %101 = sub nuw i64 %98, %1
+  %101 = sub i64 %98, %1
   %102 = icmp ult i64 %16, 256
   br i1 %102, label %103, label %139
 
 103:                                              ; preds = %100
   %104 = lshr i64 %16, 3
-  %105 = getelementptr inbounds nuw i8, ptr %6, i64 16
+  %105 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %6, i64 0, i32 2
   %106 = load ptr, ptr %105, align 8
-  %107 = getelementptr inbounds nuw i8, ptr %6, i64 24
+  %107 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %6, i64 0, i32 3
   %108 = load ptr, ptr %107, align 8
-  %109 = trunc nuw nsw i64 %104 to i32
-  %110 = shl nuw nsw i64 %104, 4
-  %111 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %110
+  %109 = trunc i64 %104 to i32
+  %110 = shl nuw nsw i64 %104, 1
+  %111 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %110
   %112 = icmp eq ptr %106, %111
   br i1 %112, label %119, label %113
 
@@ -3206,10 +3879,10 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   br i1 %114, label %138, label %115
 
 115:                                              ; preds = %113
-  %116 = getelementptr inbounds nuw i8, ptr %106, i64 24
+  %116 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %106, i64 0, i32 3
   %117 = load ptr, ptr %116, align 8
   %118 = icmp eq ptr %117, %6
-  br i1 %118, label %119, label %138, !prof !8
+  br i1 %118, label %119, label %138, !prof !9
 
 119:                                              ; preds = %115, %103
   %120 = icmp eq ptr %108, %106
@@ -3221,7 +3894,7 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   %124 = load i32, ptr @__temen_dl._gm_, align 8
   %125 = and i32 %124, %123
   store i32 %125, ptr @__temen_dl._gm_, align 8
-  br label %243
+  br label %241
 
 126:                                              ; preds = %119
   %127 = icmp eq ptr %108, %111
@@ -3232,51 +3905,51 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   br i1 %129, label %137, label %130
 
 130:                                              ; preds = %128
-  %131 = getelementptr inbounds nuw i8, ptr %108, i64 16
+  %131 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %108, i64 0, i32 2
   %132 = load ptr, ptr %131, align 8
   %133 = icmp eq ptr %132, %6
-  br i1 %133, label %134, label %137, !prof !8
+  br i1 %133, label %134, label %137, !prof !9
 
 134:                                              ; preds = %130, %126
-  %135 = getelementptr inbounds nuw i8, ptr %106, i64 24
+  %135 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %106, i64 0, i32 3
   store ptr %108, ptr %135, align 8
-  %136 = getelementptr inbounds nuw i8, ptr %108, i64 16
+  %136 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %108, i64 0, i32 2
   store ptr %106, ptr %136, align 8
-  br label %243
+  br label %241
 
 137:                                              ; preds = %130, %128
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 138:                                              ; preds = %115, %113
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 139:                                              ; preds = %100
-  %140 = getelementptr inbounds nuw i8, ptr %6, i64 48
+  %140 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 5
   %141 = load ptr, ptr %140, align 8
-  %142 = getelementptr inbounds nuw i8, ptr %6, i64 24
+  %142 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 3
   %143 = load ptr, ptr %142, align 8
   %144 = icmp eq ptr %143, %6
   br i1 %144, label %159, label %145
 
 145:                                              ; preds = %139
-  %146 = getelementptr inbounds nuw i8, ptr %6, i64 16
+  %146 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 2
   %147 = load ptr, ptr %146, align 8
   %148 = icmp ult ptr %147, %7
-  br i1 %148, label %158, label %149, !prof !7
+  br i1 %148, label %158, label %149, !prof !8
 
 149:                                              ; preds = %145
-  %150 = getelementptr inbounds nuw i8, ptr %147, i64 24
+  %150 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %147, i64 0, i32 3
   %151 = load ptr, ptr %150, align 8
   %152 = icmp eq ptr %151, %6
-  br i1 %152, label %153, label %158, !prof !8
+  br i1 %152, label %153, label %158, !prof !9
 
 153:                                              ; preds = %149
-  %154 = getelementptr inbounds nuw i8, ptr %143, i64 16
+  %154 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %143, i64 0, i32 2
   %155 = load ptr, ptr %154, align 8
   %156 = icmp eq ptr %155, %6
-  br i1 %156, label %157, label %158, !prof !8
+  br i1 %156, label %157, label %158, !prof !9
 
 157:                                              ; preds = %153
   store ptr %143, ptr %150, align 8
@@ -3284,30 +3957,30 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
   br label %187
 
 158:                                              ; preds = %153, %149, %145
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 159:                                              ; preds = %139
-  %160 = getelementptr inbounds nuw i8, ptr %6, i64 40
+  %160 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 4, i64 1
   %161 = load ptr, ptr %160, align 8
   %162 = icmp eq ptr %161, null
   br i1 %162, label %163, label %167
 
 163:                                              ; preds = %159
-  %164 = getelementptr inbounds nuw i8, ptr %6, i64 32
+  %164 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 4
   %165 = load ptr, ptr %164, align 8
   %166 = icmp eq ptr %165, null
   br i1 %166, label %187, label %167
 
 167:                                              ; preds = %163, %159
-  %168 = phi ptr [ %160, %159 ], [ %164, %163 ]
-  %169 = phi ptr [ %161, %159 ], [ %165, %163 ]
+  %168 = phi ptr [ %164, %163 ], [ %160, %159 ]
+  %169 = phi ptr [ %165, %163 ], [ %161, %159 ]
   br label %170
 
 170:                                              ; preds = %176, %167
   %171 = phi ptr [ %168, %167 ], [ %177, %176 ]
   %172 = phi ptr [ %169, %167 ], [ %178, %176 ]
-  %173 = getelementptr inbounds nuw i8, ptr %172, i64 40
+  %173 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %172, i64 0, i32 4, i64 1
   %174 = load ptr, ptr %173, align 8
   %175 = icmp eq ptr %174, null
   br i1 %175, label %179, label %176
@@ -3315,36 +3988,36 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
 176:                                              ; preds = %179, %170
   %177 = phi ptr [ %173, %170 ], [ %180, %179 ]
   %178 = phi ptr [ %174, %170 ], [ %181, %179 ]
-  br label %170, !llvm.loop !20
+  br label %170, !llvm.loop !29
 
 179:                                              ; preds = %170
-  %180 = getelementptr inbounds nuw i8, ptr %172, i64 32
+  %180 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %172, i64 0, i32 4
   %181 = load ptr, ptr %180, align 8
   %182 = icmp eq ptr %181, null
   br i1 %182, label %183, label %176
 
 183:                                              ; preds = %179
   %184 = icmp ult ptr %171, %7
-  br i1 %184, label %186, label %185, !prof !7
+  br i1 %184, label %186, label %185, !prof !8
 
 185:                                              ; preds = %183
   store ptr null, ptr %171, align 8
   br label %187
 
 186:                                              ; preds = %183
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 187:                                              ; preds = %185, %163, %157
   %188 = phi ptr [ %143, %157 ], [ %172, %185 ], [ null, %163 ]
   %189 = icmp eq ptr %141, null
-  br i1 %189, label %243, label %190
+  br i1 %189, label %241, label %190
 
 190:                                              ; preds = %187
-  %191 = getelementptr inbounds nuw i8, ptr %6, i64 56
+  %191 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 6
   %192 = load i32, ptr %191, align 8
   %193 = zext i32 %192 to i64
-  %194 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %193
+  %194 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %193
   %195 = load ptr, ptr %194, align 8
   %196 = icmp eq ptr %6, %195
   br i1 %196, label %197, label %205
@@ -3352,144 +4025,135 @@ define internal fastcc noundef ptr @__temen_dl.try_realloc_chunk(ptr noundef non
 197:                                              ; preds = %190
   store ptr %188, ptr %194, align 8
   %198 = icmp eq ptr %188, null
-  br i1 %198, label %199, label %218
+  br i1 %198, label %199, label %216
 
 199:                                              ; preds = %197
   %200 = load i32, ptr %191, align 8
   %201 = shl nuw i32 1, %200
   %202 = xor i32 %201, -1
-  %203 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
+  %203 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
   %204 = and i32 %203, %202
-  store i32 %204, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %243
+  store i32 %204, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %241
 
 205:                                              ; preds = %190
-  %206 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %206 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %207 = icmp ult ptr %141, %206
-  br i1 %207, label %215, label %208, !prof !7
+  br i1 %207, label %215, label %208, !prof !8
 
 208:                                              ; preds = %205
-  %209 = getelementptr inbounds nuw i8, ptr %141, i64 32
+  %209 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %141, i64 0, i32 4
   %210 = load ptr, ptr %209, align 8
   %211 = icmp eq ptr %210, %6
-  br i1 %211, label %212, label %213
-
-212:                                              ; preds = %208
-  store ptr %188, ptr %209, align 8
-  br label %216
-
-213:                                              ; preds = %208
-  %214 = getelementptr inbounds nuw i8, ptr %141, i64 40
-  store ptr %188, ptr %214, align 8
-  br label %216
+  %212 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %141, i64 0, i32 4, i64 1
+  %213 = select i1 %211, ptr %209, ptr %212
+  store ptr %188, ptr %213, align 8
+  %214 = icmp eq ptr %188, null
+  br i1 %214, label %241, label %216
 
 215:                                              ; preds = %205
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
-216:                                              ; preds = %213, %212
-  %217 = icmp eq ptr %188, null
-  br i1 %217, label %243, label %218
+216:                                              ; preds = %208, %197
+  %217 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %218 = icmp ult ptr %188, %217
+  br i1 %218, label %240, label %219, !prof !8
 
-218:                                              ; preds = %216, %197
-  %219 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %220 = icmp ult ptr %188, %219
-  br i1 %220, label %242, label %221, !prof !7
+219:                                              ; preds = %216
+  %220 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %188, i64 0, i32 5
+  store ptr %141, ptr %220, align 8
+  %221 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 4
+  %222 = load ptr, ptr %221, align 8
+  %223 = icmp eq ptr %222, null
+  br i1 %223, label %230, label %224
 
-221:                                              ; preds = %218
-  %222 = getelementptr inbounds nuw i8, ptr %188, i64 48
-  store ptr %141, ptr %222, align 8
-  %223 = getelementptr inbounds nuw i8, ptr %6, i64 32
-  %224 = load ptr, ptr %223, align 8
-  %225 = icmp eq ptr %224, null
-  br i1 %225, label %232, label %226
+224:                                              ; preds = %219
+  %225 = icmp ult ptr %222, %217
+  br i1 %225, label %229, label %226, !prof !8
 
-226:                                              ; preds = %221
-  %227 = icmp ult ptr %224, %219
-  br i1 %227, label %231, label %228, !prof !7
+226:                                              ; preds = %224
+  %227 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %188, i64 0, i32 4
+  store ptr %222, ptr %227, align 8
+  %228 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %222, i64 0, i32 5
+  store ptr %188, ptr %228, align 8
+  br label %230
 
-228:                                              ; preds = %226
-  %229 = getelementptr inbounds nuw i8, ptr %188, i64 32
-  store ptr %224, ptr %229, align 8
-  %230 = getelementptr inbounds nuw i8, ptr %224, i64 48
-  store ptr %188, ptr %230, align 8
-  br label %232
-
-231:                                              ; preds = %226
-  tail call void @abort() #10
+229:                                              ; preds = %224
+  tail call void @llvm.trap()
   unreachable
 
-232:                                              ; preds = %228, %221
-  %233 = getelementptr inbounds nuw i8, ptr %6, i64 40
-  %234 = load ptr, ptr %233, align 8
-  %235 = icmp eq ptr %234, null
-  br i1 %235, label %243, label %236
+230:                                              ; preds = %226, %219
+  %231 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %6, i64 0, i32 4, i64 1
+  %232 = load ptr, ptr %231, align 8
+  %233 = icmp eq ptr %232, null
+  br i1 %233, label %241, label %234
 
-236:                                              ; preds = %232
-  %237 = icmp ult ptr %234, %219
-  br i1 %237, label %241, label %238, !prof !7
+234:                                              ; preds = %230
+  %235 = icmp ult ptr %232, %217
+  br i1 %235, label %239, label %236, !prof !8
 
-238:                                              ; preds = %236
-  %239 = getelementptr inbounds nuw i8, ptr %188, i64 40
-  store ptr %234, ptr %239, align 8
-  %240 = getelementptr inbounds nuw i8, ptr %234, i64 48
-  store ptr %188, ptr %240, align 8
-  br label %243
+236:                                              ; preds = %234
+  %237 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %188, i64 0, i32 4, i64 1
+  store ptr %232, ptr %237, align 8
+  %238 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %232, i64 0, i32 5
+  store ptr %188, ptr %238, align 8
+  br label %241
 
-241:                                              ; preds = %236
-  tail call void @abort() #10
+239:                                              ; preds = %234
+  tail call void @llvm.trap()
   unreachable
 
-242:                                              ; preds = %218
-  tail call void @abort() #10
+240:                                              ; preds = %216
+  tail call void @llvm.trap()
   unreachable
 
-243:                                              ; preds = %238, %232, %216, %199, %187, %134, %121
-  %244 = icmp ult i64 %101, 32
-  br i1 %244, label %245, label %254
+241:                                              ; preds = %236, %230, %208, %199, %187, %134, %121
+  %242 = icmp ult i64 %101, 32
+  br i1 %242, label %243, label %252
 
-245:                                              ; preds = %243
-  %246 = load i64, ptr %3, align 8
-  %247 = and i64 %246, 1
-  %248 = or disjoint i64 %98, %247
-  %249 = or disjoint i64 %248, 2
-  store i64 %249, ptr %3, align 8
-  %250 = getelementptr inbounds nuw i8, ptr %0, i64 %98
-  %251 = getelementptr inbounds nuw i8, ptr %250, i64 8
-  %252 = load i64, ptr %251, align 8
-  %253 = or i64 %252, 1
-  store i64 %253, ptr %251, align 8
-  br label %267
+243:                                              ; preds = %241
+  %244 = load i64, ptr %3, align 8
+  %245 = and i64 %244, 1
+  %246 = or disjoint i64 %98, %245
+  %247 = or disjoint i64 %246, 2
+  store i64 %247, ptr %3, align 8
+  %248 = getelementptr inbounds i8, ptr %0, i64 %98
+  %249 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %248, i64 0, i32 1
+  %250 = load i64, ptr %249, align 8
+  %251 = or i64 %250, 1
+  store i64 %251, ptr %249, align 8
+  br label %265
 
-254:                                              ; preds = %243
-  %255 = getelementptr inbounds nuw i8, ptr %0, i64 %1
-  %256 = load i64, ptr %3, align 8
-  %257 = and i64 %256, 1
-  %258 = or i64 %1, %257
-  %259 = or i64 %258, 2
-  store i64 %259, ptr %3, align 8
-  %260 = getelementptr inbounds nuw i8, ptr %255, i64 8
-  %261 = or i64 %101, 3
-  store i64 %261, ptr %260, align 8
-  %262 = getelementptr inbounds nuw i8, ptr %0, i64 %98
-  %263 = getelementptr inbounds nuw i8, ptr %262, i64 8
-  %264 = load i64, ptr %263, align 8
-  %265 = or i64 %264, 1
-  store i64 %265, ptr %263, align 8
-  tail call fastcc void @__temen_dl.dispose_chunk(ptr noundef nonnull %255, i64 noundef %101)
-  br label %267
+252:                                              ; preds = %241
+  %253 = getelementptr inbounds i8, ptr %0, i64 %1
+  %254 = load i64, ptr %3, align 8
+  %255 = and i64 %254, 1
+  %256 = or i64 %255, %1
+  %257 = or i64 %256, 2
+  store i64 %257, ptr %3, align 8
+  %258 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %253, i64 0, i32 1
+  %259 = or i64 %101, 3
+  store i64 %259, ptr %258, align 8
+  %260 = getelementptr inbounds i8, ptr %0, i64 %98
+  %261 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %260, i64 0, i32 1
+  %262 = load i64, ptr %261, align 8
+  %263 = or i64 %262, 1
+  store i64 %263, ptr %261, align 8
+  tail call fastcc void @__temen_dl.dispose_chunk(ptr noundef nonnull %253, i64 noundef %101)
+  br label %265
 
-266:                                              ; preds = %14, %2
-  tail call void @abort() #10
+264:                                              ; preds = %14, %2
+  tail call void @llvm.trap()
   unreachable
 
-267:                                              ; preds = %254, %245, %96, %93, %90, %64, %53, %49, %37, %34, %31, %26, %21
-  %268 = phi ptr [ %0, %245 ], [ null, %64 ], [ %0, %53 ], [ null, %49 ], [ %0, %34 ], [ null, %93 ], [ %0, %37 ], [ %0, %90 ], [ null, %96 ], [ %0, %254 ], [ null, %31 ], [ null, %21 ], [ %0, %26 ]
-  ret ptr %268
+265:                                              ; preds = %252, %243, %96, %93, %90, %64, %53, %49, %37, %34, %31, %26, %21
+  %266 = phi ptr [ %0, %53 ], [ null, %49 ], [ null, %93 ], [ %0, %37 ], [ %0, %34 ], [ %0, %90 ], [ null, %64 ], [ null, %96 ], [ %0, %252 ], [ %0, %243 ], [ null, %31 ], [ null, %21 ], [ %0, %26 ]
+  ret ptr %266
 }
 
 ; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
-declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg) #6
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) #5
 
 ; Function Attrs: nounwind uwtable
 define dso_local ptr @__temen_dl.dlmemalign(i64 noundef %0, i64 noundef %1) local_unnamed_addr #0 {
@@ -3510,22 +4174,22 @@ define dso_local ptr @__temen_dl.dlmemalign(i64 noundef %0, i64 noundef %1) loca
 }
 
 ; Function Attrs: nounwind uwtable
-define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 17, 16) %0, i64 noundef %1) unnamed_addr #0 {
+define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef %0, i64 noundef %1) unnamed_addr #0 {
   %3 = tail call i64 @llvm.umax.i64(i64 %0, i64 32)
-  %4 = tail call range(i64 1, 65) i64 @llvm.ctpop.i64(i64 %3)
-  %5 = icmp samesign ult i64 %4, 2
+  %4 = tail call i64 @llvm.ctpop.i64(i64 %3), !range !30
+  %5 = icmp ult i64 %4, 2
   br i1 %5, label %10, label %6
 
 6:                                                ; preds = %6, %2
   %7 = phi i64 [ %9, %6 ], [ 32, %2 ]
   %8 = icmp ult i64 %7, %3
   %9 = shl i64 %7, 1
-  br i1 %8, label %6, label %10, !llvm.loop !21
+  br i1 %8, label %6, label %10, !llvm.loop !31
 
 10:                                               ; preds = %6, %2
   %11 = phi i64 [ %3, %2 ], [ %7, %6 ]
   %12 = sub i64 -128, %11
-  %13 = icmp ult i64 %1, %12
+  %13 = icmp ugt i64 %12, %1
   br i1 %13, label %14, label %115
 
 14:                                               ; preds = %10
@@ -3541,23 +4205,23 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
 
 23:                                               ; preds = %14
   %24 = getelementptr inbounds i8, ptr %21, i64 -16
-  %25 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
+  %25 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
   %26 = and i32 %25, 2
   %27 = icmp eq i32 %26, 0
   br i1 %27, label %38, label %28
 
 28:                                               ; preds = %23
-  %29 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %29 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %30 = icmp eq i32 %29, 0
   br i1 %30, label %38, label %31
 
 31:                                               ; preds = %37, %28
-  %32 = load volatile i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), align 4
+  %32 = load volatile i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), align 4
   %33 = icmp eq i32 %32, 0
   br i1 %33, label %34, label %37
 
 34:                                               ; preds = %31
-  %35 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884), i32 1 seq_cst, align 4
+  %35 = atomicrmw xchg ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16), i32 1 seq_cst, align 4
   %36 = icmp eq i32 %35, 0
   br i1 %36, label %38, label %37
 
@@ -3572,7 +4236,7 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
   br i1 %42, label %87, label %43
 
 43:                                               ; preds = %38
-  %44 = getelementptr inbounds nuw i8, ptr %21, i64 %11
+  %44 = getelementptr inbounds i8, ptr %21, i64 %11
   %45 = getelementptr inbounds i8, ptr %44, i64 -1
   %46 = ptrtoint ptr %45 to i64
   %47 = sub i64 0, %11
@@ -3584,7 +4248,7 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
   %53 = sub i64 %51, %52
   %54 = icmp ugt i64 %53, 31
   %55 = select i1 %54, i64 0, i64 %11
-  %56 = getelementptr inbounds nuw i8, ptr %50, i64 %55
+  %56 = getelementptr inbounds i8, ptr %50, i64 %55
   %57 = ptrtoint ptr %56 to i64
   %58 = sub i64 %57, %52
   %59 = getelementptr inbounds i8, ptr %21, i64 -8
@@ -3599,19 +4263,19 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
   %66 = load i64, ptr %24, align 8
   %67 = add i64 %66, %58
   store i64 %67, ptr %56, align 8
-  %68 = getelementptr inbounds nuw i8, ptr %56, i64 8
+  %68 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %56, i64 0, i32 1
   store i64 %62, ptr %68, align 8
   br label %87
 
 69:                                               ; preds = %43
-  %70 = getelementptr inbounds nuw i8, ptr %56, i64 8
+  %70 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %56, i64 0, i32 1
   %71 = load i64, ptr %70, align 8
   %72 = and i64 %71, 1
   %73 = or i64 %62, %72
   %74 = or i64 %73, 2
   store i64 %74, ptr %70, align 8
-  %75 = getelementptr inbounds nuw i8, ptr %56, i64 %62
-  %76 = getelementptr inbounds nuw i8, ptr %75, i64 8
+  %75 = getelementptr inbounds i8, ptr %56, i64 %62
+  %76 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %75, i64 0, i32 1
   %77 = load i64, ptr %76, align 8
   %78 = or i64 %77, 1
   store i64 %78, ptr %76, align 8
@@ -3620,8 +4284,8 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
   %81 = or i64 %58, %80
   %82 = or i64 %81, 2
   store i64 %82, ptr %59, align 8
-  %83 = getelementptr inbounds nuw i8, ptr %24, i64 %58
-  %84 = getelementptr inbounds nuw i8, ptr %83, i64 8
+  %83 = getelementptr inbounds i8, ptr %24, i64 %58
+  %84 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %83, i64 0, i32 1
   %85 = load i64, ptr %84, align 8
   %86 = or i64 %85, 1
   store i64 %86, ptr %84, align 8
@@ -3630,7 +4294,7 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
 
 87:                                               ; preds = %69, %65, %38
   %88 = phi ptr [ %24, %38 ], [ %56, %69 ], [ %56, %65 ]
-  %89 = getelementptr inbounds nuw i8, ptr %88, i64 8
+  %89 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %88, i64 0, i32 1
   %90 = load i64, ptr %89, align 8
   %91 = and i64 %90, 3
   %92 = icmp eq i64 %91, 0
@@ -3644,16 +4308,16 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
 
 97:                                               ; preds = %93
   %98 = sub i64 %94, %18
-  %99 = getelementptr inbounds nuw i8, ptr %88, i64 %18
+  %99 = getelementptr inbounds i8, ptr %88, i64 %18
   %100 = and i64 %90, 1
   %101 = or disjoint i64 %18, %100
   %102 = or disjoint i64 %101, 2
   store i64 %102, ptr %89, align 8
-  %103 = getelementptr inbounds nuw i8, ptr %99, i64 8
+  %103 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %99, i64 0, i32 1
   %104 = or disjoint i64 %98, 3
   store i64 %104, ptr %103, align 8
-  %105 = getelementptr inbounds nuw i8, ptr %88, i64 %94
-  %106 = getelementptr inbounds nuw i8, ptr %105, i64 8
+  %105 = getelementptr inbounds i8, ptr %88, i64 %94
+  %106 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %105, i64 0, i32 1
   %107 = load i64, ptr %106, align 8
   %108 = or i64 %107, 1
   store i64 %108, ptr %106, align 8
@@ -3661,14 +4325,14 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
   br label %109
 
 109:                                              ; preds = %97, %93, %87
-  %110 = getelementptr inbounds nuw i8, ptr %88, i64 16
-  %111 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 880), align 8
+  %110 = getelementptr inbounds i8, ptr %88, i64 16
+  %111 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 15), align 8
   %112 = and i32 %111, 2
   %113 = icmp eq i32 %112, 0
   br i1 %113, label %115, label %114
 
 114:                                              ; preds = %109
-  store atomic i32 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 884) release, align 4
+  store atomic i32 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 16) release, align 4
   br label %115
 
 115:                                              ; preds = %114, %109, %14, %10
@@ -3677,7 +4341,7 @@ define internal fastcc ptr @__temen_dl.internal_memalign(i64 noundef range(i64 1
 }
 
 ; Function Attrs: nounwind uwtable
-define dso_local range(i32 0, 23) i32 @__temen_dl.dlposix_memalign(ptr noundef writeonly captures(none) %0, i64 noundef %1, i64 noundef %2) local_unnamed_addr #0 {
+define dso_local noundef i32 @__temen_dl.dlposix_memalign(ptr nocapture noundef writeonly %0, i64 noundef %1, i64 noundef %2) local_unnamed_addr #0 {
   %4 = icmp eq i64 %1, 16
   br i1 %4, label %5, label %7
 
@@ -3686,19 +4350,21 @@ define dso_local range(i32 0, 23) i32 @__temen_dl.dlposix_memalign(ptr noundef w
   br label %22
 
 7:                                                ; preds = %3
-  %8 = lshr i64 %1, 3
-  %9 = and i64 %1, 7
-  %10 = icmp eq i64 %9, 0
-  %11 = icmp ne i64 %8, 0
-  %12 = and i1 %10, %11
-  %13 = tail call range(i64 0, 62) i64 @llvm.ctpop.i64(i64 %8)
-  %14 = icmp samesign ult i64 %13, 2
-  %15 = select i1 %12, i1 %14, i1 false
+  %8 = and i64 %1, 7
+  %9 = icmp ne i64 %8, 0
+  %10 = icmp ult i64 %1, 8
+  %11 = or i1 %10, %9
+  br i1 %11, label %26, label %12
+
+12:                                               ; preds = %7
+  %13 = lshr i64 %1, 3
+  %14 = tail call i64 @llvm.ctpop.i64(i64 %13), !range !32
+  %15 = icmp ult i64 %14, 2
   br i1 %15, label %16, label %26
 
-16:                                               ; preds = %7
+16:                                               ; preds = %12
   %17 = sub i64 -128, %1
-  %18 = icmp ugt i64 %2, %17
+  %18 = icmp ult i64 %17, %2
   br i1 %18, label %26, label %19
 
 19:                                               ; preds = %16
@@ -3715,70 +4381,151 @@ define dso_local range(i32 0, 23) i32 @__temen_dl.dlposix_memalign(ptr noundef w
   store ptr %23, ptr %0, align 8
   br label %26
 
-26:                                               ; preds = %25, %22, %16, %7
-  %27 = phi i32 [ 12, %22 ], [ 0, %25 ], [ 22, %7 ], [ 12, %16 ]
+26:                                               ; preds = %25, %22, %16, %12, %7
+  %27 = phi i32 [ 0, %25 ], [ 12, %22 ], [ 22, %7 ], [ 22, %12 ], [ 12, %16 ]
   ret i32 %27
 }
 
-declare ptr @__temen_sbrk(i64 noundef) local_unnamed_addr #7
+declare i64 @__vm_page_size() local_unnamed_addr #6
 
-; Function Attrs: nofree nounwind uwtable
-define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr noundef %1, i64 noundef range(i64 -1, -105) %2) unnamed_addr #4 {
-  %4 = getelementptr inbounds nuw i8, ptr %0, i64 16
+; Function Attrs: nounwind uwtable
+define internal fastcc ptr @__temen_dl.temen_mmap(i64 noundef %0) unnamed_addr #0 {
+  %2 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %3 = icmp eq i32 %2, 0
+  br i1 %3, label %11, label %4
+
+4:                                                ; preds = %7, %1
+  %5 = load volatile i32, ptr @__temen_dl.temen_va_lock_word, align 4
+  %6 = icmp eq i32 %5, 0
+  br i1 %6, label %8, label %7
+
+7:                                                ; preds = %8, %4
+  br label %4, !llvm.loop !22
+
+8:                                                ; preds = %4
+  %9 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %10 = icmp eq i32 %9, 0
+  br i1 %10, label %11, label %7
+
+11:                                               ; preds = %8, %1
+  %12 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %13 = icmp eq i64 %12, 0
+  br i1 %13, label %14, label %21
+
+14:                                               ; preds = %11
+  %15 = tail call i64 @__vm_page_size() #8
+  %16 = icmp sgt i64 %15, 4095
+  %17 = tail call i64 @llvm.ctpop.i64(i64 %15), !range !7
+  %18 = icmp ult i64 %17, 2
+  %19 = select i1 %16, i1 %18, i1 false
+  %20 = select i1 %19, i64 %15, i64 4096
+  store i64 %20, ptr @__temen_dl.temen_page_sz, align 8
+  br label %21
+
+21:                                               ; preds = %14, %11
+  %22 = phi i64 [ %20, %14 ], [ %12, %11 ]
+  %23 = sub i64 0, %22
+  %24 = icmp ult i64 %23, %0
+  %25 = add i64 %0, -1
+  %26 = add i64 %25, %22
+  %27 = and i64 %26, %23
+  %28 = icmp eq i64 %27, 0
+  %29 = or i1 %24, %28
+  br i1 %29, label %30, label %31
+
+30:                                               ; preds = %21
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %43
+
+31:                                               ; preds = %21
+  %32 = tail call i64 @__vm_map_any(i64 noundef %27, i64 noundef %22, i32 noundef 3) #8
+  %33 = icmp sgt i64 %32, -1
+  br i1 %33, label %35, label %34
+
+34:                                               ; preds = %31
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %43
+
+35:                                               ; preds = %31
+  %36 = add i64 %32, %27
+  %37 = load i64, ptr @__temen_dl.temen_heap_high, align 8
+  %38 = icmp ugt i64 %36, %37
+  br i1 %38, label %39, label %41
+
+39:                                               ; preds = %35
+  store i64 %36, ptr @__temen_dl.temen_heap_high, align 8
+  store volatile i64 %36, ptr inttoptr (i64 16416 to ptr), align 32
+  %40 = load i64, ptr @__temen_dl.temen_heap_high, align 8
+  store volatile i64 %40, ptr inttoptr (i64 16424 to ptr), align 8
+  br label %41
+
+41:                                               ; preds = %39, %35
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  %42 = inttoptr i64 %32 to ptr
+  br label %43
+
+43:                                               ; preds = %41, %34, %30
+  %44 = phi ptr [ inttoptr (i64 -1 to ptr), %30 ], [ %42, %41 ], [ inttoptr (i64 -1 to ptr), %34 ]
+  ret ptr %44
+}
+
+; Function Attrs: nounwind memory(readwrite, inaccessiblemem: write) uwtable
+define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr noundef %1, i64 noundef %2) unnamed_addr #7 {
+  %4 = getelementptr inbounds i8, ptr %0, i64 16
   %5 = ptrtoint ptr %4 to i64
   %6 = sub i64 0, %5
   %7 = and i64 %6, 15
-  %8 = getelementptr inbounds nuw i8, ptr %0, i64 %7
-  %9 = getelementptr inbounds nuw i8, ptr %1, i64 16
+  %8 = getelementptr inbounds i8, ptr %0, i64 %7
+  %9 = getelementptr inbounds i8, ptr %1, i64 16
   %10 = ptrtoint ptr %9 to i64
   %11 = sub i64 0, %10
   %12 = and i64 %11, 15
-  %13 = getelementptr inbounds nuw i8, ptr %1, i64 %12
+  %13 = getelementptr inbounds i8, ptr %1, i64 %12
   %14 = ptrtoint ptr %13 to i64
   %15 = ptrtoint ptr %8 to i64
-  %16 = getelementptr inbounds nuw i8, ptr %8, i64 %2
-  %17 = add i64 %2, %15
+  %16 = getelementptr inbounds i8, ptr %8, i64 %2
+  %17 = add i64 %15, %2
   %18 = sub i64 %14, %17
   %19 = or i64 %2, 3
-  %20 = getelementptr inbounds nuw i8, ptr %8, i64 8
+  %20 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %8, i64 0, i32 1
   store i64 %19, ptr %20, align 8
-  %21 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
+  %21 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
   %22 = icmp eq ptr %13, %21
   br i1 %22, label %23, label %28
 
 23:                                               ; preds = %3
-  %24 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
+  %24 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
   %25 = add i64 %24, %18
-  store i64 %25, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  store ptr %16, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
+  store i64 %25, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  store ptr %16, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
   %26 = or i64 %25, 1
-  %27 = getelementptr inbounds nuw i8, ptr %16, i64 8
+  %27 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %16, i64 0, i32 1
   store i64 %26, ptr %27, align 8
-  br label %303
+  br label %300
 
 28:                                               ; preds = %3
-  %29 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
+  %29 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
   %30 = icmp eq ptr %13, %29
   br i1 %30, label %31, label %37
 
 31:                                               ; preds = %28
-  %32 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
+  %32 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
   %33 = add i64 %32, %18
-  store i64 %33, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %16, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
+  store i64 %33, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %16, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
   %34 = or i64 %33, 1
-  %35 = getelementptr inbounds nuw i8, ptr %16, i64 8
+  %35 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %16, i64 0, i32 1
   store i64 %34, ptr %35, align 8
-  %36 = getelementptr inbounds nuw i8, ptr %16, i64 %33
+  %36 = getelementptr inbounds i8, ptr %16, i64 %33
   store i64 %33, ptr %36, align 8
-  br label %303
+  br label %300
 
 37:                                               ; preds = %28
-  %38 = getelementptr inbounds nuw i8, ptr %13, i64 8
+  %38 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %13, i64 0, i32 1
   %39 = load i64, ptr %38, align 8
   %40 = and i64 %39, 3
   %41 = icmp eq i64 %40, 1
-  br i1 %41, label %42, label %194
+  br i1 %41, label %42, label %192
 
 42:                                               ; preds = %37
   %43 = and i64 %39, -8
@@ -3787,26 +4534,26 @@ define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr
 
 45:                                               ; preds = %42
   %46 = lshr i64 %39, 3
-  %47 = getelementptr inbounds nuw i8, ptr %13, i64 16
+  %47 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %13, i64 0, i32 2
   %48 = load ptr, ptr %47, align 8
-  %49 = getelementptr inbounds nuw i8, ptr %13, i64 24
+  %49 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %13, i64 0, i32 3
   %50 = load ptr, ptr %49, align 8
-  %51 = trunc nuw nsw i64 %46 to i32
-  %52 = shl nuw nsw i64 %46, 4
-  %53 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %52
+  %51 = trunc i64 %46 to i32
+  %52 = shl nuw nsw i64 %46, 1
+  %53 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %52
   %54 = icmp eq ptr %48, %53
   br i1 %54, label %62, label %55
 
 55:                                               ; preds = %45
-  %56 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %56 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %57 = icmp ult ptr %48, %56
   br i1 %57, label %82, label %58
 
 58:                                               ; preds = %55
-  %59 = getelementptr inbounds nuw i8, ptr %48, i64 24
+  %59 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %48, i64 0, i32 3
   %60 = load ptr, ptr %59, align 8
   %61 = icmp eq ptr %60, %13
-  br i1 %61, label %62, label %82, !prof !8
+  br i1 %61, label %62, label %82, !prof !9
 
 62:                                               ; preds = %58, %45
   %63 = icmp eq ptr %50, %48
@@ -3818,64 +4565,64 @@ define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr
   %67 = load i32, ptr @__temen_dl._gm_, align 8
   %68 = and i32 %67, %66
   store i32 %68, ptr @__temen_dl._gm_, align 8
-  br label %189
+  br label %187
 
 69:                                               ; preds = %62
   %70 = icmp eq ptr %50, %53
   br i1 %70, label %78, label %71
 
 71:                                               ; preds = %69
-  %72 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %72 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %73 = icmp ult ptr %50, %72
   br i1 %73, label %81, label %74
 
 74:                                               ; preds = %71
-  %75 = getelementptr inbounds nuw i8, ptr %50, i64 16
+  %75 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %50, i64 0, i32 2
   %76 = load ptr, ptr %75, align 8
   %77 = icmp eq ptr %76, %13
-  br i1 %77, label %78, label %81, !prof !8
+  br i1 %77, label %78, label %81, !prof !9
 
 78:                                               ; preds = %74, %69
-  %79 = getelementptr inbounds nuw i8, ptr %48, i64 24
+  %79 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %48, i64 0, i32 3
   store ptr %50, ptr %79, align 8
-  %80 = getelementptr inbounds nuw i8, ptr %50, i64 16
+  %80 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %50, i64 0, i32 2
   store ptr %48, ptr %80, align 8
-  br label %189
+  br label %187
 
 81:                                               ; preds = %74, %71
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 82:                                               ; preds = %58, %55
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 83:                                               ; preds = %42
-  %84 = getelementptr inbounds nuw i8, ptr %13, i64 48
+  %84 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 5
   %85 = load ptr, ptr %84, align 8
-  %86 = getelementptr inbounds nuw i8, ptr %13, i64 24
+  %86 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 3
   %87 = load ptr, ptr %86, align 8
   %88 = icmp eq ptr %87, %13
   br i1 %88, label %104, label %89
 
 89:                                               ; preds = %83
-  %90 = getelementptr inbounds nuw i8, ptr %13, i64 16
+  %90 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 2
   %91 = load ptr, ptr %90, align 8
-  %92 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %92 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %93 = icmp ult ptr %91, %92
-  br i1 %93, label %103, label %94, !prof !7
+  br i1 %93, label %103, label %94, !prof !8
 
 94:                                               ; preds = %89
-  %95 = getelementptr inbounds nuw i8, ptr %91, i64 24
+  %95 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %91, i64 0, i32 3
   %96 = load ptr, ptr %95, align 8
   %97 = icmp eq ptr %96, %13
-  br i1 %97, label %98, label %103, !prof !8
+  br i1 %97, label %98, label %103, !prof !9
 
 98:                                               ; preds = %94
-  %99 = getelementptr inbounds nuw i8, ptr %87, i64 16
+  %99 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %87, i64 0, i32 2
   %100 = load ptr, ptr %99, align 8
   %101 = icmp eq ptr %100, %13
-  br i1 %101, label %102, label %103, !prof !8
+  br i1 %101, label %102, label %103, !prof !9
 
 102:                                              ; preds = %98
   store ptr %87, ptr %95, align 8
@@ -3883,30 +4630,30 @@ define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr
   br label %133
 
 103:                                              ; preds = %98, %94, %89
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 104:                                              ; preds = %83
-  %105 = getelementptr inbounds nuw i8, ptr %13, i64 40
+  %105 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 4, i64 1
   %106 = load ptr, ptr %105, align 8
   %107 = icmp eq ptr %106, null
   br i1 %107, label %108, label %112
 
 108:                                              ; preds = %104
-  %109 = getelementptr inbounds nuw i8, ptr %13, i64 32
+  %109 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 4
   %110 = load ptr, ptr %109, align 8
   %111 = icmp eq ptr %110, null
   br i1 %111, label %133, label %112
 
 112:                                              ; preds = %108, %104
-  %113 = phi ptr [ %105, %104 ], [ %109, %108 ]
-  %114 = phi ptr [ %106, %104 ], [ %110, %108 ]
+  %113 = phi ptr [ %109, %108 ], [ %105, %104 ]
+  %114 = phi ptr [ %110, %108 ], [ %106, %104 ]
   br label %115
 
 115:                                              ; preds = %121, %112
   %116 = phi ptr [ %113, %112 ], [ %122, %121 ]
   %117 = phi ptr [ %114, %112 ], [ %123, %121 ]
-  %118 = getelementptr inbounds nuw i8, ptr %117, i64 40
+  %118 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %117, i64 0, i32 4, i64 1
   %119 = load ptr, ptr %118, align 8
   %120 = icmp eq ptr %119, null
   br i1 %120, label %124, label %121
@@ -3914,37 +4661,37 @@ define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr
 121:                                              ; preds = %124, %115
   %122 = phi ptr [ %118, %115 ], [ %125, %124 ]
   %123 = phi ptr [ %119, %115 ], [ %126, %124 ]
-  br label %115, !llvm.loop !22
+  br label %115, !llvm.loop !33
 
 124:                                              ; preds = %115
-  %125 = getelementptr inbounds nuw i8, ptr %117, i64 32
+  %125 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %117, i64 0, i32 4
   %126 = load ptr, ptr %125, align 8
   %127 = icmp eq ptr %126, null
   br i1 %127, label %128, label %121
 
 128:                                              ; preds = %124
-  %129 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %129 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %130 = icmp ult ptr %116, %129
-  br i1 %130, label %132, label %131, !prof !7
+  br i1 %130, label %132, label %131, !prof !8
 
 131:                                              ; preds = %128
   store ptr null, ptr %116, align 8
   br label %133
 
 132:                                              ; preds = %128
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
 133:                                              ; preds = %131, %108, %102
   %134 = phi ptr [ %87, %102 ], [ %117, %131 ], [ null, %108 ]
   %135 = icmp eq ptr %85, null
-  br i1 %135, label %189, label %136
+  br i1 %135, label %187, label %136
 
 136:                                              ; preds = %133
-  %137 = getelementptr inbounds nuw i8, ptr %13, i64 56
+  %137 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 6
   %138 = load i32, ptr %137, align 8
   %139 = zext i32 %138 to i64
-  %140 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %139
+  %140 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %139
   %141 = load ptr, ptr %140, align 8
   %142 = icmp eq ptr %13, %141
   br i1 %142, label %143, label %151
@@ -3952,1130 +4699,1175 @@ define internal fastcc nonnull ptr @__temen_dl.prepend_alloc(ptr noundef %0, ptr
 143:                                              ; preds = %136
   store ptr %134, ptr %140, align 8
   %144 = icmp eq ptr %134, null
-  br i1 %144, label %145, label %164
+  br i1 %144, label %145, label %162
 
 145:                                              ; preds = %143
   %146 = load i32, ptr %137, align 8
   %147 = shl nuw i32 1, %146
   %148 = xor i32 %147, -1
-  %149 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
+  %149 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
   %150 = and i32 %149, %148
-  store i32 %150, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %189
+  store i32 %150, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %187
 
 151:                                              ; preds = %136
-  %152 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
+  %152 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
   %153 = icmp ult ptr %85, %152
-  br i1 %153, label %161, label %154, !prof !7
+  br i1 %153, label %161, label %154, !prof !8
 
 154:                                              ; preds = %151
-  %155 = getelementptr inbounds nuw i8, ptr %85, i64 32
+  %155 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %85, i64 0, i32 4
   %156 = load ptr, ptr %155, align 8
   %157 = icmp eq ptr %156, %13
-  br i1 %157, label %158, label %159
-
-158:                                              ; preds = %154
-  store ptr %134, ptr %155, align 8
-  br label %162
-
-159:                                              ; preds = %154
-  %160 = getelementptr inbounds nuw i8, ptr %85, i64 40
-  store ptr %134, ptr %160, align 8
-  br label %162
+  %158 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %85, i64 0, i32 4, i64 1
+  %159 = select i1 %157, ptr %155, ptr %158
+  store ptr %134, ptr %159, align 8
+  %160 = icmp eq ptr %134, null
+  br i1 %160, label %187, label %162
 
 161:                                              ; preds = %151
-  tail call void @abort() #10
+  tail call void @llvm.trap()
   unreachable
 
-162:                                              ; preds = %159, %158
-  %163 = icmp eq ptr %134, null
-  br i1 %163, label %189, label %164
+162:                                              ; preds = %154, %143
+  %163 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %164 = icmp ult ptr %134, %163
+  br i1 %164, label %186, label %165, !prof !8
 
-164:                                              ; preds = %162, %143
-  %165 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %166 = icmp ult ptr %134, %165
-  br i1 %166, label %188, label %167, !prof !7
+165:                                              ; preds = %162
+  %166 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %134, i64 0, i32 5
+  store ptr %85, ptr %166, align 8
+  %167 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 4
+  %168 = load ptr, ptr %167, align 8
+  %169 = icmp eq ptr %168, null
+  br i1 %169, label %176, label %170
 
-167:                                              ; preds = %164
-  %168 = getelementptr inbounds nuw i8, ptr %134, i64 48
-  store ptr %85, ptr %168, align 8
-  %169 = getelementptr inbounds nuw i8, ptr %13, i64 32
-  %170 = load ptr, ptr %169, align 8
-  %171 = icmp eq ptr %170, null
-  br i1 %171, label %178, label %172
+170:                                              ; preds = %165
+  %171 = icmp ult ptr %168, %163
+  br i1 %171, label %175, label %172, !prof !8
 
-172:                                              ; preds = %167
-  %173 = icmp ult ptr %170, %165
-  br i1 %173, label %177, label %174, !prof !7
+172:                                              ; preds = %170
+  %173 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %134, i64 0, i32 4
+  store ptr %168, ptr %173, align 8
+  %174 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %168, i64 0, i32 5
+  store ptr %134, ptr %174, align 8
+  br label %176
 
-174:                                              ; preds = %172
-  %175 = getelementptr inbounds nuw i8, ptr %134, i64 32
-  store ptr %170, ptr %175, align 8
-  %176 = getelementptr inbounds nuw i8, ptr %170, i64 48
-  store ptr %134, ptr %176, align 8
-  br label %178
-
-177:                                              ; preds = %172
-  tail call void @abort() #10
+175:                                              ; preds = %170
+  tail call void @llvm.trap()
   unreachable
 
-178:                                              ; preds = %174, %167
-  %179 = getelementptr inbounds nuw i8, ptr %13, i64 40
-  %180 = load ptr, ptr %179, align 8
-  %181 = icmp eq ptr %180, null
-  br i1 %181, label %189, label %182
+176:                                              ; preds = %172, %165
+  %177 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %13, i64 0, i32 4, i64 1
+  %178 = load ptr, ptr %177, align 8
+  %179 = icmp eq ptr %178, null
+  br i1 %179, label %187, label %180
 
-182:                                              ; preds = %178
-  %183 = icmp ult ptr %180, %165
-  br i1 %183, label %187, label %184, !prof !7
+180:                                              ; preds = %176
+  %181 = icmp ult ptr %178, %163
+  br i1 %181, label %185, label %182, !prof !8
 
-184:                                              ; preds = %182
-  %185 = getelementptr inbounds nuw i8, ptr %134, i64 40
-  store ptr %180, ptr %185, align 8
-  %186 = getelementptr inbounds nuw i8, ptr %180, i64 48
-  store ptr %134, ptr %186, align 8
-  br label %189
+182:                                              ; preds = %180
+  %183 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %134, i64 0, i32 4, i64 1
+  store ptr %178, ptr %183, align 8
+  %184 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %178, i64 0, i32 5
+  store ptr %134, ptr %184, align 8
+  br label %187
 
-187:                                              ; preds = %182
-  tail call void @abort() #10
+185:                                              ; preds = %180
+  tail call void @llvm.trap()
   unreachable
 
-188:                                              ; preds = %164
-  tail call void @abort() #10
+186:                                              ; preds = %162
+  tail call void @llvm.trap()
   unreachable
 
-189:                                              ; preds = %184, %178, %162, %145, %133, %78, %64
-  %190 = getelementptr inbounds nuw i8, ptr %13, i64 %43
-  %191 = add i64 %43, %18
-  %192 = getelementptr inbounds nuw i8, ptr %190, i64 8
-  %193 = load i64, ptr %192, align 8
-  br label %194
+187:                                              ; preds = %182, %176, %154, %145, %133, %78, %64
+  %188 = getelementptr inbounds i8, ptr %13, i64 %43
+  %189 = add i64 %43, %18
+  %190 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %188, i64 0, i32 1
+  %191 = load i64, ptr %190, align 8
+  br label %192
 
-194:                                              ; preds = %189, %37
-  %195 = phi i64 [ %39, %37 ], [ %193, %189 ]
-  %196 = phi i64 [ %18, %37 ], [ %191, %189 ]
-  %197 = phi ptr [ %13, %37 ], [ %190, %189 ]
-  %198 = getelementptr inbounds nuw i8, ptr %197, i64 8
-  %199 = and i64 %195, -2
-  store i64 %199, ptr %198, align 8
-  %200 = or i64 %196, 1
-  %201 = getelementptr inbounds nuw i8, ptr %16, i64 8
-  store i64 %200, ptr %201, align 8
-  %202 = getelementptr inbounds nuw i8, ptr %16, i64 %196
-  store i64 %196, ptr %202, align 8
-  %203 = icmp ult i64 %196, 256
-  br i1 %203, label %204, label %227
+192:                                              ; preds = %187, %37
+  %193 = phi i64 [ %39, %37 ], [ %191, %187 ]
+  %194 = phi i64 [ %18, %37 ], [ %189, %187 ]
+  %195 = phi ptr [ %13, %37 ], [ %188, %187 ]
+  %196 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %195, i64 0, i32 1
+  %197 = and i64 %193, -2
+  store i64 %197, ptr %196, align 8
+  %198 = or i64 %194, 1
+  %199 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %16, i64 0, i32 1
+  store i64 %198, ptr %199, align 8
+  %200 = getelementptr inbounds i8, ptr %16, i64 %194
+  store i64 %194, ptr %200, align 8
+  %201 = icmp ult i64 %194, 256
+  br i1 %201, label %202, label %225
 
-204:                                              ; preds = %194
-  %205 = lshr i64 %196, 3
-  %206 = trunc nuw nsw i64 %205 to i32
-  %207 = shl nuw nsw i64 %205, 4
-  %208 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %207
-  %209 = load i32, ptr @__temen_dl._gm_, align 8
-  %210 = shl nuw i32 1, %206
-  %211 = and i32 %209, %210
-  %212 = icmp eq i32 %211, 0
-  br i1 %212, label %213, label %215
+202:                                              ; preds = %192
+  %203 = lshr i64 %194, 3
+  %204 = trunc i64 %203 to i32
+  %205 = shl nuw nsw i64 %203, 1
+  %206 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %205
+  %207 = load i32, ptr @__temen_dl._gm_, align 8
+  %208 = shl nuw i32 1, %204
+  %209 = and i32 %207, %208
+  %210 = icmp eq i32 %209, 0
+  br i1 %210, label %211, label %213
 
-213:                                              ; preds = %204
-  %214 = or i32 %209, %210
-  store i32 %214, ptr @__temen_dl._gm_, align 8
-  br label %221
+211:                                              ; preds = %202
+  %212 = or i32 %207, %208
+  store i32 %212, ptr @__temen_dl._gm_, align 8
+  br label %219
 
-215:                                              ; preds = %204
-  %216 = getelementptr inbounds nuw i8, ptr %208, i64 16
-  %217 = load ptr, ptr %216, align 8
-  %218 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %219 = icmp ult ptr %217, %218
-  br i1 %219, label %220, label %221, !prof !7
+213:                                              ; preds = %202
+  %214 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %206, i64 0, i32 2
+  %215 = load ptr, ptr %214, align 8
+  %216 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %217 = icmp ult ptr %215, %216
+  br i1 %217, label %218, label %219, !prof !8
 
-220:                                              ; preds = %215
-  tail call void @abort() #10
+218:                                              ; preds = %213
+  tail call void @llvm.trap()
   unreachable
 
-221:                                              ; preds = %215, %213
-  %222 = phi ptr [ %208, %213 ], [ %217, %215 ]
-  %223 = getelementptr inbounds nuw i8, ptr %208, i64 16
-  store ptr %16, ptr %223, align 8
-  %224 = getelementptr inbounds nuw i8, ptr %222, i64 24
-  store ptr %16, ptr %224, align 8
-  %225 = getelementptr inbounds nuw i8, ptr %16, i64 16
-  store ptr %222, ptr %225, align 8
-  %226 = getelementptr inbounds nuw i8, ptr %16, i64 24
-  store ptr %208, ptr %226, align 8
-  br label %303
+219:                                              ; preds = %213, %211
+  %220 = phi ptr [ %206, %211 ], [ %215, %213 ]
+  %221 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %206, i64 0, i32 2
+  store ptr %16, ptr %221, align 8
+  %222 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %220, i64 0, i32 3
+  store ptr %16, ptr %222, align 8
+  %223 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %16, i64 0, i32 2
+  store ptr %220, ptr %223, align 8
+  %224 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %16, i64 0, i32 3
+  store ptr %206, ptr %224, align 8
+  br label %300
 
-227:                                              ; preds = %194
-  %228 = lshr i64 %196, 8
-  %229 = trunc i64 %228 to i32
-  %230 = icmp eq i32 %229, 0
-  br i1 %230, label %243, label %231
+225:                                              ; preds = %192
+  %226 = lshr i64 %194, 8
+  %227 = trunc i64 %226 to i32
+  %228 = icmp eq i32 %227, 0
+  br i1 %228, label %241, label %229
 
-231:                                              ; preds = %227
-  %232 = icmp ugt i32 %229, 65535
-  br i1 %232, label %243, label %233
+229:                                              ; preds = %225
+  %230 = icmp ugt i32 %227, 65535
+  br i1 %230, label %241, label %231
 
-233:                                              ; preds = %231
-  %234 = tail call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %229, i1 true)
-  %235 = shl nuw nsw i32 %234, 1
-  %236 = sub nuw nsw i32 38, %234
-  %237 = zext nneg i32 %236 to i64
-  %238 = lshr i64 %196, %237
-  %239 = trunc i64 %238 to i32
-  %240 = and i32 %239, 1
-  %241 = or disjoint i32 %240, %235
-  %242 = xor i32 %241, 62
-  br label %243
+231:                                              ; preds = %229
+  %232 = tail call i32 @llvm.ctlz.i32(i32 %227, i1 true), !range !14
+  %233 = shl nuw nsw i32 %232, 1
+  %234 = sub nuw nsw i32 38, %232
+  %235 = zext nneg i32 %234 to i64
+  %236 = lshr i64 %194, %235
+  %237 = trunc i64 %236 to i32
+  %238 = and i32 %237, 1
+  %239 = or disjoint i32 %238, %233
+  %240 = xor i32 %239, 62
+  br label %241
 
-243:                                              ; preds = %233, %231, %227
-  %244 = phi i32 [ %242, %233 ], [ 0, %227 ], [ 31, %231 ]
-  %245 = zext nneg i32 %244 to i64
-  %246 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %245
-  %247 = getelementptr inbounds nuw i8, ptr %16, i64 56
-  store i32 %244, ptr %247, align 8
-  %248 = getelementptr inbounds nuw i8, ptr %16, i64 32
-  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %248, i8 0, i64 16, i1 false)
-  %249 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %250 = shl nuw i32 1, %244
-  %251 = and i32 %249, %250
-  %252 = icmp eq i32 %251, 0
-  br i1 %252, label %253, label %258
+241:                                              ; preds = %231, %229, %225
+  %242 = phi i32 [ %240, %231 ], [ 0, %225 ], [ 31, %229 ]
+  %243 = zext nneg i32 %242 to i64
+  %244 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %243
+  %245 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 6
+  store i32 %242, ptr %245, align 8
+  %246 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 4
+  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %246, i8 0, i64 16, i1 false)
+  %247 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %248 = shl nuw i32 1, %242
+  %249 = and i32 %247, %248
+  %250 = icmp eq i32 %249, 0
+  br i1 %250, label %251, label %256
 
-253:                                              ; preds = %243
-  %254 = or i32 %249, %250
-  store i32 %254, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  store ptr %16, ptr %246, align 8
-  %255 = getelementptr inbounds nuw i8, ptr %16, i64 48
-  store ptr %246, ptr %255, align 8
-  %256 = getelementptr inbounds nuw i8, ptr %16, i64 24
-  store ptr %16, ptr %256, align 8
-  %257 = getelementptr inbounds nuw i8, ptr %16, i64 16
-  store ptr %16, ptr %257, align 8
-  br label %303
+251:                                              ; preds = %241
+  %252 = or i32 %247, %248
+  store i32 %252, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %16, ptr %244, align 8
+  %253 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 5
+  store ptr %244, ptr %253, align 8
+  %254 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 3
+  store ptr %16, ptr %254, align 8
+  %255 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 2
+  store ptr %16, ptr %255, align 8
+  br label %300
 
-258:                                              ; preds = %243
-  %259 = load ptr, ptr %246, align 8
-  %260 = icmp eq i32 %244, 31
-  %261 = lshr i32 %244, 1
-  %262 = add nuw nsw i32 %261, 6
-  %263 = zext nneg i32 %262 to i64
-  %264 = sub nuw nsw i64 63, %263
-  %265 = select i1 %260, i64 0, i64 %264
-  %266 = shl i64 %196, %265
-  br label %267
+256:                                              ; preds = %241
+  %257 = load ptr, ptr %244, align 8
+  %258 = icmp eq i32 %242, 31
+  %259 = lshr i32 %242, 1
+  %260 = add nuw nsw i32 %259, 6
+  %261 = zext nneg i32 %260 to i64
+  %262 = sub nuw nsw i64 63, %261
+  %263 = select i1 %258, i64 0, i64 %262
+  %264 = shl i64 %194, %263
+  br label %265
 
-267:                                              ; preds = %274, %258
-  %268 = phi ptr [ %259, %258 ], [ %279, %274 ]
-  %269 = phi i64 [ %266, %258 ], [ %278, %274 ]
-  %270 = getelementptr inbounds nuw i8, ptr %268, i64 8
-  %271 = load i64, ptr %270, align 8
-  %272 = and i64 %271, -8
-  %273 = icmp eq i64 %272, %196
-  br i1 %273, label %290, label %274
+265:                                              ; preds = %272, %256
+  %266 = phi ptr [ %257, %256 ], [ %276, %272 ]
+  %267 = phi i64 [ %264, %256 ], [ %275, %272 ]
+  %268 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %266, i64 0, i32 1
+  %269 = load i64, ptr %268, align 8
+  %270 = and i64 %269, -8
+  %271 = icmp eq i64 %270, %194
+  br i1 %271, label %287, label %272
 
-274:                                              ; preds = %267
-  %275 = getelementptr inbounds nuw i8, ptr %268, i64 32
-  %276 = lshr i64 %269, 63
-  %277 = getelementptr inbounds nuw ptr, ptr %275, i64 %276
-  %278 = shl i64 %269, 1
-  %279 = load ptr, ptr %277, align 8
-  %280 = icmp eq ptr %279, null
-  br i1 %280, label %281, label %267
+272:                                              ; preds = %265
+  %273 = lshr i64 %267, 63
+  %274 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %266, i64 0, i32 4, i64 %273
+  %275 = shl i64 %267, 1
+  %276 = load ptr, ptr %274, align 8
+  %277 = icmp eq ptr %276, null
+  br i1 %277, label %278, label %265
 
-281:                                              ; preds = %274
-  %282 = getelementptr inbounds nuw ptr, ptr %275, i64 %276
-  %283 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %284 = icmp ult ptr %282, %283
-  br i1 %284, label %289, label %285, !prof !7
+278:                                              ; preds = %272
+  %279 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %266, i64 0, i32 4, i64 %273
+  %280 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %281 = icmp ult ptr %279, %280
+  br i1 %281, label %286, label %282, !prof !8
 
-285:                                              ; preds = %281
-  store ptr %16, ptr %282, align 8
-  %286 = getelementptr inbounds nuw i8, ptr %16, i64 48
-  store ptr %268, ptr %286, align 8
-  %287 = getelementptr inbounds nuw i8, ptr %16, i64 24
-  store ptr %16, ptr %287, align 8
-  %288 = getelementptr inbounds nuw i8, ptr %16, i64 16
+282:                                              ; preds = %278
+  store ptr %16, ptr %279, align 8
+  %283 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 5
+  store ptr %266, ptr %283, align 8
+  %284 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 3
+  store ptr %16, ptr %284, align 8
+  %285 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 2
+  store ptr %16, ptr %285, align 8
+  br label %300
+
+286:                                              ; preds = %278
+  tail call void @llvm.trap()
+  unreachable
+
+287:                                              ; preds = %265
+  %288 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %266, i64 0, i32 2
+  %289 = load ptr, ptr %288, align 8
+  %290 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %291 = icmp uge ptr %266, %290
+  %292 = icmp uge ptr %289, %290
+  %293 = select i1 %291, i1 %292, i1 false
+  br i1 %293, label %294, label %299, !prof !9
+
+294:                                              ; preds = %287
+  %295 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %289, i64 0, i32 3
+  store ptr %16, ptr %295, align 8
   store ptr %16, ptr %288, align 8
-  br label %303
+  %296 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 2
+  store ptr %289, ptr %296, align 8
+  %297 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 3
+  store ptr %266, ptr %297, align 8
+  %298 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %16, i64 0, i32 5
+  store ptr null, ptr %298, align 8
+  br label %300
 
-289:                                              ; preds = %281
-  tail call void @abort() #10
+299:                                              ; preds = %287
+  tail call void @llvm.trap()
   unreachable
 
-290:                                              ; preds = %267
-  %291 = getelementptr inbounds nuw i8, ptr %268, i64 16
-  %292 = load ptr, ptr %291, align 8
-  %293 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %294 = icmp uge ptr %268, %293
-  %295 = icmp uge ptr %292, %293
-  %296 = select i1 %294, i1 %295, i1 false, !prof !8
-  br i1 %296, label %297, label %302, !prof !8
-
-297:                                              ; preds = %290
-  %298 = getelementptr inbounds nuw i8, ptr %292, i64 24
-  store ptr %16, ptr %298, align 8
-  store ptr %16, ptr %291, align 8
-  %299 = getelementptr inbounds nuw i8, ptr %16, i64 16
-  store ptr %292, ptr %299, align 8
-  %300 = getelementptr inbounds nuw i8, ptr %16, i64 24
-  store ptr %268, ptr %300, align 8
-  %301 = getelementptr inbounds nuw i8, ptr %16, i64 48
-  store ptr null, ptr %301, align 8
-  br label %303
-
-302:                                              ; preds = %290
-  tail call void @abort() #10
-  unreachable
-
-303:                                              ; preds = %297, %285, %253, %221, %31, %23
-  %304 = getelementptr inbounds nuw i8, ptr %8, i64 16
-  ret ptr %304
+300:                                              ; preds = %294, %282, %251, %219, %31, %23
+  %301 = getelementptr inbounds i8, ptr %8, i64 16
+  ret ptr %301
 }
 
-; Function Attrs: nofree nounwind uwtable
-define internal fastcc void @__temen_dl.dispose_chunk(ptr noundef %0, i64 noundef %1) unnamed_addr #4 {
+declare i64 @__vm_map_any(i64 noundef, i64 noundef, i32 noundef) local_unnamed_addr #6
+
+declare i64 @__vm_unmap(i64 noundef, i64 noundef) local_unnamed_addr #6
+
+; Function Attrs: nounwind uwtable
+define internal fastcc void @__temen_dl.dispose_chunk(ptr noundef %0, i64 noundef %1) unnamed_addr #0 {
   %3 = getelementptr inbounds i8, ptr %0, i64 %1
-  %4 = getelementptr inbounds nuw i8, ptr %0, i64 8
+  %4 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %0, i64 0, i32 1
   %5 = load i64, ptr %4, align 8
   %6 = and i64 %5, 1
   %7 = icmp eq i64 %6, 0
-  br i1 %7, label %8, label %174
+  br i1 %7, label %8, label %215
 
 8:                                                ; preds = %2
   %9 = load i64, ptr %0, align 8
   %10 = and i64 %5, 2
   %11 = icmp eq i64 %10, 0
-  br i1 %11, label %463, label %12
+  br i1 %11, label %12, label %55
 
 12:                                               ; preds = %8
-  %13 = sub i64 0, %9
-  %14 = getelementptr inbounds i8, ptr %0, i64 %13
-  %15 = add i64 %9, %1
-  %16 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %17 = icmp ult ptr %14, %16
-  br i1 %17, label %173, label %18, !prof !7
+  %13 = add i64 %1, 32
+  %14 = add i64 %13, %9
+  %15 = sub i64 0, %9
+  %16 = getelementptr inbounds i8, ptr %0, i64 %15
+  %17 = icmp eq i64 %14, 0
+  br i1 %17, label %52, label %18
 
 18:                                               ; preds = %12
-  %19 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %20 = icmp eq ptr %14, %19
-  br i1 %20, label %163, label %21
+  %19 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %20 = icmp eq i32 %19, 0
+  br i1 %20, label %28, label %21
 
-21:                                               ; preds = %18
-  %22 = icmp ult i64 %9, 256
-  br i1 %22, label %23, label %59
+21:                                               ; preds = %24, %18
+  %22 = load volatile i32, ptr @__temen_dl.temen_va_lock_word, align 4
+  %23 = icmp eq i32 %22, 0
+  br i1 %23, label %25, label %24
 
-23:                                               ; preds = %21
-  %24 = lshr i64 %9, 3
-  %25 = getelementptr inbounds nuw i8, ptr %14, i64 16
-  %26 = load ptr, ptr %25, align 8
-  %27 = getelementptr inbounds nuw i8, ptr %14, i64 24
-  %28 = load ptr, ptr %27, align 8
-  %29 = trunc nuw nsw i64 %24 to i32
-  %30 = shl nuw nsw i64 %24, 4
-  %31 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %30
-  %32 = icmp eq ptr %26, %31
-  br i1 %32, label %39, label %33
+24:                                               ; preds = %25, %21
+  br label %21, !llvm.loop !22
 
-33:                                               ; preds = %23
-  %34 = icmp ult ptr %26, %16
-  br i1 %34, label %58, label %35
+25:                                               ; preds = %21
+  %26 = atomicrmw xchg ptr @__temen_dl.temen_va_lock_word, i32 1 seq_cst, align 4
+  %27 = icmp eq i32 %26, 0
+  br i1 %27, label %28, label %24
 
-35:                                               ; preds = %33
-  %36 = getelementptr inbounds nuw i8, ptr %26, i64 24
-  %37 = load ptr, ptr %36, align 8
-  %38 = icmp eq ptr %37, %14
-  br i1 %38, label %39, label %58, !prof !8
+28:                                               ; preds = %25, %18
+  %29 = load i64, ptr @__temen_dl.temen_page_sz, align 8
+  %30 = icmp eq i64 %29, 0
+  br i1 %30, label %31, label %38
 
-39:                                               ; preds = %35, %23
-  %40 = icmp eq ptr %28, %26
-  br i1 %40, label %41, label %46
+31:                                               ; preds = %28
+  %32 = tail call i64 @__vm_page_size() #8
+  %33 = icmp sgt i64 %32, 4095
+  %34 = tail call i64 @llvm.ctpop.i64(i64 %32), !range !7
+  %35 = icmp ult i64 %34, 2
+  %36 = select i1 %33, i1 %35, i1 false
+  %37 = select i1 %36, i64 %32, i64 4096
+  store i64 %37, ptr @__temen_dl.temen_page_sz, align 8
+  br label %38
 
-41:                                               ; preds = %39
-  %42 = shl nuw i32 1, %29
-  %43 = xor i32 %42, -1
-  %44 = load i32, ptr @__temen_dl._gm_, align 8
-  %45 = and i32 %44, %43
-  store i32 %45, ptr @__temen_dl._gm_, align 8
-  br label %174
+38:                                               ; preds = %31, %28
+  %39 = phi i64 [ %37, %31 ], [ %29, %28 ]
+  %40 = sub i64 0, %39
+  %41 = icmp ugt i64 %14, %40
+  %42 = add i64 %14, -1
+  %43 = add i64 %42, %39
+  %44 = and i64 %43, %40
+  %45 = icmp eq i64 %44, 0
+  %46 = or i1 %41, %45
+  br i1 %46, label %47, label %48
 
-46:                                               ; preds = %39
-  %47 = icmp eq ptr %28, %31
-  br i1 %47, label %54, label %48
+47:                                               ; preds = %38
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br label %501
 
-48:                                               ; preds = %46
-  %49 = icmp ult ptr %28, %16
-  br i1 %49, label %57, label %50
+48:                                               ; preds = %38
+  %49 = ptrtoint ptr %16 to i64
+  %50 = tail call i64 @__vm_unmap(i64 noundef %49, i64 noundef %44) #8
+  %51 = icmp eq i64 %50, 0
+  store atomic i32 0, ptr @__temen_dl.temen_va_lock_word release, align 4
+  br i1 %51, label %52, label %501
 
-50:                                               ; preds = %48
-  %51 = getelementptr inbounds nuw i8, ptr %28, i64 16
-  %52 = load ptr, ptr %51, align 8
-  %53 = icmp eq ptr %52, %14
-  br i1 %53, label %54, label %57, !prof !8
+52:                                               ; preds = %48, %12
+  %53 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  %54 = sub i64 %53, %14
+  store i64 %54, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 12), align 8
+  br label %501
 
-54:                                               ; preds = %50, %46
-  %55 = getelementptr inbounds nuw i8, ptr %26, i64 24
-  store ptr %28, ptr %55, align 8
-  %56 = getelementptr inbounds nuw i8, ptr %28, i64 16
-  store ptr %26, ptr %56, align 8
-  br label %174
+55:                                               ; preds = %8
+  %56 = sub i64 0, %9
+  %57 = getelementptr inbounds i8, ptr %0, i64 %56
+  %58 = add i64 %9, %1
+  %59 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %60 = icmp ult ptr %57, %59
+  br i1 %60, label %214, label %61, !prof !8
 
-57:                                               ; preds = %50, %48
-  tail call void @abort() #10
-  unreachable
+61:                                               ; preds = %55
+  %62 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %63 = icmp eq ptr %57, %62
+  br i1 %63, label %204, label %64
 
-58:                                               ; preds = %35, %33
-  tail call void @abort() #10
-  unreachable
+64:                                               ; preds = %61
+  %65 = icmp ult i64 %9, 256
+  br i1 %65, label %66, label %102
 
-59:                                               ; preds = %21
-  %60 = getelementptr inbounds nuw i8, ptr %14, i64 48
-  %61 = load ptr, ptr %60, align 8
-  %62 = getelementptr inbounds nuw i8, ptr %14, i64 24
-  %63 = load ptr, ptr %62, align 8
-  %64 = icmp eq ptr %63, %14
-  br i1 %64, label %79, label %65
-
-65:                                               ; preds = %59
-  %66 = getelementptr inbounds nuw i8, ptr %14, i64 16
-  %67 = load ptr, ptr %66, align 8
-  %68 = icmp ult ptr %67, %16
-  br i1 %68, label %78, label %69, !prof !7
-
-69:                                               ; preds = %65
-  %70 = getelementptr inbounds nuw i8, ptr %67, i64 24
+66:                                               ; preds = %64
+  %67 = lshr i64 %9, 3
+  %68 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %57, i64 0, i32 2
+  %69 = load ptr, ptr %68, align 8
+  %70 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %57, i64 0, i32 3
   %71 = load ptr, ptr %70, align 8
-  %72 = icmp eq ptr %71, %14
-  br i1 %72, label %73, label %78, !prof !8
+  %72 = trunc i64 %67 to i32
+  %73 = shl nuw nsw i64 %67, 1
+  %74 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %73
+  %75 = icmp eq ptr %69, %74
+  br i1 %75, label %82, label %76
 
-73:                                               ; preds = %69
-  %74 = getelementptr inbounds nuw i8, ptr %63, i64 16
-  %75 = load ptr, ptr %74, align 8
-  %76 = icmp eq ptr %75, %14
-  br i1 %76, label %77, label %78, !prof !8
+76:                                               ; preds = %66
+  %77 = icmp ult ptr %69, %59
+  br i1 %77, label %101, label %78
 
-77:                                               ; preds = %73
-  store ptr %63, ptr %70, align 8
-  store ptr %67, ptr %74, align 8
-  br label %107
+78:                                               ; preds = %76
+  %79 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %69, i64 0, i32 3
+  %80 = load ptr, ptr %79, align 8
+  %81 = icmp eq ptr %80, %57
+  br i1 %81, label %82, label %101, !prof !9
 
-78:                                               ; preds = %73, %69, %65
-  tail call void @abort() #10
+82:                                               ; preds = %78, %66
+  %83 = icmp eq ptr %71, %69
+  br i1 %83, label %84, label %89
+
+84:                                               ; preds = %82
+  %85 = shl nuw i32 1, %72
+  %86 = xor i32 %85, -1
+  %87 = load i32, ptr @__temen_dl._gm_, align 8
+  %88 = and i32 %87, %86
+  store i32 %88, ptr @__temen_dl._gm_, align 8
+  br label %215
+
+89:                                               ; preds = %82
+  %90 = icmp eq ptr %71, %74
+  br i1 %90, label %97, label %91
+
+91:                                               ; preds = %89
+  %92 = icmp ult ptr %71, %59
+  br i1 %92, label %100, label %93
+
+93:                                               ; preds = %91
+  %94 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %71, i64 0, i32 2
+  %95 = load ptr, ptr %94, align 8
+  %96 = icmp eq ptr %95, %57
+  br i1 %96, label %97, label %100, !prof !9
+
+97:                                               ; preds = %93, %89
+  %98 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %69, i64 0, i32 3
+  store ptr %71, ptr %98, align 8
+  %99 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %71, i64 0, i32 2
+  store ptr %69, ptr %99, align 8
+  br label %215
+
+100:                                              ; preds = %93, %91
+  tail call void @llvm.trap()
   unreachable
 
-79:                                               ; preds = %59
-  %80 = getelementptr inbounds nuw i8, ptr %14, i64 40
-  %81 = load ptr, ptr %80, align 8
-  %82 = icmp eq ptr %81, null
-  br i1 %82, label %83, label %87
-
-83:                                               ; preds = %79
-  %84 = getelementptr inbounds nuw i8, ptr %14, i64 32
-  %85 = load ptr, ptr %84, align 8
-  %86 = icmp eq ptr %85, null
-  br i1 %86, label %107, label %87
-
-87:                                               ; preds = %83, %79
-  %88 = phi ptr [ %80, %79 ], [ %84, %83 ]
-  %89 = phi ptr [ %81, %79 ], [ %85, %83 ]
-  br label %90
-
-90:                                               ; preds = %96, %87
-  %91 = phi ptr [ %88, %87 ], [ %97, %96 ]
-  %92 = phi ptr [ %89, %87 ], [ %98, %96 ]
-  %93 = getelementptr inbounds nuw i8, ptr %92, i64 40
-  %94 = load ptr, ptr %93, align 8
-  %95 = icmp eq ptr %94, null
-  br i1 %95, label %99, label %96
-
-96:                                               ; preds = %99, %90
-  %97 = phi ptr [ %93, %90 ], [ %100, %99 ]
-  %98 = phi ptr [ %94, %90 ], [ %101, %99 ]
-  br label %90, !llvm.loop !23
-
-99:                                               ; preds = %90
-  %100 = getelementptr inbounds nuw i8, ptr %92, i64 32
-  %101 = load ptr, ptr %100, align 8
-  %102 = icmp eq ptr %101, null
-  br i1 %102, label %103, label %96
-
-103:                                              ; preds = %99
-  %104 = icmp ult ptr %91, %16
-  br i1 %104, label %106, label %105, !prof !7
-
-105:                                              ; preds = %103
-  store ptr null, ptr %91, align 8
-  br label %107
-
-106:                                              ; preds = %103
-  tail call void @abort() #10
+101:                                              ; preds = %78, %76
+  tail call void @llvm.trap()
   unreachable
 
-107:                                              ; preds = %105, %83, %77
-  %108 = phi ptr [ %63, %77 ], [ %92, %105 ], [ null, %83 ]
-  %109 = icmp eq ptr %61, null
-  br i1 %109, label %174, label %110
+102:                                              ; preds = %64
+  %103 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 5
+  %104 = load ptr, ptr %103, align 8
+  %105 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 3
+  %106 = load ptr, ptr %105, align 8
+  %107 = icmp eq ptr %106, %57
+  br i1 %107, label %122, label %108
 
-110:                                              ; preds = %107
-  %111 = getelementptr inbounds nuw i8, ptr %14, i64 56
-  %112 = load i32, ptr %111, align 8
-  %113 = zext i32 %112 to i64
-  %114 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %113
-  %115 = load ptr, ptr %114, align 8
-  %116 = icmp eq ptr %14, %115
-  br i1 %116, label %117, label %125
+108:                                              ; preds = %102
+  %109 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 2
+  %110 = load ptr, ptr %109, align 8
+  %111 = icmp ult ptr %110, %59
+  br i1 %111, label %121, label %112, !prof !8
 
-117:                                              ; preds = %110
-  store ptr %108, ptr %114, align 8
-  %118 = icmp eq ptr %108, null
-  br i1 %118, label %119, label %138
+112:                                              ; preds = %108
+  %113 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %110, i64 0, i32 3
+  %114 = load ptr, ptr %113, align 8
+  %115 = icmp eq ptr %114, %57
+  br i1 %115, label %116, label %121, !prof !9
 
-119:                                              ; preds = %117
-  %120 = load i32, ptr %111, align 8
-  %121 = shl nuw i32 1, %120
-  %122 = xor i32 %121, -1
-  %123 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %124 = and i32 %123, %122
-  store i32 %124, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %174
+116:                                              ; preds = %112
+  %117 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %106, i64 0, i32 2
+  %118 = load ptr, ptr %117, align 8
+  %119 = icmp eq ptr %118, %57
+  br i1 %119, label %120, label %121, !prof !9
 
-125:                                              ; preds = %110
-  %126 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %127 = icmp ult ptr %61, %126
-  br i1 %127, label %135, label %128, !prof !7
+120:                                              ; preds = %116
+  store ptr %106, ptr %113, align 8
+  store ptr %110, ptr %117, align 8
+  br label %150
 
-128:                                              ; preds = %125
-  %129 = getelementptr inbounds nuw i8, ptr %61, i64 32
-  %130 = load ptr, ptr %129, align 8
-  %131 = icmp eq ptr %130, %14
-  br i1 %131, label %132, label %133
-
-132:                                              ; preds = %128
-  store ptr %108, ptr %129, align 8
-  br label %136
-
-133:                                              ; preds = %128
-  %134 = getelementptr inbounds nuw i8, ptr %61, i64 40
-  store ptr %108, ptr %134, align 8
-  br label %136
-
-135:                                              ; preds = %125
-  tail call void @abort() #10
+121:                                              ; preds = %116, %112, %108
+  tail call void @llvm.trap()
   unreachable
 
-136:                                              ; preds = %133, %132
-  %137 = icmp eq ptr %108, null
-  br i1 %137, label %174, label %138
+122:                                              ; preds = %102
+  %123 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 4, i64 1
+  %124 = load ptr, ptr %123, align 8
+  %125 = icmp eq ptr %124, null
+  br i1 %125, label %126, label %130
 
-138:                                              ; preds = %136, %117
-  %139 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %140 = icmp ult ptr %108, %139
-  br i1 %140, label %162, label %141, !prof !7
+126:                                              ; preds = %122
+  %127 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 4
+  %128 = load ptr, ptr %127, align 8
+  %129 = icmp eq ptr %128, null
+  br i1 %129, label %150, label %130
 
-141:                                              ; preds = %138
-  %142 = getelementptr inbounds nuw i8, ptr %108, i64 48
-  store ptr %61, ptr %142, align 8
-  %143 = getelementptr inbounds nuw i8, ptr %14, i64 32
+130:                                              ; preds = %126, %122
+  %131 = phi ptr [ %127, %126 ], [ %123, %122 ]
+  %132 = phi ptr [ %128, %126 ], [ %124, %122 ]
+  br label %133
+
+133:                                              ; preds = %139, %130
+  %134 = phi ptr [ %131, %130 ], [ %140, %139 ]
+  %135 = phi ptr [ %132, %130 ], [ %141, %139 ]
+  %136 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %135, i64 0, i32 4, i64 1
+  %137 = load ptr, ptr %136, align 8
+  %138 = icmp eq ptr %137, null
+  br i1 %138, label %142, label %139
+
+139:                                              ; preds = %142, %133
+  %140 = phi ptr [ %136, %133 ], [ %143, %142 ]
+  %141 = phi ptr [ %137, %133 ], [ %144, %142 ]
+  br label %133, !llvm.loop !34
+
+142:                                              ; preds = %133
+  %143 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %135, i64 0, i32 4
   %144 = load ptr, ptr %143, align 8
   %145 = icmp eq ptr %144, null
-  br i1 %145, label %152, label %146
+  br i1 %145, label %146, label %139
 
-146:                                              ; preds = %141
-  %147 = icmp ult ptr %144, %139
-  br i1 %147, label %151, label %148, !prof !7
+146:                                              ; preds = %142
+  %147 = icmp ult ptr %134, %59
+  br i1 %147, label %149, label %148, !prof !8
 
 148:                                              ; preds = %146
-  %149 = getelementptr inbounds nuw i8, ptr %108, i64 32
-  store ptr %144, ptr %149, align 8
-  %150 = getelementptr inbounds nuw i8, ptr %144, i64 48
-  store ptr %108, ptr %150, align 8
-  br label %152
+  store ptr null, ptr %134, align 8
+  br label %150
 
-151:                                              ; preds = %146
-  tail call void @abort() #10
+149:                                              ; preds = %146
+  tail call void @llvm.trap()
   unreachable
 
-152:                                              ; preds = %148, %141
-  %153 = getelementptr inbounds nuw i8, ptr %14, i64 40
-  %154 = load ptr, ptr %153, align 8
-  %155 = icmp eq ptr %154, null
-  br i1 %155, label %174, label %156
+150:                                              ; preds = %148, %126, %120
+  %151 = phi ptr [ %106, %120 ], [ %135, %148 ], [ null, %126 ]
+  %152 = icmp eq ptr %104, null
+  br i1 %152, label %215, label %153
 
-156:                                              ; preds = %152
-  %157 = icmp ult ptr %154, %139
-  br i1 %157, label %161, label %158, !prof !7
+153:                                              ; preds = %150
+  %154 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 6
+  %155 = load i32, ptr %154, align 8
+  %156 = zext i32 %155 to i64
+  %157 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %156
+  %158 = load ptr, ptr %157, align 8
+  %159 = icmp eq ptr %57, %158
+  br i1 %159, label %160, label %168
 
-158:                                              ; preds = %156
-  %159 = getelementptr inbounds nuw i8, ptr %108, i64 40
-  store ptr %154, ptr %159, align 8
-  %160 = getelementptr inbounds nuw i8, ptr %154, i64 48
-  store ptr %108, ptr %160, align 8
-  br label %174
+160:                                              ; preds = %153
+  store ptr %151, ptr %157, align 8
+  %161 = icmp eq ptr %151, null
+  br i1 %161, label %162, label %179
 
-161:                                              ; preds = %156
-  tail call void @abort() #10
+162:                                              ; preds = %160
+  %163 = load i32, ptr %154, align 8
+  %164 = shl nuw i32 1, %163
+  %165 = xor i32 %164, -1
+  %166 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %167 = and i32 %166, %165
+  store i32 %167, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %215
+
+168:                                              ; preds = %153
+  %169 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %170 = icmp ult ptr %104, %169
+  br i1 %170, label %178, label %171, !prof !8
+
+171:                                              ; preds = %168
+  %172 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %104, i64 0, i32 4
+  %173 = load ptr, ptr %172, align 8
+  %174 = icmp eq ptr %173, %57
+  %175 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %104, i64 0, i32 4, i64 1
+  %176 = select i1 %174, ptr %172, ptr %175
+  store ptr %151, ptr %176, align 8
+  %177 = icmp eq ptr %151, null
+  br i1 %177, label %215, label %179
+
+178:                                              ; preds = %168
+  tail call void @llvm.trap()
   unreachable
 
-162:                                              ; preds = %138
-  tail call void @abort() #10
+179:                                              ; preds = %171, %160
+  %180 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %181 = icmp ult ptr %151, %180
+  br i1 %181, label %203, label %182, !prof !8
+
+182:                                              ; preds = %179
+  %183 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %151, i64 0, i32 5
+  store ptr %104, ptr %183, align 8
+  %184 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 4
+  %185 = load ptr, ptr %184, align 8
+  %186 = icmp eq ptr %185, null
+  br i1 %186, label %193, label %187
+
+187:                                              ; preds = %182
+  %188 = icmp ult ptr %185, %180
+  br i1 %188, label %192, label %189, !prof !8
+
+189:                                              ; preds = %187
+  %190 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %151, i64 0, i32 4
+  store ptr %185, ptr %190, align 8
+  %191 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %185, i64 0, i32 5
+  store ptr %151, ptr %191, align 8
+  br label %193
+
+192:                                              ; preds = %187
+  tail call void @llvm.trap()
   unreachable
 
-163:                                              ; preds = %18
-  %164 = getelementptr inbounds nuw i8, ptr %3, i64 8
-  %165 = load i64, ptr %164, align 8
-  %166 = and i64 %165, 3
-  %167 = icmp eq i64 %166, 3
-  br i1 %167, label %168, label %174
+193:                                              ; preds = %189, %182
+  %194 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %57, i64 0, i32 4, i64 1
+  %195 = load ptr, ptr %194, align 8
+  %196 = icmp eq ptr %195, null
+  br i1 %196, label %215, label %197
 
-168:                                              ; preds = %163
-  store i64 %15, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %169 = load i64, ptr %164, align 8
-  %170 = and i64 %169, -2
-  store i64 %170, ptr %164, align 8
-  %171 = or i64 %15, 1
-  %172 = getelementptr inbounds nuw i8, ptr %14, i64 8
-  store i64 %171, ptr %172, align 8
-  store i64 %15, ptr %3, align 8
-  br label %463
+197:                                              ; preds = %193
+  %198 = icmp ult ptr %195, %180
+  br i1 %198, label %202, label %199, !prof !8
 
-173:                                              ; preds = %12
-  tail call void @abort() #10
+199:                                              ; preds = %197
+  %200 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %151, i64 0, i32 4, i64 1
+  store ptr %195, ptr %200, align 8
+  %201 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %195, i64 0, i32 5
+  store ptr %151, ptr %201, align 8
+  br label %215
+
+202:                                              ; preds = %197
+  tail call void @llvm.trap()
   unreachable
 
-174:                                              ; preds = %163, %158, %152, %136, %119, %107, %54, %41, %2
-  %175 = phi i64 [ %1, %2 ], [ %15, %163 ], [ %15, %41 ], [ %15, %54 ], [ %15, %136 ], [ %15, %158 ], [ %15, %152 ], [ %15, %107 ], [ %15, %119 ]
-  %176 = phi ptr [ %0, %2 ], [ %14, %163 ], [ %14, %41 ], [ %14, %54 ], [ %14, %136 ], [ %14, %158 ], [ %14, %152 ], [ %14, %107 ], [ %14, %119 ]
-  %177 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %178 = icmp ult ptr %3, %177
-  br i1 %178, label %462, label %179, !prof !7
-
-179:                                              ; preds = %174
-  %180 = getelementptr inbounds nuw i8, ptr %3, i64 8
-  %181 = load i64, ptr %180, align 8
-  %182 = and i64 %181, 2
-  %183 = icmp eq i64 %182, 0
-  br i1 %183, label %184, label %355
-
-184:                                              ; preds = %179
-  %185 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %186 = icmp eq ptr %3, %185
-  br i1 %186, label %187, label %195
-
-187:                                              ; preds = %184
-  %188 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  %189 = add i64 %188, %175
-  store i64 %189, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 16), align 8
-  store ptr %176, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 40), align 8
-  %190 = or i64 %189, 1
-  %191 = getelementptr inbounds nuw i8, ptr %176, i64 8
-  store i64 %190, ptr %191, align 8
-  %192 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %193 = icmp eq ptr %176, %192
-  br i1 %193, label %194, label %463
-
-194:                                              ; preds = %187
-  store ptr null, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  store i64 0, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  br label %463
-
-195:                                              ; preds = %184
-  %196 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %197 = icmp eq ptr %3, %196
-  br i1 %197, label %198, label %204
-
-198:                                              ; preds = %195
-  %199 = load i64, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  %200 = add i64 %199, %175
-  store i64 %200, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  store ptr %176, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %201 = or i64 %200, 1
-  %202 = getelementptr inbounds nuw i8, ptr %176, i64 8
-  store i64 %201, ptr %202, align 8
-  %203 = getelementptr inbounds nuw i8, ptr %176, i64 %200
-  store i64 %200, ptr %203, align 8
-  br label %463
-
-204:                                              ; preds = %195
-  %205 = and i64 %181, -8
-  %206 = add i64 %205, %175
-  %207 = icmp ult i64 %181, 256
-  br i1 %207, label %208, label %244
-
-208:                                              ; preds = %204
-  %209 = lshr i64 %181, 3
-  %210 = getelementptr inbounds nuw i8, ptr %3, i64 16
-  %211 = load ptr, ptr %210, align 8
-  %212 = getelementptr inbounds nuw i8, ptr %3, i64 24
-  %213 = load ptr, ptr %212, align 8
-  %214 = trunc nuw nsw i64 %209 to i32
-  %215 = shl nuw nsw i64 %209, 4
-  %216 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %215
-  %217 = icmp eq ptr %211, %216
-  br i1 %217, label %224, label %218
-
-218:                                              ; preds = %208
-  %219 = icmp ult ptr %211, %177
-  br i1 %219, label %243, label %220
-
-220:                                              ; preds = %218
-  %221 = getelementptr inbounds nuw i8, ptr %211, i64 24
-  %222 = load ptr, ptr %221, align 8
-  %223 = icmp eq ptr %222, %3
-  br i1 %223, label %224, label %243, !prof !8
-
-224:                                              ; preds = %220, %208
-  %225 = icmp eq ptr %213, %211
-  br i1 %225, label %226, label %231
-
-226:                                              ; preds = %224
-  %227 = shl nuw i32 1, %214
-  %228 = xor i32 %227, -1
-  %229 = load i32, ptr @__temen_dl._gm_, align 8
-  %230 = and i32 %229, %228
-  store i32 %230, ptr @__temen_dl._gm_, align 8
-  br label %348
-
-231:                                              ; preds = %224
-  %232 = icmp eq ptr %213, %216
-  br i1 %232, label %239, label %233
-
-233:                                              ; preds = %231
-  %234 = icmp ult ptr %213, %177
-  br i1 %234, label %242, label %235
-
-235:                                              ; preds = %233
-  %236 = getelementptr inbounds nuw i8, ptr %213, i64 16
-  %237 = load ptr, ptr %236, align 8
-  %238 = icmp eq ptr %237, %3
-  br i1 %238, label %239, label %242, !prof !8
-
-239:                                              ; preds = %235, %231
-  %240 = getelementptr inbounds nuw i8, ptr %211, i64 24
-  store ptr %213, ptr %240, align 8
-  %241 = getelementptr inbounds nuw i8, ptr %213, i64 16
-  store ptr %211, ptr %241, align 8
-  br label %348
-
-242:                                              ; preds = %235, %233
-  tail call void @abort() #10
+203:                                              ; preds = %179
+  tail call void @llvm.trap()
   unreachable
 
-243:                                              ; preds = %220, %218
-  tail call void @abort() #10
+204:                                              ; preds = %61
+  %205 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %3, i64 0, i32 1
+  %206 = load i64, ptr %205, align 8
+  %207 = and i64 %206, 3
+  %208 = icmp eq i64 %207, 3
+  br i1 %208, label %209, label %215
+
+209:                                              ; preds = %204
+  store i64 %58, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %210 = load i64, ptr %205, align 8
+  %211 = and i64 %210, -2
+  store i64 %211, ptr %205, align 8
+  %212 = or i64 %58, 1
+  %213 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %57, i64 0, i32 1
+  store i64 %212, ptr %213, align 8
+  store i64 %58, ptr %3, align 8
+  br label %501
+
+214:                                              ; preds = %55
+  tail call void @llvm.trap()
   unreachable
 
-244:                                              ; preds = %204
-  %245 = getelementptr inbounds nuw i8, ptr %3, i64 48
-  %246 = load ptr, ptr %245, align 8
-  %247 = getelementptr inbounds nuw i8, ptr %3, i64 24
-  %248 = load ptr, ptr %247, align 8
-  %249 = icmp eq ptr %248, %3
-  br i1 %249, label %264, label %250
+215:                                              ; preds = %204, %199, %193, %171, %162, %150, %97, %84, %2
+  %216 = phi i64 [ %1, %2 ], [ %58, %150 ], [ %58, %193 ], [ %58, %199 ], [ %58, %171 ], [ %58, %97 ], [ %58, %84 ], [ %58, %204 ], [ %58, %162 ]
+  %217 = phi ptr [ %0, %2 ], [ %57, %150 ], [ %57, %193 ], [ %57, %199 ], [ %57, %171 ], [ %57, %97 ], [ %57, %84 ], [ %57, %204 ], [ %57, %162 ]
+  %218 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %219 = icmp ult ptr %3, %218
+  br i1 %219, label %500, label %220, !prof !8
 
-250:                                              ; preds = %244
-  %251 = getelementptr inbounds nuw i8, ptr %3, i64 16
+220:                                              ; preds = %215
+  %221 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %3, i64 0, i32 1
+  %222 = load i64, ptr %221, align 8
+  %223 = and i64 %222, 2
+  %224 = icmp eq i64 %223, 0
+  br i1 %224, label %225, label %394
+
+225:                                              ; preds = %220
+  %226 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %227 = icmp eq ptr %3, %226
+  br i1 %227, label %228, label %236
+
+228:                                              ; preds = %225
+  %229 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  %230 = add i64 %229, %216
+  store i64 %230, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 3), align 8
+  store ptr %217, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 6), align 8
+  %231 = or i64 %230, 1
+  %232 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 1
+  store i64 %231, ptr %232, align 8
+  %233 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %234 = icmp eq ptr %217, %233
+  br i1 %234, label %235, label %501
+
+235:                                              ; preds = %228
+  store ptr null, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  store i64 0, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  br label %501
+
+236:                                              ; preds = %225
+  %237 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %238 = icmp eq ptr %3, %237
+  br i1 %238, label %239, label %245
+
+239:                                              ; preds = %236
+  %240 = load i64, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  %241 = add i64 %240, %216
+  store i64 %241, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  store ptr %217, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %242 = or i64 %241, 1
+  %243 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 1
+  store i64 %242, ptr %243, align 8
+  %244 = getelementptr inbounds i8, ptr %217, i64 %241
+  store i64 %241, ptr %244, align 8
+  br label %501
+
+245:                                              ; preds = %236
+  %246 = and i64 %222, -8
+  %247 = add i64 %246, %216
+  %248 = icmp ult i64 %222, 256
+  br i1 %248, label %249, label %285
+
+249:                                              ; preds = %245
+  %250 = lshr i64 %222, 3
+  %251 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %3, i64 0, i32 2
   %252 = load ptr, ptr %251, align 8
-  %253 = icmp ult ptr %252, %177
-  br i1 %253, label %263, label %254, !prof !7
+  %253 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %3, i64 0, i32 3
+  %254 = load ptr, ptr %253, align 8
+  %255 = trunc i64 %250 to i32
+  %256 = shl nuw nsw i64 %250, 1
+  %257 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %256
+  %258 = icmp eq ptr %252, %257
+  br i1 %258, label %265, label %259
 
-254:                                              ; preds = %250
-  %255 = getelementptr inbounds nuw i8, ptr %252, i64 24
-  %256 = load ptr, ptr %255, align 8
-  %257 = icmp eq ptr %256, %3
-  br i1 %257, label %258, label %263, !prof !8
+259:                                              ; preds = %249
+  %260 = icmp ult ptr %252, %218
+  br i1 %260, label %284, label %261
 
-258:                                              ; preds = %254
-  %259 = getelementptr inbounds nuw i8, ptr %248, i64 16
-  %260 = load ptr, ptr %259, align 8
-  %261 = icmp eq ptr %260, %3
-  br i1 %261, label %262, label %263, !prof !8
+261:                                              ; preds = %259
+  %262 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %252, i64 0, i32 3
+  %263 = load ptr, ptr %262, align 8
+  %264 = icmp eq ptr %263, %3
+  br i1 %264, label %265, label %284, !prof !9
 
-262:                                              ; preds = %258
-  store ptr %248, ptr %255, align 8
-  store ptr %252, ptr %259, align 8
-  br label %292
+265:                                              ; preds = %261, %249
+  %266 = icmp eq ptr %254, %252
+  br i1 %266, label %267, label %272
 
-263:                                              ; preds = %258, %254, %250
-  tail call void @abort() #10
+267:                                              ; preds = %265
+  %268 = shl nuw i32 1, %255
+  %269 = xor i32 %268, -1
+  %270 = load i32, ptr @__temen_dl._gm_, align 8
+  %271 = and i32 %270, %269
+  store i32 %271, ptr @__temen_dl._gm_, align 8
+  br label %387
+
+272:                                              ; preds = %265
+  %273 = icmp eq ptr %254, %257
+  br i1 %273, label %280, label %274
+
+274:                                              ; preds = %272
+  %275 = icmp ult ptr %254, %218
+  br i1 %275, label %283, label %276
+
+276:                                              ; preds = %274
+  %277 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %254, i64 0, i32 2
+  %278 = load ptr, ptr %277, align 8
+  %279 = icmp eq ptr %278, %3
+  br i1 %279, label %280, label %283, !prof !9
+
+280:                                              ; preds = %276, %272
+  %281 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %252, i64 0, i32 3
+  store ptr %254, ptr %281, align 8
+  %282 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %254, i64 0, i32 2
+  store ptr %252, ptr %282, align 8
+  br label %387
+
+283:                                              ; preds = %276, %274
+  tail call void @llvm.trap()
   unreachable
 
-264:                                              ; preds = %244
-  %265 = getelementptr inbounds nuw i8, ptr %3, i64 40
-  %266 = load ptr, ptr %265, align 8
-  %267 = icmp eq ptr %266, null
-  br i1 %267, label %268, label %272
-
-268:                                              ; preds = %264
-  %269 = getelementptr inbounds nuw i8, ptr %3, i64 32
-  %270 = load ptr, ptr %269, align 8
-  %271 = icmp eq ptr %270, null
-  br i1 %271, label %292, label %272
-
-272:                                              ; preds = %268, %264
-  %273 = phi ptr [ %265, %264 ], [ %269, %268 ]
-  %274 = phi ptr [ %266, %264 ], [ %270, %268 ]
-  br label %275
-
-275:                                              ; preds = %281, %272
-  %276 = phi ptr [ %273, %272 ], [ %282, %281 ]
-  %277 = phi ptr [ %274, %272 ], [ %283, %281 ]
-  %278 = getelementptr inbounds nuw i8, ptr %277, i64 40
-  %279 = load ptr, ptr %278, align 8
-  %280 = icmp eq ptr %279, null
-  br i1 %280, label %284, label %281
-
-281:                                              ; preds = %284, %275
-  %282 = phi ptr [ %278, %275 ], [ %285, %284 ]
-  %283 = phi ptr [ %279, %275 ], [ %286, %284 ]
-  br label %275, !llvm.loop !24
-
-284:                                              ; preds = %275
-  %285 = getelementptr inbounds nuw i8, ptr %277, i64 32
-  %286 = load ptr, ptr %285, align 8
-  %287 = icmp eq ptr %286, null
-  br i1 %287, label %288, label %281
-
-288:                                              ; preds = %284
-  %289 = icmp ult ptr %276, %177
-  br i1 %289, label %291, label %290, !prof !7
-
-290:                                              ; preds = %288
-  store ptr null, ptr %276, align 8
-  br label %292
-
-291:                                              ; preds = %288
-  tail call void @abort() #10
+284:                                              ; preds = %261, %259
+  tail call void @llvm.trap()
   unreachable
 
-292:                                              ; preds = %290, %268, %262
-  %293 = phi ptr [ %248, %262 ], [ %277, %290 ], [ null, %268 ]
-  %294 = icmp eq ptr %246, null
-  br i1 %294, label %348, label %295
+285:                                              ; preds = %245
+  %286 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 5
+  %287 = load ptr, ptr %286, align 8
+  %288 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 3
+  %289 = load ptr, ptr %288, align 8
+  %290 = icmp eq ptr %289, %3
+  br i1 %290, label %305, label %291
 
-295:                                              ; preds = %292
-  %296 = getelementptr inbounds nuw i8, ptr %3, i64 56
-  %297 = load i32, ptr %296, align 8
-  %298 = zext i32 %297 to i64
-  %299 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %298
-  %300 = load ptr, ptr %299, align 8
-  %301 = icmp eq ptr %3, %300
-  br i1 %301, label %302, label %310
+291:                                              ; preds = %285
+  %292 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 2
+  %293 = load ptr, ptr %292, align 8
+  %294 = icmp ult ptr %293, %218
+  br i1 %294, label %304, label %295, !prof !8
 
-302:                                              ; preds = %295
-  store ptr %293, ptr %299, align 8
-  %303 = icmp eq ptr %293, null
-  br i1 %303, label %304, label %323
+295:                                              ; preds = %291
+  %296 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %293, i64 0, i32 3
+  %297 = load ptr, ptr %296, align 8
+  %298 = icmp eq ptr %297, %3
+  br i1 %298, label %299, label %304, !prof !9
 
-304:                                              ; preds = %302
-  %305 = load i32, ptr %296, align 8
-  %306 = shl nuw i32 1, %305
-  %307 = xor i32 %306, -1
-  %308 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %309 = and i32 %308, %307
-  store i32 %309, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  br label %348
+299:                                              ; preds = %295
+  %300 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %289, i64 0, i32 2
+  %301 = load ptr, ptr %300, align 8
+  %302 = icmp eq ptr %301, %3
+  br i1 %302, label %303, label %304, !prof !9
 
-310:                                              ; preds = %295
-  %311 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %312 = icmp ult ptr %246, %311
-  br i1 %312, label %320, label %313, !prof !7
+303:                                              ; preds = %299
+  store ptr %289, ptr %296, align 8
+  store ptr %293, ptr %300, align 8
+  br label %333
 
-313:                                              ; preds = %310
-  %314 = getelementptr inbounds nuw i8, ptr %246, i64 32
-  %315 = load ptr, ptr %314, align 8
-  %316 = icmp eq ptr %315, %3
-  br i1 %316, label %317, label %318
-
-317:                                              ; preds = %313
-  store ptr %293, ptr %314, align 8
-  br label %321
-
-318:                                              ; preds = %313
-  %319 = getelementptr inbounds nuw i8, ptr %246, i64 40
-  store ptr %293, ptr %319, align 8
-  br label %321
-
-320:                                              ; preds = %310
-  tail call void @abort() #10
+304:                                              ; preds = %299, %295, %291
+  tail call void @llvm.trap()
   unreachable
 
-321:                                              ; preds = %318, %317
-  %322 = icmp eq ptr %293, null
-  br i1 %322, label %348, label %323
+305:                                              ; preds = %285
+  %306 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 4, i64 1
+  %307 = load ptr, ptr %306, align 8
+  %308 = icmp eq ptr %307, null
+  br i1 %308, label %309, label %313
 
-323:                                              ; preds = %321, %302
-  %324 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %325 = icmp ult ptr %293, %324
-  br i1 %325, label %347, label %326, !prof !7
+309:                                              ; preds = %305
+  %310 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 4
+  %311 = load ptr, ptr %310, align 8
+  %312 = icmp eq ptr %311, null
+  br i1 %312, label %333, label %313
 
-326:                                              ; preds = %323
-  %327 = getelementptr inbounds nuw i8, ptr %293, i64 48
-  store ptr %246, ptr %327, align 8
-  %328 = getelementptr inbounds nuw i8, ptr %3, i64 32
-  %329 = load ptr, ptr %328, align 8
-  %330 = icmp eq ptr %329, null
-  br i1 %330, label %337, label %331
+313:                                              ; preds = %309, %305
+  %314 = phi ptr [ %310, %309 ], [ %306, %305 ]
+  %315 = phi ptr [ %311, %309 ], [ %307, %305 ]
+  br label %316
 
-331:                                              ; preds = %326
-  %332 = icmp ult ptr %329, %324
-  br i1 %332, label %336, label %333, !prof !7
+316:                                              ; preds = %322, %313
+  %317 = phi ptr [ %314, %313 ], [ %323, %322 ]
+  %318 = phi ptr [ %315, %313 ], [ %324, %322 ]
+  %319 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %318, i64 0, i32 4, i64 1
+  %320 = load ptr, ptr %319, align 8
+  %321 = icmp eq ptr %320, null
+  br i1 %321, label %325, label %322
 
-333:                                              ; preds = %331
-  %334 = getelementptr inbounds nuw i8, ptr %293, i64 32
-  store ptr %329, ptr %334, align 8
-  %335 = getelementptr inbounds nuw i8, ptr %329, i64 48
-  store ptr %293, ptr %335, align 8
-  br label %337
+322:                                              ; preds = %325, %316
+  %323 = phi ptr [ %319, %316 ], [ %326, %325 ]
+  %324 = phi ptr [ %320, %316 ], [ %327, %325 ]
+  br label %316, !llvm.loop !35
 
-336:                                              ; preds = %331
-  tail call void @abort() #10
+325:                                              ; preds = %316
+  %326 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %318, i64 0, i32 4
+  %327 = load ptr, ptr %326, align 8
+  %328 = icmp eq ptr %327, null
+  br i1 %328, label %329, label %322
+
+329:                                              ; preds = %325
+  %330 = icmp ult ptr %317, %218
+  br i1 %330, label %332, label %331, !prof !8
+
+331:                                              ; preds = %329
+  store ptr null, ptr %317, align 8
+  br label %333
+
+332:                                              ; preds = %329
+  tail call void @llvm.trap()
   unreachable
 
-337:                                              ; preds = %333, %326
-  %338 = getelementptr inbounds nuw i8, ptr %3, i64 40
-  %339 = load ptr, ptr %338, align 8
-  %340 = icmp eq ptr %339, null
-  br i1 %340, label %348, label %341
+333:                                              ; preds = %331, %309, %303
+  %334 = phi ptr [ %289, %303 ], [ %318, %331 ], [ null, %309 ]
+  %335 = icmp eq ptr %287, null
+  br i1 %335, label %387, label %336
 
-341:                                              ; preds = %337
-  %342 = icmp ult ptr %339, %324
-  br i1 %342, label %346, label %343, !prof !7
+336:                                              ; preds = %333
+  %337 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 6
+  %338 = load i32, ptr %337, align 8
+  %339 = zext i32 %338 to i64
+  %340 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %339
+  %341 = load ptr, ptr %340, align 8
+  %342 = icmp eq ptr %3, %341
+  br i1 %342, label %343, label %351
 
-343:                                              ; preds = %341
-  %344 = getelementptr inbounds nuw i8, ptr %293, i64 40
-  store ptr %339, ptr %344, align 8
-  %345 = getelementptr inbounds nuw i8, ptr %339, i64 48
-  store ptr %293, ptr %345, align 8
-  br label %348
+343:                                              ; preds = %336
+  store ptr %334, ptr %340, align 8
+  %344 = icmp eq ptr %334, null
+  br i1 %344, label %345, label %362
 
-346:                                              ; preds = %341
-  tail call void @abort() #10
+345:                                              ; preds = %343
+  %346 = load i32, ptr %337, align 8
+  %347 = shl nuw i32 1, %346
+  %348 = xor i32 %347, -1
+  %349 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %350 = and i32 %349, %348
+  store i32 %350, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  br label %387
+
+351:                                              ; preds = %336
+  %352 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %353 = icmp ult ptr %287, %352
+  br i1 %353, label %361, label %354, !prof !8
+
+354:                                              ; preds = %351
+  %355 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %287, i64 0, i32 4
+  %356 = load ptr, ptr %355, align 8
+  %357 = icmp eq ptr %356, %3
+  %358 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %287, i64 0, i32 4, i64 1
+  %359 = select i1 %357, ptr %355, ptr %358
+  store ptr %334, ptr %359, align 8
+  %360 = icmp eq ptr %334, null
+  br i1 %360, label %387, label %362
+
+361:                                              ; preds = %351
+  tail call void @llvm.trap()
   unreachable
 
-347:                                              ; preds = %323
-  tail call void @abort() #10
+362:                                              ; preds = %354, %343
+  %363 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %364 = icmp ult ptr %334, %363
+  br i1 %364, label %386, label %365, !prof !8
+
+365:                                              ; preds = %362
+  %366 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %334, i64 0, i32 5
+  store ptr %287, ptr %366, align 8
+  %367 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 4
+  %368 = load ptr, ptr %367, align 8
+  %369 = icmp eq ptr %368, null
+  br i1 %369, label %376, label %370
+
+370:                                              ; preds = %365
+  %371 = icmp ult ptr %368, %363
+  br i1 %371, label %375, label %372, !prof !8
+
+372:                                              ; preds = %370
+  %373 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %334, i64 0, i32 4
+  store ptr %368, ptr %373, align 8
+  %374 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %368, i64 0, i32 5
+  store ptr %334, ptr %374, align 8
+  br label %376
+
+375:                                              ; preds = %370
+  tail call void @llvm.trap()
   unreachable
 
-348:                                              ; preds = %343, %337, %321, %304, %292, %239, %226
-  %349 = or i64 %206, 1
-  %350 = getelementptr inbounds nuw i8, ptr %176, i64 8
-  store i64 %349, ptr %350, align 8
-  %351 = getelementptr inbounds nuw i8, ptr %176, i64 %206
-  store i64 %206, ptr %351, align 8
-  %352 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 32), align 8
-  %353 = icmp eq ptr %176, %352
-  br i1 %353, label %354, label %360
+376:                                              ; preds = %372, %365
+  %377 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %3, i64 0, i32 4, i64 1
+  %378 = load ptr, ptr %377, align 8
+  %379 = icmp eq ptr %378, null
+  br i1 %379, label %387, label %380
 
-354:                                              ; preds = %348
-  store i64 %206, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 8), align 8
-  br label %463
+380:                                              ; preds = %376
+  %381 = icmp ult ptr %378, %363
+  br i1 %381, label %385, label %382, !prof !8
 
-355:                                              ; preds = %179
-  %356 = and i64 %181, -2
-  store i64 %356, ptr %180, align 8
-  %357 = or i64 %175, 1
-  %358 = getelementptr inbounds nuw i8, ptr %176, i64 8
-  store i64 %357, ptr %358, align 8
-  %359 = getelementptr inbounds nuw i8, ptr %176, i64 %175
-  store i64 %175, ptr %359, align 8
-  br label %360
+382:                                              ; preds = %380
+  %383 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %334, i64 0, i32 4, i64 1
+  store ptr %378, ptr %383, align 8
+  %384 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %378, i64 0, i32 5
+  store ptr %334, ptr %384, align 8
+  br label %387
 
-360:                                              ; preds = %355, %348
-  %361 = phi i64 [ %175, %355 ], [ %206, %348 ]
-  %362 = icmp ult i64 %361, 256
-  br i1 %362, label %363, label %386
-
-363:                                              ; preds = %360
-  %364 = lshr i64 %361, 3
-  %365 = trunc nuw nsw i64 %364 to i32
-  %366 = shl nuw nsw i64 %364, 4
-  %367 = getelementptr inbounds nuw i8, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 72), i64 %366
-  %368 = load i32, ptr @__temen_dl._gm_, align 8
-  %369 = shl nuw i32 1, %365
-  %370 = and i32 %368, %369
-  %371 = icmp eq i32 %370, 0
-  br i1 %371, label %372, label %374
-
-372:                                              ; preds = %363
-  %373 = or i32 %368, %369
-  store i32 %373, ptr @__temen_dl._gm_, align 8
-  br label %380
-
-374:                                              ; preds = %363
-  %375 = getelementptr inbounds nuw i8, ptr %367, i64 16
-  %376 = load ptr, ptr %375, align 8
-  %377 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %378 = icmp ult ptr %376, %377
-  br i1 %378, label %379, label %380, !prof !7
-
-379:                                              ; preds = %374
-  tail call void @abort() #10
+385:                                              ; preds = %380
+  tail call void @llvm.trap()
   unreachable
 
-380:                                              ; preds = %374, %372
-  %381 = phi ptr [ %367, %372 ], [ %376, %374 ]
-  %382 = getelementptr inbounds nuw i8, ptr %367, i64 16
-  store ptr %176, ptr %382, align 8
-  %383 = getelementptr inbounds nuw i8, ptr %381, i64 24
-  store ptr %176, ptr %383, align 8
-  %384 = getelementptr inbounds nuw i8, ptr %176, i64 16
-  store ptr %381, ptr %384, align 8
-  %385 = getelementptr inbounds nuw i8, ptr %176, i64 24
-  store ptr %367, ptr %385, align 8
-  br label %463
-
-386:                                              ; preds = %360
-  %387 = lshr i64 %361, 8
-  %388 = trunc i64 %387 to i32
-  %389 = icmp eq i32 %388, 0
-  br i1 %389, label %402, label %390
-
-390:                                              ; preds = %386
-  %391 = icmp ugt i32 %388, 65535
-  br i1 %391, label %402, label %392
-
-392:                                              ; preds = %390
-  %393 = tail call range(i32 16, 33) i32 @llvm.ctlz.i32(i32 %388, i1 true)
-  %394 = shl nuw nsw i32 %393, 1
-  %395 = sub nuw nsw i32 38, %393
-  %396 = zext nneg i32 %395 to i64
-  %397 = lshr i64 %361, %396
-  %398 = trunc i64 %397 to i32
-  %399 = and i32 %398, 1
-  %400 = or disjoint i32 %399, %394
-  %401 = xor i32 %400, 62
-  br label %402
-
-402:                                              ; preds = %392, %390, %386
-  %403 = phi i32 [ %401, %392 ], [ 0, %386 ], [ 31, %390 ]
-  %404 = zext nneg i32 %403 to i64
-  %405 = getelementptr inbounds nuw ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 600), i64 %404
-  %406 = getelementptr inbounds nuw i8, ptr %176, i64 56
-  store i32 %403, ptr %406, align 8
-  %407 = getelementptr inbounds nuw i8, ptr %176, i64 32
-  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %407, i8 0, i64 16, i1 false)
-  %408 = load i32, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  %409 = shl nuw i32 1, %403
-  %410 = and i32 %408, %409
-  %411 = icmp eq i32 %410, 0
-  br i1 %411, label %412, label %417
-
-412:                                              ; preds = %402
-  %413 = or i32 %408, %409
-  store i32 %413, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 4), align 4
-  store ptr %176, ptr %405, align 8
-  %414 = getelementptr inbounds nuw i8, ptr %176, i64 48
-  store ptr %405, ptr %414, align 8
-  %415 = getelementptr inbounds nuw i8, ptr %176, i64 24
-  store ptr %176, ptr %415, align 8
-  %416 = getelementptr inbounds nuw i8, ptr %176, i64 16
-  store ptr %176, ptr %416, align 8
-  br label %463
-
-417:                                              ; preds = %402
-  %418 = load ptr, ptr %405, align 8
-  %419 = icmp eq i32 %403, 31
-  %420 = lshr i32 %403, 1
-  %421 = add nuw nsw i32 %420, 6
-  %422 = zext nneg i32 %421 to i64
-  %423 = sub nuw nsw i64 63, %422
-  %424 = select i1 %419, i64 0, i64 %423
-  %425 = shl i64 %361, %424
-  br label %426
-
-426:                                              ; preds = %433, %417
-  %427 = phi ptr [ %418, %417 ], [ %438, %433 ]
-  %428 = phi i64 [ %425, %417 ], [ %437, %433 ]
-  %429 = getelementptr inbounds nuw i8, ptr %427, i64 8
-  %430 = load i64, ptr %429, align 8
-  %431 = and i64 %430, -8
-  %432 = icmp eq i64 %431, %361
-  br i1 %432, label %449, label %433
-
-433:                                              ; preds = %426
-  %434 = getelementptr inbounds nuw i8, ptr %427, i64 32
-  %435 = lshr i64 %428, 63
-  %436 = getelementptr inbounds nuw ptr, ptr %434, i64 %435
-  %437 = shl i64 %428, 1
-  %438 = load ptr, ptr %436, align 8
-  %439 = icmp eq ptr %438, null
-  br i1 %439, label %440, label %426
-
-440:                                              ; preds = %433
-  %441 = getelementptr inbounds nuw ptr, ptr %434, i64 %435
-  %442 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %443 = icmp ult ptr %441, %442
-  br i1 %443, label %448, label %444, !prof !7
-
-444:                                              ; preds = %440
-  store ptr %176, ptr %441, align 8
-  %445 = getelementptr inbounds nuw i8, ptr %176, i64 48
-  store ptr %427, ptr %445, align 8
-  %446 = getelementptr inbounds nuw i8, ptr %176, i64 24
-  store ptr %176, ptr %446, align 8
-  %447 = getelementptr inbounds nuw i8, ptr %176, i64 16
-  store ptr %176, ptr %447, align 8
-  br label %463
-
-448:                                              ; preds = %440
-  tail call void @abort() #10
+386:                                              ; preds = %362
+  tail call void @llvm.trap()
   unreachable
 
-449:                                              ; preds = %426
-  %450 = getelementptr inbounds nuw i8, ptr %427, i64 16
-  %451 = load ptr, ptr %450, align 8
-  %452 = load ptr, ptr getelementptr inbounds nuw (i8, ptr @__temen_dl._gm_, i64 24), align 8
-  %453 = icmp uge ptr %427, %452
-  %454 = icmp uge ptr %451, %452
-  %455 = select i1 %453, i1 %454, i1 false, !prof !8
-  br i1 %455, label %456, label %461, !prof !8
+387:                                              ; preds = %382, %376, %354, %345, %333, %280, %267
+  %388 = or i64 %247, 1
+  %389 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 1
+  store i64 %388, ptr %389, align 8
+  %390 = getelementptr inbounds i8, ptr %217, i64 %247
+  store i64 %247, ptr %390, align 8
+  %391 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 5), align 8
+  %392 = icmp eq ptr %217, %391
+  br i1 %392, label %393, label %399
 
-456:                                              ; preds = %449
-  %457 = getelementptr inbounds nuw i8, ptr %451, i64 24
-  store ptr %176, ptr %457, align 8
-  store ptr %176, ptr %450, align 8
-  %458 = getelementptr inbounds nuw i8, ptr %176, i64 16
-  store ptr %451, ptr %458, align 8
-  %459 = getelementptr inbounds nuw i8, ptr %176, i64 24
-  store ptr %427, ptr %459, align 8
-  %460 = getelementptr inbounds nuw i8, ptr %176, i64 48
-  store ptr null, ptr %460, align 8
-  br label %463
+393:                                              ; preds = %387
+  store i64 %247, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 2), align 8
+  br label %501
 
-461:                                              ; preds = %449
-  tail call void @abort() #10
+394:                                              ; preds = %220
+  %395 = and i64 %222, -2
+  store i64 %395, ptr %221, align 8
+  %396 = or i64 %216, 1
+  %397 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 1
+  store i64 %396, ptr %397, align 8
+  %398 = getelementptr inbounds i8, ptr %217, i64 %216
+  store i64 %216, ptr %398, align 8
+  br label %399
+
+399:                                              ; preds = %394, %387
+  %400 = phi i64 [ %216, %394 ], [ %247, %387 ]
+  %401 = icmp ult i64 %400, 256
+  br i1 %401, label %402, label %425
+
+402:                                              ; preds = %399
+  %403 = lshr i64 %400, 3
+  %404 = trunc i64 %403 to i32
+  %405 = shl nuw nsw i64 %403, 1
+  %406 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 10, i64 %405
+  %407 = load i32, ptr @__temen_dl._gm_, align 8
+  %408 = shl nuw i32 1, %404
+  %409 = and i32 %407, %408
+  %410 = icmp eq i32 %409, 0
+  br i1 %410, label %411, label %413
+
+411:                                              ; preds = %402
+  %412 = or i32 %407, %408
+  store i32 %412, ptr @__temen_dl._gm_, align 8
+  br label %419
+
+413:                                              ; preds = %402
+  %414 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %406, i64 0, i32 2
+  %415 = load ptr, ptr %414, align 8
+  %416 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %417 = icmp ult ptr %415, %416
+  br i1 %417, label %418, label %419, !prof !8
+
+418:                                              ; preds = %413
+  tail call void @llvm.trap()
   unreachable
 
-462:                                              ; preds = %174
-  tail call void @abort() #10
+419:                                              ; preds = %413, %411
+  %420 = phi ptr [ %406, %411 ], [ %415, %413 ]
+  %421 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %406, i64 0, i32 2
+  store ptr %217, ptr %421, align 8
+  %422 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %420, i64 0, i32 3
+  store ptr %217, ptr %422, align 8
+  %423 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 2
+  store ptr %420, ptr %423, align 8
+  %424 = getelementptr inbounds %__temen_dl.malloc_chunk, ptr %217, i64 0, i32 3
+  store ptr %406, ptr %424, align 8
+  br label %501
+
+425:                                              ; preds = %399
+  %426 = lshr i64 %400, 8
+  %427 = trunc i64 %426 to i32
+  %428 = icmp eq i32 %427, 0
+  br i1 %428, label %441, label %429
+
+429:                                              ; preds = %425
+  %430 = icmp ugt i32 %427, 65535
+  br i1 %430, label %441, label %431
+
+431:                                              ; preds = %429
+  %432 = tail call i32 @llvm.ctlz.i32(i32 %427, i1 true), !range !14
+  %433 = shl nuw nsw i32 %432, 1
+  %434 = sub nuw nsw i32 38, %432
+  %435 = zext nneg i32 %434 to i64
+  %436 = lshr i64 %400, %435
+  %437 = trunc i64 %436 to i32
+  %438 = and i32 %437, 1
+  %439 = or disjoint i32 %438, %433
+  %440 = xor i32 %439, 62
+  br label %441
+
+441:                                              ; preds = %431, %429, %425
+  %442 = phi i32 [ %440, %431 ], [ 0, %425 ], [ 31, %429 ]
+  %443 = zext nneg i32 %442 to i64
+  %444 = getelementptr inbounds %__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 11, i64 %443
+  %445 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 6
+  store i32 %442, ptr %445, align 8
+  %446 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 4
+  tail call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 dereferenceable(16) %446, i8 0, i64 16, i1 false)
+  %447 = load i32, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  %448 = shl nuw i32 1, %442
+  %449 = and i32 %447, %448
+  %450 = icmp eq i32 %449, 0
+  br i1 %450, label %451, label %456
+
+451:                                              ; preds = %441
+  %452 = or i32 %447, %448
+  store i32 %452, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 1), align 4
+  store ptr %217, ptr %444, align 8
+  %453 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 5
+  store ptr %444, ptr %453, align 8
+  %454 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 3
+  store ptr %217, ptr %454, align 8
+  %455 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 2
+  store ptr %217, ptr %455, align 8
+  br label %501
+
+456:                                              ; preds = %441
+  %457 = load ptr, ptr %444, align 8
+  %458 = icmp eq i32 %442, 31
+  %459 = lshr i32 %442, 1
+  %460 = add nuw nsw i32 %459, 6
+  %461 = zext nneg i32 %460 to i64
+  %462 = sub nuw nsw i64 63, %461
+  %463 = select i1 %458, i64 0, i64 %462
+  %464 = shl i64 %400, %463
+  br label %465
+
+465:                                              ; preds = %472, %456
+  %466 = phi ptr [ %457, %456 ], [ %476, %472 ]
+  %467 = phi i64 [ %464, %456 ], [ %475, %472 ]
+  %468 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %466, i64 0, i32 1
+  %469 = load i64, ptr %468, align 8
+  %470 = and i64 %469, -8
+  %471 = icmp eq i64 %470, %400
+  br i1 %471, label %487, label %472
+
+472:                                              ; preds = %465
+  %473 = lshr i64 %467, 63
+  %474 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %466, i64 0, i32 4, i64 %473
+  %475 = shl i64 %467, 1
+  %476 = load ptr, ptr %474, align 8
+  %477 = icmp eq ptr %476, null
+  br i1 %477, label %478, label %465
+
+478:                                              ; preds = %472
+  %479 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %466, i64 0, i32 4, i64 %473
+  %480 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %481 = icmp ult ptr %479, %480
+  br i1 %481, label %486, label %482, !prof !8
+
+482:                                              ; preds = %478
+  store ptr %217, ptr %479, align 8
+  %483 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 5
+  store ptr %466, ptr %483, align 8
+  %484 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 3
+  store ptr %217, ptr %484, align 8
+  %485 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 2
+  store ptr %217, ptr %485, align 8
+  br label %501
+
+486:                                              ; preds = %478
+  tail call void @llvm.trap()
   unreachable
 
-463:                                              ; preds = %456, %444, %412, %380, %354, %198, %194, %187, %168, %8
+487:                                              ; preds = %465
+  %488 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %466, i64 0, i32 2
+  %489 = load ptr, ptr %488, align 8
+  %490 = load ptr, ptr getelementptr inbounds (%__temen_dl.malloc_state, ptr @__temen_dl._gm_, i64 0, i32 4), align 8
+  %491 = icmp uge ptr %466, %490
+  %492 = icmp uge ptr %489, %490
+  %493 = select i1 %491, i1 %492, i1 false
+  br i1 %493, label %494, label %499, !prof !9
+
+494:                                              ; preds = %487
+  %495 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %489, i64 0, i32 3
+  store ptr %217, ptr %495, align 8
+  store ptr %217, ptr %488, align 8
+  %496 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 2
+  store ptr %489, ptr %496, align 8
+  %497 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 3
+  store ptr %466, ptr %497, align 8
+  %498 = getelementptr inbounds %__temen_dl.malloc_tree_chunk, ptr %217, i64 0, i32 5
+  store ptr null, ptr %498, align 8
+  br label %501
+
+499:                                              ; preds = %487
+  tail call void @llvm.trap()
+  unreachable
+
+500:                                              ; preds = %215
+  tail call void @llvm.trap()
+  unreachable
+
+501:                                              ; preds = %494, %482, %451, %419, %393, %239, %235, %228, %209, %52, %48, %47
   ret void
 }
 
-; Function Attrs: nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none)
-declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) #8
+; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
+declare i64 @llvm.ctpop.i64(i64) #3
 
-; Function Attrs: nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none)
-declare i64 @llvm.umin.i64(i64, i64) #8
+; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
+declare i64 @llvm.umax.i64(i64, i64) #3
 
-; Function Attrs: nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none)
-declare i64 @llvm.umax.i64(i64, i64) #8
+; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
+declare i32 @llvm.umax.i32(i32, i32) #3
 
-; Function Attrs: nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none)
-declare i64 @llvm.ctpop.i64(i64) #8
+; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
+declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) #3
+
+; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
+declare i64 @llvm.umin.i64(i64, i64) #3
 
 attributes #0 = { nounwind uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #1 = { nocallback nofree nosync nounwind willreturn memory(argmem: readwrite) }
-attributes #2 = { cold nofree noreturn nounwind "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #2 = { cold noreturn nounwind memory(inaccessiblemem: write) }
 attributes #3 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
-attributes #4 = { nofree nounwind uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #5 = { nocallback nofree nounwind willreturn memory(argmem: write) }
-attributes #6 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
-attributes #7 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #8 = { nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }
-attributes #9 = { nounwind }
-attributes #10 = { noreturn nounwind }
+attributes #4 = { nocallback nofree nounwind willreturn memory(argmem: write) }
+attributes #5 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
+attributes #6 = { "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #7 = { nounwind memory(readwrite, inaccessiblemem: write) uwtable "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #8 = { nounwind }
 
 !llvm.module.flags = !{!0, !1, !2, !3}
 !llvm.ident = !{!4}
@@ -5084,24 +5876,35 @@ attributes #10 = { noreturn nounwind }
 !1 = !{i32 8, !"PIC Level", i32 2}
 !2 = !{i32 7, !"PIE Level", i32 2}
 !3 = !{i32 7, !"uwtable", i32 2}
-!4 = !{!"Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)"}
+!4 = !{!"Ubuntu clang version 18.1.3 (1ubuntu1)"}
 !5 = distinct !{!5, !6}
 !6 = !{!"llvm.loop.mustprogress"}
-!7 = !{!"branch_weights", !"expected", i32 1, i32 2000}
-!8 = !{!"branch_weights", !"expected", i32 2000, i32 1}
-!9 = distinct !{!9, !6}
-!10 = distinct !{!10, !6}
-!11 = distinct !{!11, !6}
+!7 = !{i64 0, i64 64}
+!8 = !{!"branch_weights", i32 1, i32 2000}
+!9 = !{!"branch_weights", i32 2000, i32 1}
+!10 = !{i32 2, i32 33}
+!11 = !{i32 0, i32 33}
 !12 = distinct !{!12, !6}
 !13 = distinct !{!13, !6}
-!14 = distinct !{!14, !6}
-!15 = !{}
+!14 = !{i32 16, i32 33}
+!15 = !{i32 1, i32 33}
 !16 = distinct !{!16, !6}
 !17 = distinct !{!17, !6}
-!18 = !{!"branch_weights", i32 4001, i32 4000000}
-!19 = !{!"branch_weights", i32 6003000, i32 -294967296}
+!18 = distinct !{!18, !6}
+!19 = distinct !{!19, !6}
 !20 = distinct !{!20, !6}
-!21 = distinct !{!21, !6}
+!21 = !{}
 !22 = distinct !{!22, !6}
 !23 = distinct !{!23, !6}
 !24 = distinct !{!24, !6}
+!25 = !{i32 -1, i32 1}
+!26 = distinct !{!26, !6}
+!27 = distinct !{!27, !6}
+!28 = !{!"branch_weights", i32 -294967296, i32 6003000}
+!29 = distinct !{!29, !6}
+!30 = !{i64 0, i64 65}
+!31 = distinct !{!31, !6}
+!32 = !{i64 0, i64 62}
+!33 = distinct !{!33, !6}
+!34 = distinct !{!34, !6}
+!35 = distinct !{!35, !6}
