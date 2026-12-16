@@ -210,9 +210,9 @@ The dominant escape-TCB component is the **JIT** (Cranelift + our single `emit_c
 trap-confinement gate + our CLIF generation), not the verifier. Stating this is the point: it puts
 the risk where it actually lives (§18). Cranelift's verifier checks our CLIF, and the CLIF
 Cranelift's passes hand its backend, on every compile (D68). Every `JITModule::define_function_bytes`
-call passes through `validate::define_checked(&CheckedCode)` — **fail-closed on x86-64 SysV**
-(`#2536`/`#2603`/`#3213`, with Windows x86-64 `#2820` and aarch64 `#2642` tracked through the same
-gate). On the browser target, wasm32 foreign-window minting and indirect function-table dispatch
+call passes through `validate::define_checked(&CheckedCode)` — **fail-closed on x86-64 (SysV +
+Win64)** (`#2536`/`#2603`/`#2820`/`#3213`, with aarch64 `#2642` tracked through the same gate). On
+the browser target, wasm32 foreign-window minting and indirect function-table dispatch
 are encapsulated inside `temen-mem::wasm_foreign` (`#3211`).
 
 ### What "escape-free" buys — the load-bearing theorem
@@ -259,9 +259,9 @@ Escape-freedom decomposes into five sub-invariants; their conjunction is the the
 | **I5 Stack integrity** — control stack unreachable by confinement; data overflow → guard fault | runtime (placement) + JIT (stack probes) | guard-page + stack-clash tests |
 
 ### Checking what the backend emits — the machine-code validator (#2481, #2536)
-**Status:** fail-closed on x86-64 SysV (#2603 PR 5 / #2536). Windows x86-64 (#2820, Win64 ABI) and
-aarch64 (#2642, no decoder yet) pass through the same gate unchecked until their contracts land
-(#2603 D6). Every `JITModule::define_function_bytes` call goes through `validate::define_checked`,
+**Status:** fail-closed on x86-64 (SysV and Win64, #2603 PR 5 / #2536 / #2820). aarch64 (#2642, no
+decoder yet) passes through the same gate unchecked until its decoder lands (#2603 D6). Every
+`JITModule::define_function_bytes` call goes through `validate::define_checked`,
 which accepts only a `CheckedCode` constructed by `validate::check_compiled` or
 `validate::check_bytes` — covering fresh compiles, lazy compiles and lazy entry copies, trampolines,
 and `CodeDir` replays (D71). On a fresh compile, a rejection returns `JitError::Rejected(String)`.
@@ -405,10 +405,11 @@ found (#2603):
   caller's frame; a `jmp_buf` must be the one the setjmp table's lookup returned in `rax`
   (`Fact::JmpBuf`); the fuel refill's argument must be the fuel cell, and the trap capture's this
   frame's pointer. Every other argument is a guest value the host checks itself (a window offset it
-  confines through `Window::span`, a handle it resolves). No host function tags an argument past the
-  fourth, so every tagged argument is a register on SysV and on Win64, which passes only four in
-  registers: a stack argument carries no fact to check. (The validator itself models only SysV's
-  registers so far, #2820.) A wrong register
+  confines through `Window::span`, a handle it resolves). Each contract carries its calling
+  convention (`CallAbi::SysV`: `rdi, rsi, rdx, rcx, r8, r9`; `CallAbi::Win64`: `rcx, rdx, r8, r9`
+  plus outgoing stack slots `[rsp + 32 + (i - 4) * 8]` above the mandatory 32-byte home/shadow
+  space, which is checked in-frame and clobbered across the call, `#2820`). A wrong register or
+  stack slot
   would otherwise move the window the host trusts or hand it a forged pointer. The caller's spill
   slots survive the call: a host callee writes the caller's stack only through a *write*-buffer
   pointer its contract names, so exactly that buffer's slots are dropped; a *read* buffer it only
