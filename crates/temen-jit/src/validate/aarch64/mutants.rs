@@ -1138,10 +1138,19 @@ fn callee_saved_restore(f: &Func) -> Vec<Mutant> {
 /// end of the function's code buffer (I2).
 fn jump_table_entry(f: &Func) -> Vec<Mutant> {
     let mut out = Vec::new();
-    for &(br_pos, _) in &f.cfg.jt_targets {
-        // Cranelift's `JTSequence` places the `i32` offset table immediately after `br xn`
-        // (`br_pos + 4`). Corrupt the first entry to point far outside `bytes.len()`.
-        let entry_at = br_pos + 4;
+    for (b, k, _, d) in f.insns() {
+        let Kind::IndirectJmp { rn } = d.kind else {
+            continue;
+        };
+        let st = f.before(b, k);
+        let Fact::TableTarget { at, n } = reg_fact(&st, rn, false) else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        // Corrupt the first `i32` jump-table offset entry to point far outside `bytes.len()`.
+        let entry_at = at as usize;
         if entry_at + 4 > f.bytes.len() || f.ctx().patched(entry_at, 4) {
             continue;
         }

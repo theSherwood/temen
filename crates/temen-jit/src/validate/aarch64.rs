@@ -1808,8 +1808,6 @@ struct Cfg {
     leaders: Vec<usize>,
     blocks: Vec<Vec<(usize, Decoded)>>,
     succs: Vec<Vec<usize>>,
-    /// Jump-table targets discovered for each `br rn` at byte offset `pos`.
-    jt_targets: Vec<(usize, Vec<usize>)>,
 }
 
 impl Cfg {
@@ -1831,7 +1829,6 @@ fn build_cfg(ctx: Ctx, findings: &mut Vec<Finding>) -> Cfg {
             leaders: Vec::new(),
             blocks: Vec::new(),
             succs: Vec::new(),
-            jt_targets: Vec::new(),
         };
     }
 
@@ -2290,7 +2287,6 @@ fn build_cfg(ctx: Ctx, findings: &mut Vec<Finding>) -> Cfg {
         leaders,
         blocks,
         succs,
-        jt_targets,
     }
 }
 
