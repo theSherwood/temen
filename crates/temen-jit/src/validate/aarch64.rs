@@ -3269,15 +3269,17 @@ fn transfer_block(
                         });
                     let f = match op {
                         LogicOp::Orr if rn == 31 => Fact::Const(imm as i64),
-                        LogicOp::And => {
-                            if let Fact::Const(c) = src_f {
+                        LogicOp::And => match src_f {
+                            Fact::FnTableMask => Fact::FnTableIdx,
+                            Fact::Const(c) => {
                                 let v = (c as u64) & imm;
                                 Fact::Const((if is64 { v } else { v & 0xffff_ffff }) as i64)
-                            } else {
+                            }
+                            _ => {
                                 let eff_mask = if is64 { imm } else { imm & 0xffff_ffff };
                                 eff_mask.checked_add(1).map_or(Fact::Unknown, Fact::Bounded)
                             }
-                        }
+                        },
                         LogicOp::Orr => match src_f {
                             Fact::Const(c) => {
                                 let v = (c as u64) | imm;
@@ -3323,7 +3325,9 @@ fn transfer_block(
                 if dst < 31 {
                     let lf = reg_fact(&state, rn, false);
                     let rf = reg_fact(&state, rm, false);
-                    let f = if op == LogicOp::And && !invert_m && shift == Shift::Lsl && amount == 0
+                    let f = if op == LogicOp::And && !invert_m && lf == Fact::FnTableMask {
+                        Fact::FnTableIdx
+                    } else if op == LogicOp::And && !invert_m && shift == Shift::Lsl && amount == 0
                     {
                         match (lf, rf) {
                             (Fact::FnTableMask, _) | (_, Fact::FnTableMask) => Fact::FnTableIdx,
@@ -3376,6 +3380,7 @@ fn transfer_block(
                     // `lsr rd, rn, #immr`
                     let sh = u32::from(immr);
                     match sf {
+                        Fact::FnTableMask if sh == 0 => Fact::FnTableIdx,
                         Fact::Const(c) => {
                             let v = if is64 {
                                 (c as u64) >> sh
@@ -3429,18 +3434,29 @@ fn transfer_block(
                     }
                 } else if imms >= immr {
                     // `ubfx rd, rn, #immr, #(imms - immr + 1)` (includes `uxtb`, `uxth`)
-                    let bits = u32::from(imms - immr) + 1;
-                    let nat = if bits < 64 { Some(1u64 << bits) } else { None };
-                    let narrow = if immr == 0 {
-                        max_value(sf).and_then(|m| m.checked_add(1))
+                    if immr == 0 && sf == Fact::FnTableMask {
+                        Fact::FnTableIdx
                     } else {
-                        None
-                    };
-                    match (nat, narrow) {
-                        (Some(a), Some(b)) => Fact::Bounded(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Fact::Bounded(a),
-                        (None, None) => Fact::Unknown,
+                        let bits = u32::from(imms - immr) + 1;
+                        let nat = if bits < 64 { Some(1u64 << bits) } else { None };
+                        let narrow = if immr == 0 {
+                            max_value(sf).and_then(|m| m.checked_add(1))
+                        } else {
+                            None
+                        };
+                        match (nat, narrow) {
+                            (Some(a), Some(b)) => Fact::Bounded(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Fact::Bounded(a),
+                            (None, None) => Fact::Unknown,
+                        }
                     }
+                } else if is64
+                    && immr == 61
+                    && imms < 61
+                    && matches!(sf, Fact::FnTableMask | Fact::FnTableIdx)
+                {
+                    // Fused `ubfiz xd, fn_table_mask, #3, #(imms + 1)` == `(fn_table_mask & mask) << 3`.
+                    Fact::FnTableOff
                 } else if !is64 {
                     Fact::Bounded(1u64 << 32)
                 } else {
@@ -3892,6 +3908,7 @@ fn apply_add_const(f: Fact, disp: i64) -> Fact {
 /// Narrow a 64-bit fact through a 32-bit move (`mov wd, wm` zero-extends to `< 2^32`).
 fn narrow32_fact(f: Fact) -> Fact {
     match f {
+        Fact::FnTableMask => Fact::FnTableIdx,
         Fact::Const(c) => Fact::Const(i64::from(c as u32)),
         Fact::Bounded(ub) => Fact::Bounded(ub.min(1u64 << 32)),
         Fact::Low32(ub) => Fact::Bounded(u64::from(ub)),
@@ -4630,11 +4647,12 @@ fn eval_load(
             } => {
                 if reg_fact(state, base, true) == Fact::FnTableBase {
                     let idx_f = reg_fact(state, index, false);
-                    let valid_dyn =
-                        (idx_f == Fact::FnTableIdx && shift == 3 && matches!(extend, Extend::Uxtx))
-                            || (idx_f == Fact::FnTableOff
-                                && shift == 0
-                                && matches!(extend, Extend::Uxtx));
+                    let valid_dyn = (idx_f == Fact::FnTableIdx
+                        && shift == 3
+                        && matches!(extend, Extend::Uxtx | Extend::Uxtw))
+                        || (idx_f == Fact::FnTableOff
+                            && shift == 0
+                            && matches!(extend, Extend::Uxtx));
                     if valid_dyn {
                         return (Fact::Record(None), None, None);
                     }
@@ -4994,9 +5012,12 @@ fn check_mem_access(
                 Fact::FnTableBase => {
                     let valid_dyn = !writes
                         && width == 8
-                        && matches!(extend, Extend::Uxtx)
-                        && ((idx_raw == Fact::FnTableIdx && shift == 3)
-                            || (idx_raw == Fact::FnTableOff && shift == 0));
+                        && ((idx_raw == Fact::FnTableIdx
+                            && shift == 3
+                            && matches!(extend, Extend::Uxtx | Extend::Uxtw))
+                            || (idx_raw == Fact::FnTableOff
+                                && shift == 0
+                                && matches!(extend, Extend::Uxtx)));
                     let valid_static = !writes
                         && width == 8
                         && shift == 3

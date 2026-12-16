@@ -15106,6 +15106,34 @@ block 0 () {
             );
         }
 
+        // 1b. Single-function module with constant `call.dyn` indices (1 and 255), exercising
+        //     Cranelift's immediate `and` / `uxtb` / `ubfiz << 3` folding on `fn_table_mask`
+        //     (as in `jit_cap::invoked_unit_calls_installed_unit_agrees`).
+        let const_dyn = temen_text::parse_module(
+            "memory 16\n\
+             func (i32, i32) -> (i32) {\n\
+             block 0 (v0: i32, v1: i32) {\n\
+               v2 = i32.const 1\n\
+               v3 = call.dyn (i32, i32) -> (i32) v2 (v0, v1)\n\
+               v4 = i32.const 255\n\
+               v5 = call.dyn (i32, i32) -> (i32) v4 (v3, v1)\n\
+               return v5\n\
+             }\n\
+             }\n",
+        )
+        .expect("parse const_dyn");
+        temen_verify::verify_module(&const_dyn).expect("verify const_dyn");
+        for isa in &isas {
+            total_funcs += validate_module_aarch64(
+                "const_dyn/dynamic",
+                &const_dyn,
+                &**isa,
+                BoundMode::DynamicVmCtx,
+                false,
+                false,
+            );
+        }
+
         // 2. Real compiled `.temen` binaries from `browser/tests/fixtures/`.
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
