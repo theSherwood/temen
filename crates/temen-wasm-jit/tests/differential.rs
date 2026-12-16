@@ -4,6 +4,7 @@
 //! confines guest addresses), so this differential is the correctness contract, exactly like the
 //! `temen-bytecode-wasm` bench row's cross-check.
 
+use crate::support;
 use temen_interp::{Trap, Value};
 use temen_wasm_jit::{compile_module, with_dispatcher_only, TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -106,6 +107,8 @@ fn wasm_run(m: &temen_ir::Module, wasm: &[u8], args: &[Value], fuel: u64) -> Out
     if let Some(g) = instance.get_global(&store, "fuel") {
         g.set(&mut store, Val::I64(fuel as i64)).unwrap();
     }
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f = instance.get_func(&store, "f0").expect("f0 exported");
 
     let mut params = vec![Val::I32(WIN_BASE as i32), Val::I32(ENV_PTR as i32)];
@@ -733,19 +736,31 @@ fn short_bulk_ops_match_the_oracle() {
     }
 }
 
-/// #2099 — a short bulk op moves its bytes as loads and stores: V8 lowers `memory.copy` and
-/// `memory.fill` to a C call. Up to 32 bytes the emit holds neither; at 33 it holds both again.
+/// #3446 — under SoftMMU, bulk ops route through the shared `$softmmu_memcopy`/`$softmmu_memfill`
+/// helpers (which handle non-contiguous physical frames and `repeat=2` mirrored circular queues),
+/// so callers emit zero inline `MemoryCopy`/`MemoryFill` instructions regardless of length.
 #[test]
-fn short_bulk_ops_are_loads_and_stores() {
-    let bulk_ops = |n: u64| {
+fn short_bulk_ops_route_through_softmmu_helpers() {
+    let f0_bulk_ops = |n: u64| {
         let wasm = compile_module(&parse("short_bulk", &short_bulk_src(n))).expect("emit");
-        let mut ops = op_names(&wasm);
-        ops.retain(|name| name.starts_with("Memory"));
+        let mut ops = Vec::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload.expect("parses") {
+                let mut r = body.get_operators_reader().expect("operators");
+                while !r.eof() {
+                    let op = format!("{:?}", r.read().expect("operator"));
+                    let name = op.split([' ', '{']).next().unwrap_or_default().to_string();
+                    if name.starts_with("Memory") {
+                        ops.push(name);
+                    }
+                }
+                break; // inspect f0 only (helpers follow after emitted funcs)
+            }
+        }
         ops
     };
-    assert!(bulk_ops(32).is_empty(), "32 bytes: loads and stores");
-    let bulk = ["MemoryCopy", "MemoryCopy", "MemoryCopy", "MemoryFill"];
-    assert_eq!(bulk_ops(33), bulk, "33 bytes: the bulk ops");
+    assert!(f0_bulk_ops(32).is_empty(), "32 bytes: calls SoftMMU helper");
+    assert!(f0_bulk_ops(33).is_empty(), "33 bytes: calls SoftMMU helper");
 }
 
 /// The name of every operator in `wasm`'s code section, in order (`I64Load`, `MemoryCopy`, …).
@@ -1985,46 +2000,45 @@ fn elide_mixed_bounded_and_unbounded() {
 // whether the address is provably bounded — `v0 & K` (bounded → elides) vs `v0 | K` (unbounded, since
 // `ub_of` maps `Or` over an unknown to Top → no elide). The only codegen difference is the elided
 // bounds-check, so the bounded kernel's emitted wasm must be strictly smaller.
-const ELIDES_BOUNDED: &str = r#"
-memory 16
-func (i64) -> (i64) {
-block 0 (v0: i64) {
-  vk = i64.const 4095
-  va = i64.and v0 vk
-  i64.store8 va v0
-  vr = i64.load8_u va
-  return vr
-  }
-}
-"#;
-const NO_ELIDE_UNBOUNDED: &str = r#"
-memory 16
-func (i64) -> (i64) {
-block 0 (v0: i64) {
-  vk = i64.const 4095
-  va = i64.or v0 vk
-  i64.store8 va v0
-  vr = i64.load8_u va
-  return vr
-  }
-}
-"#;
-
 #[test]
 fn elision_actually_removes_bytes() {
-    let bounded = temen_text::parse_module(ELIDES_BOUNDED).unwrap();
-    temen_verify::verify_module(&bounded).unwrap();
-    let unbounded = temen_text::parse_module(NO_ELIDE_UNBOUNDED).unwrap();
-    temen_verify::verify_module(&unbounded).unwrap();
-    let bounded_wasm = compile_module(&bounded).unwrap();
-    let unbounded_wasm = compile_module(&unbounded).unwrap();
-    // Both have two accesses; the bounded one elides both bounds-checks, so it is smaller. If this
-    // ever regresses to equal, elision silently stopped firing.
+    // Under SoftMMU (#3446), bounds and PTE checks are dynamic, while provably-aligned multi-byte
+    // accesses (`& -8`) elide the cold page-crossing split branch and helper call.
+    let aligned_src = r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vk = i64.const -8
+  va = i64.and v0 vk
+  i64.store va v0
+  vr = i64.load va
+  return vr
+  }
+}
+"#;
+    let unaligned_src = r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vk = i64.const 1
+  va = i64.or v0 vk
+  i64.store va v0
+  vr = i64.load va
+  return vr
+  }
+}
+"#;
+    let aligned = temen_text::parse_module(aligned_src).unwrap();
+    temen_verify::verify_module(&aligned).unwrap();
+    let unaligned = temen_text::parse_module(unaligned_src).unwrap();
+    temen_verify::verify_module(&unaligned).unwrap();
+    let aligned_wasm = compile_module(&aligned).unwrap();
+    let unaligned_wasm = compile_module(&unaligned).unwrap();
     assert!(
-        bounded_wasm.len() < unbounded_wasm.len(),
-        "elision emitted no fewer bytes ({} vs {}) — the elide path did not fire",
-        bounded_wasm.len(),
-        unbounded_wasm.len()
+        aligned_wasm.len() < unaligned_wasm.len(),
+        "SoftMMU alignment split-check elision emitted no fewer bytes ({} vs {})",
+        aligned_wasm.len(),
+        unaligned_wasm.len()
     );
 }
 

@@ -14854,6 +14854,16 @@ impl CoopPump {
         img.bytecode_mem.as_ref().map(|m| m.map_info())
     }
 
+    /// Build the active domain's 1-level SoftMMU `u32` PTE table `(ptes, va_limit_bytes)`
+    /// (`#3446`), using real `FramePool` / `SharedRegion` physical addresses on `wasm32` or
+    /// `fallback_base` for foreign / flat identity windows.
+    pub fn mem_build_pte_table(&self, fallback_base: u32) -> Option<(Vec<u32>, u64)> {
+        let img = self.active_world().image();
+        img.bytecode_mem
+            .as_ref()
+            .map(|m| m.build_pte_table(fallback_base))
+    }
+
     /// Contiguous flat Rw prefix of the active domain's window (`None` if RO/unmapped/aliased).
     pub fn window_scalar_extent(&self) -> Option<u64> {
         let img = self.active_world().image();

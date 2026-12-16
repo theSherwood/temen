@@ -15,6 +15,7 @@
 //! The differential contract is INVARIANTS.md #9: a tiered-up frame must be observably identical to
 //! the interpreter-only frame (same result, same trap). A divergence here is the JACL fault.
 
+use crate::support;
 use std::sync::Arc;
 use temen_interp::Value;
 use temen_kernel::{ContextExit, Trap};
@@ -122,6 +123,7 @@ fn run_emitted_over_live_window(
         .expect("emitted module exports the live-mapped global")
         .set(&mut store, Val::I64(mapped as i64))
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f = instance
         .get_func(&store, &format!("f{func}"))
         .unwrap_or_else(|| panic!("f{func} not exported"));

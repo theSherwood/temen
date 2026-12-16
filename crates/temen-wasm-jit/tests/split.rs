@@ -11,6 +11,7 @@
 //! *different* cut points (and single-module, and interpreter) must all agree — parity across the cut is
 //! the property the emit-split feasibility rests on.
 
+use crate::support;
 use temen_interp::{run, Value};
 use temen_wasm_jit::{compile_module_b2, compile_module_split};
 use wasmi::core::ValType;
@@ -114,6 +115,8 @@ fn run_partitions(m: &temen_ir::Module, masks: &[Vec<bool>], arg: i64) -> i64 {
             .unwrap()
             .start(&mut store)
             .unwrap();
+        let mapped = m.memory.map_or(0, |mc| mc.size());
+        support::seed_identity_pte(&mut store, &memory, &inst, WIN_BASE as u32, mapped);
         // Populate the shared table: every func this partition emits is exported `f{i}` → slot `i`.
         for (i, &owns) in mask.iter().enumerate() {
             if owns {

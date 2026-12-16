@@ -307,6 +307,7 @@ pub const FOREIGN_ATOMIC_CMPXCHG: u32 = 8;
 /// function straight from the region.
 pub struct Foreign {
     id: u32,
+    base: u32,
     len: AtomicU64,
     ops: ForeignOps,
 }
@@ -376,7 +377,7 @@ impl Region {
                 }
             }
         }
-        Region::sparse(size)
+        Region::sparse_paged(size, page)
             .unwrap_or_else(|| Region::wrap(RegionKind::Paged(Paged::new(size, page))))
     }
 
@@ -385,6 +386,62 @@ impl Region {
     /// top-level table spans ([`Sparse::MAX_SIZE`]).
     pub fn sparse(size: u64) -> Option<Region> {
         Sparse::new(size).map(|s| Region::wrap(RegionKind::Sparse(s)))
+    }
+
+    /// `#3446`: a `FramePool`-backed lazy two-level [`Sparse`] region whose physical frames match
+    /// `page` (clamped to `4 KiB..=64 KiB`, carved from 64 KiB-aligned slabs with free-list
+    /// recycling on [`Region::free_page`]). Every mapped page receives a fixed, never-moving
+    /// `page`-aligned linear pointer suitable for SoftMMU `u32` PTEs on `wasm32`.
+    pub fn sparse_paged(size: u64, page: u64) -> Option<Region> {
+        Sparse::new_with_frame_size(size, page).map(|s| Region::wrap(RegionKind::Sparse(s)))
+    }
+
+    /// Whether this region is backed by a physical `FramePool` (`Region::Sparse`), supporting
+    /// O(1) physical frame recycling on `vm_unmap` and exact live-frame byte accounting.
+    #[inline]
+    pub fn is_frame_pooled(&self) -> bool {
+        matches!(self.kind, RegionKind::Sparse(_))
+    }
+
+    /// Commit (if sparse) and return the fixed `page`-aligned linear pointer for byte offset
+    /// `off`, suitable for SoftMMU `u32` PTE translation on `wasm32`. Returns `None` for
+    /// non-addressable (`Paged`, `Foreign`) or out-of-range offsets.
+    #[inline]
+    pub fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
+        match &self.kind {
+            RegionKind::Sparse(s) => s.ensure_page_ptr(off),
+            _ => self.raw_base_at(off),
+        }
+    }
+
+    /// Recycle the physical frame backing `off` (called strictly AFTER clearing any SoftMMU PTE
+    /// for `off` to `PROT_NONE`). Zeroes the frame and returns it to this domain's `FramePool`
+    /// free list for `Region::Sparse`; no-op on other variants.
+    #[inline]
+    pub fn free_page(&self, off: u64) {
+        if let RegionKind::Sparse(s) = &self.kind {
+            s.free_page(off);
+        }
+    }
+
+    /// Exact committed physical frame bytes for a `FramePool`-backed `Region::Sparse`, or `None`
+    /// for other variants.
+    #[inline]
+    pub fn live_frame_bytes(&self) -> Option<u64> {
+        match &self.kind {
+            RegionKind::Sparse(s) => Some(s.live_bytes()),
+            _ => None,
+        }
+    }
+
+    /// Total 64 KiB slab bytes allocated by a `FramePool`-backed `Region::Sparse` (diagnostics /
+    /// frame-recycling tests).
+    #[inline]
+    pub fn pool_slab_bytes(&self) -> Option<u64> {
+        match &self.kind {
+            RegionKind::Sparse(s) => Some(s.slab_bytes()),
+            _ => None,
+        }
     }
 
     /// Build a region over **caller-owned** memory `[base, base+size)` — real hardware atomics like
@@ -433,8 +490,15 @@ impl Region {
     /// A proxied region over foreign backing `id` with `len` addressable bytes, reached through `ops`
     /// (#1284). `len` may later grow ([`Region::set_foreign_len`]); it never shrinks.
     pub fn foreign(id: u32, len: u64, ops: ForeignOps) -> Region {
+        Self::foreign_with_base(id, len, 0, ops)
+    }
+
+    /// A proxied region over foreign backing `id` whose guest VA `0` starts at byte offset `base`
+    /// inside the foreign `WebAssembly.Memory` (`WindowHeader::base`, `#3446`).
+    pub fn foreign_with_base(id: u32, len: u64, base: u32, ops: ForeignOps) -> Region {
         Region::wrap(RegionKind::Foreign(Foreign {
             id,
+            base,
             len: AtomicU64::new(len),
             ops,
         }))
@@ -458,6 +522,15 @@ impl Region {
     pub fn foreign_id(&self) -> Option<u32> {
         match &self.kind {
             RegionKind::Foreign(f) => Some(f.id),
+            _ => None,
+        }
+    }
+
+    /// The byte offset of guest VA `0` inside a `Foreign` window's `WebAssembly.Memory`
+    /// (`WindowHeader::base`), or `None` for non-foreign regions (`#3446`).
+    pub fn foreign_base(&self) -> Option<u32> {
+        match &self.kind {
+            RegionKind::Foreign(f) => Some(f.base),
             _ => None,
         }
     }
@@ -1565,6 +1638,7 @@ mod owned {
     pub struct Owned {
         pub(super) raw: Shared,
         alloc_len: usize,
+        align: usize,
     }
 
     impl Owned {
@@ -1574,10 +1648,14 @@ mod owned {
                 .ok()
                 .filter(|&s| s > 0)?
                 .checked_next_multiple_of(page)?;
-            // 8-aligned for the widest (`U64`) atomic; `alloc_len > 0` so the layout is non-zero.
-            // Freed with the same layout in `Drop`. A failed allocation is `None` — the caller
-            // falls back to a lazy/paged backing instead of aborting.
-            let layout = std::alloc::Layout::from_size_align(alloc_len, 8).ok()?;
+            // Page-aligned (at least 8-aligned for `U64` atomics) so every page inside an `Owned`
+            // buffer has a `page`-aligned linear address suitable for SoftMMU `u32` PTEs.
+            let align = if page.is_power_of_two() {
+                page.max(8)
+            } else {
+                8
+            };
+            let layout = std::alloc::Layout::from_size_align(alloc_len, align).ok()?;
             // SAFETY: non-zero layout.
             let base = unsafe { std::alloc::alloc_zeroed(layout) };
             if base.is_null() {
@@ -1586,6 +1664,7 @@ mod owned {
             Some(Owned {
                 raw: Shared::new(base, size),
                 alloc_len,
+                align,
             })
         }
     }
@@ -1595,11 +1674,11 @@ mod owned {
     // via ownership).
     impl Drop for Owned {
         fn drop(&mut self) {
-            // SAFETY: the exact layout `new` allocated (8-aligned, `alloc_len` bytes).
+            // SAFETY: the exact layout `new` allocated (`self.align`-aligned, `alloc_len` bytes).
             unsafe {
                 std::alloc::dealloc(
                     self.raw.base_ptr(),
-                    std::alloc::Layout::from_size_align_unchecked(self.alloc_len, 8),
+                    std::alloc::Layout::from_size_align_unchecked(self.alloc_len, self.align),
                 );
             }
         }
@@ -1776,105 +1855,247 @@ mod sparse {
     use super::{RmwOp, Shared};
     use core::ptr;
     use core::sync::atomic::{
-        AtomicPtr,
-        Ordering::{AcqRel, Acquire},
+        AtomicPtr, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed},
     };
     use std::alloc::Layout;
+    use std::sync::Mutex;
 
-    /// Segment size: 64 KiB. A multiple of 8, so a naturally-aligned atomic never spans two.
+    /// Default segment size: 64 KiB (matches wasm's `memory.grow` page size and `Sparse::SEG`).
     const SEG_LOG2: u32 = 16;
-    /// Segments per second-level table: 4096, so one table spans 256 MiB and weighs 32 KiB.
+    /// Backing slab size: always 64 KiB, 64 KiB-aligned, carved into `1 << (16 - seg_log2)` frames.
+    const SLAB_LOG2: u32 = 16;
+    const SLAB_BYTES: usize = 1 << SLAB_LOG2;
+    /// Frames per second-level table: 4096.
     const L2_LOG2: u32 = 12;
     const L2_LEN: usize = 1 << L2_LOG2;
-    /// The most top-level entries a region may have: 2^14, so the top level weighs at most 128 KiB.
+    /// Maximum top-level entries: 2^14 (`256 GiB` at 4 KiB frames, `1 TiB` at 16 KiB, `4 TiB` at 64 KiB).
     const L1_MAX_LOG2: u32 = 14;
 
     type Table = [AtomicPtr<u8>; L2_LEN];
 
+    /// Domain-local physical frame pool: allocates 64 KiB-aligned slabs and recycles freed frames
+    /// strictly within this domain's lifetime (slabs are deallocated only in [`Sparse::drop`], so
+    /// even a racing intra-domain reader can never observe a host UAF).
+    struct FramePool {
+        slabs: Vec<*mut u8>,
+        free_list: Vec<*mut u8>,
+    }
+
+    // SAFETY: `FramePool` owns every slab pointer in `slabs` exclusively and is accessed only under
+    // `Sparse::pool`'s `Mutex` or `&mut self` in `Drop`.
+    unsafe impl Send for FramePool {}
+
     pub struct Sparse {
         pub(super) size: u64,
+        seg_log2: u32,
         l1: Box<[AtomicPtr<Table>]>,
+        pool: Mutex<FramePool>,
+        live_frames: AtomicUsize,
     }
 
     impl Sparse {
-        /// The segment size, in bytes.
+        /// The default segment size, in bytes (64 KiB).
         pub const SEG: u64 = 1 << SEG_LOG2;
-        /// The largest `size` the top-level table can span (4 TiB). `Region::new`'s 2^37 on-ramp
-        /// reservation takes 512 top-level entries, 4 KiB.
+        /// The largest `size` the default 64 KiB-frame table can span (4 TiB).
         pub const MAX_SIZE: u64 = 1 << (L1_MAX_LOG2 + L2_LOG2 + SEG_LOG2);
 
+        #[inline]
+        fn seg_bytes(&self) -> u64 {
+            1u64 << self.seg_log2
+        }
+
+        #[inline]
+        fn seg_mask(&self) -> u64 {
+            self.seg_bytes() - 1
+        }
+
+        fn slab_layout() -> Layout {
+            Layout::from_size_align(SLAB_BYTES, SLAB_BYTES).expect("64 KiB aligned slab layout")
+        }
+
         pub(super) fn new(size: u64) -> Option<Sparse> {
-            if size > Self::MAX_SIZE {
+            Self::new_with_frame_log2(size, SEG_LOG2)
+        }
+
+        pub(super) fn new_with_frame_size(size: u64, page: u64) -> Option<Sparse> {
+            let log2 = if page.is_power_of_two() {
+                page.trailing_zeros().clamp(12, SLAB_LOG2)
+            } else {
+                SEG_LOG2
+            };
+            Self::new_with_frame_log2(size, log2)
+        }
+
+        fn new_with_frame_log2(size: u64, seg_log2: u32) -> Option<Sparse> {
+            let max_size = 1u64 << (L1_MAX_LOG2 + L2_LOG2 + seg_log2);
+            if size > max_size {
                 return None;
             }
-            let entries = size.div_ceil(1 << (L2_LOG2 + SEG_LOG2)) as usize;
+            let entries = size.div_ceil(1u64 << (L2_LOG2 + seg_log2)) as usize;
             let l1 = (0..entries)
                 .map(|_| AtomicPtr::new(ptr::null_mut()))
                 .collect();
-            Some(Sparse { size, l1 })
+            Some(Sparse {
+                size,
+                seg_log2,
+                l1,
+                pool: Mutex::new(FramePool {
+                    slabs: Vec::new(),
+                    free_list: Vec::new(),
+                }),
+                live_frames: AtomicUsize::new(0),
+            })
         }
 
-        fn seg_layout() -> Layout {
-            // 8-aligned for the widest (`U64`) atomic.
-            Layout::from_size_align(Self::SEG as usize, 8).expect("a 64 KiB layout is valid")
+        fn alloc_frame(&self) -> *mut u8 {
+            let frame_bytes = self.seg_bytes() as usize;
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = pool.free_list.pop() {
+                self.live_frames.fetch_add(1, Relaxed);
+                return p;
+            }
+            let layout = Self::slab_layout();
+            // SAFETY: non-zero 64 KiB-aligned layout; ownership recorded in `pool.slabs`.
+            let slab = unsafe { std::alloc::alloc_zeroed(layout) };
+            if slab.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            pool.slabs.push(slab);
+            let count = SLAB_BYTES / frame_bytes;
+            // Push tail frames in reverse so subsequent pops hand out ascending addresses.
+            for i in (1..count).rev() {
+                // SAFETY: `i * frame_bytes < SLAB_BYTES` within the newly allocated slab.
+                pool.free_list.push(unsafe { slab.add(i * frame_bytes) });
+            }
+            self.live_frames.fetch_add(1, Relaxed);
+            slab
         }
 
-        /// The segment holding `off`, if it has been written.
+        fn recycle_frame(&self, p: *mut u8, already_zeroed: bool) {
+            let frame_bytes = self.seg_bytes() as usize;
+            if !already_zeroed {
+                // SAFETY: `p` is a `frame_bytes`-byte frame owned by `self.pool.slabs` and no
+                // longer referenced from any table slot or live PTE.
+                unsafe { ptr::write_bytes(p, 0, frame_bytes) };
+            }
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.free_list.push(p);
+            self.live_frames.fetch_sub(1, Relaxed);
+        }
+
+        /// The frame holding `off`, if it has been committed.
         #[inline]
         pub(super) fn seg(&self, off: u64) -> Option<Shared> {
-            let s = off >> SEG_LOG2;
+            let s = off >> self.seg_log2;
             let t = self.l1[(s >> L2_LOG2) as usize].load(Acquire);
             if t.is_null() {
                 return None;
             }
-            // SAFETY: a non-null top-level entry is a live `Table` this region installed; tables are
-            // freed only in `Drop`, which `&self` excludes.
+            // SAFETY: a non-null top-level entry is a live `Table` this region installed; tables
+            // and slabs are freed only in `Drop`, which `&self` excludes.
             let p = unsafe { (*t)[s as usize & (L2_LEN - 1)].load(Acquire) };
-            (!p.is_null()).then(|| Shared::new(p, Self::SEG))
+            (!p.is_null()).then(|| Shared::new(p, self.seg_bytes()))
         }
 
-        /// The segment holding `off`, installing it (and its table) zeroed if absent.
+        /// The frame holding `off`, committing a zeroed frame from the `FramePool` if absent.
         fn seg_mut(&self, off: u64) -> Shared {
-            let s = off >> SEG_LOG2;
+            let s = off >> self.seg_log2;
             let t = install(&self.l1[(s >> L2_LOG2) as usize], new_table, free_table);
             // SAFETY: `install` returned a live `Table` (as in `seg`).
             let slot = unsafe { &(*t)[s as usize & (L2_LEN - 1)] };
-            Shared::new(install(slot, new_seg, free_seg), Self::SEG)
+            let cur = slot.load(Acquire);
+            if !cur.is_null() {
+                return Shared::new(cur, self.seg_bytes());
+            }
+            let fresh = self.alloc_frame();
+            let ptr = match slot.compare_exchange(ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => fresh,
+                Err(winner) => {
+                    // Lost the commit race: `fresh` is untouched zeroed memory, recycle directly.
+                    self.recycle_frame(fresh, true);
+                    winner
+                }
+            };
+            Shared::new(ptr, self.seg_bytes())
         }
 
-        /// Visit `[off, off+len)` (clamped to `size`) segment by segment, as `(segment start,
-        /// offset in segment, bytes, bytes already visited)`.
+        /// Commit (if absent) and return the fixed, `page`-aligned linear pointer for `off`.
+        pub(super) fn ensure_page_ptr(&self, off: u64) -> Option<*mut u8> {
+            if off >= self.size {
+                return None;
+            }
+            let s = self.seg_mut(off);
+            let in_seg = (off & self.seg_mask()) as usize;
+            // SAFETY: `in_seg < self.seg_bytes()`, staying within the committed frame.
+            Some(unsafe { s.base_ptr().add(in_seg) })
+        }
+
+        /// Unmap and recycle the physical frame at `off` into this domain's `FramePool` free list.
+        /// Caller must clear any SoftMMU PTE for `off` before calling.
+        pub(super) fn free_page(&self, off: u64) {
+            if off >= self.size || (off & self.seg_mask()) != 0 {
+                return;
+            }
+            let s = off >> self.seg_log2;
+            let t = self.l1[(s >> L2_LOG2) as usize].load(Acquire);
+            if t.is_null() {
+                return;
+            }
+            // SAFETY: `t` is a live `Table` owned by `self` until `Drop`.
+            let slot = unsafe { &(*t)[s as usize & (L2_LEN - 1)] };
+            let old = slot.swap(ptr::null_mut(), AcqRel);
+            if !old.is_null() {
+                self.recycle_frame(old, false);
+            }
+        }
+
+        #[inline]
+        pub(super) fn live_bytes(&self) -> u64 {
+            (self.live_frames.load(Acquire) as u64) << self.seg_log2
+        }
+
+        #[inline]
+        pub(super) fn slab_bytes(&self) -> u64 {
+            let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            (pool.slabs.len() as u64) * (SLAB_BYTES as u64)
+        }
+
+        /// Visit `[off, off+len)` (clamped to `size`) frame by frame, as `(frame start, offset in
+        /// frame, bytes, bytes already visited)`.
         fn for_segments(&self, off: u64, len: u64, mut f: impl FnMut(u64, u64, usize, usize)) {
+            let seg = self.seg_bytes();
+            let mask = seg - 1;
             let len = len.min(self.size.saturating_sub(off));
             let mut done = 0u64;
             while done < len {
                 let o = off + done;
-                let idx = o & (Self::SEG - 1);
-                let take = (Self::SEG - idx).min(len - done);
+                let idx = o & mask;
+                let take = (seg - idx).min(len - done);
                 f(o - idx, idx, take as usize, done as usize);
                 done += take;
             }
         }
 
-        /// Whether `[off, off+width)` lies inside one segment, as nearly every access does.
+        /// Whether `[off, off+width)` lies inside one frame, as nearly every access does.
         #[inline]
-        fn in_one(off: u64, width: u32) -> bool {
-            (off & (Self::SEG - 1)) + width as u64 <= Self::SEG
+        fn in_one(&self, off: u64, width: u32) -> bool {
+            (off & self.seg_mask()) + width as u64 <= self.seg_bytes()
         }
 
         pub(super) fn byte(&self, off: u64) -> u8 {
-            self.seg(off).map_or(0, |s| s.byte(off & (Self::SEG - 1)))
+            self.seg(off).map_or(0, |s| s.byte(off & self.seg_mask()))
         }
 
         pub(super) fn set_byte(&self, off: u64, b: u8) {
-            self.seg_mut(off).set_byte(off & (Self::SEG - 1), b)
+            self.seg_mut(off).set_byte(off & self.seg_mask(), b)
         }
 
         pub(super) fn read_word(&self, off: u64, width: u32) -> u64 {
-            if Self::in_one(off, width) {
+            if self.in_one(off, width) {
                 return self
                     .seg(off)
-                    .map_or(0, |s| s.read_word(off & (Self::SEG - 1), width));
+                    .map_or(0, |s| s.read_word(off & self.seg_mask(), width));
             }
             let mut raw = [0u8; 8];
             self.read_into(off, &mut raw[..width as usize]);
@@ -1882,15 +2103,15 @@ mod sparse {
         }
 
         pub(super) fn write_word(&self, off: u64, width: u32, val: u64) {
-            if Self::in_one(off, width) {
+            if self.in_one(off, width) {
                 return self
                     .seg_mut(off)
-                    .write_word(off & (Self::SEG - 1), width, val);
+                    .write_word(off & self.seg_mask(), width, val);
             }
             self.write_from(off, &val.to_le_bytes()[..width as usize]);
         }
 
-        /// Zero `[off, off+len)`: only segments already written need it, so this allocates nothing.
+        /// Zero `[off, off+len)`: only frames already written need it, so this allocates nothing.
         pub(super) fn zero(&self, off: u64, len: u64) {
             self.for_segments(off, len, |base, idx, take, _| {
                 if let Some(s) = self.seg(base) {
@@ -1908,10 +2129,10 @@ mod sparse {
             });
         }
 
-        /// Overlap-safe copy in bounded chunks (at most one segment), walked forward when `dst` is
+        /// Overlap-safe copy in bounded chunks (at most one frame), walked forward when `dst` is
         /// below `src` and backward otherwise, so no chunk reads a byte an earlier chunk overwrote.
         pub(super) fn copy_within(&self, dst: u64, src: u64, len: u64) {
-            let step = Self::SEG.min(len);
+            let step = self.seg_bytes().min(len);
             let mut buf = vec![0u8; step as usize];
             // Copy `[pos, end)` of the range.
             let mut chunk = |pos: u64, end: u64| {
@@ -1936,7 +2157,7 @@ mod sparse {
             }
         }
 
-        /// Copy out `[off, off+out.len())`: an unwritten segment reads zero; bytes past `size` are
+        /// Copy out `[off, off+out.len())`: an unwritten frame reads zero; bytes past `size` are
         /// left as they are (the flat body's contract).
         pub(super) fn read_into(&self, off: u64, out: &mut [u8]) {
             self.for_segments(off, out.len() as u64, |base, idx, take, done| {
@@ -1954,20 +2175,20 @@ mod sparse {
             });
         }
 
-        // The atomics: the caller guarantees natural alignment, so the access lies in one segment.
+        // The atomics: the caller guarantees natural alignment, so the access lies in one frame.
         pub(super) fn atomic_load(&self, off: u64, width: u32) -> u64 {
             self.seg(off)
-                .map_or(0, |s| s.atomic_load(off & (Self::SEG - 1), width))
+                .map_or(0, |s| s.atomic_load(off & self.seg_mask(), width))
         }
 
         pub(super) fn atomic_store(&self, off: u64, width: u32, val: u64) {
             self.seg_mut(off)
-                .atomic_store(off & (Self::SEG - 1), width, val)
+                .atomic_store(off & self.seg_mask(), width, val)
         }
 
         pub(super) fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
             self.seg_mut(off)
-                .atomic_rmw(off & (Self::SEG - 1), width, op, val)
+                .atomic_rmw(off & self.seg_mask(), width, op, val)
         }
 
         pub(super) fn atomic_cmpxchg(
@@ -1978,10 +2199,10 @@ mod sparse {
             replacement: u64,
         ) -> u64 {
             self.seg_mut(off)
-                .atomic_cmpxchg(off & (Self::SEG - 1), width, expected, replacement)
+                .atomic_cmpxchg(off & self.seg_mask(), width, expected, replacement)
         }
 
-        /// Segments allocated so far — for tests of the laziness.
+        /// Frames installed so far — for tests of laziness & recycling.
         #[cfg(test)]
         pub(super) fn segments(&self) -> usize {
             let mut n = 0;
@@ -2016,24 +2237,6 @@ mod sparse {
         }
     }
 
-    fn new_seg() -> *mut u8 {
-        let layout = Sparse::seg_layout();
-        // SAFETY: a non-zero layout.
-        let p = unsafe { std::alloc::alloc_zeroed(layout) };
-        if p.is_null() {
-            // Out of memory committing a page: the same outcome as `Paged`'s page allocation.
-            std::alloc::handle_alloc_error(layout);
-        }
-        p
-    }
-
-    /// # Safety
-    /// `p` came from `new_seg` and is not reachable from any table.
-    unsafe fn free_seg(p: *mut u8) {
-        // SAFETY: the layout `new_seg` allocated with.
-        unsafe { std::alloc::dealloc(p, Sparse::seg_layout()) }
-    }
-
     fn new_table() -> *mut Table {
         let slots: Box<[AtomicPtr<u8>]> = (0..L2_LEN)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
@@ -2056,16 +2259,16 @@ mod sparse {
                 if t.is_null() {
                     continue;
                 }
-                // SAFETY: `&mut self`: no accessor is running, so every installed table and segment
-                // is reachable only from here, and each is freed exactly once.
-                let mut table = unsafe { Box::from_raw(t) };
-                for slot in table.iter_mut() {
-                    let p = *slot.get_mut();
-                    if !p.is_null() {
-                        // SAFETY: as above; `p` came from `new_seg`.
-                        unsafe { free_seg(p) };
-                    }
-                }
+                // SAFETY: `&mut self`: no accessor is running, so every installed L2 table is
+                // reachable only from here and freed exactly once.
+                drop(unsafe { Box::from_raw(t) });
+            }
+            let layout = Self::slab_layout();
+            let pool = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
+            for &slab in &pool.slabs {
+                // SAFETY: each `slab` was allocated with `Self::slab_layout()` in `alloc_frame`
+                // and every frame pointer lives inside one of these slabs.
+                unsafe { std::alloc::dealloc(slab, layout) };
             }
         }
     }
@@ -3210,5 +3413,45 @@ mod backing_bound_tests {
         assert!(g.grow_to(128 * page));
         g.set_byte(100 * page, 0xAB);
         assert_eq!(g.take_dirty_pages(128 * page), None);
+    }
+
+    #[test]
+    fn sparse_frame_pool_recycling_and_alignment() {
+        for page in [4096u64, 16384u64, 65536u64] {
+            let r = Region::sparse_paged(1u64 << 30, page).expect("1 GiB sparse_paged");
+            assert!(r.is_frame_pooled());
+            assert_eq!(r.live_frame_bytes(), Some(0));
+            assert_eq!(r.pool_slab_bytes(), Some(0));
+
+            // Commit one page at 512 MiB: allocates 1 slab (64 KiB) and 1 live frame (`page` bytes).
+            let hi = 512u64 << 20;
+            let p0 = r.ensure_page_ptr(hi).expect("commit hi");
+            assert_eq!((p0 as usize) & ((page as usize) - 1), 0, "page-aligned ptr");
+            assert_eq!(r.live_frame_bytes(), Some(page));
+            assert_eq!(r.pool_slab_bytes(), Some(65536));
+            r.write_word(hi + 8, 8, 0xDEAD_BEEF_CAFE_BABE);
+            assert_eq!(r.read_word(hi + 8, 8), 0xDEAD_BEEF_CAFE_BABE);
+
+            // Free and re-commit 200 distinct high VAs: slab count MUST NOT grow past 1 slab (64 KiB)
+            // and recycled frames MUST read zeroed!
+            r.free_page(hi);
+            assert_eq!(r.live_frame_bytes(), Some(0));
+            assert_eq!(r.read_word(hi + 8, 8), 0);
+            for i in 0..200u64 {
+                let va = (64u64 << 20) + i * page;
+                let p = r.ensure_page_ptr(va).expect("recycle frame");
+                assert_eq!((p as usize) & ((page as usize) - 1), 0);
+                assert_eq!(r.read_word(va + 8, 8), 0, "recycled frame must be zeroed");
+                r.write_word(va + 8, 8, 0x1111_2222_3333_4444 ^ i);
+                assert_eq!(r.live_frame_bytes(), Some(page));
+                r.free_page(va);
+                assert_eq!(r.live_frame_bytes(), Some(0));
+            }
+            assert_eq!(
+                r.pool_slab_bytes(),
+                Some(65536),
+                "200 map/unmap cycles recycled frames inside a single 64 KiB slab (page={page})"
+            );
+        }
     }
 }

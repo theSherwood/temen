@@ -26,7 +26,7 @@ use temen_runtime::{
     compile_bytecode,
     driver::{CoopPump, DomainSession, PumpStep},
     powerbox::{GrantKind, InitialGrant},
-    tierup::{build_pagestate_table, ProgramEmit, TierUpConfig},
+    tierup::{build_pte_table_from_info, ProgramEmit, TierUpConfig},
     RunConfig,
 };
 use temen_wasm_jit::{
@@ -295,8 +295,10 @@ fn run_emitted(
     let live = unsafe { std::slice::from_raw_parts(base, win_size) };
     memory.write(&mut store, WIN_BASE as usize, live).unwrap();
     memory.write(&mut store, table_base, table).unwrap();
+    let past_pte = (WIN_BASE | 3).to_le_bytes();
+    let past_bytes: Vec<u8> = (0..PAST_TABLE / 4).flat_map(|_| past_pte).collect();
     memory
-        .write(&mut store, table_base + table.len(), &[1u8; PAST_TABLE])
+        .write(&mut store, table_base + table.len(), &past_bytes)
         .unwrap();
 
     let mut linker: Linker<i32> = Linker::new(&engine);
@@ -471,14 +473,17 @@ fn pump(
                 // — the driver then narrows the global to its table coverage below.
                 assert_eq!(mapped, info.2, "paged runs surface reserved");
                 let backed = run.active_region().expect("a flat window").len();
-                let (table, cover) = match mode {
-                    Mode::PagedSynced => build_pagestate_table(&info, backed),
+                let (ptes, cover) = match mode {
+                    Mode::PagedSynced => build_pte_table_from_info(&info, backed, WIN_BASE),
                     // The broken driver: region defaults only, the guest's remaps ignored.
-                    Mode::PagedUnsynced => {
-                        build_pagestate_table(&(info.0, info.1, info.2, Vec::new()), backed)
-                    }
+                    Mode::PagedUnsynced => build_pte_table_from_info(
+                        &(info.0, info.1, info.2, Vec::new()),
+                        backed,
+                        WIN_BASE,
+                    ),
                     Mode::Interp => unreachable!("an interpreted run never tiers up"),
                 };
+                let table: Vec<u8> = ptes.iter().flat_map(|p| p.to_le_bytes()).collect();
                 match run_emitted(wasm, func, &argv, base, win_size, &table, cover) {
                     Outcome::Vals(v) => run.deliver_tierup(&v),
                     Outcome::Trap(TrapKind::OutOfFuel) => run.deliver_tierup_trap(Trap::OutOfFuel),
@@ -793,24 +798,24 @@ block 0 (v0: i64) {
             .windows(trap_call.len())
             .filter(|w| *w == trap_call)
             .count();
+        // 1 shared fault block in f0 + 1 in each of the 4 module-internal SoftMMU helpers.
         assert_eq!(
-            calls, 1,
-            "{mode}: the checks share one MemoryFault trap call"
+            calls, 5,
+            "{mode}: f0 shares one MemoryFault trap call (plus 4 shared SoftMMU helpers)"
         );
     }
 }
 
 #[test]
-fn unpaged_output_carries_no_pagestate() {
-    // Lands-dark pin: the default (unpaged) entry emits no page-check machinery — no `"pagestate"`
-    // export — and a page-op module still emits nothing there (the existing page_ops.rs contract),
-    // while the paged entry lights the same module up.
+fn unified_softmmu_always_exports_pagestate() {
+    // #3446: SoftMMU is the single unified lowering — every emitted module exports `"pagestate"`
+    // and keeps pure leaves eligible even when a sibling function calls `vm_unmap`/`vm_protect`.
     let m = build(UNMAP_LOAD);
-    let (_, eligible) = compile_module_tierup(&m, false).expect("unpaged emit");
+    let (_, eligible) = compile_module_tierup(&m, false).expect("softmmu emit");
     assert_eq!(
         eligible,
-        vec![false, false],
-        "unpaged: page-op module emits nothing"
+        vec![false, true],
+        "unified SoftMMU keeps the pure leaf eligible on a page-op module"
     );
 
     let plain = build(
@@ -823,7 +828,7 @@ block 0 (v0: i64) {
 }
 "#,
     );
-    let (wasm, eligible) = compile_module_tierup(&plain, false).expect("unpaged emit");
+    let (wasm, eligible) = compile_module_tierup(&plain, false).expect("softmmu emit");
     assert_eq!(eligible, vec![true]);
     let engine = Engine::default();
     let module = WModule::new(&engine, &wasm).expect("validates");
@@ -847,8 +852,8 @@ block 0 (v0: i64) {
         .start(&mut store)
         .unwrap();
     assert!(
-        instance.get_global(&store, "pagestate").is_none(),
-        "unpaged output must carry no pagestate global — the mode lands dark"
+        instance.get_global(&store, "pagestate").is_some(),
+        "unified SoftMMU always exports the pagestate global"
     );
     assert!(instance.get_global(&store, "mapped").is_some());
 }
@@ -1101,11 +1106,11 @@ fn oracle_fault(guest_src: &str, off: u64, len: u64, probe: i64) -> Option<u64> 
     }
 }
 
-/// #2302: mask-only [`temen_wasm_jit::compile_jit`] cannot enforce `data ro` page protections,
-/// so any module with a non-empty `readonly` data segment must decline to `InterpOnly` on
-/// `compile_jit` while emitting `WasmDriven` on [`temen_wasm_jit::compile_jit_page_checked`].
+/// #2302 / #3446: under the unified SoftMMU lowering, both [`temen_wasm_jit::compile_jit`] and
+/// [`temen_wasm_jit::compile_jit_page_checked`] enforce `data ro` page protections via `u32` PTEs,
+/// so a module with a non-empty `readonly` data segment emits `WasmDriven` on both entries.
 #[test]
-fn mask_only_compile_jit_declines_readonly_data_segments() {
+fn softmmu_compile_jit_emits_readonly_data_segments() {
     let src = r#"memory 16
 data ro 34816 "abcdefgh"
 func () -> (i64) {
@@ -1119,14 +1124,17 @@ block 0 () {
 }
 "#;
     let m = build(src);
-    let unpaged = temen_wasm_jit::compile_jit(&m, temen_wasm_jit::Shape::Batch { entry: 0 }, false)
-        .expect("compile_jit succeeds (declining to InterpDriven)");
+    let default_art =
+        temen_wasm_jit::compile_jit(&m, temen_wasm_jit::Shape::Batch { entry: 0 }, false)
+            .expect("compile_jit succeeds");
     assert!(
-        matches!(unpaged.drive, temen_wasm_jit::DriveMode::InterpDriven)
-            && unpaged.emitted.iter().all(|&e| !e),
-        "mask-only compile_jit must decline readonly-data module to interp-only, got {:?} emitted={:?}",
-        unpaged.drive,
-        unpaged.emitted
+        matches!(
+            default_art.drive,
+            temen_wasm_jit::DriveMode::WasmDriven { .. }
+        ) && default_art.emitted == vec![true],
+        "SoftMMU compile_jit must emit readonly-data module, got {:?} emitted={:?}",
+        default_art.drive,
+        default_art.emitted
     );
     let page_log2 = host_page_size().trailing_zeros() as u8;
     let paged = temen_wasm_jit::compile_jit_page_checked(

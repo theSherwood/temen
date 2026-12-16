@@ -11,6 +11,7 @@
 //! trap-parity divergence, never an escape — the same INVARIANTS #2 argument as the #750 page
 //! check this mode's lowering is weighed against.
 
+use crate::support;
 use temen_interp::{run_capture_reserved, Value};
 use temen_wasm_jit::{compile_module_tierup_nullguard, ENV_FAULT_OFF, TRAP_MEMORY_FAULT};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -132,6 +133,7 @@ fn run_emitted(wasm: &[u8], func: u32, argv: &[i64]) -> Result<i64, (i32, i64)> 
         .expect("live-mapped global")
         .set(&mut store, Val::I64(WIN_SIZE as i64))
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, WIN_SIZE);
     let f = instance
         .get_func(&store, &format!("f{func}"))
         .unwrap_or_else(|| panic!("f{func} exported"));

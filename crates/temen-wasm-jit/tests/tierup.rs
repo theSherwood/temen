@@ -6,6 +6,7 @@
 //! tests pin the eligibility bitmap and differential-run each emitted `f{i}` against the bytecode
 //! interpreter, the same MISCOMPILE-grade contract the whole-module path holds.
 
+use crate::support;
 use temen_interp::Value;
 use temen_kernel::{ContextExit, Trap};
 use temen_wasm_jit::{
@@ -111,6 +112,8 @@ fn wasm_run(m: &temen_ir::Module, wasm: &[u8], func: u32, args: &[Value]) -> Out
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f = instance
         .get_func(&store, &format!("f{func}"))
         .unwrap_or_else(|| panic!("f{func} not exported"));

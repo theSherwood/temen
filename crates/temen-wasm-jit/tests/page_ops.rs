@@ -144,23 +144,21 @@ block 0 (v0: i64) {
 "#;
 
 #[test]
-fn tierup_page_op_module_emits_nothing() {
-    // The regression pin for `TEMEN_BROWSER_TIERUP_FINDINGS.md`: calling the public `compile_module_tierup`
-    // entry directly (as the JACL spike did, bypassing `compile_jit`'s gate) must still emit nothing on
-    // a page-op module — the leaf is NOT tiered up. Before the fix this returned `[false, true]`.
+fn tierup_page_op_module_keeps_leaf_eligible_under_softmmu() {
+    // #3446: under the unified SoftMMU lowering, `protect`/`unmap` no longer force sibling pure
+    // leaves off the wasm tier — the cap-bearing func 0 stays interpreted, and the pure leaf (func
+    // 1) tiers up and enforces page protections through the host-maintained `u32` PTE table.
     let m = parse(PAGE_OP_WITH_LEAF);
     let (_wasm, eligible) = compile_module_tierup(&m, false).expect("tier-up emit");
     assert_eq!(
         eligible,
-        vec![false, false],
-        "a page-op module must emit no tier-up functions (the leaf stays on the interpreter)"
+        vec![false, true],
+        "under SoftMMU a page-op module keeps its pure leaf tier-up eligible"
     );
 }
 
 // The grow split (#717): the same orchestrator+leaf shape but with `map` (op 0) instead of
-// `protect` — a guest growing its heap. The map-containing func 0 stays on the interpreter (a
-// remapping call.cap is not in-subset), but the pure leaf must now be eligible: growth is carried
-// to the emitted bounds check by the live `"mapped"` global, synced per call by the driver.
+// `protect` — a guest growing its heap.
 const MAP_WITH_LEAF: &str = r#"memory 16
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -185,9 +183,6 @@ block 0 (v0: i64) {
 
 #[test]
 fn tierup_map_module_keeps_leaf_eligible() {
-    // #717 gate split: a pure-grow (`map`, 5/0) module is NOT interp-only — the mapping func 0
-    // stays on the interpreter, the pure memory leaf tiers up (its emitted access confines against
-    // the live `"mapped"` global the driver syncs).
     let m = parse(MAP_WITH_LEAF);
     let (_wasm, eligible) = compile_module_tierup(&m, false).expect("tier-up emit");
     assert_eq!(
@@ -199,7 +194,6 @@ fn tierup_map_module_keeps_leaf_eligible() {
 
 #[test]
 fn tierup_plain_module_still_emits_leaf() {
-    // Control: identical minus the page op → the memory leaf (func 1) tiers up as before.
     let m = parse(PLAIN_WITH_LEAF);
     let (_wasm, eligible) = compile_module_tierup(&m, false).expect("tier-up emit");
     assert_eq!(
@@ -211,16 +205,14 @@ fn tierup_plain_module_still_emits_leaf() {
 
 #[test]
 fn tierup_matches_compile_jit_on_page_op_module() {
-    // The two public entries must agree on a page-op module: `compile_jit(Threaded)` already gates
-    // (routes through `compile_module_tierup`), and the direct entry now gates too.
     let m = parse(PAGE_OP_WITH_LEAF);
     let via_jit = compile_jit(&m, Shape::Threaded, false).expect("artifact");
     let (_wasm, via_tierup) = compile_module_tierup(&m, false).expect("tier-up emit");
     assert_eq!(
         via_jit.emitted, via_tierup,
-        "gate must agree across entries"
+        "compile_jit and compile_module_tierup must agree"
     );
-    assert!(via_tierup.iter().all(|&e| !e), "both emit nothing");
+    assert_eq!(via_tierup, vec![false, true]);
 }
 
 /// The emit-nothing artifact must still be a **valid** wasm module (imports only, no `f{i}` exports),

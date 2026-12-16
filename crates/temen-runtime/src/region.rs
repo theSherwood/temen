@@ -369,6 +369,17 @@ impl SharedBacking for RuntimeSharedRegion {
     }
 
     #[inline]
+    fn ensure_page_phys_u32(&self, off: u64) -> Option<u32> {
+        match &self.mem {
+            RegionStorage::Owned(m) => {
+                let ptr = m.ensure_page_ptr(off)?;
+                u32::try_from(ptr as usize).ok()
+            }
+            RegionStorage::External(b) => b.ensure_page_phys_u32(off),
+        }
+    }
+
+    #[inline]
     fn snapshot_bytes(&self) -> Vec<u8> {
         match &self.mem {
             RegionStorage::Owned(m) => m.snapshot_bytes(),

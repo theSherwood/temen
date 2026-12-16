@@ -7521,7 +7521,7 @@ struct CoopTierupRun {
     value: i64,
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
     paged: bool,
-    pagestate: Vec<u8>,
+    pagestate: Vec<u32>,
     pagestate_version: u64,
     pagestate_env: u32,
     pagestate_cover: u64,
@@ -7618,12 +7618,13 @@ pub(crate) fn leaf_emitter(
             return false;
         };
         let leaf = leaves.entry(o.module as u32).or_insert_with(|| {
+            // #3446: every emitted wasm leaf uses the unified SoftMMU PTE table.
             let key = EmitKey {
                 digest: o.digest,
                 entry: o.entry,
                 leaf: true,
                 parks: o.parks,
-                paged: o.paged,
+                paged: true,
                 shared,
             };
             let wasm = emitted()
@@ -7655,14 +7656,8 @@ fn emit_leaf(o: &temen_runtime::LeafOffer, shared: bool) -> Option<std::sync::Ar
         true => temen_wasm_jit::Shape::Leaf { entry: o.entry },
         false => temen_wasm_jit::Shape::Batch { entry: o.entry },
     };
-    let a = match o.paged {
-        true => {
-            let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
-            temen_wasm_jit::compile_jit_page_checked(o.image, shape, shared, page_log2)
-        }
-        false => temen_wasm_jit::compile_jit(o.image, shape, shared),
-    }
-    .ok()?;
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
+    let a = temen_wasm_jit::compile_jit_page_checked(o.image, shape, shared, page_log2).ok()?;
     let temen_wasm_jit::DriveMode::WasmDriven { .. } = a.drive else {
         return None;
     };
@@ -7731,14 +7726,12 @@ impl CoopTierupRun {
         }
     }
 
-    /// #1009 paged tier-up: refresh the page-state table iff the pending window's page map changed.
+    /// #1009 / #3446: refresh the SoftMMU `u32` PTE table iff the pending window's page map changed.
     fn sync_pagestate(&mut self) {
         let env = self.run.active_domain_id();
         let ver = self.run.mem_map_version();
         if ver != self.pagestate_version || env != self.pagestate_env {
-            let info = self.run.mem_map_info().unwrap_or((1, 0, 0, Vec::new()));
-            let backed = self.run.active_region().map_or(0, |r| r.len());
-            let (table, cover) = temen_runtime::build_pagestate_table(&info, backed);
+            let (table, cover) = self.run.mem_build_pte_table(0).unwrap_or_default();
             self.pagestate = table;
             self.pagestate_cover = cover;
             self.pagestate_version = ver;
@@ -8044,8 +8037,8 @@ fn emit_regions(
     if table_log2 > temen_ir::MAX_TABLE_LOG2 {
         return Err(STATUS_UNSUPPORTED);
     }
-    let paged = m.data.iter().any(|d| d.readonly && !d.bytes.is_empty())
-        || temen_wasm_jit::module_uses_addr_space_page_ops(&m);
+    // #3446: unified SoftMMU lowering — every emitted module consults the 1-level `u32` PTE table.
+    let paged = true;
     let spill = false;
     let uses_instantiator = m.funcs.iter().any(|f| {
         f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -8062,7 +8055,7 @@ fn emit_regions(
         sync_only_ifaces,
     };
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
-    let emitted_res = if paged && all_shimmable {
+    let emitted_res = if all_shimmable {
         temen_wasm_jit::compile_module_tierup_b2_paged(
             &emit_m,
             shared,
@@ -8070,12 +8063,8 @@ fn emit_regions(
             page_log2,
             host,
         )
-    } else if paged {
-        temen_wasm_jit::compile_module_tierup_paged(&emit_m, shared, page_log2)
-    } else if all_shimmable {
-        temen_wasm_jit::compile_module_tierup_b2(&emit_m, shared, table_log2 as u32, host)
     } else {
-        temen_wasm_jit::compile_module_tierup(&emit_m, shared)
+        temen_wasm_jit::compile_module_tierup_paged(&emit_m, shared, page_log2)
     };
     let Ok((wasm, emit)) = emitted_res else {
         return Err(STATUS_UNSUPPORTED);
@@ -8142,10 +8131,8 @@ fn emit_module(
     parks: bool,
 ) -> Option<(std::sync::Arc<[u8]>, temen_runtime::ProgramEmit)> {
     m.memory?;
-    let paged =
-        m.data.iter().any(|d| d.readonly) || temen_wasm_jit::module_uses_addr_space_page_ops(m);
-    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
-    let page_log2 = paged.then_some(page_log2);
+    let paged = true;
+    let page_log2 = Some(temen_mem::host_page_size().trailing_zeros() as u8);
     let (wasm, emit) =
         temen_wasm_jit::compile_module_tierup_live(m, shared, page_log2, parks).ok()?;
     let eligible = tierup_eligible(m, &emit);
@@ -9041,19 +9028,20 @@ pub extern "C" fn temen_coop_paged() -> i32 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.event_paged() as i32)
 }
 
-/// #1009 paged: the pending TIERUP's page-state table base (its bytes live in this module's linear
-/// memory — the browser writes this pointer straight to the `"pagestate"` global; the wasmi
-/// differential copies them into its own memory). Meaningful only when [`temen_coop_paged`] is set.
+/// #1009 / #3446: the pending TIERUP's SoftMMU `u32` PTE table base (its bytes live in this
+/// module's linear memory — the browser writes this pointer straight to the `"pagestate"` global;
+/// the wasmi differential copies them into its own memory). Meaningful only when
+/// [`temen_coop_paged`] is set.
 #[no_mangle]
 pub extern "C" fn temen_coop_pagestate_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
-        .map_or(core::ptr::null(), |s| s.pagestate.as_ptr())
+        .map_or(core::ptr::null(), |s| s.pagestate.as_ptr().cast::<u8>())
 }
 
-/// #1009 paged: byte length of the pending TIERUP's page-state table (`0` on an unpaged run).
+/// #1009 / #3446: byte length of the pending TIERUP's SoftMMU `u32` PTE table (`0` on an unpaged run).
 #[no_mangle]
 pub extern "C" fn temen_coop_pagestate_len() -> usize {
-    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.pagestate.len())
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.pagestate.len() * 4)
 }
 
 /// #1414 5d: which page-state table [`temen_coop_pagestate_ptr`] holds. It changes whenever the

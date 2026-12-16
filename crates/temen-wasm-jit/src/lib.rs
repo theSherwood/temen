@@ -72,11 +72,10 @@
 
 #![forbid(unsafe_code)]
 
-use temen_ir::bounds::{in_window, ub_at, ub_of, UB_TOP};
 use temen_ir::cap_id;
 use temen_ir::{
     AtomicRmwOp, BinOp, Block, Captured, CmpOp, ConvOp, Func, FuncType, Inst, IntTy, IntUnOp,
-    LoadOp, Module, StoreOp, Terminator, TypeEntry, ValIdx, ValType, DEFAULT_RESERVED_LOG2,
+    LoadOp, Module, StoreOp, Terminator, TypeEntry, ValType,
 };
 
 /// Resolve an interned call type index (#922) to its [`FuncType`] — the index a call variant
@@ -102,8 +101,8 @@ fn sig_of(types: &[TypeEntry], t: u32) -> &FuncType {
 pub const TRAP_UNREACHABLE: i32 = temen_ir::trap_code::UNREACHABLE as i32;
 /// Trap code delivered through `env.trap` when the per-dispatch fuel counter goes negative.
 pub const TRAP_OUT_OF_FUEL: i32 = temen_ir::trap_code::OUT_OF_FUEL as i32;
-/// Trap code delivered through `env.trap` when an access fails the trap-confinement bounds
-/// check (`addr + offset + width > mapped` — the §4 `MemoryFault` at the offending access).
+/// Trap code delivered through `env.trap` when an access fails the SoftMMU bounds or PTE check
+/// (`last >= va_limit` or `pte & perm == 0` — the §4 `MemoryFault` at the offending access).
 pub const TRAP_MEMORY_FAULT: i32 = temen_ir::trap_code::MEMORY_FAULT as i32;
 /// Trap code delivered through `env.trap` when a #1627 spill push would run past the host's spill
 /// region (`[ENV_SPILL_SP_OFF] + bytes > [ENV_SPILL_END_OFF]`) — the spill-mode analogue of the
@@ -125,8 +124,6 @@ impl core::fmt::Display for Error {
     }
 }
 
-const MASK: u64 = (1u64 << DEFAULT_RESERVED_LOG2) - 1;
-
 /// The wasm global index of the fuel counter — global 0, emitted first so the `mapped` global follows
 /// it at index 1 (see [`MAPPED_GLOBAL_IDX`]).
 const FUEL_GLOBAL_IDX: u32 = 0;
@@ -134,39 +131,28 @@ const FUEL_GLOBAL_IDX: u32 = 0;
 /// site writes (`1 << 61`). Because the global self-initializes to this, an emitted module runs
 /// with the usual generous bound even if the host never touches the `"fuel"` export; a host that
 /// wants a *tighter* bound (or to re-arm the counter across regions on a reused instance) sets the
-/// export to a smaller value before the call. This keeps fuel-in-global a drop-in for the shipped
-/// linear-memory-cell seeding: the old `env`-cell write becomes a no-op, the budget is unchanged.
+/// export to a smaller value before the call.
 const FUEL_DEFAULT: i64 = 1 << 61;
 
-/// The wasm global index of the **live window `mapped` size** (#717 / issue: wasm-JIT confines against
-/// the compile-time `mapped`). The emitted bounds check (`emit_confine`/`emit_span_check`) reads this
-/// global instead of a baked `1 << size_log2`, so an access into memory the guest grew at runtime via
-/// `vm_map` no longer spuriously faults on the JIT where the interpreter admits it. A function reads it
-/// into a local at entry and after every call (`emit_mem_state_load`, #2117): only then can it change. The
-/// global self-initializes to the emit-time `1 << size_log2`, so a host that never grows the window sees
-/// behavior **identical** to the old constant; a growing host writes the live size through the exported
-/// `"mapped"` global (kept in sync by the `vm_map` cross-tier handler). It sits *after* the fuel global
-/// (index 0), so its index is `1`.
+/// The wasm global index of the **live virtual address limit (`va_limit`)** (#717 / #3446). The
+/// SoftMMU bounds check compares `last >= va_limit` against this global (cached in a per-function
+/// local across calls via [`emit_mem_state_load`]). It self-initializes to `1 << size_log2`, and
+/// the host updates it whenever the guest grows/maps memory or updates the PTE table.
 const MAPPED_GLOBAL_IDX: u32 = 1;
 
-/// The wasm global index of the **live window base** (#1312) — the linear-memory address emitted code
-/// adds its confined offset to (`win + (eff & MASK)`), historically only the `win` parameter (local 0).
-///
-/// A cooperative run's window backing can now *grow*, and a growing backing may **relocate** (it is a
-/// reallocated buffer inside this same linear memory), so a `win` handed to an emitted frame goes stale
-/// the moment a cross-tier bounce commits memory. Every emitted function therefore publishes its `win`
-/// here on entry and **re-reads local 0 from here after every call** that can run guest code; the host
-/// writes the fresh base through the exported `"win"` global after each bounce, exactly where it
-/// already writes `"mapped"`. A host whose window never moves never writes it and behaves identically
-/// to the old parameter-only shape, because the entry publish keeps the global equal to `win`.
-///
-/// It sits after `mapped`, so its index is `2` and a paged module's `pagestate` follows at
-/// [`PAGESTATE_GLOBAL_IDX`].
+/// The wasm global index of the **live window base** (#1312) — kept at index 2 for ABI stability
+/// with `env` / call-site reloads; SoftMMU derives physical addresses from per-page `u32` PTEs.
 const WIN_GLOBAL_IDX: u32 = 2;
 
-/// The wasm global index of the #750 page-state table base (paged modules only) — after `fuel`,
-/// `mapped` and `win`. Read into a local with `mapped` (`emit_mem_state_load`, #2117).
+/// The wasm global index of the **SoftMMU `u32` PTE table base** (#3446) — always emitted at index
+/// 3 and exported as `"pagestate"`. Read into `table_l` alongside `mapped_l` (`emit_mem_state_load`).
 const PAGESTATE_GLOBAL_IDX: u32 = 3;
+
+mod softmmu;
+pub use softmmu::{
+    build_identity_pte_table, default_softmmu_page_log2, softmmu_pte_addr_mask, SOFTMMU_PAGE_LOG2,
+    SOFTMMU_PAGE_SIZE, SOFTMMU_PTE_ADDR_MASK, SOFTMMU_PTE_READ, SOFTMMU_PTE_RW, SOFTMMU_PTE_WRITE,
+};
 
 // ---- wasm binary encoding primitives -------------------------------------------------------------
 
@@ -1315,69 +1301,6 @@ fn func_in_subset(m: &Module, f: &Func) -> bool {
         && f.blocks.iter().all(|b| term_in_subset(&b.term))
 }
 
-/// Whether `f` invokes a **shrinking or aliasing** window-remapping op — one that can make a
-/// previously-accessible page trap, read different bytes, or split the read/write sets *during the
-/// run*. Two ifaces do this:
-/// - **ADDRESS_SPACE** (iface 5): `unmap` (1), `protect` (2). `map` (0) does **not** count (#717):
-///   it only *adds* committed pages, and the emitted tier confines against the live `"mapped"`
-///   global ([`MAPPED_GLOBAL_IDX`]) the driver re-syncs from the tier-up event's entry snapshot
-///   (`Mem::scalar_extent`) before every emitted call — a grow the scalar can't represent (sparse,
-///   non-`Rw` prot) makes the driver *decline* tier-up for that call, so the emitted tier never
-///   over- or under-admits relative to the interpreter. The `map`-containing function itself is
-///   still never emitted (a remapping `call.cap` is not in-subset); only its pure siblings are.
-///   `page_size` (3) / `sub` (4) are a pure query / attenuation-mint and do **not** count either.
-/// - **SHARED_REGION** (iface 4): `map` (0) aliases host backing into window pages (the emitted
-///   tier would read the window's stale bytes, not the region's), `unmap` (1) drops it.
-///
-/// These desync the mask-only tier from the interpreter in ways a single monotone bound cannot
-/// carry (an unmapped / RO page should trap; an aliased page reads other bytes), so their presence
-/// forbids emitting — see [`module_uses_page_ops`].
-fn func_uses_page_ops(f: &Func) -> bool {
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::CapCall(c) if matches!(
-                    (c.type_id, c.op),
-                    (cap_id::ADDRESS_SPACE, 1..=2 | 5) | (cap_id::SHARED_REGION, 0..=1 | 9)
-                )
-            )
-        })
-    })
-}
-
-/// **The window-remapping gate** (DESIGN.md §14 "wasm-JIT tier coverage"): does any function reach a
-/// shrinking/aliasing remapping op ([`func_uses_page_ops`] — `unmap`/`protect` or a `SharedRegion`
-/// `map`/`unmap`)? The wasm tier's confinement is a mask plus **one live bound** (the `"mapped"`
-/// global) — an emitted access is admitted in `[0, live_mapped)` and cannot honor per-page state
-/// beyond that shape, so once such an op is reachable an emitted load could sail through a page the
-/// interpreter (which enforces `Mem`'s full page-protection + backing map) would trap on or back
-/// with different bytes. That divergence is possible for **any** emitted memory access — not just
-/// the op's own function — so a module that uses one must run **wholly on the interpreter** (emit
-/// nothing). Checked module-wide so it is sound for the un-rooted tier-up path too, where an op
-/// reachable only via `thread.spawn` still forbids emitting.
-///
-/// **Not** gated: `ADDRESS_SPACE.map` (5,0) — a guest *grow*. Growth only adds committed pages
-/// within the reservation the mask already clamps to, and the live `"mapped"` global carries it to
-/// the emitted bounds check (per-call host sync from `Mem::scalar_extent`; unrepresentable states
-/// decline tier-up) — see [`func_uses_page_ops`] (#717). This realizes the previously deferred
-/// D40/§13 note: a grow introduces no was-accessible-now-different transition.
-fn module_uses_page_ops(m: &Module) -> bool {
-    m.funcs.iter().any(func_uses_page_ops)
-}
-
-/// Whether `f` invokes a §13 `SharedRegion` `map`/`unmap`/`map_any` (iface 4 ops 0/1/9) — the aliasing subset of
-/// [`func_uses_page_ops`] that even the #750 paged mode cannot carry: a `Backed` page's bytes live
-/// in the region backing, not the window, so an emitted access reads the wrong bytes no matter what
-/// a trap check decides. Paged mode keeps these module-gated.
-fn func_uses_region_ops(f: &Func) -> bool {
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::SHARED_REGION, 0..=1 | 9)))
-        })
-    })
-}
-
 /// Whether any function reaches an `ADDRESS_SPACE` page op at all — `map`/`unmap`/`protect`/`map_any` (iface 5
 /// ops 0–2, 5). The browser's §14 codegen entry and its cooperative tier-up key their **paged** routing
 /// on this (#1151 Slice 2c; the coop tier since #1919): a unit whose leaves can
@@ -1948,7 +1871,6 @@ pub fn compile_module_with(m: &Module, shared_memory: bool) -> Result<Vec<u8>, E
         &a.interp_leaf,
         None,
         None,
-        emit_null_guard_extent(m), // #964/#1094: the guard is unconditional on every entry
         &[],
         &[],
         &[],
@@ -1994,7 +1916,6 @@ pub fn compile_module_with_split(
         &a.interp_leaf,
         None,
         None,
-        Some(temen_ir::module_null_guard()),
         &[],
         &split_plan,
         &[],
@@ -2051,11 +1972,11 @@ pub fn compile_module_b2_with_ref_slots(
         &a.interp_leaf,
         Some(table_log2),
         None,
-        emit_null_guard_extent(m), // #964/#1094: the guard is unconditional on every entry
         &[],
         &[],
         &[],
         ref_slots.unwrap_or(&[]),
+        false,
     )
 }
 
@@ -2107,7 +2028,6 @@ pub fn compile_module_b2_split(
         &a.interp_leaf,
         Some(table_log2),
         None,
-        Some(temen_ir::module_null_guard()),
         &[],
         &split_plan,
         &[],
@@ -2175,7 +2095,6 @@ pub fn compile_module_split(
         &a.interp_leaf,
         Some(table_log2),
         None,
-        emit_null_guard_extent(m),
         &cross_module,
         &[],
         &[],
@@ -2653,7 +2572,6 @@ fn compile_module_reactor_inner(
             &cross,
             None,
             paged,
-            emit_null_guard_extent(m), // #964/#1094: the guard is unconditional on every entry
             &[],
             &[],
             &[],
@@ -2745,7 +2663,6 @@ pub fn compile_module_reactor_keep(
         &cross,
         None,
         None,
-        emit_null_guard_extent(m), // #964/#1094: the guard is unconditional on every entry
         &[],
         &[],
         &[],
@@ -2777,42 +2694,13 @@ pub fn compile_module_tierup(
         shared_memory,
         None,
         None,
-        None,
         MAX_EST_EMITTED_MODULE_BYTES,
         None,
+        false,
     )
 }
 
-/// #880 — [`compile_module_tierup`] over the **shared reserved table** (§22 Model B2): the emitted
-/// module *imports* `env.__indirect_function_table` (sized `1 << table_log2`, the domain's
-/// reservation) instead of declaring a local identity table, and — the point — the
-/// `all_in_subset || !uses_indirect` candidate restriction is **dropped**: a `call.dyn`-bearing
-/// function tiers up, because under a host-populated table every slot resolves *correctly*
-/// regardless of the emit split — an emitted target is a native funcref (an installed unit's `f0`,
-/// another `f{i}`), an interpreter-resident target is a live-state bounce shim
-/// ([`emit_slot_trampoline`]), and an empty slot is a null-funcref trap, exactly the interpreter's
-/// `TABLE_EMPTY`. This is what lets a program's hot **dispatch loop** (the language-runtime shape)
-/// run on the emitted tier, including the old→new edge into installed units. The host owns slot
-/// population and must keep the table exact at every entry to emitted code (the single-shot pump
-/// syncs at event boundaries — installs only happen between events).
-///
-/// #888 — this mode also **widens the cross-tier set** to the reactor's `cross` (every
-/// [`marshallable_sig`] non-in-subset function, not just the strict memory-free [`interp_leaf`]),
-/// collapsing the fixpoint cascade so an in-subset function that calls a memory/cap helper stays
-/// emitted. **Contract:** the host must therefore service `env.call_interp` over the run's **LIVE**
-/// window/powerbox/fuel (the pump's `temen_onramp_tierup_call_interp` → the live-state bounce) — the
-/// same contract the bounce shims already impose — not the throwaway-window bounce the leaf-only
-/// drivers use.
-///
-/// #1627 — [`BounceHost::spill`] lifts the #1546 `gc.roots` veto for this mode. A module that can
-/// reach the op then emits a **spill push** around every call that can reach it
-/// ([`emit_spill_push`]): the call site's live values go to the spill stack named by the env cell's
-/// [`ENV_SPILL_SP_OFF`]/[`ENV_SPILL_END_OFF`] pair, and the cursor is restored when the call
-/// returns. The host contract grows accordingly: point the cursor at a region outside the window
-/// before the outermost entry into emitted code (not a nested one — a bounce can re-enter), and at
-/// a bounce pass `[base, cursor)` to `CoopRun::bounce`, whose drive then scans those words beneath
-/// it. A module that does not use `gc.roots` emits byte-identical code either way. `host`'s other
-/// field, [`BounceHost::parks`], is #2443's.
+/// #880 — [`compile_module_tierup`] over the **shared reserved table** (§22 Model B2).
 pub fn compile_module_tierup_b2(
     m: &Module,
     shared_memory: bool,
@@ -2824,9 +2712,9 @@ pub fn compile_module_tierup_b2(
         shared_memory,
         None,
         Some(table_log2),
-        None,
         MAX_EST_EMITTED_MODULE_BYTES,
         Some(host),
+        false,
     )
 }
 
@@ -2845,23 +2733,13 @@ pub fn compile_module_tierup_b2_budgeted(
         shared_memory,
         None,
         Some(table_log2),
-        None,
         module_budget,
         Some(BounceHost::default()),
+        false,
     )
 }
 
-/// #1009 — [`compile_module_tierup_b2`] **paged** (#750): the shared-reserved-table dispatch mode
-/// (B2, `table_log2`), but every emitted access also consults the host-maintained page-state table
-/// (`page_log2`), so a guest that write-protects its rodata (`readonly` data segments — every real
-/// on-ramp card does) keeps its pure leaves eligible instead of declining the whole tier-up at the
-/// per-call `scalar_extent` sync. Composes the two orthogonally: the B2 cross-tier widening and
-/// indirect-dispatch lift (see [`compile_module_tierup_b2`]) with the paged per-access page check and
-/// its bulk-memory exclusion (see [`compile_module_tierup_paged`]). The driver contract is the union
-/// of both — service `env.call_interp` over the **live** window (B2), and before each emitted call
-/// refresh the page-state table from the live map and write its base to `"pagestate"` + its coverage
-/// to `"mapped"` (#750). This is what the single-shot pump uses for a rodata-bearing card.
-/// `host` is [`compile_module_tierup_b2`]'s.
+/// #1009 / #3446 — [`compile_module_tierup_b2`] with explicit SoftMMU `page_log2`.
 pub fn compile_module_tierup_b2_paged(
     m: &Module,
     shared_memory: bool,
@@ -2874,27 +2752,13 @@ pub fn compile_module_tierup_b2_paged(
         shared_memory,
         Some(page_log2),
         Some(table_log2),
-        None,
         MAX_EST_EMITTED_MODULE_BYTES,
         Some(host),
+        false,
     )
 }
 
-/// The **opt-in gated software page-check** entry (#750): like [`compile_module_tierup`], but the
-/// module is compiled in **paged** mode — the shrinking page ops (`unmap`/`protect`, iface 5 ops
-/// 1/2) no longer force emit-nothing, because every emitted access also consults a host-maintained
-/// byte-per-page state table (`0 = Unmapped`, `1 = Rw`, `2 = Ro`; base written to the exported
-/// `"pagestate"` i32 global) and traps exactly where the interpreter's `check_prot` would. The
-/// driver contract extends #717's: before each emitted call, refresh the table from the live page
-/// map (`Mem::map_info`) **and** set `"mapped"` to the table's byte coverage — the bound check
-/// then traps everything above the table exactly where the interpreter (no entries above) faults,
-/// and the page states refine within it. `page_log2` is the run's software page size, baked into
-/// the emitted shift.
-///
-/// Deliberate paged-mode limits (fail-closed): `SharedRegion` `map`/`unmap` (iface 4) still gate
-/// the whole module — a `Backed` page's bytes live outside the window, which no trap check can
-/// honor — and bulk-memory functions (`mem.copy`/`move`/`fill`) stay on the interpreter (their span
-/// check has no per-page walk). Every non-paged entry emits byte-identical code to before #750.
+/// #750 / #3446 — [`compile_module_tierup`] with explicit SoftMMU `page_log2`.
 pub fn compile_module_tierup_paged(
     m: &Module,
     shared_memory: bool,
@@ -2905,51 +2769,52 @@ pub fn compile_module_tierup_paged(
         shared_memory,
         Some(page_log2),
         None,
-        None,
         MAX_EST_EMITTED_MODULE_BYTES,
         None,
+        false,
     )
 }
 
-/// **Experimental NULL-page guard** entry (measurement mode for the trap-on-NULL design; see the
-/// tracking issue): like [`compile_module_tierup`], but every confined access additionally traps
-/// when its first byte lands below `guard` — the cheap dedicated lowering (one compare +
-/// never-taken branch, no table load) the design weighs against full paged mode for trapping NULL
-/// dereferences. Trap-parity holds against an interpreter whose page map seeds `[0, guard)`
-/// `Unmapped` (the `nullguard.rs` differential). A *bottom* guard needs no last-byte check (an
-/// access starting at or above `guard` cannot reach down), and — like the page check — it is never
-/// elided (an in-window proof bounds the access from above, not below). Bulk-memory functions stay
-/// interpreted (the span check has no low bound), same limit as paged mode.
-///
-/// Since the #964 ABI landed this is the **measurement/override** entry: production compiles derive
-/// the guard from [`temen_ir::module_null_guard`] on every standard entry (see
-/// [`compile_module_tierup_inner`]) — unconditional since #1094 — so no module needs a special entry.
-/// This one forces an arbitrary `guard` (or `0` to measure unguarded) — what `paged_bench_emit` /
-/// `bench_paged.mjs` emit + time as a third variant.
+/// `#3445` spike/benchmark entry: compile `m` using the **64 KiB-page SoftMMU** lowering with
+/// optional `assume_aligned` tuning knob.
+pub fn compile_module_softmmu(
+    m: &Module,
+    shared_memory: bool,
+    assume_aligned: bool,
+) -> Result<(Vec<u8>, Vec<bool>), Error> {
+    compile_module_tierup_inner(
+        m,
+        shared_memory,
+        Some(SOFTMMU_PAGE_LOG2),
+        None,
+        MAX_EST_EMITTED_MODULE_BYTES,
+        None,
+        assume_aligned,
+    )
+}
+
+/// Measurement entry kept for backwards compatibility with `null_guard.rs` and `paged_bench_emit`.
+/// Under the unified SoftMMU lowering (`#3446`), the NULL guard is enforced directly via `pte == 0`
+/// entries in the `"pagestate"` PTE table with zero extra emitted instructions, so `_guard` is
+/// unused by the emitter.
 pub fn compile_module_tierup_nullguard(
     m: &Module,
     shared_memory: bool,
-    guard: u64,
+    _guard: u64,
 ) -> Result<(Vec<u8>, Vec<bool>), Error> {
     compile_module_tierup_inner(
         m,
         shared_memory,
         None,
         None,
-        Some(guard),
         MAX_EST_EMITTED_MODULE_BYTES,
         None,
+        false,
     )
 }
 
 /// #2248 — [`compile_module_tierup`] for a host that services `env.call_interp` over the run's
-/// **live** window, powerbox and fuel, as the cooperative driver does for every task: the
-/// cross-tier set is [`compile_module_tierup_b2`]'s widened one (any [`marshallable_sig`] function
-/// a bounce can complete), while dispatch stays the module's own: a function that `call.dyn`s emits
-/// only when the whole module does, through a table of the module's own functions. For a granted
-/// module a child of a cooperative run runs, whose dispatch table the driver's shared table does
-/// not mirror (#2273). `page_log2` emits it paged, as [`compile_module_tierup_paged`] does. `parks`
-/// is [`BounceHost::parks`]; a local-table emit has no spill path.
+/// **live** window, powerbox and fuel.
 pub fn compile_module_tierup_live(
     m: &Module,
     shared_memory: bool,
@@ -2966,9 +2831,9 @@ pub fn compile_module_tierup_live(
         shared_memory,
         page_log2,
         None,
-        None,
         MAX_EST_EMITTED_MODULE_BYTES,
         Some(host),
+        false,
     )
 }
 
@@ -2978,63 +2843,17 @@ fn compile_module_tierup_inner(
     shared_memory: bool,
     paged: Option<u8>,
     reserved_table_log2: Option<u32>,
-    null_guard: Option<u64>,
     module_budget: usize,
     bounce: Option<BounceHost>,
+    assume_aligned: bool,
 ) -> Result<(Vec<u8>, Vec<bool>), Error> {
-    // #964/#1094: every module opts into the NULL guard — derive it from `module_null_guard`
-    // (unconditional now) whenever the caller didn't force one (the measurement entry still can), so
-    // the plain tier-up entries stay trap-parity with the interpreter oracle, which seeds
-    // `[0, guard)` `Unmapped` for every module.
-    let null_guard = null_guard.or_else(|| emit_null_guard_extent(m));
     let n = m.funcs.len();
-    // Track 3 (c)+(a): a page-op module (`map`/`unmap`/`protect`) can't be accelerated on the
-    // mask-only tier — an emitted access ignores per-page state the interpreter would trap on
-    // (`NESTED_JIT.md`; see [`module_uses_page_ops`]). `compile_jit` gates this before
-    // reaching here, but this is a **public entry** a host can call directly (the JACL browser tier-up
-    // spike did — `jacl_impl/docs/TEMEN_BROWSER_TIERUP_FINDINGS.md`, where an emitted leaf over a
-    // page-managed window trapped `MemoryFault` mid-body). Self-protect: emit nothing, exactly like
-    // `compile_interp_only`, so the gate holds regardless of caller.
-    //
-    // Paged mode (#750) narrows the gate to `SharedRegion` aliasing only: `unmap`/`protect` are
-    // carried by the emitted per-access page check instead (see `compile_module_tierup_paged`).
-    let gated = match paged {
-        None => module_uses_page_ops(m),
-        Some(_) => m.funcs.iter().any(func_uses_region_ops),
-    };
-    if gated {
-        let wasm_of = vec![None; n];
-        let leaf = vec![false; n];
-        let wasm = emit_module(
-            m,
-            shared_memory,
-            &[],
-            &wasm_of,
-            &leaf,
-            None,
-            paged,
-            null_guard,
-            &[],
-            &[],
-            &[],
-        )?;
-        return Ok((wasm, vec![false; n]));
-    }
     let mut in_subset: Vec<bool> = m.funcs.iter().map(|f| func_in_subset(m, f)).collect();
-    // #1081: paged mode now emits a per-page walk for bulk-memory spans ([`emit_span_page_check`]), so
-    // bulk-mem functions (Lua's `luaV_execute` among them) tier up under paged instead of staying on the
-    // interpreter. The former blanket exclusion here is gone — the walk traps `MemoryFault` exactly
-    // where the interpreter's `check_prot_span` does (Unmapped anywhere; non-Rw for a write).
     // #1004 size valve (see `cap_oversized`): a body over the engine's per-function limit stays on
     // the interpreter — a cross-tier leaf here, since the tier-up `leaf` set below admits any
     // `marshallable_sig` non-subset function.
     cap_oversized(m, &mut in_subset);
     // #1038: the module-total budget — DEGRADE instead of OOM (see `MAX_EST_EMITTED_MODULE_BYTES`).
-    // Drop the largest-estimate in-subset functions — they become cross-tier leaves (or their
-    // callers cascade off via the fixpoint below) exactly like `cap_oversized`'s — until the
-    // emitted total fits the engine's memory ceiling. Summed over `in_subset` (a superset of the
-    // final emit set), so the bound is conservative. Fail-safe like the per-function valve:
-    // dropping only routes more code to the interpreter oracle, never an escape.
     let est: Vec<usize> = m.funcs.iter().map(est_emitted_size).collect();
     let mut est_total: usize = (0..n).filter(|&i| in_subset[i]).map(|i| est[i]).sum();
     while est_total > module_budget {
@@ -3044,35 +2863,8 @@ fn compile_module_tierup_inner(
         in_subset[worst] = false;
         est_total -= est[worst];
     }
-    // #1546: a module that can reach `gc.roots` emits nothing — see [`module_uses_gc_roots`]. Done
-    // here, at the funnel every tier-up entry shares, so no mode can acquire an emitted frame that
-    // the op would fail to scan. The compile still succeeds: an all-`false` bitmap is the ordinary
-    // "runs on the interpreter" shape, not an error.
-    //
-    // #1627: unless the entry asked for spill mode (B2 only — its bounce is the one that can scan
-    // spilled words), where every emitted frame that can sit beneath the op pushes its live values
-    // instead. `gc_reach[i]` ⇔ a call to `i` can reach the op, and is empty when nothing spills.
     let gc_veto = false;
     let gc_reach: Vec<bool> = Vec::new();
-    // The cross-tier set — functions an emitted `Call`/`call.dyn` routes to `env.call_interp`.
-    // Two widths, by who services the bounce:
-    //   * **a throwaway window** (`bounce` is `None`): the strict [`interp_leaf`] set —
-    //     memory-free, call-free, cap-free — because the leaf-only drivers run a bounce over a
-    //     *throwaway* window (a memory-touching leaf would diverge from the shared one).
-    //   * **the live window** (`bounce` is `Some`: #888's B2 mode, `compile_module_tierup_b2`, and
-    //     a cooperative run's granted module, `compile_module_tierup_live`, #2248): the reactor's
-    //     `cross` set — **any** [`marshallable_sig`] non-in-subset function. This host services
-    //     `env.call_interp` over the run's **LIVE** window/powerbox/fuel (the pump's
-    //     `temen_onramp_tierup_call_interp` → the #846/#880 live-state bounce), exactly
-    //     [`compile_module_reactor`]'s contract, so a cross-tier callee may touch memory, make
-    //     calls, and cap-call. Widening here collapses the fixpoint cascade below: an in-subset
-    //     function that calls a memory/cap helper stays emitted instead of being dropped
-    //     (#887 measured this as ~30% → ~90% static coverage on the C-family cards).
-    // #1370: the widened set admits any marshallable non-subset function, but a bounce into one that
-    // (transitively) uses threads/futex/`suspend` cannot complete unless its host can wait
-    // (#2443) — and #1546: one that reaches `gc.roots` *would* complete, with this emitted frame's
-    // roots unscanned. Both are seeds of [`bounce_serviceable`], which cascades their callers off
-    // the emit set.
     let serviceable = bounce.map(|host| bounce_serviceable(m, host));
     let leaf: Vec<bool> = (0..n)
         .map(|i| {
@@ -3084,15 +2876,8 @@ fn compile_module_tierup_inner(
         })
         .collect();
     let all_in_subset = in_subset.iter().all(|&s| s);
-    // Emitted functions follow the import block.
     let base = IMPORTED_FUNCS;
 
-    // Optimistic start: every in-subset function is a candidate. A `call.dyn` can dispatch to
-    // any identity-table slot, so under the **local** table a function that uses one is only safe to
-    // emit when every function is in-subset (all slots resolve); under the **shared reserved** table
-    // (#880 — `compile_module_tierup_b2`) the restriction lifts: the host populates every slot
-    // correctly (native funcref / bounce shim / trapping null), so indirect dispatch is always
-    // routable and dispatch-loop functions tier up.
     let mut emit: Vec<bool> = (0..n)
         .map(|i| {
             !gc_veto
@@ -3103,8 +2888,7 @@ fn compile_module_tierup_inner(
         })
         .collect();
     // Fixpoint: drop any candidate that directly calls a function which is neither still a candidate
-    // nor a cross-tier leaf — its emitted body would have an unroutable `Call`. Monotone (only
-    // removes), so it converges in ≤ n passes.
+    // nor a cross-tier leaf — its emitted body would have an unroutable `Call`.
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -3133,7 +2917,7 @@ fn compile_module_tierup_inner(
             emitted.push(i);
         }
     }
-    let wasm = emit_module(
+    let wasm = emit_module_inner(
         m,
         shared_memory,
         &emitted,
@@ -3141,10 +2925,11 @@ fn compile_module_tierup_inner(
         &leaf,
         reserved_table_log2,
         paged,
-        null_guard,
         &[],
         &[],
         &gc_reach,
+        &[],
+        assume_aligned,
     )?;
     Ok((wasm, emit))
 }
@@ -3221,110 +3006,21 @@ fn reachable_setjmp(m: &Module, entry: u32) -> bool {
     (0..m.funcs.len()).any(|i| a.reachable[i] && m.funcs[i].uses_setjmp())
 }
 
-/// Emit **nothing** — a valid wasm module of imports only, with an all-`false` `emitted` bitmap and
-/// [`DriveMode::InterpDriven`]. The whole guest runs on the bytecode interpreter (the oracle), which
-/// alone enforces per-page protection. This is the Track 3 (c)+(a) landing for a page-op module (see
-/// [`module_uses_page_ops`]): correct by construction, since nothing the mask-only tier could emit
-/// ever runs.
-fn compile_interp_only(m: &Module, shared_memory: bool) -> Result<Artifact, Error> {
-    let n = m.funcs.len();
-    let wasm_of = vec![None; n];
-    let leaf = vec![false; n];
-    let wasm = emit_module(
-        m,
-        shared_memory,
-        &[],
-        &wasm_of,
-        &leaf,
-        None,
-        None,
-        emit_null_guard_extent(m), // #964 (vacuous here — no bodies — but kept uniform)
-        &[],
-        &[],
-        &[],
-    )?;
-    Ok(Artifact {
-        wasm,
-        emitted: vec![false; n],
-        drive: DriveMode::InterpDriven,
-    })
-}
-
-/// **The single wasm-JIT front door.** The embedder supplies only the invocation [`Shape`]; the
-/// execution *strategy* is derived from the IR: a rooted, suspension-free guest is **wasm-driven**
-/// (the whole hot path is emitted wasm, fastest), everything else is **interpreter-driven** with
-/// per-function tier-up (the interpreter owns scheduling/suspension and lifts hot compute). Either
-/// way non-emitted functions fall back to the bytecode interpreter, so this never fails to produce a
-/// runnable artifact for a verified module.
-///
-/// This removes the strategy choice from consumers: picking wrong could previously only cost
-/// performance (never correctness), so deriving it here is pure upside. The one honest parameter left
-/// is the `shape` — the host's own invocation intent, which the bytes can't express.
+/// **The single wasm-JIT front door.** Under the unified SoftMMU lowering (`#3446`), every emitted
+/// module translates guest virtual addresses through the host-maintained `u32` PTE table
+/// (`"pagestate"` / `"mapped"`), handling `vm_protect`, `vm_unmap`, `readonly` data segments, sparse
+/// VA reservations, and `SharedRegion` aliases natively without declining to the interpreter.
 pub fn compile_jit(m: &Module, shape: Shape, shared_memory: bool) -> Result<Artifact, Error> {
-    let interp_driven = |m: &Module| -> Result<Artifact, Error> {
-        let (wasm, emitted) = compile_module_tierup(m, shared_memory)?;
-        Ok(Artifact {
-            wasm,
-            emitted,
-            drive: DriveMode::InterpDriven,
-        })
-    };
-    // A module that manages its own pages (`map`/`unmap`/`protect`) or carries `readonly` data
-    // segments (#2302) can't be accelerated on the mask-only tier — an emitted store ignores page
-    // state the interpreter would trap `MemoryFault` on — so emit nothing and run it wholly on the
-    // interpreter (DESIGN.md §14 "wasm-JIT tier coverage"; page-checked callers use
-    // `compile_jit_page_checked`). Checked before the shape split so it holds for `Threaded`/tier-up
-    // too, not just the rooted paths.
-    // #1546: a module that can reach `gc.roots` declines the same way and for the same reason — an
-    // emitted frame is invisible to the op's scan (see [`module_uses_gc_roots`]).
-    if module_uses_page_ops(m) || m.data.iter().any(|d| d.readonly && !d.bytes.is_empty()) {
-        return compile_interp_only(m, shared_memory);
-    }
-    match shape {
-        // No single top-level frame the host can own → the interpreter drives, hot regions tier up.
-        Shape::Threaded => interp_driven(m),
-        Shape::Batch { entry } | Shape::Reactor { entry } | Shape::Leaf { entry } => {
-            // Wasm-drivable iff rooted-eligible AND nothing reachable can suspend across a wasm frame
-            // AND nothing reachable uses setjmp/longjmp (#1081: a root `setjmp` bounces the whole hot
-            // path to the interpreter, which under `WasmDriven` never tiers back up — interpreter-driven
-            // tier-up is strictly better there). The concurrency check makes this selection strictly
-            // more conservative than the raw `compile_module_reactor` entry (which would emit a
-            // suspending cross-tier callee it can't safely unwind) — closing that latent sharp edge.
-            let waits_park = matches!(shape, Shape::Leaf { .. });
-            if !reachable_concurrency(m, entry, waits_park) && !reachable_setjmp(m, entry) {
-                if let Ok((wasm, emitted)) = compile_module_reactor(m, entry, shared_memory) {
-                    return Ok(Artifact {
-                        wasm,
-                        emitted,
-                        drive: DriveMode::WasmDriven { entry },
-                    });
-                }
-            }
-            interp_driven(m)
-        }
-    }
+    compile_jit_page_checked(m, shape, shared_memory, default_softmmu_page_log2())
 }
 
-/// #1201 — [`compile_jit`] for a host whose driver carries the **paged** contract (#750: it refreshes the
-/// page-state table from the live map after each cross-tier bounce and points `"pagestate"`/`"mapped"`
-/// at it): every access is checked against the page state the host keeps — wasm-driven when rooted
-/// and suspension-free (`compile_module_reactor_paged`), else interpreter-driven paged tier-up
-/// (`compile_module_tierup_paged`). For a guest whose page state can change, including where the
-/// module does not show it (#1896): a process image that `map`s, `unmap`s or `protect`s through an
-/// **import** (`vm_map`, bound by the engine). An image that runs whole cannot decline when its
-/// window stops being one bound — a `map` that leaves a hole would take the mask-only tier's
-/// `"mapped"` to deny-everything — so it checks every access instead. `SharedRegion` aliasing
-/// (iface 4) and `gc.roots` still fail closed to the whole interpreter — a `Backed` page's bytes live
-/// outside the window, which no trap check can honor.
+/// [`compile_jit`] with an explicit SoftMMU `page_log2` matching the runtime's `host_page_size()`.
 pub fn compile_jit_page_checked(
     m: &Module,
     shape: Shape,
     shared_memory: bool,
     page_log2: u8,
 ) -> Result<Artifact, Error> {
-    if m.funcs.iter().any(func_uses_region_ops) {
-        return compile_interp_only(m, shared_memory);
-    }
     let interp_driven = |m: &Module| -> Result<Artifact, Error> {
         let (wasm, emitted) = compile_module_tierup_paged(m, shared_memory, page_log2)?;
         Ok(Artifact {
@@ -3336,7 +3032,7 @@ pub fn compile_jit_page_checked(
     match shape {
         Shape::Threaded => interp_driven(m),
         Shape::Batch { entry } | Shape::Reactor { entry } | Shape::Leaf { entry } => {
-            // The same wasm-drivability gate as `compile_jit`: rooted, no suspension, no setjmp.
+            // The same wasm-drivability gate: rooted, no suspension, no setjmp.
             let waits_park = matches!(shape, Shape::Leaf { .. });
             if !reachable_concurrency(m, entry, waits_park) && !reachable_setjmp(m, entry) {
                 if let Ok((wasm, emitted)) =
@@ -3366,7 +3062,6 @@ fn emit_module(
     interp_leaf: &[bool],
     reserved_table_log2: Option<u32>,
     paged: Option<u8>,
-    null_guard: Option<u64>,
     cross_module: &[bool],
     split_plan: &[Option<Vec<usize>>],
     gc_reach: &[bool],
@@ -3379,11 +3074,11 @@ fn emit_module(
         interp_leaf,
         reserved_table_log2,
         paged,
-        null_guard,
         cross_module,
         split_plan,
         gc_reach,
         &[],
+        false,
     )
 }
 
@@ -3396,11 +3091,11 @@ fn emit_module_inner(
     interp_leaf: &[bool],
     reserved_table_log2: Option<u32>,
     paged: Option<u8>,
-    null_guard: Option<u64>,
     cross_module: &[bool],
     split_plan: &[Option<Vec<usize>>],
     gc_reach: &[bool],
     ref_slots: &[u32],
+    assume_aligned: bool,
 ) -> Result<Vec<u8>, Error> {
     // #1120 Slice 2b intra-function split: `split_plan[fi] = Some(block_group)` ⇒ emit function `fi` as
     // its wrapper (at its normal index) plus K appended block-group functions. Empty ⇒ no splitting (the
@@ -3426,21 +3121,11 @@ fn emit_module_inner(
             }
         }
     }
-    // `data` segments are *not* rejected: the emitted code only loads/stores, so the **host** must
-    // materialize the module's data into the window before the run (as the interpreter's window
-    // init does) — the browser/bench linkers write `m.data` into the window first. An unwritten
-    // segment simply reads as zero (and any resulting divergence is caught by the bench's
-    // result-vs-native cross-check). Read-only enforcement (D40) is deferred with the §13 page ops.
     let mapped: u64 = match &m.memory {
         Some(mc) => 1u64 << mc.size_log2,
         None => 0,
     };
-    // #816 env-routed tier-up: the bound-check **elision** budget. Elision proves an access within
-    // the emit-time window (`mapped` above) and skips the live-`"mapped"`-global trap branch — sound
-    // because every window this emitted code serves is at least that large and only grows: a run's
-    // (every driver opens it at the declaration or more, #2414), a thread's (its spawner's), and a
-    // §14 child's (minted at exactly its module's declaration, which the spawn checks).
-    let elide_bound = mapped;
+    let page_log2 = paged.unwrap_or_else(default_softmmu_page_log2);
 
     // Types: 0 = env.trap `(i32) -> ()`, 1 = env.call_interp `(i32 func, i32 args_ptr) -> ()`, then
     // one per emitted function (dedup'd).
@@ -3522,50 +3207,16 @@ fn emit_module_inner(
             }
         }
     }
-    // The funcref table (`RefFunc`/`dispatch_indirect` semantics): masking `idx & (table_size - 1)`
-    // in the lowering reproduces `dispatch_indirect`'s `idx & (len - 1)`.
-    //
-    // Two shapes, one lowering:
-    // * **Local (default, `reserved_table_log2 = None`).** Slot `s` = Temen function `s`, power-of-two
-    //   length, trapping (null) padding — matching the interpreter's `DomainTable`
-    //   (`funcs.len().next_power_of_two()`, `reserve_log2 = 0`). The module declares its own table and
-    //   fills `[0, funcs.len())` with an active element segment (below).
-    // * **Shared reserved (Model B2, `reserved_table_log2 = Some(log2)`).** The module *imports* one
-    //   shared `env.__indirect_function_table` sized to the domain's reservation (`1 << log2`, exactly
-    //   `Host::jit_table_log2` / `DomainTable::new(_, log2)`), and populates *no* slots itself — the
-    //   host writes every slot (its own funcs and any `install`ed unit) via `table.set`, exactly as
-    //   `DomainTable` is host-populated. So an `install`ed unit becomes a funcref that another
-    //   instance's `call.dyn` reaches through the one shared table (§22 old→new). The mask is a
-    //   constant `1<<log2` from t=0 (invariant I2), so no compiled site holds a stale mask.
     let table_size = match reserved_table_log2 {
         Some(log2) => 1u32 << log2,
         None => m.funcs.len().next_power_of_two().max(1) as u32,
     };
 
-    // Cross-tier indirect trampolines. A function whose address is taken (`RefFunc`) but which is
-    // *not* emitted still occupies an identity-table slot; an indirect call to it must reach the
-    // interpreter. For each such **cross-tier** (`interp_leaf`) address-taken function we emit a
-    // standalone trampoline — a wasm function with the same env-prepended `call.dyn` signature
-    // that does `env.call_interp` (see [`emit_trampoline`]). Every remaining non-emitted slot gets a
-    // `()->()` trap stub, so a forged/mistyped index fails closed at the signature check. Trampolines
-    // and the trap stub take wasm indices *after* the emitted functions (imports + emitted + these).
     let mut tramp_of: Vec<Option<u32>> = vec![None; m.funcs.len()];
     let mut extra_type_idx: Vec<u32> = Vec::new();
     let mut extra_bodies: Vec<Vec<u8>> = Vec::new();
     let mut trap_stub_widx: Option<u32> = None;
-    // Trampolines/trap-stub + the active element that references them only exist for the *local*
-    // table the module fills itself. In shared-reserved (B2) mode the host owns every slot, so the
-    // module emits no element segment and needs none of these fillers.
     if needs_table && reserved_table_log2.is_none() {
-        // **Every** cross-tier function needs a trampoline slot — not just the `RefFunc`
-        // address-taken ones. A function pointer can be an indirect-call target without any `RefFunc`
-        // instruction: the frontend bakes static function-pointer tables (e.g. Doom's `states[]` /
-        // `mobjinfo[]` action functions) into **data segments** as plain function-index constants,
-        // invisible to a RefFunc scan. So the identity table must route *any* index to its function,
-        // exactly as the interpreter's `DomainTable` does — otherwise a `call.dyn` through a
-        // data-segment pointer hits a trap stub ("null function or function signature mismatch") the
-        // interpreter would have dispatched. (Fixed a hang/trap ~frame 174 of Doom, when the first
-        // monster thinker fires an `A_*` action loaded from `states[]`.)
         let mut next_widx = IMPORTED_FUNCS + emitted.len() as u32;
         for fi in 0..m.funcs.len() {
             if wasm_of[fi].is_none() && interp_leaf[fi] {
@@ -3605,10 +3256,23 @@ fn emit_module_inner(
         }
     }
 
+    let softmmu_helpers = emitted
+        .iter()
+        .any(|&fi| touches_memory(&m.funcs[fi]))
+        .then(|| {
+            let next_widx = IMPORTED_FUNCS + emitted.len() as u32 + extra_bodies.len() as u32;
+            softmmu::append_softmmu_helpers(
+                &mut types,
+                &mut extra_type_idx,
+                &mut extra_bodies,
+                next_widx,
+                page_log2,
+                assume_aligned,
+            )
+        });
+
     // #1120 Slice 2b: plan the intra-function splits. A split function's group functions take wasm indices
-    // *after* all normal functions and the trampoline/trap-stub extras. A plan that fails validation is
-    // dropped here (the function then emits whole — always correct). The group sig `(win,env,entry)->results`
-    // is interned into `types` now, before the type section is written.
+    // *after* all normal functions and the trampoline/trap-stub/SoftMMU extras.
     let first_widx = IMPORTED_FUNCS;
     let mut fn_splits: Vec<FnSplit> = Vec::new();
     let mut next_group_widx = first_widx + emitted.len() as u32 + extra_bodies.len() as u32;
@@ -3649,17 +3313,15 @@ fn emit_module_inner(
             bodies.push(emit_func(
                 m,
                 &m.funcs[fi],
-                elide_bound,
                 wasm_of,
                 interp_leaf,
                 &types,
                 table_size,
-                paged,
-                null_guard,
                 shared_memory,
                 cross_module,
                 gc_reach,
                 ref_slots,
+                softmmu_helpers,
             )?);
         }
     }
@@ -3679,15 +3341,13 @@ fn emit_module_inner(
                 &split,
                 &fs.group_blocks[g],
                 &fs.entry_blocks[g],
-                elide_bound,
                 wasm_of,
                 interp_leaf,
                 &types,
                 table_size,
-                paged,
-                null_guard,
                 shared_memory,
                 gc_reach,
+                softmmu_helpers,
             )?);
             group_type_idx.push(fs.group_type);
         }
@@ -3715,14 +3375,10 @@ fn emit_module_inner(
     import_name(&mut sec, "env", "memory");
     sec.push(0x02); // memory
     if shared_memory {
-        // Flag 0x03 = shared + has-max; min 0, max 65536 (wasm32's 4 GiB / 64 KiB-page ceiling). A
-        // min-0/max-ceiling import is satisfied by any shared memory the host provides, and the
-        // shared flag must match the provided memory's (the browser threads build's shared memory).
         sec.push(0x03);
         uleb(&mut sec, 0);
         uleb(&mut sec, 65536);
     } else {
-        // Flag 0x00 = min-only, non-shared (the `wasmi` differential + a plain cdylib build).
         sec.push(0x00);
         uleb(&mut sec, 0);
     }
@@ -3733,9 +3389,6 @@ fn emit_module_inner(
     sec.push(0x00); // func
     uleb(&mut sec, 1); // type index 1
     if reserved_table_log2.is_some() {
-        // The shared reserved funcref table (§22 Model B2). Imported (not declared), so every
-        // instance in the domain dispatches through the *same* table; the host sizes it to the
-        // reservation and populates it (`table.set` on grant + `install`). `table_size == 1<<log2`.
         import_name(&mut sec, "env", "__indirect_function_table");
         sec.push(0x01); // table
         sec.push(0x70); // funcref elemtype
@@ -3744,7 +3397,7 @@ fn emit_module_inner(
     }
     section(&mut out, 2, &sec);
 
-    let mut sec = Vec::new(); // function section (3): emitted, then trampolines + trap stub, then split groups
+    let mut sec = Vec::new(); // function section (3): emitted, then trampolines + trap stub + SoftMMU helpers, then split groups
     uleb(
         &mut sec,
         (fn_type_idx.len() + extra_type_idx.len() + group_type_idx.len()) as u64,
@@ -3768,61 +3421,38 @@ fn emit_module_inner(
     }
 
     {
-        // Global section (6): the emitted module's mutable globals, in index order.
-        //  * global 0 (`FUEL_GLOBAL_IDX`) — the fuel counter, self-initialized to the standard
-        //    per-region budget (`FUEL_DEFAULT`) so an unseeded region still runs; the host may re-arm
-        //    or tighten it via the exported `"fuel"` global. Debited in `emit_fuel_check`.
-        //  * global `MAPPED_GLOBAL_IDX` (1) — the live window `mapped` size (#717), self-
-        //    initialized to the emit-time `1 << size_log2`. A host that never grows behaves exactly as
-        //    the old baked constant; a `vm_map`-growing host writes the live size via the `"mapped"`
-        //    export, and `emit_confine`/`emit_span_check` read it live. Register-allocatable; no guest
-        //    store can alias it.
-        //  * global `WIN_GLOBAL_IDX` (2) — the live window base (#1312), self-initialized to `0` and
-        //    republished by every emitted function's entry (`local.get 0; global.set`), so a host with
-        //    a fixed window never has to write it. A host whose window backing *relocates* on a
-        //    `vm_map` grow writes the fresh base here after each bounce, and every call site reloads
-        //    local 0 from it — see [`WIN_GLOBAL_IDX`].
+        // Global section (6): fuel (0), mapped/va_limit (1), win (2), pagestate/PTE base (3).
         let mut sec = Vec::new();
-        uleb(&mut sec, 3 + paged.is_some() as u64);
+        uleb(&mut sec, 4);
         // The fuel global (index 0).
         sec.push(0x7e); // i64
         sec.push(0x01); // mutable
         sec.push(OP_I64_CONST);
         sleb64(&mut sec, FUEL_DEFAULT);
         sec.push(OP_END);
-        // The `mapped` global: default = the emit-time window size (`1 << size_log2`).
+        // The `mapped` global (index 1): live `va_limit`, default = `1 << size_log2`.
         sec.push(0x7e); // i64
         sec.push(0x01); // mutable
         sec.push(OP_I64_CONST);
         sleb64(&mut sec, mapped as i64);
         sec.push(OP_END);
-        // The `win` global (#1312): default `0`, republished by every emitted function's entry, so
-        // it is only ever read after a publish. See `WIN_GLOBAL_IDX`.
+        // The `win` global (index 2): republished on entry for ABI compatibility.
         sec.push(0x7f); // i32
         sec.push(0x01); // mutable
         sec.push(OP_I32_CONST);
         sleb32(&mut sec, 0);
         sec.push(OP_END);
-        if paged.is_some() {
-            // The `pagestate` global (#750, paged modules only): the linear-memory base of the
-            // host-maintained byte-per-page state table, written by the driver before each emitted
-            // call (entry snapshot — emitted code can never reach a page op, so state is frozen
-            // while it runs). Default `0` — an opted-in host that never writes it reads arbitrary
-            // in-memory bytes as states, which mis-traps but stays inside the mask (no escape).
-            sec.push(0x7f); // i32
-            sec.push(0x01); // mutable
-            sec.push(OP_I32_CONST);
-            sleb64(&mut sec, 0);
-            sec.push(OP_END);
-        }
+        // The `pagestate` global (index 3): linear-memory base of the host-maintained `u32` PTE table.
+        sec.push(0x7f); // i32
+        sec.push(0x01); // mutable
+        sec.push(OP_I32_CONST);
+        sleb32(&mut sec, 0);
+        sec.push(OP_END);
         section(&mut out, 6, &sec);
     }
 
-    let mut sec = Vec::new(); // export section (7): "f{temen_idx}" → its wasm index
-                              // One `f{i}` per emitted function, plus the `"fuel"`, `"mapped"` (#717
-                              // host sync) and `"win"` (#1312 relocation) globals — all three always —
-                              // plus `"pagestate"` on paged modules.
-    let n_exports = emitted.len() as u64 + 3 + paged.is_some() as u64;
+    let mut sec = Vec::new(); // export section (7): "f{temen_idx}" + fuel, mapped, win, pagestate
+    let n_exports = emitted.len() as u64 + 4;
     uleb(&mut sec, n_exports);
     for &fi in emitted {
         let name = format!("f{fi}");
@@ -3831,38 +3461,16 @@ fn emit_module_inner(
         sec.push(0x00);
         uleb(&mut sec, wasm_of[fi].unwrap() as u64);
     }
-    {
-        let name = "fuel";
+    for (name, idx) in [
+        ("fuel", FUEL_GLOBAL_IDX),
+        ("mapped", MAPPED_GLOBAL_IDX),
+        ("win", WIN_GLOBAL_IDX),
+        ("pagestate", PAGESTATE_GLOBAL_IDX),
+    ] {
         uleb(&mut sec, name.len() as u64);
         sec.extend_from_slice(name.as_bytes());
         sec.push(0x03); // global export kind
-        uleb(&mut sec, FUEL_GLOBAL_IDX as u64);
-    }
-    {
-        // The live-`mapped` global (#717): exported so a `vm_map`-growing host can write the live size.
-        let name = "mapped";
-        uleb(&mut sec, name.len() as u64);
-        sec.extend_from_slice(name.as_bytes());
-        sec.push(0x03); // global export kind
-        uleb(&mut sec, MAPPED_GLOBAL_IDX as u64);
-    }
-    {
-        // The live-`win` global (#1312): exported so a host whose window backing relocates on a
-        // `vm_map` grow can publish the fresh base after each cross-tier bounce.
-        let name = "win";
-        uleb(&mut sec, name.len() as u64);
-        sec.extend_from_slice(name.as_bytes());
-        sec.push(0x03); // global export kind
-        uleb(&mut sec, WIN_GLOBAL_IDX as u64);
-    }
-    if paged.is_some() {
-        // The page-state table base (#750, paged modules only): the driver writes it before each
-        // emitted call, alongside `"mapped"`.
-        let name = "pagestate";
-        uleb(&mut sec, name.len() as u64);
-        sec.extend_from_slice(name.as_bytes());
-        sec.push(0x03); // global export kind
-        uleb(&mut sec, PAGESTATE_GLOBAL_IDX as u64);
+        uleb(&mut sec, idx as u64);
     }
     section(&mut out, 7, &sec);
 
@@ -4452,21 +4060,10 @@ struct FnCtx {
     /// i32 scratch holding a confined atomic address so a read-modify-write / compare-exchange can
     /// reuse it for both the load and the store without recomputing (and re-confining) it.
     atomic_addr_l: u32,
-    /// i64 scratch pair for the #1081 paged **bulk-memory per-page walk** ([`emit_span_page_check`]):
-    /// `span_page_l` is the loop counter (current window-relative page), `span_last_page_l` the last
-    /// page of the span. Only touched under paged mode for a `MemCopy`/`MemMove`/`MemFill`; two unused
-    /// i64 locals otherwise (TurboFan drops them).
-    span_page_l: u32,
-    span_last_page_l: u32,
-    /// #2117: the i64 local holding the live window size (the `"mapped"` global, #717) and the i32
-    /// local holding the page-state table's base (the `"pagestate"` global, paged only). A function
-    /// that touches memory loads them at entry and after every call ([`emit_mem_state_load`]): the
-    /// host writes those globals only while a call is out, so reading the locals is reading the
-    /// globals, without a global load at every access.
+    /// #2117 / #3446: i64 local holding live `va_limit` (`"mapped"`) and i32 local holding the
+    /// SoftMMU `u32` PTE table base (`"pagestate"`), reloaded at entry and after every call.
     mapped_l: u32,
     table_l: u32,
-    /// #2117: i64 scratch for the paged check — the access's last byte.
-    lp_l: u32,
     /// Whether this function accesses memory, i.e. whether its checks read `mapped_l`/`table_l`
     /// ([`touches_memory`]).
     touches_mem: bool,
@@ -4476,20 +4073,6 @@ struct FnCtx {
     /// Open label count inside the body: a branch from depth `d` to the label at level `l` is
     /// `br (d - l)`.
     depth: u32,
-    /// The **gated software page-check** (#750): `Some(page_log2)` iff this module was compiled by
-    /// the opt-in paged entry ([`compile_module_tierup_paged`]). Every confined access then also
-    /// consults the host-maintained byte-per-page state table (base in the exported `"pagestate"`
-    /// i32 global; `0 = Unmapped`, `1 = Rw`, `2 = Ro`) and traps where the interpreter's `check_prot`
-    /// would ([`emit_paged_confine`]). `None` (every other entry) emits no page check — the
-    /// fail-closed default pays nothing.
-    page_check: Option<u8>,
-    /// The **NULL-page guard** (#964/#1094) extent: `[0, guard)` is seeded `Unmapped` in the
-    /// interpreter's page map and refused to the page ops, so no access below it is ever admitted.
-    /// Unpaged, every confined access compares its first byte against it ([`emit_null_guard`]); never
-    /// elided (an in-window proof is an upper bound, it says nothing about the low pages). Paged, the
-    /// table already holds those pages `Unmapped` (#2105), and the guard is what traps a wrapped
-    /// address ([`emit_paged_confine`]). `None` where the window is smaller than the guard.
-    null_guard: Option<u64>,
     /// `Some` when this function's blocks nest as structured control flow; `None` runs them under
     /// the `$next` dispatcher.
     structure: Option<Structure>,
@@ -4503,6 +4086,11 @@ struct FnCtx {
     /// #2326: per-function domain dispatch-table slots for §22 units that take `ref.func` of their
     /// own functions (empty for base modules, where function `i` lives at slot `i`).
     ref_slots: Vec<u32>,
+    /// `#3446`: SoftMMU `i32` scratch locals (`ea32`, `pte`, `off`) and module-internal helpers.
+    ea32_l: u32,
+    pte_l: u32,
+    off_l: u32,
+    softmmu: Option<softmmu::SoftMmuHelpers>,
 }
 
 impl FnCtx {
@@ -4530,36 +4118,18 @@ impl FnCtx {
 fn emit_func(
     m: &Module,
     f: &Func,
-    mapped: u64,
     wasm_of: &[Option<u32>],
     interp_leaf: &[bool],
     types: &[(Vec<u8>, Vec<u8>)],
     table_size: u32,
-    paged: Option<u8>,
-    null_guard: Option<u64>,
     shared: bool,
     cross_module: &[bool],
     gc_reach: &[bool],
     ref_slots: &[u32],
+    softmmu: Option<softmmu::SoftMmuHelpers>,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
 
-    // Allocate locals with a **per-type pool reused across blocks**, then $next/$ea/$fuel/$atomic.
-    //
-    // Values are block-scoped (SSA numbering resets per block; cross-block dataflow goes through
-    // block params, or through captures, #2454), and control is in exactly one block at a time — so
-    // when block B executes, every other block's pooled locals are dead. (A captured value lives past
-    // its block, so it has a local of its own instead, [`lay_out_locals`].) The pooled slots can
-    // therefore be shared: a type needs only `max over blocks of (that type's value count in the
-    // block)` locals, not the sum. This is what keeps a huge function (QuickJS's ~1800-block
-    // `JS_CallInternal`) under wasm engines' per-function local cap — the sum would be hundreds of
-    // thousands, the max is a few thousand.
-    //
-    // Sharing is safe because the only cross-block local write, `emit_edge`, pushes **all** branch
-    // args onto the operand stack before storing any target param, so a target param slot that aliases
-    // a source value slot still reads the old value first (the same property that already made a
-    // param-permuting self-branch safe). Within a block, values whose live ranges are disjoint share
-    // a slot too ([`block_slots`]), so a type needs only as many locals as it has values live at once.
     let Locals {
         types: per_block_types,
         local_of,
@@ -4575,16 +4145,21 @@ fn emit_func(
     local_types.push(ValType::I64);
     let atomic_addr_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
-    let span_page_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
-    let span_last_page_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
     let mapped_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I64);
     let table_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
-    let lp_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
+    let (ea32_l, pte_l, off_l) = if softmmu.is_some() {
+        let a = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        let b = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        let c = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        (a, b, c)
+    } else {
+        (0, 0, 0)
+    };
     // #1627: the spill cursor saved across one call ([`emit_spill_push`]) — spill mode only.
     let spill_l = (!gc_reach.is_empty()).then(|| {
         local_types.push(ValType::I32);
@@ -4597,21 +4172,20 @@ fn emit_func(
         ea_l,
         fuel_l,
         atomic_addr_l,
-        span_page_l,
-        span_last_page_l,
         mapped_l,
         table_l,
-        lp_l,
         touches_mem: touches_memory(f),
         spill_l,
         depth: 0,
-        page_check: paged,
-        null_guard,
         structure: None,
         shared,
         captured,
         pinned,
         ref_slots: ref_slots.to_vec(),
+        ea32_l,
+        pte_l,
+        off_l,
+        softmmu,
     };
 
     let mut code = Vec::new();
@@ -4627,13 +4201,6 @@ fn emit_func(
         uleb(&mut code, cx.local_of[0][i] as u64);
     }
 
-    // Fuel unification (INVARIANTS.md #9): charge one fuel for the **function-entry** safepoint,
-    // once, before the blocks — the oracle's per-entry charge (top-level entry and each
-    // `call`/`call.dyn`/`return_call` into an emitted function, whose body runs this on entry).
-    // The rest of the budget is charged at taken back-edges inside `emit_edge`; forward branches and
-    // `return` are free. This matches the oracle safepoint-for-safepoint (not the old coarser
-    // once-per-dispatch-iteration debit), so the emitted wasm traps `OutOfFuel` at the *identical*
-    // point for any budget, not merely "both eventually trap".
     emit_fuel_check(&mut cx, &mut code);
     emit_fault_block_open(&cx, &mut code);
 
@@ -4682,7 +4249,6 @@ fn emit_func(
                     k,
                     &f.blocks[k],
                     &per_block_types[k],
-                    mapped,
                     wasm_of,
                     interp_leaf,
                     types,
@@ -4736,22 +4302,16 @@ fn emit_split_group(
     split: &SplitCtx,
     group_blocks: &[usize],
     entry_blocks: &[usize],
-    mapped: u64,
     wasm_of: &[Option<u32>],
     interp_leaf: &[bool],
     types: &[(Vec<u8>, Vec<u8>)],
     table_size: u32,
-    paged: Option<u8>,
-    null_guard: Option<u64>,
     shared: bool,
     gc_reach: &[bool],
+    softmmu: Option<softmmu::SoftMmuHelpers>,
 ) -> Result<Vec<u8>, Error> {
     let n_params = 3u32; // win, env, entry
     let nblocks = f.blocks.len();
-    // Pool per type = the most slots any of THIS group's blocks uses (a group is smaller than the
-    // whole func). `local_of` is indexed by GLOBAL block index; only this group's blocks get slot maps
-    // (others empty, never referenced here — inter-group edges read the *source* group's locals, all
-    // in-group).
     let group = split.block_group[group_blocks[0]];
     let Locals {
         types: per_block_types,
@@ -4768,16 +4328,21 @@ fn emit_split_group(
     local_types.push(ValType::I64);
     let atomic_addr_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
-    let span_page_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
-    let span_last_page_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
     let mapped_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I64);
     let table_l = n_params + local_types.len() as u32;
     local_types.push(ValType::I32);
-    let lp_l = n_params + local_types.len() as u32;
-    local_types.push(ValType::I64);
+    let (ea32_l, pte_l, off_l) = if softmmu.is_some() {
+        let a = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        let b = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        let c = n_params + local_types.len() as u32;
+        local_types.push(ValType::I32);
+        (a, b, c)
+    } else {
+        (0, 0, 0)
+    };
     // #1627: the spill cursor saved across one call ([`emit_spill_push`]) — spill mode only.
     let spill_l = (!gc_reach.is_empty()).then(|| {
         local_types.push(ValType::I32);
@@ -4790,31 +4355,25 @@ fn emit_split_group(
         ea_l,
         fuel_l,
         atomic_addr_l,
-        span_page_l,
-        span_last_page_l,
         mapped_l,
         table_l,
-        lp_l,
         touches_mem: touches_memory(f),
         spill_l,
         depth: 0,
-        page_check: paged,
-        null_guard,
         structure: None,
         shared,
         captured,
         pinned,
         ref_slots: Vec::new(),
+        ea32_l,
+        pte_l,
+        off_l,
+        softmmu,
     };
 
     let mut code = Vec::new();
-    // #1312: publish this frame's window base first — a group function is entered both from the
-    // wrapper and by inter-group `return_call`, and either way local 0 is the window to run over.
     emit_win_publish(&mut code);
     emit_mem_state_load(&cx, &mut code);
-    // ---- entry dispatch: pick the entry block from `entry` (param 2), load its params from scratch,
-    // set `$next`, then fall into the main loop. `$sel` encloses the whole nest so each arm brs out of
-    // selection into the loop below. Structure mirrors the block-dispatcher (innermost `end` first).
     let e = entry_blocks.len();
     code.push(OP_BLOCK);
     code.push(BLOCKTYPE_VOID); // $sel
@@ -4830,8 +4389,6 @@ fn emit_split_group(
         uleb(&mut code, j as u64);
     }
     uleb(&mut code, e as u64); // default → the trap arm
-                               // `open` counts frames still open below `$sel`'s parent; $sel is the outermost, so a br to it is
-                               // `br (open - 1)`. After opening $sel + (e+1) blocks, open = e + 2.
     let mut open = e + 2;
     for &eb in entry_blocks {
         code.push(OP_END); // close this arm's block
@@ -4858,10 +4415,7 @@ fn emit_split_group(
     code.push(OP_UNREACHABLE); // invalid entry ordinal — never reached (host/emit always pass a valid one)
     code.push(OP_END); // close $sel — control resumes here (main loop below)
 
-    // ---- main dispatch loop over THIS group's blocks. `$next` holds a GLOBAL block index; the br_table
-    // maps it to this group's arm (or the trap default for a stray value, which cannot occur).
     let g = group_blocks.len();
-    // arm_of[global] = position in group_blocks, else `g` (the trap default arm).
     let mut arm_of = vec![g as u64; nblocks];
     for (p, &gb) in group_blocks.iter().enumerate() {
         arm_of[gb] = p as u64;
@@ -4895,7 +4449,6 @@ fn emit_split_group(
             gb,
             &f.blocks[gb],
             &per_block_types[gb],
-            mapped,
             wasm_of,
             interp_leaf,
             types,
@@ -4914,7 +4467,6 @@ fn emit_split_group(
     emit_fault_block_close(&cx, &mut code);
     code.push(OP_END); // function body end
 
-    // Prepend the locals vector (grouped runs of one type).
     let mut body = Vec::new();
     let mut groups: Vec<(u32, u8)> = Vec::new();
     for t in &local_types {
@@ -4946,21 +4498,20 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
         ea_l: 0,
         fuel_l,
         atomic_addr_l: 0,
-        span_page_l: 0,
-        span_last_page_l: 0,
         mapped_l: 0,
         table_l: 0,
-        lp_l: 0,
         touches_mem: false,
         spill_l: None,
         depth: 0,
-        page_check: None,
-        null_guard: None,
         structure: None,
         shared: false, // the wrapper only marshals params
         captured: Captured::default(),
         pinned: Vec::new(),
         ref_slots: Vec::new(),
+        ea32_l: 0,
+        pte_l: 0,
+        off_l: 0,
+        softmmu: None,
     };
     let mut code = Vec::new();
     emit_fuel_check(&mut cx, &mut code); // the single function-entry safepoint
@@ -5155,9 +4706,6 @@ pub fn compile_split_fn(
             }
         }
     }
-    if module_uses_page_ops(m) {
-        return Err(Error::Unsupported("split-fn: no page ops"));
-    }
     let n = f.blocks.len();
     let k = group_count.clamp(1, n);
     // Contiguous, count-balanced groups: block i → group `i * k / n`.
@@ -5194,7 +4742,8 @@ pub fn compile_split_fn(
             }
         }
     }
-    // wasm func indices: env.trap=0, env.call_interp=1, functions f{j}=2+j, group functions=2+n_funcs..
+    // wasm func indices: env.trap=0, env.call_interp=1, functions f{j}=2+j, group functions=2+n_funcs..,
+    // followed by optional SoftMMU helpers.
     let n_funcs = m.funcs.len();
     let wasm_of: Vec<Option<u32>> = (0..n_funcs).map(|j| Some(2 + j as u32)).collect();
     let group_base = 2 + n_funcs as u32;
@@ -5210,57 +4759,9 @@ pub fn compile_split_fn(
         None => 0,
     };
     let interp_leaf = vec![false; n_funcs];
-    let dummy_types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new(); // no indirect calls → never indexed
-    let null_guard = emit_null_guard_extent(m);
-
-    // Bodies in wasm-index order: one per function (`fidx` is its wrapper), then the k group functions.
-    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_funcs + k);
-    for (j, func) in m.funcs.iter().enumerate() {
-        if j == fidx {
-            bodies.push(emit_split_wrapper(
-                f,
-                entry_ordinal[0],
-                group_widx[block_group[0]],
-            )?);
-        } else {
-            bodies.push(emit_func(
-                m,
-                func,
-                mapped,
-                &wasm_of,
-                &interp_leaf,
-                &dummy_types,
-                1,
-                None,
-                null_guard,
-                shared_memory,
-                &[],
-                &[],
-                &[],
-            )?);
-        }
-    }
-    for g in 0..k {
-        bodies.push(emit_split_group(
-            m,
-            f,
-            &split,
-            &group_blocks[g],
-            &entry_blocks[g],
-            mapped,
-            &wasm_of,
-            &interp_leaf,
-            &dummy_types,
-            1,
-            None,
-            null_guard,
-            shared_memory,
-            &[],
-        )?);
-    }
 
     // Types: t0 trap (i32)->(), t1 call_interp (i32,i32)->(), then each function's env-prepended sig
-    // (deduped), then the group sig `(win,env,entry) -> f.results`.
+    // (deduped), then the group sig `(win,env,entry) -> f.results`, then SoftMMU helper sigs.
     let mut types: Vec<(Vec<u8>, Vec<u8>)> = vec![(vec![0x7f], vec![]), (vec![0x7f, 0x7f], vec![])];
     let mut fn_type_idx: Vec<u32> = Vec::with_capacity(n_funcs);
     for func in &m.funcs {
@@ -5294,6 +4795,64 @@ pub fn compile_split_fn(
             (types.len() - 1) as u32
         }
     };
+
+    let mut extra_type_idx: Vec<u32> = Vec::new();
+    let mut extra_bodies: Vec<Vec<u8>> = Vec::new();
+    let softmmu_helpers = m.funcs.iter().any(touches_memory).then(|| {
+        let next_widx = group_base + k as u32;
+        softmmu::append_softmmu_helpers(
+            &mut types,
+            &mut extra_type_idx,
+            &mut extra_bodies,
+            next_widx,
+            default_softmmu_page_log2(),
+            false,
+        )
+    });
+
+    // Bodies in wasm-index order: one per function (`fidx` is its wrapper), then the k group functions,
+    // then the optional SoftMMU helper functions.
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_funcs + k + extra_bodies.len());
+    for (j, func) in m.funcs.iter().enumerate() {
+        if j == fidx {
+            bodies.push(emit_split_wrapper(
+                f,
+                entry_ordinal[0],
+                group_widx[block_group[0]],
+            )?);
+        } else {
+            bodies.push(emit_func(
+                m,
+                func,
+                &wasm_of,
+                &interp_leaf,
+                &types,
+                1,
+                shared_memory,
+                &[],
+                &[],
+                &[],
+                softmmu_helpers,
+            )?);
+        }
+    }
+    for g in 0..k {
+        bodies.push(emit_split_group(
+            m,
+            f,
+            &split,
+            &group_blocks[g],
+            &entry_blocks[g],
+            &wasm_of,
+            &interp_leaf,
+            &types,
+            1,
+            shared_memory,
+            &[],
+            softmmu_helpers,
+        )?);
+    }
+    bodies.extend(extra_bodies);
 
     // ---- assemble the module ----
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -5331,21 +4890,23 @@ pub fn compile_split_fn(
     uleb(&mut sec, 1);
     section(&mut out, 2, &sec);
 
-    // Function section (3): each function's type, then the k group functions (all the group sig).
+    // Function section (3): each function's type, then the k group functions, then SoftMMU helpers.
     let mut sec = Vec::new();
-    uleb(&mut sec, (n_funcs + k) as u64);
+    uleb(&mut sec, (n_funcs + k + extra_type_idx.len()) as u64);
     for &ti in &fn_type_idx {
         uleb(&mut sec, ti as u64);
     }
     for _ in 0..k {
         uleb(&mut sec, group_type as u64);
     }
+    for &ti in &extra_type_idx {
+        uleb(&mut sec, ti as u64);
+    }
     section(&mut out, 3, &sec);
 
-    // Global section (6): fuel (0), mapped (1), win (2) — the same index layout `emit_module` uses,
-    // since both share `emit_block_body`'s lowering (which reads `WIN_GLOBAL_IDX` at every call site).
+    // Global section (6): fuel (0), mapped (1), win (2), pagestate (3).
     let mut sec = Vec::new();
-    uleb(&mut sec, 3);
+    uleb(&mut sec, 4);
     sec.push(0x7e);
     sec.push(0x01);
     sec.push(OP_I64_CONST);
@@ -5356,18 +4917,21 @@ pub fn compile_split_fn(
     sec.push(OP_I64_CONST);
     sleb64(&mut sec, mapped as i64);
     sec.push(OP_END);
-    sec.push(0x7f); // win: i32, mutable, republished by each function's entry (#1312)
+    sec.push(0x7f);
+    sec.push(0x01);
+    sec.push(OP_I32_CONST);
+    sleb32(&mut sec, 0);
+    sec.push(OP_END);
+    sec.push(0x7f);
     sec.push(0x01);
     sec.push(OP_I32_CONST);
     sleb32(&mut sec, 0);
     sec.push(OP_END);
     section(&mut out, 6, &sec);
 
-    // Export section (7): every `f{j}` (the split function's is its wrapper), plus the `fuel` global so a
-    // host/test can seed a budget and verify OutOfFuel trap-point parity with the oracle (INVARIANTS #9),
-    // plus `win` so a relocating host can publish a fresh window base (#1312).
+    // Export section (7): every `f{j}`, plus fuel, mapped, win, pagestate.
     let mut sec = Vec::new();
-    uleb(&mut sec, (n_funcs + 2) as u64);
+    uleb(&mut sec, (n_funcs + 4) as u64);
     for (j, w) in wasm_of.iter().enumerate() {
         let name = format!("f{j}");
         uleb(&mut sec, name.len() as u64);
@@ -5375,16 +4939,17 @@ pub fn compile_split_fn(
         sec.push(0x00);
         uleb(&mut sec, w.unwrap() as u64);
     }
-    let name = "fuel";
-    uleb(&mut sec, name.len() as u64);
-    sec.extend_from_slice(name.as_bytes());
-    sec.push(0x03); // global export kind
-    uleb(&mut sec, FUEL_GLOBAL_IDX as u64);
-    let name = "win";
-    uleb(&mut sec, name.len() as u64);
-    sec.extend_from_slice(name.as_bytes());
-    sec.push(0x03); // global export kind
-    uleb(&mut sec, WIN_GLOBAL_IDX as u64);
+    for (name, idx) in [
+        ("fuel", FUEL_GLOBAL_IDX),
+        ("mapped", MAPPED_GLOBAL_IDX),
+        ("win", WIN_GLOBAL_IDX),
+        ("pagestate", PAGESTATE_GLOBAL_IDX),
+    ] {
+        uleb(&mut sec, name.len() as u64);
+        sec.extend_from_slice(name.as_bytes());
+        sec.push(0x03); // global export kind
+        uleb(&mut sec, idx as u64);
+    }
     section(&mut out, 7, &sec);
 
     code_section(&mut out, bodies);
@@ -5436,12 +5001,10 @@ fn emit_mem_state_load(cx: &FnCtx, code: &mut Vec<u8>) {
     uleb(code, MAPPED_GLOBAL_IDX as u64);
     code.push(OP_LOCAL_SET);
     uleb(code, cx.mapped_l as u64);
-    if cx.page_check.is_some() {
-        code.push(0x23); // global.get
-        uleb(code, PAGESTATE_GLOBAL_IDX as u64);
-        code.push(OP_LOCAL_SET);
-        uleb(code, cx.table_l as u64);
-    }
+    code.push(0x23); // global.get
+    uleb(code, PAGESTATE_GLOBAL_IDX as u64);
+    code.push(OP_LOCAL_SET);
+    uleb(code, cx.table_l as u64);
 }
 
 /// Whether any instruction of `f` reads or writes the window through a confined access, i.e. whether
@@ -5531,268 +5094,30 @@ fn emit_trap(code: &mut Vec<u8>, trap_code: i32) {
     code.push(OP_UNREACHABLE);
 }
 
-/// Slice-3 elision decision for one memory access: is `[addr+offset, addr+offset+width)` **provably**
-/// within `[0, mapped)` given the block-local upper bound tracked for the address SSA value? Uses the
-/// shared [`temen_ir::bounds`] proof — the same predicate the native JIT uses to elide (there it also
-/// drops the mask; here only the bounds-trap branch, keeping the clamp). Fail-closed: an unknown bound
-/// ([`UB_TOP`]) or any overflow yields `false` (emit the full check).
-fn elide_access(ubs: &[u64], addr: ValIdx, offset: u64, width: u64, mapped: u64) -> bool {
-    in_window(ub_at(ubs, addr), offset, width as u32, mapped)
-}
-
-/// Confine the effective address for a `width`-byte access under **trap-confinement** (§4, D38),
-/// leaving the confined 32-bit linear-memory address on the stack: trap `MemoryFault` unless
-/// `[addr + offset, addr + offset + width)` lies within `[0, mapped)` — exactly the trap-confinement
-/// `temen_mask::Window::checked`, overflow-free, so an out-of-window address faults instead of
-/// wrapping back in — then compute `win + (eff & MASK)`. The `& MASK` clamp is a no-op past the
-/// check (`eff < mapped ≤ reserved`), kept to mirror the native JIT's check+clamp lowering and to
-/// keep the following `i32.wrap` in-window as defense-in-depth.
-fn emit_confine(
+/// Translate a naturally-aligned §12 atomic effective address through SoftMMU, leaving its
+/// confined 32-bit physical linear-memory address on the wasm stack.
+///
+/// Natural alignment (`eff % width == 0`, with `width` 4 or 8) guarantees the access cannot cross
+/// a page boundary.
+fn emit_softmmu_atomic_addr(
     cx: &mut FnCtx,
     code: &mut Vec<u8>,
     addr_local: u32,
     offset: u64,
     width: u64,
-    elide: bool,
-    write: bool,
-) {
-    emit_confine_maybe_aligned(cx, code, addr_local, offset, width, false, elide, write)
-}
-
-/// Like [`emit_confine`] but, when `align`, also traps `MemoryFault` on a **misaligned** effective
-/// address (`eff % width != 0`) — the natural-alignment requirement §12 atomics carry (the
-/// interpreter's `check_align`), which a real hardware atomic would also raise. `width` is a power of
-/// two for the atomic types (4 or 8), so `width - 1` is the alignment mask.
-///
-/// **`elide` — the slice-3 redundant-bounds-check elision.** When the caller has *proven* the access
-/// in-window ([`temen_ir::bounds::in_window`] over the address's upper bound), the bounds-trap branch
-/// is redundant and skipped. The **`& MASK` clamp is always emitted** regardless of
-/// `elide` (escape safety, INVARIANTS #2): so a *wrong* proof here can only skip a trap the oracle
-/// would raise — a trap-parity divergence the interpreter differential catches — never a
-/// confinement escape. (The native JIT, which also drops the clamp on proof, is the escape-critical
-/// consumer of the same predicate; here we keep the clamp, a strictly safer subset.) The alignment
-/// trap is **independent of bounds** and is emitted whenever `align`, elided or not. The elision proof
-/// uses the emit-time `mapped` (`elide_access`): the declared window, which is always backed, so a
-/// proven access stays inside the window's bytes whatever the live [`MAPPED_GLOBAL_IDX`] size later
-/// says (#717). A live size that drops below it (a host denying a window one bound no longer
-/// describes) does not stop an elided access: what changed is page state inside the backed window,
-/// which only the paged check carries.
-///
-/// Under the page check the lowering is [`emit_paged_confine`], which takes no `elide`: its bound is
-/// one compare, and the page state it guards is dynamic.
-#[allow(clippy::too_many_arguments)]
-fn emit_confine_maybe_aligned(
-    cx: &mut FnCtx,
-    code: &mut Vec<u8>,
-    addr_local: u32,
-    offset: u64,
-    width: u64,
-    align: bool,
-    elide: bool,
     write: bool,
 ) {
     debug_assert!(
         cx.touches_mem,
         "`touches_memory` misses a confined instruction"
     );
-    match cx.page_check {
-        Some(page_log2) => {
-            emit_paged_confine(cx, code, addr_local, offset, width, align, write, page_log2)
-        }
-        // Unpaged, every in-window byte is readable and writable.
-        None => emit_unpaged_confine(cx, code, addr_local, offset, width, align, elide),
-    }
-}
-
-/// The unpaged lowering of [`emit_confine_maybe_aligned`]: the live-size bound (unless `elide`), the
-/// alignment trap, the NULL-guard compare, then the confined address.
-fn emit_unpaged_confine(
-    cx: &mut FnCtx,
-    code: &mut Vec<u8>,
-    addr_local: u32,
-    offset: u64,
-    width: u64,
-    align: bool,
-    elide: bool,
-) {
-    // eff = addr + offset (wrapping) — set before the bound check, so a fault there reports it
-    // (#2126). Past the check it is exact: `addr <= mapped - k`, and a proof (`elide`) fails on any
-    // overflow.
-    code.push(OP_LOCAL_GET);
-    uleb(code, addr_local as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, offset as i64);
-    code.push(0x7c); // i64.add → eff
-    code.push(OP_LOCAL_SET);
-    uleb(code, cx.ea_l as u64);
-    if !elide {
-        // Trap unless `addr + offset + width <= mapped`, with no overflow (`Window::checked`): with
-        // `k = offset + width`, trap iff `mapped < k` or `addr > mapped - k`. The bound is the
-        // **live** window size (#717: the `mapped` global, which the host re-syncs as the window
-        // grows, read through `mapped_l`), and no value the host writes there can wrap `mapped - k`
-        // into admitting more than the window — `mapped < k` is its own trap, not a subtraction that
-        // wraps (#1919). An access whose `offset + width` overflows is never admitted.
-        match offset.checked_add(width) {
-            Some(k) => {
-                code.push(OP_LOCAL_GET);
-                uleb(code, cx.mapped_l as u64);
-                code.push(OP_I64_CONST);
-                sleb64(code, k as i64);
-                code.push(0x54); // i64.lt_u: mapped < k ?
-                code.push(OP_LOCAL_GET);
-                uleb(code, addr_local as u64);
-                code.push(OP_LOCAL_GET);
-                uleb(code, cx.mapped_l as u64);
-                code.push(OP_I64_CONST);
-                sleb64(code, k as i64);
-                code.push(0x7d); // i64.sub → mapped - k (read only when mapped >= k)
-                code.push(0x56); // i64.gt_u: addr > mapped - k ?
-                code.push(0x72); // i32.or
-            }
-            None => {
-                code.push(OP_I32_CONST);
-                sleb32(code, 1);
-            }
-        }
-        emit_trap_if(cx, code);
-    }
-    if align {
-        emit_align_trap(cx, code, width);
-    }
-    emit_null_guard(cx, code); // never elided
-    emit_confined_addr(cx, code);
-}
-
-/// Leave the confined 32-bit linear-memory address of the access on the stack: `win + (eff & MASK)`.
-/// The `& MASK` clamp is unconditional (INVARIANTS #2) — a no-op past any check, and what keeps even
-/// an access a wrong proof or a wrong table admitted inside the window.
-fn emit_confined_addr(cx: &FnCtx, code: &mut Vec<u8>) {
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.ea_l as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, MASK as i64);
-    code.push(0x83); // i64.and → clamp (no-op past the check)
-    code.push(0xa7); // i32.wrap_i64
-    code.push(OP_LOCAL_GET);
-    uleb(code, 0); // win
-    code.push(0x6a); // i32.add → the confined linear-memory address
-}
-
-/// #2117 — the paged lowering of [`emit_confine_maybe_aligned`]: one exact check per access, then the
-/// confined address ([`emit_confined_addr`]). It traps `MemoryFault` exactly where the interpreter's
-/// `confine_checked` + `check_prot` do (INVARIANTS #9).
-///
-/// The driver writes the page-state table's **coverage** to `"mapped"` ([`build_pagestate_table`]'s
-/// contract): the table holds one state byte per page of `[0, mapped)`, and `mapped` is a whole
-/// number of pages. So for the access's last byte `last = addr + offset + width - 1`, `last < mapped`
-/// is both the interpreter's bound `addr + offset + width <= mapped` and the bound that keeps every
-/// page index below inside the table. The last byte's page is consulted first, then the first
-/// byte's, unless the access is `align`ed (of power-of-two `width` ≤ a page, it never crosses one).
-/// The second lookup is unconditional: when both bytes share a page it repeats the first, which
-/// measured cheaper in V8 than an `if` to skip it (#2099: 4–6% of a nim macro build). Never
-/// elided: page state is dynamic, and the bound is one compare.
-///
-/// **Wrapping.** `addr + offset`, or `last`, may wrap past `2^64`, which the interpreter faults. A
-/// wrapped `last` is below `offset + width`, and the NULL guard's pages are `Unmapped` in every table
-/// (seeded so, and refused to the page ops), so when `offset + width` fits under the guard the
-/// last-page consultation traps the access — before the first-page one could index past the table.
-/// Otherwise (no guard, or a large `offset`) an explicit `last < addr` compare traps it.
-///
-/// [`build_pagestate_table`]: ../temen_interp/bytecode/fn.build_pagestate_table.html
-#[allow(clippy::too_many_arguments)]
-fn emit_paged_confine(
-    cx: &mut FnCtx,
-    code: &mut Vec<u8>,
-    addr_local: u32,
-    offset: u64,
-    width: u64,
-    align: bool,
-    write: bool,
-    page_log2: u8,
-) {
-    // eff = addr + offset — the access's first byte, and the address every check below reports
-    // (#2126).
-    code.push(OP_LOCAL_GET);
-    uleb(code, addr_local as u64);
-    if offset != 0 {
-        code.push(OP_I64_CONST);
-        sleb64(code, offset as i64);
-        code.push(0x7c); // i64.add
-    }
-    code.push(OP_LOCAL_SET);
-    uleb(code, cx.ea_l as u64);
-    // An end past 2^64 is past every window: never admitted.
-    let k = offset.checked_add(width);
-    if k.is_none() {
-        code.push(OP_I32_CONST);
-        sleb32(code, 1);
-        emit_trap_if(cx, code);
-    }
-    if align {
-        emit_align_trap(cx, code, width);
-    }
-    // lp = last = eff + (width - 1); trap unless last < mapped.
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.ea_l as u64);
-    if width > 1 {
-        code.push(OP_I64_CONST);
-        sleb64(code, (width - 1) as i64);
-        code.push(0x7c); // i64.add
-    }
-    code.push(OP_LOCAL_TEE);
-    uleb(code, cx.lp_l as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.mapped_l as u64);
-    code.push(0x5a); // i64.ge_u → last at or past the table's end?
-    emit_trap_if(cx, code);
-    let guard_traps_wrap = matches!((cx.null_guard, k), (Some(g), Some(k)) if k <= g);
-    if !guard_traps_wrap {
-        // last < addr ⇔ addr + offset + width - 1 wrapped.
-        code.push(OP_LOCAL_GET);
-        uleb(code, cx.lp_l as u64);
-        code.push(OP_LOCAL_GET);
-        uleb(code, addr_local as u64);
-        code.push(0x54); // i64.lt_u
-        emit_trap_if(cx, code);
-    }
-    // The last byte's page, then the first byte's.
-    emit_page_of(code, cx.lp_l, page_log2);
-    emit_page_state_check(cx, code, write);
-    if width > 1 && !align {
-        emit_page_of(code, cx.ea_l, page_log2);
-        emit_page_state_check(cx, code, write);
-    }
-    emit_confined_addr(cx, code);
-}
-
-/// Push the index of the page holding the address in `local`: `local >> page_log2`.
-fn emit_page_of(code: &mut Vec<u8>, local: u32, page_log2: u8) {
-    code.push(OP_LOCAL_GET);
-    uleb(code, local as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, page_log2 as i64);
-    code.push(0x88); // i64.shr_u
-}
-
-/// Consume an i64 page index and trap `MemoryFault` unless that page admits the access: a load any
-/// committed page (`Rw`/`Ro`; only `Unmapped` = 0 traps), a store only an `Rw` (1) page. The index is
-/// within the table: [`emit_paged_confine`] bounded it first.
-fn emit_page_state_check(cx: &mut FnCtx, code: &mut Vec<u8>, write: bool) {
-    code.push(0xa7); // i32.wrap_i64
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.table_l as u64);
-    code.push(0x6a); // i32.add
-    code.push(0x2d); // i32.load8_u → the page's state byte
-    uleb(code, 0); // align
-    uleb(code, 0); // offset
-    if write {
-        code.push(OP_I32_CONST);
-        sleb64(code, 1);
-        code.push(0x47); // i32.ne
-    } else {
-        code.push(0x45); // i32.eqz
-    }
-    emit_trap_if(cx, code);
+    let helpers = cx
+        .softmmu
+        .expect("SoftMMU helpers present whenever function touches memory");
+    softmmu::emit_softmmu_translate_prefix(
+        cx, code, addr_local, offset, width, true, write, helpers,
+    );
+    softmmu::emit_softmmu_paddr(cx, code, helpers);
 }
 
 /// Consume an i32 condition and trap `MemoryFault` when it is non-zero: branch out to the function's
@@ -5867,330 +5192,6 @@ fn emit_align_trap(cx: &mut FnCtx, code: &mut Vec<u8>, width: u64) {
     emit_trap_if(cx, code);
     code.push(OP_END);
     cx.depth -= 1;
-}
-
-/// The NULL-guard extent to **emit** for `m`: [`temen_ir::module_null_guard`] (unconditional, #1094),
-/// but no-op'd (→ `None`) for a window smaller than the guard — mirroring `Mem::seed_null_guard`, which
-/// skips the seed there. Without this a sub-guard confined child (e.g. a 1 KiB window declared
-/// `memory 10`) would get a guard check covering its whole window and trap every access, diverging from
-/// the interpreter oracle (which seeds no guard for that window).
-fn emit_null_guard_extent(m: &temen_ir::Module) -> Option<u64> {
-    let g = temen_ir::module_null_guard();
-    let win = m.memory.as_ref().map_or(0, |mem| 1u64 << mem.size_log2);
-    (g <= win).then_some(g)
-}
-
-/// The experimental **NULL-page guard** check ([`compile_module_tierup_nullguard`], a measurement
-/// mode): trap when the access's first byte lands below `guard`. A *bottom* guard needs no
-/// last-byte consultation — an access starting at or above `guard` cannot reach down into
-/// `[0, guard)` — so this is one compare + never-taken branch, the cheap lowering the NULL-trap
-/// design weighs against full paged mode. Masked into the same clamp domain as the access itself.
-/// No-op when unguarded, and under the page check, whose table holds the guard's pages `Unmapped`
-/// (#2105).
-fn emit_null_guard(cx: &mut FnCtx, code: &mut Vec<u8>) {
-    let (Some(guard), None) = (cx.null_guard, cx.page_check) else {
-        return;
-    };
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.ea_l as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, MASK as i64);
-    code.push(0x83); // i64.and — same clamp domain as the access itself
-    code.push(OP_I64_CONST);
-    sleb64(code, guard as i64);
-    code.push(0x54); // i64.lt_u → first byte below the guard?
-    emit_trap_if(cx, code);
-}
-
-/// #2126 — a span's checks report its base, as the oracle's `confine_span` / `check_prot_span` do:
-/// put it where the fault block reads the address ([`emit_fault_block_close`]).
-fn emit_span_fault_addr(cx: &FnCtx, code: &mut Vec<u8>, base_local: u32) {
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(OP_LOCAL_SET);
-    uleb(code, cx.ea_l as u64);
-}
-
-/// Open `if len != 0 {` for a bulk op — the caller emits the confined op inside and closes with a
-/// matching `OP_END` (`cx.depth -= 1`). A zero-length bulk op is a no-op that must never fault (see
-/// the lowering comment), so the entire span-check + `memory.fill`/`.copy` lives under this guard.
-fn emit_bulk_guard_open(cx: &mut FnCtx, code: &mut Vec<u8>, len_local: u32) {
-    code.push(OP_LOCAL_GET);
-    uleb(code, len_local as u64);
-    code.push(0x50); // i64.eqz → (len == 0)
-    code.push(0x45); // i32.eqz → (len != 0)
-    code.push(OP_IF);
-    code.push(BLOCKTYPE_VOID);
-    cx.depth += 1;
-}
-
-/// **Whole-span confinement** for a bulk op (`memory.copy`/`memory.fill`) — the `len`-is-a-value
-/// analogue of [`emit_confine`], and the security hinge for D62 bulk memory. Traps `MemoryFault` unless
-/// the span `[base, base+len)` lies within `[0, live_mapped)` — matching the interpreter's
-/// `confine_span`/`check_prot_span` net behaviour (a span above the live `mapped` is uncommitted →
-/// faults), and keeping every accessed byte inside the physical window (never the adjacent linear
-/// memory). The bound is the **live** window size read from the [`MAPPED_GLOBAL_IDX`] global (#717),
-/// not a baked constant, so a `vm_map`-grown span no longer faults where the interpreter admits it. The
-/// check is **overflow-safe**: `base > live_mapped`, then (only once `base <= live_mapped`)
-/// `len > live_mapped - base`, so `live_mapped - base` can't underflow and `base + len` can't overflow.
-///
-/// Called **inside an `if len != 0` guard** (see the lowering in `emit_block_body`), so `len >= 1`
-/// here and a passed check guarantees `base < live_mapped` — making [`emit_win_addr`]'s mask a no-op.
-/// Emits nothing to the operand stack; call [`emit_win_addr`] afterwards for each span's confined
-/// address.
-fn emit_span_check(cx: &mut FnCtx, code: &mut Vec<u8>, base_local: u32, len_local: u32) {
-    debug_assert!(
-        cx.touches_mem,
-        "`touches_memory` misses a bulk-memory instruction"
-    );
-    emit_span_fault_addr(cx, code, base_local);
-    // trap if base > live_mapped  (#717: the `mapped` global's live window size, via `mapped_l`)
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.mapped_l as u64);
-    code.push(0x56); // i64.gt_u
-    emit_trap_if(cx, code);
-    // trap if len > live_mapped - base
-    code.push(OP_LOCAL_GET);
-    uleb(code, len_local as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.mapped_l as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(0x7d); // i64.sub → live_mapped - base (base <= live_mapped here)
-    code.push(0x56); // i64.gt_u: len > live_mapped - base
-    emit_trap_if(cx, code);
-    // #1004: NULL-guard low bound for a marked module — trap if the span dips into the reserved
-    // `[0, guard)` region. Called inside `if len != 0`, so `len >= 1` and `base` is the span's
-    // lowest byte: `base >= guard` proves every byte is at or above the guard (a *bottom* region
-    // needs no last-byte check, #750's note). This is the span analogue of the scalar
-    // [`emit_null_guard`] — with it, bulk-memory functions of a marked module emit (they no longer
-    // leave the subset in `analyze` / the tier-up fixpoint), trapping exactly where the
-    // interpreter's `check_prot_span` faults on the `Unmapped` guard pages. Paged, the per-page walk
-    // does it: the table holds the guard's pages `Unmapped` (#2105).
-    if let (Some(guard), None) = (cx.null_guard, cx.page_check) {
-        code.push(OP_LOCAL_GET);
-        uleb(code, base_local as u64);
-        code.push(OP_I64_CONST);
-        sleb64(code, MASK as i64);
-        code.push(0x83); // i64.and — same clamp domain as the access itself
-        code.push(OP_I64_CONST);
-        sleb64(code, guard as i64);
-        code.push(0x54); // i64.lt_u → base below the guard?
-        emit_trap_if(cx, code);
-    }
-}
-
-/// #1081 — the **paged bulk-memory per-page walk**: the span analogue of [`emit_paged_confine`]. For a
-/// span `[base, base+len)` that has already passed [`emit_span_check`] (so it lies within `[0, mapped)`
-/// and every page has a live `"pagestate"` entry), walk each window-relative page it touches and trap
-/// `MemoryFault` where the interpreter's [`check_prot_span`](../temen_interp) would: an `Unmapped` page
-/// anywhere in the span (read or write), or a non-`Rw` page for a write. This is what lets a
-/// bulk-memory function tier up under paged mode (it was excluded before — the per-page walk being the
-/// missing piece). No-op when `page_check` is `None` (unpaged: byte-identical to before). The masking
-/// is unchanged and unconditional; a wrong page table is a trap-parity divergence the coop differential
-/// catches (INVARIANTS #9), never a confinement escape (#2 — the span check has already confined the
-/// bytes to `[0, mapped)`).
-///
-/// #2099: a `short` span, of a constant length no longer than a page, touches at most two pages, so
-/// it looks up its last byte's and first byte's, as a scalar access does, with no loop.
-fn emit_span_page_check(
-    cx: &mut FnCtx,
-    code: &mut Vec<u8>,
-    base_local: u32,
-    len_local: u32,
-    short: Option<u64>,
-    write: bool,
-) {
-    let Some(page_log2) = cx.page_check else {
-        return;
-    };
-    emit_span_fault_addr(cx, code, base_local);
-    if let Some(n) = short.filter(|&n| n <= 1 << page_log2) {
-        code.push(OP_LOCAL_GET);
-        uleb(code, base_local as u64);
-        code.push(OP_I64_CONST);
-        sleb64(code, (n - 1) as i64);
-        code.push(0x7c); // i64.add → the last byte
-        code.push(OP_I64_CONST);
-        sleb64(code, page_log2 as i64);
-        code.push(0x88); // i64.shr_u
-        emit_page_state_check(cx, code, write);
-        if n > 1 {
-            emit_page_of(code, base_local, page_log2);
-            emit_page_state_check(cx, code, write);
-        }
-        return;
-    }
-    let (page_l, last_l) = (cx.span_page_l, cx.span_last_page_l);
-    // page_l = (base & MASK) >> page_log2  — the span's first window-relative page.
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, MASK as i64);
-    code.push(0x83); // i64.and (clamp; a no-op past emit_span_check, defensive like the scalar path)
-    code.push(OP_I64_CONST);
-    sleb64(code, page_log2 as i64);
-    code.push(0x88); // i64.shr_u
-    code.push(OP_LOCAL_SET);
-    uleb(code, page_l as u64);
-    // last_l = ((base + len - 1) & MASK) >> page_log2  — the span's last page (len >= 1 in the guard).
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, len_local as u64);
-    code.push(0x7c); // i64.add
-    code.push(OP_I64_CONST);
-    sleb64(code, 1);
-    code.push(0x7d); // i64.sub → base + len - 1
-    code.push(OP_I64_CONST);
-    sleb64(code, MASK as i64);
-    code.push(0x83); // i64.and
-    code.push(OP_I64_CONST);
-    sleb64(code, page_log2 as i64);
-    code.push(0x88); // i64.shr_u
-    code.push(OP_LOCAL_SET);
-    uleb(code, last_l as u64);
-    // block { loop { if page_l > last_l: break; check(page_l); page_l += 1; continue } }
-    code.push(OP_BLOCK);
-    code.push(BLOCKTYPE_VOID);
-    cx.depth += 1;
-    code.push(OP_LOOP);
-    code.push(BLOCKTYPE_VOID);
-    cx.depth += 1;
-    // if page_l > last_l → br out of the block (relative depth 1 from inside the loop).
-    code.push(OP_LOCAL_GET);
-    uleb(code, page_l as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, last_l as u64);
-    code.push(0x56); // i64.gt_u
-    code.push(0x0d); // br_if
-    uleb(code, 1);
-    // state = pagestate[page_l]  (the table base, via `table_l`; window-relative page index).
-    code.push(OP_LOCAL_GET);
-    uleb(code, cx.table_l as u64);
-    code.push(OP_LOCAL_GET);
-    uleb(code, page_l as u64);
-    code.push(0xa7); // i32.wrap_i64
-    code.push(0x6a); // i32.add
-    code.push(0x2d); // i32.load8_u
-    uleb(code, 0); // align
-    uleb(code, 0); // offset
-    if write {
-        // A store is admitted only on an `Rw` (1) page.
-        code.push(OP_I32_CONST);
-        sleb64(code, 1);
-        code.push(0x47); // i32.ne
-    } else {
-        // A load is admitted on anything committed (`Rw`/`Ro`) — only `Unmapped` (0) traps.
-        code.push(0x45); // i32.eqz
-    }
-    emit_trap_if(cx, code);
-    // page_l += 1; continue the loop.
-    code.push(OP_LOCAL_GET);
-    uleb(code, page_l as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, 1);
-    code.push(0x7c); // i64.add
-    code.push(OP_LOCAL_SET);
-    uleb(code, page_l as u64);
-    code.push(OP_BR);
-    uleb(code, 0); // → loop header
-    code.push(OP_END); // end loop
-    cx.depth -= 1;
-    code.push(OP_END); // end block
-    cx.depth -= 1;
-}
-
-/// Push the confined linear-memory address `win + (base & MASK)` (an `i32`) for a bulk-op span whose
-/// `base` local has already passed [`emit_span_check`] (so `base < mapped ≤ 2^32` and the `& MASK` is a
-/// no-op clamp, mirroring the scalar path's defense-in-depth). `mapped ≤ 2^32` on wasm32, so the later
-/// `i32.wrap` of a checked `len` is exact.
-fn emit_win_addr(code: &mut Vec<u8>, base_local: u32) {
-    code.push(OP_LOCAL_GET);
-    uleb(code, base_local as u64);
-    code.push(OP_I64_CONST);
-    sleb64(code, MASK as i64);
-    code.push(0x83); // i64.and → clamp into the window
-    code.push(0xa7); // i32.wrap_i64
-    code.push(OP_LOCAL_GET);
-    uleb(code, 0); // win
-    code.push(0x6a); // i32.add
-}
-
-/// #2099 — the most bytes a bulk op of a constant length moves as loads and stores, where V8 would
-/// call C for `memory.copy`/`memory.fill`. nim's aggregate assignments are mostly 16 or 24 bytes
-/// (#2177, where the Cranelift JIT inlines copies of up to 64).
-const INLINE_BULK_MAX: i64 = 32;
-
-/// #2099 — the length of a **short** bulk op: its `len` is one of its block's constants (`consts`,
-/// numbered as its values), of `1..=`[`INLINE_BULK_MAX`] bytes.
-fn short_len(consts: &[Option<i64>], len: temen_ir::ValIdx) -> Option<u64> {
-    match consts.get(len as usize) {
-        Some(&Some(n)) if (1..=INLINE_BULK_MAX).contains(&n) => Some(n as u64),
-        _ => None,
-    }
-}
-
-/// #2099 — copy a short span's `n` bytes, both spans checked, as loads and stores: every word is
-/// loaded before the first is stored, so overlapping spans copy as `memory.copy` does.
-fn emit_inline_copy(code: &mut Vec<u8>, dst_local: u32, src_local: u32, n: u64) {
-    for (off, w) in bulk_words(n) {
-        emit_win_addr(code, dst_local);
-        emit_win_addr(code, src_local);
-        code.push(word_ops(w).0);
-        uleb(code, 0); // align
-        uleb(code, off);
-    }
-    // Each word sits on the stack above its destination address, the last word on top.
-    for (off, w) in bulk_words(n).rev() {
-        code.push(word_ops(w).1);
-        uleb(code, 0); // align
-        uleb(code, off);
-    }
-}
-
-/// #2099 — fill a short span's `n` bytes, checked, with the low byte of the `i32` in `val_local`, as
-/// stores of that byte repeated across a word: `(val & 0xff) * 0x0101…`.
-fn emit_inline_fill(code: &mut Vec<u8>, dst_local: u32, val_local: u32, n: u64) {
-    for (off, w) in bulk_words(n) {
-        emit_win_addr(code, dst_local);
-        code.push(OP_LOCAL_GET);
-        uleb(code, val_local as u64);
-        code.push(0xad); // i64.extend_i32_u
-        code.push(OP_I64_CONST);
-        sleb64(code, 0xff);
-        code.push(0x83); // i64.and
-        code.push(OP_I64_CONST);
-        sleb64(code, 0x0101_0101_0101_0101);
-        code.push(0x7e); // i64.mul
-        if w < 8 {
-            code.push(0xa7); // i32.wrap_i64: a narrower store keeps the low bytes
-        }
-        code.push(word_ops(w).1);
-        uleb(code, 0); // align
-        uleb(code, off);
-    }
-}
-
-/// The words of a short span of `n` bytes, as `(offset, width)`: its 8-byte words, then a 4-, 2- and
-/// 1-byte word for the bits of `n % 8`, each after the 8-byte words and the wider tail words.
-fn bulk_words(n: u64) -> impl DoubleEndedIterator<Item = (u64, u64)> {
-    let tail = [4, 2, 1].into_iter().filter(move |w| n & w != 0);
-    (0..n / 8)
-        .map(|i| (8 * i, 8))
-        .chain(tail.map(move |w| (n & !(2 * w - 1), w)))
-}
-
-/// The load and the store of a `w`-byte word ([`bulk_words`]): `i64` for 8 bytes, else `i32`.
-fn word_ops(w: u64) -> (u8, u8) {
-    match w {
-        8 => (0x29, 0x37), // i64.load, i64.store
-        4 => (0x28, 0x36), // i32.load, i32.store
-        2 => (0x2f, 0x3b), // i32.load16_u, i32.store16
-        _ => (0x2d, 0x3a), // i32.load8_u, i32.store8
-    }
 }
 
 /// Push branch args onto the operand stack, then pop them into the target block's param locals in
@@ -6473,7 +5474,6 @@ fn emit_block_body(
     k: usize,
     b: &Block,
     value_types: &[ValType],
-    mapped: u64,
     wasm_of: &[Option<u32>],
     interp_leaf: &[bool],
     types: &[(Vec<u8>, Vec<u8>)],
@@ -6485,17 +5485,10 @@ fn emit_block_body(
     let is_xmod = |i: usize| cross_module.get(i).copied().unwrap_or(false);
     let mut next_val = b.inputs(); // where the next instruction's results land
 
-    // Slice-3 confinement-check elision: a block-local **upper-bound** map over SSA values, in
-    // lockstep with the value numbering `next_val` drives (block params and captures carry no bound
-    // → `UB_TOP`; bounds do not cross block boundaries). At each memory access, `elide_access`
-    // consults the address value's bound via the shared `temen_ir::bounds` proof to decide whether
-    // the runtime bounds check is redundant. Kept aligned to `next_val` by construction below — a
-    // misalignment could only mis-elide (a trap-parity divergence the differential catches; never an
-    // escape, since the `& MASK` clamp is always emitted).
-    let mut ubs: Vec<u64> = vec![UB_TOP; b.inputs()];
-    // #2099: the block's `i64.const` values, numbered as `ubs` is — what makes a bulk op short
-    // ([`short_len`]).
+    // Track `i64.const` values (for `Shl` alignment propagation) and guaranteed trailing-zero bits
+    // (`align_tz`) so provably aligned loads/stores elide the SoftMMU page-crossing split check.
     let mut consts: Vec<Option<i64>> = vec![None; b.inputs()];
+    let mut align_tz: Vec<u8> = vec![0; b.inputs()];
     let get = |code: &mut Vec<u8>, cx: &FnCtx, v: temen_ir::ValIdx| {
         code.push(OP_LOCAL_GET);
         uleb(code, cx.local_of[k][v as usize] as u64);
@@ -6601,17 +5594,20 @@ fn emit_block_body(
             Inst::Load {
                 op, addr, offset, ..
             } => {
-                let (opcode, width, _) = load_op(*op)?;
-                emit_confine(
+                let (_, width, _) = load_op(*op)?;
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
+                softmmu::emit_softmmu_load(
                     cx,
                     code,
+                    *op,
                     cx.local_of[k][*addr as usize],
                     *offset,
-                    width,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
-                    false, // read
-                );
-                code.extend_from_slice(&[opcode, 0x00, 0x00]); // align=1, offset=0
+                    aligned,
+                    helpers,
+                )?;
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::Store {
@@ -6621,35 +5617,35 @@ fn emit_block_body(
                 offset,
                 ..
             } => {
-                let (opcode, width) = store_op(*op)?;
-                emit_confine(
+                let (_, width) = store_op(*op)?;
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
+                softmmu::emit_softmmu_store(
                     cx,
                     code,
+                    *op,
                     cx.local_of[k][*addr as usize],
+                    cx.local_of[k][*value as usize],
                     *offset,
-                    width,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
-                    true, // write
-                );
-                get(code, cx, *value);
-                code.extend_from_slice(&[opcode, 0x00, 0x00]); // align=1, offset=0
+                    aligned,
+                    helpers,
+                )?;
             }
             // ---- §12 atomics ----------------------------------------------------------------------
-            // Each confines + natural-align-traps the effective address, then runs the hardware
-            // atomic over a shared memory and the plain memory op over an unshared one
-            // ([`emit_atomic`]).
+            // Each translates + natural-align-traps via SoftMMU, then runs the hardware atomic over
+            // a shared memory and the plain memory op over an unshared one ([`emit_atomic`]).
             Inst::AtomicLoad {
                 ty, addr, offset, ..
             } => {
                 let (load, _store, width) = atomic_ops(*ty);
-                emit_confine_maybe_aligned(
+                emit_softmmu_atomic_addr(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
                     *offset,
                     width,
-                    true,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
                     false, // read
                 );
                 match cx.shared {
@@ -6666,14 +5662,12 @@ fn emit_block_body(
                 ..
             } => {
                 let (_load, store, width) = atomic_ops(*ty);
-                emit_confine_maybe_aligned(
+                emit_softmmu_atomic_addr(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
                     *offset,
                     width,
-                    true,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
                     true, // write
                 );
                 get(code, cx, *value);
@@ -6692,14 +5686,12 @@ fn emit_block_body(
             } => {
                 let (load, store, width) = atomic_ops(*ty);
                 let res = cx.local_of[k][next_val]; // holds the returned **old** value
-                emit_confine_maybe_aligned(
+                emit_softmmu_atomic_addr(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
                     *offset,
                     width,
-                    true,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
                     true, // write (RMW/cmpxchg may store)
                 );
                 if cx.shared {
@@ -6741,14 +5733,12 @@ fn emit_block_body(
             } => {
                 let (load, store, width) = atomic_ops(*ty);
                 let res = cx.local_of[k][next_val]; // holds the returned **old** value
-                emit_confine_maybe_aligned(
+                emit_softmmu_atomic_addr(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
                     *offset,
                     width,
-                    true,
-                    elide_access(&ubs, *addr, *offset, width, mapped),
                     true, // write (RMW/cmpxchg may store)
                 );
                 if cx.shared {
@@ -6782,67 +5772,30 @@ fn emit_block_body(
                 }
                 next_val += 1; // res holds the old value
             }
-            // ---- bulk memory (D62): whole-span confinement, then `memory.fill`/`memory.copy` ----
-            // The security hinge. The whole op runs under `if len != 0`, mirroring the interpreter's
-            // `if len == 0 { return Ok }` short-circuit: a bulk op that touches no byte is an
-            // unconditional no-op — it must NOT fault even at a wild base (and wasm's own
-            // `memory.fill`/`.copy` would otherwise bounds-check the base *before* its `n == 0`
-            // early-out, faulting a masked-but-out-of-linear-memory address). Inside the guard
-            // `emit_span_check` traps unless the whole span is in `[0, mapped)`; then `emit_win_addr`
-            // masks each base into the window (a no-op past the check) — same net confinement as the
-            // per-byte `Store` path, proven once per span. `len` (i64) is `i32.wrap`ped after the
-            // check (exact, since `len <= mapped <= 2^32`); `val` is already the i32 fill byte.
-            //
-            // #2099: a **short** op, whose `len` is a constant of at most [`INLINE_BULK_MAX`] bytes
-            // ([`short_len`]), takes the same checks, its page walk as two lookups, and then moves
-            // its bytes as loads and stores ([`emit_inline_copy`], [`emit_inline_fill`]): V8 lowers
-            // `memory.copy`/`.fill` to a C call.
+            // ---- bulk memory (D62 / #3446): page-chunked SoftMMU helpers ----
             Inst::MemFill { dst, val, len } => {
-                let dl = cx.local_of[k][*dst as usize];
-                let ll = cx.local_of[k][*len as usize];
-                let short = short_len(&consts, *len);
-                emit_bulk_guard_open(cx, code, ll);
-                emit_span_check(cx, code, dl, ll);
-                emit_span_page_check(cx, code, dl, ll, short, true); // #1081: paged per-page walk (write)
-                match short {
-                    Some(n) => emit_inline_fill(code, dl, cx.local_of[k][*val as usize], n),
-                    None => {
-                        emit_win_addr(code, dl); // dest addr (i32)
-                        get(code, cx, *val); // fill byte (already i32)
-                        get(code, cx, *len);
-                        code.push(0xa7); // i32.wrap_i64 → size (i32)
-                        code.extend_from_slice(&[0xFC, 0x0B, 0x00]); // memory.fill mem=0
-                    }
-                }
-                code.push(OP_END); // close `if len != 0`
-                cx.depth -= 1;
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                code.push(OP_LOCAL_GET);
+                uleb(code, 1); // env
+                get(code, cx, *dst);
+                get(code, cx, *val);
+                get(code, cx, *len);
+                code.push(OP_CALL);
+                uleb(code, helpers.memfill as u64);
             }
-            // `memory.copy` is overlap-safe, so it lowers both `MemCopy` (non-overlapping) and
-            // `MemMove` (overlap-safe) — the stronger op is always a correct refinement.
             Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
-                let dl = cx.local_of[k][*dst as usize];
-                let sl = cx.local_of[k][*src as usize];
-                let ll = cx.local_of[k][*len as usize];
-                let short = short_len(&consts, *len);
-                emit_bulk_guard_open(cx, code, ll);
-                // #2677: check `src` completely (bounds + pages) before `dst`, matching the
-                // bytecode/JIT/tree-walker oracle fault-address order when both spans fault.
-                emit_span_check(cx, code, sl, ll);
-                emit_span_page_check(cx, code, sl, ll, short, false); // #1081: paged per-page walk (read src)
-                emit_span_check(cx, code, dl, ll);
-                emit_span_page_check(cx, code, dl, ll, short, true); //  #1081: paged per-page walk (write dst)
-                match short {
-                    Some(n) => emit_inline_copy(code, dl, sl, n),
-                    None => {
-                        emit_win_addr(code, dl); // dest addr (i32)
-                        emit_win_addr(code, sl); // src addr (i32)
-                        get(code, cx, *len);
-                        code.push(0xa7); // i32.wrap_i64 → size (i32)
-                        code.extend_from_slice(&[0xFC, 0x0A, 0x00, 0x00]); // memory.copy dst=0 src=0
-                    }
-                }
-                code.push(OP_END); // close `if len != 0`
-                cx.depth -= 1;
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                code.push(OP_LOCAL_GET);
+                uleb(code, 1); // env
+                get(code, cx, *dst);
+                get(code, cx, *src);
+                get(code, cx, *len);
+                code.push(OP_CALL);
+                uleb(code, helpers.memcopy as u64);
             }
             // ---- scalar floats (all 1:1 with core wasm) ----
             Inst::ConstF32(bits) => {
@@ -7062,17 +6015,18 @@ fn emit_block_body(
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::V128Load { addr, offset, .. } => {
-                emit_confine(
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
+                softmmu::emit_softmmu_v128_load(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
                     *offset,
-                    16,
-                    elide_access(&ubs, *addr, *offset, 16, mapped),
-                    false, // read
+                    aligned,
+                    helpers,
                 );
-                emit_simd(code, 0); // v128.load
-                code.extend_from_slice(&[0x00, 0x00]); // align=1, offset=0 (offset folded in)
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::V128Store {
@@ -7081,18 +6035,19 @@ fn emit_block_body(
                 offset,
                 ..
             } => {
-                emit_confine(
+                let helpers = cx
+                    .softmmu
+                    .expect("SoftMMU helpers present whenever function touches memory");
+                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
+                softmmu::emit_softmmu_v128_store(
                     cx,
                     code,
                     cx.local_of[k][*addr as usize],
+                    cx.local_of[k][*value as usize],
                     *offset,
-                    16,
-                    elide_access(&ubs, *addr, *offset, 16, mapped),
-                    true, // write
+                    aligned,
+                    helpers,
                 );
-                get(code, cx, *value);
-                emit_simd(code, 11); // v128.store
-                code.extend_from_slice(&[0x00, 0x00]);
             }
             Inst::Splat { shape, a } => {
                 get(code, cx, *a);
@@ -7323,15 +6278,11 @@ fn emit_block_body(
             }
             _ => return Err(Error::Unsupported("instruction outside the v1 subset")),
         }
-        // Keep `ubs` in lockstep with the value numbering `next_val` drives. An instruction that
-        // produced exactly one result gets its (possibly-`UB_TOP`) modeled bound; zero- or
-        // multi-result instructions (stores, fences, calls, cmpxchg pairs) get `UB_TOP` per new
-        // value. `ub_of` reads only operands (values defined earlier, already in `ubs`).
         if next_val == val_before + 1 {
-            let bound = ub_of(inst, &ubs);
-            ubs.push(bound);
+            let tz = softmmu::tz_of(inst, &align_tz, &consts);
+            align_tz.push(tz);
         } else {
-            ubs.resize(next_val, UB_TOP);
+            align_tz.resize(next_val, 0);
         }
         consts.resize(next_val, None);
         if let Inst::ConstI64(v) = inst {
@@ -7340,9 +6291,9 @@ fn emit_block_body(
     }
     debug_assert_eq!(next_val, value_types.len());
     debug_assert_eq!(
-        ubs.len(),
+        align_tz.len(),
         value_types.len(),
-        "ubs must stay in lockstep with values"
+        "align_tz must stay in lockstep with values"
     );
 
     match &b.term {

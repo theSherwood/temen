@@ -1575,7 +1575,15 @@ pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Regi
         let header = WindowHeader::new(maximum, true);
         foreign_mem::mint(&header, initial, maximum).map(std::sync::Arc::new)
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        let reserved = (1u64 << temen_ir::DEFAULT_RESERVED_LOG2).max(initial);
+        Some(std::sync::Arc::new(temen_mem::Region::sparse_paged(
+            reserved,
+            temen_mem::host_page_size(),
+        )))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     {
         temen_mem::Region::growable(initial, temen_mem::host_page_size()).map(std::sync::Arc::new)
     }
@@ -1843,10 +1851,14 @@ pub extern "C" fn temen_x2_open(
                 cfg.external_region = Some(win);
             } else {
                 let page = temen_mem::host_page_size();
-                let Some(flat) = temen_mem::Region::owned_zeroed(1u64 << win_log2, page) else {
-                    return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-                };
-                cfg.external_region = Some(std::sync::Arc::new(flat));
+                let reserved = (1u64
+                    << cfg
+                        .reserved_size_log2
+                        .unwrap_or(temen_ir::default_reserved_log2()))
+                .max(1u64 << win_log2);
+                cfg.external_region = Some(std::sync::Arc::new(temen_mem::Region::sparse_paged(
+                    reserved, page,
+                )));
             }
         }
         let table_log2 = if can_emit_root && shimmable {

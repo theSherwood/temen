@@ -1394,7 +1394,6 @@ fn x2_shell_pipeline_and_external_cmds_match_oracle() {
 /// Thread B's already-entered paged emitted call WITHOUT Thread B bouncing first.
 #[test]
 fn x2_live_pagestate_visible_across_threads_without_bounce() {
-    use std::sync::atomic::AtomicU8;
     let page = temen_mem::host_page_size();
     let target_off = 65536u64;
     let target_pg = (target_off / page) as usize;
@@ -1459,9 +1458,9 @@ block 0 () {{
         )
     };
 
-    for (label, op, prot, want_byte) in [
-        ("unmap", 1u32, None, 0u8),
-        ("protect_ro", 2u32, Some(1i64), 2u8),
+    for (label, op, prot, want_flags) in [
+        ("unmap", 1u32, None, 0u32),
+        ("protect_ro", 2u32, Some(1i64), 1u32),
     ] {
         let src = make_src(op, prot);
         let m = temen_text::parse_module(&src).expect("parse #2592 module");
@@ -1476,8 +1475,8 @@ block 0 () {{
                 size: u64::MAX,
             },
         });
-        let seen_before = Arc::new(AtomicU8::new(255));
-        let seen_after = Arc::new(AtomicU8::new(255));
+        let seen_before = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let seen_after = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
         let ver_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let ver_after = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let sb = Arc::clone(&seen_before);
@@ -1495,11 +1494,13 @@ block 0 () {{
             },
             spill_words: 0,
             run: Arc::new(move |call| {
-                // Capture the live pagestate pointer ONCE on entry and NEVER bounce.
+                // Capture the live SoftMMU u32 PTE pointer ONCE on entry and NEVER bounce.
                 let (ps_ptr, ps_len) = call.pagestate().expect("paged call must have pagestate");
-                assert!(target_pg < ps_len);
-                let before = unsafe { *ps_ptr.add(target_pg) };
-                sb.store(before, Ordering::Release);
+                assert!(target_pg * 4 < ps_len);
+                let pte_slot =
+                    unsafe { &*(ps_ptr.cast::<std::sync::atomic::AtomicU32>().add(target_pg)) };
+                let before = pte_slot.load(Ordering::Acquire);
+                sb.store(before & 3, Ordering::Release);
                 vb.store(call.pagestate_version(), Ordering::Release);
 
                 // Signal ready=1 at 16384 in shared window memory, then wait for go=1 at 16392.
@@ -1511,14 +1512,12 @@ block 0 () {{
                     std::thread::yield_now();
                 }
 
-                // Read the SAME pagestate pointer without bouncing!
-                let after = unsafe {
-                    (*(ps_ptr.add(target_pg) as *const AtomicU8)).load(Ordering::Acquire)
-                };
-                sa.store(after, Ordering::Release);
+                // Read the SAME SoftMMU PTE pointer without bouncing!
+                let after = pte_slot.load(Ordering::Acquire);
+                sa.store(after & 3, Ordering::Release);
                 va.store(call.pagestate_version(), Ordering::Release);
-                // Emitted paged store check: only state == 1 (Rw) admits writes.
-                if after != 1 {
+                // Emitted SoftMMU store check: only flags == 3 (RW) admits writes.
+                if (after & 3) != 3 {
                     return Err(Trap::MemoryFault);
                 }
                 call.results = vec![0];
@@ -1529,13 +1528,13 @@ block 0 () {{
         let out = run_parallel(&m, &[i64::from(as_h)], cfg);
         assert_eq!(
             seen_before.load(Ordering::Acquire),
-            1,
-            "{label}: target page must start Rw (1)"
+            3,
+            "{label}: target page must start Rw (flags=3)"
         );
         assert_eq!(
             seen_after.load(Ordering::Acquire),
-            want_byte,
-            "{label}: sibling emitted thread must observe new pagestate byte ({want_byte}) immediately without bouncing"
+            want_flags,
+            "{label}: sibling emitted thread must observe new SoftMMU PTE flags ({want_flags}) immediately without bouncing"
         );
         assert!(
             ver_after.load(Ordering::Acquire) > ver_before.load(Ordering::Acquire),

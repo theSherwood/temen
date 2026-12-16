@@ -57,6 +57,7 @@ pub use jit::{
 };
 pub use ladder::{CheckpointLadder, LadderRung};
 pub use mem::BytecodeMem;
+pub use mem::{SOFTMMU_PTE_READ, SOFTMMU_PTE_RW};
 pub use observe::{
     BudgetNodeReport, DomainReport, DomainStateReport, DomainTreeReport, ExportedOfferReport,
     GrantReport, OfferEdgeReport, PipeEdgeReport, RegionEdgeReport,
@@ -98,8 +99,8 @@ pub use temen_snapshot::runtime::{
     RuntimeSnapshotError, SetJmpSnap,
 };
 pub use tierup::{
-    build_pagestate_table, Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer,
-    OpParks, PageMapInfo, ProgramEmit, TierUpConfig, UnitSig,
+    build_pagestate_table, build_pte_table_from_info, Footprint, Hotness, LeafEmitter, LeafOffer,
+    ModuleEmitter, ModuleOffer, OpParks, PageMapInfo, ProgramEmit, TierUpConfig, UnitSig,
 };
 
 /// Closed set of execution engines (Decision 5).

@@ -4,6 +4,8 @@
 //! dozens of times per test/clippy run while keeping every `tests/<name>.rs` file
 //! in place as its own submodule.
 
+mod support;
+
 mod analysis;
 mod b2_install;
 mod compile_jit;
@@ -24,6 +26,7 @@ mod page_check;
 mod page_ops;
 mod simd;
 mod size_valve;
+mod softmmu;
 mod split;
 mod split_b2;
 mod split_fn;

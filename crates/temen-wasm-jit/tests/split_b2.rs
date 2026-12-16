@@ -8,6 +8,7 @@
 //! iteration, dispatching to one of two monolithic helpers through the shared table. Splitting func 0 at
 //! every K must equal both the interpreter oracle (INVARIANTS.md #9) and the unsplit `compile_module_b2`.
 
+use crate::support;
 use temen_interp::{run, Value};
 use temen_wasm_jit::{compile_module_b2, compile_module_b2_split, compile_module_with_split};
 use wasmi::core::ValType;
@@ -91,6 +92,7 @@ fn run_b2(m: &temen_ir::Module, wasm: &[u8], arg: i64) -> i64 {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &inst, WIN_BASE as u32, 1 << 16);
     // Populate the shared table: slot i = f{i} (for the split function, f{fidx} is its wrapper).
     for i in 0..n {
         let f = inst
@@ -182,6 +184,7 @@ fn run_local(wasm: &[u8], arg: i64) -> i64 {
         .unwrap()
         .start(&mut store)
         .unwrap();
+    support::seed_identity_pte(&mut store, &memory, &inst, WIN_BASE as u32, 1 << 16);
     let f0 = inst.get_func(&store, "f0").expect("f0 export");
     let params = [Val::I32(WIN_BASE), Val::I32(ENV_PTR), Val::I64(arg)];
     let mut results = [Val::I64(0)];

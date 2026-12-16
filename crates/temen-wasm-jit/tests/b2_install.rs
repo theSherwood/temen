@@ -16,6 +16,7 @@
 //! **closed** on an empty slot or a signature mismatch (as `dispatch_indirect` traps on `TABLE_EMPTY`
 //! / a type-id mismatch). The reserved-size mask (`idx & (1<<log2 - 1)`) is pinned by a wrap case.
 
+use crate::support;
 use temen_interp::{run, Value};
 use temen_wasm_jit::{compile_module_b2, compile_module_with};
 use wasmi::core::ValType;
@@ -150,6 +151,8 @@ fn b2_run(installs: &[Install], clear: &[u32], slot_arg: i32) -> Result<i32, ()>
             .unwrap()
             .start(&mut store)
             .unwrap();
+        let mapped = m.memory.map_or(0, |mc| mc.size());
+        support::seed_identity_pte(&mut store, &memory, &inst, WIN_BASE as u32, mapped);
         let f0 = inst.get_func(&store, "f0").expect("unit f0");
         table
             .set(&mut store, u.slot as u64, Val::FuncRef(FuncRef::new(f0)))
@@ -173,6 +176,14 @@ fn b2_run(installs: &[Install], clear: &[u32], slot_arg: i32) -> Result<i32, ()>
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let caller_mapped = caller.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(
+        &mut store,
+        &memory,
+        &caller_inst,
+        WIN_BASE as u32,
+        caller_mapped,
+    );
     let caller_f0 = caller_inst.get_func(&store, "f0").expect("caller f0");
 
     let params = [Val::I32(WIN_BASE), Val::I32(ENV_PTR), Val::I32(slot_arg)];

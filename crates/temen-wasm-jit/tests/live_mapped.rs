@@ -16,6 +16,7 @@
 //! must admit no more than `[0, M)` — including an `M` smaller than the access (the tests below
 //! drive `M` down to 0).
 
+use crate::support;
 use temen_wasm_jit::{compile_module, TRAP_MEMORY_FAULT};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -71,6 +72,7 @@ impl Kernel {
             .unwrap()
             .start(&mut store)
             .unwrap();
+        support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, MAX_EXTENT as u64);
         let results = m.funcs[0].results.len();
         Kernel {
             store,

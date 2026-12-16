@@ -8,6 +8,7 @@
 //! op family, and reduces back to an i64 (lane extract, or reinterpret of a float lane's bits) so
 //! the comparison is exact — NaN payloads and rounding included.
 
+use crate::support;
 use temen_interp::Value;
 use temen_wasm_jit::compile_module;
 use wasmi::{Caller, Config, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -58,6 +59,8 @@ fn wasm_run(m: &temen_ir::Module, wasm: &[u8], args: &[Value], fuel: u64) -> Vec
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &instance, WIN_BASE, mapped);
     let f = instance.get_func(&store, "f0").expect("f0 exported");
 
     let mut params = vec![Val::I32(WIN_BASE as i32), Val::I32(ENV_PTR as i32)];

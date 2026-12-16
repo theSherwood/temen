@@ -98,21 +98,30 @@ impl WindowHeader {
     /// independent emitted-tier contexts (`#2443`).
     pub fn with_contexts(maximum: u64, contexts: u32, spill: bool) -> WindowHeader {
         let page = temen_mem::host_page_size();
-        let table = maximum.min(WASM32_MAX).div_ceil(page).next_multiple_of(8);
+        // #3446: 1-level SoftMMU PTE table is 4 bytes (`u32`) per page, shared by all contexts
+        // of the domain (`#2592`), laid out once after the per-context env+spill slots so
+        // `table_off = contexts * stride` and `tableAt = context0 + table_off` never overlaps
+        // any context's env cell or spill stack.
+        let table = maximum
+            .min(WASM32_MAX)
+            .div_ceil(page)
+            .saturating_mul(4)
+            .next_multiple_of(8);
         let spill = if spill { COOP_SPILL_BYTES as u64 } else { 0 };
         let contexts = u64::from(contexts.max(1));
         let context0 = HEADER_DESC_BYTES;
-        let stride = CONTEXT_ENV_BYTES + table + spill;
-        let base = (context0 + contexts * stride).next_multiple_of(WASM_PAGE);
+        let stride = CONTEXT_ENV_BYTES + spill;
+        let table_off = contexts * stride;
+        let base = (context0 + table_off + table).next_multiple_of(WASM_PAGE);
         let w = |v: u64| v as u32;
         WindowHeader {
             base: w(base),
             contexts: w(contexts),
             context0: w(context0),
             stride: w(stride),
-            table_off: w(CONTEXT_ENV_BYTES),
+            table_off: w(table_off),
             table_bytes: w(table),
-            spill_off: w(CONTEXT_ENV_BYTES + table),
+            spill_off: w(CONTEXT_ENV_BYTES),
             spill_bytes: w(spill),
         }
     }

@@ -42,6 +42,8 @@ pub mod rec;
 #[allow(dead_code)]
 #[path = "support/repo_root.rs"]
 pub mod repo_root_mod;
+#[path = "support/softmmu_confine.rs"]
+pub mod softmmu_confine;
 #[path = "support/specfuzz.rs"]
 pub mod specfuzz;
 #[path = "support/wasmdiff.rs"]
@@ -169,6 +171,7 @@ mod setjmp_repro;
 mod shared_region;
 mod simd;
 mod simd_intrinsics;
+mod softmmu_confine_diff;
 mod spawn_refusals;
 mod spec_encode;
 mod spec_fuzz_smoke;

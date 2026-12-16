@@ -92,11 +92,16 @@ struct Bounce {
     mem: Option<Memory>,
     /// The emitted module's exported `"win"` global — filled in after instantiation.
     win_global: Option<Global>,
+    /// The emitted module's exported `"pagestate"` global (SoftMMU PTE table base).
+    pagestate_global: Option<Global>,
     /// The `"win"` global as the emitted frame left it — must be the base the host passed in,
     /// proving the entry publish happened (this host never wrote the global before the bounce).
     win_at_bounce: i32,
     calls: u32,
 }
+
+const PT_OLD: u32 = 0x4000;
+const PT_NEW: u32 = 0x8000;
 
 #[test]
 fn an_emitted_frame_follows_the_window_across_a_relocating_bounce() {
@@ -121,9 +126,6 @@ fn an_emitted_frame_follows_the_window_across_a_relocating_indirect_bounce() {
 fn follows_a_relocating_bounce(src: &str) {
     let m = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    // The **B2** emit — the shape the cooperative driver runs (`coop_emit_for`): a shared reserved
-    // dispatch table and the #888 widened cross-tier set, so an in-subset leaf that calls a
-    // cap-bearing helper stays emitted with its bounce intact. That bounce is the whole point here.
     let (wasm, eligible) =
         compile_module_tierup_b2(&m, false, TABLE_LOG2, BounceHost::default()).expect("emit");
     assert!(
@@ -140,6 +142,14 @@ fn follows_a_relocating_bounce(src: &str) {
     memory
         .write(&mut store, ENV_PTR as usize, &i64::MAX.to_le_bytes())
         .unwrap();
+    let pt_old = temen_wasm_jit::build_identity_pte_table(
+        OLD_WIN,
+        WIN_LEN as u64,
+        temen_wasm_jit::default_softmmu_page_log2(),
+        temen_ir::module_null_guard(),
+        &[],
+    );
+    memory.write(&mut store, PT_OLD as usize, &pt_old).unwrap();
 
     let mut linker: Linker<Bounce> = Linker::new(&engine);
     linker.define("env", "memory", memory).unwrap();
@@ -156,9 +166,6 @@ fn follows_a_relocating_bounce(src: &str) {
     linker
         .func_wrap("env", "trap", |_: Caller<'_, Bounce>, _code: i32| {})
         .unwrap();
-    // The relocating host: service the bounce, then **move the window** and republish its base —
-    // precisely what a `Region::Growable` backing does when a guest allocator's `vm_map` grows it
-    // past the current buffer and the allocator hands back a different address.
     linker
         .func_wrap(
             "env",
@@ -166,8 +173,6 @@ fn follows_a_relocating_bounce(src: &str) {
             |mut c: Caller<'_, Bounce>, target: i32, args_ptr: i32| {
                 assert_eq!(target, 2, "only the cap-bearing helper bounces");
                 relocate(&mut c);
-                // The helper's i64 result rides back in the cross-tier scratch (slot 0). The
-                // emitted code passes `args_ptr` already offset to the scratch, so slot 0 is at 0.
                 let mem = c.data().mem.expect("memory registered before the run");
                 mem.write(&mut c, args_ptr as usize, &BOUNCE_K.to_le_bytes())
                     .unwrap();
@@ -183,10 +188,14 @@ fn follows_a_relocating_bounce(src: &str) {
     let win_global = instance
         .get_global(&store, "win")
         .expect("the emitted module exports the live-win global");
+    let pagestate_global = instance
+        .get_global(&store, "pagestate")
+        .expect("the emitted module exports the SoftMMU pagestate global");
+    pagestate_global
+        .set(&mut store, Val::I32(PT_OLD as i32))
+        .unwrap();
     store.data_mut().win_global = Some(win_global);
-    // Fill the shared table the way the cooperative driver does (`syncTable`): slot `i` holds the
-    // instance's `f{i}` export, or for an interpreter-resident function the driver's shim, which bounces
-    // into the engine exactly like `env.call_interp` (here: the same relocation, returning the result).
+    store.data_mut().pagestate_global = Some(pagestate_global);
     let shim = Func::wrap(
         &mut store,
         |mut c: Caller<'_, Bounce>, _win: i32, _env: i32, _a: i64| -> i64 {
@@ -222,7 +231,6 @@ fn follows_a_relocating_bounce(src: &str) {
         "the entry publish put THIS frame's `win` in the global (no host write preceded it)"
     );
 
-    // The post-bounce store landed at the NEW base...
     let read = |m: &Memory, s: &Store<Bounce>, at: u32| -> i64 {
         let mut b = [0u8; 8];
         m.read(s, at as usize, &mut b).unwrap();
@@ -233,14 +241,11 @@ fn follows_a_relocating_bounce(src: &str) {
         VAL_AFTER,
         "the store after the bounce must land at the relocated window base"
     );
-    // ...and NOT at the old one. This is the assertion the reload exists for: without it the frame
-    // keeps its stale `win` parameter and writes into the abandoned buffer.
     assert_eq!(
         read(&memory, &store, OLD_WIN + ADDR_AFTER as u32),
         0,
         "nothing may be written through the stale base after a relocation"
     );
-    // The pre-bounce store stays where it was written and survives the move (the host copied it).
     assert_eq!(
         read(&memory, &store, OLD_WIN + ADDR_BEFORE as u32),
         VAL_BEFORE
@@ -250,7 +255,6 @@ fn follows_a_relocating_bounce(src: &str) {
         VAL_BEFORE
     );
 
-    // Both loads after the bounce read through the new base, so the leaf's own result agrees.
     let got = match results[0] {
         Val::I64(v) => v,
         ref other => panic!("i64 result expected, got {other:?}"),
@@ -262,15 +266,18 @@ fn follows_a_relocating_bounce(src: &str) {
     );
 }
 
-/// What a relocating host does in a bounce: copy the whole window to its new home and republish the
-/// base. The old bytes stay in place, so a store through the stale base is *visible* rather than
-/// silently landing in the same buffer.
+/// What a relocating host does in a bounce: copy the whole window to its new home, publish a fresh
+/// SoftMMU PTE table pointing at `NEW_WIN`, and update both `"win"` and `"pagestate"`.
 fn relocate(c: &mut Caller<'_, Bounce>) {
     let mem = c.data().mem.expect("memory registered before the run");
     let win_global = c
         .data()
         .win_global
         .expect("the emitted module exports the live-win global");
+    let pagestate_global = c
+        .data()
+        .pagestate_global
+        .expect("the emitted module exports the SoftMMU pagestate global");
     let seen = match win_global.get(&*c) {
         Val::I32(v) => v,
         other => panic!("`win` must be an i32 global, got {other:?}"),
@@ -278,7 +285,18 @@ fn relocate(c: &mut Caller<'_, Bounce>) {
     let mut buf = vec![0u8; WIN_LEN];
     mem.read(&*c, seen as usize, &mut buf).unwrap();
     mem.write(&mut *c, NEW_WIN as usize, &buf).unwrap();
+    let pt_new = temen_wasm_jit::build_identity_pte_table(
+        NEW_WIN,
+        WIN_LEN as u64,
+        temen_wasm_jit::default_softmmu_page_log2(),
+        temen_ir::module_null_guard(),
+        &[],
+    );
+    mem.write(&mut *c, PT_NEW as usize, &pt_new).unwrap();
     win_global.set(&mut *c, Val::I32(NEW_WIN as i32)).unwrap();
+    pagestate_global
+        .set(&mut *c, Val::I32(PT_NEW as i32))
+        .unwrap();
     let d = c.data_mut();
     d.win_at_bounce = seen;
     d.calls += 1;

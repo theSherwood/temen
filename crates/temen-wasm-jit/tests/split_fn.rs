@@ -9,6 +9,7 @@
 //! K=1 is the degenerate single-group case (proves the wrapper + entry-dispatch + group-dispatch scaffold
 //! reproduces the monolithic result); K up to the block count forces many cross-group edges.
 
+use crate::support;
 use temen_interp::{run, Value};
 use temen_wasm_jit::{compile_module_with, compile_split_fn};
 use wasmi::{Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -81,6 +82,8 @@ fn run_split_fn(m: &temen_ir::Module, fidx: usize, k: usize, args: &[i64]) -> i6
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let mapped = m.memory.map_or(0, |mc| mc.size());
+    support::seed_identity_pte(&mut store, &memory, &inst, WIN_BASE as u32, mapped);
     let f0 = inst.get_func(&store, "f0").expect("f0 export");
 
     let mut params = vec![Val::I32(WIN_BASE), Val::I32(ENV_PTR)];

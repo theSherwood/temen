@@ -179,6 +179,20 @@ fn run_unit_over_live_window(
         .unwrap()
         .start(&mut store)
         .unwrap();
+    let guard = temen_ir::module_null_guard();
+    let null_guard = if (win_size as u64) >= guard { guard } else { 0 };
+    let pt = temen_wasm_jit::build_identity_pte_table(
+        WIN_BASE,
+        win_size as u64,
+        temen_wasm_jit::default_softmmu_page_log2(),
+        null_guard,
+        &[],
+    );
+    let pt_base: u32 = 0x4000;
+    memory.write(&mut store, pt_base as usize, &pt).unwrap();
+    if let Some(g) = instance.get_global(&store, "pagestate") {
+        g.set(&mut store, Val::I32(pt_base as i32)).unwrap();
+    }
     if let Some(mapped) = sync {
         // The #717 host-sync contract: the invoke's `mapped` goes into the unit's `"mapped"` global.
         instance
