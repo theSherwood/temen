@@ -5027,7 +5027,14 @@ fn check_mem_access(
                             return;
                         }
                         if idx_raw == Fact::MemGuard {
-                            check_dyn_window_access(1, 0, w, at, &ctx.guest, findings);
+                            check_dyn_window_access(
+                                crate::mem::trailing_guard() as u64,
+                                0,
+                                w,
+                                at,
+                                &ctx.guest,
+                                findings,
+                            );
                             return;
                         }
                     }
@@ -5147,7 +5154,14 @@ fn check_mem_access(
                         return;
                     }
                     if bf == Fact::MemGuard {
-                        check_dyn_window_access(1, 0, w, at, &ctx.guest, findings);
+                        check_dyn_window_access(
+                            crate::mem::trailing_guard() as u64,
+                            0,
+                            w,
+                            at,
+                            &ctx.guest,
+                            findings,
+                        );
                         return;
                     }
                     match max_value(bf) {

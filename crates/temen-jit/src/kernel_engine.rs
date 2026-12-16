@@ -15111,7 +15111,7 @@ block 0 () {
         //     - negative-i64 (`>= 2^63` unsigned) constant `atomic.cmpxchg` with offset,
         //     - large-const `store` with offset (Cranelift `(mem_base + off) + mem_guard`),
         //     - `i32.reinterpret_f32` (`umov`) clobbering `x2` before `br_table` + `call.cap`.
-        let const_dyn = temen_text::parse_module(
+        let mut const_dyn = temen_text::parse_module(
             "memory 16\n\
              func (i32, i32) -> (i32) {\n\
              block 0 (v0: i32, v1: i32) {\n\
@@ -15148,6 +15148,17 @@ block 0 () {
              }\n",
         )
         .expect("parse const_dyn");
+        // Exercise `offset = u64::MAX` (`need` overflow -> `[mem_base, mem_guard]` with width 8 & 16,
+        // as in `spec_mem` and `spec_simd`).
+        const_dyn.funcs[0].blocks[0].insts.push(Inst::Load {
+            op: temen_ir::LoadOp::I64,
+            addr: 11,
+            offset: u64::MAX,
+        });
+        const_dyn.funcs[0].blocks[0].insts.push(Inst::V128Load {
+            addr: 11,
+            offset: u64::MAX,
+        });
         temen_verify::verify_module(&const_dyn).expect("verify const_dyn");
         for isa in &isas {
             total_funcs += validate_module_aarch64(
