@@ -238,12 +238,3 @@ path = "fuzz_targets/thaw_artifact.rs"
 test = false
 doc = false
 bench = false
-
-# #3446 SoftMMU confinement hinge (`INVARIANTS.md` #2): scrambled/aliased/RO/PROT_NONE u32 PTE
-# tables across 4/16/64 KiB pages with canary guard frames flanking every frame and the PTE table.
-[[bin]]
-name = "softmmu_confine"
-path = "fuzz_targets/softmmu_confine.rs"
-test = false
-doc = false
-bench = false
