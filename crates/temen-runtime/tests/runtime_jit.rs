@@ -1862,3 +1862,90 @@ block 0 () {{
         "invalid live_ref_slots entry must fail closed on thaw, got {err:?}"
     );
 }
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn jit_unit_call_dyn_into_uncompiled_lazy_base_func() {
+    // Regression test for `#3463`: a §22 guest-JIT unit (`unit_id >= 1`, compiled eagerly by
+    // `Jit.compile`) executes `call.dyn` into a dispatch slot of its lazily compiled base module
+    // that has never been called before (`code_ptr == null`). `emit_indirect_resolve` must trap
+    // into `krt_lazy_compile` instead of calling null.
+    let unit_m = parse(
+        r#"
+memory 16
+func (i32, i64) -> (i64) {
+block 0 (slot: i32, x: i64) {
+  r = call.dyn (i64) -> (i64) slot (x)
+  return r
+}
+}
+"#,
+    );
+    let unit_bytes = encode_module(&unit_m);
+    let jit_name = 16384u64;
+    let u_off = 16640u64;
+
+    // Base module: func 0 compiles and invokes `unit_m` passing `ref.func 1` (slot 1) without ever
+    // calling func 1 directly, so func 1 is still uncompiled (`code_ptr == null`) when `unit_m`
+    // invokes it via `call.dyn`.
+    let mut base_m = parse(&format!(
+        r#"
+memory 16
+
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  jn = i64.const {jit_name}
+  jl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
+  uptr = i64.const {u_off}
+  ulen = i64.const {u_len}
+  code = call.cap 9 0 (i64, i64) -> (i64) vjit (uptr, ulen)
+  s1 = ref.func 1
+  s1_64 = i64.extend_i32_u s1
+  arg = i64.const 20
+  res = call.cap 9 1 (i64, i64, i64) -> (i64) vjit (code, s1_64, arg)
+  return res
+}}
+}}
+
+func (i64) -> (i64) {{
+block 0 (x: i64) {{
+  k22 = i64.const 22
+  r = i64.add x k22
+  return r
+}}
+}}
+"#,
+        u_len = unit_bytes.len(),
+    ));
+    push_bytes(&mut base_m, jit_name, b"jit");
+    push_bytes(&mut base_m, u_off, &unit_bytes);
+
+    let cache = Arc::new(temen_runtime::CodeCache::new().with_lazy(true));
+    let eng = cache
+        .get_or_compile_cranelift(&base_m)
+        .expect("lazy compile base");
+    let Engine::Cranelift(ref km) = eng else {
+        panic!("expected Cranelift engine");
+    };
+    let km = Arc::clone(km);
+    assert!(km.is_lazy());
+    assert_eq!(km.lazy_compiled_count(), 0);
+
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        code_cache: Some(Arc::clone(&cache)),
+        ..RunConfig::default()
+    }
+    .with_jit_config(JitGrantConfig::new(4));
+    cfg.limits = Limits::default();
+
+    let out = run(eng, 0, &[], cfg);
+    assert_eq!(
+        out.exit,
+        ContextExit::Returned(vec![42]),
+        "§22 guest-JIT unit calling uncompiled lazy base func via call.dyn must compile on demand"
+    );
+    assert_eq!(km.lazy_compiled_count(), 2);
+}
