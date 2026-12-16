@@ -1236,6 +1236,28 @@ pub trait KernelBridge: Send + Sync {
         FastCapOutcome::Fallback
     }
 
+    /// Whether `Self::cap_call_direct` is implemented so `cap_fast_tramp_for::<Self>` splits the
+    /// direct scalar fast path (saving only `vmctx`, zero miss-register spills) from the general
+    /// `cap_call_fast` body (`#3442`).
+    #[inline(always)]
+    fn has_direct_cap() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Optional zero-call direct scalar lookup (`nresults == 1`, `nargs <= 2`, `#3442`): returns
+    /// `Some(f)` from a lock-free cache without making any calls, allowing `cap_fast_tramp_for`
+    /// to tail-jump to the general path on miss and save only `vmctx` across `f(a0, a1)` on hit.
+    #[inline(always)]
+    fn cap_call_direct(&self, _handle_counts: u64, _tid_op: u64) -> Option<fn(i64, i64) -> i64>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Optional monomorphized dispatch handle for `krt_cap_call_r` (`#3286`), constructed safely
     /// via [`fast_bridge_dispatch`] so `krt_cap_call_r` tail-jumps directly into an inlined
     /// `Self::cap_call_fast` trampoline with zero vtable call and zero `Arc` alignment math.
@@ -5195,8 +5217,48 @@ unsafe extern "C" fn krt_cap_call_r(
     ((*vmctx).cap_fast_tramp)(vmctx, handle_counts, tid_op, a0, a1, a2)
 }
 
-/// Monomorphized fast-path trampoline for a concrete `B: KernelBridge` (`#3286`).
+/// Monomorphized fast-path trampoline for a concrete `B: KernelBridge` (`#3286`, `#3442`).
 unsafe extern "C" fn cap_fast_tramp_for<B: KernelBridge + 'static>(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    if B::has_direct_cap() {
+        let ctx = &*vmctx;
+        let bridge = &*(ctx.cap_fast_data as *const B);
+        if let Some(f) = bridge.cap_call_direct(handle_counts, tid_op) {
+            let val = f(a0, a1);
+            // #3121 / #3285: deliver any synchronous self-raised signal, kill, freeze, or pause
+            // armed by this host call before executing the next guest op.
+            let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+            if flags == 0 {
+                return val;
+            }
+            krt_cap_call_post_poll(vmctx, flags, val, 1);
+            return val;
+        }
+        return cap_fast_tramp_body::<B>(vmctx, handle_counts, tid_op, a0, a1, a2);
+    }
+    cap_fast_tramp_inline::<B>(vmctx, handle_counts, tid_op, a0, a1, a2)
+}
+
+#[inline(never)]
+unsafe extern "C" fn cap_fast_tramp_body<B: KernelBridge + 'static>(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    cap_fast_tramp_inline::<B>(vmctx, handle_counts, tid_op, a0, a1, a2)
+}
+
+#[inline(always)]
+unsafe fn cap_fast_tramp_inline<B: KernelBridge + 'static>(
     vmctx: *mut KernelVmCtx,
     handle_counts: u64,
     tid_op: u64,
