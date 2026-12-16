@@ -199,7 +199,7 @@ fn the_committed_heap_unit_is_the_allocator_and_nothing_more() {
     imports.dedup();
     assert_eq!(
         imports,
-        ["exit", "stderr", "vm_map", "vm_page_size", "vm_unmap"]
+        ["exit", "stderr", "vm_map_any", "vm_page_size", "vm_unmap"]
     );
     assert_above_the_scratch_page(&heap, "pg_heap.temeno");
 }

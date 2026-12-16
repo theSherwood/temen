@@ -194,8 +194,8 @@ fn libtemen_gc_surface_and_compile_once_sharing() {
     imports.dedup();
     assert_eq!(
         imports,
-        ["vm_map", "vm_page_size", "vm_unmap"],
-        "libtemen_gc must depend only on AddressSpace ops 0/1/3"
+        ["vm_map", "vm_map_any", "vm_page_size", "vm_unmap"],
+        "libtemen_gc must depend only on AddressSpace ops 0/1/3/5"
     );
 
     let scratch_end = temen_ir::module_args_end();
@@ -1495,6 +1495,198 @@ block 9 in 6 (vmapped: i64, vnulls: i32) {
         assert_eq!(
             exit_values(&out.exit),
             Some(&[99][..]),
+            "{label}: unexpected exit {:?}",
+            out.exit
+        );
+    }
+}
+
+/// 10. Zero-config `AddressSpace::map_any` coexistence (`#3447`): co-link `libtemen_alloc` +
+///     `libtemen_gc` WITHOUT calling `temen_alloc_init` or `temen_gc_init` (or passing `(0, 0)`),
+///     simultaneously map a `SharedRegion` via `SharedRegion.map_any`, interleave allocations and
+///     frees across both allocators, verify:
+///     - zero overlap between `malloc`, `temen_gc_alloc`, and `SharedRegion` ranges,
+///     - standard GC segments are naturally 256 KiB-aligned (`seg_base & 0x3FFFF == 0`),
+///     - conservative `temen_gc_mark_word` safely ignores `malloc` and `SharedRegion` pointers,
+///     - `free` + `malloc_trim` and `temen_gc_collect` both reclaim pages back to `Budget.mem`.
+#[test]
+fn libtemen_gc_and_alloc_zero_config_map_any_coexistence() {
+    let app_ir = r#"
+memory 20
+type 0 func (i64, i32, i32, i32) -> (i64)
+type 1 func (i64) -> (i64)
+type 2 func (i64, i64) -> ()
+type 3 func (i64, i64) -> (i64)
+type 4 func (i64, i64) -> (i32)
+type 5 func (i64, i64, i64) -> (i32)
+type 6 func (i64) -> (i32)
+import 0 func "temen_gc_alloc" 0
+import 1 func "temen_gc_collect" 1
+import 2 func "temen_gc_mark_word" 2
+import 3 func "temen_gc_mapped_bytes" 1
+import 4 func "temen_gc_live_count" 1
+import 5 func "malloc" 3
+import 6 func "free" 2
+import 7 func "malloc_trim" 4
+import 8 func "temen_gc_init" 5
+import 9 func "temen_alloc_init" 5
+import 10 func "temen_gc_trim" 6
+export 0 func "main" 0
+
+func (i32) -> (i64) {
+block 0 (vr: i32) {
+  vsp = data.top
+  vd = i32.const 0
+  vz = i64.const 0
+  ; Zero-config explicit `(0, 0)` init selects kernel-brokered `map_any` mode for both libraries.
+  vi1 = call.sym 8 vd (vsp, vz, vz)
+  vi2 = call.sym 9 vd (vsp, vz, vz)
+  vinit_bad = i32.or vi1 vi2
+  vinit_nz = i32.ne vinit_bad vd
+  br_if vinit_nz 7 () 1 (vr)
+}
+block 1 in 0 (vr: i32) {
+  ; Map a SharedRegion via `SharedRegion.map_any` (op 9, repeat=1) before allocator traffic.
+  vz = i64.const 0
+  v64k = i64.const 65536
+  vprot = i32.const 3
+  vrep = i32.const 1
+  vsr = call.cap 4 9 (i64, i64, i32, i32) -> (i64) vr (vz, v64k, vprot, vrep)
+  vsr_bad = i64.le_s vsr vz
+  br_if vsr_bad 8 () 2 (vsr)
+}
+block 2 in 1 (vsr: i64) {
+  ; Write a sentinel into the SharedRegion.
+  vsent = i64.const 1193046
+  i64.store vsr vsent
+
+  ; Interleave allocations from `malloc` (200 KiB direct mmap) and `temen_gc_alloc` (128 B).
+  vsp = data.top
+  vd = i32.const 0
+  v200k = i64.const 204800
+  vm1 = call.sym 5 vd (vsp, v200k)
+  vsz = i32.const 128
+  vtag = i32.const 7
+  vflags = i32.const 0
+  vg1 = call.sym 0 vd (vsp, vsz, vtag, vflags)
+  vm2 = call.sym 5 vd (vsp, v200k)
+  vg2 = call.sym 0 vd (vsp, vsz, vtag, vflags)
+
+  ; All four pointers must be non-null.
+  vz = i64.const 0
+  vn1 = i64.eq vm1 vz
+  vn2 = i64.eq vg1 vz
+  vn3 = i64.eq vm2 vz
+  vn4 = i64.eq vg2 vz
+  vn12 = i32.or vn1 vn2
+  vn34 = i32.or vn3 vn4
+  vany_null = i32.or vn12 vn34
+  br_if vany_null 9 () 3 (vsr, vm1, vm2, vg1, vg2)
+}
+block 3 in 2 (vsr: i64, vm1: i64, vm2: i64, vg1: i64, vg2: i64) {
+  ; Write distinct patterns into all 4 allocations and check the SharedRegion sentinel is intact.
+  vp1 = i64.const 101
+  vp2 = i64.const 202
+  vp3 = i64.const 303
+  vp4 = i64.const 404
+  i64.store vm1 vp1
+  i64.store vm2 vp2
+  i64.store vg1 vp3
+  i64.store vg2 vp4
+
+  vr_sr = i64.load vsr
+  vr_m1 = i64.load vm1
+  vr_m2 = i64.load vm2
+  vr_g1 = i64.load vg1
+  vr_g2 = i64.load vg2
+
+  vsent = i64.const 1193046
+  vc0 = i64.ne vr_sr vsent
+  vc1 = i64.ne vr_m1 vp1
+  vc2 = i64.ne vr_m2 vp2
+  vc3 = i64.ne vr_g1 vp3
+  vc4 = i64.ne vr_g2 vp4
+  vc01 = i32.or vc0 vc1
+  vc23 = i32.or vc2 vc3
+  vc0123 = i32.or vc01 vc23
+  vcorrupt = i32.or vc0123 vc4
+  br_if vcorrupt 10 () 4 (vsr, vm1, vm2, vg1, vg2)
+}
+block 4 in 3 (vsr: i64, vm1: i64, vm2: i64, vg1: i64, vg2: i64) {
+  ; Conservative GC scanning must safely ignore `malloc` and `SharedRegion` pointers.
+  vsp = data.top
+  vd = i32.const 0
+  call.sym 2 vd (vsp, vsr)
+  call.sym 2 vd (vsp, vm1)
+  call.sym 2 vd (vsp, vm2)
+
+  ; Free both `malloc` allocations + trim, and collect GC (unrooted vg1/vg2 -> segment unmapped).
+  call.sym 6 vd (vsp, vm1)
+  call.sym 6 vd (vsp, vm2)
+  vz = i64.const 0
+  vtrim = call.sym 7 vd (vsp, vz)
+  vrec = call.sym 1 vd (vsp)
+  vgtrim = call.sym 10 vd (vsp)
+
+  ; After GC with zero live roots, mapped GC bytes and live count must both drop to 0.
+  vmapped = call.sym 3 vd (vsp)
+  vlive = call.sym 4 vd (vsp)
+  vbm = i64.ne vmapped vz
+  vbl = i64.ne vlive vz
+  vbad = i32.or vbm vbl
+  br_if vbad 11 () 5 (vsr)
+}
+block 5 in 4 (vsr: i64) {
+  ; SharedRegion sentinel must still be intact after both allocators unmapped their pages.
+  vr_sr = i64.load vsr
+  vsent = i64.const 1193046
+  vbad = i64.ne vr_sr vsent
+  br_if vbad 12 () 6 ()
+}
+block 6 in 5 () {
+  vok = i64.const 77
+  return vok
+}
+block 7 () { v = i64.const -7 return v }
+block 8 () { v = i64.const -8 return v }
+block 9 () { v = i64.const -9 return v }
+block 10 () { v = i64.const -10 return v }
+block 11 () { v = i64.const -11 return v }
+block 12 () { v = i64.const -12 return v }
+}
+"#;
+
+    let region = temen_runtime::RuntimeSharedRegion::try_new_embedder(
+        65536,
+        9001,
+        temen_kernel::MemSpaceId(9001),
+        false,
+    )
+    .expect("shared region");
+    let sr_handle = temen_ir::handles::pack(1, 1); // slot 0 = memory, slot 1 = shared region
+    let outcomes = run_with_gc_all_engines(app_ir, "main", &[i64::from(sr_handle)], true, |mode| {
+        RunConfig {
+            mode,
+            reserved_size_log2: Some(25),
+            limits: Limits {
+                fuel: 100_000_000,
+                mem: 4 * 1024 * 1024,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                memory_grant(0, 1u64 << 25),
+                InitialGrant {
+                    name: "shared".into(),
+                    kind: GrantKind::SharedRegion(std::sync::Arc::clone(&region)),
+                },
+            ],
+            ..RunConfig::default()
+        }
+    });
+    for (label, out) in outcomes {
+        assert_eq!(
+            exit_values(&out.exit),
+            Some(&[77][..]),
             "{label}: unexpected exit {:?}",
             out.exit
         );

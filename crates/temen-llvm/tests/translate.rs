@@ -8205,6 +8205,264 @@ int main(void) {
     );
 }
 
+/// #3448: Five-allocator coexistence stress test in a single domain:
+///   1. `libtemen_alloc` (`malloc`/`free`/`malloc_trim`)
+///   2. `libtemen_gc` (`temen_gc_alloc`/`temen_gc_mark_word`/`temen_gc_collect`)
+///   3. `temen_arena.h` (16 MiB `PROT_NONE` VM reservation under a tight 4 MiB `Budget.mem` +
+///      lazy `__vm_protect` commit + chained-chunk arena with rewind)
+///   4. `temen_pool.h` (64 KiB aligned slab pool with automatic empty-slab `__vm_unmap`)
+///   5. `temen_ring.h` (double-mapped circular queue over `SharedRegion::map_any(..., repeat=2)`
+///      with contiguous wrap-around straddle read/write)
+///
+/// Verifies zero VA overlap, conservative GC safety over foreign pointers, contiguous ring
+/// wrap-around, and full `Budget.mem` reclamation across repeated cycles on Bytecode + Cranelift.
+#[test]
+fn five_allocator_coexistence_stress_3448() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let alloc_inc = manifest_dir.join("alloc");
+    let gc_inc = manifest_dir.join("gc");
+
+    let c_src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include "temen_arena.h"
+#include "temen_pool.h"
+#include "temen_ring.h"
+#include "temen_gc.h"
+
+extern void *malloc(size_t n);
+extern void free(void *p);
+extern int malloc_trim(size_t pad);
+
+static int overlaps(uintptr_t a0, size_t alen, uintptr_t b0, size_t blen) {
+  uintptr_t a1 = a0 + alen;
+  uintptr_t b1 = b0 + blen;
+  return (a0 < b1) && (b0 < a1);
+}
+
+long run_five_allocators(void) {
+  /* Run 4 full create -> stress -> destroy cycles under a tight 4 MiB Budget.mem so any leaked
+   * pages across any of the 5 allocators would immediately OOM. */
+  for (int cycle = 0; cycle < 4; cycle++) {
+    /* 1. VM contiguous arena: reserve 16 MiB PROT_NONE (4x Budget.mem!) + lazily commit 80 KiB. */
+    TemenArena vm_arena;
+    if (temen_arena_init_vm(&vm_arena, 16u * 1024u * 1024u, 65536u) != 0) return -1;
+    uint8_t *a_ptr = (uint8_t *)temen_arena_alloc(&vm_arena, 80u * 1024u);
+    if (!a_ptr) return -2;
+    for (size_t i = 0; i < 80u * 1024u; i += 4096u) a_ptr[i] = (uint8_t)(0x10 + cycle);
+
+    /* 1b. Chained-chunk arena with mark/rewind across chunks. */
+    TemenArena ch_arena;
+    if (temen_arena_init_chained(&ch_arena, 65536u) != 0) return -3;
+    TemenArenaMark mk = temen_arena_mark(&ch_arena);
+    uint8_t *ch1 = (uint8_t *)temen_arena_alloc(&ch_arena, 40000u);
+    uint8_t *ch2 = (uint8_t *)temen_arena_alloc(&ch_arena, 40000u);
+    if (!ch1 || !ch2) return -4;
+    ch1[0] = 0x21;
+    ch2[0] = 0x22;
+    temen_arena_rewind(&ch_arena, mk);
+    if (temen_arena_used_bytes(&ch_arena) != 0) return -5;
+
+    /* 2. Fixed-size aligned slab pool (1024-byte objects in 64 KiB slabs -> ~63 objs/slab). */
+    TemenPool pool;
+    if (temen_pool_init(&pool, 1024u, 16u, 65536u) != 0) return -6;
+    void *objs[80];
+    for (int i = 0; i < 80; i++) {
+      objs[i] = temen_pool_alloc(&pool);
+      if (!objs[i]) return -7;
+      ((uint64_t *)objs[i])[0] = (uint64_t)(0x3000 + i + cycle);
+    }
+    if (pool.slab_count < 2) return -8;
+
+    /* 3. Mirrored circular queue via SharedRegion::map_any(..., repeat=2). */
+    TemenRing ring;
+    if (temen_ring_init(&ring, 65536u) != 0) return -9;
+    /* Advance head/tail near end of `cap` so a 128-byte write straddles the wrap boundary. */
+    size_t advance = ring.cap - 48u;
+    ring.head = advance;
+    ring.tail = advance;
+    uint8_t msg[128];
+    for (int i = 0; i < 128; i++) msg[i] = (uint8_t)(0x40 + i + cycle);
+    if (temen_ring_write(&ring, msg, sizeof(msg)) != sizeof(msg)) return -10;
+    /* Verify the mirrored view at `buf[0..80]` matches bytes `[48..128]` of `msg`! */
+    for (int i = 0; i < 80; i++) {
+      if (ring.buf[i] != msg[48 + i]) return -11;
+    }
+    uint8_t out[128];
+    if (temen_ring_read(&ring, out, sizeof(out)) != sizeof(out)) return -12;
+    for (int i = 0; i < 128; i++) {
+      if (out[i] != msg[i]) return -13;
+    }
+
+    /* 4. libtemen_alloc (`malloc`) + 5. libtemen_gc (`temen_gc_alloc`) — zero-config! */
+    uint8_t *m_ptr = (uint8_t *)malloc(192u * 1024u);
+    if (!m_ptr) return -14;
+    m_ptr[0] = (uint8_t)(0x50 + cycle);
+    m_ptr[192u * 1024u - 1u] = 0x5F;
+
+    uint64_t *g_ptr = (uint64_t *)temen_gc_alloc(256u, 5u, 0u);
+    if (!g_ptr) return -15;
+    g_ptr[0] = 0x6000ULL + (uint64_t)cycle;
+
+    /* Check pairwise non-overlap across all 5 live allocations! */
+    uintptr_t bases[5] = {
+      (uintptr_t)a_ptr,
+      (uintptr_t)objs[0],
+      (uintptr_t)ring.buf,
+      (uintptr_t)m_ptr,
+      (uintptr_t)g_ptr,
+    };
+    size_t lens[5] = { 80u * 1024u, 1024u, ring.cap * 2u, 192u * 1024u, 256u };
+    for (int i = 0; i < 5; i++) {
+      for (int j = i + 1; j < 5; j++) {
+        if (overlaps(bases[i], lens[i], bases[j], lens[j])) return -16;
+      }
+    }
+
+    /* Conservative GC scan over pointers from all 4 other allocators must safely ignore them. */
+    temen_gc_mark_word((uintptr_t)a_ptr);
+    temen_gc_mark_word((uintptr_t)objs[0]);
+    temen_gc_mark_word((uintptr_t)ring.buf);
+    temen_gc_mark_word((uintptr_t)m_ptr);
+
+    /* Verify sentinel values survived all 5 allocators' activity untouched. */
+    if (a_ptr[0] != (uint8_t)(0x10 + cycle)) return -17;
+    if (((uint64_t *)objs[79])[0] != (uint64_t)(0x3000 + 79 + cycle)) return -18;
+    if (m_ptr[0] != (uint8_t)(0x50 + cycle) || m_ptr[192u * 1024u - 1u] != 0x5F) return -19;
+    if (g_ptr[0] != 0x6000ULL + (uint64_t)cycle) return -20;
+
+    /* Teardown & Budget.mem reclamation across all 5 allocators! */
+    for (int i = 0; i < 80; i++) temen_pool_free(&pool, objs[i]);
+    if (pool.slab_count != 0 || pool.live_objs != 0) return -21;
+    temen_pool_destroy(&pool);
+
+    temen_arena_destroy(&ch_arena);
+    temen_arena_destroy(&vm_arena);
+    temen_ring_destroy(&ring);
+
+    free(m_ptr);
+    malloc_trim(0);
+
+    temen_gc_collect();
+    temen_gc_trim();
+    if (temen_gc_mapped_bytes() != 0) return -22;
+  }
+  return 555;
+}
+"#;
+
+    let inc_a = format!("-I{}", alloc_inc.display());
+    let inc_g = format!("-I{}", gc_inc.display());
+    let Some(ll) = compile_to_ll_flags("five_alloc_stress", c_src, &[&inc_a, &inc_g]) else {
+        return;
+    };
+    let tr = temen_llvm::translate_ll_path_with_options(
+        &ll,
+        temen_llvm::TranslateOptions {
+            link_unit: true,
+            ..Default::default()
+        },
+    )
+    .expect("translate 5-allocator C link unit");
+    let app_unit = temen_ir::LinkUnit {
+        data_exports: tr.module.data_exports.clone(),
+        module: tr.module,
+        exports: tr.exports,
+    };
+
+    // Tiny wrapper entry unit that supplies the C data stack pointer (`data.top`) to `run_five_allocators(sp)`.
+    let entry_src = r#"
+memory 20
+type 0 func (i64) -> (i64)
+import 0 func "run_five_allocators" 0
+export 0 func "_entry" 0
+
+func () -> (i64) {
+block 0 () {
+  vsp = data.top
+  vd = i32.const 0
+  vr = call.sym 0 vd (vsp)
+  return vr
+  }
+}
+"#;
+    let em = temen_text::parse_module(entry_src).expect("parse entry");
+    let entry_unit = temen_ir::LinkUnit {
+        exports: em
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect(),
+        data_exports: em.data_exports.clone(),
+        module: em,
+    };
+
+    let cache = temen_runtime::CodeCache::new();
+    let bc_alloc = cache
+        .get_or_compile_alloc_library_bytecode()
+        .expect("alloc bc");
+    let bc_gc = cache.get_or_compile_gc_library_bytecode().expect("gc bc");
+    let bc_app = temen_runtime::compile_library_bytecode(&app_unit).expect("app bc");
+    let bc_entry = temen_runtime::compile_library_bytecode(&entry_unit).expect("entry bc");
+    let bc_prog =
+        temen_runtime::link_libraries(&[bc_entry, bc_app, bc_alloc, bc_gc], Some("_entry"))
+            .expect("link bytecode 5-allocator program");
+
+    let make_cfg = |mode: temen_runtime::RunMode| temen_runtime::RunConfig {
+        mode,
+        reserved_size_log2: Some(28),
+        limits: temen_kernel::Limits {
+            fuel: 200_000_000,
+            mem: 4 * 1024 * 1024, // Tight 4 MiB budget (smaller than the 16 MiB PROT_NONE arena!)
+            ..temen_kernel::Limits::default()
+        },
+        initial_grants: vec![
+            temen_runtime::InitialGrant {
+                name: "memory".into(),
+                kind: temen_runtime::GrantKind::AddressSpace {
+                    base: 0,
+                    size: 1u64 << 28,
+                },
+            },
+            temen_runtime::InitialGrant {
+                name: "budget".into(),
+                kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+        ],
+        ..temen_runtime::RunConfig::default()
+    };
+
+    let bc_out =
+        temen_runtime::run_linked(&bc_prog, &[], make_cfg(temen_runtime::RunMode::Cooperative));
+    assert_eq!(
+        temen_runtime::exit_values(&bc_out.exit),
+        Some(&[555][..]),
+        "bytecode 5-allocator stress failed: {:?}",
+        bc_out.exit
+    );
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let cr_alloc = cache
+            .get_or_compile_alloc_library_cranelift()
+            .expect("alloc cr");
+        let cr_gc = cache.get_or_compile_gc_library_cranelift().expect("gc cr");
+        let cr_app = temen_runtime::compile_library_cranelift(&app_unit).expect("app cr");
+        let cr_entry = temen_runtime::compile_library_cranelift(&entry_unit).expect("entry cr");
+        let cr_prog =
+            temen_runtime::link_libraries(&[cr_entry, cr_app, cr_alloc, cr_gc], Some("_entry"))
+                .expect("link cranelift 5-allocator program");
+        let cr_out =
+            temen_runtime::run_linked(&cr_prog, &[], make_cfg(temen_runtime::RunMode::Cooperative));
+        assert_eq!(
+            temen_runtime::exit_values(&cr_out.exit),
+            Some(&[555][..]),
+            "cranelift 5-allocator stress failed: {:?}",
+            cr_out.exit
+        );
+    }
+}
+
 // ---- §12 fibers: `__vm_fiber_new` / `resume` / `suspend` → `cont.new` / `resume` / `suspend` ---
 
 /// A fiber generator yields twice then returns, driven from C exactly like the chibicc oracle

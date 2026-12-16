@@ -142,8 +142,8 @@ fn libtemen_alloc_surface_and_compile_once_sharing() {
     imports.dedup();
     assert_eq!(
         imports,
-        ["vm_map", "vm_page_size", "vm_unmap"],
-        "libtemen_alloc must depend only on AddressSpace ops 0/1/3"
+        ["vm_map", "vm_map_any", "vm_page_size", "vm_unmap"],
+        "libtemen_alloc must depend only on AddressSpace ops 0/1/3/5"
     );
 
     let scratch_end = temen_ir::module_args_end();
