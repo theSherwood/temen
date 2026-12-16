@@ -301,7 +301,9 @@ impl KernelFnTable {
                         lib_idx: dst_lib,
                         func_idx,
                     } => (
-                        libs[dst_lib].own_records[func_idx as usize].load_code(),
+                        libs[dst_lib]
+                            .ensure_func_compiled(func_idx as usize)
+                            .unwrap_or(core::ptr::null()),
                         got_ptrs[dst_lib],
                     ),
                     LinkedCallTarget::CapThunk { call_sym_idx } => {
@@ -419,6 +421,46 @@ impl KernelFnTable {
         core::ptr::null()
     }
 
+    /// Ensure the guest function occupying dispatch `slot` has finalized native code (D76 lazy
+    /// compilation across base modules and Stage 4 linked PIC libraries, `#3458`), publishing the
+    /// finalized pointer into both the owning module's `own_records` and this table's per-domain
+    /// `KernelFnRecord`.
+    pub(crate) fn ensure_slot_compiled(&self, slot: usize) -> Result<*const u8, Trap> {
+        if slot >= self.slots.len() {
+            return Err(Trap::IndirectCallType);
+        }
+        let (module, func_idx) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            match st.slot_meta.get(slot) {
+                Some(Some(KernelSlotMeta::Occupied {
+                    module, func_idx, ..
+                })) => (Arc::clone(module), *func_idx),
+                _ => return Err(Trap::IndirectCallType),
+            }
+        };
+        let code_ptr = module.ensure_func_compiled(func_idx as usize)?;
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(Some(KernelSlotMeta::Occupied {
+            module: cur_mod,
+            func_idx: cur_fi,
+            ..
+        })) = st.slot_meta.get(slot)
+        {
+            if Arc::ptr_eq(cur_mod, &module) && *cur_fi == func_idx {
+                let rec_ptr = self.slots[slot].load(Ordering::Acquire);
+                let pad_ptr =
+                    &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
+                if rec_ptr != pad_ptr {
+                    // SAFETY: `rec_ptr` points to either `base.own_records[slot]` or a pinned
+                    // `installed_records` entry that lives for the entire lifetime of `self`, and
+                    // `store_code` performs an atomic `Release` store on `code_ptr`.
+                    unsafe { (*rec_ptr).store_code(code_ptr) };
+                }
+            }
+        }
+        Ok(code_ptr)
+    }
+
     /// Pin an immutable per-instance `LibraryGot` for a dynamic §22 `Jit.compile_linked` PIC unit
     /// (`#3192`), patching `call_syms` from immutable base/linked dispatch slots `< n_own`.
     ///
@@ -447,8 +489,14 @@ impl KernelFnTable {
             // SAFETY: slots `< n_own` point to immutable `base.own_records` or pinned
             // `installed_records` living for the entire lifetime of `self`.
             let rec = unsafe { &*rec_ptr };
-            let code_ptr = rec.load_code();
-            if rec.type_id == TypeId::PADDING.0 || code_ptr.is_null() {
+            if rec.type_id == TypeId::PADDING.0 {
+                return None;
+            }
+            let mut code_ptr = rec.load_code();
+            if code_ptr.is_null() {
+                code_ptr = self.ensure_slot_compiled(idx).ok()?;
+            }
+            if code_ptr.is_null() {
                 return None;
             }
             let w = pic.layout.call_sym_word(ci);
@@ -762,6 +810,10 @@ pub struct KernelVmCtx {
     /// Host-only pointer to the owning [`CompiledKernelModule`] for D76 lazy per-function
     /// compilation (`krt_lazy_compile`, `#3411`). Strictly host-only; inaccessible to guest code.
     pub lazy_owner: *const c_void,
+    /// Host-only pointer to the domain's [`KernelFnTable`] (when present) so `krt_lazy_compile`
+    /// and `invoke_upcall` resolve slots across both base modules and Stage 4 linked PIC libraries
+    /// through a single path (`#3458`). Strictly host-only; inaccessible to guest code.
+    pub lazy_table: *const c_void,
 }
 
 /// Signature of a host-only `krt_cap_call_r` fast-path trampoline stored in `KernelVmCtx`.
@@ -3090,12 +3142,17 @@ impl LazyFuncSource {
 struct LazyCompileInner {
     jit: crate::code_ranges::NewModule,
     compiled_count: usize,
+    disk_replays: usize,
     code_bytes: usize,
+    cached: Option<crate::code_dir::EmittedCode>,
+    replay_plan: Option<crate::code_dir::LazyReplayPlan>,
+    dirty: bool,
 }
 
 /// On-demand per-function Cranelift compilation state for lazy [`CompiledKernelModule`]s
-/// (D76 / `#3411`, zero-AST wire-backed `#3416`). Only locked on a function's first-ever
-/// invocation; steady-state calls read `own_records[idx].code_ptr` lock-free with `Acquire`.
+/// (D76 / `#3411`, zero-AST wire-backed `#3416`, lazy `CodeDir` + Stage 4 PIC `#3458`). Only
+/// locked on a function's first-ever invocation; steady-state calls read `own_records[idx].code_ptr`
+/// lock-free with `Acquire`.
 struct LazyCompileState {
     inner: Mutex<LazyCompileInner>,
     source: LazyFuncSource,
@@ -3111,6 +3168,39 @@ struct LazyCompileState {
     contracts: Vec<Option<crate::validate::Contract>>,
     type_contracts: KernelTypeContracts,
     window: Option<crate::validate::WindowLayout>,
+    pic: Option<PicLowerInfo>,
+    pic_call_sigs: Vec<u32>,
+    func_srets: Vec<Option<u32>>,
+    kept_slot: Option<(crate::CodeDir, [u8; 32])>,
+}
+
+impl LazyCompileState {
+    fn flush_code_dir(&self) {
+        let Some((dir, key)) = self.kept_slot.as_ref() else {
+            return;
+        };
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.dirty {
+                return;
+            }
+            inner.dirty = false;
+            inner.cached.clone()
+        };
+        let Some(mut merged) = snapshot else {
+            return;
+        };
+        if let Some(existing) = dir.load(key) {
+            merged.merge_from(&existing);
+        }
+        dir.keep(key, &merged);
+    }
+}
+
+impl Drop for LazyCompileState {
+    fn drop(&mut self) {
+        self.flush_code_dir();
+    }
 }
 
 // SAFETY: `LazyCompileInner::jit` is protected by `inner: Mutex<_>`, and all remaining fields
@@ -3206,7 +3296,8 @@ impl CompiledKernelModule {
         matches!(self._jit, ModuleJit::Lazy(_))
     }
 
-    /// Number of guest functions compiled so far (`own_records.len()` for eager modules).
+    /// Number of guest functions compiled by Cranelift so far (`own_records.len()` for eager
+    /// modules).
     pub fn lazy_compiled_count(&self) -> usize {
         match &self._jit {
             ModuleJit::Eager(_) => self.own_records.len(),
@@ -3220,8 +3311,33 @@ impl CompiledKernelModule {
         }
     }
 
-    /// Ensure guest function `idx` has finalized native code, compiling and validating it on
-    /// demand for lazy modules (D76 / `#3411`). Lock-free on the steady-state hit path.
+    /// Number of guest functions validated and replayed on demand from an on-disk [`crate::CodeDir`]
+    /// (`#3458`).
+    pub fn lazy_disk_replays(&self) -> usize {
+        match &self._jit {
+            ModuleJit::Eager(_) => 0,
+            ModuleJit::Lazy(state) => {
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disk_replays
+            }
+        }
+    }
+
+    /// Flush any newly lazily compiled guest functions to this module's on-disk [`crate::CodeDir`]
+    /// (`#3458`). Also called automatically on drop; explicit callers (e.g. process-global caches
+    /// held in a `OnceLock`) invoke this before exit. No-op when clean or eager.
+    pub fn flush_code_dir(&self) {
+        if let ModuleJit::Lazy(ref state) = self._jit {
+            state.flush_code_dir();
+        }
+    }
+
+    /// Ensure guest function `idx` has finalized native code, replaying from `CodeDir` or
+    /// compiling and validating it on demand for lazy modules (D76 / `#3411`, `#3458`). Lock-free
+    /// on the steady-state hit path.
     pub fn ensure_func_compiled(&self, idx: usize) -> Result<*const u8, Trap> {
         let Some(rec) = self.own_records.get(idx) else {
             return Err(Trap::IndirectCallType);
@@ -3248,9 +3364,44 @@ impl CompiledKernelModule {
                 types: &state.type_contracts.contracts,
                 own: &state.type_contracts.own,
                 type_hashes: &state.type_contracts.hashes,
-                got: None,
+                got: state.pic.as_ref().map(|pi| crate::validate::GotLayout {
+                    total_bytes: pi.layout.total_bytes(),
+                    call_start: pi.layout.call_syms_byte_start(),
+                    call_sigs: &state.pic_call_sigs,
+                }),
             };
             let callee = |id: u32| state.contracts.get(id as usize).copied().flatten();
+            let sret = state.func_srets.get(idx).copied().flatten();
+
+            // Fast path (`#3458`): validate and define just this single function from the on-disk
+            // `CodeDir` entry. If slot `idx` is empty or fails validation (poisoned), fall through
+            // to compiling `idx` fresh with Cranelift (self-healing).
+            let replayed_bytes = {
+                let LazyCompileInner {
+                    jit,
+                    cached,
+                    replay_plan,
+                    ..
+                } = &mut *inner;
+                match (cached.as_ref(), replay_plan.as_ref()) {
+                    (Some(emitted), Some(plan)) if emitted.has_func(idx) => emitted
+                        .replay_func(idx, plan, jit, &state.func_ids, &guest, &callee, sret)
+                        .map_err(|_| Trap::IndirectCallType)?,
+                    _ => None,
+                }
+            };
+            if let Some(bytes) = replayed_bytes {
+                inner
+                    .jit
+                    .finalize_definitions()
+                    .map_err(|_| Trap::IndirectCallType)?;
+                let ptr = inner.jit.get_finalized_function(state.func_ids[idx]);
+                inner.disk_replays += 1;
+                inner.code_bytes = inner.code_bytes.saturating_add(bytes);
+                rec.store_code(ptr);
+                return Ok(ptr as usize);
+            }
+
             let mut ctx = cranelift_codegen::Context::new();
             let mut fb_ctx = FunctionBuilderContext::new();
             let checked = {
@@ -3271,7 +3422,7 @@ impl CompiledKernelModule {
                             state.demand_pages,
                             0,
                             None,
-                            None,
+                            state.pic.as_ref(),
                             None,
                             None,
                             state.freezable,
@@ -3288,6 +3439,23 @@ impl CompiledKernelModule {
                     .map_err(|_| Trap::IndirectCallType)?
             };
             let code_len = checked.bytes().len();
+            {
+                let LazyCompileInner {
+                    jit, cached, dirty, ..
+                } = &mut *inner;
+                if let Some(emitted) = cached.as_mut() {
+                    if emitted.set_func(
+                        idx,
+                        jit,
+                        &state.func_ids,
+                        checked.align(),
+                        checked.bytes(),
+                        checked.relocs(),
+                    ) {
+                        *dirty = true;
+                    }
+                }
+            }
             crate::validate::define_checked(&mut inner.jit, state.func_ids[idx], &checked)
                 .map_err(|_| Trap::IndirectCallType)?;
             inner
@@ -3699,6 +3867,9 @@ impl CompiledKernelModule {
             cap_fast_tramp,
             cap_fast_data,
             lazy_owner: (self as *const CompiledKernelModule) as *const c_void,
+            lazy_table: fn_table.map_or(core::ptr::null(), |ft| {
+                (ft as *const KernelFnTable) as *const c_void
+            }),
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -3869,6 +4040,9 @@ impl CompiledKernelModule {
             cap_fast_tramp,
             cap_fast_data,
             lazy_owner: (self as *const CompiledKernelModule) as *const c_void,
+            lazy_table: fn_table.map_or(core::ptr::null(), |ft| {
+                (ft as *const KernelFnTable) as *const c_void
+            }),
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -4402,6 +4576,7 @@ impl KernelFiberInner {
                 cap_fast_tramp: krt_cap_call_r_dyn,
                 cap_fast_data: core::ptr::null(),
                 lazy_owner: core::ptr::null(),
+                lazy_table: core::ptr::null(),
             },
             bridge_holder: core::mem::MaybeUninit::uninit(),
             bridge_init: false,
@@ -4479,6 +4654,7 @@ unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
     (*raw).vmctx.trampolines = core::ptr::null();
     (*raw).vmctx.trampolines_len = 0;
     (*raw).vmctx.lazy_owner = core::ptr::null();
+    (*raw).vmctx.lazy_table = core::ptr::null();
     (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
     (*raw).yield_slot.yielder.set(core::ptr::null());
 
@@ -4591,6 +4767,9 @@ impl KernelFiber {
             ),
         };
         let lazy_owner = Arc::as_ptr(&module) as *const c_void;
+        let lazy_table = fn_table.as_deref().map_or(core::ptr::null(), |ft| {
+            (ft as *const KernelFnTable) as *const c_void
+        });
         let raw = alloc_fiber_inner();
         let (vmctx_addr, slot_addr) = unsafe {
             (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
@@ -4621,6 +4800,7 @@ impl KernelFiber {
                 cap_fast_tramp,
                 cap_fast_data,
                 lazy_owner,
+                lazy_table,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -4716,6 +4896,9 @@ impl KernelFiber {
             ),
         };
         let lazy_owner = Arc::as_ptr(&module) as *const c_void;
+        let lazy_table = fn_table.as_deref().map_or(core::ptr::null(), |ft| {
+            (ft as *const KernelFnTable) as *const c_void
+        });
         let raw = alloc_fiber_inner();
         let mem_base_addr = memory.base() as usize;
         let (vmctx_addr, slot_addr, res_addr) = unsafe {
@@ -4749,6 +4932,7 @@ impl KernelFiber {
                 cap_fast_tramp,
                 cap_fast_data,
                 lazy_owner,
+                lazy_table,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -5137,10 +5321,17 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         return;
     }
     let mut callee_ptr = entry.load_code();
-    if callee_ptr.is_null() && !ctx.lazy_owner.is_null() {
-        let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
-        if let Ok(p) = owner.ensure_func_compiled(idx) {
-            callee_ptr = p;
+    if callee_ptr.is_null() {
+        if !ctx.lazy_table.is_null() {
+            let tbl = &*(ctx.lazy_table as *const KernelFnTable);
+            if let Ok(p) = tbl.ensure_slot_compiled(idx) {
+                callee_ptr = p;
+            }
+        } else if !ctx.lazy_owner.is_null() {
+            let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
+            if let Ok(p) = owner.ensure_func_compiled(idx) {
+                callee_ptr = p;
+            }
         }
     }
     if callee_ptr.is_null() {
@@ -5186,16 +5377,20 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
     bridge_of(&*vmctx).on_upcall_finished();
 }
 
-/// Cold D76 lazy-compilation host thunk (`"krt_lazy_compile"`, `#3411`): compiles and validates
-/// `owner.own_records[func_idx]` on its first invocation and publishes `code_ptr` with `Release`.
+/// Cold D76 lazy-compilation host thunk (`"krt_lazy_compile"`, `#3411`, `#3458`): compiles or
+/// replays the target slot on its first invocation and publishes `code_ptr` with `Release`.
 unsafe extern "C" fn krt_lazy_compile(vmctx: *mut KernelVmCtx, func_idx: u32) {
     let ctx = &*vmctx;
-    if ctx.lazy_owner.is_null() {
-        ctx.raise_trap(Trap::IndirectCallType);
-        return;
-    }
-    let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
-    if let Err(t) = owner.ensure_func_compiled(func_idx as usize) {
+    let res = if !ctx.lazy_table.is_null() {
+        let tbl = &*(ctx.lazy_table as *const KernelFnTable);
+        tbl.ensure_slot_compiled(func_idx as usize)
+    } else if !ctx.lazy_owner.is_null() {
+        let owner = &*(ctx.lazy_owner as *const CompiledKernelModule);
+        owner.ensure_func_compiled(func_idx as usize)
+    } else {
+        Err(Trap::IndirectCallType)
+    };
+    if let Err(t) = res {
         ctx.raise_trap(t);
     }
 }
@@ -5257,8 +5452,31 @@ unsafe extern "C" fn krt_safepoint_slow(vmctx: *mut KernelVmCtx) {
     holder.clamp_fuel(fuel, poll_pending);
 }
 
+/// Words in the per-function `[u64; FREEZE_BUF_WORDS]` stack buffer passed to [`krt_freeze_frame`]
+/// (`#3458`).
+///
+/// Layout (`288` bytes total):
+/// - word `0` (`off 0`): header = `entry_count | (flags << 32)`
+///   - `FREEZE_FLAG_CONT` (`1`): append to the last `FrameSnap` instead of pushing a new one
+///   - `FREEZE_FLAG_WIDE` (`2`): `u32` tags (`2` per word, max `12` entries) instead of `u16`
+///     tags (`4` per word, max `24` entries)
+/// - words `1..=6` (`off 8..56`): packed `(reg_idx, val_tag)` descriptors
+///   - compact (`!WIDE`): `u16 = (reg_idx << 4) | val_tag` (covers `reg_idx < 4096`)
+///   - wide (`WIDE`): `u32 = (reg_idx << 8) | val_tag` (covers `reg_idx < 16_777_216`)
+/// - words `7..36` (`off 56..288`, `29` `u64` slots): direct typed value stores (`4` bytes for
+///   `I32`/`F32`, `8` bytes for `I64`/`F64`, `16` bytes / `2` consecutive slots for `V128`).
+const FREEZE_BUF_WORDS: usize = 36;
+const FREEZE_BUF_BYTES: u32 = (FREEZE_BUF_WORDS * 8) as u32;
+const FREEZE_TAG_WORDS: usize = 6;
+const FREEZE_VAL_OFFSET_WORDS: usize = 1 + FREEZE_TAG_WORDS;
+const FREEZE_VAL_WORDS: usize = FREEZE_BUF_WORDS - FREEZE_VAL_OFFSET_WORDS;
+const FREEZE_MAX_COMPACT_ENTRIES: usize = FREEZE_TAG_WORDS * 4; // 24
+const FREEZE_MAX_WIDE_ENTRIES: usize = FREEZE_TAG_WORDS * 2; // 12
+const FREEZE_FLAG_CONT: u64 = 1;
+const FREEZE_FLAG_WIDE: u64 = 2;
+
 /// Cold `TRAP_FREEZE` thunk (`#3319`): begin capturing one unwinding guest frame `(unit_id, func)`
-/// at IR location `(block, inst)`. Only invoked inside cold freeze stubs right before returning.
+/// at IR location `(block, inst)` when the site has zero live SSA values.
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn krt_freeze_begin_frame(
@@ -5289,34 +5507,105 @@ unsafe extern "C" fn krt_freeze_begin_frame(
     });
 }
 
-/// Cold `TRAP_FREEZE` thunk (`#3319`): append one live typed SSA value to the currently unwinding
-/// [`FrameSnap`]. Zero values are omitted to keep `FrameSnap` sparse and canonical.
+/// Cold `TRAP_FREEZE` batched thunk (`#3458`): begin (or continue) capturing an unwinding guest
+/// frame and decode up to 24 packed live SSA values from the validator-checked `StackSlot` buffer
+/// `buf` (`FREEZE_BUF_BYTES` bytes). Zero values are omitted to keep `FrameSnap` sparse and
+/// canonical.
 #[cold]
 #[inline(never)]
-unsafe extern "C" fn krt_freeze_push_val(vmctx: *mut KernelVmCtx, reg_tag: u64, lo: u64, hi: u64) {
-    if lo == 0 && hi == 0 {
-        return;
-    }
+unsafe extern "C" fn krt_freeze_frame(
+    vmctx: *mut KernelVmCtx,
+    unit_func: u64,
+    block_inst: u64,
+    buf: *const u8,
+) {
     let ctx = &*vmctx;
     let holder = holder_of(ctx);
-    let reg_idx = (reg_tag >> 8) as u32;
-    let tag = (reg_tag & 0xff) as u8;
-    let val = match tag {
-        0 => FrameVal::I32(lo as i32),
-        1 => FrameVal::I64(lo as i64),
-        2 => FrameVal::F32(lo as u32),
-        3 => FrameVal::F64(lo),
-        4 => {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&lo.to_le_bytes());
-            bytes[8..].copy_from_slice(&hi.to_le_bytes());
-            FrameVal::V128(bytes)
-        }
-        _ => return,
+    let header = core::ptr::read_unaligned(buf as *const u64);
+    let flags = header >> 32;
+    let is_cont = (flags & FREEZE_FLAG_CONT) != 0;
+    let is_wide = (flags & FREEZE_FLAG_WIDE) != 0;
+    let max_entries = if is_wide {
+        FREEZE_MAX_WIDE_ENTRIES
+    } else {
+        FREEZE_MAX_COMPACT_ENTRIES
     };
+    let count = ((header & 0xffff_ffff) as usize).min(max_entries);
+
     let mut f = holder.freeze.borrow_mut();
-    if let Some(fr) = f.frames.last_mut() {
-        fr.values.push((reg_idx, val));
+    if !is_cont {
+        if !ctx.setjmp_table.is_null() {
+            let sj = &*(ctx.setjmp_table as *const KernelSetJmpTable);
+            if !sj.is_empty() {
+                f.has_live_setjmp = true;
+            }
+        }
+        f.frames.push(FrameSnap {
+            unit_id: (unit_func >> 32) as u32,
+            func: unit_func as u32,
+            block: (block_inst >> 32) as u32,
+            inst: block_inst as u32,
+            invoke_flags: 0,
+            values: Vec::with_capacity(count),
+        });
+    }
+    let Some(fr) = f.frames.last_mut() else {
+        return;
+    };
+
+    let tag_base = buf.add(8);
+    let val_base = buf.add(FREEZE_VAL_OFFSET_WORDS * 8);
+    let mut val_word = 0usize;
+    for i in 0..count {
+        let (reg_idx, tag) = if is_wide {
+            let raw = core::ptr::read_unaligned(tag_base.add(i * 4) as *const u32);
+            (raw >> 8, (raw & 0xff) as u8)
+        } else {
+            let raw = core::ptr::read_unaligned(tag_base.add(i * 2) as *const u16);
+            (u32::from(raw >> 4), (raw & 0x0f) as u8)
+        };
+        let need_words = if tag == 4 { 2 } else { 1 };
+        if val_word + need_words > FREEZE_VAL_WORDS {
+            break;
+        }
+        let vp = val_base.add(val_word * 8);
+        val_word += need_words;
+        // Read only the exact byte width stored by `stack_store` so upper padding bytes in 8-byte
+        // slots are never touched.
+        match tag {
+            0 => {
+                let bits = core::ptr::read_unaligned(vp as *const u32);
+                if bits != 0 {
+                    fr.values.push((reg_idx, FrameVal::I32(bits as i32)));
+                }
+            }
+            1 => {
+                let bits = core::ptr::read_unaligned(vp as *const u64);
+                if bits != 0 {
+                    fr.values.push((reg_idx, FrameVal::I64(bits as i64)));
+                }
+            }
+            2 => {
+                let bits = core::ptr::read_unaligned(vp as *const u32);
+                if bits != 0 {
+                    fr.values.push((reg_idx, FrameVal::F32(bits)));
+                }
+            }
+            3 => {
+                let bits = core::ptr::read_unaligned(vp as *const u64);
+                if bits != 0 {
+                    fr.values.push((reg_idx, FrameVal::F64(bits)));
+                }
+            }
+            4 => {
+                let mut bytes = [0u8; 16];
+                core::ptr::copy_nonoverlapping(vp, bytes.as_mut_ptr(), 16);
+                if bytes != [0u8; 16] {
+                    fr.values.push((reg_idx, FrameVal::V128(bytes)));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -6236,7 +6525,7 @@ fn func_sig(m: &IrModule, ty: u32) -> Result<&FuncType, KernelCompileError> {
 struct HostThunks {
     fuel_refill: FuncId,
     freeze_begin_frame: FuncId,
-    freeze_push_val: FuncId,
+    freeze_frame: FuncId,
     futex_wait: FuncId,
     futex_notify: FuncId,
     thread_spawn: FuncId,
@@ -6264,7 +6553,7 @@ struct HostThunks {
 struct LocalThunks {
     fuel_refill: FuncRef,
     freeze_begin_frame: FuncRef,
-    freeze_push_val: FuncRef,
+    freeze_frame: FuncRef,
     futex_wait: FuncRef,
     futex_notify: FuncRef,
     thread_spawn: FuncRef,
@@ -6628,6 +6917,25 @@ pub fn compile_kernel_library_cached(
     code_dir: Option<&crate::CodeDir>,
     precomputed_digest: Option<[u8; 32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_library_with_lazy(unit, false, code_dir, precomputed_digest)
+}
+
+/// Like [`compile_kernel_library_cached`], compiling and validating each guest function on demand
+/// (D76 lazy PIC + sparse `CodeDir` persistence, `#3458`).
+pub fn compile_kernel_library_lazy_cached(
+    unit: &temen_ir::LinkUnit,
+    code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_library_with_lazy(unit, true, code_dir, precomputed_digest)
+}
+
+fn compile_kernel_library_with_lazy(
+    unit: &temen_ir::LinkUnit,
+    lazy: bool,
+    code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
     let (compiled, replayed) = compile_kernel_unit_inner(
         &unit.module,
         BoundMode::DynamicVmCtx,
@@ -6639,7 +6947,7 @@ pub fn compile_kernel_library_cached(
         Some(unit),
         true,
         None,
-        false,
+        lazy,
         None,
     )?;
     if !replayed {
@@ -6686,7 +6994,7 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
     let (cc, params, rets): (CallConv, &[Type], &[Type]) = match name {
         "krt_fuel_refill" => (CallConv::PreserveAll, &[I64], &[]),
         "krt_freeze_begin_frame" => (CallConv::PreserveAll, &[I64, I64, I64], &[]),
-        "krt_freeze_push_val" => (CallConv::PreserveAll, &[I64, I64, I64, I64], &[]),
+        "krt_freeze_frame" => (CallConv::PreserveAll, &[I64, I64, I64, I64], &[]),
         "krt_futex_wait" => (c_cc, &[I64, I64, I64, I32, I64], &[I32]),
         "krt_futex_notify" => (c_cc, &[I64, I64, I32], &[I32]),
         "krt_thread_spawn" => (c_cc, &[I64, I64, I64, I64], &[I32]),
@@ -6722,15 +7030,15 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
 }
 
 /// Process-global `CallConv::PreserveAll` trampolines wrapping [`krt_safepoint_slow`],
-/// [`krt_freeze_begin_frame`], and [`krt_freeze_push_val`].
+/// [`krt_freeze_begin_frame`], and [`krt_freeze_frame`].
 /// Keeps JIT hot paths free of caller-saved XMM/GP clobbers and callee-saved prologue spills at
 /// every IR safepoint and cold `TRAP_FREEZE` capture stub while forwarding to normal `extern "C"`
-/// Rust thunks (`#3285`, `#3319`). Validated via `validate::define_checked`.
+/// Rust thunks (`#3285`, `#3319`, `#3458`). Validated via `validate::define_checked`.
 struct OwnedPreserveAllTrampolines {
     _jit: crate::code_ranges::NewModule,
     fuel_refill: *const u8,
     freeze_begin_frame: *const u8,
-    freeze_push_val: *const u8,
+    freeze_frame: *const u8,
 }
 
 // SAFETY: `_jit` holds finalized immutable machine code for `'static`; all three pointers point
@@ -6742,7 +7050,7 @@ fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), Kerne
     static TRAMPOLINES: std::sync::OnceLock<OwnedPreserveAllTrampolines> =
         std::sync::OnceLock::new();
     if let Some(t) = TRAMPOLINES.get() {
-        return Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_push_val));
+        return Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_frame));
     }
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
@@ -6751,7 +7059,7 @@ fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), Kerne
         "krt_freeze_begin_frame_c",
         krt_freeze_begin_frame as *const u8,
     );
-    builder.symbol("krt_freeze_push_val_c", krt_freeze_push_val as *const u8);
+    builder.symbol("krt_freeze_frame_c", krt_freeze_frame as *const u8);
     let mut jit = crate::code_ranges::arena_module_sized(builder, 256 << 10)
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
@@ -6769,11 +7077,7 @@ fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), Kerne
             "krt_freeze_begin_frame_preserve_all",
             3,
         ),
-        (
-            "krt_freeze_push_val_c",
-            "krt_freeze_push_val_preserve_all",
-            4,
-        ),
+        ("krt_freeze_frame_c", "krt_freeze_frame_preserve_all", 4),
     ];
     let mut pairs = Vec::with_capacity(specs.len());
     for &(c_name, pa_name, nargs) in specs {
@@ -6826,15 +7130,15 @@ fn preserve_all_trampolines() -> Result<(*const u8, *const u8, *const u8), Kerne
     jit.finalize_definitions().map_err(backend)?;
     let fuel_refill = jit.get_finalized_function(pairs[0].1);
     let freeze_begin_frame = jit.get_finalized_function(pairs[1].1);
-    let freeze_push_val = jit.get_finalized_function(pairs[2].1);
+    let freeze_frame = jit.get_finalized_function(pairs[2].1);
     let built = OwnedPreserveAllTrampolines {
         _jit: jit,
         fuel_refill,
         freeze_begin_frame,
-        freeze_push_val,
+        freeze_frame,
     };
     let t = TRAMPOLINES.get_or_init(|| built);
-    Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_push_val))
+    Ok((t.fuel_refill, t.freeze_begin_frame, t.freeze_frame))
 }
 
 struct PicLowerInfo {
@@ -6949,7 +7253,7 @@ fn compile_one_guest_func(
     let local_thunks = LocalThunks {
         fuel_refill: declare_func_in_func_ro(decls, host.fuel_refill, &mut ctx.func),
         freeze_begin_frame: declare_func_in_func_ro(decls, host.freeze_begin_frame, &mut ctx.func),
-        freeze_push_val: declare_func_in_func_ro(decls, host.freeze_push_val, &mut ctx.func),
+        freeze_frame: declare_func_in_func_ro(decls, host.freeze_frame, &mut ctx.func),
         futex_wait: declare_func_in_func_ro(decls, host.futex_wait, &mut ctx.func),
         futex_notify: declare_func_in_func_ro(decls, host.futex_notify, &mut ctx.func),
         thread_spawn: declare_func_in_func_ro(decls, host.thread_spawn, &mut ctx.func),
@@ -7049,7 +7353,7 @@ fn compile_kernel_unit_inner(
     };
     let wire_body_bytes = wire_source.as_ref().map(|ws| ws.total_body_bytes);
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
-    let (fuel_refill_tramp, freeze_begin_tramp, freeze_push_tramp) = preserve_all_trampolines()?;
+    let (fuel_refill_tramp, freeze_begin_tramp, freeze_frame_tramp) = preserve_all_trampolines()?;
 
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     for (name, ptr) in crate::libcalls() {
@@ -7057,7 +7361,7 @@ fn compile_kernel_unit_inner(
     }
     builder.symbol("krt_fuel_refill", fuel_refill_tramp);
     builder.symbol("krt_freeze_begin_frame", freeze_begin_tramp);
-    builder.symbol("krt_freeze_push_val", freeze_push_tramp);
+    builder.symbol("krt_freeze_frame", freeze_frame_tramp);
     builder.symbol("krt_futex_wait", krt_futex_wait as *const u8);
     builder.symbol("krt_futex_notify", krt_futex_notify as *const u8);
     builder.symbol("krt_thread_spawn", krt_thread_spawn as *const u8);
@@ -7107,7 +7411,7 @@ fn compile_kernel_unit_inner(
     let host = HostThunks {
         fuel_refill: decl_host(&mut jit, "krt_fuel_refill")?,
         freeze_begin_frame: decl_host(&mut jit, "krt_freeze_begin_frame")?,
-        freeze_push_val: decl_host(&mut jit, "krt_freeze_push_val")?,
+        freeze_frame: decl_host(&mut jit, "krt_freeze_frame")?,
         futex_wait: decl_host(&mut jit, "krt_futex_wait")?,
         futex_notify: decl_host(&mut jit, "krt_futex_notify")?,
         thread_spawn: decl_host(&mut jit, "krt_thread_spawn")?,
@@ -7334,6 +7638,13 @@ fn compile_kernel_unit_inner(
         }
     }
 
+    let lazy_active = lazy
+        && unit_id == 0
+        && ref_func_slots.is_none()
+        && srcloc_map.is_none()
+        && var_labels.is_none()
+        && !m.funcs.is_empty();
+
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
         if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() || var_labels.is_some()
         {
@@ -7350,7 +7661,8 @@ fn compile_kernel_unit_inner(
             BoundMode::DynamicVmCtx => 0,
             BoundMode::BakedImmediate => 1,
         } | if freezable { 2 } else { 0 }
-            | if pic_unit.is_some() { 4 } else { 0 };
+            | if pic_unit.is_some() { 4 } else { 0 }
+            | if lazy_active { 8 } else { 0 };
         let key = crate::code_dir::kernel_key(
             &digest,
             mode_tag,
@@ -7371,33 +7683,53 @@ fn compile_kernel_unit_inner(
     let mut defined_spans: Vec<(FuncId, usize)> =
         Vec::with_capacity(func_ids.len() + sig_tramp_ids.len());
     let mut code_bytes: usize = 0;
+    let mut lazy_cached: Option<crate::code_dir::EmittedCode> = None;
+    let mut lazy_plan: Option<crate::code_dir::LazyReplayPlan> = None;
+    let mut lazy_dirty = false;
     let replayed = if let Some((dir, key)) = kept_slot {
         if let Some(emitted) = dir
             .load(&key)
             .filter(|code| code.fits_with(&func_ids, &sig_tramp_ids, &resolve_krt))
         {
-            let replayed_bytes = emitted
-                .replay_with(
-                    &mut jit,
-                    &func_ids,
-                    &sig_tramp_ids,
-                    &resolve_krt,
-                    &guest,
-                    &callee,
-                    &sret_for,
-                )
-                .map_err(map_jit_err)?;
-            if let Some(bytes) = replayed_bytes {
-                code_bytes = code_bytes.saturating_add(bytes);
-                for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
-                    defined_spans.push((fid, len));
+            if lazy_active {
+                let plan = emitted
+                    .prepare_lazy(&mut jit, &func_ids, &sig_tramp_ids, &resolve_krt, &callee)
+                    .map_err(map_jit_err)?;
+                if let Some(plan) = plan {
+                    code_bytes = code_bytes.saturating_add(plan.tramp_bytes);
+                    for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
+                        defined_spans.push((tid, len));
+                    }
+                    lazy_cached = Some(emitted);
+                    lazy_plan = Some(plan);
+                    true
+                } else {
+                    false
                 }
-                for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
-                    defined_spans.push((tid, len));
-                }
-                true
             } else {
-                false
+                let replayed_bytes = emitted
+                    .replay_with(
+                        &mut jit,
+                        &func_ids,
+                        &sig_tramp_ids,
+                        &resolve_krt,
+                        &guest,
+                        &callee,
+                        &sret_for,
+                    )
+                    .map_err(map_jit_err)?;
+                if let Some(bytes) = replayed_bytes {
+                    code_bytes = code_bytes.saturating_add(bytes);
+                    for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
+                        defined_spans.push((fid, len));
+                    }
+                    for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
+                        defined_spans.push((tid, len));
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         } else {
             false
@@ -7406,20 +7738,14 @@ fn compile_kernel_unit_inner(
         false
     };
 
-    let lazy_active = !replayed
-        && lazy
-        && unit_id == 0
-        && pic_unit.is_none()
-        && ref_func_slots.is_none()
-        && srcloc_map.is_none()
-        && var_labels.is_none()
-        && !m.funcs.is_empty();
-
     if !replayed {
-        let mut keep_code = (!lazy_active)
-            .then_some(kept_slot)
-            .flatten()
-            .map(|_| crate::code_dir::EmittedCode::default());
+        let mut keep_code = kept_slot.map(|_| {
+            if lazy_active {
+                crate::code_dir::EmittedCode::with_empty_funcs(m.funcs.len())
+            } else {
+                crate::code_dir::EmittedCode::default()
+            }
+        });
 
         if !lazy_active {
             let compiled_funcs = {
@@ -7670,7 +7996,12 @@ fn compile_kernel_unit_inner(
             }
             crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
         }
-        if let (Some((dir, key)), Some(emitted)) = (kept_slot, keep_code) {
+        if lazy_active {
+            if let Some(emitted) = keep_code {
+                lazy_cached = Some(emitted);
+                lazy_dirty = true;
+            }
+        } else if let (Some((dir, key)), Some(emitted)) = (kept_slot, keep_code) {
             dir.keep(&key, &emitted);
         }
     }
@@ -7852,9 +8183,9 @@ fn compile_kernel_unit_inner(
         .first()
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let pic_meta = match (pic_unit, pic_info) {
+    let pic_meta = match (pic_unit, pic_info.as_ref()) {
         (Some(u), Some(pi)) => Some(Box::new(KernelPicMeta {
-            layout: pi.layout,
+            layout: pi.layout.clone(),
             call_sym_cap_thunks,
             unit_exports: u.exports.clone(),
             data_exports: u.data_exports.clone(),
@@ -7917,11 +8248,16 @@ fn compile_kernel_unit_inner(
         }
     };
     let module_jit = if lazy_active {
+        let func_srets: Vec<Option<u32>> = (0..m.funcs.len()).map(sret_for).collect();
         ModuleJit::Lazy(Box::new(LazyCompileState {
             inner: Mutex::new(LazyCompileInner {
                 jit,
                 compiled_count: 0,
+                disk_replays: 0,
                 code_bytes: 0,
+                cached: lazy_cached,
+                replay_plan: lazy_plan,
+                dirty: lazy_dirty,
             }),
             source: lazy_source,
             func_ids,
@@ -7936,6 +8272,10 @@ fn compile_kernel_unit_inner(
             contracts,
             type_contracts,
             window,
+            pic: pic_info,
+            pic_call_sigs,
+            func_srets,
+            kept_slot: kept_slot.map(|(d, k)| (d.clone(), k)),
         }))
     } else {
         ModuleJit::Eager(Box::new(jit))
@@ -7995,6 +8335,10 @@ fn kernel_callee_contracts_for(
         len: (MAX_CAP_ARGS * 8) as u32,
         write: true,
     };
+    const FREEZE_BUF: ArgTag = ArgTag::StackSlot {
+        len: FREEZE_BUF_BYTES,
+        write: false,
+    };
     let mut out = Vec::new();
     if crate::validate::gathers_facts() {
         for (id, decl) in decls.get_functions() {
@@ -8008,7 +8352,6 @@ fn kernel_callee_contracts_for(
                     n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
                     "krt_fuel_refill"
                     | "krt_freeze_begin_frame"
-                    | "krt_freeze_push_val"
                     | "krt_futex_wait"
                     | "krt_futex_notify"
                     | "krt_thread_spawn"
@@ -8019,6 +8362,7 @@ fn kernel_callee_contracts_for(
                     | "krt_mem_fill"
                     | "krt_page_miss"
                     | "krt_lazy_compile" => &[ArgTag::Vmctx],
+                    "krt_freeze_frame" => &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, FREEZE_BUF],
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
                     "krt_fiber_resume" => {
                         &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
@@ -8036,7 +8380,7 @@ fn kernel_callee_contracts_for(
                     "krt_fuel_refill"
                         | "krt_trap_capture"
                         | "krt_freeze_begin_frame"
-                        | "krt_freeze_push_val"
+                        | "krt_freeze_frame"
                 );
                 c.ret = match name {
                     "krt_setjmp_slot" => Ret::JmpBuf,
@@ -8430,6 +8774,8 @@ struct LowerCtx<'a> {
     fuel_rem: Variable,
     /// Shared per-function `[i64; MAX_CAP_ARGS]` marshalling buffer for `krt_cap_call`.
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
+    /// Shared per-function `[u64; FREEZE_BUF_WORDS]` marshalling buffer for `krt_freeze_frame` (#3458).
+    freeze_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
     /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_var))`.
     demand_page: Option<(u64, u32, Variable)>,
     /// True when the function contains `Inst::SetJmp`, so every exit drops this frame's checkpoints.
@@ -8880,6 +9226,7 @@ fn lower_func(
         dyn_limits,
         fuel_rem: fuel_rem_var,
         cap_buf: core::cell::Cell::new(None),
+        freeze_buf: core::cell::Cell::new(None),
         demand_page,
         setjmp_leave: has_setjmp,
         fp_var,
@@ -9272,7 +9619,7 @@ fn zero_val(b: &mut FunctionBuilder, ty: Type) -> Value {
     }
 }
 
-/// Emit cold-path `TRAP_FREEZE` capture calls (`krt_freeze_begin_frame` + `krt_freeze_push_val`)
+/// Emit cold-path `TRAP_FREEZE` capture calls (`krt_freeze_begin_frame` / `krt_freeze_frame`)
 /// for `site` (`#3319`). Never rejoins the hot path: caller jumps straight to `lctx.unwind_blk`.
 fn emit_freeze_stub(
     b: &mut FunctionBuilder,
@@ -9377,35 +9724,116 @@ fn emit_freeze_stub(
 
     let block_inst = (u64::from(block) << 32) | u64::from(inst);
     let block_inst_v = b.ins().iconst(I64, block_inst as i64);
-    b.ins().call(
-        lctx.thunks.freeze_begin_frame,
-        &[vm, unit_func_v, block_inst_v],
-    );
 
-    let zero64 = b.ins().iconst(I64, 0);
+    let mut items: Vec<(u32, u8, Value)> = Vec::with_capacity(live.len());
     for (reg, val) in live {
         let Some(&ty) = fctx.layout.reg_types.get(reg as usize) else {
             continue;
         };
-        let (tag, lo, hi) = match ty {
-            ValType::I32 | ValType::Cap => (0u64, b.ins().uextend(I64, val), zero64),
-            ValType::I64 | ValType::Ref => (1u64, val, zero64),
-            ValType::F32 => {
-                let bits = b.ins().bitcast(I32, MemFlags::new(), val);
-                (2u64, b.ins().uextend(I64, bits), zero64)
-            }
-            ValType::F64 => (3u64, b.ins().bitcast(I64, MemFlags::new(), val), zero64),
-            ValType::V128 => {
-                let v64 = crate::vcast(b, val, I64X2);
-                let lo = b.ins().extractlane(v64, 0);
-                let hi = b.ins().extractlane(v64, 1);
-                (4u64, lo, hi)
-            }
+        let tag = match ty {
+            ValType::I32 | ValType::Cap => 0u8,
+            ValType::I64 | ValType::Ref => 1u8,
+            ValType::F32 => 2u8,
+            ValType::F64 => 3u8,
+            ValType::V128 => 4u8,
         };
-        let reg_tag = (u64::from(reg) << 8) | tag;
-        let reg_tag_v = b.ins().iconst(I64, reg_tag as i64);
-        b.ins()
-            .call(lctx.thunks.freeze_push_val, &[vm, reg_tag_v, lo, hi]);
+        items.push((reg, tag, val));
+    }
+
+    if items.is_empty() {
+        b.ins().call(
+            lctx.thunks.freeze_begin_frame,
+            &[vm, unit_func_v, block_inst_v],
+        );
+        return;
+    }
+
+    let slot = match lctx.freeze_buf.get() {
+        Some(s) => s,
+        None => {
+            // 8-byte alignment (`align_shift = 3`) matches `cap_buf` and ensures V128 `stack_store`
+            // emits unaligned `movups` at any 8-byte value slot offset.
+            let s = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                FREEZE_BUF_BYTES,
+                3,
+            ));
+            lctx.freeze_buf.set(Some(s));
+            s
+        }
+    };
+    let buf_ptr = b.ins().stack_addr(I64, slot, 0);
+
+    let mut pos = 0usize;
+    let mut is_cont = false;
+    while pos < items.len() {
+        let mut wide = false;
+        let mut end = pos;
+        let mut val_words = 0usize;
+        while end < items.len() {
+            let (reg, tag, _) = items[end];
+            let need_w = if tag == 4 { 2 } else { 1 };
+            let next_wide = wide || reg >= 4096;
+            let cap = if next_wide {
+                FREEZE_MAX_WIDE_ENTRIES
+            } else {
+                FREEZE_MAX_COMPACT_ENTRIES
+            };
+            if (end - pos) >= cap || val_words + need_w > FREEZE_VAL_WORDS {
+                break;
+            }
+            wide = next_wide;
+            val_words += need_w;
+            end += 1;
+        }
+
+        let count = end - pos;
+        let mut flags = 0u64;
+        if is_cont {
+            flags |= FREEZE_FLAG_CONT;
+        }
+        if wide {
+            flags |= FREEZE_FLAG_WIDE;
+        }
+        let hdr_v = b.ins().iconst(I64, ((flags << 32) | (count as u64)) as i64);
+        b.ins().stack_store(hdr_v, slot, 0);
+
+        let chunk = &items[pos..end];
+        if wide {
+            for (wi, pair) in chunk.chunks(2).enumerate() {
+                let mut word = (u64::from(pair[0].0) << 8) | u64::from(pair[0].1);
+                if pair.len() == 2 {
+                    let hi = (u64::from(pair[1].0) << 8) | u64::from(pair[1].1);
+                    word |= hi << 32;
+                }
+                let tv = b.ins().iconst(I64, word as i64);
+                b.ins().stack_store(tv, slot, (8 + wi * 8) as i32);
+            }
+        } else {
+            for (wi, quad) in chunk.chunks(4).enumerate() {
+                let mut word = 0u64;
+                for (k, &(reg, tag, _)) in quad.iter().enumerate() {
+                    let entry = (u64::from(reg) << 4) | u64::from(tag);
+                    word |= entry << (k * 16);
+                }
+                let tv = b.ins().iconst(I64, word as i64);
+                b.ins().stack_store(tv, slot, (8 + wi * 8) as i32);
+            }
+        }
+
+        let mut vw = 0usize;
+        for &(_, tag, val) in chunk {
+            let off = ((FREEZE_VAL_OFFSET_WORDS + vw) * 8) as i32;
+            b.ins().stack_store(val, slot, off);
+            vw += if tag == 4 { 2 } else { 1 };
+        }
+
+        b.ins().call(
+            lctx.thunks.freeze_frame,
+            &[vm, unit_func_v, block_inst_v, buf_ptr],
+        );
+        pos = end;
+        is_cont = true;
     }
 }
 
@@ -10418,7 +10846,9 @@ fn lower_inst(
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_copy, &[vm, v(*dst), v(*src), v(*len)]);
-            emit_check_trap(b, lctx, Some(site_reexec));
+            // Without §2.2 demand paging (`ctx.pages.is_null()`), `krt_mem_copy` can only raise
+            // `Trap::MemoryFault` and never `TRAP_FREEZE` (#3458).
+            emit_check_trap(b, lctx, lctx.demand_page.is_some().then_some(site_reexec));
             emit_fuel_reload(b, lctx);
             vec![]
         }
@@ -10427,7 +10857,7 @@ fn lower_inst(
             let vm = b.use_var(lctx.vmctx);
             b.ins()
                 .call(lctx.thunks.mem_fill, &[vm, v(*dst), v(*val), v(*len)]);
-            emit_check_trap(b, lctx, Some(site_reexec));
+            emit_check_trap(b, lctx, lctx.demand_page.is_some().then_some(site_reexec));
             emit_fuel_reload(b, lctx);
             vec![]
         }
@@ -11945,9 +12375,13 @@ fn narrow_from_i64(
     })
 }
 
-/// D76 lazy direct-call resolver (`#3411`): reads `own_records[func].code_ptr` via static
-/// `fn_table` slot offset (`TableReach::Fixed` -> `Fact::Record(Some(sig))` -> `Fact::FnPtr(sig)`
-/// in `validate::x86`), invoking cold `krt_lazy_compile(vmctx, func)` only when `code_ptr == 0`.
+/// D76 lazy direct-call resolver (`#3411`, `#3458`):
+/// - Base modules (`got_var == None`): reads `own_records[func].code_ptr` via static `fn_table`
+///   slot offset (`TableReach::Fixed` -> `Fact::Record(Some(sig))` -> `Fact::FnPtr(sig)` in
+///   `validate::x86`), invoking cold `krt_lazy_compile(vmctx, func)` only when `code_ptr == 0`.
+/// - Stage 4 PIC libraries (`got_var == Some`): computes `slot = got.ref_func_base + func` and
+///   delegates to [`emit_indirect_resolve`], reusing the exact validated dynamic-table + lazy-null
+///   path with zero validator changes (INVARIANTS #1, #2, #15).
 fn emit_lazy_direct_resolve(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
@@ -11956,6 +12390,24 @@ fn emit_lazy_direct_resolve(
     results: &[ValType],
 ) -> Result<(Value, SigRef), KernelCompileError> {
     let ro = MemFlags::trusted().with_readonly();
+    if let Some(gv) = lctx.got_var {
+        let got = b.use_var(gv);
+        let base = b
+            .ins()
+            .load(I64, ro, got, temen_ir::PicLayout::OFF_REF_FUNC_BASE);
+        let base32 = b.ins().ireduce(I32, base);
+        let slot32 = if func == 0 {
+            base32
+        } else {
+            b.ins().iadd_imm(base32, i64::from(func))
+        };
+        let ft = FuncType {
+            params: params.to_vec(),
+            results: results.to_vec(),
+        };
+        let (code_ptr, _, sig_ref) = emit_indirect_resolve(b, lctx, slot32, &ft)?;
+        return Ok((code_ptr, sig_ref));
+    }
     let vm = b.use_var(lctx.vmctx);
     let tbl = b.ins().load(I64, ro, vm, OFF_FN_TABLE);
     let disp = i32::try_from(u64::from(func) * 8)
@@ -14801,7 +15253,7 @@ block 0 (vx: i64) {
         let host = HostThunks {
             fuel_refill: decl_host("krt_fuel_refill"),
             freeze_begin_frame: decl_host("krt_freeze_begin_frame"),
-            freeze_push_val: decl_host("krt_freeze_push_val"),
+            freeze_frame: decl_host("krt_freeze_frame"),
             futex_wait: decl_host("krt_futex_wait"),
             futex_notify: decl_host("krt_futex_notify"),
             thread_spawn: decl_host("krt_thread_spawn"),
@@ -14917,11 +15369,7 @@ block 0 (vx: i64) {
                     host.freeze_begin_frame,
                     &mut ctx.func,
                 ),
-                freeze_push_val: declare_func_in_func_ro(
-                    &decls,
-                    host.freeze_push_val,
-                    &mut ctx.func,
-                ),
+                freeze_frame: declare_func_in_func_ro(&decls, host.freeze_frame, &mut ctx.func),
                 futex_wait: declare_func_in_func_ro(&decls, host.futex_wait, &mut ctx.func),
                 futex_notify: declare_func_in_func_ro(&decls, host.futex_notify, &mut ctx.func),
                 thread_spawn: declare_func_in_func_ro(&decls, host.thread_spawn, &mut ctx.func),
@@ -15415,5 +15863,108 @@ block 0 () {
                 }
             }
         }
+    }
+
+    #[cfg(all(unix, not(loom)))]
+    #[test]
+    fn lazy_code_dir_persists_sparse_replays_and_heals_poison() {
+        let mut src = String::from("memory 17\n");
+        // func 0 -> calls func 1 -> calls func 2 (returns x + 12)
+        src.push_str(
+            "func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  vr = call 1 (vx)\n  return vr\n}\n}\n",
+        );
+        src.push_str(
+            "func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  vk = i64.const 2\n  vn = i64.add vx vk\n  vr = call 2 (vn)\n  return vr\n}\n}\n",
+        );
+        src.push_str(
+            "func (i64) -> (i64) {\nblock 0 (vx: i64) {\n  vk = i64.const 10\n  vr = i64.add vx vk\n  return vr\n}\n}\n",
+        );
+        // funcs 3..10: unused on first run; func 5 called on second run.
+        for i in 3..10 {
+            src.push_str(&format!(
+                "func (i64) -> (i64) {{\nblock 0 (vx: i64) {{\n  vk = i64.const {}\n  vr = i64.add vx vk\n  return vr\n}}\n}}\n",
+                i * 10
+            ));
+        }
+        let m = temen_text::parse_module(&src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+
+        let path =
+            std::env::temp_dir().join(format!("temen-jit-lazy-codedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = crate::CodeDir::open(&path).expect("open CodeDir");
+
+        let compile_lazy = || {
+            compile_kernel_module_with_opts(
+                &m,
+                KernelCompileOpts {
+                    bound_mode: BoundMode::DynamicVmCtx,
+                    freezable: true,
+                    lazy: true,
+                    code_dir: Some(&dir),
+                    ..Default::default()
+                },
+            )
+            .expect("lazy cached compile")
+        };
+        let run_fn = |km: &CompiledKernelModule, fidx: u32, arg: i64| -> i64 {
+            let mem = KernelMemory::try_new(17, &[]).expect("mem");
+            let poll = AtomicU64::new(0);
+            let mut fuel = FuelCell::metered(10_000);
+            let mut tls = 0i64;
+            km.run_entry(
+                fidx,
+                &[arg],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            )
+            .expect("run")[0]
+        };
+
+        // 1. Cold lazy run: compiles ONLY funcs 0, 1, 2 (3 of 10) and flushes sparse entry.
+        let km1 = compile_lazy();
+        assert!(km1.is_lazy());
+        assert!(!km1.replayed_from_code_dir());
+        assert_eq!(km1.lazy_compiled_count(), 0);
+        assert_eq!(run_fn(&km1, 0, 30), 42);
+        assert_eq!(km1.lazy_compiled_count(), 3);
+        assert_eq!(km1.lazy_disk_replays(), 0);
+        km1.flush_code_dir();
+        drop(km1);
+
+        // 2. Warm lazy run: replays ONLY trampolines at load time, then replays funcs 0..=2 on
+        //    demand with ZERO Cranelift compiles; then calls func 5 (1 new compile) and merges.
+        let km2 = compile_lazy();
+        assert!(km2.is_lazy());
+        assert!(km2.replayed_from_code_dir());
+        assert_eq!(km2.lazy_compiled_count(), 0);
+        assert_eq!(km2.lazy_disk_replays(), 0);
+        assert_eq!(run_fn(&km2, 0, 30), 42);
+        assert_eq!(km2.lazy_compiled_count(), 0);
+        assert_eq!(km2.lazy_disk_replays(), 3);
+        assert_eq!(run_fn(&km2, 5, 7), 57);
+        assert_eq!(km2.lazy_compiled_count(), 1);
+        assert_eq!(km2.lazy_disk_replays(), 3);
+        drop(km2); // Drop flushes merged entry containing funcs {0, 1, 2, 5}.
+
+        // 3. Third warm lazy run replays ALL of {0, 1, 2, 5} from disk with ZERO compiles.
+        let km3 = compile_lazy();
+        assert!(km3.replayed_from_code_dir());
+        assert_eq!(run_fn(&km3, 0, 30), 42);
+        assert_eq!(run_fn(&km3, 5, 7), 57);
+        assert_eq!(km3.lazy_compiled_count(), 0);
+        assert_eq!(km3.lazy_disk_replays(), 4);
+        for dead in [3usize, 4, 6, 7, 8, 9] {
+            assert!(
+                km3.own_records[dead].load_code().is_null(),
+                "uncalled func {dead} must never be compiled or validated"
+            );
+        }
+        drop(km3);
+
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
