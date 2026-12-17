@@ -339,10 +339,7 @@ impl Reloc {
 /// what it names — `callee(id)` for a function the module declares, a libcall's from its signature
 /// under `cc` (one that takes guest pointers has none, [`libcall_contract`]), and `None` for anything
 /// else (data, a linker symbol, an offset in a function).
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, feature = "validator-mutants")), allow(dead_code))]
 pub(crate) fn relocs(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
@@ -351,33 +348,16 @@ pub(crate) fn relocs(
     relocs_for(relocs, callee, cc, Arch::HOST)
 }
 
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64", test)),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, feature = "validator-mutants")), allow(dead_code))]
 pub(crate) fn relocs_for(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
     cc: cranelift_codegen::isa::CallConv,
     arch: Arch,
 ) -> Vec<Reloc> {
-    use cranelift_module::ModuleRelocTarget as T;
-    relocs
-        .iter()
-        .map(|r| Reloc {
-            at: r.offset,
-            kind: r.kind,
-            addend: r.addend,
-            callee: match &r.name {
-                T::User {
-                    namespace: 0,
-                    index,
-                } => callee(*index),
-                T::LibCall(lc) => libcall_contract_for(*lc, cc, arch),
-                _ => None,
-            },
-        })
-        .collect()
+    let mut out = Vec::new();
+    fill_relocs_for(relocs, callee, cc, arch, &mut out);
+    out
 }
 
 /// A libcall's contract. The C runtime's memory functions (`memcpy`, `memmove`, `memset`,
@@ -475,6 +455,16 @@ enum CheckedBytes<'a> {
     Borrowed(&'a [u8]),
 }
 
+/// Reusable per-worker scratch buffers for machine-code validation (`#3475`), eliminating
+/// per-function heap allocations across `CodeDir` parallel replay and cold compilation.
+#[derive(Default)]
+pub(crate) struct CheckScratch {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    relocs: Vec<Reloc>,
+    #[cfg(target_arch = "x86_64")]
+    x86: x86::CheckScratch,
+}
+
 /// Machine code and relocations that have passed the validator gate (`#2536`), or on targets where
 /// validation is not yet enforced ([`enforced`] is `false`), passed through the same single gate.
 ///
@@ -485,6 +475,10 @@ pub(crate) struct CheckedCode<'a> {
     align: u64,
     bytes: CheckedBytes<'a>,
     relocs: Vec<cranelift_module::ModuleReloc>,
+    /// Compact untrusted proof-carrying witness (`#3475`) for `CodeDir` v5 persistence so warm
+    /// replays skip `propose()` and run only the trusted `verify_rpo` pass. Empty on trampolines
+    /// and targets without a witness codec.
+    witness: Vec<u8>,
 }
 
 impl<'a> CheckedCode<'a> {
@@ -503,6 +497,11 @@ impl<'a> CheckedCode<'a> {
         &self.relocs
     }
 
+    /// Compact untrusted validator witness produced for `CodeDir` caching (`#3475`).
+    pub(crate) fn witness(&self) -> &[u8] {
+        &self.witness
+    }
+
     /// The underlying [`CompiledCode`] when this value came from [`check_compiled`].
     pub(crate) fn compiled(&self) -> Option<&cranelift_codegen::CompiledCode> {
         match &self.bytes {
@@ -512,23 +511,85 @@ impl<'a> CheckedCode<'a> {
     }
 }
 
+/// Fill `out` with converted [`Reloc`]s, reusing `out`'s allocation across functions.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    test,
+    feature = "validator-mutants"
+))]
+fn fill_relocs_for(
+    relocs: &[cranelift_module::ModuleReloc],
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    arch: Arch,
+    out: &mut Vec<Reloc>,
+) {
+    use cranelift_module::ModuleRelocTarget as T;
+    out.clear();
+    out.reserve(relocs.len());
+    for r in relocs {
+        out.push(Reloc {
+            at: r.offset,
+            kind: r.kind,
+            addend: r.addend,
+            callee: match &r.name {
+                T::User {
+                    namespace: 0,
+                    index,
+                } => callee(*index),
+                T::LibCall(lc) => libcall_contract_for(*lc, cc, arch),
+                _ => None,
+            },
+        });
+    }
+}
+
 /// Run the host-ISA machine-code validator when [`enforced`] is true; format findings into a
-/// rejection message on any violation.
-fn verify(
+/// rejection message on any violation. When `witness` is provided (`CodeDir` replay), feeds it as
+/// an untrusted proposal directly into the trusted checker (falling back fail-closed to `propose`
+/// on mismatch). When `produce_witness` is true, returns the serialized untrusted witness.
+#[allow(clippy::too_many_arguments)]
+fn verify_inner(
     bytes: &[u8],
     relocs: &[cranelift_module::ModuleReloc],
     entry: Entry,
     callee: &dyn Fn(u32) -> Option<Contract>,
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
-) -> Result<(), String> {
+    witness: Option<&[u8]>,
+    produce_witness: bool,
+    scratch: Option<&mut CheckScratch>,
+) -> Result<Vec<u8>, String> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let checked = self::relocs(relocs, callee, cc);
+        let mut local_scratch;
+        let scratch = match scratch {
+            Some(s) => s,
+            None => {
+                local_scratch = CheckScratch::default();
+                &mut local_scratch
+            }
+        };
+        fill_relocs_for(relocs, callee, cc, Arch::HOST, &mut scratch.relocs);
         #[cfg(target_arch = "x86_64")]
-        let findings = x86::check(bytes, &checked, entry, frame);
+        let (findings, out_witness) = x86::check_with_options(
+            bytes,
+            &scratch.relocs,
+            entry,
+            frame,
+            witness,
+            produce_witness,
+            &mut scratch.x86,
+        );
         #[cfg(target_arch = "aarch64")]
-        let findings = aarch64::check(bytes, &checked, entry, frame);
+        let (findings, out_witness) = {
+            let _ = (witness, produce_witness);
+            (
+                aarch64::check(bytes, &scratch.relocs, entry, frame),
+                Vec::new(),
+            )
+        };
         if !findings.is_empty() {
             let mut msg = String::from("machine-code validator rejected function:");
             for f in findings.iter().take(8) {
@@ -541,13 +602,27 @@ fn verify(
             }
             return Err(msg);
         }
+        Ok(out_witness)
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = (bytes, relocs, entry, callee, cc, frame);
-    Ok(())
+    {
+        let _ = (
+            bytes,
+            relocs,
+            entry,
+            callee,
+            cc,
+            frame,
+            witness,
+            produce_witness,
+            scratch,
+        );
+        Ok(Vec::new())
+    }
 }
 
-/// Validate a freshly compiled function and wrap it in [`CheckedCode`] (#2536).
+/// Validate a freshly compiled function and wrap it in [`CheckedCode`] (#2536), producing an
+/// untrusted proof-carrying witness for guest functions (`#3475`).
 pub(crate) fn check_compiled(
     code: cranelift_codegen::CompiledCode,
     relocs: Vec<cranelift_module::ModuleReloc>,
@@ -556,16 +631,29 @@ pub(crate) fn check_compiled(
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
 ) -> Result<CheckedCode<'static>, String> {
-    verify(code.code_buffer(), &relocs, entry, callee, cc, frame)?;
+    let produce_witness = matches!(entry, Entry::Guest(_));
+    let witness = verify_inner(
+        code.code_buffer(),
+        &relocs,
+        entry,
+        callee,
+        cc,
+        frame,
+        None,
+        produce_witness,
+        None,
+    )?;
     Ok(CheckedCode {
         align: code.buffer.alignment as u64,
         bytes: CheckedBytes::Compiled(Box::new(code)),
         relocs,
+        witness,
     })
 }
 
 /// Validate borrowed machine-code bytes (e.g. replayed from a [`CodeDir`](crate::CodeDir) or a
 /// relocated lazy-entry copy) and wrap them in [`CheckedCode`] (#2536).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_bytes<'a>(
     align: u64,
     bytes: &'a [u8],
@@ -575,11 +663,46 @@ pub(crate) fn check_bytes<'a>(
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
 ) -> Result<CheckedCode<'a>, String> {
-    verify(bytes, &relocs, entry, callee, cc, frame)?;
+    verify_inner(bytes, &relocs, entry, callee, cc, frame, None, false, None)?;
     Ok(CheckedCode {
         align,
         bytes: CheckedBytes::Borrowed(bytes),
         relocs,
+        witness: Vec::new(),
+    })
+}
+
+/// Like [`check_bytes`], supplying an optional untrusted [`CodeDir`](crate::CodeDir) proof witness
+/// and reusable per-worker [`CheckScratch`] (`#3475`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_bytes_with_witness<'a>(
+    align: u64,
+    bytes: &'a [u8],
+    relocs: Vec<cranelift_module::ModuleReloc>,
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+    witness: &[u8],
+    scratch: &mut CheckScratch,
+) -> Result<CheckedCode<'a>, String> {
+    let w = (!witness.is_empty()).then_some(witness);
+    verify_inner(
+        bytes,
+        &relocs,
+        entry,
+        callee,
+        cc,
+        frame,
+        w,
+        false,
+        Some(scratch),
+    )?;
+    Ok(CheckedCode {
+        align,
+        bytes: CheckedBytes::Borrowed(bytes),
+        relocs,
+        witness: Vec::new(),
     })
 }
 
@@ -2107,10 +2230,26 @@ pub(crate) mod x86 {
         matches!(d.kind, Kind::DirectJmp { .. }) && ctx.call_reloc(pos, d).is_some()
     }
 
+    /// Reusable buffers for [`recover_leaders_and_decode_into`] and [`classify_relocs`], avoiding
+    /// per-function heap allocations across parallel `CodeDir` replay (`#3475`).
+    #[derive(Default)]
+    struct DecodeScratch {
+        leader_bits: Vec<u64>,
+        seen_bits: Vec<u64>,
+        work: Vec<usize>,
+        decoded: Vec<(usize, Decoded)>,
+        runs: Vec<(usize, u32, u32)>,
+        indirect_jmps: Vec<usize>,
+        blk_buf: Vec<(usize, Decoded)>,
+        claimed: Vec<bool>,
+        transfer: TransferScratch,
+    }
+
     /// A function's machine CFG in flat CSR layout: all decoded instructions in one contiguous
     /// `insns` buffer, all successor indices in one contiguous `succ_buf`, and pre-sliced block
     /// relocation spans (`reloc_spans`) so `transfer_block` avoids binary-searching `ctx.relocs`
     /// on every immediate operand.
+    #[derive(Default)]
     struct Cfg {
         leaders: Vec<usize>,
         insns: Vec<(usize, Decoded)>,
@@ -2144,47 +2283,63 @@ pub(crate) mod x86 {
             &ctx.relocs[s as usize..e as usize]
         }
 
-        /// Layers 1–2: recover the machine basic blocks in a single decode pass, emit layer-1
-        /// findings, and collect flat CSR successors (including indirect-`jmp` jump tables).
+        #[cfg(any(test, feature = "validator-mutants"))]
         fn build(ctx: Ctx, findings: &mut Vec<Finding>) -> Cfg {
+            let mut cfg = Cfg::default();
+            let mut scratch = DecodeScratch::default();
+            cfg.build_into(ctx, findings, &mut scratch);
+            cfg
+        }
+
+        /// Layers 1–2: recover the machine basic blocks in a single decode pass, emit layer-1
+        /// findings, and collect flat CSR successors (including indirect-`jmp` jump tables),
+        /// reusing `self` and `scratch` allocations across functions (`#3475`).
+        fn build_into(
+            &mut self,
+            ctx: Ctx,
+            findings: &mut Vec<Finding>,
+            scratch: &mut DecodeScratch,
+        ) {
             let bytes = ctx.bytes;
-            let DecodedRuns {
-                leaders,
-                decoded,
-                runs,
-            } = recover_leaders_and_decode(ctx);
-            let nb = leaders.len();
-            let index_of = |o: usize| leaders.binary_search(&o).ok();
-            let limit_of = |i: usize| leaders.get(i + 1).copied().unwrap_or(bytes.len());
-            let mut insns = Vec::with_capacity(decoded.len());
-            let mut block_spans = Vec::with_capacity(nb);
-            let mut succ_buf = Vec::with_capacity(nb.saturating_mul(2));
-            let mut succ_spans = Vec::with_capacity(nb);
-            let mut reloc_spans = Vec::with_capacity(nb);
-            let mut jcc = vec![None; nb];
-            let mut exits = vec![None; nb];
+            recover_leaders_and_decode_into(ctx, &mut self.leaders, scratch);
+            let nb = self.leaders.len();
+            let limit_of = |i: usize| self.leaders.get(i + 1).copied().unwrap_or(bytes.len());
+            self.insns.clear();
+            self.insns.reserve(scratch.decoded.len());
+            self.block_spans.clear();
+            self.block_spans.reserve(nb);
+            self.succ_buf.clear();
+            self.succ_buf.reserve(nb.saturating_mul(2));
+            self.succ_spans.clear();
+            self.succ_spans.reserve(nb);
+            self.reloc_spans.clear();
+            self.reloc_spans.reserve(nb);
+            self.jcc.clear();
+            self.jcc.resize(nb, None);
+            self.exits.clear();
+            self.exits.resize(nb, None);
             let mut run_i = 0usize;
-            let mut run_cur = runs.first().map_or(0, |&(_, s, _)| s as usize);
+            let mut run_cur = scratch.runs.first().map_or(0, |&(_, s, _)| s as usize);
             let mut ri = 0usize;
             let nrel = ctx.relocs.len();
             for i in 0..nb {
-                let start_off = leaders[i];
+                let start_off = self.leaders[i];
                 let limit = limit_of(i);
-                let insn_start = insns.len() as u32;
+                let insn_start = self.insns.len() as u32;
                 let direct = decode_block_into(
                     ctx,
                     start_off,
                     limit,
-                    &decoded,
-                    &runs,
+                    &scratch.decoded,
+                    &scratch.runs,
                     &mut run_i,
                     &mut run_cur,
-                    &mut insns,
+                    &mut self.insns,
                     findings,
                 );
-                let insn_end = insns.len() as u32;
-                block_spans.push((insn_start, insn_end));
-                let blk = &insns[insn_start as usize..insn_end as usize];
+                let insn_end = self.insns.len() as u32;
+                self.block_spans.push((insn_start, insn_end));
+                let blk = &self.insns[insn_start as usize..insn_end as usize];
                 let blk_end_off = blk.last().map_or(start_off, |&(p, d)| p + d.len);
                 // Pre-slice `ctx.relocs` overlapping `[start_off, blk_end_off)`.
                 while ri < nrel && (ctx.relocs[ri].at as usize).saturating_add(8) <= start_off {
@@ -2194,31 +2349,36 @@ pub(crate) mod x86 {
                 while re < nrel && (ctx.relocs[re].at as usize) < blk_end_off {
                     re += 1;
                 }
-                reloc_spans.push((ri as u32, re as u32));
+                self.reloc_spans.push((ri as u32, re as u32));
 
                 if let Some(&(pos, d)) = blk.last() {
                     if let Kind::DirectJcc { target, .. } = d.kind {
-                        jcc[i] = Some((index_of(target), index_of(pos + d.len)));
+                        self.jcc[i] = Some((
+                            self.leaders.binary_search(&target).ok(),
+                            self.leaders.binary_search(&(pos + d.len)).ok(),
+                        ));
                     }
                 }
-                let succ_start = succ_buf.len() as u32;
+                let succ_start = self.succ_buf.len() as u32;
                 for s in direct.into_iter().flatten() {
-                    if let Some(si) = index_of(s) {
-                        if !succ_buf[succ_start as usize..].contains(&si) {
-                            succ_buf.push(si);
+                    if let Ok(si) = self.leaders.binary_search(&s) {
+                        if !self.succ_buf[succ_start as usize..].contains(&si) {
+                            self.succ_buf.push(si);
                         }
                     }
                 }
                 if let Some(&(at, _)) = blk.last().filter(|(_, d)| d.kind == Kind::IndirectJmp) {
-                    match table_targets(blk, ctx) {
+                    match table_targets(blk, ctx, &mut scratch.transfer) {
                         Ok(targets) => {
                             for t in targets {
-                                match index_of(t) {
-                                    Some(si) if !succ_buf[succ_start as usize..].contains(&si) => {
-                                        succ_buf.push(si);
+                                match self.leaders.binary_search(&t) {
+                                    Ok(si)
+                                        if !self.succ_buf[succ_start as usize..].contains(&si) =>
+                                    {
+                                        self.succ_buf.push(si);
                                     }
-                                    Some(_) => {}
-                                    None => findings.push(Finding {
+                                    Ok(_) => {}
+                                    Err(_) => findings.push(Finding {
                                         at,
                                         why: format!(
                                             "jump-table target +0x{t:x} is not a block start"
@@ -2227,22 +2387,13 @@ pub(crate) mod x86 {
                                 }
                             }
                         }
-                        Err(why) => exits[i] = Some(why),
+                        Err(why) => self.exits[i] = Some(why),
                     }
                 }
-                succ_spans.push((succ_start, succ_buf.len() as u32));
+                self.succ_spans
+                    .push((succ_start, self.succ_buf.len() as u32));
             }
-            classify_relocs(ctx, &insns, findings);
-            Cfg {
-                leaders,
-                insns,
-                block_spans,
-                succ_buf,
-                succ_spans,
-                reloc_spans,
-                jcc,
-                exits,
-            }
+            classify_relocs(ctx, &self.insns, findings, &mut scratch.claimed);
         }
 
         /// The state block `i`'s out-states `out` give the edge to block `j`, or `None` for an edge
@@ -2285,7 +2436,12 @@ pub(crate) mod x86 {
     ///
     /// Runs in linear time `O(|insns| + |relocs|)` via a monotonic cursor over sorted `ctx.relocs`
     /// (falling back to `partition_point` only if `insns` ever moves backwards).
-    fn classify_relocs(ctx: Ctx, insns: &[(usize, Decoded)], findings: &mut Vec<Finding>) {
+    fn classify_relocs(
+        ctx: Ctx,
+        insns: &[(usize, Decoded)],
+        findings: &mut Vec<Finding>,
+        claimed: &mut Vec<bool>,
+    ) {
         let relocs = ctx.relocs;
         let nrel = relocs.len();
         if nrel == 0 {
@@ -2299,7 +2455,8 @@ pub(crate) mod x86 {
             }
             return;
         }
-        let mut claimed = vec![false; nrel];
+        claimed.clear();
+        claimed.resize(nrel, false);
         let mut cursor = 0usize;
         let mut prev_pos = 0usize;
         for &(pos, d) in insns {
@@ -2351,7 +2508,7 @@ pub(crate) mod x86 {
                 });
             }
         }
-        for (r, _) in relocs.iter().zip(&claimed).filter(|(_, &c)| !c) {
+        for (r, _) in relocs.iter().zip(claimed.iter()).filter(|(_, &c)| !c) {
             findings.push(Finding {
                 at: r.at as usize,
                 why: format!(
@@ -2367,7 +2524,11 @@ pub(crate) mod x86 {
     /// add t, e; jmp t`) behind br_table's index clamp, which the `cmov` rule confines (#2603 hole
     /// 11). Derived in the block alone, from no assumption about its entry, so the targets hold on
     /// every execution that reaches the `jmp`. `Err` says why it is not such a jump.
-    fn table_targets(insns: &[(usize, Decoded)], ctx: Ctx) -> Result<Vec<usize>, String> {
+    fn table_targets(
+        insns: &[(usize, Decoded)],
+        ctx: Ctx,
+        scratch: &mut TransferScratch,
+    ) -> Result<Vec<usize>, String> {
         let Some(&(_, d)) = insns.last() else {
             return Err("empty block".into());
         };
@@ -2380,16 +2541,8 @@ pub(crate) mod x86 {
         // in `slot_effect`, keeping this sound even standalone.
         let mut start = State::top();
         start.regs[reg::RSP as usize] = Fact::Stack(Some(0));
-        let mut scratch = TransferScratch::default();
         let out = transfer_block(
-            insns,
-            ctx.relocs,
-            start,
-            None,
-            ctx,
-            false,
-            None,
-            &mut scratch,
+            insns, ctx.relocs, start, None, ctx, false, None, false, scratch,
         )
         .fall;
         let Fact::TableTarget { at, n } = out.regs[r as usize & 15] else {
@@ -2588,32 +2741,817 @@ pub(crate) mod x86 {
     ///    and loops, then checks every memory access goes to a known region (the window through a
     ///    confined/bounded index, the stack, vmctx, the fn-table, or rip-relative rodata).
     ///
-    /// Layer 3 is split so that only a check is trusted (#2603): [`propose`] runs the fixpoint and
-    /// guesses a state per block — a heuristic, free to widen or give up — and [`verify`] checks the
-    /// guess in one linear pass. A wrong or unconverged guess fails the check; it never admits code.
-    /// It needs the guest entry contract, so a trampoline ([`Entry::Host`]) gets layers 1–2 only.
+    /// Reusable per-worker scratch buffers for [`check_with_options`] (`#3475`).
+    #[derive(Default)]
+    pub(crate) struct CheckScratch {
+        sorted_relocs: Vec<Reloc>,
+        decode: DecodeScratch,
+        cfg: Cfg,
+        rpo: RpoInfo,
+        single_states: Vec<Option<State>>,
+        witness_has_ties: Vec<bool>,
+        witness_states: Vec<Option<State>>,
+        reentry: Vec<Slot>,
+        transfer: TransferScratch,
+    }
+
+    /// Precomputed reverse postorder, loop-header marks, reachable predecessor counts, and
+    /// witness-block classification for one function's [`Cfg`] (`#3475`). Built once and shared
+    /// between [`propose`] and [`verify_rpo`].
+    #[derive(Default)]
+    struct RpoInfo {
+        rpo_to_blk: Vec<usize>,
+        rpo: Vec<usize>,
+        pred_count: Vec<u32>,
+        single_forward: Vec<bool>,
+        is_header: Vec<bool>,
+        witness_blocks: Vec<usize>,
+        witness_idx: Vec<u32>,
+        color: Vec<u8>,
+        stack: Vec<(usize, usize)>,
+        postorder: Vec<usize>,
+    }
+
+    impl RpoInfo {
+        fn build(&mut self, cfg: &Cfg) {
+            let nb = cfg.leaders.len();
+            self.is_header.clear();
+            self.is_header.resize(nb, false);
+            self.postorder.clear();
+            self.postorder.reserve(nb);
+            if nb > 0 {
+                // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
+                // Using true DFS back-edges instead of `pred >= self` avoids spuriously widening
+                // acyclic cold-block rejoins (#3399).
+                self.color.clear();
+                self.color.resize(nb, 0);
+                self.stack.clear();
+                self.stack.push((0, 0));
+                self.color[0] = 1;
+                while let Some((u, next_si)) = self.stack.last_mut() {
+                    let u = *u;
+                    let succs = cfg.succs(u);
+                    if *next_si < succs.len() {
+                        let v = succs[*next_si];
+                        *next_si += 1;
+                        match self.color[v] {
+                            0 => {
+                                self.color[v] = 1;
+                                self.stack.push((v, 0));
+                            }
+                            1 => self.is_header[v] = true,
+                            _ => {}
+                        }
+                    } else {
+                        self.color[u] = 2;
+                        self.postorder.push(u);
+                        self.stack.pop();
+                    }
+                }
+            }
+            self.rpo_to_blk.clear();
+            self.rpo_to_blk.extend(self.postorder.iter().rev().copied());
+            self.rpo.clear();
+            self.rpo.resize(nb, usize::MAX);
+            for (idx, &u) in self.rpo_to_blk.iter().enumerate() {
+                self.rpo[u] = idx;
+            }
+            // Count predecessors over REACHABLE blocks only so unreachable dead code never
+            // inflates `pred_count` or requires witness entries.
+            self.pred_count.clear();
+            self.pred_count.resize(nb, 0);
+            self.single_forward.clear();
+            self.single_forward.resize(nb, false);
+            for (ru, &u) in self.rpo_to_blk.iter().enumerate() {
+                for &v in cfg.succs(u) {
+                    let c = self.pred_count[v];
+                    self.pred_count[v] = c + 1;
+                    self.single_forward[v] = c == 0 && ru < self.rpo[v];
+                }
+            }
+            self.witness_blocks.clear();
+            self.witness_idx.clear();
+            self.witness_idx.resize(nb, u32::MAX);
+            for &b in &self.rpo_to_blk {
+                let auto_entry = b == 0 && self.pred_count[0] == 0;
+                let auto_single = b != 0 && self.pred_count[b] == 1 && self.single_forward[b];
+                if !auto_entry && !auto_single {
+                    self.witness_idx[b] = self.witness_blocks.len() as u32;
+                    self.witness_blocks.push(b);
+                }
+            }
+        }
+    }
+
+    // --- Compact untrusted proof-carrying witness codec (#3475) ---
+
+    const WITNESS_VERSION: u8 = 1;
+
+    #[inline]
+    fn put_var_u64(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    #[inline]
+    fn put_var_i64(out: &mut Vec<u8>, v: i64) {
+        let zz = ((v << 1) ^ (v >> 63)) as u64;
+        put_var_u64(out, zz);
+    }
+
+    struct WitnessReader<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> WitnessReader<'a> {
+        #[inline]
+        fn remaining(&self) -> usize {
+            self.buf.len().saturating_sub(self.pos)
+        }
+        #[inline]
+        fn u8(&mut self) -> Option<u8> {
+            let b = *self.buf.get(self.pos)?;
+            self.pos += 1;
+            Some(b)
+        }
+        #[inline]
+        fn u16_le(&mut self) -> Option<u16> {
+            let s = self.buf.get(self.pos..self.pos + 2)?;
+            self.pos += 2;
+            Some(u16::from_le_bytes([s[0], s[1]]))
+        }
+        #[inline]
+        fn var_u64(&mut self) -> Option<u64> {
+            let mut val = 0u64;
+            let mut shift = 0u32;
+            for _ in 0..10 {
+                let b = self.u8()?;
+                if shift == 63 && b > 1 {
+                    return None;
+                }
+                val |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return Some(val);
+                }
+                shift += 7;
+            }
+            None
+        }
+        #[inline]
+        fn var_u32(&mut self) -> Option<u32> {
+            u32::try_from(self.var_u64()?).ok()
+        }
+        #[inline]
+        fn var_i64(&mut self) -> Option<i64> {
+            let zz = self.var_u64()?;
+            Some(((zz >> 1) as i64) ^ (-((zz & 1) as i64)))
+        }
+    }
+
+    fn encode_cell(c: Cell) -> u8 {
+        match c {
+            Cell::Fuel => 0,
+            Cell::Epoch => 1,
+            Cell::SigArmed => 2,
+            Cell::End => 3,
+            Cell::Poll => 4,
+            Cell::KernelFuel => 5,
+            Cell::CarrierTls => 6,
+        }
+    }
+
+    fn decode_cell(tag: u8) -> Option<Cell> {
+        Some(match tag {
+            0 => Cell::Fuel,
+            1 => Cell::Epoch,
+            2 => Cell::SigArmed,
+            3 => Cell::End,
+            4 => Cell::Poll,
+            5 => Cell::KernelFuel,
+            6 => Cell::CarrierTls,
+            _ => return None,
+        })
+    }
+
+    /// Encode one [`Fact`]. Returns `false` if the fact carries a host-side `&'static` reference
+    /// (`Fact::FnAddr`), signaling the caller to omit the witness and fall back to `propose`.
+    fn encode_fact(out: &mut Vec<u8>, f: Fact) -> bool {
+        match f {
+            Fact::Unknown => out.push(0),
+            Fact::MemBase => out.push(1),
+            Fact::FnTableBase => out.push(2),
+            Fact::Vmctx => out.push(3),
+            Fact::StackLimit => out.push(4),
+            Fact::Const(c) => {
+                out.push(5);
+                put_var_i64(out, c);
+            }
+            Fact::Confined { bound, guard } => {
+                out.push(6);
+                put_var_u64(out, bound);
+                put_var_u64(out, guard);
+            }
+            Fact::Bounded(b) => {
+                out.push(7);
+                put_var_u64(out, b);
+            }
+            Fact::Stack(None) => out.push(8),
+            Fact::Stack(Some(off)) => {
+                out.push(9);
+                put_var_i64(out, off);
+            }
+            Fact::RipRel(off) => {
+                out.push(10);
+                put_var_i64(out, off);
+            }
+            Fact::TableEntry { at, n } => {
+                out.push(11);
+                put_var_u64(out, u64::from(at));
+                put_var_u64(out, u64::from(n));
+            }
+            Fact::TableTarget { at, n } => {
+                out.push(12);
+                put_var_u64(out, u64::from(at));
+                put_var_u64(out, u64::from(n));
+            }
+            Fact::FnAddr(_) => return false,
+            Fact::Record(None) => out.push(13),
+            Fact::Record(Some(ty)) => {
+                out.push(14);
+                put_var_u64(out, u64::from(ty));
+            }
+            Fact::FnPtr(ty) => {
+                out.push(15);
+                put_var_u64(out, u64::from(ty));
+            }
+            Fact::Cell(c) => {
+                out.push(16);
+                out.push(encode_cell(c));
+            }
+            Fact::PageTable => out.push(17),
+            Fact::WinPtr(m) => {
+                out.push(18);
+                put_var_u64(out, m);
+            }
+            Fact::PagePtr(m) => {
+                out.push(19);
+                put_var_u64(out, m);
+            }
+            Fact::Saved(r) => {
+                out.push(20);
+                out.push(r);
+            }
+            Fact::LowByte(b) => {
+                out.push(21);
+                put_var_u64(out, u64::from(b));
+            }
+            Fact::Low32(b) => {
+                out.push(22);
+                put_var_u64(out, u64::from(b));
+            }
+            Fact::ReturnArea(n) => {
+                out.push(23);
+                put_var_u64(out, u64::from(n));
+            }
+            Fact::JmpBuf => out.push(24),
+            Fact::RetAddr => out.push(25),
+            Fact::MemReserved => out.push(26),
+            Fact::MemGuard => out.push(27),
+            Fact::DynLimit(sub) => {
+                out.push(28);
+                put_var_u64(out, sub);
+            }
+            Fact::DynConfined {
+                margin,
+                bound: None,
+            } => {
+                out.push(29);
+                put_var_u64(out, margin);
+            }
+            Fact::DynConfined {
+                margin,
+                bound: Some(b),
+            } => {
+                out.push(30);
+                put_var_u64(out, margin);
+                put_var_u64(out, b);
+            }
+            Fact::DynWinPtr(m) => {
+                out.push(31);
+                put_var_u64(out, m);
+            }
+            Fact::FnTableMask => out.push(32),
+            Fact::FnTableIdx => out.push(33),
+            Fact::FnTableOff => out.push(34),
+            Fact::FnTableSlot => out.push(35),
+            Fact::Got => out.push(36),
+        }
+        true
+    }
+
+    fn decode_fact(r: &mut WitnessReader<'_>) -> Option<Fact> {
+        Some(match r.u8()? {
+            0 => Fact::Unknown,
+            1 => Fact::MemBase,
+            2 => Fact::FnTableBase,
+            3 => Fact::Vmctx,
+            4 => Fact::StackLimit,
+            5 => Fact::Const(r.var_i64()?),
+            6 => Fact::Confined {
+                bound: r.var_u64()?,
+                guard: r.var_u64()?,
+            },
+            7 => Fact::Bounded(r.var_u64()?),
+            8 => Fact::Stack(None),
+            9 => Fact::Stack(Some(r.var_i64()?)),
+            10 => Fact::RipRel(r.var_i64()?),
+            11 => Fact::TableEntry {
+                at: r.var_u32()?,
+                n: r.var_u32()?,
+            },
+            12 => Fact::TableTarget {
+                at: r.var_u32()?,
+                n: r.var_u32()?,
+            },
+            13 => Fact::Record(None),
+            14 => Fact::Record(Some(r.var_u32()?)),
+            15 => Fact::FnPtr(r.var_u32()?),
+            16 => Fact::Cell(decode_cell(r.u8()?)?),
+            17 => Fact::PageTable,
+            18 => Fact::WinPtr(r.var_u64()?),
+            19 => Fact::PagePtr(r.var_u64()?),
+            20 => {
+                let reg = r.u8()?;
+                if reg >= 16 {
+                    return None;
+                }
+                Fact::Saved(reg)
+            }
+            21 => Fact::LowByte(u16::try_from(r.var_u64()?).ok()?),
+            22 => Fact::Low32(r.var_u32()?),
+            23 => Fact::ReturnArea(r.var_u32()?),
+            24 => Fact::JmpBuf,
+            25 => Fact::RetAddr,
+            26 => Fact::MemReserved,
+            27 => Fact::MemGuard,
+            28 => Fact::DynLimit(r.var_u64()?),
+            29 => Fact::DynConfined {
+                margin: r.var_u64()?,
+                bound: None,
+            },
+            30 => Fact::DynConfined {
+                margin: r.var_u64()?,
+                bound: Some(r.var_u64()?),
+            },
+            31 => Fact::DynWinPtr(r.var_u64()?),
+            32 => Fact::FnTableMask,
+            33 => Fact::FnTableIdx,
+            34 => Fact::FnTableOff,
+            35 => Fact::FnTableSlot,
+            36 => Fact::Got,
+            _ => return None,
+        })
+    }
+
+    fn encode_atom(out: &mut Vec<u8>, a: Atom) {
+        match a {
+            Atom::Slot(off) => {
+                out.push(0);
+                put_var_i64(out, i64::from(off));
+            }
+            Atom::Reg(reg) => {
+                out.push(1);
+                out.push(reg);
+            }
+        }
+    }
+
+    fn decode_atom(r: &mut WitnessReader<'_>) -> Option<Atom> {
+        match r.u8()? {
+            0 => Some(Atom::Slot(i16::try_from(r.var_i64()?).ok()?)),
+            1 => {
+                let reg = r.u8()?;
+                (reg < 16).then_some(Atom::Reg(reg))
+            }
+            _ => None,
+        }
+    }
+
+    fn encode_copy_of(out: &mut Vec<u8>, c: CopyOf) {
+        match c {
+            CopyOf::Slot(off, disp) => {
+                out.push(0);
+                put_var_i64(out, i64::from(off));
+                put_var_i64(out, i64::from(disp));
+            }
+            CopyOf::Reg(base, disp) => {
+                out.push(1);
+                out.push(base);
+                put_var_i64(out, i64::from(disp));
+            }
+            CopyOf::Lin {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                out.push(if base.is_some() { 3 } else { 2 });
+                if let Some(b) = base {
+                    encode_atom(out, b);
+                }
+                encode_atom(out, index);
+                out.push(scale);
+                put_var_i64(out, i64::from(disp));
+            }
+        }
+    }
+
+    fn decode_copy_of(r: &mut WitnessReader<'_>, reg_limit: Option<usize>) -> Option<CopyOf> {
+        match r.u8()? {
+            0 => Some(CopyOf::Slot(
+                i16::try_from(r.var_i64()?).ok()?,
+                i32::try_from(r.var_i64()?).ok()?,
+            )),
+            1 => {
+                let base = r.u8()?;
+                if base >= 16 || reg_limit.is_some_and(|lim| usize::from(base) >= lim) {
+                    return None;
+                }
+                Some(CopyOf::Reg(base, i32::try_from(r.var_i64()?).ok()?))
+            }
+            t @ (2 | 3) => {
+                let base = if t == 3 { Some(decode_atom(r)?) } else { None };
+                let index = decode_atom(r)?;
+                let scale = r.u8()?;
+                if !matches!(scale, 1 | 2 | 4 | 8) {
+                    return None;
+                }
+                let disp = i32::try_from(r.var_i64()?).ok()?;
+                Some(CopyOf::Lin {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Serialize the untrusted witness states (join / loop-header blocks only) and `_setjmp`
+    /// `reentry` slots into a compact byte vector. Deduplicates identical consecutive states,
+    /// register arrays, and spill-slot lists (common across basic blocks of one function) to keep
+    /// `CodeDir` v5 witnesses small. Returns an empty `Vec` if no witness is needed (straight-line /
+    /// tree functions without `_setjmp`) or if any state holds a non-serializable `Fact::FnAddr`.
+    fn encode_witness(witness_states: &[Option<State>], reentry: &[Slot]) -> Vec<u8> {
+        if witness_states.is_empty() && reentry.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(witness_states.len().saturating_mul(16).saturating_add(8));
+        out.push(WITNESS_VERSION);
+        put_var_u64(&mut out, witness_states.len() as u64);
+        put_var_u64(&mut out, reentry.len() as u64);
+        for s in reentry {
+            put_var_i64(&mut out, s.off);
+            if !encode_fact(&mut out, s.fact) {
+                return Vec::new();
+            }
+        }
+        let mut prev: Option<&State> = None;
+        for st in witness_states {
+            let Some(s) = st else {
+                out.push(0);
+                continue;
+            };
+            if prev.is_some_and(|p| p == s) {
+                out.push(2); // SAME_AS_PREV
+                continue;
+            }
+            let reuse_slots = prev.is_some_and(|p| p.slots == s.slots);
+            let reuse_regs = prev.is_some_and(|p| p.regs == s.regs);
+            let has_copies = s.copies.iter().any(Option::is_some);
+            let has_slot_copies = !s.slot_copies.is_empty();
+            let has_slot_lin = !s.slot_lin.is_empty();
+            let tag = 1u8
+                | (u8::from(s.checked) << 1)
+                | (u8::from(has_copies) << 2)
+                | (u8::from(has_slot_copies) << 3)
+                | (u8::from(has_slot_lin) << 4)
+                | (u8::from(reuse_slots) << 5)
+                | (u8::from(reuse_regs) << 6);
+            out.push(tag);
+            if !reuse_regs {
+                let mut regs_mask = 0u16;
+                for (r, &f) in s.regs.iter().enumerate() {
+                    if f != Fact::Unknown {
+                        regs_mask |= 1u16 << r;
+                    }
+                }
+                out.extend(regs_mask.to_le_bytes());
+                for (r, &f) in s.regs.iter().enumerate() {
+                    if (regs_mask & (1u16 << r)) != 0 && !encode_fact(&mut out, f) {
+                        return Vec::new();
+                    }
+                }
+            }
+            if !reuse_slots {
+                put_var_u64(&mut out, s.slots.len() as u64);
+                for slot in &s.slots {
+                    put_var_i64(&mut out, slot.off);
+                    if !encode_fact(&mut out, slot.fact) {
+                        return Vec::new();
+                    }
+                }
+            }
+            if has_copies {
+                let mut copies_mask = 0u16;
+                for (r, c) in s.copies.iter().enumerate() {
+                    if c.is_some() {
+                        copies_mask |= 1u16 << r;
+                    }
+                }
+                out.extend(copies_mask.to_le_bytes());
+                for c in s.copies.iter().flatten() {
+                    encode_copy_of(&mut out, *c);
+                }
+            }
+            if has_slot_copies {
+                put_var_u64(&mut out, s.slot_copies.len() as u64);
+                for &(dst, src, disp) in &s.slot_copies {
+                    put_var_i64(&mut out, i64::from(dst));
+                    put_var_i64(&mut out, i64::from(src));
+                    put_var_i64(&mut out, i64::from(disp));
+                }
+            }
+            if has_slot_lin {
+                put_var_u64(&mut out, s.slot_lin.len() as u64);
+                for &(dst, tie) in &s.slot_lin {
+                    put_var_i64(&mut out, i64::from(dst));
+                    encode_copy_of(&mut out, tie);
+                }
+            }
+            prev = Some(s);
+        }
+        out
+    }
+
+    /// Decode an untrusted witness into `out_states` and `out_reentry`, checking structural
+    /// invariants (exact block count, strictly sorted non-`Unknown` slots, bounded allocations,
+    /// valid registers/scales, exact EOF). Returns `false` on any malformed byte.
+    fn decode_witness(
+        bytes: &[u8],
+        expected_blocks: usize,
+        allow_reentry: bool,
+        out_states: &mut Vec<Option<State>>,
+        out_reentry: &mut Vec<Slot>,
+    ) -> bool {
+        out_states.clear();
+        out_reentry.clear();
+        let mut r = WitnessReader { buf: bytes, pos: 0 };
+        if r.u8() != Some(WITNESS_VERSION) {
+            return false;
+        }
+        let Some(nb) = r.var_u32() else {
+            return false;
+        };
+        if nb as usize != expected_blocks {
+            return false;
+        }
+        let Some(nre) = r.var_u32() else {
+            return false;
+        };
+        if !allow_reentry && nre != 0 {
+            return false;
+        }
+        let nre = nre as usize;
+        if nre > r.remaining() {
+            return false;
+        }
+        out_reentry.reserve(nre);
+        for _ in 0..nre {
+            let (Some(off), Some(fact)) = (r.var_i64(), decode_fact(&mut r)) else {
+                return false;
+            };
+            if fact == Fact::Unknown {
+                return false;
+            }
+            out_reentry.push(Slot { off, fact });
+        }
+        out_states.reserve(expected_blocks);
+        let mut last_some: Option<usize> = None;
+        for _ in 0..expected_blocks {
+            let Some(tag) = r.u8() else {
+                return false;
+            };
+            if tag == 0 {
+                out_states.push(None);
+                continue;
+            }
+            if tag == 2 {
+                let Some(prev_idx) = last_some else {
+                    return false;
+                };
+                let cloned = out_states[prev_idx].clone();
+                out_states.push(cloned);
+                continue;
+            }
+            if (tag & 1) == 0 || (tag & 0x80) != 0 {
+                return false;
+            }
+            let checked = (tag & 2) != 0;
+            let has_copies = (tag & 4) != 0;
+            let has_slot_copies = (tag & 8) != 0;
+            let has_slot_lin = (tag & 16) != 0;
+            let reuse_slots = (tag & 32) != 0;
+            let reuse_regs = (tag & 64) != 0;
+            let regs = if reuse_regs {
+                let Some(prev_idx) = last_some else {
+                    return false;
+                };
+                out_states[prev_idx].as_ref().unwrap().regs
+            } else {
+                let Some(regs_mask) = r.u16_le() else {
+                    return false;
+                };
+                let mut regs = [Fact::Unknown; 16];
+                for (reg, slot) in regs.iter_mut().enumerate() {
+                    if (regs_mask & (1u16 << reg)) != 0 {
+                        let Some(f) = decode_fact(&mut r) else {
+                            return false;
+                        };
+                        *slot = f;
+                    }
+                }
+                regs
+            };
+            let slots = if reuse_slots {
+                let Some(prev_idx) = last_some else {
+                    return false;
+                };
+                out_states[prev_idx].as_ref().unwrap().slots.clone()
+            } else {
+                let Some(nslots) = r.var_u32() else {
+                    return false;
+                };
+                let nslots = nslots as usize;
+                if nslots > r.remaining() {
+                    return false;
+                }
+                let mut slots = Vec::with_capacity(nslots);
+                let mut prev_off: Option<i64> = None;
+                for _ in 0..nslots {
+                    let (Some(off), Some(fact)) = (r.var_i64(), decode_fact(&mut r)) else {
+                        return false;
+                    };
+                    if fact == Fact::Unknown || prev_off.is_some_and(|p| off <= p) {
+                        return false;
+                    }
+                    prev_off = Some(off);
+                    slots.push(Slot { off, fact });
+                }
+                slots
+            };
+            let mut copies = [None; 16];
+            if has_copies {
+                let Some(cmask) = r.u16_le() else {
+                    return false;
+                };
+                for (reg, slot) in copies.iter_mut().enumerate() {
+                    if (cmask & (1u16 << reg)) != 0 {
+                        let Some(c) = decode_copy_of(&mut r, Some(reg)) else {
+                            return false;
+                        };
+                        *slot = Some(c);
+                    }
+                }
+            }
+            let mut slot_copies = Vec::new();
+            if has_slot_copies {
+                let Some(nsc) = r.var_u32() else {
+                    return false;
+                };
+                let nsc = nsc as usize;
+                if nsc > r.remaining() {
+                    return false;
+                }
+                slot_copies.reserve(nsc);
+                let mut prev_dst: Option<i16> = None;
+                for _ in 0..nsc {
+                    let (Some(dst), Some(src), Some(disp)) = (
+                        r.var_i64().and_then(|v| i16::try_from(v).ok()),
+                        r.var_i64().and_then(|v| i16::try_from(v).ok()),
+                        r.var_i64().and_then(|v| i32::try_from(v).ok()),
+                    ) else {
+                        return false;
+                    };
+                    if src >= dst || prev_dst.is_some_and(|p| dst < p) {
+                        return false;
+                    }
+                    prev_dst = Some(dst);
+                    slot_copies.push((dst, src, disp));
+                }
+            }
+            let mut slot_lin = Vec::new();
+            if has_slot_lin {
+                let Some(nsl) = r.var_u32() else {
+                    return false;
+                };
+                let nsl = nsl as usize;
+                if nsl > r.remaining() {
+                    return false;
+                }
+                slot_lin.reserve(nsl);
+                for _ in 0..nsl {
+                    let (Some(dst), Some(tie)) = (
+                        r.var_i64().and_then(|v| i16::try_from(v).ok()),
+                        decode_copy_of(&mut r, None),
+                    ) else {
+                        return false;
+                    };
+                    if !matches!(tie, CopyOf::Lin { .. }) {
+                        return false;
+                    }
+                    slot_lin.push((dst, tie));
+                }
+            }
+            last_some = Some(out_states.len());
+            out_states.push(Some(State {
+                regs,
+                slots,
+                copies,
+                slot_copies,
+                slot_lin,
+                checked,
+            }));
+        }
+        r.pos == bytes.len()
+    }
+
+    /// Validate one emitted function's `bytes` against its relocations and what is known of its
+    /// entry, returning every policy finding. Pure, so tests assert on the findings
+    /// directly. Nothing Cranelift says about the code is an input (#2603 D3).
+    ///
+    /// Three layers (#2481 slice 1 + #2535):
+    /// 1. **Decode + allowlist**, per machine basic block, flagging any instruction outside the
+    ///    allowlist, any undecodable encoding, any block overrun, any direct branch out of code, and
+    ///    control falling off the end. The bytes between a non-fall-through terminator and the next
+    ///    block are a constant island or jump table Cranelift placed there (data, not code), so the
+    ///    walk stops at the terminator.
+    /// 2. **CFG recovery** ([`recover_leaders_and_decode_into`]): the machine basic blocks are
+    ///    recovered by decoding forward from the entry, every direct-branch target, and every
+    ///    jump-table target, which [`table_targets`] reads from the table the bytes compute the
+    ///    `jmp`'s target from.
+    /// 3. **Memory-access confinement** (#2535): an abstract interpretation over the recovered CFG
+    ///    tracks which register holds `mem_base` and which holds a D63-confined index across blocks
+    ///    and loops, then checks every memory access goes to a known region (the window through a
+    ///    confined/bounded index, the stack, vmctx, the fn-table, or rip-relative rodata).
+    ///
+    /// Layer 3 is split so that only a check is trusted (#2603): [`propose`] (or an untrusted
+    /// `CodeDir` witness, `#3475`) supplies states for join/loop-header blocks, and [`verify_rpo`]
+    /// checks the proposal in one linear RPO pass. A wrong or unconverged guess fails the check;
+    /// it never admits code. It needs the guest entry contract, so a trampoline ([`Entry::Host`])
+    /// gets layers 1–2 only.
+    #[cfg_attr(not(any(test, feature = "validator-mutants")), allow(dead_code))]
     pub(crate) fn check(
         bytes: &[u8],
         relocs: &[Reloc],
         entry: Entry,
         frame: Frame,
     ) -> Vec<Finding> {
+        let mut scratch = CheckScratch::default();
+        check_with_options(bytes, relocs, entry, frame, None, false, &mut scratch).0
+    }
+
+    /// Unified x86-64 validation entry point supporting reusable [`CheckScratch`], optional
+    /// untrusted `CodeDir` proof witness verification, and witness generation (`#3475`).
+    pub(crate) fn check_with_options(
+        bytes: &[u8],
+        relocs: &[Reloc],
+        entry: Entry,
+        frame: Frame,
+        witness: Option<&[u8]>,
+        produce_witness: bool,
+        scratch: &mut CheckScratch,
+    ) -> (Vec<Finding>, Vec<u8>) {
         let mut findings = Vec::new();
         if bytes.is_empty() {
-            return findings;
+            return (findings, Vec::new());
         }
         let guest = match entry {
             Entry::Guest(g) => *g,
             Entry::Host => NO_GUEST,
         };
-        let sorted_buf;
         let relocs = if relocs.is_sorted_by_key(|r| r.at) {
             relocs
         } else {
-            let mut v = relocs.to_vec();
-            v.sort_by_key(|r| r.at);
-            sorted_buf = v;
-            &sorted_buf
+            scratch.sorted_relocs.clear();
+            scratch.sorted_relocs.extend_from_slice(relocs);
+            scratch.sorted_relocs.sort_by_key(|r| r.at);
+            &scratch.sorted_relocs
         };
         let ctx = Ctx {
             bytes,
@@ -2622,23 +3560,98 @@ pub(crate) mod x86 {
             frame,
             reentry: None,
         };
-        let cfg = Cfg::build(ctx, &mut findings);
+        scratch
+            .cfg
+            .build_into(ctx, &mut findings, &mut scratch.decode);
         if let Entry::Host = entry {
             // Without layer 3 nothing identifies a tail call's target, so a jump that is no table's
             // is a finding here.
-            for (i, why) in cfg.exits.iter().enumerate() {
-                if let (Some(why), Some(&(at, _))) = (why, cfg.block(i).last()) {
+            for (i, why) in scratch.cfg.exits.iter().enumerate() {
+                if let (Some(why), Some(&(at, _))) = (why, scratch.cfg.block(i).last()) {
                     findings.push(Finding {
                         at,
                         why: why.clone(),
                     });
                 }
             }
-            return findings;
+            return (findings, Vec::new());
         }
-        let (states, reentry) = propose_reentry(&cfg, ctx);
-        verify(&cfg, &states, &reentry, ctx, &mut findings);
-        findings
+        scratch.rpo.build(&scratch.cfg);
+        let has_setjmp = calls_setjmp(ctx);
+        // Fast path for straight-line / tree functions (no joins, no loops, no `_setjmp`):
+        // every reachable block's state is uniquely determined by `entry_abi` + single-pred
+        // forward propagation, so `verify_rpo` validates directly in one pass with zero `propose`
+        // and zero witness bytes on disk.
+        if scratch.rpo.witness_blocks.is_empty() && !has_setjmp {
+            verify_rpo(
+                &scratch.cfg,
+                &scratch.rpo,
+                &[],
+                &[],
+                ctx,
+                &mut findings,
+                &mut scratch.single_states,
+                &mut scratch.witness_has_ties,
+                &mut scratch.transfer,
+            );
+            return (findings, Vec::new());
+        }
+        // Proof-Carrying `CodeDir` fast path (#3475): feed the untrusted cached witness straight
+        // into the trusted `verify_rpo` checker, skipping `propose_reentry` completely. Any
+        // decode failure or finding falls back fail-closed to `propose_reentry` + `verify_rpo`.
+        let layer1_findings = findings.len();
+        if let Some(wbytes) = witness {
+            if decode_witness(
+                wbytes,
+                scratch.rpo.witness_blocks.len(),
+                has_setjmp,
+                &mut scratch.witness_states,
+                &mut scratch.reentry,
+            ) {
+                verify_rpo(
+                    &scratch.cfg,
+                    &scratch.rpo,
+                    &scratch.witness_states,
+                    &scratch.reentry,
+                    ctx,
+                    &mut findings,
+                    &mut scratch.single_states,
+                    &mut scratch.witness_has_ties,
+                    &mut scratch.transfer,
+                );
+                if findings.len() == layer1_findings {
+                    return (findings, Vec::new());
+                }
+                findings.truncate(layer1_findings);
+            }
+        }
+        let (states, reentry) =
+            propose_reentry(&scratch.cfg, &scratch.rpo, ctx, &mut scratch.transfer);
+        scratch.witness_states.clear();
+        scratch.witness_states.extend(
+            scratch
+                .rpo
+                .witness_blocks
+                .iter()
+                .map(|&b| states[b].clone()),
+        );
+        verify_rpo(
+            &scratch.cfg,
+            &scratch.rpo,
+            &scratch.witness_states,
+            &reentry,
+            ctx,
+            &mut findings,
+            &mut scratch.single_states,
+            &mut scratch.witness_has_ties,
+            &mut scratch.transfer,
+        );
+        let out_witness = if produce_witness && findings.is_empty() {
+            encode_witness(&scratch.witness_states, &reentry)
+        } else {
+            Vec::new()
+        };
+        (findings, out_witness)
     }
 
     /// Whether the function calls `_setjmp`, which returns twice (#2801).
@@ -2653,21 +3666,25 @@ pub(crate) mod x86 {
     /// slot across the call, and each round after it keeps only what the last round's writes imply,
     /// until that holds steady: the facts only fall, so it settles, and from above, so a save the
     /// JIT repeats each time round a loop keeps its fact. The round cap only bounds the cost:
-    /// [`verify`] checks every write against what comes out.
-    fn propose_reentry(cfg: &Cfg, ctx: Ctx) -> (Vec<Option<State>>, Vec<Slot>) {
-        let mut states = propose(cfg, ctx);
+    /// [`verify_rpo`] checks every write against what comes out.
+    fn propose_reentry(
+        cfg: &Cfg,
+        rpo_info: &RpoInfo,
+        ctx: Ctx,
+        scratch: &mut TransferScratch,
+    ) -> (Vec<Option<State>>, Vec<Slot>) {
+        let mut states = propose_with_rpo(cfg, rpo_info, ctx, scratch);
         let mut reentry = Vec::new();
         if !calls_setjmp(ctx) {
             return (states, reentry);
         }
-        let mut scratch = TransferScratch::default();
         for round in 0..8 {
             let at = Ctx {
                 reentry: (round > 0).then_some(&reentry[..]),
                 ..ctx
             };
             if round > 0 {
-                states = propose(cfg, at);
+                states = propose_with_rpo(cfg, rpo_info, at, scratch);
             }
             let mut writes = vec![(
                 0,
@@ -2687,7 +3704,8 @@ pub(crate) mod x86 {
                         at,
                         false,
                         Some(&mut writes),
-                        &mut scratch,
+                        false,
+                        scratch,
                     );
                 }
             }
@@ -2700,14 +3718,26 @@ pub(crate) mod x86 {
         (states, reentry)
     }
 
+    #[cfg(test)]
+    fn propose(cfg: &Cfg, ctx: Ctx) -> Vec<Option<State>> {
+        let mut rpo_info = RpoInfo::default();
+        rpo_info.build(cfg);
+        let mut scratch = TransferScratch::default();
+        propose_with_rpo(cfg, &rpo_info, ctx, &mut scratch)
+    }
+
     /// The untrusted half of layer 3: forward dataflow toward a fixpoint, proposing an in-state for
     /// every block the entry reaches. `in[b]` is the meet of its computed predecessors' out-states
     /// (the entry also meets the contract); `out[b]` is the block's transfer of `in[b]`. Loop headers
     /// widen `Bounded`, so this terminates; in practice the loop-carried facts are invariant and it
-    /// settles in one or two rounds. The round cap only bounds the cost: [`verify`] rejects a
+    /// settles in one or two rounds. The round cap only bounds the cost: [`verify_rpo`] rejects a
     /// proposal the cap cut short.
-    fn propose(cfg: &Cfg, ctx: Ctx) -> Vec<Option<State>> {
-        let mut scratch = TransferScratch::default();
+    fn propose_with_rpo(
+        cfg: &Cfg,
+        rpo_info: &RpoInfo,
+        ctx: Ctx,
+        scratch: &mut TransferScratch,
+    ) -> Vec<Option<State>> {
         let nb = cfg.leaders.len();
         // Flat CSR predecessor table (2 Vecs instead of `nb` heap allocations).
         let mut pred_counts = vec![0u32; nb];
@@ -2729,54 +3759,10 @@ pub(crate) mod x86 {
                 pred_counts[ti] += 1;
             }
         }
-        // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
-        // Using true DFS back-edges instead of `pred >= self` avoids spuriously widening acyclic
-        // cold-block rejoins (e.g. `emit_kernel_page_check`'s `miss -> done` or `emit_safepoint`'s
-        // `slow -> done`, which Cranelift places after `done` in byte order). Every cycle contains
-        // at least one DFS back-edge, and `verify` independently checks the resulting fixpoint.
-        let mut is_header = vec![false; nb];
-        let mut postorder = Vec::with_capacity(nb);
-        if nb > 0 {
-            let mut color = vec![0u8; nb]; // 0 = unvisited, 1 = on stack, 2 = done
-            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-            color[0] = 1;
-            while let Some((u, next_si)) = stack.last_mut() {
-                let u = *u;
-                let succs = cfg.succs(u);
-                if *next_si < succs.len() {
-                    let v = succs[*next_si];
-                    *next_si += 1;
-                    match color[v] {
-                        0 => {
-                            color[v] = 1;
-                            stack.push((v, 0));
-                        }
-                        1 => is_header[v] = true,
-                        _ => {}
-                    }
-                } else {
-                    color[u] = 2;
-                    postorder.push(u);
-                    stack.pop();
-                }
-            }
-        }
-        // Reverse postorder (RPO) visits every acyclic predecessor before its rejoin, even when
-        // Cranelift places cold slow-path blocks (`emit_safepoint`, `emit_kernel_page_check`) at
-        // the end of a large function (#3399).
-        //
-        // Use a two-pass RPO bitset worklist (`cur` for forward edges `sr > r`, `next` for RPO
-        // back-edges `sr <= r`) rather than a global RPO min-heap. A min-heap immediately
-        // re-pops a loop header after *every* individual case/branch back-edge in a large loop
-        // body, causing O(K^2) re-propagation cascades when K cases update distinct spill slots
-        // (#3400). Deferring RPO back-edges to `next` meets all back-edges at the header in a
-        // single pass, converging in O(loop_depth) passes.
-        let nr = postorder.len();
-        let rpo_to_blk: Vec<usize> = postorder.into_iter().rev().collect();
-        let mut rpo = vec![usize::MAX; nb];
-        for (idx, &u) in rpo_to_blk.iter().enumerate() {
-            rpo[u] = idx;
-        }
+        let is_header = &rpo_info.is_header;
+        let rpo_to_blk = &rpo_info.rpo_to_blk;
+        let rpo = &rpo_info.rpo;
+        let nr = rpo_to_blk.len();
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
         let words = nr.div_ceil(64);
@@ -2845,6 +3831,7 @@ pub(crate) mod x86 {
                             // is pure), so only a block whose in-state moved is re-run and queues
                             // its successors.
                             if in_st[i].as_ref() != Some(&s) {
+                                let export_ties = !cfg.succs(i).is_empty();
                                 out_st[i] = Some(transfer_block(
                                     cfg.block(i),
                                     cfg.block_relocs(ctx, i),
@@ -2853,7 +3840,8 @@ pub(crate) mod x86 {
                                     ctx,
                                     false,
                                     None,
-                                    &mut scratch,
+                                    export_ties,
+                                    scratch,
                                 ));
                                 in_st[i] = Some(s);
                                 for &succ in cfg.succs(i) {
@@ -2882,29 +3870,97 @@ pub(crate) mod x86 {
         in_st
     }
 
-    /// The trusted half of layer 3: one linear pass over the proposed `states`. It runs each
-    /// proposed block's transfer once, applying the policy at every instruction, and requires the
-    /// proposal to be **inductive**: the entry contract implies the entry block's state, and every
-    /// edge's out-state implies its target's state. By induction every reachable block is then
-    /// covered by a state that over-approximates every execution reaching it, so the policy findings
-    /// hold for every run. A block whose successor has no state, or an edge the proposal doesn't
-    /// hold on, is a finding.
-    fn verify(
+    /// Move `out.fall` into a `State` representing `cfg.edge(&out, i, j)` with zero `Vec` cloning
+    /// when consuming `out` for its sole remaining single-predecessor successor `j`.
+    #[inline]
+    fn into_edge_state(cfg: &Cfg, mut out: Out, i: usize, j: usize) -> Option<State> {
+        match cfg.jcc[i] {
+            Some((Some(t), f)) if t == j && f == Some(j) => {
+                match (out.decided != Some(false), out.decided != Some(true)) {
+                    (true, true) => {
+                        if let Some((t_regs, t_checked)) = out.taken_override {
+                            for (r, o) in out.fall.regs.iter_mut().zip(t_regs) {
+                                *r = r.meet(o);
+                            }
+                            out.fall.checked &= t_checked;
+                        }
+                        Some(out.fall)
+                    }
+                    (true, false) => {
+                        if let Some((t_regs, t_checked)) = out.taken_override {
+                            out.fall.regs = t_regs;
+                            out.fall.checked = t_checked;
+                        }
+                        Some(out.fall)
+                    }
+                    (false, true) => Some(out.fall),
+                    (false, false) => None,
+                }
+            }
+            Some((Some(t), _)) if t == j => (out.decided != Some(false)).then(|| {
+                if let Some((t_regs, t_checked)) = out.taken_override {
+                    out.fall.regs = t_regs;
+                    out.fall.checked = t_checked;
+                }
+                out.fall
+            }),
+            _ => (out.decided != Some(true)).then_some(out.fall),
+        }
+    }
+
+    /// The single trusted half of layer 3 (`INVARIANTS.md` #2, #15): one linear RPO pass over the
+    /// reachable CFG.
+    ///
+    /// - For every join / loop-header block (`rpo.witness_idx[b] != u32::MAX`), its assumed state
+    ///   comes from `witness_states` (supplied either by `propose` or by an untrusted `CodeDir`
+    ///   witness) and every incoming live edge must satisfy `implies_view(edge, witness)`.
+    /// - For entry block `0` when it has no incoming back-edge (`pred_count[0] == 0`), its state
+    ///   is `State::entry_abi` directly (entry contract holds by reflexivity).
+    /// - For any block `j != 0` with exactly one reachable predecessor `p` strictly earlier in RPO
+    ///   (`pred_count[j] == 1 && single_forward[j]`), `p` is verified before `j` and `j`'s state is
+    ///   taken directly from `edge(out[p], p, j)` (inductiveness holds by reflexivity `x ⊑ x`,
+    ///   without introducing `meet` into the TCB).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_rpo(
         cfg: &Cfg,
-        states: &[Option<State>],
+        rpo: &RpoInfo,
+        witness_states: &[Option<State>],
         reentry: &[Slot],
         ctx: Ctx,
         findings: &mut Vec<Finding>,
+        single_states: &mut Vec<Option<State>>,
+        witness_has_ties: &mut Vec<bool>,
+        scratch: &mut TransferScratch,
     ) {
-        let mut scratch = TransferScratch::default();
+        if rpo.rpo_to_blk.is_empty() {
+            return;
+        }
         // A `_setjmp`'s second return keeps exactly `reentry`, which every frame write must respect.
         let ctx = Ctx {
             reentry: Some(reentry),
             ..ctx
         };
         let mut writes = calls_setjmp(ctx).then(Vec::new);
-        if !states
-            .first()
+
+        let nb = cfg.leaders.len();
+        single_states.clear();
+        single_states.resize(nb, None);
+
+        witness_has_ties.clear();
+        witness_has_ties.reserve(witness_states.len());
+        for st in witness_states {
+            witness_has_ties.push(st.as_ref().is_some_and(|s| {
+                !s.slot_copies.is_empty()
+                    || !s.slot_lin.is_empty()
+                    || s.copies.iter().any(Option::is_some)
+            }));
+        }
+
+        let entry_wi = rpo.witness_idx[0];
+        if entry_wi == u32::MAX {
+            single_states[0] = Some(State::entry_abi(ctx.frame, ctx.guest.abi));
+        } else if !witness_states
+            .get(entry_wi as usize)
             .and_then(Option::as_ref)
             .is_some_and(|s| implies(&State::entry_abi(ctx.frame, ctx.guest.abi), s))
         {
@@ -2914,10 +3970,21 @@ pub(crate) mod x86 {
             });
             return;
         }
+
         let mut cur_state = State::top();
-        for i in 0..cfg.leaders.len() {
-            let Some(s) = &states[i] else { continue };
-            cur_state.copy_from(s);
+        for &i in &rpo.rpo_to_blk {
+            let wi = rpo.witness_idx[i];
+            if wi != u32::MAX {
+                let Some(s) = &witness_states[wi as usize] else {
+                    continue;
+                };
+                cur_state.copy_from(s);
+            } else {
+                let Some(s) = single_states[i].take() else {
+                    continue;
+                };
+                cur_state = s;
+            }
             let insns = cfg.block(i);
             // Whether this block leaves the function — a `ret`, a direct tail call, or an indirect
             // `jmp` with no jump table (a tail call). `transfer_block` then checks `rsp` and the
@@ -2930,6 +3997,11 @@ pub(crate) mod x86 {
                 }
                 None => false,
             };
+            let succs = cfg.succs(i);
+            let export_ties = succs.iter().any(|&j| {
+                let wj = rpo.witness_idx[j];
+                wj == u32::MAX || witness_has_ties[wj as usize]
+            });
             let out = transfer_block(
                 insns,
                 cfg.block_relocs(ctx, i),
@@ -2938,7 +4010,8 @@ pub(crate) mod x86 {
                 ctx,
                 exit,
                 writes.as_mut(),
-                &mut scratch,
+                export_ties,
+                scratch,
             );
             // An indirect `jmp` with no jump table leaves the function: a tail call, so its target
             // must be a callee the state identifies.
@@ -2950,26 +4023,52 @@ pub(crate) mod x86 {
                     });
                 }
             }
-            for &j in cfg.succs(i) {
-                // An edge the branch never takes constrains nothing: no run follows it.
-                let Some(e) = cfg.edge(&out, i, j) else {
-                    continue;
-                };
-                if !states[j]
-                    .as_ref()
-                    .is_some_and(|sj| implies_view(e.as_view(), sj))
-                {
-                    findings.push(Finding {
-                        at: cfg.leaders[j],
-                        why: format!(
-                            "the state proposed for this block does not hold on the edge from \
-                             +0x{:x}",
-                            cfg.leaders[i]
-                        ),
-                    });
+            // First check all witness successors (borrowing `&out`), counting single-pred forward
+            // successors so the last single-pred successor can move `out.fall` with zero cloning.
+            let mut last_single: Option<usize> = None;
+            let mut single_count = 0usize;
+            for &j in succs {
+                let wj = rpo.witness_idx[j];
+                if wj != u32::MAX {
+                    let Some(e) = cfg.edge(&out, i, j) else {
+                        continue;
+                    };
+                    if !witness_states[wj as usize]
+                        .as_ref()
+                        .is_some_and(|sj| implies_view(e.as_view(), sj))
+                    {
+                        findings.push(Finding {
+                            at: cfg.leaders[j],
+                            why: format!(
+                                "the state proposed for this block does not hold on the edge from \
+                                 +0x{:x}",
+                                cfg.leaders[i]
+                            ),
+                        });
+                    }
+                } else {
+                    last_single = Some(j);
+                    single_count += 1;
                 }
             }
-            cur_state = out.fall;
+            if single_count == 0 {
+                cur_state = out.fall;
+            } else {
+                let move_target = last_single.unwrap();
+                if single_count > 1 {
+                    for &j in succs {
+                        if rpo.witness_idx[j] == u32::MAX && j != move_target {
+                            if let Some(e) = cfg.edge(&out, i, j) {
+                                single_states[j] = Some(e.as_view().to_state());
+                            }
+                        }
+                    }
+                }
+                if let Some(moved) = into_edge_state(cfg, out, i, move_target) {
+                    single_states[move_target] = Some(moved);
+                }
+                cur_state = State::top();
+            }
         }
         // Every write to the frame keeps what a `_setjmp`'s second return assumes its slots hold.
         for (at, w) in writes.into_iter().flatten() {
@@ -2981,6 +4080,49 @@ pub(crate) mod x86 {
                 });
             }
         }
+    }
+
+    /// Test-only helper that checks an explicit per-block `states` array directly against `cfg`,
+    /// forwarding to [`verify_rpo`] when `states` matches the witness-block projection or checking
+    /// every block's explicit entry/edge contract when a test injects a lie on any block.
+    #[cfg(test)]
+    fn verify(
+        cfg: &Cfg,
+        states: &[Option<State>],
+        reentry: &[Slot],
+        ctx: Ctx,
+        findings: &mut Vec<Finding>,
+    ) {
+        let mut rpo = RpoInfo::default();
+        rpo.build(cfg);
+        // Treat every reachable block as a witness block in this test helper so existing tests
+        // that inject a lie on block 0 or a single-predecessor block still exercise `verify_rpo`'s
+        // entry and edge checks through the single unified checker.
+        rpo.witness_blocks.clear();
+        rpo.witness_idx.fill(u32::MAX);
+        for &b in &rpo.rpo_to_blk {
+            rpo.witness_idx[b] = rpo.witness_blocks.len() as u32;
+            rpo.witness_blocks.push(b);
+        }
+        let witness_states: Vec<Option<State>> = rpo
+            .witness_blocks
+            .iter()
+            .map(|&b| states.get(b).cloned().flatten())
+            .collect();
+        let mut single_states = Vec::new();
+        let mut witness_has_ties = Vec::new();
+        let mut scratch = TransferScratch::default();
+        verify_rpo(
+            cfg,
+            &rpo,
+            &witness_states,
+            reentry,
+            ctx,
+            findings,
+            &mut single_states,
+            &mut witness_has_ties,
+            &mut scratch,
+        );
     }
 
     /// The frame stays within the red zone the overflow check reserves (I5): `rsp` never descends
@@ -3150,25 +4292,22 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Output of single-pass leader recovery and pre-decoding ([`recover_leaders_and_decode`]).
-    struct DecodedRuns {
-        leaders: Vec<usize>,
-        decoded: Vec<(usize, Decoded)>,
-        runs: Vec<(usize, u32, u32)>,
-    }
-
     /// Single-pass leader recovery and instruction decode: `0`, every target of a direct branch
     /// that is not a tail call (a patched `jmp` leaves the function), the fall-through of every
-    /// conditional branch, and every jump-table target. Uses compact bitsets instead of `BTreeSet`,
-    /// records straight-line decoded spans as 16-byte `runs` (avoiding sorting `Decoded` structs
-    /// or copying into a separate `run` buffer), and lets [`decode_block_into`] reuse every
-    /// pre-decoded instruction directly.
-    fn recover_leaders_and_decode(ctx: Ctx) -> DecodedRuns {
+    /// conditional branch, and every jump-table target. Reuses `leaders` and `scratch` buffers
+    /// across functions (`#3475`).
+    fn recover_leaders_and_decode_into(
+        ctx: Ctx,
+        leaders: &mut Vec<usize>,
+        scratch: &mut DecodeScratch,
+    ) {
         let bytes = ctx.bytes;
         let len = bytes.len();
         let words = len.div_ceil(64).max(1);
-        let mut leader_bits = vec![0u64; words];
-        let mut seen_bits = vec![0u64; words];
+        scratch.leader_bits.clear();
+        scratch.leader_bits.resize(words, 0);
+        scratch.seen_bits.clear();
+        scratch.seen_bits.resize(words, 0);
         let mark = |bits: &mut [u64], o: usize| -> bool {
             let w = &mut bits[o >> 6];
             let m = 1u64 << (o & 63);
@@ -3178,59 +4317,68 @@ pub(crate) mod x86 {
         };
         let is_set = |bits: &[u64], o: usize| (bits[o >> 6] & (1u64 << (o & 63))) != 0;
 
-        let mut leaders: Vec<usize> = Vec::with_capacity((len / 24).max(8));
-        let mut work: Vec<usize> = Vec::with_capacity(32);
-        let mut decoded: Vec<(usize, Decoded)> = Vec::with_capacity((len / 4).max(16));
-        let mut runs: Vec<(usize, u32, u32)> = Vec::with_capacity((len / 24).max(8));
-        let mut indirect_jmps: Vec<usize> = Vec::new();
+        leaders.clear();
+        leaders.reserve((len / 24).max(8));
+        scratch.work.clear();
+        scratch.decoded.clear();
+        scratch.decoded.reserve((len / 4).max(16));
+        scratch.runs.clear();
+        scratch.runs.reserve((len / 24).max(8));
+        scratch.indirect_jmps.clear();
 
-        mark(&mut leader_bits, 0);
+        mark(&mut scratch.leader_bits, 0);
         leaders.push(0);
-        work.push(0);
+        scratch.work.push(0);
 
         loop {
-            while let Some(ld) = work.pop() {
-                if is_set(&seen_bits, ld) {
+            while let Some(ld) = scratch.work.pop() {
+                if is_set(&scratch.seen_bits, ld) {
                     continue;
                 }
                 let mut pos = ld;
-                let run_start = decoded.len();
-                while pos < len && !is_set(&seen_bits, pos) {
+                let run_start = scratch.decoded.len();
+                while pos < len && !is_set(&scratch.seen_bits, pos) {
                     let d = decode(bytes, pos);
                     if d.len == 0 {
                         break; // undecodable (flagged in decode_block_into)
                     }
-                    mark(&mut seen_bits, pos);
-                    decoded.push((pos, d));
+                    mark(&mut scratch.seen_bits, pos);
+                    scratch.decoded.push((pos, d));
                     let next = pos + d.len;
                     match d.kind {
                         Kind::DirectJmp { target } => {
                             if target < len
                                 && !tail_call(&d, pos, ctx)
-                                && mark(&mut leader_bits, target)
+                                && mark(&mut scratch.leader_bits, target)
                             {
                                 leaders.push(target);
-                                work.push(target);
+                                scratch.work.push(target);
                             }
                             break;
                         }
                         Kind::DirectJcc { target, .. } => {
-                            if target < len && mark(&mut leader_bits, target) {
+                            if target < len && mark(&mut scratch.leader_bits, target) {
                                 leaders.push(target);
-                                work.push(target);
+                                scratch.work.push(target);
                             }
-                            if next < len && mark(&mut leader_bits, next) {
+                            if next < len && mark(&mut scratch.leader_bits, next) {
                                 leaders.push(next);
-                                work.push(next);
+                                scratch.work.push(next);
                             }
                             break;
                         }
                         Kind::IndirectJmp => {
-                            indirect_jmps.push(pos);
-                            for t in table_targets(&decoded[run_start..], ctx).unwrap_or_default() {
-                                if t < len && mark(&mut leader_bits, t) {
+                            scratch.indirect_jmps.push(pos);
+                            for t in table_targets(
+                                &scratch.decoded[run_start..],
+                                ctx,
+                                &mut scratch.transfer,
+                            )
+                            .unwrap_or_default()
+                            {
+                                if t < len && mark(&mut scratch.leader_bits, t) {
                                     leaders.push(t);
-                                    work.push(t);
+                                    scratch.work.push(t);
                                 }
                             }
                             break;
@@ -3240,41 +4388,53 @@ pub(crate) mod x86 {
                     }
                     pos = next;
                 }
-                if decoded.len() > run_start {
-                    runs.push((ld, run_start as u32, decoded.len() as u32));
+                if scratch.decoded.len() > run_start {
+                    scratch
+                        .runs
+                        .push((ld, run_start as u32, scratch.decoded.len() as u32));
                 }
             }
             leaders.sort_unstable();
-            runs.sort_unstable_by_key(|&(p, _, _)| p);
-            if indirect_jmps.is_empty() {
+            scratch.runs.sort_unstable_by_key(|&(p, _, _)| p);
+            if scratch.indirect_jmps.is_empty() {
                 break;
             }
             // If an `IndirectJmp`'s block was split across runs discovered out of order, re-check
             // its exact delimited block once `leaders`/`runs` are sorted; loop only if a new
             // jump-table target is discovered.
             let mut found_new = false;
-            let mut blk_buf: Vec<(usize, Decoded)> = Vec::new();
-            for &jmp_pos in &indirect_jmps {
+            for ji in 0..scratch.indirect_jmps.len() {
+                let jmp_pos = scratch.indirect_jmps[ji];
                 let blk_idx = leaders.partition_point(|&l| l <= jmp_pos).saturating_sub(1);
                 let blk_start = leaders[blk_idx];
-                blk_buf.clear();
+                scratch.blk_buf.clear();
                 let mut pos = blk_start;
-                let mut r_idx = runs
+                let mut r_idx = scratch
+                    .runs
                     .partition_point(|&(p, _, _)| p <= blk_start)
                     .saturating_sub(1);
-                let mut r_cur = runs.get(r_idx).map_or(0, |&(_, s, _)| s as usize);
+                let mut r_cur = scratch.runs.get(r_idx).map_or(0, |&(_, s, _)| s as usize);
                 while pos <= jmp_pos {
-                    let d = lookup_decoded(bytes, pos, &decoded, &runs, &mut r_idx, &mut r_cur);
+                    let d = lookup_decoded(
+                        bytes,
+                        pos,
+                        &scratch.decoded,
+                        &scratch.runs,
+                        &mut r_idx,
+                        &mut r_cur,
+                    );
                     if d.len == 0 {
                         break;
                     }
-                    blk_buf.push((pos, d));
+                    scratch.blk_buf.push((pos, d));
                     pos += d.len;
                 }
-                for t in table_targets(&blk_buf, ctx).unwrap_or_default() {
-                    if t < len && mark(&mut leader_bits, t) {
+                for t in
+                    table_targets(&scratch.blk_buf, ctx, &mut scratch.transfer).unwrap_or_default()
+                {
+                    if t < len && mark(&mut scratch.leader_bits, t) {
                         leaders.push(t);
-                        work.push(t);
+                        scratch.work.push(t);
                         found_new = true;
                     }
                 }
@@ -3282,11 +4442,6 @@ pub(crate) mod x86 {
             if !found_new {
                 break;
             }
-        }
-        DecodedRuns {
-            leaders,
-            decoded,
-            runs,
         }
     }
 
@@ -3706,6 +4861,7 @@ pub(crate) mod x86 {
     /// are block-local, but the `Confined` fact a `cmov` derives from them flows across blocks through
     /// the lattice, so a guard Cranelift hoists out of a loop is still seen at the access. With
     /// `writes = Some`, also log each write to the frame with where it is (#2801).
+    #[allow(clippy::too_many_arguments)]
     fn transfer_block(
         insns: &[(usize, Decoded)],
         block_relocs: &[Reloc],
@@ -3714,6 +4870,7 @@ pub(crate) mod x86 {
         ctx: Ctx,
         exit: bool,
         mut writes: Option<&mut Vec<(usize, FrameWrite)>>,
+        export_ties: bool,
         scratch: &mut TransferScratch,
     ) -> Out {
         let mut sym: [Sym; 16] = std::array::from_fn(|r| Sym {
@@ -4728,138 +5885,332 @@ pub(crate) mod x86 {
                 sc_cmp = None;
             }
         }
-        // Carry the identity out: prefer a register's incoming slot representative (when still valid)
-        // so extra spills or `slot_copies` inside a loop never flip a register's tie across a meet;
-        // otherwise pick any matching frame slot, or the lowest-numbered register `base < r`.
-        let in_copies = state.copies;
-        // 64-bit bloom filter over `slot_vals` symbolic ids: skips scanning `slot_vals` for every
-        // register whose id is absent, and detects duplicate slot ids so `slot_copies` skips
-        // sorting completely when every slot holds a distinct symbolic id.
-        let mut slot_id_bits = 0u64;
-        let mut has_dup_slot_id = false;
-        for &(_, s) in slot_vals.iter() {
-            let b = 1u64 << (s.id & 63);
-            if (slot_id_bits & b) != 0 {
-                has_dup_slot_id = true;
-            }
-            slot_id_bits |= b;
-        }
-        let mut seen_reg_ids = 0u64;
-        state.copies = std::array::from_fn(|r| {
-            let sr = sym[r];
-            let id_bit = 1u64 << (sr.id & 63);
-            let from_slot = if (slot_id_bits & id_bit) != 0 {
-                let tie_slot = |o: i64, s: Sym| {
-                    (s.id == sr.id)
-                        .then(|| {
-                            let off = i16::try_from(o).ok()?;
-                            let disp = sr
-                                .off
-                                .checked_sub(s.off)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            Some(CopyOf::Slot(off, disp))
-                        })
-                        .flatten()
-                };
-                in_copies[r]
-                    .and_then(|c| match c {
-                        CopyOf::Slot(prev_o, _) => slot_vals
-                            .iter()
-                            .find(|&&(o, _)| o == i64::from(prev_o))
-                            .and_then(|&(o, s)| tie_slot(o, s)),
-                        CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
-                    })
-                    .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
-            } else {
-                None
-            };
-            let res = from_slot.or_else(|| {
-                if (seen_reg_ids & id_bit) == 0 {
-                    return None;
+        if !export_ties {
+            state.copies = [None; 16];
+            state.slot_copies.clear();
+            state.slot_lin.clear();
+        } else {
+            // Carry the identity out: prefer a register's incoming slot representative (when still valid)
+            // so extra spills or `slot_copies` inside a loop never flip a register's tie across a meet;
+            // otherwise pick any matching frame slot, or the lowest-numbered register `base < r`.
+            let in_copies = state.copies;
+            // 64-bit bloom filter over `slot_vals` symbolic ids: skips scanning `slot_vals` for every
+            // register whose id is absent, and detects duplicate slot ids so `slot_copies` skips
+            // sorting completely when every slot holds a distinct symbolic id.
+            let mut slot_id_bits = 0u64;
+            let mut has_dup_slot_id = false;
+            for &(_, s) in slot_vals.iter() {
+                let b = 1u64 << (s.id & 63);
+                if (slot_id_bits & b) != 0 {
+                    has_dup_slot_id = true;
                 }
-                (0..r).find_map(|base| {
-                    let sb = sym[base];
-                    (sb.id == sr.id)
-                        .then(|| {
-                            let disp = sr
-                                .off
-                                .checked_sub(sb.off)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            Some(CopyOf::Reg(base as u8, disp))
-                        })
-                        .flatten()
-                })
-            });
-            seen_reg_ids |= id_bit;
-            res
-        });
-        if !vn.is_empty() {
-            let find_atom =
-                |target_id: u32, prefer: Option<Atom>, self_r: usize| -> Option<(Atom, i64)> {
-                    if let Some(a) = prefer {
-                        let matched = match a {
-                            Atom::Slot(o) => slot_vals
+                slot_id_bits |= b;
+            }
+            let mut seen_reg_ids = 0u64;
+            state.copies = std::array::from_fn(|r| {
+                let sr = sym[r];
+                let id_bit = 1u64 << (sr.id & 63);
+                let from_slot = if (slot_id_bits & id_bit) != 0 {
+                    let tie_slot = |o: i64, s: Sym| {
+                        (s.id == sr.id)
+                            .then(|| {
+                                let off = i16::try_from(o).ok()?;
+                                let disp = sr
+                                    .off
+                                    .checked_sub(s.off)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Slot(off, disp))
+                            })
+                            .flatten()
+                    };
+                    in_copies[r]
+                        .and_then(|c| match c {
+                            CopyOf::Slot(prev_o, _) => slot_vals
                                 .iter()
-                                .find(|&&(so, s)| so == i64::from(o) && s.id == target_id)
-                                .map(|&(_, s)| (a, s.off)),
-                            Atom::Reg(reg)
-                                if usize::from(reg) != self_r
-                                    && sym[usize::from(reg)].id == target_id =>
-                            {
-                                Some((a, sym[usize::from(reg)].off))
+                                .find(|&&(o, _)| o == i64::from(prev_o))
+                                .and_then(|&(o, s)| tie_slot(o, s)),
+                            CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
+                        })
+                        .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
+                } else {
+                    None
+                };
+                let res = from_slot.or_else(|| {
+                    if (seen_reg_ids & id_bit) == 0 {
+                        return None;
+                    }
+                    (0..r).find_map(|base| {
+                        let sb = sym[base];
+                        (sb.id == sr.id)
+                            .then(|| {
+                                let disp = sr
+                                    .off
+                                    .checked_sub(sb.off)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Reg(base as u8, disp))
+                            })
+                            .flatten()
+                    })
+                });
+                seen_reg_ids |= id_bit;
+                res
+            });
+            if !vn.is_empty() {
+                let find_atom =
+                    |target_id: u32, prefer: Option<Atom>, self_r: usize| -> Option<(Atom, i64)> {
+                        if let Some(a) = prefer {
+                            let matched = match a {
+                                Atom::Slot(o) => slot_vals
+                                    .iter()
+                                    .find(|&&(so, s)| so == i64::from(o) && s.id == target_id)
+                                    .map(|&(_, s)| (a, s.off)),
+                                Atom::Reg(reg)
+                                    if usize::from(reg) != self_r
+                                        && sym[usize::from(reg)].id == target_id =>
+                                {
+                                    Some((a, sym[usize::from(reg)].off))
+                                }
+                                _ => None,
+                            };
+                            if matched.is_some() {
+                                return matched;
                             }
-                            _ => None,
+                        }
+                        slot_vals
+                            .iter()
+                            .find_map(|&(o, s)| {
+                                (s.id == target_id)
+                                    .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                (0..16).find_map(|reg| {
+                                    (reg != self_r && sym[reg].id == target_id)
+                                        .then_some((Atom::Reg(reg as u8), sym[reg].off))
+                                })
+                            })
+                    };
+                for r in 0..16 {
+                    if state.copies[r].is_some() {
+                        continue;
+                    }
+                    let sr = sym[r];
+                    let Some(&(key, _)) = vn.iter().find(|&&(_, id)| id == sr.id) else {
+                        continue;
+                    };
+                    let prev = match in_copies[r] {
+                        Some(CopyOf::Lin { base, index, .. }) => Some((base, index)),
+                        _ => None,
+                    };
+                    state.copies[r] = match key {
+                        Vn::Sum(id_a, id_b) => {
+                            let (pa, pb) = match prev {
+                                Some((Some(p1), p2)) => {
+                                    let p1_is_a = match p1 {
+                                        Atom::Slot(o) => slot_vals
+                                            .iter()
+                                            .any(|&(so, s)| so == i64::from(o) && s.id == id_a),
+                                        Atom::Reg(reg) => sym[usize::from(reg)].id == id_a,
+                                    };
+                                    if p1_is_a {
+                                        (Some(p1), Some(p2))
+                                    } else {
+                                        (Some(p2), Some(p1))
+                                    }
+                                }
+                                _ => (None, None),
+                            };
+                            find_atom(id_a, pa, r).zip(find_atom(id_b, pb, r)).and_then(
+                                |((a1, o1), (a2, o2))| {
+                                    let disp = sr
+                                        .off
+                                        .checked_sub(o1)?
+                                        .checked_sub(o2)
+                                        .and_then(|d| i32::try_from(d).ok())?;
+                                    let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+                                    Some(CopyOf::Lin {
+                                        base: Some(base),
+                                        index,
+                                        scale: 1,
+                                        disp,
+                                    })
+                                },
+                            )
+                        }
+                        Vn::Scaled {
+                            base: Some(id_b),
+                            index: id_i,
+                            scale,
+                        } => {
+                            let (pb, pi) = prev.map_or((None, None), |(b, i)| (b, Some(i)));
+                            find_atom(id_b, pb, r).zip(find_atom(id_i, pi, r)).and_then(
+                                |((ab, ob), (ai, oi))| {
+                                    let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                                    let disp = sr
+                                        .off
+                                        .checked_sub(ob)?
+                                        .checked_sub(scaled_oi)
+                                        .and_then(|d| i32::try_from(d).ok())?;
+                                    Some(CopyOf::Lin {
+                                        base: Some(ab),
+                                        index: ai,
+                                        scale,
+                                        disp,
+                                    })
+                                },
+                            )
+                        }
+                        Vn::Scaled {
+                            base: None,
+                            index: id_i,
+                            scale,
+                        } => {
+                            let pi = prev.map(|(_, i)| i);
+                            find_atom(id_i, pi, r).and_then(|(ai, oi)| {
+                                let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                                let disp = sr
+                                    .off
+                                    .checked_sub(scaled_oi)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Lin {
+                                    base: None,
+                                    index: ai,
+                                    scale,
+                                    disp,
+                                })
+                            })
+                        }
+                        Vn::Mask(..) => None,
+                    };
+                }
+                // Keep every `CopyOf::Lin` that resolves acyclically in topological order; drop only
+                // ties that participate in a cycle (guaranteeing the block-entry pass resolves all).
+                let mut resolved = 0u16;
+                for (r, tie) in state.copies.iter().enumerate() {
+                    if !matches!(tie, Some(CopyOf::Lin { .. }))
+                        && !matches!(
+                            tie,
+                            Some(CopyOf::Reg(b, _)) if usize::from(*b) < r && (resolved & bit(*b)) == 0
+                        )
+                    {
+                        resolved |= bit(r as u8);
+                    }
+                }
+                loop {
+                    let mut progressed = false;
+                    for (r, tie) in state.copies.iter().enumerate() {
+                        if (resolved & bit(r as u8)) != 0 {
+                            continue;
+                        }
+                        let ready = match *tie {
+                            Some(CopyOf::Reg(b, _)) if usize::from(b) < r => {
+                                (resolved & bit(b)) != 0
+                            }
+                            Some(CopyOf::Lin { base, index, .. }) => {
+                                let ok = |a: Atom| match a {
+                                    Atom::Slot(_) => true,
+                                    Atom::Reg(reg) => {
+                                        usize::from(reg) != r && (resolved & bit(reg)) != 0
+                                    }
+                                };
+                                base.is_none_or(ok) && ok(index)
+                            }
+                            _ => true,
                         };
-                        if matched.is_some() {
-                            return matched;
+                        if ready {
+                            resolved |= bit(r as u8);
+                            progressed = true;
                         }
                     }
-                    slot_vals
-                        .iter()
-                        .find_map(|&(o, s)| {
-                            (s.id == target_id)
+                    if !progressed {
+                        break;
+                    }
+                }
+                for (r, tie) in state.copies.iter_mut().enumerate() {
+                    if (resolved & bit(r as u8)) == 0 {
+                        *tie = None;
+                    }
+                }
+            }
+            // Build `state.slot_copies` in `O(n log n)` via `scratch.slot_id_buf` sorted by `(id, off)`,
+            // skipping completely when `has_dup_slot_id` proves no two slots share a symbolic id.
+            state.slot_copies.clear();
+            if has_dup_slot_id {
+                scratch.slot_id_buf.clear();
+                for &(o, s) in slot_vals.iter() {
+                    scratch.slot_id_buf.push((s.id, o, s.off));
+                }
+                scratch
+                    .slot_id_buf
+                    .sort_unstable_by_key(|&(id, o, _)| (id, o));
+                let mut k = 0usize;
+                let n = scratch.slot_id_buf.len();
+                while k < n {
+                    let id = scratch.slot_id_buf[k].0;
+                    let mut end = k + 1;
+                    while end < n && scratch.slot_id_buf[end].0 == id {
+                        end += 1;
+                    }
+                    if end - k > 1 {
+                        let run = &scratch.slot_id_buf[k..end];
+                        for idx in 1..run.len() {
+                            let (_, o, sd_off) = run[idx];
+                            let Ok(dst) = i16::try_from(o) else {
+                                continue;
+                            };
+                            for &(_, bo, sb_off) in &run[..idx] {
+                                if bo < o {
+                                    if let (Ok(src), Some(disp)) = (
+                                        i16::try_from(bo),
+                                        sd_off
+                                            .checked_sub(sb_off)
+                                            .and_then(|d| i32::try_from(d).ok()),
+                                    ) {
+                                        state.slot_copies.push((dst, src, disp));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k = end;
+                }
+                state.slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
+            }
+            state.slot_lin.clear();
+            if !vn.is_empty() && !slot_vals.is_empty() {
+                slot_vals.sort_unstable_by_key(|&(o, _)| o);
+                let vn_rank = |id: u32| vn.iter().position(|&(_, vid)| vid == id);
+                let find_slot_atom =
+                    |target_id: u32, self_o: i64, self_rank: usize| -> Option<(Atom, i64)> {
+                        if vn_rank(target_id).is_some_and(|r| r >= self_rank) {
+                            return None;
+                        }
+                        slot_vals.iter().find_map(|&(o, s)| {
+                            (o != self_o && s.id == target_id)
                                 .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
                                 .flatten()
                         })
-                        .or_else(|| {
-                            (0..16).find_map(|reg| {
-                                (reg != self_r && sym[reg].id == target_id)
-                                    .then_some((Atom::Reg(reg as u8), sym[reg].off))
-                            })
-                        })
-                };
-            for r in 0..16 {
-                if state.copies[r].is_some() {
-                    continue;
-                }
-                let sr = sym[r];
-                let Some(&(key, _)) = vn.iter().find(|&&(_, id)| id == sr.id) else {
-                    continue;
-                };
-                let prev = match in_copies[r] {
-                    Some(CopyOf::Lin { base, index, .. }) => Some((base, index)),
-                    _ => None,
-                };
-                state.copies[r] = match key {
-                    Vn::Sum(id_a, id_b) => {
-                        let (pa, pb) = match prev {
-                            Some((Some(p1), p2)) => {
-                                let p1_is_a = match p1 {
-                                    Atom::Slot(o) => slot_vals
-                                        .iter()
-                                        .any(|&(so, s)| so == i64::from(o) && s.id == id_a),
-                                    Atom::Reg(reg) => sym[usize::from(reg)].id == id_a,
-                                };
-                                if p1_is_a {
-                                    (Some(p1), Some(p2))
-                                } else {
-                                    (Some(p2), Some(p1))
-                                }
-                            }
-                            _ => (None, None),
-                        };
-                        find_atom(id_a, pa, r).zip(find_atom(id_b, pb, r)).and_then(
-                            |((a1, o1), (a2, o2))| {
+                    };
+                for &(o, sr) in slot_vals.iter() {
+                    let Ok(dst) = i16::try_from(o) else {
+                        continue;
+                    };
+                    if state
+                        .slot_copies
+                        .binary_search_by_key(&dst, |&(d, _, _)| d)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let Some(self_rank) = vn_rank(sr.id) else {
+                        continue;
+                    };
+                    let key = vn[self_rank].0;
+                    let tie = match key {
+                        Vn::Sum(id_a, id_b) => find_slot_atom(id_a, o, self_rank)
+                            .zip(find_slot_atom(id_b, o, self_rank))
+                            .and_then(|((a1, o1), (a2, o2))| {
                                 let disp = sr
                                     .off
                                     .checked_sub(o1)?
@@ -4872,17 +6223,14 @@ pub(crate) mod x86 {
                                     scale: 1,
                                     disp,
                                 })
-                            },
-                        )
-                    }
-                    Vn::Scaled {
-                        base: Some(id_b),
-                        index: id_i,
-                        scale,
-                    } => {
-                        let (pb, pi) = prev.map_or((None, None), |(b, i)| (b, Some(i)));
-                        find_atom(id_b, pb, r).zip(find_atom(id_i, pi, r)).and_then(
-                            |((ab, ob), (ai, oi))| {
+                            }),
+                        Vn::Scaled {
+                            base: Some(id_b),
+                            index: id_i,
+                            scale,
+                        } => find_slot_atom(id_b, o, self_rank)
+                            .zip(find_slot_atom(id_i, o, self_rank))
+                            .and_then(|((ab, ob), (ai, oi))| {
                                 let scaled_oi = oi.checked_mul(i64::from(scale))?;
                                 let disp = sr
                                     .off
@@ -4895,16 +6243,12 @@ pub(crate) mod x86 {
                                     scale,
                                     disp,
                                 })
-                            },
-                        )
-                    }
-                    Vn::Scaled {
-                        base: None,
-                        index: id_i,
-                        scale,
-                    } => {
-                        let pi = prev.map(|(_, i)| i);
-                        find_atom(id_i, pi, r).and_then(|(ai, oi)| {
+                            }),
+                        Vn::Scaled {
+                            base: None,
+                            index: id_i,
+                            scale,
+                        } => find_slot_atom(id_i, o, self_rank).and_then(|(ai, oi)| {
                             let scaled_oi = oi.checked_mul(i64::from(scale))?;
                             let disp = sr
                                 .off
@@ -4916,191 +6260,12 @@ pub(crate) mod x86 {
                                 scale,
                                 disp,
                             })
-                        })
-                    }
-                    Vn::Mask(..) => None,
-                };
-            }
-            // Keep every `CopyOf::Lin` that resolves acyclically in topological order; drop only
-            // ties that participate in a cycle (guaranteeing the block-entry pass resolves all).
-            let mut resolved = 0u16;
-            for (r, tie) in state.copies.iter().enumerate() {
-                if !matches!(tie, Some(CopyOf::Lin { .. }))
-                    && !matches!(
-                        tie,
-                        Some(CopyOf::Reg(b, _)) if usize::from(*b) < r && (resolved & bit(*b)) == 0
-                    )
-                {
-                    resolved |= bit(r as u8);
-                }
-            }
-            loop {
-                let mut progressed = false;
-                for (r, tie) in state.copies.iter().enumerate() {
-                    if (resolved & bit(r as u8)) != 0 {
-                        continue;
-                    }
-                    let ready = match *tie {
-                        Some(CopyOf::Reg(b, _)) if usize::from(b) < r => (resolved & bit(b)) != 0,
-                        Some(CopyOf::Lin { base, index, .. }) => {
-                            let ok = |a: Atom| match a {
-                                Atom::Slot(_) => true,
-                                Atom::Reg(reg) => {
-                                    usize::from(reg) != r && (resolved & bit(reg)) != 0
-                                }
-                            };
-                            base.is_none_or(ok) && ok(index)
-                        }
-                        _ => true,
+                        }),
+                        Vn::Mask(..) => None,
                     };
-                    if ready {
-                        resolved |= bit(r as u8);
-                        progressed = true;
+                    if let Some(tie) = tie {
+                        state.slot_lin.push((dst, tie));
                     }
-                }
-                if !progressed {
-                    break;
-                }
-            }
-            for (r, tie) in state.copies.iter_mut().enumerate() {
-                if (resolved & bit(r as u8)) == 0 {
-                    *tie = None;
-                }
-            }
-        }
-        // Build `state.slot_copies` in `O(n log n)` via `scratch.slot_id_buf` sorted by `(id, off)`,
-        // skipping completely when `has_dup_slot_id` proves no two slots share a symbolic id.
-        state.slot_copies.clear();
-        if has_dup_slot_id {
-            scratch.slot_id_buf.clear();
-            for &(o, s) in slot_vals.iter() {
-                scratch.slot_id_buf.push((s.id, o, s.off));
-            }
-            scratch
-                .slot_id_buf
-                .sort_unstable_by_key(|&(id, o, _)| (id, o));
-            let mut k = 0usize;
-            let n = scratch.slot_id_buf.len();
-            while k < n {
-                let id = scratch.slot_id_buf[k].0;
-                let mut end = k + 1;
-                while end < n && scratch.slot_id_buf[end].0 == id {
-                    end += 1;
-                }
-                if end - k > 1 {
-                    let run = &scratch.slot_id_buf[k..end];
-                    for idx in 1..run.len() {
-                        let (_, o, sd_off) = run[idx];
-                        let Ok(dst) = i16::try_from(o) else {
-                            continue;
-                        };
-                        for &(_, bo, sb_off) in &run[..idx] {
-                            if bo < o {
-                                if let (Ok(src), Some(disp)) = (
-                                    i16::try_from(bo),
-                                    sd_off
-                                        .checked_sub(sb_off)
-                                        .and_then(|d| i32::try_from(d).ok()),
-                                ) {
-                                    state.slot_copies.push((dst, src, disp));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                k = end;
-            }
-            state.slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
-        }
-        state.slot_lin.clear();
-        if !vn.is_empty() && !slot_vals.is_empty() {
-            slot_vals.sort_unstable_by_key(|&(o, _)| o);
-            let vn_rank = |id: u32| vn.iter().position(|&(_, vid)| vid == id);
-            let find_slot_atom =
-                |target_id: u32, self_o: i64, self_rank: usize| -> Option<(Atom, i64)> {
-                    if vn_rank(target_id).is_some_and(|r| r >= self_rank) {
-                        return None;
-                    }
-                    slot_vals.iter().find_map(|&(o, s)| {
-                        (o != self_o && s.id == target_id)
-                            .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
-                            .flatten()
-                    })
-                };
-            for &(o, sr) in slot_vals.iter() {
-                let Ok(dst) = i16::try_from(o) else {
-                    continue;
-                };
-                if state
-                    .slot_copies
-                    .binary_search_by_key(&dst, |&(d, _, _)| d)
-                    .is_ok()
-                {
-                    continue;
-                }
-                let Some(self_rank) = vn_rank(sr.id) else {
-                    continue;
-                };
-                let key = vn[self_rank].0;
-                let tie = match key {
-                    Vn::Sum(id_a, id_b) => find_slot_atom(id_a, o, self_rank)
-                        .zip(find_slot_atom(id_b, o, self_rank))
-                        .and_then(|((a1, o1), (a2, o2))| {
-                            let disp = sr
-                                .off
-                                .checked_sub(o1)?
-                                .checked_sub(o2)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
-                            Some(CopyOf::Lin {
-                                base: Some(base),
-                                index,
-                                scale: 1,
-                                disp,
-                            })
-                        }),
-                    Vn::Scaled {
-                        base: Some(id_b),
-                        index: id_i,
-                        scale,
-                    } => find_slot_atom(id_b, o, self_rank)
-                        .zip(find_slot_atom(id_i, o, self_rank))
-                        .and_then(|((ab, ob), (ai, oi))| {
-                            let scaled_oi = oi.checked_mul(i64::from(scale))?;
-                            let disp = sr
-                                .off
-                                .checked_sub(ob)?
-                                .checked_sub(scaled_oi)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            Some(CopyOf::Lin {
-                                base: Some(ab),
-                                index: ai,
-                                scale,
-                                disp,
-                            })
-                        }),
-                    Vn::Scaled {
-                        base: None,
-                        index: id_i,
-                        scale,
-                    } => find_slot_atom(id_i, o, self_rank).and_then(|(ai, oi)| {
-                        let scaled_oi = oi.checked_mul(i64::from(scale))?;
-                        let disp = sr
-                            .off
-                            .checked_sub(scaled_oi)
-                            .and_then(|d| i32::try_from(d).ok())?;
-                        Some(CopyOf::Lin {
-                            base: None,
-                            index: ai,
-                            scale,
-                            disp,
-                        })
-                    }),
-                    Vn::Mask(..) => None,
-                };
-                if let Some(tie) = tie {
-                    state.slot_lin.push((dst, tie));
                 }
             }
         }
@@ -8704,6 +9869,7 @@ pub(crate) mod x86 {
                 ctx,
                 false,
                 None,
+                true,
                 &mut scratch,
             )
             .fall
@@ -12933,6 +14099,279 @@ pub(crate) mod x86 {
                 matches!(bad.kind, Kind::Forbidden(_)),
                 "non-/0 0F 1F must be rejected, got {bad:?}"
             );
+        }
+
+        /// #3475 — proof-carrying witness codec round-trips every serializable `Fact` / `CopyOf`
+        /// variant, rejects every truncated/malformed/out-of-order byte sequence, and `verify_rpo`
+        /// rejects a forged witness on unsafe code fail-closed (never admitting unconfined memory).
+        #[test]
+        fn pcc_witness_round_trips_and_rejects_malformed_or_forged() {
+            let mut s1 = State::top();
+            s1.checked = true;
+            s1.regs[0] = Fact::MemBase;
+            s1.regs[1] = Fact::FnTableBase;
+            s1.regs[2] = Fact::Vmctx;
+            s1.regs[3] = Fact::StackLimit;
+            s1.regs[4] = Fact::Stack(Some(-0x28));
+            s1.regs[5] = Fact::Const(-42);
+            s1.regs[6] = Fact::Confined {
+                bound: 4096,
+                guard: 65536,
+            };
+            s1.regs[7] = Fact::Bounded(1 << 20);
+            s1.regs[8] = Fact::RipRel(128);
+            s1.regs[9] = Fact::TableEntry { at: 64, n: 8 };
+            s1.regs[10] = Fact::TableTarget { at: 64, n: 8 };
+            s1.regs[11] = Fact::Record(Some(3));
+            s1.regs[12] = Fact::FnPtr(5);
+            s1.regs[13] = Fact::Cell(Cell::KernelFuel);
+            s1.regs[14] = Fact::DynConfined {
+                margin: 8,
+                bound: Some(1024),
+            };
+            s1.regs[15] = Fact::Got;
+            s1.slots = vec![
+                Slot {
+                    off: -32,
+                    fact: Fact::DynWinPtr(16),
+                },
+                Slot {
+                    off: -24,
+                    fact: Fact::MemReserved,
+                },
+                Slot {
+                    off: -16,
+                    fact: Fact::Saved(12),
+                },
+                Slot {
+                    off: -8,
+                    fact: Fact::LowByte(128),
+                },
+                Slot {
+                    off: 0,
+                    fact: Fact::RetAddr,
+                },
+            ];
+            s1.copies[1] = Some(CopyOf::Slot(-16, 4));
+            s1.copies[2] = Some(CopyOf::Reg(1, -8));
+            s1.copies[3] = Some(CopyOf::Lin {
+                base: Some(Atom::Reg(1)),
+                index: Atom::Slot(-8),
+                scale: 4,
+                disp: 12,
+            });
+            s1.slot_copies = vec![(-8, -16, 4)];
+            s1.slot_lin = vec![(
+                -24,
+                CopyOf::Lin {
+                    base: None,
+                    index: Atom::Slot(-16),
+                    scale: 8,
+                    disp: 0,
+                },
+            )];
+            let mut s2 = State::top();
+            s2.regs[0] = Fact::Stack(None);
+            s2.regs[1] = Fact::Record(None);
+            s2.regs[2] = Fact::PageTable;
+            s2.regs[3] = Fact::WinPtr(128);
+            s2.regs[4] = Fact::PagePtr(64);
+            s2.regs[5] = Fact::Low32(256);
+            s2.regs[6] = Fact::ReturnArea(4);
+            s2.regs[7] = Fact::JmpBuf;
+            s2.regs[8] = Fact::MemGuard;
+            s2.regs[9] = Fact::DynLimit(7);
+            s2.regs[10] = Fact::DynConfined {
+                margin: 4,
+                bound: None,
+            };
+            s2.regs[11] = Fact::FnTableMask;
+            s2.regs[12] = Fact::FnTableIdx;
+            s2.regs[13] = Fact::FnTableOff;
+            s2.regs[14] = Fact::FnTableSlot;
+
+            let mut s3 = s1.clone();
+            s3.regs[0] = Fact::Unknown; // same slots as s1 -> reuse_prev_slots
+            let mut s4 = s3.clone();
+            s4.slots.pop(); // same regs as s3 -> reuse_prev_regs
+            let states = vec![
+                Some(s1.clone()),
+                Some(s1),
+                Some(s3),
+                Some(s4),
+                None,
+                Some(s2),
+            ];
+            let reentry = vec![Slot {
+                off: 0,
+                fact: Fact::RetAddr,
+            }];
+            let enc = encode_witness(&states, &reentry);
+            assert!(!enc.is_empty());
+
+            let mut dec_states = Vec::new();
+            let mut dec_reentry = Vec::new();
+            assert!(decode_witness(
+                &enc,
+                states.len(),
+                true,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            assert_eq!(dec_states.len(), states.len());
+            assert!(dec_states == states);
+            assert!(dec_reentry == reentry);
+
+            // SAME_AS_PREV / reuse_* on the first state (no prior Some) must fail closed.
+            for bad_first in [2u8, 1 | 32, 1 | 64] {
+                let raw = [WITNESS_VERSION, 1, 0, bad_first];
+                assert!(
+                    !decode_witness(&raw, 1, false, &mut dec_states, &mut dec_reentry),
+                    "first-state reuse tag 0x{bad_first:x} must be rejected"
+                );
+            }
+
+            // Disallowing reentry rejects non-empty reentry witness.
+            assert!(!decode_witness(
+                &enc,
+                states.len(),
+                false,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            // Wrong block count rejected.
+            assert!(!decode_witness(
+                &enc,
+                states.len() + 1,
+                true,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            // Every truncated prefix and trailing byte rejected.
+            for n in 0..enc.len() {
+                assert!(
+                    !decode_witness(
+                        &enc[..n],
+                        states.len(),
+                        true,
+                        &mut dec_states,
+                        &mut dec_reentry
+                    ),
+                    "truncated witness at {n} bytes must fail"
+                );
+            }
+            let mut trailing = enc.clone();
+            trailing.push(0);
+            assert!(!decode_witness(
+                &trailing,
+                states.len(),
+                true,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            // Wrong version rejected.
+            let mut bad_ver = enc.clone();
+            bad_ver[0] = WITNESS_VERSION + 1;
+            assert!(!decode_witness(
+                &bad_ver,
+                states.len(),
+                true,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            // Unsorted slots rejected (must preserve strictly-sorted invariant).
+            let mut unsorted = State::top();
+            unsorted.slots = vec![
+                Slot {
+                    off: 0,
+                    fact: Fact::RetAddr,
+                },
+                Slot {
+                    off: -8,
+                    fact: Fact::Saved(3),
+                },
+            ];
+            let bad_slots = encode_witness(&[Some(unsorted)], &[]);
+            assert!(!decode_witness(
+                &bad_slots,
+                1,
+                false,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+
+            // Fail-closed check directly on `verify_rpo`: a diamond join where path A leaves
+            // `r8` unconfined (`Unknown`), followed by `mov rax, [rdi + r8]`. Forging a witness
+            // claiming `r8 = Bounded(8)` at the join MUST be rejected by `verify_rpo`!
+            let bytes = [
+                0x85, 0xc0, // test eax, eax
+                0x74, 0x05, // je +5 (join at +9)
+                0x49, 0x31, 0xc0, // xor r8, r8 (bounded on path B)
+                0xeb, 0x00, // jmp +0 (join at +9)
+                // join (+9): unconfined on path A!
+                0x4a, 0x8b, 0x04, 0x07, // mov rax, [rdi + r8*1]
+                0xc3, // ret
+            ];
+            let ctx = Ctx {
+                bytes: &bytes,
+                relocs: &[],
+                guest: G,
+                frame: Frame::UNKNOWN,
+                reentry: None,
+            };
+            let mut fs = Vec::new();
+            let cfg = Cfg::build(ctx, &mut fs);
+            assert!(fs.is_empty(), "{fs:?}");
+            let mut rpo = RpoInfo::default();
+            rpo.build(&cfg);
+            assert_eq!(
+                rpo.witness_blocks.len(),
+                1,
+                "join block is the sole witness"
+            );
+
+            let mut forged = State::entry(Frame::UNKNOWN);
+            forged.regs[8] = Fact::Bounded(8);
+            let forged_bytes = encode_witness(&[Some(forged)], &[]);
+            assert!(decode_witness(
+                &forged_bytes,
+                rpo.witness_blocks.len(),
+                false,
+                &mut dec_states,
+                &mut dec_reentry
+            ));
+            let mut v_findings = Vec::new();
+            let mut single_states = Vec::new();
+            let mut witness_has_ties = Vec::new();
+            let mut tscratch = TransferScratch::default();
+            verify_rpo(
+                &cfg,
+                &rpo,
+                &dec_states,
+                &dec_reentry,
+                ctx,
+                &mut v_findings,
+                &mut single_states,
+                &mut witness_has_ties,
+                &mut tscratch,
+            );
+            assert!(
+                has(&v_findings, "does not hold on the edge"),
+                "forged witness at join must fail inductiveness check: {v_findings:?}"
+            );
+            // And `check_with_options` with the forged witness MUST also reject the unsafe code.
+            let mut cscratch = CheckScratch::default();
+            let (full_findings, out_w) = check_with_options(
+                &bytes,
+                &[],
+                Entry::Guest(&G),
+                Frame::UNKNOWN,
+                Some(&forged_bytes),
+                true,
+                &mut cscratch,
+            );
+            assert!(!full_findings.is_empty());
+            assert!(out_w.is_empty(), "rejected code must never emit a witness");
         }
     }
 }
