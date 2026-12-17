@@ -310,6 +310,7 @@ pub fn run_powerbox_cfg(
     validate_powerbox_manifest(module)?;
     let inst = Instance {
         module: Arc::new(module.clone()),
+        wire: None,
         binding: None,
         hooks: None,
     };
@@ -337,6 +338,7 @@ pub fn run_powerbox_interactive(
     validate_powerbox_manifest(module)?;
     let inst = Instance {
         module: Arc::new(module.clone()),
+        wire: None,
         binding: None,
         hooks: None,
     };
@@ -422,6 +424,7 @@ impl PowerboxProgram {
         }
         let inst = Instance {
             module: Arc::new(module),
+            wire: None,
             binding: None,
             hooks: None,
         };
@@ -1572,6 +1575,17 @@ impl HostCap {
         }
     }
 
+    /// A wire-encoded `Code` capability (`cap_id::CODE`, `#3470`) compiled directly from v17 wire
+    /// bytes without upfront AST decoding or IR re-encoding when backed by `CodeCache` / `CodeDir`.
+    pub fn module_wire(wire: Arc<[u8]>) -> HostCap {
+        HostCap {
+            type_id: cap_id::CODE,
+            op: 0,
+            unbound: false,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::ModuleWire(wire)),
+        }
+    }
+
     /// A Stage 4 compile-once PIC `LinkedProgram` capability (`cap_id::CODE`, `#3331`) usable as
     /// a §14 child image sharing compiled library code across sibling children with zero
     /// per-child recompilation.
@@ -1866,6 +1880,9 @@ pub struct Instance {
     /// the bytecode engine for the functions it has still to compile (#2764). A run copies it only
     /// to resize its window.
     module: Arc<Module>,
+    /// Original v17 wire bytes when built via [`instantiate_wire`] (`#3470`); `module` then holds
+    /// header + signature metadata only and `run_with_caps` compiles directly from `wire`.
+    wire: Option<Arc<[u8]>>,
     // `Some` when built via `instantiate_with_imports` (name-bound capabilities); `None` for the fixed
     // powerbox preset (`instantiate`).
     binding: Option<NamedBinding>,
@@ -2009,6 +2026,70 @@ pub fn instantiate(module: Module) -> Result<Instance, String> {
         .map_err(|e| format!("verify failed (fail-closed): {e:?}"))?;
     Ok(Instance {
         module: Arc::new(module),
+        wire: None,
+        binding: None,
+        hooks: None,
+    })
+}
+
+/// Wire-backed counterpart to [`instantiate`] (`#3470`): scans module headers and validates
+/// metadata + the powerbox manifest without decoding every function body into an IR AST upfront.
+///
+/// Running on `Backend::Jit` with a `JitCodeCache` replays validated machine code directly from
+/// `CodeDir` (and compiles uncached functions lazily on demand from `wire`); full verification
+/// still runs fail-closed on any `CodeDir` miss or uncached run. Modules exporting `_child`
+/// decode eagerly so legacy self-spawn child images work unchanged.
+pub fn instantiate_wire(wire: Arc<[u8]>) -> Result<Instance, String> {
+    let scanned = temen_encode::scan_module(&wire)
+        .map_err(|e| format!("wire scan failed (fail-closed): {e:?}"))?;
+    temen_verify::verify_scanned_meta(&scanned)
+        .map_err(|e| format!("verify failed (fail-closed): {e:?}"))?;
+    if scanned
+        .exports
+        .iter()
+        .any(|e| e.name == temen_ir::CHILD_EXPORT)
+    {
+        let module = scanned
+            .decode_all()
+            .map_err(|e| format!("wire decode failed (fail-closed): {e:?}"))?;
+        return instantiate(module);
+    }
+    let stub_funcs: Vec<temen_ir::Func> = scanned
+        .func_sigs
+        .into_iter()
+        .map(|ft| temen_ir::Func {
+            params: ft.params,
+            results: ft.results,
+            blocks: Vec::new(),
+        })
+        .collect();
+    let stub = Module {
+        data_ptrs: scanned.data_ptrs,
+        data_funcrefs: scanned.data_funcrefs,
+        data_funcref_slots: scanned.data_funcref_slots,
+        tls: scanned.tls,
+        funcs: stub_funcs,
+        memory: scanned.memory,
+        data: scanned.data,
+        imports: scanned.imports,
+        exports: scanned.exports,
+        data_exports: scanned.data_exports,
+        impl_exports: scanned.impl_exports,
+        types: scanned.types,
+        debug_info: scanned.debug_info,
+    };
+    if is_named_powerbox_entry(&stub) {
+        validate_powerbox_manifest(&stub)?;
+    } else if !stub.imports.is_empty() {
+        return Err(
+            "module declares imports but has no powerbox entry (paramless exported `_start`) — \
+             the runtime binds manifest slots, it does not rewrite (IMPORTS.md phase 4)"
+                .into(),
+        );
+    }
+    Ok(Instance {
+        module: Arc::new(stub),
+        wire: Some(wire),
         binding: None,
         hooks: None,
     })
@@ -2121,6 +2202,7 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
         .map_err(|e| format!("verify failed (fail-closed): {e:?}"))?;
     Ok(Instance {
         module: Arc::new(module),
+        wire: None,
         binding: Some(NamedBinding { imports, order }),
         hooks: None,
     })
@@ -2156,7 +2238,7 @@ impl Instance {
     /// observes and may veto (`Err(Trap)` aborts the run with that trap).
     ///
     /// Costs, for the opted-in run only: one `call.cap` (plus a couple of consts) per memory op —
-    /// so more fuel than the pristine module (scale [`Limits::fuel`]) — and the module's
+    /// so more fuel than the pristine module (scale [`Limits::fuel`] ) — and the module's
     /// `debug_info` is dropped (its per-inst positions would be stale after insertion). Not
     /// reported: host-side `GuestMem` accesses from other capability handlers, futex word touches,
     /// and accesses a frontend's SSA promotion removed before the IR existed.
@@ -2183,11 +2265,20 @@ impl Instance {
             type_id: cap_id::GUEST_IMPL_BASE,
             handle,
         };
-        let (m, stats) = temen_opt::instrument::instrument_mem_hooks(&self.module, spec);
+        let decoded_wire = match self.wire.as_deref() {
+            Some(w) => Some(
+                temen_encode::decode_module(w)
+                    .map_err(|e| format!("wire decode failed (fail-closed): {e:?}"))?,
+            ),
+            None => None,
+        };
+        let base_mod = decoded_wire.as_ref().unwrap_or(&self.module);
+        let (m, stats) = temen_opt::instrument::instrument_mem_hooks(base_mod, spec);
         temen_verify::verify_module(&m)
             .map_err(|e| format!("mem-hook instrumented module failed re-verification: {e:?}"))?;
         Ok(Instance {
             module: Arc::new(m),
+            wire: None,
             binding: self.binding,
             hooks: Some(MemHooks {
                 make: Arc::new(make),
@@ -2393,7 +2484,12 @@ impl Instance {
     /// (run against `self.module` directly — no clone in the common case).
     fn window_override(&self, config: &RunConfig) -> Option<Module> {
         config.memory_size_log2.map(|size_log2| {
-            let mut m = Module::clone(&self.module);
+            let mut m = match self.wire.as_deref() {
+                Some(w) => {
+                    temen_encode::decode_module(w).unwrap_or_else(|_| Module::clone(&self.module))
+                }
+                None => Module::clone(&self.module),
+            };
             m.memory = Some(temen_ir::Memory { size_log2 });
             m
         })

@@ -3627,3 +3627,152 @@ block 0 (vx: i64) {
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
+/// #3470: Stage 4 PIC libraries compiled directly from v17 wire bytes
+/// (`compile_library_from_wire_cranelift_with_opts` / `CodeCache::get_or_compile_library_wire_cranelift`)
+/// skip full AST decoding and IR re-encoding, persist `pic_facts` in `CodeDir` v4 so warm runs
+/// skip upfront body verification and `scan_pic_facts`, report exact `symbol_summary()`, and
+/// reject malformed uncalled functions fail-closed on cold compile.
+#[cfg(all(unix, feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn pic_wire_compile_codedir_warm_replay_and_fail_closed() {
+    let u_lib = unit(
+        r#"
+memory 18
+data 65536 "\x05\x00\x00\x00\x00\x00\x00\x00"
+export 0 data "g_base" 65536
+export 0 func "add_base" 0
+export 1 func "dead_helper" 1
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = data.self 65536
+  v2 = i64.load v1
+  v3 = i64.add v0 v2
+  return v3
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 999
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+"#,
+    );
+    let u_app = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "add_base" 0
+export 0 func "main" 0
+export 1 func "dead_app" 1
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i32.const 0
+  v2 = call.sym 0 v1 (v0)
+  v3 = data.sym "g_base" 0
+  v4 = i64.load v3
+  v5 = i64.add v2 v4
+  return v5
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 777
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+"#,
+    );
+
+    let lib_wire: Arc<[u8]> = Arc::from(temen_encode::encode_unit(&u_lib.module));
+    let app_wire: Arc<[u8]> = Arc::from(temen_encode::encode_unit(&u_app.module));
+    assert!(temen_encode::is_object_wire(&lib_wire));
+    assert!(temen_encode::is_object_wire(&app_wire));
+
+    let dir_path = std::env::temp_dir().join(format!(
+        "temen-pic-wire-3470-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_path);
+
+    // 1. Cold wire-backed lazy compile populates CodeDir v4 with `pic_facts` + called funcs only.
+    let cold_cache = CodeCache::with_disk_dir(temen_jit::CodeDir::open(&dir_path).unwrap())
+        .with_lazy(true)
+        .with_freezable(false);
+    let l1 = cold_cache
+        .get_or_compile_library_wire_cranelift(Arc::clone(&lib_wire))
+        .expect("cold wire lib");
+    let a1 = cold_cache
+        .get_or_compile_library_wire_cranelift(Arc::clone(&app_wire))
+        .expect("cold wire app");
+    assert!(!l1.replayed_from_code_dir());
+    assert!(!a1.replayed_from_code_dir());
+    assert_eq!(l1.lazy_compiled_count(), 0);
+    assert_eq!(a1.lazy_compiled_count(), 0);
+
+    let (l1_exp, l1_need) = l1.symbol_summary();
+    assert!(l1_exp.contains("add_base") && l1_exp.contains("g_base"));
+    assert!(l1_need.is_empty());
+    let (a1_exp, a1_need) = a1.symbol_summary();
+    assert!(a1_exp.contains("main"));
+    assert!(a1_need.contains("add_base") && a1_need.contains("g_base"));
+
+    let prog1 = link_libraries(&[l1.clone(), a1.clone()], Some("main")).expect("link cold");
+    let out1 = run_linked(&prog1, &[32], RunConfig::default());
+    // add_base(32) = 37, + g_base(5) = 42.
+    assert_eq!(out1.exit, ContextExit::Returned(vec![42]));
+    assert_eq!(
+        l1.lazy_compiled_count(),
+        1,
+        "dead_helper must stay uncompiled"
+    );
+    assert_eq!(a1.lazy_compiled_count(), 1, "dead_app must stay uncompiled");
+    cold_cache.flush_code_dir();
+
+    // 2. Fresh CodeCache on the same CodeDir replays BOTH units from disk with 0 Cranelift compiles
+    //    and identical `symbol_summary()` (populated from cached `pic_facts`).
+    let warm_cache = CodeCache::with_disk_dir(temen_jit::CodeDir::open(&dir_path).unwrap())
+        .with_lazy(true)
+        .with_freezable(false);
+    let l2 = warm_cache
+        .get_or_compile_library_wire_cranelift(Arc::clone(&lib_wire))
+        .expect("warm wire lib");
+    let a2 = warm_cache
+        .get_or_compile_library_wire_cranelift(Arc::clone(&app_wire))
+        .expect("warm wire app");
+    assert!(l2.replayed_from_code_dir());
+    assert!(a2.replayed_from_code_dir());
+    assert_eq!(warm_cache.disk_replays(), 2);
+    assert_eq!(l2.symbol_summary(), (l1_exp, l1_need));
+    assert_eq!(a2.symbol_summary(), (a1_exp, a1_need));
+    assert_eq!(l2.lazy_disk_replays(), 1);
+    assert_eq!(a2.lazy_disk_replays(), 1);
+
+    let prog2 = link_libraries(&[l2.clone(), a2.clone()], Some("main")).expect("link warm");
+    let out2 = run_linked(&prog2, &[32], RunConfig::default());
+    assert_eq!(out2.exit, ContextExit::Returned(vec![42]));
+    assert_eq!(l2.lazy_compiled_count(), 0);
+    assert_eq!(a2.lazy_compiled_count(), 0);
+
+    // 3. Fail-closed: an uncalled function with an ill-typed body MUST fail cold wire verify.
+    let mut bad_mod = u_lib.module.clone();
+    bad_mod.funcs[1].blocks[0].term = temen_ir::Terminator::Return(vec![]); // wrong arity
+    let bad_wire: Arc<[u8]> = Arc::from(temen_encode::encode_unit(&bad_mod));
+    assert!(
+        warm_cache
+            .get_or_compile_library_wire_cranelift(bad_wire)
+            .is_err(),
+        "ill-typed uncalled function must be rejected fail-closed on cold compile"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}

@@ -3106,6 +3106,7 @@ enum LazyFuncSource {
     Wire {
         wire: Arc<[u8]>,
         body_spans: Vec<(usize, usize)>,
+        object: bool,
         stub_module: Arc<IrModule>,
     },
 }
@@ -3126,12 +3127,13 @@ impl LazyFuncSource {
             LazyFuncSource::Wire {
                 wire,
                 body_spans,
+                object,
                 stub_module,
             } => {
                 let &(lo, hi) = body_spans
                     .get(idx)
                     .ok_or_else(|| KernelCompileError::Backend("func span out of bounds".into()))?;
-                let decoded = temen_encode::decode_func_body(&wire[lo..hi], false)
+                let decoded = temen_encode::decode_func_body(&wire[lo..hi], *object)
                     .map_err(|e| KernelCompileError::Backend(format!("wire func decode: {e:?}")))?;
                 run(stub_module, &decoded)
             }
@@ -6692,45 +6694,93 @@ pub fn compile_kernel_module_lazy(
     )
 }
 
-/// Scan, streaming-verify in parallel without building a full IR AST (`#3416`), and compile a
-/// v17 wire-encoded runnable module.
+fn compute_min_reserved(
+    memory: Option<&temen_ir::Memory>,
+    unit_id: u32,
+    is_pic: bool,
+    min_reserved_log2: Option<u8>,
+) -> u64 {
+    if unit_id == 0 && !is_pic {
+        let baked_reserved = memory
+            .and_then(|mem| 1u64.checked_shl(u32::from(mem.size_log2)))
+            .unwrap_or(0);
+        let override_bytes = min_reserved_log2
+            .filter(|_| memory.is_some())
+            .map(|l| 1u64 << l.min(40))
+            .unwrap_or(0);
+        baked_reserved.max(override_bytes)
+    } else {
+        0
+    }
+}
+
+fn compute_kernel_cache_key(
+    digest: &[u8; 32],
+    bound_mode: BoundMode,
+    freezable: bool,
+    is_pic: bool,
+    lazy_active: bool,
+    demand_paged: bool,
+    min_reserved: u64,
+) -> [u8; 32] {
+    let mode_tag = match bound_mode {
+        BoundMode::DynamicVmCtx => 0,
+        BoundMode::BakedImmediate => 1,
+    } | if freezable { 2 } else { 0 }
+        | if is_pic { 4 } else { 0 }
+        | if lazy_active { 8 } else { 0 };
+    crate::code_dir::kernel_key(
+        digest,
+        mode_tag,
+        demand_paged,
+        mem::page_size() as u64,
+        mem::trailing_guard() as u64,
+        min_reserved,
+    )
+}
+
+/// Scan, streaming-verify without building a full IR AST (`#3416`), and compile a v17
+/// wire-encoded runnable module (`#3470`).
 ///
-/// When `opts.lazy` is enabled (and the module carries no debug info), no full `Func` AST is
-/// materialized upfront: only module metadata + function signatures are retained, and each invoked
-/// function body is decoded on demand from `wire` right before Cranelift lowering.
+/// When `opts.code_dir` hits on the wire digest (trusted owner-only `0o700` checksummed &
+/// binary-stamped cache whose entry was written only after full verification succeeded), upfront
+/// full-module body verification is skipped; metadata verification (`verify_scanned_meta`) and
+/// fail-closed machine-code validation (`validate::define_checked`) still run unconditionally.
 pub fn compile_kernel_module_from_wire(
     wire: Arc<[u8]>,
     opts: KernelCompileOpts<'_>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let scanned = temen_encode::scan_module(&wire)
-        .map_err(|e| KernelCompileError::Backend(format!("wire scan: {e:?}")))?;
-    temen_verify::verify_scanned_module(&scanned)
-        .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
+    compile_kernel_from_wire_inner(wire, false, opts)
+}
 
-    let has_debug = scanned
-        .debug_info
-        .as_ref()
-        .is_some_and(|di| !di.locs.is_empty() || !di.vars.is_empty());
-    let use_wire_lazy = opts.lazy && !has_debug && !scanned.func_sigs.is_empty();
-    let digest = opts
-        .precomputed_digest
-        .or_else(|| opts.code_dir.map(|_| temen_encode::digest256(&wire)));
+/// Scan, streaming-verify without building a full IR AST, and compile a v17 wire-encoded Stage 4
+/// PIC shared library (`.temeno` or runnable `.temen` used as a PIC unit, `#3470`).
+///
+/// On a warm `CodeDir` hit carrying cached `pic_facts` (`PicLayout` + `pic_unit_flags`), skips
+/// both full-module body verification and the `scan_pic_facts` body pass, replays validated
+/// machine code directly, and populates `pic_meta.{unit_digest, raw_unit_ir}` with zero IR
+/// re-encoding.
+pub fn compile_kernel_library_from_wire(
+    wire: Arc<[u8]>,
+    opts: KernelCompileOpts<'_>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_from_wire_inner(wire, true, opts)
+}
 
-    if !use_wire_lazy {
-        let m = scanned
-            .decode_all()
-            .map_err(|e| KernelCompileError::Backend(format!("wire decode: {e:?}")))?;
-        return compile_kernel_module_with_opts(
-            &m,
-            KernelCompileOpts {
-                precomputed_digest: digest,
-                ..opts
-            },
-        );
-    }
-
+fn build_wire_stub(
+    wire: &Arc<[u8]>,
+    scanned: temen_encode::ScannedModule<'_>,
+    is_library: bool,
+) -> (
+    IrModule,
+    Option<temen_ir::LinkUnit>,
+    Vec<(usize, usize)>,
+    usize,
+    bool,
+) {
     let base_addr = wire.as_ptr() as usize;
     let total_body_bytes = scanned.body_bytes();
+    let object = scanned.object;
     let body_spans: Vec<(usize, usize)> = scanned
         .bodies
         .iter()
@@ -6748,6 +6798,15 @@ pub fn compile_kernel_module_from_wire(
             blocks: Vec::new(),
         })
         .collect();
+    let stub_link_unit = is_library.then(|| temen_ir::LinkUnit {
+        module: IrModule::default(),
+        exports: scanned
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect(),
+        data_exports: scanned.data_exports.clone(),
+    });
     let stub_module = IrModule {
         data_ptrs: scanned.data_ptrs,
         data_funcrefs: scanned.data_funcrefs,
@@ -6763,25 +6822,218 @@ pub fn compile_kernel_module_from_wire(
         types: scanned.types,
         debug_info: scanned.debug_info,
     };
+    (
+        stub_module,
+        stub_link_unit,
+        body_spans,
+        total_body_bytes,
+        object,
+    )
+}
 
-    let (compiled, replayed) = compile_kernel_unit_inner(
+fn scan_wire(
+    bytes: &[u8],
+    is_library: bool,
+) -> Result<temen_encode::ScannedModule<'_>, KernelCompileError> {
+    let s = if is_library {
+        temen_encode::scan_unit(bytes)
+    } else {
+        temen_encode::scan_module(bytes)
+    };
+    s.map_err(|e| KernelCompileError::Backend(format!("wire scan: {e:?}")))
+}
+
+fn compile_kernel_from_wire_inner(
+    wire: Arc<[u8]>,
+    is_library: bool,
+    opts: KernelCompileOpts<'_>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let bound_mode = if is_library {
+        BoundMode::DynamicVmCtx
+    } else {
+        opts.bound_mode
+    };
+    let demand_paged = !is_library && opts.demand_paged;
+    let min_reserved_log2 = if is_library {
+        None
+    } else {
+        opts.min_reserved_log2
+    };
+
+    let scanned = scan_wire(&wire, is_library)?;
+    temen_verify::verify_scanned_meta(&scanned)
+        .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
+
+    let has_debug = scanned
+        .debug_info
+        .as_ref()
+        .is_some_and(|di| !di.locs.is_empty() || !di.vars.is_empty());
+    let use_wire_lazy = opts.lazy && !has_debug && !scanned.func_sigs.is_empty();
+    let digest = opts.precomputed_digest.or_else(|| {
+        if is_library {
+            Some(temen_encode::link_unit_wire_digest(
+                &wire,
+                scanned.exports.iter().map(|e| (e.name.as_str(), e.func)),
+                &scanned.data_exports,
+            ))
+        } else {
+            opts.code_dir.map(|_| temen_encode::digest256(&wire))
+        }
+    });
+
+    // Warm `CodeDir` fast path (`#3470`): when an owner-only, checksummed, binary-stamped
+    // `CodeDir` entry already exists for this exact wire digest + compile shape, full-module
+    // body verification already passed before that entry was written. Replay directly without
+    // re-verifying or scanning every function body; if replay rejects the entry for any reason,
+    // fall through fail-closed to full verification and recompilation below.
+    let can_skip_verify_on_hit = !has_debug && (use_wire_lazy || is_library);
+    let preloaded = if can_skip_verify_on_hit {
+        if let (Some(dir), Some(d)) = (opts.code_dir, digest) {
+            let min_reserved =
+                compute_min_reserved(scanned.memory.as_ref(), 0, is_library, min_reserved_log2);
+            let key = compute_kernel_cache_key(
+                &d,
+                bound_mode,
+                opts.freezable,
+                is_library,
+                use_wire_lazy,
+                demand_paged,
+                min_reserved,
+            );
+            dir.load(&key).filter(|emitted| {
+                emitted.func_count() == scanned.func_sigs.len()
+                    && (!is_library || emitted.pic_facts.is_some())
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let scanned = if let Some(emitted) = preloaded {
+        let pic_facts = emitted.pic_facts.clone();
+        let (stub_module, stub_link_unit, body_spans, total_body_bytes, object) =
+            build_wire_stub(&wire, scanned, is_library);
+        match compile_kernel_unit_checked(
+            &stub_module,
+            bound_mode,
+            0,
+            None,
+            demand_paged,
+            opts.code_dir,
+            digest,
+            stub_link_unit.as_ref(),
+            opts.freezable,
+            min_reserved_log2,
+            use_wire_lazy,
+            Some(WireLazySource {
+                wire: Arc::clone(&wire),
+                body_spans,
+                total_body_bytes,
+                object,
+                preloaded_emitted: Some(emitted),
+                precomputed_pic_facts: pic_facts,
+                require_replay: true,
+            }),
+        )? {
+            CompileUnitResult::Compiled(compiled, _replayed) => {
+                let mut compiled = *compiled;
+                if let (true, Some(ref mut pm), Some(d)) =
+                    (is_library, compiled.pic_meta.as_mut(), digest)
+                {
+                    pm.unit_digest = d;
+                    pm.raw_unit_ir = wire;
+                }
+                return Ok(compiled);
+            }
+            CompileUnitResult::ReplayRejected => {
+                // Corrupt/incompatible cache entry: re-scan and fall through to fail-closed full
+                // verification + fresh compile below.
+                scan_wire(&wire, is_library)?
+            }
+        }
+    } else {
+        scanned
+    };
+
+    // Cold / miss / uncached path: full fail-closed parallel streaming verification before any
+    // lowering or `CodeDir` persistence.
+    temen_verify::verify_scanned_module(&scanned)
+        .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
+
+    if !use_wire_lazy {
+        let m = scanned
+            .decode_all()
+            .map_err(|e| KernelCompileError::Backend(format!("wire decode: {e:?}")))?;
+        if is_library {
+            let exports = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+            let data_exports = m.data_exports.clone();
+            let unit = temen_ir::LinkUnit {
+                module: m,
+                exports,
+                data_exports,
+            };
+            let mut compiled = compile_kernel_library_with_opts(
+                &unit,
+                KernelCompileOpts {
+                    precomputed_digest: digest,
+                    ..opts
+                },
+            )?;
+            if let (Some(ref mut pm), Some(d)) = (compiled.pic_meta.as_mut(), digest) {
+                pm.unit_digest = d;
+                pm.raw_unit_ir = wire;
+            }
+            return Ok(compiled);
+        }
+        return compile_kernel_module_with_opts(
+            &m,
+            KernelCompileOpts {
+                precomputed_digest: digest,
+                ..opts
+            },
+        );
+    }
+
+    let pic_facts = if is_library {
+        Some(
+            scanned
+                .scan_pic_facts()
+                .map_err(|e| KernelCompileError::Backend(format!("wire pic scan: {e:?}")))?,
+        )
+    } else {
+        None
+    };
+    let (stub_module, stub_link_unit, body_spans, total_body_bytes, object) =
+        build_wire_stub(&wire, scanned, is_library);
+
+    let (mut compiled, replayed) = compile_kernel_unit_inner(
         &stub_module,
-        opts.bound_mode,
+        bound_mode,
         0,
         None,
-        opts.demand_paged,
+        demand_paged,
         opts.code_dir,
         digest,
-        None,
+        stub_link_unit.as_ref(),
         opts.freezable,
-        opts.min_reserved_log2,
+        min_reserved_log2,
         true,
         Some(WireLazySource {
-            wire,
+            wire: Arc::clone(&wire),
             body_spans,
             total_body_bytes,
+            object,
+            preloaded_emitted: None,
+            precomputed_pic_facts: pic_facts,
+            require_replay: false,
         }),
     )?;
+    if let (true, Some(ref mut pm), Some(d)) = (is_library, compiled.pic_meta.as_mut(), digest) {
+        pm.unit_digest = d;
+        pm.raw_unit_ir = wire;
+    }
     if !replayed {
         crate::record_module_compile();
     }
@@ -7312,6 +7564,18 @@ struct WireLazySource {
     wire: Arc<[u8]>,
     body_spans: Vec<(usize, usize)>,
     total_body_bytes: usize,
+    object: bool,
+    preloaded_emitted: Option<crate::code_dir::EmittedCode>,
+    precomputed_pic_facts: Option<(temen_ir::PicLayout, u8)>,
+    /// When true, upfront full-module body verification was skipped because `preloaded_emitted`
+    /// came from a matching `CodeDir` entry; if replay fails for any reason, return
+    /// `CompileUnitResult::ReplayRejected` instead of compiling an unverified module.
+    require_replay: bool,
+}
+
+enum CompileUnitResult {
+    Compiled(Box<CompiledKernelModule>, bool),
+    ReplayRejected,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7329,12 +7593,55 @@ fn compile_kernel_unit_inner(
     lazy: bool,
     wire_source: Option<WireLazySource>,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
+    match compile_kernel_unit_checked(
+        m,
+        bound_mode,
+        unit_id,
+        ref_func_slots,
+        demand_paged,
+        code_dir,
+        precomputed_digest,
+        pic_unit,
+        freezable,
+        min_reserved_log2,
+        lazy,
+        wire_source,
+    )? {
+        CompileUnitResult::Compiled(c, r) => Ok((*c, r)),
+        CompileUnitResult::ReplayRejected => Err(KernelCompileError::Backend(
+            "unexpected CodeDir replay rejection".into(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_kernel_unit_checked(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    unit_id: u32,
+    ref_func_slots: Option<&[u32]>,
+    demand_paged: bool,
+    code_dir: Option<&crate::CodeDir>,
+    precomputed_digest: Option<[u8; 32]>,
+    pic_unit: Option<&temen_ir::LinkUnit>,
+    freezable: bool,
+    min_reserved_log2: Option<u8>,
+    lazy: bool,
+    mut wire_source: Option<WireLazySource>,
+) -> Result<CompileUnitResult, KernelCompileError> {
     let has_pic_callees = if wire_source.is_some() {
         true
     } else {
         module_may_have_pic_callees(m, pic_unit.is_some(), unit_id)
     };
     let wire_body_bytes = wire_source.as_ref().map(|ws| ws.total_body_bytes);
+    let preloaded_emitted = wire_source
+        .as_mut()
+        .and_then(|ws| ws.preloaded_emitted.take());
+    let precomputed_pic_facts = wire_source
+        .as_mut()
+        .and_then(|ws| ws.precomputed_pic_facts.take());
+    let require_replay = wire_source.as_ref().is_some_and(|ws| ws.require_replay);
     let isa = crate::jit_isa().map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let (fuel_refill_tramp, freeze_begin_tramp, freeze_frame_tramp) = preserve_all_trampolines()?;
 
@@ -7435,8 +7742,21 @@ fn compile_kernel_unit_inner(
         func_arities.push((f.params.len() as u16, f.results.len() as u8));
     }
 
-    let pic_info: Option<PicLowerInfo> =
-        pic_unit.map(|_| PicLowerInfo::from_layout(temen_ir::PicLayout::from_module(m)));
+    let (pic_info, pic_unit_flags_val): (Option<PicLowerInfo>, u8) = match pic_unit {
+        Some(_) => {
+            if let Some((layout, flags)) = precomputed_pic_facts {
+                (Some(PicLowerInfo::from_layout(layout)), flags)
+            } else {
+                (
+                    Some(PicLowerInfo::from_layout(temen_ir::PicLayout::from_module(
+                        m,
+                    ))),
+                    temen_ir::pic_unit_flags(m),
+                )
+            }
+        }
+        None => (None, 0),
+    };
     let mut pic_cap_thunk_ids: Vec<FuncId> = Vec::new();
     if let Some(ref pi) = pic_info {
         for (ci, &imp_idx) in pi.layout.call_syms.iter().enumerate() {
@@ -7495,15 +7815,12 @@ fn compile_kernel_unit_inner(
     } else {
         Vec::new()
     };
-    let min_reserved = if unit_id == 0 && pic_unit.is_none() {
-        let override_bytes = min_reserved_log2
-            .filter(|_| m.memory.is_some())
-            .map(|l| 1u64 << l.min(40))
-            .unwrap_or(0);
-        baked_reserved.max(override_bytes)
-    } else {
-        0
-    };
+    let min_reserved = compute_min_reserved(
+        m.memory.as_ref(),
+        unit_id,
+        pic_unit.is_some(),
+        min_reserved_log2,
+    );
     let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
         mask: baked_reserved.saturating_sub(1),
         guard_offset: baked_reserved.max(mem::page_size() as u64),
@@ -7640,18 +7957,13 @@ fn compile_kernel_unit_inner(
                 temen_encode::digest256(&temen_encode::encode_module(m))
             }
         });
-        let mode_tag = match bound_mode {
-            BoundMode::DynamicVmCtx => 0,
-            BoundMode::BakedImmediate => 1,
-        } | if freezable { 2 } else { 0 }
-            | if pic_unit.is_some() { 4 } else { 0 }
-            | if lazy_active { 8 } else { 0 };
-        let key = crate::code_dir::kernel_key(
+        let key = compute_kernel_cache_key(
             &digest,
-            mode_tag,
+            bound_mode,
+            freezable,
+            pic_unit.is_some(),
+            lazy_active,
             demand_paged,
-            mem::page_size() as u64,
-            mem::trailing_guard() as u64,
             min_reserved,
         );
         Some((dir, key))
@@ -7670,80 +7982,85 @@ fn compile_kernel_unit_inner(
     let mut lazy_replayed: Vec<bool> = Vec::new();
     let mut lazy_replayed_count: usize = 0;
     let mut lazy_dirty = false;
-    let replayed = if let Some((dir, key)) = kept_slot {
-        if let Some(emitted) = dir
-            .load(&key)
-            .filter(|code| code.fits_with(&func_ids, &sig_tramp_ids, &resolve_krt))
-        {
-            if lazy_active {
-                let batch = emitted
-                    .replay_lazy_populated(
-                        &mut jit,
-                        &func_ids,
-                        &sig_tramp_ids,
-                        &resolve_krt,
-                        &guest,
-                        &callee,
-                        &sret_for,
-                    )
-                    .map_err(map_jit_err)?;
-                if let Some(batch) = batch {
-                    code_bytes = code_bytes
-                        .saturating_add(batch.tramp_bytes)
-                        .saturating_add(batch.func_bytes);
-                    for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
-                        defined_spans.push((tid, len));
-                    }
-                    lazy_replayed = vec![false; m.funcs.len()];
-                    lazy_replayed_count = batch.replayed_funcs.len();
-                    for (fi, len) in batch.replayed_funcs {
-                        lazy_replayed[fi] = true;
-                        defined_spans.push((func_ids[fi], len));
-                    }
-                    lazy_cached = Some(emitted);
-                    true
-                } else {
-                    false
+    let loaded_emitted =
+        preloaded_emitted.or_else(|| kept_slot.and_then(|(dir, key)| dir.load(&key)));
+    let replayed = if let Some(emitted) =
+        loaded_emitted.filter(|code| code.fits_with(&func_ids, &sig_tramp_ids, &resolve_krt))
+    {
+        if lazy_active {
+            let batch = emitted
+                .replay_lazy_populated(
+                    &mut jit,
+                    &func_ids,
+                    &sig_tramp_ids,
+                    &resolve_krt,
+                    &guest,
+                    &callee,
+                    &sret_for,
+                )
+                .map_err(map_jit_err)?;
+            if let Some(batch) = batch {
+                code_bytes = code_bytes
+                    .saturating_add(batch.tramp_bytes)
+                    .saturating_add(batch.func_bytes);
+                for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
+                    defined_spans.push((tid, len));
                 }
+                lazy_replayed = vec![false; m.funcs.len()];
+                lazy_replayed_count = batch.replayed_funcs.len();
+                for (fi, len) in batch.replayed_funcs {
+                    lazy_replayed[fi] = true;
+                    defined_spans.push((func_ids[fi], len));
+                }
+                lazy_cached = Some(emitted);
+                true
             } else {
-                let replayed_bytes = emitted
-                    .replay_with(
-                        &mut jit,
-                        &func_ids,
-                        &sig_tramp_ids,
-                        &resolve_krt,
-                        &guest,
-                        &callee,
-                        &sret_for,
-                    )
-                    .map_err(map_jit_err)?;
-                if let Some(bytes) = replayed_bytes {
-                    code_bytes = code_bytes.saturating_add(bytes);
-                    for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
-                        defined_spans.push((fid, len));
-                    }
-                    for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
-                        defined_spans.push((tid, len));
-                    }
-                    true
-                } else {
-                    false
-                }
+                false
             }
         } else {
-            false
+            let replayed_bytes = emitted
+                .replay_with(
+                    &mut jit,
+                    &func_ids,
+                    &sig_tramp_ids,
+                    &resolve_krt,
+                    &guest,
+                    &callee,
+                    &sret_for,
+                )
+                .map_err(map_jit_err)?;
+            if let Some(bytes) = replayed_bytes {
+                code_bytes = code_bytes.saturating_add(bytes);
+                for (&fid, len) in func_ids.iter().zip(emitted.func_lens()) {
+                    defined_spans.push((fid, len));
+                }
+                for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
+                    defined_spans.push((tid, len));
+                }
+                true
+            } else {
+                false
+            }
         }
     } else {
         false
     };
 
+    if require_replay && !replayed {
+        return Ok(CompileUnitResult::ReplayRejected);
+    }
+
     if !replayed {
         let mut keep_code = kept_slot.map(|_| {
-            if lazy_active {
+            let mut code = if lazy_active {
                 crate::code_dir::EmittedCode::with_empty_funcs(m.funcs.len())
             } else {
                 crate::code_dir::EmittedCode::default()
+            };
+            if let Some(ref pi) = pic_info {
+                code.pic_facts = Some((pi.layout.clone(), pic_unit_flags_val));
             }
+            code
         });
 
         if !lazy_active {
@@ -8209,7 +8526,7 @@ fn compile_kernel_unit_inner(
                 .first()
                 .map(|f| f.results.clone().into_boxed_slice())
                 .unwrap_or_default(),
-            unit_flags: temen_ir::pic_unit_flags(m),
+            unit_flags: pic_unit_flags_val,
             unit_digest: [0u8; 32],
             raw_unit_ir: std::sync::Arc::from([]),
         })),
@@ -8230,14 +8547,35 @@ fn compile_kernel_unit_inner(
 
     let (source_module, lazy_source) = match wire_source {
         Some(WireLazySource {
-            wire, body_spans, ..
+            wire,
+            body_spans,
+            object,
+            ..
         }) => {
-            let stub_module = Arc::new(m.clone());
+            // `compile_one_guest_func` only reads function signatures, `memory`, `imports`,
+            // `types`, and export tables; omit `data` / `tls` so large static tables are not
+            // duplicated in memory (`#3470`).
+            let stub_module = Arc::new(IrModule {
+                data_ptrs: Vec::new(),
+                data_funcrefs: Vec::new(),
+                data_funcref_slots: Vec::new(),
+                tls: Vec::new(),
+                funcs: m.funcs.clone(),
+                memory: m.memory,
+                data: Vec::new(),
+                imports: m.imports.clone(),
+                exports: m.exports.clone(),
+                data_exports: m.data_exports.clone(),
+                impl_exports: m.impl_exports.clone(),
+                types: m.types.clone(),
+                debug_info: None,
+            });
             (
                 None,
                 LazyFuncSource::Wire {
                     wire,
                     body_spans,
+                    object,
                     stub_module,
                 },
             )
@@ -8281,8 +8619,8 @@ fn compile_kernel_unit_inner(
         ModuleJit::Eager(Box::new(jit))
     };
 
-    Ok((
-        CompiledKernelModule {
+    Ok(CompileUnitResult::Compiled(
+        Box::new(CompiledKernelModule {
             _jit: module_jit,
             own_records,
             default_slots,
@@ -8312,7 +8650,7 @@ fn compile_kernel_unit_inner(
             code_bytes,
             emitted_code_range,
             pic_meta,
-        },
+        }),
         replayed,
     ))
 }

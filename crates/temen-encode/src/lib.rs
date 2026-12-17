@@ -474,32 +474,92 @@ pub enum DecodeError {
 /// module image) so a mismatch is caught, not to resist a forger. The single source of truth shared
 /// by the snapshot codec's module-identity gate (DURABILITY.md §12.1 / R5) and the durable runtime's
 /// §14 nested-child module resolution, so both compute the same digest for the same module bytes.
-pub fn digest256(bytes: &[u8]) -> [u8; 32] {
+/// Streaming 256-bit content hasher backing [`digest256`] and [`link_unit_wire_digest`] with zero
+/// intermediate buffer copies (`#3470`).
+pub struct Digest256Hasher {
+    lanes: [u64; 4],
+    len: u64,
+}
+
+impl Digest256Hasher {
     const PRIMES: [u64; 4] = [
         0x0000_0100_0000_01b3, // FNV-1a 64-bit prime
         0xff51_afd7_ed55_8ccd, // murmur3 fmix constant (odd)
         0xc4ce_b9fe_1a85_ec53, // murmur3 fmix constant (odd)
         0x9e37_79b9_7f4a_7c15, // golden-ratio odd constant
     ];
-    let mut lanes: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x1234_5678_9abc_def0,
-        0x0f1e_2d3c_4b5a_6978,
-        0xa5a5_5a5a_3c3c_c3c3,
-    ];
-    for &byte in bytes {
-        for (lane, prime) in lanes.iter_mut().zip(PRIMES) {
-            *lane = (*lane ^ byte as u64).wrapping_mul(prime);
+
+    pub const fn new() -> Self {
+        Self {
+            lanes: [
+                0xcbf2_9ce4_8422_2325,
+                0x1234_5678_9abc_def0,
+                0x0f1e_2d3c_4b5a_6978,
+                0xa5a5_5a5a_3c3c_c3c3,
+            ],
+            len: 0,
         }
     }
-    for (lane, prime) in lanes.iter_mut().zip(PRIMES) {
-        *lane = (*lane ^ bytes.len() as u64).wrapping_mul(prime);
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            for (lane, prime) in self.lanes.iter_mut().zip(Self::PRIMES) {
+                *lane = (*lane ^ byte as u64).wrapping_mul(prime);
+            }
+        }
+        self.len = self.len.wrapping_add(bytes.len() as u64);
     }
-    let mut out = [0u8; 32];
-    for (i, lane) in lanes.iter().enumerate() {
-        out[i * 8..i * 8 + 8].copy_from_slice(&lane.to_le_bytes());
+
+    pub fn finish(mut self) -> [u8; 32] {
+        for (lane, prime) in self.lanes.iter_mut().zip(Self::PRIMES) {
+            *lane = (*lane ^ self.len).wrapping_mul(prime);
+        }
+        let mut out = [0u8; 32];
+        for (i, lane) in self.lanes.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&lane.to_le_bytes());
+        }
+        out
     }
-    out
+}
+
+impl Default for Digest256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn digest256(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Digest256Hasher::new();
+    h.update(bytes);
+    h.finish()
+}
+
+/// Canonical 32-byte content digest of a wire-encoded [`temen_ir::LinkUnit`] (raw unit bytes +
+/// function/data export surfaces, `#3470`), matching `temen_runtime::link_unit_digest` bit-for-bit
+/// with zero intermediate allocation or IR re-encoding.
+pub fn link_unit_wire_digest<'a>(
+    wire: &[u8],
+    exports: impl ExactSizeIterator<Item = (&'a str, u32)>,
+    data_exports: &[DataExport],
+) -> [u8; 32] {
+    let mut h = Digest256Hasher::new();
+    h.update(b"temen-pic-unit-v1");
+    h.update(&(wire.len() as u64).to_le_bytes());
+    h.update(wire);
+    h.update(&(exports.len() as u32).to_le_bytes());
+    for (name, idx) in exports {
+        h.update(&(name.len() as u32).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(&idx.to_le_bytes());
+    }
+    h.update(&(data_exports.len() as u32).to_le_bytes());
+    for de in data_exports {
+        h.update(&(de.name.len() as u32).to_le_bytes());
+        h.update(de.name.as_bytes());
+        h.update(&de.offset.to_le_bytes());
+        h.update(&[u8::from(de.tls)]);
+    }
+    h.finish()
 }
 
 pub fn encode_module(m: &Module) -> Vec<u8> {
@@ -2105,6 +2165,89 @@ impl<'a> ScannedModule<'a> {
         decode_func_body(body, self.object)
     }
 
+    /// Stream all function bodies once via [`FuncStream`] (zero `Vec<Block>` / `Vec<Inst>` AST
+    /// allocation, `#3470`) to collect the canonical [`temen_ir::PicLayout`] and
+    /// [`temen_ir::pic_unit_flags`] bitmask matching `PicLayout::from_module` + `pic_unit_flags`.
+    pub fn scan_pic_facts(&self) -> Result<(temen_ir::PicLayout, u8), DecodeError> {
+        let mut data_syms: Vec<(String, bool)> = Vec::new();
+        let mut data_seen: alloc::collections::BTreeSet<(String, bool)> =
+            alloc::collections::BTreeSet::new();
+        let mut ref_syms: Vec<String> = Vec::new();
+        let mut ref_seen: alloc::collections::BTreeSet<String> =
+            alloc::collections::BTreeSet::new();
+        let mut call_syms: Vec<u32> = Vec::new();
+        let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        let mut uses_data_top = false;
+        let mut flags = 0u8;
+
+        let mut stream = FuncStream::new();
+        let mut params = Vec::new();
+        let mut captures = Vec::new();
+        for (fi, &body) in self.bodies.iter().enumerate() {
+            stream.open(body, self.body_blocks_off[fi], self.object)?;
+            while let Some((_bi, _parent, ninsts)) =
+                stream.next_block(&mut params, &mut captures)?
+            {
+                for _ in 0..ninsts {
+                    match stream.next_inst()? {
+                        Inst::DataSym(d) => {
+                            let name =
+                                String::from(core::str::from_utf8(&d.name).unwrap_or_default());
+                            let key = (name.clone(), d.tls);
+                            if data_seen.insert(key) {
+                                data_syms.push((name, d.tls));
+                            }
+                        }
+                        Inst::RefSym { name } => {
+                            let name =
+                                String::from(core::str::from_utf8(&name).unwrap_or_default());
+                            if ref_seen.insert(name.clone()) {
+                                ref_syms.push(name);
+                            }
+                        }
+                        Inst::CallSym(c) => {
+                            if call_seen.insert(c.import) {
+                                call_syms.push(c.import);
+                            }
+                        }
+                        Inst::DataTop => uses_data_top = true,
+                        Inst::RefFunc { .. } => flags |= temen_ir::pic_flag::USES_REF_FUNC,
+                        Inst::ThreadSpawn { .. } => {
+                            flags |= temen_ir::pic_flag::USES_REF_FUNC
+                                | temen_ir::pic_flag::USES_THREADS;
+                        }
+                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
+                            flags |= temen_ir::pic_flag::USES_FIBERS;
+                        }
+                        Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                            flags |= temen_ir::pic_flag::USES_SETJMP;
+                        }
+                        Inst::DataSelf { tls: true, .. } => {
+                            flags |= temen_ir::pic_flag::USES_DATA_SELF
+                                | temen_ir::pic_flag::USES_TLS_SELF;
+                        }
+                        Inst::DataSelf { tls: false, .. } => {
+                            flags |= temen_ir::pic_flag::USES_DATA_SELF;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = stream.read_term()?;
+            }
+            stream.finish()?;
+        }
+        Ok((
+            temen_ir::PicLayout {
+                data_syms,
+                ref_syms,
+                call_syms,
+                num_imports: self.imports.len() as u32,
+                uses_data_top,
+            },
+            flags,
+        ))
+    }
+
     /// Materialize the full [`Module`] AST by decoding all function bodies in parallel.
     pub fn decode_all(self) -> Result<Module, DecodeError> {
         let bytes = self.body_bytes();
@@ -2263,6 +2406,16 @@ pub fn module_window_log2(bytes: &[u8]) -> Option<u8> {
         [1, size_log2, ..] => Some(*size_log2),
         _ => None,
     }
+}
+
+/// True if `bytes` begins with a current-version TEMEN object-dialect (`KIND_OBJECT`) wire header
+/// (`.temeno` or dynamically-linked Stage 4 PIC `.temen` unit, `#3470`), checked in O(1) without
+/// scanning or decoding the payload.
+pub fn is_object_wire(bytes: &[u8]) -> bool {
+    matches!(
+        wire::read_header(bytes),
+        Ok((hdr, _)) if hdr.kind == wire::KIND_OBJECT && hdr.version == VERSION && hdr.flags == 0
+    )
 }
 
 /// Decode a **link unit** (object dialect) — or a runnable module; the header flag picks the
@@ -4538,6 +4691,104 @@ mod body_length_tests {
         assert_eq!(
             decode_funcs(&[&b], false, 1),
             Err(DecodeError::BadOpcode(0xEA))
+        );
+    }
+
+    /// #3470: `ScannedModule::scan_pic_facts` matches `PicLayout::from_module` + `pic_unit_flags`
+    /// identically without building an IR AST, and `link_unit_wire_digest` / `is_object_wire`
+    /// agree with the canonical encoding.
+    #[test]
+    fn scan_pic_facts_matches_ast_and_streaming_digest_matches() {
+        let mut m = module(vec![Func {
+            params: vec![],
+            results: vec![ValType::I64],
+            blocks: vec![Block {
+                parent: 0,
+                captures: vec![],
+                params: vec![],
+                insts: vec![
+                    Inst::DataSelf {
+                        offset: 16,
+                        tls: false,
+                    },
+                    Inst::DataSelf {
+                        offset: 8,
+                        tls: true,
+                    },
+                    Inst::DataSym(Box::new(temen_ir::DataSym {
+                        name: b"g_sym".to_vec().into_boxed_slice(),
+                        addend: 0,
+                        tls: false,
+                    })),
+                    Inst::DataSym(Box::new(temen_ir::DataSym {
+                        name: b"t_sym".to_vec().into_boxed_slice(),
+                        addend: 0,
+                        tls: true,
+                    })),
+                    Inst::RefSym {
+                        name: b"fn_sym".to_vec().into_boxed_slice(),
+                    },
+                    Inst::DataTop,
+                    Inst::RefFunc { func: 0 },
+                    Inst::CallSym(Box::new(temen_ir::CallSym {
+                        import: 0,
+                        sig: 0,
+                        handle: 0,
+                        args: Vec::new().into_boxed_slice(),
+                    })),
+                ],
+                term: Terminator::Return(vec![0]),
+            }],
+        }]);
+        m.types.push(temen_ir::TypeEntry::Func(temen_ir::FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        m.imports.push(Import {
+            name: String::from("ext_fn"),
+            shape: temen_ir::ImportShape::Func(0),
+            mode: temen_ir::ImportMode::Required,
+        });
+        m.exports.push(Export {
+            name: String::from("entry"),
+            func: 0,
+        });
+        m.data_exports.push(DataExport {
+            name: String::from("d0"),
+            offset: 16,
+            tls: false,
+        });
+
+        let wire = encode_unit(&m);
+        assert!(is_object_wire(&wire));
+        assert!(!is_object_wire(&encode_module(&module(vec![consts(1)]))));
+
+        let scanned = scan_unit(&wire).expect("scan_unit");
+        let (layout, flags) = scanned.scan_pic_facts().expect("scan_pic_facts");
+        assert_eq!(layout, temen_ir::PicLayout::from_module(&m));
+        assert_eq!(flags, temen_ir::pic_unit_flags(&m));
+
+        // Streaming `Digest256Hasher` / `link_unit_wire_digest` must match contiguous `digest256`.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"temen-pic-unit-v1");
+        raw.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&wire);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        raw.extend_from_slice(b"entry");
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(b"d0");
+        raw.extend_from_slice(&16u64.to_le_bytes());
+        raw.push(0u8);
+        assert_eq!(
+            link_unit_wire_digest(
+                &wire,
+                scanned.exports.iter().map(|e| (e.name.as_str(), e.func)),
+                &scanned.data_exports,
+            ),
+            digest256(&raw)
         );
     }
 }

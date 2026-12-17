@@ -259,6 +259,69 @@ pub fn verify_encoded_module(
     Ok(scanned)
 }
 
+/// Scan and eagerly verify a wire-encoded link unit (object dialect) or runnable module directly
+/// off `&[u8]` in parallel without materializing function ASTs (`#3470`).
+pub fn verify_encoded_unit(
+    bytes: &[u8],
+) -> Result<temen_encode::ScannedModule<'_>, EncodedVerifyError> {
+    let scanned = temen_encode::scan_unit(bytes)?;
+    verify_scanned_module(&scanned)?;
+    Ok(scanned)
+}
+
+/// Verify only the module/unit-level metadata sections of an already-scanned
+/// [`temen_encode::ScannedModule`] (everything outside function bodies, `#3470`).
+///
+/// Used on warm `CodeDir` hits where the exact cryptographic wire digest already passed full
+/// [`verify_scanned_module`] on this executable before the `CodeDir` entry was written.
+pub fn verify_scanned_meta(m: &temen_encode::ScannedModule<'_>) -> Result<(), EncodedVerifyError> {
+    verify_pre_body_meta(
+        m.memory.as_ref(),
+        &m.data,
+        &m.data_funcref_slots,
+        &m.data_ptrs,
+        &m.data_funcrefs,
+        &m.tls,
+        &m.data_exports,
+        &m.imports,
+        &m.types,
+        m.func_sigs.len(),
+        m.object,
+    )?;
+    verify_post_body_meta(
+        &m.exports,
+        &m.impl_exports,
+        &m.types,
+        m.func_sigs.as_slice(),
+    )?;
+    Ok(())
+}
+
+/// Stream-verify a single function body `fi` of an already-scanned [`temen_encode::ScannedModule`]
+/// with zero AST materialization (`#3470`).
+pub fn verify_scanned_func_at(
+    m: &temen_encode::ScannedModule<'_>,
+    fi: usize,
+) -> Result<(), EncodedVerifyError> {
+    if fi >= m.bodies.len() || fi >= m.func_sigs.len() {
+        return Err(temen_encode::DecodeError::UnexpectedEof.into());
+    }
+    let mut scratch = StreamScratch::default();
+    verify_scanned_func(
+        fi as u32,
+        m.bodies[fi],
+        m.body_blocks_off[fi],
+        m.object,
+        &m.func_sigs[fi],
+        m.func_sigs.as_slice(),
+        &m.imports,
+        &m.types,
+        m.impl_exports.len(),
+        m.memory.is_some(),
+        &mut scratch,
+    )
+}
+
 /// Eagerly verify an already-scanned [`temen_encode::ScannedModule`] in parallel across v17 body
 /// slices with zero AST materialization (`#3416`).
 pub fn verify_scanned_module(
