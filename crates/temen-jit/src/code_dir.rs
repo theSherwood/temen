@@ -924,8 +924,9 @@ impl CodeDir {
     /// this CPU.
     pub(crate) fn load(&self, key: &[u8; 32]) -> Option<EmittedCode> {
         use std::io::Read;
-        let mut bytes = Vec::new();
-        open_owned(&self.file(key))?.read_to_end(&mut bytes).ok()?;
+        let (mut file, size) = open_owned(&self.file(key))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(size).ok()?.saturating_add(1));
+        file.read_to_end(&mut bytes).ok()?;
         let body = bytes.len().checked_sub(32)?;
         let (body, sum) = bytes.split_at(body);
         if temen_encode::digest256(body) != *sum {
@@ -965,9 +966,9 @@ impl CodeDir {
 }
 
 /// The regular file at `path`, not through a symlink, if it is this user's and writable by no one
-/// else.
+/// else, together with its byte length for pre-sized reads.
 #[cfg(unix)]
-fn open_owned(path: &Path) -> Option<std::fs::File> {
+fn open_owned(path: &Path) -> Option<(std::fs::File, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -975,7 +976,8 @@ fn open_owned(path: &Path) -> Option<std::fs::File> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file() && owner_only(&meta)).then_some(file)
+    let len = meta.len();
+    (meta.is_file() && owner_only(&meta)).then_some((file, len))
 }
 
 /// A new file at `path`, not through a symlink, that only this user can read or write.
@@ -1001,7 +1003,7 @@ fn owner_only(meta: &std::fs::Metadata) -> bool {
 /// Off unix no file is owned in that sense, so none is read and none kept ([`CodeDir::open`]
 /// refuses there).
 #[cfg(not(unix))]
-fn open_owned(_: &Path) -> Option<std::fs::File> {
+fn open_owned(_: &Path) -> Option<(std::fs::File, u64)> {
     None
 }
 
@@ -1524,6 +1526,173 @@ mod tests {
         let km4 = compile().expect("poisoned code with old witness must recompile");
         assert!(!km4.replayed_from_code_dir());
         run_sum(&km4);
+
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64", not(loom)))]
+    #[test]
+    fn lazy_pic_cap_thunks_compile_on_demand_3478() {
+        use crate::kernel_engine::{compile_kernel_library_from_wire, KernelCompileOpts};
+        use std::sync::atomic::Ordering;
+        use temen_ir::{
+            Block, CallSym, Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, Module,
+            Terminator, TypeEntry, ValType,
+        };
+
+        let mut u = Module::default();
+        u.funcs.push(Func {
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+            blocks: vec![Block {
+                parent: 0,
+                params: vec![ValType::I64],
+                captures: vec![],
+                insts: vec![
+                    Inst::ConstI32(0),
+                    Inst::CallSym(Box::new(CallSym {
+                        import: 0,
+                        sig: 0,
+                        handle: 1,
+                        args: vec![0].into_boxed_slice(),
+                    })),
+                    Inst::CallSym(Box::new(CallSym {
+                        import: 1,
+                        sig: 0,
+                        handle: 1,
+                        args: vec![2].into_boxed_slice(),
+                    })),
+                ],
+                term: Terminator::Return(vec![3]),
+            }],
+        });
+        u.types.push(TypeEntry::Func(FuncType {
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+        }));
+        u.imports.push(Import {
+            name: String::from("ext_a"),
+            shape: ImportShape::Func(0),
+            mode: ImportMode::Required,
+        });
+        u.imports.push(Import {
+            name: String::from("ext_b"),
+            shape: ImportShape::Func(0),
+            mode: ImportMode::Required,
+        });
+        u.exports.push(Export {
+            name: String::from("entry"),
+            func: 0,
+        });
+        let wire: Arc<[u8]> = Arc::from(temen_encode::encode_unit(&u));
+
+        let km = compile_kernel_library_from_wire(
+            wire,
+            KernelCompileOpts {
+                freezable: false,
+                lazy: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile lazy pic unit");
+        let pm = km.pic_meta.as_ref().expect("PIC unit has pic metadata");
+        assert_eq!(pm.call_sym_cap_thunks.len(), 2);
+        // Under `lazy: true`, `kpic_cap_{ci}` thunks must not be compiled eagerly.
+        assert!(pm.call_sym_cap_thunks[0].load(Ordering::Acquire).is_null());
+        assert!(pm.call_sym_cap_thunks[1].load(Ordering::Acquire).is_null());
+
+        // Compiling slot 1 compiles only slot 1 and is idempotent on repeat calls.
+        let p1a = km.ensure_cap_thunk_compiled(1).expect("compile thunk 1");
+        assert!(!p1a.is_null());
+        assert!(pm.call_sym_cap_thunks[0].load(Ordering::Acquire).is_null());
+        assert_eq!(
+            pm.call_sym_cap_thunks[1].load(Ordering::Acquire),
+            p1a as *mut u8
+        );
+        let p1b = km.ensure_cap_thunk_compiled(1).expect("cached thunk 1");
+        assert_eq!(p1a, p1b);
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64", not(loom)))]
+    #[test]
+    fn wire_compile_memory_size_log2_override_keys_and_replays_3478() {
+        use crate::kernel_engine::{
+            compile_kernel_module_from_wire, KernelCompileOpts, KernelMemory,
+        };
+
+        let path =
+            std::env::temp_dir().join(format!("temen-jit-mem-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = CodeDir::open(&path).expect("open");
+
+        let m = temen_text::parse_module(
+            "memory 16\n\
+             func (i64) -> (i64) {\n\
+             block 0 (v0: i64) {\n\
+               v1 = i64.const 100000\n\
+               i64.store v1 v0\n\
+               v2 = i64.load v1\n\
+               return v2\n\
+             }\n\
+             }\n",
+        )
+        .expect("parse");
+        let wire: Arc<[u8]> = Arc::from(temen_encode::encode_module(&m));
+
+        // 1. Default window (`1 << 16`): offset 100_000 is out of bounds.
+        let km16 = compile_kernel_module_from_wire(
+            Arc::clone(&wire),
+            KernelCompileOpts {
+                freezable: false,
+                code_dir: Some(&dir),
+                ..Default::default()
+            },
+        )
+        .expect("compile default 16");
+        assert_eq!(km16.memory_size_log2, Some(16));
+        assert_eq!(km16.min_reserved, 1u64 << 16);
+
+        // 2. Overridden window (`1 << 20`): gets a distinct CodeDir entry, does NOT collide with
+        //    the 16-bit entry, and accesses offset 100_000 cleanly.
+        let km20_cold = compile_kernel_module_from_wire(
+            Arc::clone(&wire),
+            KernelCompileOpts {
+                freezable: false,
+                code_dir: Some(&dir),
+                memory_size_log2: Some(20),
+                ..Default::default()
+            },
+        )
+        .expect("compile override 20");
+        assert!(!km20_cold.replayed_from_code_dir());
+        assert_eq!(km20_cold.memory_size_log2, Some(20));
+        assert_eq!(km20_cold.min_reserved, 1u64 << 20);
+
+        // 3. Second compile with override 20 replays from CodeDir with the overridden metadata.
+        let km20_warm = compile_kernel_module_from_wire(
+            wire,
+            KernelCompileOpts {
+                freezable: false,
+                code_dir: Some(&dir),
+                memory_size_log2: Some(20),
+                ..Default::default()
+            },
+        )
+        .expect("replay override 20");
+        assert!(km20_warm.replayed_from_code_dir());
+        assert_eq!(km20_warm.memory_size_log2, Some(20));
+        assert_eq!(km20_warm.min_reserved, 1u64 << 20);
+
+        let mem = KernelMemory::try_new(20, &[]).expect("mem 20");
+        let poll = std::sync::atomic::AtomicU64::new(0);
+        let mut fuel = temen_kernel::FuelCell::unlimited();
+        let mut tls = 0i64;
+        let br: Arc<dyn crate::kernel_engine::KernelBridge> =
+            Arc::new(crate::LeafBridge::default());
+        let out = km20_warm
+            .run_entry(0, &[12345], &mem, &poll, &mut fuel, &mut tls, br)
+            .expect("run 20");
+        assert_eq!(out, vec![12345]);
 
         let _ = std::fs::remove_dir_all(&path);
     }

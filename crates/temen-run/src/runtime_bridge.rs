@@ -262,26 +262,33 @@ fn compile_for_backend(
 }
 
 /// Compile wire-encoded runnable module bytes for `backend` (`Bytecode` or `Jit`) without upfront
-/// AST decoding or IR re-encoding (`#3470`).
+/// AST decoding or IR re-encoding (`#3470`, `#3478`).
 fn compile_wire_for_backend(
     backend: Backend,
     wire: Arc<[u8]>,
+    memory_size_log2: Option<u8>,
     code_cache: Option<&Arc<CodeCache>>,
 ) -> Option<Engine> {
     match (backend, code_cache) {
         (Backend::Bytecode, Some(cache)) => cache.get_or_compile_wire_bytecode(&wire).ok(),
         (Backend::Bytecode, None) => temen_runtime::compile_bytecode_from_wire(&wire).ok(),
-        (Backend::Jit, Some(cache)) => cache.get_or_compile_wire_cranelift(wire).ok(),
+        (Backend::Jit, Some(cache)) => cache
+            .get_or_compile_wire_cranelift_with_window(wire, memory_size_log2)
+            .ok(),
         (Backend::Jit, None) => temen_runtime::compile_cranelift_from_wire_with_kernel_opts(
             wire,
-            temen_jit::kernel_engine::KernelCompileOpts::default(),
+            temen_jit::kernel_engine::KernelCompileOpts {
+                memory_size_log2,
+                ..Default::default()
+            },
         )
         .ok(),
     }
 }
 
-/// Compile `inst` for `backend`, preferring `inst.wire` when available and no window/hook override
-/// altered the module (`#3470`).
+/// Compile `inst` for `backend`, preferring `inst.wire` when available and no hooks altered the
+/// module (`#3470`, `#3478`). On `Backend::Jit`, `config.memory_size_log2` stays on the zero-AST
+/// wire path.
 fn compile_instance_for_backend(
     backend: Backend,
     inst: &Instance,
@@ -290,8 +297,13 @@ fn compile_instance_for_backend(
     code_cache: Option<&Arc<CodeCache>>,
 ) -> Option<Engine> {
     if let Some(ref wire) = inst.wire {
-        if config.memory_size_log2.is_none() && inst.hooks.is_none() {
-            return compile_wire_for_backend(backend, Arc::clone(wire), code_cache);
+        if inst.hooks.is_none() && (config.memory_size_log2.is_none() || backend == Backend::Jit) {
+            return compile_wire_for_backend(
+                backend,
+                Arc::clone(wire),
+                config.memory_size_log2,
+                code_cache,
+            );
         }
     }
     compile_for_backend(backend, module, code_cache)
@@ -551,7 +563,7 @@ fn wire_host_cap(
             Some(rule)
         }
         RuntimeGrant::ModuleWire(wire) => {
-            let eng = compile_wire_for_backend(backend, Arc::clone(wire), code_cache)?;
+            let eng = compile_wire_for_backend(backend, Arc::clone(wire), None, code_cache)?;
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Module(eng),

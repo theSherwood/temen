@@ -2373,7 +2373,15 @@ impl Instance {
         config: &RunConfig,
         extra_caps: &[(&str, HostCap)],
     ) -> Result<Run, String> {
-        let owned = self.window_override(config);
+        let owned = if backend == Backend::Jit && self.wire.is_some() && self.hooks.is_none() {
+            config.memory_size_log2.map(|size_log2| {
+                let mut m = Module::clone(&self.module);
+                m.memory = Some(temen_ir::Memory { size_log2 });
+                m
+            })
+        } else {
+            self.window_override(config)
+        };
         let m = owned.as_ref().unwrap_or(&self.module);
         let args_blob = config.args_blob()?;
         runtime_bridge::try_run_instance_native(
@@ -3006,6 +3014,47 @@ block 0 () {
                     "a call into a dead domain is refused"
                 );
             }
+        }
+
+        /// #3478 — `instantiate_wire` + `RunConfig::memory_size_log2` stays on the zero-AST wire
+        /// fast path on `Backend::Jit` and runs with the overridden window size.
+        #[test]
+        fn instantiate_wire_respects_memory_size_log2_on_jit_3478() {
+            let m = temen_text::parse_module(
+                "memory 16
+export 0 func \"_start\" 0
+func () -> () {
+block 0 () {
+  v0 = i64.const 100000
+  v1 = i64.const 99
+  i64.store v0 v1
+  v2 = i64.load v0
+  v3 = i64.const 99
+  v4 = i64.eq v2 v3
+  br_if v4 1 () 2 ()
+  }
+block 1 () {
+  return
+  }
+block 2 () {
+  unreachable
+  }
+}
+",
+            )
+            .expect("parse");
+            let wire: std::sync::Arc<[u8]> = std::sync::Arc::from(temen_encode::encode_module(&m));
+            let inst = crate::instantiate_wire(wire).expect("instantiate_wire");
+            let cfg = crate::RunConfig {
+                memory_size_log2: Some(20),
+                ..crate::RunConfig::default()
+            };
+            let run = inst.run(crate::Backend::Jit, &cfg).expect("run");
+            assert!(
+                matches!(run.outcome, crate::Outcome::Returned(ref v) if v.is_empty()),
+                "unexpected outcome: {:?}",
+                run.outcome
+            );
         }
     }
 }

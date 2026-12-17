@@ -470,24 +470,28 @@ pub enum DecodeError {
 
 /// Encode a module to bytes. (Producer-side; not part of the untrusted-input TCB.)
 /// A 256-bit content digest over `bytes` — a deterministic, dependency-free mix (four independent
-/// 64-bit FNV-1a-style lanes, length-finalized). **Not cryptographic**; it identifies content (a
-/// module image) so a mismatch is caught, not to resist a forger. The single source of truth shared
-/// by the snapshot codec's module-identity gate (DURABILITY.md §12.1 / R5) and the durable runtime's
-/// §14 nested-child module resolution, so both compute the same digest for the same module bytes.
+/// 64-bit lanes absorbing 32 bytes per step, length- and cross-lane-finalized). **Not
+/// cryptographic**; it identifies content (a module image or `CodeDir` file) so a mismatch is
+/// caught, not to resist a forger. The single source of truth shared by the snapshot codec's
+/// module-identity gate (DURABILITY.md §12.1 / R5) and the durable runtime's §14 nested-child
+/// module resolution, so both compute the same digest for the same module bytes.
 /// Streaming 256-bit content hasher backing [`digest256`] and [`link_unit_wire_digest`] with zero
-/// intermediate buffer copies (`#3470`).
+/// intermediate buffer copies (`#3470`, `#3478`).
 pub struct Digest256Hasher {
     lanes: [u64; 4],
+    tail: [u8; 32],
+    tail_len: usize,
     len: u64,
 }
 
 impl Digest256Hasher {
     const PRIMES: [u64; 4] = [
-        0x0000_0100_0000_01b3, // FNV-1a 64-bit prime
-        0xff51_afd7_ed55_8ccd, // murmur3 fmix constant (odd)
-        0xc4ce_b9fe_1a85_ec53, // murmur3 fmix constant (odd)
-        0x9e37_79b9_7f4a_7c15, // golden-ratio odd constant
+        0x9e37_79b1_85eb_ca87, // xxHash64 prime 1
+        0xc2b2_ae3d_27d4_eb4f, // xxHash64 prime 2
+        0x1656_67b1_9e37_79f9, // xxHash64 prime 3
+        0x85eb_ca77_c2b2_ae63, // xxHash64 prime 4
     ];
+    const MIX: u64 = 0xff51_afd7_ed55_8ccd;
 
     pub const fn new() -> Self {
         Self {
@@ -497,25 +501,95 @@ impl Digest256Hasher {
                 0x0f1e_2d3c_4b5a_6978,
                 0xa5a5_5a5a_3c3c_c3c3,
             ],
+            tail: [0u8; 32],
+            tail_len: 0,
             len: 0,
         }
     }
 
-    pub fn update(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            for (lane, prime) in self.lanes.iter_mut().zip(Self::PRIMES) {
-                *lane = (*lane ^ byte as u64).wrapping_mul(prime);
-            }
-        }
+    #[inline(always)]
+    fn absorb_block(lanes: &mut [u64; 4], block: &[u8; 32]) {
+        let w0 = u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        ]);
+        lanes[0] = (lanes[0] ^ w0)
+            .wrapping_mul(Self::PRIMES[0])
+            .rotate_left(31);
+        lanes[1] = (lanes[1] ^ w1)
+            .wrapping_mul(Self::PRIMES[1])
+            .rotate_left(29);
+        lanes[2] = (lanes[2] ^ w2)
+            .wrapping_mul(Self::PRIMES[2])
+            .rotate_left(33);
+        lanes[3] = (lanes[3] ^ w3)
+            .wrapping_mul(Self::PRIMES[3])
+            .rotate_left(27);
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
         self.len = self.len.wrapping_add(bytes.len() as u64);
+        if self.tail_len > 0 {
+            let need = 32 - self.tail_len;
+            if bytes.len() < need {
+                self.tail[self.tail_len..self.tail_len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len += bytes.len();
+                return;
+            }
+            self.tail[self.tail_len..32].copy_from_slice(&bytes[..need]);
+            Self::absorb_block(&mut self.lanes, &self.tail);
+            self.tail_len = 0;
+            bytes = &bytes[need..];
+        }
+        let mut lanes = self.lanes;
+        let (chunks, rem) = bytes.as_chunks::<32>();
+        for chunk in chunks {
+            Self::absorb_block(&mut lanes, chunk);
+        }
+        self.lanes = lanes;
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    #[inline(always)]
+    fn fmix64(mut h: u64) -> u64 {
+        h ^= h >> 33;
+        h = h.wrapping_mul(Self::MIX);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
     }
 
     pub fn finish(mut self) -> [u8; 32] {
-        for (lane, prime) in self.lanes.iter_mut().zip(Self::PRIMES) {
-            *lane = (*lane ^ self.len).wrapping_mul(prime);
+        if self.tail_len > 0 {
+            self.tail[self.tail_len..].fill(0);
+            Self::absorb_block(&mut self.lanes, &self.tail);
         }
+        let [mut l0, mut l1, mut l2, mut l3] = self.lanes;
+        // Fold length and mix across all 4 lanes so every input byte affects all 256 output bits.
+        l0 = Self::fmix64(l0 ^ self.len);
+        l1 = Self::fmix64(l1 ^ self.len.rotate_left(17));
+        l2 = Self::fmix64(l2 ^ self.len.rotate_left(33));
+        l3 = Self::fmix64(l3 ^ self.len.rotate_left(49));
+        let mix_all = l0 ^ l1.rotate_left(13) ^ l2.rotate_left(29) ^ l3.rotate_left(47);
+        let final_lanes = [
+            Self::fmix64(l0 ^ mix_all),
+            Self::fmix64(l1 ^ mix_all.rotate_left(16)),
+            Self::fmix64(l2 ^ mix_all.rotate_left(32)),
+            Self::fmix64(l3 ^ mix_all.rotate_left(48)),
+        ];
         let mut out = [0u8; 32];
-        for (i, lane) in self.lanes.iter().enumerate() {
+        for (i, lane) in final_lanes.iter().enumerate() {
             out[i * 8..i * 8 + 8].copy_from_slice(&lane.to_le_bytes());
         }
         out
@@ -5353,6 +5427,46 @@ mod body_length_tests {
                 bi_seen += 1;
             }
             stream.finish().expect("finish");
+        }
+    }
+
+    #[test]
+    fn digest256_streaming_matches_contiguous_all_splits_3478() {
+        let data: Vec<u8> = (0..260u32)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        let expected = digest256(&data);
+
+        // Single-byte and every chunk size 1..=65 must match contiguous hashing identically.
+        for chunk_len in 1..=65 {
+            let mut h = Digest256Hasher::new();
+            for chunk in data.chunks(chunk_len) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finish(), expected, "chunk_len={chunk_len}");
+        }
+
+        // Irregular multi-part split (empty, partial, exact 32, unaligned spanning 32B boundary).
+        let mut h = Digest256Hasher::new();
+        h.update(&[]);
+        h.update(&data[..3]);
+        h.update(&data[3..35]);
+        h.update(&data[35..100]);
+        h.update(&data[100..101]);
+        h.update(&data[101..]);
+        assert_eq!(h.finish(), expected);
+
+        // Every length 0..=96 produces a unique digest and flips on any 1-bit mutation.
+        let mut prev = digest256(&[]);
+        for len in 1..=96 {
+            let cur = digest256(&data[..len]);
+            assert_ne!(cur, prev, "length {len} collided with {}", len - 1);
+            prev = cur;
+        }
+        for pos in [0usize, 1, 15, 31, 32, 63, 64, 259] {
+            let mut mutated = data.clone();
+            mutated[pos] ^= 0x01;
+            assert_ne!(digest256(&mutated), expected, "bit flip at byte {pos}");
         }
     }
 }
