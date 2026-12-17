@@ -151,7 +151,7 @@ fn temen_link_links_the_edge_it_is_asked_for() {
             "stderr",
             "stream_read",
             "stream_write",
-            "vm_map",
+            "vm_map_any",
             "vm_page_size"
         ]
     );

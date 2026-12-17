@@ -269,6 +269,30 @@ pub fn compile_library_cranelift(unit: &LinkUnit) -> Result<CompiledLibrary, Bui
     compile_library_cranelift_cached(unit, None)
 }
 
+/// Options for compiling a Stage 4 PIC [`LinkUnit`] with Cranelift (`#3467`, Invariant 15).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[derive(Clone, Copy)]
+pub struct LibraryCompileOpts<'a> {
+    /// Compile and persist only called guest functions on demand (D76 lazy PIC + sparse `CodeDir`).
+    pub lazy: bool,
+    /// Emit §12 cooperative freeze stubs at safepoints (default `true`; set `false` for hosts that
+    /// never freeze vats to cut machine code & `CodeDir` size ~3×).
+    pub freezable: bool,
+    /// Optional on-disk [`temen_jit::CodeDir`] for cross-process validated machine-code replay.
+    pub code_dir: Option<&'a temen_jit::CodeDir>,
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+impl Default for LibraryCompileOpts<'_> {
+    fn default() -> Self {
+        Self {
+            lazy: false,
+            freezable: true,
+            code_dir: None,
+        }
+    }
+}
+
 /// Like [`compile_library_cranelift`], additionally consulting an on-disk [`temen_jit::CodeDir`]
 /// so a later process replays validated PIC machine code without running Cranelift (`#3450`).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -276,32 +300,51 @@ pub fn compile_library_cranelift_cached(
     unit: &LinkUnit,
     code_dir: Option<&temen_jit::CodeDir>,
 ) -> Result<CompiledLibrary, BuildError> {
-    compile_library_cranelift_with_lazy(unit, false, code_dir)
+    compile_library_cranelift_with_opts(
+        unit,
+        LibraryCompileOpts {
+            code_dir,
+            ..Default::default()
+        },
+    )
 }
 
-/// Like [`compile_library_cranelift_cached`], deferring compilation and `CodeDir` validation of
-/// every guest function until its first invocation (`#3458`).
+/// Like [`compile_library_cranelift_cached`], deferring compilation of uncalled guest functions
+/// until first invocation and batch-replaying populated `CodeDir` slots (`#3458`, `#3467`).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_library_cranelift_lazy_cached(
     unit: &LinkUnit,
     code_dir: Option<&temen_jit::CodeDir>,
 ) -> Result<CompiledLibrary, BuildError> {
-    compile_library_cranelift_with_lazy(unit, true, code_dir)
+    compile_library_cranelift_with_opts(
+        unit,
+        LibraryCompileOpts {
+            lazy: true,
+            code_dir,
+            ..Default::default()
+        },
+    )
 }
 
+/// Verify `unit` and compile it to a PIC `Engine::Cranelift` [`CompiledLibrary`] with explicit
+/// [`LibraryCompileOpts`] (`lazy`, `freezable`, `code_dir`; `#3467`, Invariant 15).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-fn compile_library_cranelift_with_lazy(
+pub fn compile_library_cranelift_with_opts(
     unit: &LinkUnit,
-    lazy: bool,
-    code_dir: Option<&temen_jit::CodeDir>,
+    opts: LibraryCompileOpts<'_>,
 ) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
     let digest = link_unit_digest(unit);
-    let mut compiled = if lazy {
-        temen_jit::kernel_engine::compile_kernel_library_lazy_cached(unit, code_dir, Some(digest))
-    } else {
-        temen_jit::kernel_engine::compile_kernel_library_cached(unit, code_dir, Some(digest))
-    }
+    let mut compiled = temen_jit::kernel_engine::compile_kernel_library_with_opts(
+        unit,
+        temen_jit::kernel_engine::KernelCompileOpts {
+            lazy: opts.lazy,
+            freezable: opts.freezable,
+            code_dir: opts.code_dir,
+            precomputed_digest: Some(digest),
+            ..Default::default()
+        },
+    )
     .map_err(BuildError::Cranelift)?;
     if let Some(ref mut pm) = compiled.pic_meta {
         pm.unit_digest = digest;

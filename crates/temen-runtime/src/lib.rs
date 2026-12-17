@@ -75,7 +75,7 @@ pub use pic_link::{
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub use pic_link::{
     compile_library_cranelift, compile_library_cranelift_cached,
-    compile_library_cranelift_lazy_cached,
+    compile_library_cranelift_lazy_cached, compile_library_cranelift_with_opts, LibraryCompileOpts,
 };
 pub use powerbox::{
     CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
@@ -1028,7 +1028,7 @@ fn bound_mode_tag(mode: temen_jit::kernel_engine::BoundMode) -> u8 {
 
 type CodeCacheKey = ([u8; 32], CodeFlavor);
 type CodeCacheSlot = Arc<std::sync::Mutex<Option<Engine>>>;
-type LibCacheKey = ([u8; 32], bool, bool);
+type LibCacheKey = ([u8; 32], bool, bool, bool);
 type LibCacheSlot = Arc<std::sync::Mutex<Option<CompiledLibrary>>>;
 
 /// Thread-safe, single-flight cache of compiled [`Engine`] and Stage 4 PIC [`CompiledLibrary`]
@@ -1038,14 +1038,29 @@ type LibCacheSlot = Arc<std::sync::Mutex<Option<CompiledLibrary>>>;
 /// (`BoundMode::DynamicVmCtx` on Cranelift, pure `Arc<Code>` on Bytecode), so sharing one
 /// `CodeCache` across runs, `execve`, `ModuleLoader`, PIC library links, and §14 child spawns
 /// compiles each distinct module or library strictly once.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CodeCache {
     slots: Arc<std::sync::Mutex<std::collections::HashMap<CodeCacheKey, CodeCacheSlot>>>,
     lib_slots: Arc<std::sync::Mutex<std::collections::HashMap<LibCacheKey, LibCacheSlot>>>,
     disk_replays: Arc<std::sync::atomic::AtomicU64>,
     lazy: bool,
+    freezable: bool,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     disk_dir: Option<temen_jit::CodeDir>,
+}
+
+impl Default for CodeCache {
+    fn default() -> Self {
+        Self {
+            slots: Arc::default(),
+            lib_slots: Arc::default(),
+            disk_replays: Arc::default(),
+            lazy: false,
+            freezable: true,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            disk_dir: None,
+        }
+    }
 }
 
 impl CodeCache {
@@ -1063,14 +1078,24 @@ impl CodeCache {
             lib_slots: Arc::default(),
             disk_replays: Arc::default(),
             lazy: false,
+            freezable: true,
             disk_dir: Some(dir),
         }
     }
 
-    /// Enable or disable lazy per-function compilation and `CodeDir` validation (`#3458`) for
-    /// Cranelift modules and Stage 4 PIC libraries compiled through this cache handle.
+    /// Enable or disable lazy per-function compilation and batch-parallel `CodeDir` replay
+    /// (`#3458`, `#3467`) for Cranelift modules and Stage 4 PIC libraries compiled through this
+    /// cache handle.
     pub fn with_lazy(mut self, lazy: bool) -> Self {
         self.lazy = lazy;
+        self
+    }
+
+    /// Enable or disable §12 cooperative freeze stubs (`#3467`) for Cranelift modules and Stage 4
+    /// PIC libraries compiled through this cache handle (default `true`; set `false` for hosts
+    /// that never freeze vats to cut machine code & `CodeDir` size ~3×).
+    pub fn with_freezable(mut self, freezable: bool) -> Self {
+        self.freezable = freezable;
         self
     }
 
@@ -1137,9 +1162,15 @@ impl CodeCache {
         unit: &temen_ir::LinkUnit,
         is_cranelift: bool,
         lazy: bool,
+        freezable: bool,
         compile: impl FnOnce() -> Result<CompiledLibrary, BuildError>,
     ) -> Result<CompiledLibrary, BuildError> {
-        let key = (crate::pic_link::link_unit_digest(unit), is_cranelift, lazy);
+        let key = (
+            crate::pic_link::link_unit_digest(unit),
+            is_cranelift,
+            lazy,
+            freezable,
+        );
         let slot = {
             let mut map = self.lib_slots.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -1168,7 +1199,7 @@ impl CodeCache {
         &self,
         unit: &temen_ir::LinkUnit,
     ) -> Result<CompiledLibrary, BuildError> {
-        self.get_or_compile_lib(unit, false, false, || compile_library_bytecode(unit))
+        self.get_or_compile_lib(unit, false, false, true, || compile_library_bytecode(unit))
     }
 
     /// Look up or compile a Stage 4 PIC [`temen_ir::LinkUnit`] to `Engine::Cranelift`.
@@ -1177,12 +1208,15 @@ impl CodeCache {
         &self,
         unit: &temen_ir::LinkUnit,
     ) -> Result<CompiledLibrary, BuildError> {
-        self.get_or_compile_lib(unit, true, self.lazy, || {
-            if self.lazy {
-                compile_library_cranelift_lazy_cached(unit, self.disk_dir.as_ref())
-            } else {
-                compile_library_cranelift_cached(unit, self.disk_dir.as_ref())
-            }
+        self.get_or_compile_lib(unit, true, self.lazy, self.freezable, || {
+            compile_library_cranelift_with_opts(
+                unit,
+                LibraryCompileOpts {
+                    lazy: self.lazy,
+                    freezable: self.freezable,
+                    code_dir: self.disk_dir.as_ref(),
+                },
+            )
         })
     }
 
@@ -1264,7 +1298,7 @@ impl CodeCache {
         module: &Module,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
-        self.get_or_compile_cranelift_with_freezable(module, mode, false, true)
+        self.get_or_compile_cranelift_with_freezable(module, mode, false, self.freezable)
     }
 
     /// Look up or compile `module` to `Engine::Cranelift` with explicit `BoundMode`,
@@ -1323,7 +1357,7 @@ impl CodeCache {
         module: &Module,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
-        self.get_or_compile_cranelift_with_freezable(module, mode, true, true)
+        self.get_or_compile_cranelift_with_freezable(module, mode, true, self.freezable)
     }
 
     /// Look up or compile `module` matching the backend flavor of `template`.

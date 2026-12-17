@@ -1603,11 +1603,19 @@ impl JitCodeCache {
         self.runtime.disk_replays()
     }
 
-    /// Enable or disable lazy per-function compilation and `CodeDir` validation (`#3458`) on this
-    /// cache handle.
+    /// Enable or disable lazy per-function compilation and batch-parallel `CodeDir` replay
+    /// (`#3458`, `#3467`) on this cache handle.
     pub fn with_lazy(self, lazy: bool) -> Self {
         Self {
             runtime: Arc::new((*self.runtime).clone().with_lazy(lazy)),
+        }
+    }
+
+    /// Enable or disable §12 cooperative freeze stubs (`#3467`) on Cranelift modules compiled
+    /// through this cache handle (default `true`; set `false` for non-durable hosts).
+    pub fn with_freezable(self, freezable: bool) -> Self {
+        Self {
+            runtime: Arc::new((*self.runtime).clone().with_freezable(freezable)),
         }
     }
 

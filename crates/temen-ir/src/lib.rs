@@ -5599,9 +5599,9 @@ impl PowerboxHandles {
                 (cap_id::STREAM, 1) => self.stdout,
                 (cap_id::STREAM, _) => self.stdin,
                 (cap_id::EXIT, _) => self.exit,
-                // One kind post-§4 (op-keyed like Stream): the vm_map family (ops 0–3) binds the
-                // whole-window grant; sub/region_create bind the sized one.
-                (cap_id::ADDRESS_SPACE, 0..=3) => self.memory,
+                // One kind post-§4 (op-keyed like Stream): the vm_map family (ops 0–3 and 5
+                // `vm_map_any`) binds the whole-window grant; region_create binds the sized one.
+                (cap_id::ADDRESS_SPACE, 0..=3 | 5) => self.memory,
                 (cap_id::ADDRESS_SPACE, _) => self.addrspace,
                 (cap_id::JIT, _) => self.jit?,
                 _ => return None,
