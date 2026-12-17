@@ -718,37 +718,16 @@ pub struct CompiledFunc {
     /// for terminators), used by the debugger and trap backtraces (`#3203`).
     pub pc_to_ir: Vec<(u32, u32)>,
     /// Flat per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`,
-    /// `WindowVia`), sliced per block by `block_val_spans` (`#3473`).
+    /// `WindowVia`), sliced per block by [`Code::block_val_spans`] (`#3473`).
     pub val_regs: Vec<u32>,
     /// Flat per-block SSA `ValIdx -> defining inst + 1` (`0` for block params and captures,
     /// `ii + 1` for results of instruction `ii`) so debugger reads return `None` before the
     /// defining instruction has executed.
     pub val_def_inst: Vec<u32>,
-    /// Per-block `(start, end)` spans into `val_regs` and `val_def_inst`.
-    pub block_val_spans: Vec<(u32, u32)>,
 }
 
-impl CompiledFunc {
-    /// Register assigned to SSA `(block, val_idx)`.
-    #[inline]
-    pub fn val_reg(&self, block: u32, val_idx: u32) -> Option<u32> {
-        let &(lo, hi) = self.block_val_spans.get(block as usize)?;
-        self.val_regs
-            .get(lo as usize..hi as usize)?
-            .get(val_idx as usize)
-            .copied()
-    }
-
-    /// Defining `inst + 1` (`0` for block params/captures) for SSA `(block, val_idx)`.
-    #[inline]
-    pub fn val_def(&self, block: u32, val_idx: u32) -> Option<u32> {
-        let &(lo, hi) = self.block_val_spans.get(block as usize)?;
-        self.val_def_inst
-            .get(lo as usize..hi as usize)?
-            .get(val_idx as usize)
-            .copied()
-    }
-}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<CompiledFunc>() == 256);
 
 /// Initial static data segment copied into a fresh domain window.
 #[derive(Clone, Debug)]
@@ -808,9 +787,44 @@ pub struct Code {
     /// out-of-line from [`CompiledFunc`] so hot dispatch stride and layout are unchanged.
     /// Used only by host-captured `FrameSnap` capture & untrusted thaw validation (`#3318`, `#3034`).
     pub func_reg_types: Vec<Vec<temen_ir::ValType>>,
+    /// Cold per-function block span `(start, end)` into [`Self::block_val_spans`], stored
+    /// out-of-line from [`CompiledFunc`] so hot dispatch stride stays 256 bytes (`#3473`).
+    pub func_block_spans: Vec<(u32, u32)>,
+    /// Flat per-block `(start, end)` spans into each function's `val_regs` / `val_def_inst`.
+    pub block_val_spans: Vec<(u32, u32)>,
 }
 
 impl Code {
+    /// Register assigned to SSA `(block, val_idx)` in `func`.
+    #[inline]
+    pub fn val_reg(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
+        let cf = self.funcs.get(func as usize)?;
+        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
+        let &(lo, hi) = self
+            .block_val_spans
+            .get(flo as usize..fhi as usize)?
+            .get(block as usize)?;
+        cf.val_regs
+            .get(lo as usize..hi as usize)?
+            .get(val_idx as usize)
+            .copied()
+    }
+
+    /// Defining `inst + 1` (`0` for block params/captures) for SSA `(block, val_idx)` in `func`.
+    #[inline]
+    pub fn val_def(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
+        let cf = self.funcs.get(func as usize)?;
+        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
+        let &(lo, hi) = self
+            .block_val_spans
+            .get(flo as usize..fhi as usize)?
+            .get(block as usize)?;
+        cf.val_def_inst
+            .get(lo as usize..hi as usize)?
+            .get(val_idx as usize)
+            .copied()
+    }
+
     /// Look up an exported function index by name.
     pub fn export_func(&self, name: &str) -> Option<u32> {
         self.exports
@@ -925,8 +939,12 @@ fn compile_module_inner(
         .collect();
     let mut funcs = Vec::with_capacity(m.funcs.len());
     let mut func_reg_types = Vec::with_capacity(m.funcs.len());
+    let mut func_block_spans = Vec::with_capacity(m.funcs.len());
+    let total_blocks: usize = m.funcs.iter().map(|f| f.blocks.len()).sum();
+    let mut block_val_spans = Vec::with_capacity(total_blocks);
     let mut scratch = CompileFuncScratch::default();
     for (idx, f) in m.funcs.iter().enumerate() {
+        let flo = block_val_spans.len() as u32;
         let (cf, rtypes) = compile_func(
             m,
             idx as u32,
@@ -936,9 +954,12 @@ fn compile_module_inner(
             ref_func_slots,
             pic_index.as_ref(),
             &mut scratch,
+            &mut block_val_spans,
         )?;
+        let fhi = block_val_spans.len() as u32;
         funcs.push(cf);
         func_reg_types.push(rtypes);
+        func_block_spans.push((flo, fhi));
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
     let initial_data = m
@@ -1003,6 +1024,8 @@ fn compile_module_inner(
             .then(|| owned_arc.unwrap_or_else(|| std::sync::Arc::new(m.clone()))),
         pic_meta,
         func_reg_types,
+        func_block_spans,
+        block_val_spans,
     })
 }
 
@@ -1016,6 +1039,7 @@ fn compile_func(
     ref_func_slots: Option<&[u32]>,
     pic_index: Option<&BcPicIndex>,
     scratch: &mut CompileFuncScratch,
+    out_block_val_spans: &mut Vec<(u32, u32)>,
 ) -> Result<(CompiledFunc, Vec<temen_ir::ValType>), CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
@@ -2115,6 +2139,7 @@ fn compile_func(
         edge.target_pc = block_pcs[*target_blk as usize];
     }
 
+    out_block_val_spans.extend_from_slice(&block_val_spans);
     Ok((
         CompiledFunc {
             num_params: f.params.len() as u16,
@@ -2131,7 +2156,6 @@ fn compile_func(
             pc_to_ir,
             val_regs,
             val_def_inst,
-            block_val_spans,
         },
         reg_types,
     ))
