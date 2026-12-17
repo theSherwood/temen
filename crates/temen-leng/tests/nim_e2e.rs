@@ -1060,13 +1060,13 @@ fn real_formatted_output_runs_end_to_end() {
 // -------------------------------------------------------------------------------------------------
 
 /// A nim program's whole capability manifest on the capability edge, sorted: its exit, its three
-/// streams, and the core's memory ops its heap grows the window with (`vm_map`, `vm_page_size`).
+/// streams, and the core's memory ops its heap grows the window with (`vm_map_any`, `vm_page_size`).
 const CAPS_MANIFEST: [&str; 6] = [
     "exit",
     "stderr",
     "stream_read",
     "stream_write",
-    "vm_map",
+    "vm_map_any",
     "vm_page_size",
 ];
 

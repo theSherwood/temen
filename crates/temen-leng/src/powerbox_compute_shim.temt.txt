@@ -858,8 +858,10 @@ block 1 (v1: i64) {
   v11 = i64.const 0
   v12 = i64.ne v10 v11
   v13 = i64.gt_u v8 v10
-  v14 = i32.and v12 v13
-  br_if v14 4(v9, v10, v19, v8) 3(v6, v19, v8)
+  v20 = i64.lt_u v8 v19
+  v21 = i32.or v13 v20
+  v14 = i32.and v12 v21
+  br_if v14 4(v9, v10, v1) 3(v6, v19, v8)
   }
 block 2 () {
   v15 = i64.const -1
@@ -869,16 +871,23 @@ block 3 (v6: i64, v7: i64, v8: i64) {
   i64.store v6 v8
   return v7
   }
-block 4 (v0: i64, v1: i64, v2: i64, v3: i64) {
-  v4 = call.import 0 (v1, v3)
-  v5 = i64.const 0
-  v6 = i64.lt_s v4 v5
-  br_if v6 2() 5(v0, v4, v2, v3)
+block 4 (v0: i64, v1: i64, v2: i64) {
+  v3 = call.import 0 (v1, v2)
+  v4 = i64.const 0
+  v5 = i64.lt_s v3 v4
+  br_if v5 2() 5(v0, v1, v3, v2)
   }
 block 5 (v0: i64, v1: i64, v2: i64, v3: i64) {
-  i64.store v0 v1
-  v4 = i64.const 16416
-  i64.store v4 v3
+  v4 = i64.const 4095
+  v5 = i64.add v3 v4
+  v6 = i64.const -4096
+  v7 = i64.and v5 v6
+  v8 = i64.add v2 v7
+  v9 = i64.gt_u v8 v1
+  v10 = select v9 v8 v1
+  i64.store v0 v10
+  v11 = i64.const 16416
+  i64.store v11 v10
   return v2
   }
 block 6 (v0: i64, v1: i64, v2: i64, v3: i64) {

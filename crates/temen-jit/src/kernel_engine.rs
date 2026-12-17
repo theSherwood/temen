@@ -3145,7 +3145,6 @@ struct LazyCompileInner {
     disk_replays: usize,
     code_bytes: usize,
     cached: Option<crate::code_dir::EmittedCode>,
-    replay_plan: Option<crate::code_dir::LazyReplayPlan>,
     dirty: bool,
 }
 
@@ -3170,7 +3169,6 @@ struct LazyCompileState {
     window: Option<crate::validate::WindowLayout>,
     pic: Option<PicLowerInfo>,
     pic_call_sigs: Vec<u32>,
-    func_srets: Vec<Option<u32>>,
     kept_slot: Option<(crate::CodeDir, [u8; 32])>,
 }
 
@@ -3371,36 +3369,6 @@ impl CompiledKernelModule {
                 }),
             };
             let callee = |id: u32| state.contracts.get(id as usize).copied().flatten();
-            let sret = state.func_srets.get(idx).copied().flatten();
-
-            // Fast path (`#3458`): validate and define just this single function from the on-disk
-            // `CodeDir` entry. If slot `idx` is empty or fails validation (poisoned), fall through
-            // to compiling `idx` fresh with Cranelift (self-healing).
-            let replayed_bytes = {
-                let LazyCompileInner {
-                    jit,
-                    cached,
-                    replay_plan,
-                    ..
-                } = &mut *inner;
-                match (cached.as_ref(), replay_plan.as_ref()) {
-                    (Some(emitted), Some(plan)) if emitted.has_func(idx) => emitted
-                        .replay_func(idx, plan, jit, &state.func_ids, &guest, &callee, sret)
-                        .map_err(|_| Trap::IndirectCallType)?,
-                    _ => None,
-                }
-            };
-            if let Some(bytes) = replayed_bytes {
-                inner
-                    .jit
-                    .finalize_definitions()
-                    .map_err(|_| Trap::IndirectCallType)?;
-                let ptr = inner.jit.get_finalized_function(state.func_ids[idx]);
-                inner.disk_replays += 1;
-                inner.code_bytes = inner.code_bytes.saturating_add(bytes);
-                rec.store_code(ptr);
-                return Ok(ptr as usize);
-            }
 
             let mut ctx = cranelift_codegen::Context::new();
             let mut fb_ctx = FunctionBuilderContext::new();
@@ -6917,7 +6885,14 @@ pub fn compile_kernel_library_cached(
     code_dir: Option<&crate::CodeDir>,
     precomputed_digest: Option<[u8; 32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_library_with_lazy(unit, false, code_dir, precomputed_digest)
+    compile_kernel_library_with_opts(
+        unit,
+        KernelCompileOpts {
+            code_dir,
+            precomputed_digest,
+            ..Default::default()
+        },
+    )
 }
 
 /// Like [`compile_kernel_library_cached`], compiling and validating each guest function on demand
@@ -6927,14 +6902,22 @@ pub fn compile_kernel_library_lazy_cached(
     code_dir: Option<&crate::CodeDir>,
     precomputed_digest: Option<[u8; 32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_library_with_lazy(unit, true, code_dir, precomputed_digest)
+    compile_kernel_library_with_opts(
+        unit,
+        KernelCompileOpts {
+            lazy: true,
+            code_dir,
+            precomputed_digest,
+            ..Default::default()
+        },
+    )
 }
 
-fn compile_kernel_library_with_lazy(
+/// Compile a Stage 4 PIC [`temen_ir::LinkUnit`] with explicit [`KernelCompileOpts`] (`freezable`,
+/// `lazy`, `code_dir`, `precomputed_digest`; `#3467`, Invariant 15).
+pub fn compile_kernel_library_with_opts(
     unit: &temen_ir::LinkUnit,
-    lazy: bool,
-    code_dir: Option<&crate::CodeDir>,
-    precomputed_digest: Option<[u8; 32]>,
+    opts: KernelCompileOpts<'_>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
     let (compiled, replayed) = compile_kernel_unit_inner(
         &unit.module,
@@ -6942,12 +6925,12 @@ fn compile_kernel_library_with_lazy(
         0,
         None,
         false,
-        code_dir,
-        precomputed_digest,
+        opts.code_dir,
+        opts.precomputed_digest,
         Some(unit),
-        true,
+        opts.freezable,
         None,
-        lazy,
+        opts.lazy,
         None,
     )?;
     if !replayed {
@@ -7684,7 +7667,8 @@ fn compile_kernel_unit_inner(
         Vec::with_capacity(func_ids.len() + sig_tramp_ids.len());
     let mut code_bytes: usize = 0;
     let mut lazy_cached: Option<crate::code_dir::EmittedCode> = None;
-    let mut lazy_plan: Option<crate::code_dir::LazyReplayPlan> = None;
+    let mut lazy_replayed: Vec<bool> = Vec::new();
+    let mut lazy_replayed_count: usize = 0;
     let mut lazy_dirty = false;
     let replayed = if let Some((dir, key)) = kept_slot {
         if let Some(emitted) = dir
@@ -7692,16 +7676,31 @@ fn compile_kernel_unit_inner(
             .filter(|code| code.fits_with(&func_ids, &sig_tramp_ids, &resolve_krt))
         {
             if lazy_active {
-                let plan = emitted
-                    .prepare_lazy(&mut jit, &func_ids, &sig_tramp_ids, &resolve_krt, &callee)
+                let batch = emitted
+                    .replay_lazy_populated(
+                        &mut jit,
+                        &func_ids,
+                        &sig_tramp_ids,
+                        &resolve_krt,
+                        &guest,
+                        &callee,
+                        &sret_for,
+                    )
                     .map_err(map_jit_err)?;
-                if let Some(plan) = plan {
-                    code_bytes = code_bytes.saturating_add(plan.tramp_bytes);
+                if let Some(batch) = batch {
+                    code_bytes = code_bytes
+                        .saturating_add(batch.tramp_bytes)
+                        .saturating_add(batch.func_bytes);
                     for (&tid, len) in sig_tramp_ids.iter().zip(emitted.tramp_lens()) {
                         defined_spans.push((tid, len));
                     }
+                    lazy_replayed = vec![false; m.funcs.len()];
+                    lazy_replayed_count = batch.replayed_funcs.len();
+                    for (fi, len) in batch.replayed_funcs {
+                        lazy_replayed[fi] = true;
+                        defined_spans.push((func_ids[fi], len));
+                    }
                     lazy_cached = Some(emitted);
-                    lazy_plan = Some(plan);
                     true
                 } else {
                     false
@@ -8141,10 +8140,10 @@ fn compile_kernel_unit_inner(
     let fn_table_mask = (table_len - 1) as u64;
     let own_records: Box<[KernelFnRecord]> = (0..m.funcs.len())
         .map(|idx| {
-            let code_ptr = if lazy_active {
-                core::ptr::null()
-            } else {
+            let code_ptr = if !lazy_active || lazy_replayed.get(idx).copied().unwrap_or(false) {
                 jit.get_finalized_function(func_ids[idx])
+            } else {
+                core::ptr::null()
             };
             KernelFnRecord::new(type_ids[idx].0, code_ptr, core::ptr::null())
         })
@@ -8252,15 +8251,13 @@ fn compile_kernel_unit_inner(
         }
     };
     let module_jit = if lazy_active {
-        let func_srets: Vec<Option<u32>> = (0..m.funcs.len()).map(sret_for).collect();
         ModuleJit::Lazy(Box::new(LazyCompileState {
             inner: Mutex::new(LazyCompileInner {
                 jit,
                 compiled_count: 0,
-                disk_replays: 0,
+                disk_replays: lazy_replayed_count,
                 code_bytes: 0,
                 cached: lazy_cached,
-                replay_plan: lazy_plan,
                 dirty: lazy_dirty,
             }),
             source: lazy_source,
@@ -8278,7 +8275,6 @@ fn compile_kernel_unit_inner(
             window,
             pic: pic_info,
             pic_call_sigs,
-            func_srets,
             kept_slot: kept_slot.map(|(d, k)| (d.clone(), k)),
         }))
     } else {
@@ -16255,13 +16251,13 @@ block 0 () {
         km1.flush_code_dir();
         drop(km1);
 
-        // 2. Warm lazy run: replays ONLY trampolines at load time, then replays funcs 0..=2 on
-        //    demand with ZERO Cranelift compiles; then calls func 5 (1 new compile) and merges.
+        // 2. Warm lazy run: batch-replays all 3 populated funcs in parallel at load time with ONE
+        //    finalize and ZERO Cranelift compiles; then calls func 5 (1 new compile) and merges.
         let km2 = compile_lazy();
         assert!(km2.is_lazy());
         assert!(km2.replayed_from_code_dir());
         assert_eq!(km2.lazy_compiled_count(), 0);
-        assert_eq!(km2.lazy_disk_replays(), 0);
+        assert_eq!(km2.lazy_disk_replays(), 3);
         assert_eq!(run_fn(&km2, 0, 30), 42);
         assert_eq!(km2.lazy_compiled_count(), 0);
         assert_eq!(km2.lazy_disk_replays(), 3);

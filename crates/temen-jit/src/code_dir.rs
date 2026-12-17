@@ -77,12 +77,12 @@ fn intern_sym(table: &mut Vec<String>, name: &str) -> u32 {
     idx
 }
 
-/// Pre-resolved module-wide import/libcall handles for on-demand per-function [`CodeDir`] replay
-/// (`#3458`). Built once when a lazy module opens a matching `CodeDir` entry.
-pub(crate) struct LazyReplayPlan {
-    import_ids: Vec<FuncId>,
-    libcalls: Vec<LibCall>,
+/// Summary of a batch-parallel lazy [`CodeDir`] replay (`#3467`): all signature entry trampolines
+/// plus every valid populated guest function in the cached sparse `EmittedCode`.
+pub(crate) struct LazyReplayBatch {
     pub(crate) tramp_bytes: usize,
+    pub(crate) func_bytes: usize,
+    pub(crate) replayed_funcs: Vec<(usize, usize)>,
 }
 
 impl EmittedCode {
@@ -113,6 +113,7 @@ impl EmittedCode {
     }
 
     /// True if function slot `idx` holds cached machine code (non-empty bytes).
+    #[cfg(test)]
     pub(crate) fn has_func(&self, idx: usize) -> bool {
         self.funcs.get(idx).is_some_and(|f| !f.bytes.is_empty())
     }
@@ -365,85 +366,120 @@ impl EmittedCode {
         relocs
     }
 
-    /// Validate and define ONLY the signature entry trampolines for a lazy module (`#3458`),
-    /// deferring validation and definition of every guest function until its first call.
-    pub(crate) fn prepare_lazy(
+    /// Validate and define all signature entry trampolines and every valid populated guest
+    /// function in a sparse lazy `CodeDir` entry in ONE parallel pass (`#3467`).
+    ///
+    /// - Trampolines must all validate; if any trampoline fails, returns `Ok(None)` so the caller
+    ///   recompiles the module from scratch.
+    /// - Populated guest functions are validated in parallel via [`crate::par_try_map`]. Any
+    ///   single poisoned guest function is skipped (left undefined so its slot stays null and
+    ///   self-heals via Cranelift on first invocation) rather than discarding valid siblings.
+    /// - Empty guest function slots are skipped and remain lazy (compiled on demand).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay_lazy_populated(
         &self,
         module: &mut JITModule,
         ids: &[FuncId],
         tramp_ids: &[FuncId],
         resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
-        callee: &(dyn Fn(u32) -> Option<crate::validate::Contract> + Sync),
-    ) -> Result<Option<LazyReplayPlan>, JitError> {
-        let cc = module.isa().default_call_conv();
-        let (import_ids, libcalls) = self.resolve_tables(module, resolve_import)?;
-        let mut tramp_bytes = 0usize;
-        for (f, &tramp_id) in self.tramps.iter().zip(tramp_ids.iter()) {
-            if f.bytes.is_empty() {
-                return Ok(None);
-            }
-            let relocs = Self::build_relocs(f, ids, &import_ids, &libcalls);
-            let Ok(checked) = crate::validate::check_bytes(
-                f.align,
-                &f.bytes,
-                relocs,
-                crate::validate::Entry::Host,
-                callee,
-                cc,
-                crate::validate::Frame::UNKNOWN,
-            ) else {
-                return Ok(None);
-            };
-            tramp_bytes += f.bytes.len();
-            crate::validate::define_checked(module, tramp_id, &checked)?;
-        }
-        Ok(Some(LazyReplayPlan {
-            import_ids,
-            libcalls,
-            tramp_bytes,
-        }))
-    }
-
-    /// Validate and define a single guest function `idx` on demand from a lazy `CodeDir` entry
-    /// (`#3458`). Returns `Ok(None)` if slot `idx` is empty or fails fail-closed machine-code
-    /// validation (so the caller falls back to compiling `idx` fresh with Cranelift).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn replay_func(
-        &self,
-        idx: usize,
-        plan: &LazyReplayPlan,
-        module: &mut JITModule,
-        ids: &[FuncId],
         guest: &crate::validate::Guest,
-        callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
-        sret_results: Option<u32>,
-    ) -> Result<Option<usize>, JitError> {
-        let Some(f) = self.funcs.get(idx) else {
-            return Ok(None);
-        };
-        if f.bytes.is_empty() {
-            return Ok(None);
-        }
-        let id = ids[idx];
+        callee: &(dyn Fn(u32) -> Option<crate::validate::Contract> + Sync),
+        sret: &(dyn Fn(usize) -> Option<u32> + Sync),
+    ) -> Result<Option<LazyReplayBatch>, JitError> {
         let cc = module.isa().default_call_conv();
-        let relocs = Self::build_relocs(f, ids, &plan.import_ids, &plan.libcalls);
-        let frame = crate::validate::Frame {
-            stack_args: callee(id.as_u32()).and_then(|c| c.pops),
-            sret_results,
+        let n_funcs = self.funcs.len().min(ids.len());
+        let n_tramps = self.tramps.len().min(tramp_ids.len());
+        let (import_ids, parsed_libcalls) = self.resolve_tables(module, resolve_import)?;
+
+        let populated: Vec<usize> = (0..n_funcs)
+            .filter(|&i| !self.funcs[i].bytes.is_empty())
+            .collect();
+
+        enum Item<'a> {
+            Tramp(crate::validate::CheckedCode<'a>),
+            Func(Option<crate::validate::CheckedCode<'a>>),
+        }
+        enum ReplayErr {
+            TrampRejected,
+        }
+
+        let total_items = n_tramps + populated.len();
+        let checked = match crate::par_try_map(
+            total_items,
+            || (),
+            |i, _| {
+                if i < n_tramps {
+                    let f = &self.tramps[i];
+                    if f.bytes.is_empty() {
+                        return Err(ReplayErr::TrampRejected);
+                    }
+                    let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
+                    match crate::validate::check_bytes(
+                        f.align,
+                        &f.bytes,
+                        relocs,
+                        crate::validate::Entry::Host,
+                        callee,
+                        cc,
+                        crate::validate::Frame::UNKNOWN,
+                    ) {
+                        Ok(code) => Ok(Item::Tramp(code)),
+                        Err(_) => Err(ReplayErr::TrampRejected),
+                    }
+                } else {
+                    let fi = populated[i - n_tramps];
+                    let f = &self.funcs[fi];
+                    let id = ids[fi];
+                    let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
+                    let frame = crate::validate::Frame {
+                        stack_args: callee(id.as_u32()).and_then(|c| c.pops),
+                        sret_results: sret(fi),
+                    };
+                    let ok_code = crate::validate::check_bytes(
+                        f.align,
+                        &f.bytes,
+                        relocs,
+                        crate::validate::Entry::Guest(guest),
+                        callee,
+                        cc,
+                        frame,
+                    )
+                    .ok();
+                    Ok(Item::Func(ok_code))
+                }
+            },
+        ) {
+            Ok(v) => v,
+            Err(ReplayErr::TrampRejected) => return Ok(None),
         };
-        let Ok(checked) = crate::validate::check_bytes(
-            f.align,
-            &f.bytes,
-            relocs,
-            crate::validate::Entry::Guest(guest),
-            callee,
-            cc,
-            frame,
-        ) else {
-            return Ok(None);
-        };
-        crate::validate::define_checked(module, id, &checked)?;
-        Ok(Some(f.bytes.len()))
+
+        let mut tramp_bytes = 0usize;
+        let mut func_bytes = 0usize;
+        let mut replayed_funcs = Vec::with_capacity(populated.len());
+        for (i, item) in checked.iter().enumerate() {
+            match item {
+                Item::Tramp(code) => {
+                    tramp_bytes = tramp_bytes.saturating_add(self.tramps[i].bytes.len());
+                    crate::validate::define_checked(module, tramp_ids[i], code)?;
+                }
+                Item::Func(Some(code)) => {
+                    let fi = populated[i - n_tramps];
+                    let len = self.funcs[fi].bytes.len();
+                    func_bytes = func_bytes.saturating_add(len);
+                    crate::validate::define_checked(module, ids[fi], code)?;
+                    replayed_funcs.push((fi, len));
+                }
+                Item::Func(None) => {
+                    // Poisoned guest function slot: leave undefined so `ensure_func_compiled`
+                    // self-heals via Cranelift on first invocation and overwrites on flush.
+                }
+            }
+        }
+        Ok(Some(LazyReplayBatch {
+            tramp_bytes,
+            func_bytes,
+            replayed_funcs,
+        }))
     }
 
     /// Validate and define the module's guest functions and signature trampolines from kept code,

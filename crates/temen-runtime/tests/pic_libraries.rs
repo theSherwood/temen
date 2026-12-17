@@ -3547,11 +3547,12 @@ block 0 (vx: i64) {
         .expect("warm lazy b");
     assert!(a2.is_lazy() && b2.is_lazy());
     assert_eq!(warm_cache.disk_replays(), 2);
-    // Before running, ZERO guest functions have been validated or compiled!
+    // Warm load batch-replays the 2 + 4 populated hot funcs in parallel with 0 compiles, while
+    // leaving dead funcs uncompiled.
     assert_eq!(a2.lazy_compiled_count(), 0);
     assert_eq!(b2.lazy_compiled_count(), 0);
-    assert_eq!(a2.lazy_disk_replays(), 0);
-    assert_eq!(b2.lazy_disk_replays(), 0);
+    assert_eq!(a2.lazy_disk_replays(), 2);
+    assert_eq!(b2.lazy_disk_replays(), 4);
 
     let prog2 = link_libraries(&[a2.clone(), b2.clone()], Some("main")).expect("link warm");
     let out2 = run_linked(&prog2, &[14], RunConfig::default());
@@ -3586,6 +3587,43 @@ block 0 (vx: i64) {
     assert_eq!(b2.lazy_compiled_count(), 0);
     assert_eq!(a2.lazy_disk_replays(), 2);
     assert_eq!(b2.lazy_disk_replays(), 4);
+
+    // 4. Non-freezable (`with_freezable(false)`) uses distinct CodeDir keys, runs identically, and
+    //    replays cleanly on a subsequent warm cache (#3467).
+    let nf_cold = CodeCache::with_disk_dir(temen_jit::CodeDir::open(&dir_path).unwrap())
+        .with_lazy(true)
+        .with_freezable(false);
+    let nf_a1 = nf_cold
+        .get_or_compile_library_cranelift(&u_a)
+        .expect("nf cold a");
+    let nf_b1 = nf_cold
+        .get_or_compile_library_cranelift(&u_b)
+        .expect("nf cold b");
+    assert_eq!(
+        nf_cold.disk_replays(),
+        0,
+        "distinct key from freezable=true"
+    );
+    let nf_prog1 = link_libraries(&[nf_a1, nf_b1], Some("main")).expect("nf link cold");
+    let nf_out1 = run_linked(&nf_prog1, &[14], RunConfig::default());
+    assert_eq!(nf_out1.exit, ContextExit::Returned(vec![42]));
+    nf_cold.flush_code_dir();
+
+    let nf_warm = CodeCache::with_disk_dir(temen_jit::CodeDir::open(&dir_path).unwrap())
+        .with_lazy(true)
+        .with_freezable(false);
+    let nf_a2 = nf_warm
+        .get_or_compile_library_cranelift(&u_a)
+        .expect("nf warm a");
+    let nf_b2 = nf_warm
+        .get_or_compile_library_cranelift(&u_b)
+        .expect("nf warm b");
+    assert_eq!(nf_warm.disk_replays(), 2);
+    assert_eq!(nf_a2.lazy_disk_replays(), 2);
+    assert_eq!(nf_b2.lazy_disk_replays(), 4);
+    let nf_prog2 = link_libraries(&[nf_a2, nf_b2], Some("main")).expect("nf link warm");
+    let nf_out2 = run_linked(&nf_prog2, &[14], RunConfig::default());
+    assert_eq!(nf_out2.exit, ContextExit::Returned(vec![42]));
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }

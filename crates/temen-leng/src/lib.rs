@@ -1021,14 +1021,14 @@ const SHIM_HEAP_FIXED: u32 = 88;
 /// stopped reserving heap (#2346). The shim itself declares only the page its words need.
 const FIXED_HEAP_WINDOW: temen_ir::Memory = temen_ir::Memory { size_log2: 24 };
 
-/// [`HEAP_GROW_HOOK`] under a host: commit the window's reserved tail from `top` up to `new`
-/// rounded to the host's page (`vm_page_size`), with the core's `vm_map`, exactly as the C on-ramp's
-/// allocator does (§1a sparse address space). A program's heap is then bounded by its window's
-/// reservation and the host's policy, not by the size its link gave the window — a compiler's heap
-/// depends on its input, which no link can know. `vm_map` and `vm_page_size` are the core's memory
-/// ops: every host binds them to the program's own window, at root and in an `execve`'d image alike.
+/// [`HEAP_GROW_HOOK`] under a host: allocate a fresh page-aligned RW span via the kernel VA broker
+/// (`vm_map_any`), rounded up to `vm_page_size`, returning its window offset or `-1` on error
+/// (`#3466`, matching `libtemen_alloc` / `temen_dlmalloc` `#3447`). Using `vm_map_any` instead of
+/// fixed-offset `vm_map(top, ...)` guarantees Nim's heap never collides with `SharedRegion::map_any`
+/// or sibling allocators mapped above the initial window. `vm_map_any` and `vm_page_size` are core
+/// memory ops every host binds to the program's own window, at root and in spawned/exec'd images.
 const HEAP_GROW: &str = "\
-import 0 \"vm_map\" (i64, i64, i32) -> (i64)
+import 0 \"vm_map_any\" (i64, i64, i32) -> (i64)
 import 1 \"vm_page_size\" () -> (i64)
 
 func (i64, i64) -> (i64) {
@@ -1040,17 +1040,23 @@ block 0 (v0: i64, v1: i64) {
   v6 = i64.const 0
   v7 = i64.sub v6 v2
   v8 = i64.and v5 v7
-  v9 = i64.sub v8 v0
-  v10 = i32.const 3
-  v11 = call.import 0 (v0, v9, v10)
-  v12 = i64.lt_s v11 v6
-  br_if v12 1() 2(v8)
+  v9 = i64.lt_u v5 v1
+  v10 = i64.eqz v8
+  v11 = i32.or v9 v10
+  br_if v11 1() 2(v8, v2)
   }
 block 1 () {
   v0 = i64.const -1
   return v0
   }
-block 2 (v0: i64) {
+block 2 (v0: i64, v1: i64) {
+  v2 = i32.const 3
+  v3 = call.import 0 (v0, v1, v2)
+  v4 = i64.const 0
+  v5 = i64.lt_s v3 v4
+  br_if v5 1() 3(v3)
+  }
+block 3 (v0: i64) {
   return v0
   }
 }";
@@ -4177,5 +4183,134 @@ block 20 (e: i64, i: i64, w: i32) {{
         assert_eq!(&words[10..12], [0, -1], "a double unmap is refused");
         assert_eq!(words[12], BASE + 2 * PAGE);
         assert_eq!(words[13], 22, "EINVAL");
+    }
+
+    /// Regression test (#3466): when another subsystem (e.g. `SharedRegion::map_any` in `unir`)
+    /// maps an obstacle directly above the initial window (`1 << size_log2`), `HEAP_GROW` must
+    /// place subsequent `mmap` allocations disjointly via `vm_map_any` instead of hitting `-EEXIST`,
+    /// and `munmap` + `mmap` must recycle those spans cleanly.
+    #[test]
+    fn heap_grow_coexists_with_vm_map_any_obstacle() {
+        use temen_run::{Backend, Outcome, RunConfig, Value};
+
+        // Driver allocates an obstacle via `vm_map_any` (landing right at `1 << 16 = 65536`),
+        // then calls shim `mmap` twice for 65536 bytes each (crossing `POWERBOX_HEAP_TOP = 65536`),
+        // writes distinct sentinels to obstacle + both allocations, checks none overlap, then
+        // `munmap`s + re-`mmap`s the first grown span.
+        let driver_ir = "\
+memory 16
+data 32768 \"\\x00\"
+import 0 \"mmap\" (i64, i64, i32, i32, i32, i64) -> (i64)
+import 1 \"munmap\" (i64, i64) -> (i32)
+import 2 \"vm_map_any\" (i64, i64, i32) -> (i64)
+
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 16416
+  v1 = i64.const 49152
+  i64.store v0 v1
+  v2 = i64.const 16424
+  v3 = i64.const 65536
+  i64.store v2 v3
+  v4 = i32.const 3
+  v5 = call.import 2 (v3, v3, v4)
+  v6 = i64.const 0
+  v7 = i64.lt_s v5 v6
+  br_if v7 1() 2(v5, v3)
+  }
+block 1 () {
+  v0 = i64.const -100
+  return v0
+  }
+block 2 (v0: i64, v1: i64) {
+  v2 = i64.const 123456789012345
+  i64.store v0 v2
+  v3 = i64.const 0
+  v4 = i32.const 3
+  v5 = i32.const 34
+  v6 = i32.const -1
+  v7 = call.import 0 (v3, v1, v4, v5, v6, v3)
+  v8 = i64.lt_s v7 v3
+  br_if v8 3() 4(v0, v1, v7)
+  }
+block 3 () {
+  v0 = i64.const -200
+  return v0
+  }
+block 4 (v0: i64, v1: i64, v2: i64) {
+  v3 = i64.const 987654321098765
+  i64.store v2 v3
+  v4 = i64.const 0
+  v5 = i32.const 3
+  v6 = i32.const 34
+  v7 = i32.const -1
+  v8 = call.import 0 (v4, v1, v5, v6, v7, v4)
+  v9 = i64.lt_s v8 v4
+  br_if v9 5() 6(v0, v1, v2, v8)
+  }
+block 5 () {
+  v0 = i64.const -300
+  return v0
+  }
+block 6 (v0: i64, v1: i64, v2: i64, v3: i64) {
+  v4 = i64.const 555666777888999
+  i64.store v3 v4
+  v5 = i64.load v0
+  v6 = i64.const 123456789012345
+  v7 = i64.ne v5 v6
+  v8 = i64.load v2
+  v9 = i64.const 987654321098765
+  v10 = i64.ne v8 v9
+  v11 = i32.or v7 v10
+  br_if v11 7() 8(v1, v2)
+  }
+block 7 () {
+  v0 = i64.const -400
+  return v0
+  }
+block 8 (v0: i64, v1: i64) {
+  v2 = call.import 1 (v1, v0)
+  v3 = i32.const 0
+  v4 = i32.ne v2 v3
+  br_if v4 9() 10(v0, v1)
+  }
+block 9 () {
+  v0 = i64.const -500
+  return v0
+  }
+block 10 (v0: i64, v1: i64) {
+  v2 = i64.const 0
+  v3 = i32.const 3
+  v4 = i32.const 34
+  v5 = i32.const -1
+  v6 = call.import 0 (v2, v0, v3, v4, v5, v2)
+  v7 = i64.eq v6 v1
+  v8 = select v7 v2 v6
+  return v8
+  }
+}";
+        let driver = temen_ir::LinkUnit {
+            module: temen_text::parse_module(driver_ir).expect("driver parses"),
+            exports: vec![("_start".into(), 0)],
+            data_exports: vec![],
+        };
+        let shim = temen_ir::LinkUnit {
+            module: temen_text::parse_module(POWERBOX_COMPUTE_SHIM).expect("shim parses"),
+            exports: vec![("mmap".into(), 6), ("munmap".into(), 36)],
+            data_exports: vec![],
+        };
+        let grow = heap_grow_unit().expect("heap grow");
+        let linked = temen_ir::link_with_manifest(&[driver, shim, grow]).expect("links");
+        temen_verify::verify_module(&linked).expect("verifies");
+        for backend in [Backend::Bytecode, Backend::Jit] {
+            let run = temen_run::instantiate(linked.clone())
+                .expect("instantiates")
+                .run(backend, &RunConfig::default())
+                .map(|r| r.outcome);
+            assert!(
+                matches!(&run, Ok(Outcome::Returned(v)) if v[..] == [Value::I64(0)]),
+                "{backend:?}: HEAP_GROW failed to coexist with vm_map_any obstacle: {run:?}"
+            );
+        }
     }
 }
