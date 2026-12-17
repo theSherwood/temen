@@ -35,11 +35,11 @@ use alloc::vec::Vec;
 
 use temen_ir::{
     AtomicRmwOp, BinOp, Block, BlockIdx, CastOp, CmpOp, ConvOp, Data, DataExport, DataPtr,
-    DataPtrTarget, DebugInfo, Edge, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field, FloatTy,
-    Func, FuncIdx, FuncName, IToF, Import, Inst, IntTy, IntUnOp, LoadOp, Loc, Memory, Module,
-    Ordering, ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, VBitBinOp, VCvtOp, VFCmpOp,
-    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp,
-    VShape, VShiftOp, VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
+    DataPtrTarget, DebugInfo, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field, FloatTy, Func,
+    FuncIdx, FuncName, IToF, Import, Inst, IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering,
+    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp,
+    VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
+    VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
 };
 
 /// Decode the atomic/fence memory-ordering byte (its [`Ordering::index`]).
@@ -598,7 +598,19 @@ enum Dialect {
 
 fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     let object = dialect == Dialect::Object;
-    let mut out = Vec::new();
+    let est_data: usize = m.data.iter().map(|d| d.bytes.len() + 12).sum();
+    let est_code: usize = m
+        .funcs
+        .iter()
+        .map(|f| {
+            f.blocks
+                .iter()
+                .map(|b| b.insts.len() * 6 + 12)
+                .sum::<usize>()
+                + 16
+        })
+        .sum();
+    let mut out = Vec::with_capacity(64 + est_data + est_code);
     // The unified TEMEN wire header (WIRE.md): the object dialect is its own `kind`, not a flag.
     wire::write_header(
         &mut out,
@@ -1634,9 +1646,16 @@ fn dec_shape(c: &mut Cursor) -> Result<VShape, DecodeError> {
 }
 
 /// Decode one SIMD sub-opcode (the byte after the [`op::SIMD`] prefix).
-fn decode_simd(c: &mut Cursor) -> Result<Inst, DecodeError> {
+fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
     let sub = c.byte()?;
-    Ok(match sub {
+    if sub == op::simd::SHUFFLE {
+        return Ok(StreamInst::Shuffle {
+            lanes: dec_byte16(c)?,
+            a: c.idx()?,
+            b: c.idx()?,
+        });
+    }
+    Ok(StreamInst::Plain(match sub {
         op::simd::CONST => Inst::ConstV128(dec_byte16(c)?),
         op::simd::LOAD => Inst::V128Load {
             addr: c.idx()?,
@@ -1848,17 +1867,12 @@ fn decode_simd(c: &mut Cursor) -> Result<Inst, DecodeError> {
             b: c.idx()?,
             mask: c.idx()?,
         },
-        op::simd::SHUFFLE => Inst::Shuffle {
-            lanes: Box::new(dec_byte16(c)?),
-            a: c.idx()?,
-            b: c.idx()?,
-        },
         op::simd::SWIZZLE => Inst::Swizzle {
             a: c.idx()?,
             b: c.idx()?,
         },
         other => return Err(DecodeError::BadOpcode(other)),
-    })
+    }))
 }
 
 fn fbin_base(ty: FloatTy) -> u8 {
@@ -2125,10 +2139,249 @@ pub fn unit_info(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
 // Decoding (untrusted-input-facing)
 // ----------------------------------------------------------------------------
 
-/// Zero-AST scanned view of a wire-encoded module (`#3416`): all module-level sections are
-/// decoded, the optional trailing debug section is syntax-validated, and each v17 function body is
-/// kept as its raw `&'a [u8]` slice together with its `(params, results)` signature header —
-/// avoiding upfront `Vec<Func>` / `Vec<Block>` / `Vec<Inst>` heap allocation.
+/// Contiguous `(start, len)` span into a [`FuncStream`]'s reusable `vals` buffer (`#3473`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ValSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ValSpan {
+    #[inline]
+    pub fn slice(self, buf: &[ValIdx]) -> &[ValIdx] {
+        let lo = self.start as usize;
+        &buf[lo..lo + self.len as usize]
+    }
+}
+
+/// One branch edge in a [`StreamTerm`]: target block plus argument span into [`FuncStream::vals`].
+pub type StreamEdge = (BlockIdx, ValSpan);
+
+/// Zero-allocation streamed IR instruction (`#3473`).
+///
+/// The ~70 fixed-size non-allocating opcodes travel inline as [`StreamInst::Plain`] (identical to
+/// [`Inst`], zero heap allocations), while the 9 variable-length / boxed opcodes reference their
+/// arguments via [`ValSpan`] into [`FuncStream`]'s reusable scratch buffer and borrow symbol byte
+/// slices directly from the wire input `&'a [u8]`.
+pub enum StreamInst<'a> {
+    Plain(Inst),
+    Call {
+        func: FuncIdx,
+        args: ValSpan,
+    },
+    RefSym {
+        name: &'a [u8],
+    },
+    CallIndirect {
+        ty: u32,
+        idx: ValIdx,
+        args: ValSpan,
+    },
+    CapCall {
+        type_id: u32,
+        op: u32,
+        sig: u32,
+        handle: ValIdx,
+        args: ValSpan,
+    },
+    CallImport {
+        import: u32,
+        op: u32,
+        sig: u32,
+        args: ValSpan,
+    },
+    CallSym {
+        import: u32,
+        sig: u32,
+        handle: ValIdx,
+        args: ValSpan,
+    },
+    DataSym {
+        name: &'a [u8],
+        addend: i64,
+        tls: bool,
+    },
+    CallImportDyn {
+        ty: u32,
+        op: u32,
+        sig: u32,
+        handle: ValIdx,
+        args: ValSpan,
+    },
+    Shuffle {
+        lanes: [u8; 16],
+        a: ValIdx,
+        b: ValIdx,
+    },
+}
+
+impl StreamInst<'_> {
+    /// Materialize an owned [`Inst`] from this streamed instruction and its `vals` scratch slice.
+    fn into_inst(self, vals: &[ValIdx]) -> Inst {
+        match self {
+            StreamInst::Plain(inst) => inst,
+            StreamInst::Call { func, args } => Inst::Call {
+                func,
+                args: args.slice(vals).into(),
+            },
+            StreamInst::RefSym { name } => Inst::RefSym { name: name.into() },
+            StreamInst::CallIndirect { ty, idx, args } => {
+                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
+                    ty,
+                    idx,
+                    args: args.slice(vals).into(),
+                }))
+            }
+            StreamInst::CapCall {
+                type_id,
+                op,
+                sig,
+                handle,
+                args,
+            } => Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id,
+                op,
+                sig,
+                handle,
+                args: args.slice(vals).into(),
+            })),
+            StreamInst::CallImport {
+                import,
+                op,
+                sig,
+                args,
+            } => Inst::CallImport(Box::new(temen_ir::CallImport {
+                import,
+                op,
+                sig,
+                args: args.slice(vals).into(),
+            })),
+            StreamInst::CallSym {
+                import,
+                sig,
+                handle,
+                args,
+            } => Inst::CallSym(Box::new(temen_ir::CallSym {
+                import,
+                sig,
+                handle,
+                args: args.slice(vals).into(),
+            })),
+            StreamInst::DataSym { name, addend, tls } => {
+                Inst::DataSym(Box::new(temen_ir::DataSym {
+                    name: name.into(),
+                    addend,
+                    tls,
+                }))
+            }
+            StreamInst::CallImportDyn {
+                ty,
+                op,
+                sig,
+                handle,
+                args,
+            } => Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
+                ty,
+                op,
+                sig,
+                handle,
+                args: args.slice(vals).into(),
+            })),
+            StreamInst::Shuffle { lanes, a, b } => Inst::Shuffle {
+                lanes: Box::new(lanes),
+                a,
+                b,
+            },
+        }
+    }
+}
+
+/// Zero-allocation streamed block terminator (`#3473`). Argument lists live in [`FuncStream::vals`]
+/// and `BrTable` targets live in [`FuncStream::edges`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamTerm {
+    Br {
+        target: BlockIdx,
+        args: ValSpan,
+    },
+    BrIf {
+        cond: ValIdx,
+        then_blk: BlockIdx,
+        then_args: ValSpan,
+        else_blk: BlockIdx,
+        else_args: ValSpan,
+    },
+    BrTable {
+        idx: ValIdx,
+        targets_len: u32,
+        default: StreamEdge,
+    },
+    Return(ValSpan),
+    ReturnCall {
+        func: FuncIdx,
+        args: ValSpan,
+    },
+    ReturnCallIndirect {
+        ty: u32,
+        idx: ValIdx,
+        args: ValSpan,
+    },
+    Unreachable,
+}
+
+impl StreamTerm {
+    /// Materialize an owned [`Terminator`] from this streamed terminator and its scratch buffers.
+    fn into_terminator(self, vals: &[ValIdx], edges: &[StreamEdge]) -> Terminator {
+        match self {
+            StreamTerm::Br { target, args } => Terminator::Br {
+                target,
+                args: args.slice(vals).to_vec(),
+            },
+            StreamTerm::BrIf {
+                cond,
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+            } => Terminator::BrIf {
+                cond,
+                then_blk,
+                then_args: then_args.slice(vals).to_vec(),
+                else_blk,
+                else_args: else_args.slice(vals).to_vec(),
+            },
+            StreamTerm::BrTable {
+                idx,
+                targets_len,
+                default,
+            } => Terminator::BrTable {
+                idx,
+                targets: edges[..targets_len as usize]
+                    .iter()
+                    .map(|&(t, a)| (t, a.slice(vals).to_vec()))
+                    .collect(),
+                default: (default.0, default.1.slice(vals).to_vec()),
+            },
+            StreamTerm::Return(args) => Terminator::Return(args.slice(vals).to_vec()),
+            StreamTerm::ReturnCall { func, args } => Terminator::ReturnCall {
+                func,
+                args: args.slice(vals).to_vec(),
+            },
+            StreamTerm::ReturnCallIndirect { ty, idx, args } => Terminator::ReturnCallIndirect {
+                ty,
+                idx,
+                args: args.slice(vals).to_vec(),
+            },
+            StreamTerm::Unreachable => Terminator::Unreachable,
+        }
+    }
+}
+
+/// Zero-AST scanned view of a wire-encoded module (`#3416`, flat signature pool `#3473`): all
+/// module-level sections are decoded, the optional trailing debug section is syntax-validated, and
+/// each v17 function body is kept as its raw `&'a [u8]` slice together with its `(params, results)`
+/// signature stored in one contiguous flat `sig_types` pool — avoiding upfront `Vec<Func>` /
+/// `Vec<Block>` / `Vec<Inst>` and per-function signature heap allocations.
 pub struct ScannedModule<'a> {
     pub object: bool,
     pub memory: Option<Memory>,
@@ -2142,9 +2395,11 @@ pub struct ScannedModule<'a> {
     pub data_exports: Vec<DataExport>,
     pub impl_exports: Vec<temen_ir::ImplExport>,
     pub types: Vec<temen_ir::TypeEntry>,
-    /// Per-function `(params, results)` headers decoded from the start of each `bodies[i]`.
-    pub func_sigs: Vec<temen_ir::FuncType>,
-    /// Raw v17 byte slice for each function body (`0..func_sigs.len()`).
+    /// Flat contiguous pool of all function `(params, results)` types (`#3473`).
+    sig_types: Vec<ValType>,
+    /// Per-function `(params_start, params_end, results_end)` offsets into `sig_types`.
+    sig_spans: Vec<(u32, u32, u32)>,
+    /// Raw v17 byte slice for each function body (`0..func_count()`).
     pub bodies: Vec<&'a [u8]>,
     /// Byte offset inside each `bodies[i]` immediately after `(params, results)` where `nblocks`
     /// begins, so streaming verifiers skip re-decoding the signature header.
@@ -2153,6 +2408,48 @@ pub struct ScannedModule<'a> {
 }
 
 impl<'a> ScannedModule<'a> {
+    /// Number of functions declared in this module/unit.
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.sig_spans.len()
+    }
+
+    /// Parameter and result type slices for function `idx`.
+    #[inline]
+    pub fn func_sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])> {
+        let &(p_lo, p_hi, r_hi) = self.sig_spans.get(idx)?;
+        Some((
+            &self.sig_types[p_lo as usize..p_hi as usize],
+            &self.sig_types[p_hi as usize..r_hi as usize],
+        ))
+    }
+
+    /// Parameter type slice for function `idx`.
+    #[inline]
+    pub fn func_params(&self, idx: usize) -> &[ValType] {
+        let (p_lo, p_hi, _) = self.sig_spans[idx];
+        &self.sig_types[p_lo as usize..p_hi as usize]
+    }
+
+    /// Result type slice for function `idx`.
+    #[inline]
+    pub fn func_results(&self, idx: usize) -> &[ValType] {
+        let (_, p_hi, r_hi) = self.sig_spans[idx];
+        &self.sig_types[p_hi as usize..r_hi as usize]
+    }
+
+    /// Materialize empty-body signature-only [`Func`] stubs (for lazy wire-backed modules).
+    pub fn stub_funcs(&self) -> Vec<Func> {
+        self.sig_spans
+            .iter()
+            .map(|&(p_lo, p_hi, r_hi)| Func {
+                params: self.sig_types[p_lo as usize..p_hi as usize].to_vec(),
+                results: self.sig_types[p_hi as usize..r_hi as usize].to_vec(),
+                blocks: Vec::new(),
+            })
+            .collect()
+    }
+
     /// Total encoded byte length across all function bodies.
     pub fn body_bytes(&self) -> usize {
         self.bodies.iter().map(|b| b.len()).sum()
@@ -2165,15 +2462,16 @@ impl<'a> ScannedModule<'a> {
         decode_func_body(body, self.object)
     }
 
-    /// Stream all function bodies once via [`FuncStream`] (zero `Vec<Block>` / `Vec<Inst>` AST
-    /// allocation, `#3470`) to collect the canonical [`temen_ir::PicLayout`] and
-    /// [`temen_ir::pic_unit_flags`] bitmask matching `PicLayout::from_module` + `pic_unit_flags`.
+    /// Stream all function bodies once via [`FuncStream`] (zero per-instruction / per-block /
+    /// per-terminator AST allocations, `#3470` / `#3473`) to collect the canonical
+    /// [`temen_ir::PicLayout`] and [`temen_ir::pic_unit_flags`] bitmask matching
+    /// `PicLayout::from_module` + `pic_unit_flags`.
     pub fn scan_pic_facts(&self) -> Result<(temen_ir::PicLayout, u8), DecodeError> {
         let mut data_syms: Vec<(String, bool)> = Vec::new();
-        let mut data_seen: alloc::collections::BTreeSet<(String, bool)> =
+        let mut data_seen: alloc::collections::BTreeSet<(&'a [u8], bool)> =
             alloc::collections::BTreeSet::new();
         let mut ref_syms: Vec<String> = Vec::new();
-        let mut ref_seen: alloc::collections::BTreeSet<String> =
+        let mut ref_seen: alloc::collections::BTreeSet<&'a [u8]> =
             alloc::collections::BTreeSet::new();
         let mut call_syms: Vec<u32> = Vec::new();
         let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
@@ -2190,43 +2488,47 @@ impl<'a> ScannedModule<'a> {
             {
                 for _ in 0..ninsts {
                     match stream.next_inst()? {
-                        Inst::DataSym(d) => {
-                            let name =
-                                String::from(core::str::from_utf8(&d.name).unwrap_or_default());
-                            let key = (name.clone(), d.tls);
-                            if data_seen.insert(key) {
-                                data_syms.push((name, d.tls));
+                        StreamInst::DataSym { name, tls, .. } => {
+                            if data_seen.insert((name, tls)) {
+                                data_syms.push((
+                                    String::from(core::str::from_utf8(name).unwrap_or_default()),
+                                    tls,
+                                ));
                             }
                         }
-                        Inst::RefSym { name } => {
-                            let name =
-                                String::from(core::str::from_utf8(&name).unwrap_or_default());
-                            if ref_seen.insert(name.clone()) {
-                                ref_syms.push(name);
+                        StreamInst::RefSym { name } => {
+                            if ref_seen.insert(name) {
+                                ref_syms.push(String::from(
+                                    core::str::from_utf8(name).unwrap_or_default(),
+                                ));
                             }
                         }
-                        Inst::CallSym(c) => {
-                            if call_seen.insert(c.import) {
-                                call_syms.push(c.import);
+                        StreamInst::CallSym { import, .. } => {
+                            if call_seen.insert(import) {
+                                call_syms.push(import);
                             }
                         }
-                        Inst::DataTop => uses_data_top = true,
-                        Inst::RefFunc { .. } => flags |= temen_ir::pic_flag::USES_REF_FUNC,
-                        Inst::ThreadSpawn { .. } => {
+                        StreamInst::Plain(Inst::DataTop) => uses_data_top = true,
+                        StreamInst::Plain(Inst::RefFunc { .. }) => {
+                            flags |= temen_ir::pic_flag::USES_REF_FUNC;
+                        }
+                        StreamInst::Plain(Inst::ThreadSpawn { .. }) => {
                             flags |= temen_ir::pic_flag::USES_REF_FUNC
                                 | temen_ir::pic_flag::USES_THREADS;
                         }
-                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
+                        StreamInst::Plain(
+                            Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. },
+                        ) => {
                             flags |= temen_ir::pic_flag::USES_FIBERS;
                         }
-                        Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                        StreamInst::Plain(Inst::SetJmp { .. } | Inst::LongJmp { .. }) => {
                             flags |= temen_ir::pic_flag::USES_SETJMP;
                         }
-                        Inst::DataSelf { tls: true, .. } => {
+                        StreamInst::Plain(Inst::DataSelf { tls: true, .. }) => {
                             flags |= temen_ir::pic_flag::USES_DATA_SELF
                                 | temen_ir::pic_flag::USES_TLS_SELF;
                         }
-                        Inst::DataSelf { tls: false, .. } => {
+                        StreamInst::Plain(Inst::DataSelf { tls: false, .. }) => {
                             flags |= temen_ir::pic_flag::USES_DATA_SELF;
                         }
                         _ => {}
@@ -2296,14 +2598,16 @@ pub fn decode_func_body(body: &[u8], object: bool) -> Result<Func, DecodeError> 
     }
 }
 
-/// Reusable streaming per-function wire decoder (`#3416`): walks a v17 function body block by
-/// block and instruction by instruction using scratch buffers with zero `Vec<Block>` or
-/// `Vec<Inst>` allocation.
+/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`): walks a v17
+/// function body block by block and instruction by instruction using reusable scratch buffers with
+/// zero per-block, per-instruction, or per-terminator heap allocations.
 pub struct FuncStream<'a> {
     c: Cursor<'a>,
     object: bool,
     nblocks: usize,
     next_bi: u32,
+    vals: Vec<ValIdx>,
+    edges: Vec<StreamEdge>,
 }
 
 impl Default for FuncStream<'_> {
@@ -2320,6 +2624,8 @@ impl<'a> FuncStream<'a> {
             object: false,
             nblocks: 0,
             next_bi: 0,
+            vals: Vec::new(),
+            edges: Vec::new(),
         }
     }
 
@@ -2366,14 +2672,34 @@ impl<'a> FuncStream<'a> {
         Ok(Some((bi, parent, ninsts)))
     }
 
-    /// Decode the next instruction in the current block using the single canonical decoder.
-    pub fn next_inst(&mut self) -> Result<Inst, DecodeError> {
-        decode_inst(&mut self.c, self.object)
+    /// Decode the next instruction in the current block into [`StreamInst`] using the single
+    /// canonical wire decoder (zero per-instruction heap allocation, `#3473`).
+    #[inline]
+    pub fn next_inst(&mut self) -> Result<StreamInst<'a>, DecodeError> {
+        self.vals.clear();
+        decode_inst_stream(&mut self.c, self.object, &mut self.vals)
     }
 
-    /// Decode the current block's terminator using the single canonical decoder.
-    pub fn read_term(&mut self) -> Result<Terminator, DecodeError> {
-        decode_term(&mut self.c)
+    /// Decode the current block's terminator into [`StreamTerm`] using the single canonical wire
+    /// decoder (zero per-terminator heap allocation, `#3473`).
+    #[inline]
+    pub fn read_term(&mut self) -> Result<StreamTerm, DecodeError> {
+        self.vals.clear();
+        self.edges.clear();
+        decode_term_stream(&mut self.c, &mut self.vals, &mut self.edges)
+    }
+
+    /// Resolve a [`ValSpan`] returned by the most recent [`Self::next_inst`] or
+    /// [`Self::read_term`] call.
+    #[inline]
+    pub fn vals(&self, span: ValSpan) -> &[ValIdx] {
+        span.slice(&self.vals)
+    }
+
+    /// `BrTable` target edges decoded by the most recent [`Self::read_term`] call.
+    #[inline]
+    pub fn edges(&self) -> &[StreamEdge] {
+        &self.edges
     }
 
     /// Verify that the function body slice has zero trailing bytes.
@@ -2638,14 +2964,28 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         let n = c.count()?;
         bodies.push(c.take(n)?);
     }
-    let mut func_sigs = Vec::with_capacity(bodies.len());
+    let mut sig_types = Vec::new();
+    let mut sig_spans = Vec::with_capacity(bodies.len());
     let mut body_blocks_off = Vec::with_capacity(bodies.len());
     let mut sig_cur = Cursor::new(&[]);
     for &body in &bodies {
         (sig_cur.bytes, sig_cur.pos) = (body, 0);
-        let params = decode_types(&mut sig_cur)?;
-        let results = decode_types(&mut sig_cur)?;
-        func_sigs.push(temen_ir::FuncType { params, results });
+        let p_lo = sig_types.len();
+        let nparams = sig_cur.count()?;
+        for _ in 0..nparams {
+            sig_types.push(decode_type(&mut sig_cur)?);
+        }
+        let p_hi = sig_types.len();
+        let nresults = sig_cur.count()?;
+        for _ in 0..nresults {
+            sig_types.push(decode_type(&mut sig_cur)?);
+        }
+        let r_hi = sig_types.len();
+        sig_spans.push((
+            u32::try_from(p_lo).map_err(|_| DecodeError::CountTooLarge)?,
+            u32::try_from(p_hi).map_err(|_| DecodeError::CountTooLarge)?,
+            u32::try_from(r_hi).map_err(|_| DecodeError::CountTooLarge)?,
+        ));
         body_blocks_off.push(sig_cur.pos);
     }
     // Optional strippable debug section (mirrors the encoder): present iff bytes remain after the
@@ -2676,7 +3016,8 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         data_exports,
         impl_exports,
         types,
-        func_sigs,
+        sig_types,
+        sig_spans,
         bodies,
         body_blocks_off,
         debug_info,
@@ -2922,9 +3263,90 @@ fn decode_block(c: &mut Cursor, bi: u32, object: bool) -> Result<Block, DecodeEr
 }
 
 fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
+    let mut vals = core::mem::take(&mut c.spare.idxs);
+    vals.clear();
+    let res = decode_inst_stream(c, object, &mut vals).map(|si| si.into_inst(&vals));
+    c.spare.idxs = vals;
+    res
+}
+
+fn decode_inst_stream<'a>(
+    c: &mut Cursor<'a>,
+    object: bool,
+    vals: &mut Vec<ValIdx>,
+) -> Result<StreamInst<'a>, DecodeError> {
     let b = c.byte()?;
-    Ok(match b {
-        op::SIMD => decode_simd(c)?,
+    if b == op::SIMD {
+        return decode_simd(c);
+    }
+    match b {
+        op::CALL => {
+            return Ok(StreamInst::Call {
+                func: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        op::CALL_INDIRECT => {
+            // Interned signature: a single `types` index (FuncType interning, #922).
+            return Ok(StreamInst::CallIndirect {
+                ty: c.idx()?,
+                idx: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        op::CAP_CALL => {
+            return Ok(StreamInst::CapCall {
+                type_id: c.idx()?,
+                op: c.idx()?,
+                sig: c.idx()?,
+                handle: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        op::CALL_IMPORT => {
+            return Ok(StreamInst::CallImport {
+                import: c.idx()?,
+                op: c.idx()?,
+                sig: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        op::CALL_SYM => {
+            return Ok(StreamInst::CallSym {
+                import: c.idx()?,
+                sig: c.idx()?,
+                handle: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        op::DATA_SYM if object => {
+            // The name is raw length-prefixed bytes (matching the IR — not UTF-8 checked, unlike
+            // section name strings; the linker compares bytes).
+            let len = c.count()?;
+            let name = c.take(len)?;
+            let addend = c.sleb()?;
+            return Ok(StreamInst::DataSym {
+                name,
+                addend,
+                tls: c.flag()?,
+            });
+        }
+        op::REF_SYM if object => {
+            let len = c.count()?;
+            return Ok(StreamInst::RefSym { name: c.take(len)? });
+        }
+        op::CALL_IMPORT_DYN => {
+            return Ok(StreamInst::CallImportDyn {
+                ty: c.idx()?,
+                op: c.idx()?,
+                sig: c.idx()?,
+                handle: c.idx()?,
+                args: decode_idxs_into(c, vals)?,
+            });
+        }
+        _ => {}
+    }
+    Ok(StreamInst::Plain(match b {
         op::CONST_I32 => Inst::ConstI32(c.sleb_i32()?),
         op::CONST_I64 => Inst::ConstI64(c.sleb()?),
 
@@ -2968,10 +3390,6 @@ fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
             a: c.idx()?,
             b: c.idx()?,
         },
-        op::CALL => Inst::Call {
-            func: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        },
         op::REF_FUNC => Inst::RefFunc { func: c.idx()? },
         op::FMA => {
             let ty = match c.byte()? {
@@ -2990,63 +3408,13 @@ fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
             op: FToI::from_index(b - op::FTOI_TRAP).ok_or(DecodeError::BadOpcode(b))?,
             a: c.idx()?,
         },
-        op::CALL_INDIRECT => Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-            // Interned signature: a single `types` index (FuncType interning, #922).
-            ty: c.idx()?,
-            idx: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        })),
-        op::CAP_CALL => Inst::CapCall(Box::new(temen_ir::CapCall {
-            type_id: c.idx()?,
-            op: c.idx()?,
-            sig: c.idx()?,
-            handle: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        })),
-        op::CALL_IMPORT => Inst::CallImport(Box::new(temen_ir::CallImport {
-            import: c.idx()?,
-            op: c.idx()?,
-            sig: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        })),
-        op::CALL_SYM => Inst::CallSym(Box::new(temen_ir::CallSym {
-            import: c.idx()?,
-            sig: c.idx()?,
-            handle: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        })),
         // v9 link-form data addresses: object-dialect only — in a runnable module these bytes
         // fall through to the BadOpcode arm (the guard fails), exactly as under v8.
         op::DATA_SELF if object => Inst::DataSelf {
             offset: c.uleb()?,
             tls: c.flag()?,
         },
-        op::DATA_SYM if object => {
-            // The name is raw length-prefixed bytes (matching the IR — not UTF-8 checked, unlike
-            // section name strings; the linker compares bytes).
-            let len = c.count()?;
-            let name = c.take(len)?.into();
-            let addend = c.sleb()?;
-            Inst::DataSym(Box::new(temen_ir::DataSym {
-                name,
-                addend,
-                tls: c.flag()?,
-            }))
-        }
         op::DATA_TOP if object => Inst::DataTop,
-        op::REF_SYM if object => {
-            let len = c.count()?;
-            Inst::RefSym {
-                name: c.take(len)?.into(),
-            }
-        }
-        op::CALL_IMPORT_DYN => Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
-            ty: c.idx()?,
-            op: c.idx()?,
-            sig: c.idx()?,
-            handle: c.idx()?,
-            args: decode_idxs(c)?.into(),
-        })),
         op::EXPORT_HANDLE => Inst::ExportHandle { export: c.idx()? },
         op::CAP_SELF_TYPE_ID => Inst::CapSelfTypeId { ty: c.idx()? },
         op::CAP_SELF_COVERS => Inst::CapSelfCovers {
@@ -3175,7 +3543,7 @@ fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
         },
 
         other => return Err(DecodeError::BadOpcode(other)),
-    })
+    }))
 }
 
 fn fbin(ty: FloatTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
@@ -3269,17 +3637,33 @@ fn int_un(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
 }
 
 fn decode_term(c: &mut Cursor) -> Result<Terminator, DecodeError> {
+    let mut vals = core::mem::take(&mut c.spare.idxs);
+    let mut edges = core::mem::take(&mut c.spare.stream_edges);
+    vals.clear();
+    edges.clear();
+    let res =
+        decode_term_stream(c, &mut vals, &mut edges).map(|st| st.into_terminator(&vals, &edges));
+    c.spare.idxs = vals;
+    c.spare.stream_edges = edges;
+    res
+}
+
+fn decode_term_stream(
+    c: &mut Cursor,
+    vals: &mut Vec<ValIdx>,
+    edges: &mut Vec<StreamEdge>,
+) -> Result<StreamTerm, DecodeError> {
     let b = c.byte()?;
     Ok(match b {
         op::BR => {
-            let (target, args) = decode_edge(c)?;
-            Terminator::Br { target, args }
+            let (target, args) = decode_edge_into(c, vals)?;
+            StreamTerm::Br { target, args }
         }
         op::BR_IF => {
             let cond = c.idx()?;
-            let (then_blk, then_args) = decode_edge(c)?;
-            let (else_blk, else_args) = decode_edge(c)?;
-            Terminator::BrIf {
+            let (then_blk, then_args) = decode_edge_into(c, vals)?;
+            let (else_blk, else_args) = decode_edge_into(c, vals)?;
+            StreamTerm::BrIf {
                 cond,
                 then_blk,
                 then_args,
@@ -3290,34 +3674,49 @@ fn decode_term(c: &mut Cursor) -> Result<Terminator, DecodeError> {
         op::BR_TABLE => {
             let idx = c.idx()?;
             let n = c.count()?;
-            let targets = c.list(n, |s| &mut s.targets, decode_edge)?;
-            let default = decode_edge(c)?;
-            Terminator::BrTable {
+            for _ in 0..n {
+                edges.push(decode_edge_into(c, vals)?);
+            }
+            let targets_len = u32::try_from(edges.len()).map_err(|_| DecodeError::CountTooLarge)?;
+            let default = decode_edge_into(c, vals)?;
+            StreamTerm::BrTable {
                 idx,
-                targets,
+                targets_len,
                 default,
             }
         }
-        op::RETURN => Terminator::Return(decode_idxs(c)?),
-        op::RETURN_CALL => Terminator::ReturnCall {
+        op::RETURN => StreamTerm::Return(decode_idxs_into(c, vals)?),
+        op::RETURN_CALL => StreamTerm::ReturnCall {
             func: c.idx()?,
-            args: decode_idxs(c)?,
+            args: decode_idxs_into(c, vals)?,
         },
-        op::RETURN_CALL_INDIRECT => Terminator::ReturnCallIndirect {
+        op::RETURN_CALL_INDIRECT => StreamTerm::ReturnCallIndirect {
             // Interned signature: a single `types` index (FuncType interning, #922).
             ty: c.idx()?,
             idx: c.idx()?,
-            args: decode_idxs(c)?,
+            args: decode_idxs_into(c, vals)?,
         },
-        op::UNREACHABLE => Terminator::Unreachable,
+        op::UNREACHABLE => StreamTerm::Unreachable,
         other => return Err(DecodeError::BadOpcode(other)),
     })
 }
 
-fn decode_edge(c: &mut Cursor) -> Result<Edge, DecodeError> {
+fn decode_edge_into(c: &mut Cursor, vals: &mut Vec<ValIdx>) -> Result<StreamEdge, DecodeError> {
     let target = c.idx()?;
-    let args = decode_idxs(c)?;
+    let args = decode_idxs_into(c, vals)?;
     Ok((target, args))
+}
+
+fn decode_idxs_into(c: &mut Cursor, out: &mut Vec<ValIdx>) -> Result<ValSpan, DecodeError> {
+    let n = c.count()?;
+    let start = out.len();
+    for _ in 0..n {
+        out.push(c.idx()?);
+    }
+    Ok(ValSpan {
+        start: u32::try_from(start).map_err(|_| DecodeError::CountTooLarge)?,
+        len: u32::try_from(out.len() - start).map_err(|_| DecodeError::CountTooLarge)?,
+    })
 }
 
 fn decode_types(c: &mut Cursor) -> Result<Vec<ValType>, DecodeError> {
@@ -3338,11 +3737,6 @@ fn decode_type(c: &mut Cursor) -> Result<ValType, DecodeError> {
     })
 }
 
-fn decode_idxs(c: &mut Cursor) -> Result<Vec<u32>, DecodeError> {
-    let n = c.count()?;
-    c.list(n, |s| &mut s.idxs, |c| c.idx())
-}
-
 /// A bounds-checked forward cursor. All reads return `Err` past the end.
 struct Cursor<'a> {
     bytes: &'a [u8],
@@ -3357,7 +3751,7 @@ struct Spare {
     blocks: Vec<Block>,
     captures: Vec<(BlockIdx, ValIdx)>,
     insts: Vec<Inst>,
-    targets: Vec<Edge>,
+    stream_edges: Vec<StreamEdge>,
     types: Vec<ValType>,
     idxs: Vec<ValIdx>,
 }
@@ -4790,5 +5184,175 @@ mod body_length_tests {
             ),
             digest256(&raw)
         );
+    }
+
+    /// #3473: `FuncStream` (`StreamInst` + `StreamTerm`) decodes every variable-length/boxed
+    /// opcode and every terminator variant identically to `decode_unit`, and `ScannedModule`'s
+    /// flat `sig_types`/`sig_spans` pool matches every function's signature.
+    #[test]
+    fn func_stream_round_trips_all_streaming_insts_and_terms_3473() {
+        let mut m = module(vec![
+            Func {
+                params: vec![ValType::I32, ValType::V128],
+                results: vec![ValType::I64],
+                blocks: vec![
+                    Block {
+                        parent: 0,
+                        params: vec![ValType::I32, ValType::V128],
+                        captures: vec![],
+                        insts: vec![
+                            Inst::Call {
+                                func: 1,
+                                args: vec![0].into_boxed_slice(),
+                            },
+                            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
+                                ty: 0,
+                                idx: 0,
+                                args: vec![0, 2].into_boxed_slice(),
+                            })),
+                            Inst::CapCall(Box::new(temen_ir::CapCall {
+                                type_id: 1,
+                                op: 2,
+                                sig: 0,
+                                handle: 0,
+                                args: vec![0].into_boxed_slice(),
+                            })),
+                            Inst::CallImport(Box::new(temen_ir::CallImport {
+                                import: 0,
+                                op: 0,
+                                sig: 0,
+                                args: vec![0].into_boxed_slice(),
+                            })),
+                            Inst::CallSym(Box::new(temen_ir::CallSym {
+                                import: 0,
+                                sig: 0,
+                                handle: 0,
+                                args: vec![0].into_boxed_slice(),
+                            })),
+                            Inst::DataSym(Box::new(temen_ir::DataSym {
+                                name: b"sym_data".to_vec().into_boxed_slice(),
+                                addend: -16,
+                                tls: true,
+                            })),
+                            Inst::RefSym {
+                                name: b"sym_fn".to_vec().into_boxed_slice(),
+                            },
+                            Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
+                                ty: 1,
+                                op: 0,
+                                sig: 0,
+                                handle: 0,
+                                args: vec![0].into_boxed_slice(),
+                            })),
+                            Inst::Shuffle {
+                                lanes: Box::new([
+                                    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
+                                ]),
+                                a: 1,
+                                b: 1,
+                            },
+                        ],
+                        term: Terminator::BrTable {
+                            idx: 0,
+                            targets: vec![(1, vec![0]), (2, vec![0])],
+                            default: (3, vec![]),
+                        },
+                    },
+                    Block {
+                        parent: 0,
+                        params: vec![ValType::I32],
+                        captures: vec![(0, 0)],
+                        insts: vec![],
+                        term: Terminator::BrIf {
+                            cond: 0,
+                            then_blk: 2,
+                            then_args: vec![1],
+                            else_blk: 3,
+                            else_args: vec![],
+                        },
+                    },
+                    Block {
+                        parent: 0,
+                        params: vec![ValType::I32],
+                        captures: vec![],
+                        insts: vec![],
+                        term: Terminator::ReturnCall {
+                            func: 1,
+                            args: vec![0],
+                        },
+                    },
+                    Block {
+                        parent: 0,
+                        params: vec![],
+                        captures: vec![(0, 0)],
+                        insts: vec![],
+                        term: Terminator::ReturnCallIndirect {
+                            ty: 0,
+                            idx: 0,
+                            args: vec![0],
+                        },
+                    },
+                ],
+            },
+            Func {
+                params: vec![ValType::I32],
+                results: vec![ValType::I64],
+                blocks: vec![Block {
+                    parent: 0,
+                    params: vec![ValType::I32],
+                    captures: vec![],
+                    insts: vec![Inst::ConstI64(42)],
+                    term: Terminator::Return(vec![1]),
+                }],
+            },
+        ]);
+        m.types.push(temen_ir::TypeEntry::Func(temen_ir::FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I64],
+        }));
+
+        let wire = encode_unit(&m);
+        let scanned = scan_unit(&wire).expect("scan_unit");
+        assert_eq!(scanned.func_count(), m.funcs.len());
+        for (fi, f) in m.funcs.iter().enumerate() {
+            assert_eq!(scanned.func_params(fi), f.params.as_slice());
+            assert_eq!(scanned.func_results(fi), f.results.as_slice());
+            assert_eq!(
+                scanned.func_sig(fi),
+                Some((f.params.as_slice(), f.results.as_slice()))
+            );
+        }
+        assert_eq!(scanned.stub_funcs().len(), m.funcs.len());
+
+        // Stream every function and materialize via into_inst/into_terminator; must match AST.
+        let mut stream = FuncStream::new();
+        let mut params = Vec::new();
+        let mut captures = Vec::new();
+        for (fi, f) in m.funcs.iter().enumerate() {
+            let nblocks = stream
+                .open(scanned.bodies[fi], scanned.body_blocks_off[fi], true)
+                .expect("open");
+            assert_eq!(nblocks, f.blocks.len());
+            let mut bi_seen = 0;
+            while let Some((bi, parent, ninsts)) = stream
+                .next_block(&mut params, &mut captures)
+                .expect("block")
+            {
+                assert_eq!(bi as usize, bi_seen);
+                let blk = &f.blocks[bi_seen];
+                assert_eq!(parent, blk.parent);
+                assert_eq!(params, blk.params);
+                assert_eq!(captures, blk.captures);
+                assert_eq!(ninsts, blk.insts.len());
+                for want in &blk.insts {
+                    let si = stream.next_inst().expect("inst");
+                    assert_eq!(&si.into_inst(&stream.vals), want);
+                }
+                let st = stream.read_term().expect("term");
+                assert_eq!(st.into_terminator(&stream.vals, stream.edges()), blk.term);
+                bi_seen += 1;
+            }
+            stream.finish().expect("finish");
+        }
     }
 }

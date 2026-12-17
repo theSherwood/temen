@@ -717,13 +717,17 @@ pub struct CompiledFunc {
     /// 1:1 with `ops`: `(block, inst)` IR location for every bytecode PC (`inst == block.insts.len()`
     /// for terminators), used by the debugger and trap backtraces (`#3203`).
     pub pc_to_ir: Vec<(u32, u32)>,
-    /// Per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`, `WindowVia`).
-    pub val_regs: Vec<Vec<u32>>,
-    /// Per-block SSA `ValIdx -> defining inst + 1` (`0` for block params and captures, `ii + 1`
-    /// for results of instruction `ii`) so debugger reads return `None` before the defining
-    /// instruction has executed.
-    pub val_def_inst: Vec<Vec<u32>>,
+    /// Flat per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`,
+    /// `WindowVia`), sliced per block by [`Code::block_val_spans`] (`#3473`).
+    pub val_regs: Vec<u32>,
+    /// Flat per-block SSA `ValIdx -> defining inst + 1` (`0` for block params and captures,
+    /// `ii + 1` for results of instruction `ii`) so debugger reads return `None` before the
+    /// defining instruction has executed.
+    pub val_def_inst: Vec<u32>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<CompiledFunc>() == 256);
 
 /// Initial static data segment copied into a fresh domain window.
 #[derive(Clone, Debug)]
@@ -783,9 +787,44 @@ pub struct Code {
     /// out-of-line from [`CompiledFunc`] so hot dispatch stride and layout are unchanged.
     /// Used only by host-captured `FrameSnap` capture & untrusted thaw validation (`#3318`, `#3034`).
     pub func_reg_types: Vec<Vec<temen_ir::ValType>>,
+    /// Cold per-function block span `(start, end)` into [`Self::block_val_spans`], stored
+    /// out-of-line from [`CompiledFunc`] so hot dispatch stride stays 256 bytes (`#3473`).
+    pub func_block_spans: Vec<(u32, u32)>,
+    /// Flat per-block `(start, end)` spans into each function's `val_regs` / `val_def_inst`.
+    pub block_val_spans: Vec<(u32, u32)>,
 }
 
 impl Code {
+    /// Register assigned to SSA `(block, val_idx)` in `func`.
+    #[inline]
+    pub fn val_reg(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
+        let cf = self.funcs.get(func as usize)?;
+        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
+        let &(lo, hi) = self
+            .block_val_spans
+            .get(flo as usize..fhi as usize)?
+            .get(block as usize)?;
+        cf.val_regs
+            .get(lo as usize..hi as usize)?
+            .get(val_idx as usize)
+            .copied()
+    }
+
+    /// Defining `inst + 1` (`0` for block params/captures) for SSA `(block, val_idx)` in `func`.
+    #[inline]
+    pub fn val_def(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
+        let cf = self.funcs.get(func as usize)?;
+        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
+        let &(lo, hi) = self
+            .block_val_spans
+            .get(flo as usize..fhi as usize)?
+            .get(block as usize)?;
+        cf.val_def_inst
+            .get(lo as usize..hi as usize)?
+            .get(val_idx as usize)
+            .copied()
+    }
+
     /// Look up an exported function index by name.
     pub fn export_func(&self, name: &str) -> Option<u32> {
         self.exports
@@ -852,7 +891,14 @@ impl BcPicIndex {
 
 /// Compile a verified [`Module`] into [`Code`].
 pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
-    compile_module_inner(m, None, None)
+    compile_module_inner(m, None, None, None)
+}
+
+/// Compile an already-`Arc`-wrapped verified [`Module`] into [`Code`] without cloning the AST
+/// (`#3473`).
+pub fn compile_module_arc(m: std::sync::Arc<Module>) -> Result<Code, CompileError> {
+    let m_ref = std::sync::Arc::clone(&m);
+    compile_module_inner(&m_ref, Some(m), None, None)
 }
 
 /// Compile a verified [`Module`] or §22 guest-JIT unit into [`Code`].
@@ -863,17 +909,24 @@ pub fn compile_module_with_ref_slots(
     m: &Module,
     ref_func_slots: Option<&[u32]>,
 ) -> Result<Code, CompileError> {
-    compile_module_inner(m, ref_func_slots, None)
+    compile_module_inner(m, None, ref_func_slots, None)
 }
 
 /// Compile a verified object-dialect [`temen_ir::LinkUnit`] **once** into a position-independent
 /// [`Code`] artifact for Stage 4 shared libraries (`#3192`).
 pub fn compile_library(unit: &temen_ir::LinkUnit) -> Result<Code, CompileError> {
-    compile_module_inner(&unit.module, None, Some(unit))
+    compile_module_inner(&unit.module, None, None, Some(unit))
+}
+
+#[derive(Default)]
+struct CompileFuncScratch {
+    block_pcs: Vec<u32>,
+    edge_targets: Vec<u32>,
 }
 
 fn compile_module_inner(
     m: &Module,
+    owned_arc: Option<std::sync::Arc<Module>>,
     ref_func_slots: Option<&[u32]>,
     pic_unit: Option<&temen_ir::LinkUnit>,
 ) -> Result<Code, CompileError> {
@@ -886,7 +939,12 @@ fn compile_module_inner(
         .collect();
     let mut funcs = Vec::with_capacity(m.funcs.len());
     let mut func_reg_types = Vec::with_capacity(m.funcs.len());
+    let mut func_block_spans = Vec::with_capacity(m.funcs.len());
+    let total_blocks: usize = m.funcs.iter().map(|f| f.blocks.len()).sum();
+    let mut block_val_spans = Vec::with_capacity(total_blocks);
+    let mut scratch = CompileFuncScratch::default();
     for (idx, f) in m.funcs.iter().enumerate() {
+        let flo = block_val_spans.len() as u32;
         let (cf, rtypes) = compile_func(
             m,
             idx as u32,
@@ -895,9 +953,13 @@ fn compile_module_inner(
             func_type_ids[idx],
             ref_func_slots,
             pic_index.as_ref(),
+            &mut scratch,
+            &mut block_val_spans,
         )?;
+        let fhi = block_val_spans.len() as u32;
         funcs.push(cf);
         func_reg_types.push(rtypes);
+        func_block_spans.push((flo, fhi));
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
     let initial_data = m
@@ -959,12 +1021,15 @@ fn compile_module_inner(
         impl_exports: m.impl_exports.clone(),
         child_entry_ok,
         source_module: (ref_func_slots.is_none() && pic_unit.is_none())
-            .then(|| std::sync::Arc::new(m.clone())),
+            .then(|| owned_arc.unwrap_or_else(|| std::sync::Arc::new(m.clone()))),
         pic_meta,
         func_reg_types,
+        func_block_spans,
+        block_val_spans,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_func(
     m: &Module,
     func_idx: u32,
@@ -973,6 +1038,8 @@ fn compile_func(
     type_id: TypeId,
     ref_func_slots: Option<&[u32]>,
     pic_index: Option<&BcPicIndex>,
+    scratch: &mut CompileFuncScratch,
+    out_block_val_spans: &mut Vec<(u32, u32)>,
 ) -> Result<(CompiledFunc, Vec<temen_ir::ValType>), CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
@@ -985,21 +1052,27 @@ fn compile_func(
         .ok_or(CompileError::TooManyRegs(func_idx))?;
     let val_regs = layout.val_regs;
     let val_def_inst = layout.val_def_inst;
+    let block_val_spans = layout.block_val_spans;
     let param_bases = layout.param_bases;
     let reg_types = layout.reg_types;
     let next_reg = layout.num_regs;
 
     // Pass 2: emit instructions per block, recording each block's starting PC and pending
     // branch edge targets to patch in Pass 3.
-    let mut ops: Vec<BcOp> = Vec::new();
-    let mut pc_to_ir: Vec<(u32, u32)> = Vec::new();
-    let mut edges: Vec<BranchEdge> = Vec::new();
-    let mut edge_targets: Vec<u32> = Vec::new();
+    let est_ops: usize = f.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    let mut ops: Vec<BcOp> = Vec::with_capacity(est_ops);
+    let mut pc_to_ir: Vec<(u32, u32)> = Vec::with_capacity(est_ops);
+    let mut edges: Vec<BranchEdge> = Vec::with_capacity(f.blocks.len());
     let mut moves: Vec<RegMove> = Vec::new();
     let mut arg_regs: Vec<u32> = Vec::new();
     let mut v128_pool: Vec<[u8; 16]> = Vec::new();
     let mut cmpxchg_ops: Vec<CmpxchgOp> = Vec::new();
-    let mut block_pcs: Vec<u32> = Vec::with_capacity(f.blocks.len());
+    scratch.block_pcs.clear();
+    scratch.block_pcs.reserve(f.blocks.len());
+    scratch.edge_targets.clear();
+    scratch.edge_targets.reserve(f.blocks.len());
+    let block_pcs = &mut scratch.block_pcs;
+    let edge_targets = &mut scratch.edge_targets;
 
     let push_args = |arg_regs: &mut Vec<u32>, map: &[u32], args: &[ValIdx]| -> (u32, u16) {
         let start = arg_regs.len() as u32;
@@ -1057,11 +1130,12 @@ fn compile_func(
 
     for (bi, b) in f.blocks.iter().enumerate() {
         block_pcs.push(ops.len() as u32);
-        let map = &val_regs[bi];
+        let (vlo, vhi) = block_val_spans[bi];
+        let map = &val_regs[vlo as usize..vhi as usize];
         let mut cursor = b.params.len() + b.captures.len();
         let r = |v: ValIdx| map[v as usize];
 
-        let defs = &val_def_inst[bi];
+        let defs = &val_def_inst[vlo as usize..vhi as usize];
         for (ii, inst) in b.insts.iter().enumerate() {
             let target_def = (ii as u32).saturating_add(1);
             let mut nres = 0u32;
@@ -1956,7 +2030,7 @@ fn compile_func(
             Terminator::Br { target, args } => {
                 let edge = push_edge(
                     &mut edges,
-                    &mut edge_targets,
+                    edge_targets,
                     &mut moves,
                     bi as u32,
                     map,
@@ -1974,7 +2048,7 @@ fn compile_func(
             } => {
                 let then_edge = push_edge(
                     &mut edges,
-                    &mut edge_targets,
+                    edge_targets,
                     &mut moves,
                     bi as u32,
                     map,
@@ -1983,7 +2057,7 @@ fn compile_func(
                 );
                 let else_edge = push_edge(
                     &mut edges,
-                    &mut edge_targets,
+                    edge_targets,
                     &mut moves,
                     bi as u32,
                     map,
@@ -2005,7 +2079,7 @@ fn compile_func(
                 for (t_blk, t_args) in targets {
                     push_edge(
                         &mut edges,
-                        &mut edge_targets,
+                        edge_targets,
                         &mut moves,
                         bi as u32,
                         map,
@@ -2015,7 +2089,7 @@ fn compile_func(
                 }
                 let default_edge = push_edge(
                     &mut edges,
-                    &mut edge_targets,
+                    edge_targets,
                     &mut moves,
                     bi as u32,
                     map,
@@ -2065,6 +2139,7 @@ fn compile_func(
         edge.target_pc = block_pcs[*target_blk as usize];
     }
 
+    out_block_val_spans.extend_from_slice(&block_val_spans);
     Ok((
         CompiledFunc {
             num_params: f.params.len() as u16,

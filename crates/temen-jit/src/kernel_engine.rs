@@ -6790,15 +6790,7 @@ fn build_wire_stub(
             (lo, lo.saturating_add(b.len()))
         })
         .collect();
-    let stub_funcs: Vec<Func> = scanned
-        .func_sigs
-        .into_iter()
-        .map(|ft| Func {
-            params: ft.params,
-            results: ft.results,
-            blocks: Vec::new(),
-        })
-        .collect();
+    let stub_funcs: Vec<Func> = scanned.stub_funcs();
     let stub_link_unit = is_library.then(|| temen_ir::LinkUnit {
         module: IrModule::default(),
         exports: scanned
@@ -6869,7 +6861,7 @@ fn compile_kernel_from_wire_inner(
         .debug_info
         .as_ref()
         .is_some_and(|di| !di.locs.is_empty() || !di.vars.is_empty());
-    let use_wire_lazy = opts.lazy && !has_debug && !scanned.func_sigs.is_empty();
+    let use_wire_lazy = opts.lazy && !has_debug && scanned.func_count() > 0;
     let digest = opts.precomputed_digest.or_else(|| {
         if is_library {
             Some(temen_encode::link_unit_wire_digest(
@@ -6902,7 +6894,7 @@ fn compile_kernel_from_wire_inner(
                 min_reserved,
             );
             dir.load(&key).filter(|emitted| {
-                emitted.func_count() == scanned.func_sigs.len()
+                emitted.func_count() == scanned.func_count()
                     && (!is_library || emitted.pic_facts.is_some())
             })
         } else {
@@ -8937,7 +8929,7 @@ impl<'a> FreezeCtx<'a> {
             for &(ab, av) in &other.captures {
                 let abu = ab as usize;
                 let avu = av as usize;
-                if abu < n && avu < layout.val_regs[abu].len() {
+                if abu < n && layout.block_regs(abu).is_some_and(|r| avu < r.len()) {
                     captures.push((abu, avu));
                 }
             }
@@ -10272,7 +10264,7 @@ fn emit_freeze_stub(
         FreezeSite::Entry { params } => {
             let mut live = std::collections::BTreeMap::new();
             for (i, &pv) in params.iter().enumerate() {
-                if let Some(&reg) = fctx.layout.val_regs.first().and_then(|v| v.get(i)) {
+                if let Some(reg) = fctx.layout.val_reg(0, i) {
                     live.insert(reg, pv);
                 }
             }
@@ -10287,13 +10279,13 @@ fn emit_freeze_stub(
             let t = target as usize;
             let mut live = std::collections::BTreeMap::new();
             for (k, &arg_idx) in edge_args.iter().enumerate() {
-                if let Some(&reg) = fctx.layout.val_regs.get(t).and_then(|v| v.get(k)) {
+                if let Some(reg) = fctx.layout.val_reg(t, k) {
                     live.insert(reg, vals[arg_idx as usize]);
                 }
             }
             fctx.for_each_live_in(t, |anc, av| {
                 if fctx.strictly_dominates(anc, t) {
-                    let reg = fctx.layout.val_regs[anc][av];
+                    let reg = fctx.layout.val_reg(anc, av).unwrap();
                     live.entry(reg)
                         .or_insert_with(|| block_vals.read(anc, av, b));
                 }
@@ -10326,18 +10318,19 @@ fn emit_freeze_stub(
             }
             blk.term.for_each_operand(&mut note);
             let mut live = std::collections::BTreeMap::new();
+            let bi_regs = fctx.layout.block_regs(bi).unwrap();
             for av in live_local {
-                let reg = fctx.layout.val_regs[bi][av];
+                let reg = bi_regs[av];
                 live.insert(reg, vals[av]);
             }
             fctx.for_each_live_out(bi, |ab, av| {
                 if ab == bi {
                     if av < defined {
-                        let reg = fctx.layout.val_regs[bi][av];
+                        let reg = bi_regs[av];
                         live.entry(reg).or_insert(vals[av]);
                     }
                 } else if fctx.strictly_dominates(ab, bi) {
-                    let reg = fctx.layout.val_regs[ab][av];
+                    let reg = fctx.layout.val_reg(ab, av).unwrap();
                     live.entry(reg)
                         .or_insert_with(|| block_vals.read(ab, av, b));
                 }

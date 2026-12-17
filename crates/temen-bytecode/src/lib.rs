@@ -18,8 +18,8 @@ pub mod tierup;
 pub mod vm;
 
 pub use compile::{
-    compile_library, compile_module, compile_module_with_ref_slots, BcPicMeta, Code, CompileError,
-    CompiledFunc,
+    compile_library, compile_module, compile_module_arc, compile_module_with_ref_slots, BcPicMeta,
+    Code, CompileError, CompiledFunc,
 };
 pub use debug::{
     bind_line, bind_line_with_line, func_name, inspect_mem_access, inspect_mem_event,

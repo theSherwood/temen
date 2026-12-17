@@ -235,13 +235,12 @@ impl FuncSigTable for [Func] {
     }
 }
 
-impl FuncSigTable for [temen_ir::FuncType] {
+impl FuncSigTable for temen_encode::ScannedModule<'_> {
     fn len(&self) -> usize {
-        self.len()
+        self.func_count()
     }
     fn sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])> {
-        let f = self.get(idx)?;
-        Some((&f.params, &f.results))
+        self.func_sig(idx)
     }
 }
 
@@ -285,15 +284,10 @@ pub fn verify_scanned_meta(m: &temen_encode::ScannedModule<'_>) -> Result<(), En
         &m.data_exports,
         &m.imports,
         &m.types,
-        m.func_sigs.len(),
+        m.func_count(),
         m.object,
     )?;
-    verify_post_body_meta(
-        &m.exports,
-        &m.impl_exports,
-        &m.types,
-        m.func_sigs.as_slice(),
-    )?;
+    verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m)?;
     Ok(())
 }
 
@@ -303,17 +297,21 @@ pub fn verify_scanned_func_at(
     m: &temen_encode::ScannedModule<'_>,
     fi: usize,
 ) -> Result<(), EncodedVerifyError> {
-    if fi >= m.bodies.len() || fi >= m.func_sigs.len() {
+    if fi >= m.bodies.len() || fi >= m.func_count() {
         return Err(temen_encode::DecodeError::UnexpectedEof.into());
     }
     let mut scratch = StreamScratch::default();
+    let (f_params, f_results) = m
+        .func_sig(fi)
+        .ok_or(temen_encode::DecodeError::UnexpectedEof)?;
     verify_scanned_func(
         fi as u32,
         m.bodies[fi],
         m.body_blocks_off[fi],
         m.object,
-        &m.func_sigs[fi],
-        m.func_sigs.as_slice(),
+        f_params,
+        f_results,
+        m,
         &m.imports,
         &m.types,
         m.impl_exports.len(),
@@ -346,16 +344,11 @@ pub fn verify_scanned_module_on(
         &m.data_exports,
         &m.imports,
         &m.types,
-        m.func_sigs.len(),
+        m.func_count(),
         m.object,
     )?;
     verify_scanned_funcs(m, threads)?;
-    verify_post_body_meta(
-        &m.exports,
-        &m.impl_exports,
-        &m.types,
-        m.func_sigs.as_slice(),
-    )?;
+    verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m)?;
     Ok(())
 }
 
@@ -765,13 +758,17 @@ fn verify_scanned_funcs<'a>(
 ) -> Result<(), EncodedVerifyError> {
     let has_memory = m.memory.is_some();
     let check = |scratch: &mut StreamScratch<'a>, fi: usize| {
+        let (f_params, f_results) = m
+            .func_sig(fi)
+            .ok_or(temen_encode::DecodeError::UnexpectedEof)?;
         verify_scanned_func(
             fi as u32,
             m.bodies[fi],
             m.body_blocks_off[fi],
             m.object,
-            &m.func_sigs[fi],
-            m.func_sigs.as_slice(),
+            f_params,
+            f_results,
+            m,
             &m.imports,
             &m.types,
             m.impl_exports.len(),
@@ -783,13 +780,14 @@ fn verify_scanned_funcs<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_scanned_func<'a>(
+fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
     fi: u32,
     body: &'a [u8],
     blocks_off: usize,
     object: bool,
-    f_sig: &temen_ir::FuncType,
-    funcs: &[temen_ir::FuncType],
+    f_params: &[ValType],
+    f_results: &[ValType],
+    funcs: &F,
     imports: &[temen_ir::Import],
     type_section: &[temen_ir::TypeEntry],
     n_impl_exports: usize,
@@ -816,7 +814,7 @@ fn verify_scanned_func<'a>(
         .stream
         .next_block(&mut s.cur_params, &mut s.cur_captures)?
     {
-        if bi == 0 && s.cur_params.as_slice() != f_sig.params.as_slice() {
+        if bi == 0 && s.cur_params.as_slice() != f_params {
             return Err(VerifyError::EntryParamsMismatch { func: fi }.into());
         }
         if parent as usize >= (bi as usize).max(1) {
@@ -861,17 +859,17 @@ fn verify_scanned_func<'a>(
 
         for _ in 0..ninsts {
             let inst = s.stream.next_inst()?;
-            type_inst(
+            type_stream_inst(
                 fi,
                 bi,
                 &inst,
+                &s.stream,
                 &s.types[lo..],
                 has_memory,
                 funcs,
                 imports,
                 type_section,
                 n_impl_exports,
-                true,
             )?
             .append_to(&mut s.types);
         }
@@ -879,13 +877,14 @@ fn verify_scanned_func<'a>(
         let term = s.stream.read_term()?;
         let deferred_edges = &mut s.deferred_edges;
         let deferred_edge_tys = &mut s.deferred_edge_tys;
-        check_terminator(
+        check_stream_terminator(
             fi,
             bi,
-            &term,
+            term,
+            &s.stream,
             &s.types[lo..],
             type_section,
-            &f_sig.results,
+            f_results,
             funcs,
             |cx, target, args| {
                 let e_lo = deferred_edge_tys.len();
@@ -1312,17 +1311,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
     // #2534 — every host-dispatched call fits the JIT's argument buffer (`CAP_MAX_ARITY` words each
     // way). A signature index that names no function is the arm's own `CallSigInvalid` below.
     if let (true, Some((sig, _))) = (check, inst.host_call()) {
-        if let Some(ft) = func_sig(type_section, sig) {
-            if ft.params.len() > temen_ir::CAP_MAX_ARITY
-                || ft.results.len() > temen_ir::CAP_MAX_ARITY
-            {
-                return Err(VerifyError::HostCallArity {
-                    func: fi,
-                    block: bi,
-                    sig,
-                });
-            }
-        }
+        check_host_call_arity(&cx, type_section, sig)?;
     }
     // `Store` is the only instruction that yields no value; handle it up front so the
     // main match can produce a single result type.
@@ -1434,134 +1423,28 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         // check `call.cap` cannot have (its sig is self-asserted). No handle operand (v8): the slot
         // binding identifies the capability. Appends the interned sig's result row.
         Inst::CallImport(c) => {
-            let temen_ir::CallImport {
-                import,
-                op,
-                sig,
-                args,
-            } = &**c;
-            if check {
-                if imports.get(*import as usize).is_none() {
-                    return Err(VerifyError::UnresolvedImport {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                // §3.5: resolve the consumer-local op through the import's declared shape + the type
-                // section (op range + exact signature), then require the interned `sig` to agree.
-                let Some(want) = import_op_sig(imports, type_section, *import, *op) else {
-                    return Err(VerifyError::ImportOpOutOfRange {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                        op: *op,
-                    });
-                };
-                let Some(sig_ft) = func_sig(type_section, *sig) else {
-                    return Err(VerifyError::CallSigInvalid {
-                        func: fi,
-                        block: bi,
-                        sig: *sig,
-                    });
-                };
-                if want != sig_ft {
-                    return Err(VerifyError::ImportSigMismatch {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                cx.check_args(args, &sig_ft.params)?;
-                return Ok(InstResults::Row(&sig_ft.results));
-            }
-            return Ok(row_or_none(func_sig(type_section, *sig)));
+            return check_call_import(&cx, imports, type_section, c.import, c.op, c.sig, &c.args);
         }
         // §3.5 dynamic-mode dispatch by type-section reference: `ty` names a well-formed interface,
         // `op` in range, and the self-describing `sig` equals the resolution — the same
         // canonical-interface check as static mode, at load.
         Inst::CallImportDyn(c) => {
-            let temen_ir::CallImportDyn {
-                ty,
-                op,
-                sig,
-                handle,
-                args,
-            } = &**c;
-            if check {
-                let Some(want) = iface_op_sig(type_section, *ty, *op) else {
-                    return Err(VerifyError::DynIfaceInvalid {
-                        func: fi,
-                        block: bi,
-                        ty: *ty,
-                    });
-                };
-                let Some(sig_ft) = func_sig(type_section, *sig) else {
-                    return Err(VerifyError::CallSigInvalid {
-                        func: fi,
-                        block: bi,
-                        sig: *sig,
-                    });
-                };
-                if want != sig_ft {
-                    return Err(VerifyError::DynIfaceInvalid {
-                        func: fi,
-                        block: bi,
-                        ty: *ty,
-                    });
-                }
-                cx.expect(*handle, ValType::I32)?;
-                cx.check_args(args, &sig_ft.params)?;
-                return Ok(InstResults::Row(&sig_ft.results));
-            }
-            return Ok(row_or_none(func_sig(type_section, *sig)));
+            return check_call_import_dyn(&cx, type_section, c.ty, c.op, c.sig, c.handle, &c.args);
         }
         // §7/§22 symbolic call (v8): `call.sym` verifies exactly like a *flat* manifest import call
         // (op 0), plus its legacy handle operand (i32, ignored by manifest dispatch — live only to
         // the linker). Executable when the instance binds the name; the linker's rewrite target when
         // resolved first. One rule, both consumers.
         Inst::CallSym(c) => {
-            let temen_ir::CallSym {
-                import,
-                sig,
-                handle,
-                args,
-            } = &**c;
-            if check {
-                if imports.get(*import as usize).is_none() {
-                    return Err(VerifyError::UnresolvedImport {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                let Some(want) = import_op_sig(imports, type_section, *import, 0) else {
-                    return Err(VerifyError::ImportOpOutOfRange {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                        op: 0,
-                    });
-                };
-                let Some(sig_ft) = func_sig(type_section, *sig) else {
-                    return Err(VerifyError::CallSigInvalid {
-                        func: fi,
-                        block: bi,
-                        sig: *sig,
-                    });
-                };
-                if want != sig_ft {
-                    return Err(VerifyError::ImportSigMismatch {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                cx.expect(*handle, ValType::I32)?;
-                cx.check_args(args, &sig_ft.params)?;
-                return Ok(InstResults::Row(&sig_ft.results));
-            }
-            return Ok(row_or_none(func_sig(type_section, *sig)));
+            return check_call_sym(
+                &cx,
+                imports,
+                type_section,
+                c.import,
+                c.sig,
+                c.handle,
+                &c.args,
+            );
         }
         // Phase-2 `import.attach`: the index must name a declared **rebindable** import (attaching to
         // a `required` slot would break its immutability-per-instance); the handle is an ordinary
@@ -2056,18 +1939,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             cx.expect(*mask, ValType::V128)?;
             ValType::V128
         }
-        Inst::Shuffle { lanes, a, b } => {
-            // Each byte index selects from the 32-byte `a ++ b`; ≥32 is structurally invalid.
-            if lanes.iter().any(|&l| l >= 32) {
-                return Err(VerifyError::BadSimdLane {
-                    func: fi,
-                    block: bi,
-                });
-            }
-            cx.expect(*a, ValType::V128)?;
-            cx.expect(*b, ValType::V128)?;
-            ValType::V128
-        }
+        Inst::Shuffle { lanes, a, b } => return check_shuffle(&cx, lanes, *a, *b),
         Inst::Swizzle { a, b } => {
             cx.expect(*a, ValType::V128)?;
             cx.expect(*b, ValType::V128)?;
@@ -2077,24 +1949,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         // ----- whole-module-dependent calls (results are a callee/signature row) -----
         // `call` needs the callee's signature; a dangling funcidx is rejected (and appends nothing
         // in the typing-only walk, where `result_count` also reports 0).
-        Inst::Call { func, args } => {
-            let (params, results) = match funcs.sig(*func as usize) {
-                Some(s) => s,
-                None => {
-                    return if check {
-                        Err(VerifyError::CallFuncOutOfRange {
-                            func: fi,
-                            block: bi,
-                            callee: *func,
-                        })
-                    } else {
-                        Ok(InstResults::None)
-                    };
-                }
-            };
-            cx.check_args(args, params)?;
-            return Ok(InstResults::Row(results));
-        }
+        Inst::Call { func, args } => return check_direct_call(&cx, funcs, *func, args),
         // `ref.func` materializes a function reference (`i32`); the index must name a function.
         Inst::RefFunc { func } => {
             if check && *func as usize >= funcs.len() {
@@ -2108,42 +1963,12 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         }
         // `call.dyn`: the interned `sig` (#922) must name a `Func`; `idx` is the `i32` table slot.
         Inst::CallIndirect(c) => {
-            let temen_ir::CallIndirect { ty, idx, args } = &**c;
-            if check {
-                let Some(ft) = func_sig(type_section, *ty) else {
-                    return Err(VerifyError::CallSigInvalid {
-                        func: fi,
-                        block: bi,
-                        sig: *ty,
-                    });
-                };
-                cx.expect(*idx, ValType::I32)?;
-                cx.check_args(args, &ft.params)?;
-                return Ok(InstResults::Row(&ft.results));
-            }
-            return Ok(row_or_none(func_sig(type_section, *ty)));
+            return check_call_indirect(&cx, type_section, c.ty, c.idx, &c.args);
         }
         // `call.cap`: self-asserted signature (no manifest to resolve against), so the interned `sig`
         // need only name a `Func`; the runtime use-site check (host-owned table type_id/generation)
         // carries safety, not typing. `handle` is a forgeable `i32`.
-        Inst::CapCall(c) => {
-            let temen_ir::CapCall {
-                sig, handle, args, ..
-            } = &**c;
-            if check {
-                let Some(ft) = func_sig(type_section, *sig) else {
-                    return Err(VerifyError::CallSigInvalid {
-                        func: fi,
-                        block: bi,
-                        sig: *sig,
-                    });
-                };
-                cx.expect(*handle, ValType::I32)?;
-                cx.check_args(args, &ft.params)?;
-                return Ok(InstResults::Row(&ft.results));
-            }
-            return Ok(row_or_none(func_sig(type_section, *sig)));
-        }
+        Inst::CapCall(c) => return check_cap_call(&cx, type_section, c.sig, c.handle, &c.args),
         // §12 `cont.resume` (blocking and non-blocking) appends `(status: i32, value: i64)`; the
         // `block` flag does not affect typing. `k` is a forgeable i64 fiber handle, `arg` an i64.
         Inst::ContResume { k, arg, block: _ } => {
@@ -2197,6 +2022,460 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
     Ok(InstResults::One(ty))
 }
 
+fn check_host_call_arity(
+    cx: &Cx,
+    type_section: &[temen_ir::TypeEntry],
+    sig: u32,
+) -> Result<(), VerifyError> {
+    if let Some(ft) = func_sig(type_section, sig) {
+        if ft.params.len() > temen_ir::CAP_MAX_ARITY || ft.results.len() > temen_ir::CAP_MAX_ARITY {
+            return Err(VerifyError::HostCallArity {
+                func: cx.fi,
+                block: cx.bi,
+                sig,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_shuffle(
+    cx: &Cx,
+    lanes: &[u8; 16],
+    a: ValIdx,
+    b: ValIdx,
+) -> Result<InstResults<'static>, VerifyError> {
+    // Each byte index selects from the 32-byte `a ++ b`; ≥32 is structurally invalid.
+    if lanes.iter().any(|&l| l >= 32) {
+        return Err(VerifyError::BadSimdLane {
+            func: cx.fi,
+            block: cx.bi,
+        });
+    }
+    cx.expect(a, ValType::V128)?;
+    cx.expect(b, ValType::V128)?;
+    Ok(InstResults::One(ValType::V128))
+}
+
+fn check_direct_call<'a, F: FuncSigTable + ?Sized>(
+    cx: &Cx,
+    funcs: &'a F,
+    func: u32,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    let (params, results) = match funcs.sig(func as usize) {
+        Some(s) => s,
+        None => {
+            return if cx.check {
+                Err(VerifyError::CallFuncOutOfRange {
+                    func: cx.fi,
+                    block: cx.bi,
+                    callee: func,
+                })
+            } else {
+                Ok(InstResults::None)
+            };
+        }
+    };
+    cx.check_args(args, params)?;
+    Ok(InstResults::Row(results))
+}
+
+fn check_call_indirect<'a>(
+    cx: &Cx,
+    type_section: &'a [temen_ir::TypeEntry],
+    ty: u32,
+    idx: ValIdx,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    if cx.check {
+        let Some(ft) = func_sig(type_section, ty) else {
+            return Err(VerifyError::CallSigInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                sig: ty,
+            });
+        };
+        cx.expect(idx, ValType::I32)?;
+        cx.check_args(args, &ft.params)?;
+        return Ok(InstResults::Row(&ft.results));
+    }
+    Ok(row_or_none(func_sig(type_section, ty)))
+}
+
+fn check_cap_call<'a>(
+    cx: &Cx,
+    type_section: &'a [temen_ir::TypeEntry],
+    sig: u32,
+    handle: ValIdx,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    if cx.check {
+        let Some(ft) = func_sig(type_section, sig) else {
+            return Err(VerifyError::CallSigInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                sig,
+            });
+        };
+        cx.expect(handle, ValType::I32)?;
+        cx.check_args(args, &ft.params)?;
+        return Ok(InstResults::Row(&ft.results));
+    }
+    Ok(row_or_none(func_sig(type_section, sig)))
+}
+
+fn check_call_import<'a>(
+    cx: &Cx,
+    imports: &[temen_ir::Import],
+    type_section: &'a [temen_ir::TypeEntry],
+    import: u32,
+    op: u32,
+    sig: u32,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    if cx.check {
+        if imports.get(import as usize).is_none() {
+            return Err(VerifyError::UnresolvedImport {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+            });
+        }
+        let Some(want) = import_op_sig(imports, type_section, import, op) else {
+            return Err(VerifyError::ImportOpOutOfRange {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+                op,
+            });
+        };
+        let Some(sig_ft) = func_sig(type_section, sig) else {
+            return Err(VerifyError::CallSigInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                sig,
+            });
+        };
+        if want != sig_ft {
+            return Err(VerifyError::ImportSigMismatch {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+            });
+        }
+        cx.check_args(args, &sig_ft.params)?;
+        return Ok(InstResults::Row(&sig_ft.results));
+    }
+    Ok(row_or_none(func_sig(type_section, sig)))
+}
+
+fn check_call_sym<'a>(
+    cx: &Cx,
+    imports: &[temen_ir::Import],
+    type_section: &'a [temen_ir::TypeEntry],
+    import: u32,
+    sig: u32,
+    handle: ValIdx,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    if cx.check {
+        if imports.get(import as usize).is_none() {
+            return Err(VerifyError::UnresolvedImport {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+            });
+        }
+        let Some(want) = import_op_sig(imports, type_section, import, 0) else {
+            return Err(VerifyError::ImportOpOutOfRange {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+                op: 0,
+            });
+        };
+        let Some(sig_ft) = func_sig(type_section, sig) else {
+            return Err(VerifyError::CallSigInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                sig,
+            });
+        };
+        if want != sig_ft {
+            return Err(VerifyError::ImportSigMismatch {
+                func: cx.fi,
+                block: cx.bi,
+                import,
+            });
+        }
+        cx.expect(handle, ValType::I32)?;
+        cx.check_args(args, &sig_ft.params)?;
+        return Ok(InstResults::Row(&sig_ft.results));
+    }
+    Ok(row_or_none(func_sig(type_section, sig)))
+}
+
+fn check_call_import_dyn<'a>(
+    cx: &Cx,
+    type_section: &'a [temen_ir::TypeEntry],
+    ty: u32,
+    op: u32,
+    sig: u32,
+    handle: ValIdx,
+    args: &[ValIdx],
+) -> Result<InstResults<'a>, VerifyError> {
+    if cx.check {
+        let Some(want) = iface_op_sig(type_section, ty, op) else {
+            return Err(VerifyError::DynIfaceInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                ty,
+            });
+        };
+        let Some(sig_ft) = func_sig(type_section, sig) else {
+            return Err(VerifyError::CallSigInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                sig,
+            });
+        };
+        if want != sig_ft {
+            return Err(VerifyError::DynIfaceInvalid {
+                func: cx.fi,
+                block: cx.bi,
+                ty,
+            });
+        }
+        cx.expect(handle, ValType::I32)?;
+        cx.check_args(args, &sig_ft.params)?;
+        return Ok(InstResults::Row(&sig_ft.results));
+    }
+    Ok(row_or_none(func_sig(type_section, sig)))
+}
+
+/// Zero-allocation streaming instruction verifier (`#3473`): delegates the ~70 non-allocating
+/// opcodes directly to [`type_inst`] and validates the 9 call/symbol/shuffle opcodes through the
+/// exact same helpers without materializing `Box`/`Vec` (Invariant #15).
+#[allow(clippy::too_many_arguments)]
+fn type_stream_inst<'a, F: FuncSigTable + ?Sized>(
+    fi: u32,
+    bi: u32,
+    inst: &temen_encode::StreamInst<'_>,
+    stream: &temen_encode::FuncStream<'_>,
+    types: &[ValType],
+    has_memory: bool,
+    funcs: &'a F,
+    imports: &[temen_ir::Import],
+    type_section: &'a [temen_ir::TypeEntry],
+    n_impl_exports: usize,
+) -> Result<InstResults<'a>, VerifyError> {
+    use temen_encode::StreamInst;
+    let cx = Cx {
+        fi,
+        bi,
+        types,
+        check: true,
+    };
+    match inst {
+        StreamInst::Plain(plain) => type_inst(
+            fi,
+            bi,
+            plain,
+            types,
+            has_memory,
+            funcs,
+            imports,
+            type_section,
+            n_impl_exports,
+            true,
+        ),
+        StreamInst::DataSym { .. } => Ok(InstResults::One(ValType::I64)),
+        StreamInst::RefSym { .. } => Ok(InstResults::One(ValType::I32)),
+        StreamInst::Shuffle { lanes, a, b } => check_shuffle(&cx, lanes, *a, *b),
+        StreamInst::Call { func, args } => check_direct_call(&cx, funcs, *func, stream.vals(*args)),
+        StreamInst::CallIndirect { ty, idx, args } => {
+            check_call_indirect(&cx, type_section, *ty, *idx, stream.vals(*args))
+        }
+        StreamInst::CapCall {
+            sig, handle, args, ..
+        } => {
+            check_host_call_arity(&cx, type_section, *sig)?;
+            check_cap_call(&cx, type_section, *sig, *handle, stream.vals(*args))
+        }
+        StreamInst::CallImport {
+            import,
+            op,
+            sig,
+            args,
+        } => {
+            check_host_call_arity(&cx, type_section, *sig)?;
+            check_call_import(
+                &cx,
+                imports,
+                type_section,
+                *import,
+                *op,
+                *sig,
+                stream.vals(*args),
+            )
+        }
+        StreamInst::CallSym {
+            import,
+            sig,
+            handle,
+            args,
+        } => {
+            check_host_call_arity(&cx, type_section, *sig)?;
+            check_call_sym(
+                &cx,
+                imports,
+                type_section,
+                *import,
+                *sig,
+                *handle,
+                stream.vals(*args),
+            )
+        }
+        StreamInst::CallImportDyn {
+            ty,
+            op,
+            sig,
+            handle,
+            args,
+        } => {
+            check_host_call_arity(&cx, type_section, *sig)?;
+            check_call_import_dyn(
+                &cx,
+                type_section,
+                *ty,
+                *op,
+                *sig,
+                *handle,
+                stream.vals(*args),
+            )
+        }
+    }
+}
+
+fn check_return_vals(
+    cx: &Cx,
+    vals: &[ValIdx],
+    func_results: &[ValType],
+) -> Result<(), VerifyError> {
+    if vals.len() != func_results.len() {
+        return Err(VerifyError::ResultCountMismatch {
+            func: cx.fi,
+            block: cx.bi,
+            expected: func_results.len(),
+            found: vals.len(),
+        });
+    }
+    for (v, want) in vals.iter().zip(func_results) {
+        cx.expect(*v, *want)?;
+    }
+    Ok(())
+}
+
+fn check_return_call<F: FuncSigTable + ?Sized>(
+    cx: &Cx,
+    funcs: &F,
+    func: u32,
+    args: &[ValIdx],
+    func_results: &[ValType],
+) -> Result<(), VerifyError> {
+    let (callee_params, callee_results) =
+        funcs
+            .sig(func as usize)
+            .ok_or(VerifyError::CallFuncOutOfRange {
+                func: cx.fi,
+                block: cx.bi,
+                callee: func,
+            })?;
+    check_tail_call(cx, args, callee_params, callee_results, func_results)
+}
+
+fn check_return_call_indirect(
+    cx: &Cx,
+    type_section: &[temen_ir::TypeEntry],
+    ty: u32,
+    idx: ValIdx,
+    args: &[ValIdx],
+    func_results: &[ValType],
+) -> Result<(), VerifyError> {
+    let Some(ftype) = func_sig(type_section, ty) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig: ty,
+        });
+    };
+    cx.expect(idx, ValType::I32)?;
+    check_tail_call(cx, args, &ftype.params, &ftype.results, func_results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stream_terminator<F: FuncSigTable + ?Sized>(
+    fi: u32,
+    bi: u32,
+    term: temen_encode::StreamTerm,
+    stream: &temen_encode::FuncStream<'_>,
+    types: &[ValType],
+    type_section: &[temen_ir::TypeEntry],
+    func_results: &[ValType],
+    funcs: &F,
+    mut on_edge: impl FnMut(&Cx, BlockIdx, &[ValIdx]) -> Result<(), VerifyError>,
+) -> Result<(), VerifyError> {
+    use temen_encode::StreamTerm;
+    let cx = Cx {
+        fi,
+        bi,
+        types,
+        check: true,
+    };
+    match term {
+        StreamTerm::Br { target, args } => on_edge(&cx, target, stream.vals(args))?,
+        StreamTerm::BrIf {
+            cond,
+            then_blk,
+            then_args,
+            else_blk,
+            else_args,
+        } => {
+            cx.expect(cond, ValType::I32)?;
+            on_edge(&cx, then_blk, stream.vals(then_args))?;
+            on_edge(&cx, else_blk, stream.vals(else_args))?;
+        }
+        StreamTerm::BrTable {
+            idx,
+            targets_len,
+            default,
+        } => {
+            cx.expect(idx, ValType::I32)?;
+            for &(t, args) in &stream.edges()[..targets_len as usize] {
+                on_edge(&cx, t, stream.vals(args))?;
+            }
+            on_edge(&cx, default.0, stream.vals(default.1))?;
+        }
+        StreamTerm::Return(args) => check_return_vals(&cx, stream.vals(args), func_results)?,
+        StreamTerm::ReturnCall { func, args } => {
+            check_return_call(&cx, funcs, func, stream.vals(args), func_results)?;
+        }
+        StreamTerm::ReturnCallIndirect { ty, idx, args } => {
+            check_return_call_indirect(
+                &cx,
+                type_section,
+                ty,
+                idx,
+                stream.vals(args),
+                func_results,
+            )?;
+        }
+        StreamTerm::Unreachable => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_terminator<F: FuncSigTable + ?Sized>(
     fi: u32,
@@ -2215,9 +2494,7 @@ fn check_terminator<F: FuncSigTable + ?Sized>(
         check: true,
     };
     match term {
-        Terminator::Br { target, args } => {
-            on_edge(&cx, *target, args)?;
-        }
+        Terminator::Br { target, args } => on_edge(&cx, *target, args)?,
         Terminator::BrIf {
             cond,
             then_blk,
@@ -2238,44 +2515,14 @@ fn check_terminator<F: FuncSigTable + ?Sized>(
             for (t, args) in targets {
                 on_edge(&cx, *t, args)?;
             }
-            let (t, args) = default;
-            on_edge(&cx, *t, args)?;
+            on_edge(&cx, default.0, &default.1)?;
         }
-        Terminator::Return(vals) => {
-            if vals.len() != func_results.len() {
-                return Err(VerifyError::ResultCountMismatch {
-                    func: fi,
-                    block: bi,
-                    expected: func_results.len(),
-                    found: vals.len(),
-                });
-            }
-            for (v, want) in vals.iter().zip(func_results) {
-                cx.expect(*v, *want)?;
-            }
-        }
+        Terminator::Return(vals) => check_return_vals(&cx, vals, func_results)?,
         Terminator::ReturnCall { func, args } => {
-            let (callee_params, callee_results) =
-                funcs
-                    .sig(*func as usize)
-                    .ok_or(VerifyError::CallFuncOutOfRange {
-                        func: fi,
-                        block: bi,
-                        callee: *func,
-                    })?;
-            check_tail_call(&cx, args, callee_params, callee_results, func_results)?;
+            check_return_call(&cx, funcs, *func, args, func_results)?;
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
-            // Interned signature (#922): the `types` index must name a `Func` entry.
-            let Some(ftype) = func_sig(type_section, *ty) else {
-                return Err(VerifyError::CallSigInvalid {
-                    func: fi,
-                    block: bi,
-                    sig: *ty,
-                });
-            };
-            cx.expect(*idx, ValType::I32)?;
-            check_tail_call(&cx, args, &ftype.params, &ftype.results, func_results)?;
+            check_return_call_indirect(&cx, type_section, *ty, *idx, args, func_results)?;
         }
         // Aborts unconditionally; references nothing, so nothing to check.
         Terminator::Unreachable => {}
@@ -2630,7 +2877,7 @@ mod streaming_tests {
         verify_module(&m).expect("AST verify");
         let scanned = verify_encoded_module(&wire).expect("streaming verify");
         assert_eq!(scanned.bodies.len(), m.funcs.len());
-        assert_eq!(scanned.func_sigs.len(), m.funcs.len());
+        assert_eq!(scanned.func_count(), m.funcs.len());
         // On-demand single-function decode matches the full AST identically.
         assert_eq!(scanned.decode_func(0).expect("decode f0"), m.funcs[0]);
         assert_eq!(
