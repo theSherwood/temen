@@ -1511,7 +1511,7 @@ impl ExecState {
         let fr = s.frames.get(idx)?;
         let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
-        let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
+        let reg = cf.val_reg(block, val_idx)?;
         s.regs.get(fr.base_reg + reg as usize).copied()
     }
 
@@ -1530,16 +1530,12 @@ impl ExecState {
         let fr = s.frames.get(idx)?;
         let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
-        if let Some(&def_inst) = cf
-            .val_def_inst
-            .get(block as usize)
-            .and_then(|b| b.get(val_idx as usize))
-        {
+        if let Some(def_inst) = cf.val_def(block, val_idx) {
             if def_inst > inst {
                 return None;
             }
         }
-        let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
+        let reg = cf.val_reg(block, val_idx)?;
         s.regs.get(fr.base_reg + reg as usize).copied()
     }
 
@@ -1563,11 +1559,7 @@ impl ExecState {
         let Some(cf) = cur.funcs.get(fr.func as usize) else {
             return false;
         };
-        let Some(&reg) = cf
-            .val_regs
-            .get(block as usize)
-            .and_then(|b| b.get(val_idx as usize))
-        else {
+        let Some(reg) = cf.val_reg(block, val_idx) else {
             return false;
         };
         let slot = fr.base_reg + reg as usize;

@@ -880,10 +880,13 @@ pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
     Ok(Engine::Bytecode(Arc::new(code)))
 }
 
-/// Decode, verify, and compile wire-encoded runnable module bytes to `Engine::Bytecode` (`#3470`).
+/// Decode, verify, and compile wire-encoded runnable module bytes to `Engine::Bytecode` (`#3470`,
+/// `#3473` zero-clone `Arc<Module>` hand-off).
 pub fn compile_bytecode_from_wire(wire: &[u8]) -> Result<Engine, BuildError> {
     let module = temen_encode::decode_module(wire).map_err(BuildError::Decode)?;
-    compile_bytecode(&module)
+    verify_module(&module).map_err(BuildError::Verify)?;
+    let code = temen_bytecode::compile_module_arc(Arc::new(module)).map_err(BuildError::Compile)?;
+    Ok(Engine::Bytecode(Arc::new(code)))
 }
 
 /// Verify `module` and compile it to `Engine::Cranelift` with default entry-hoisted

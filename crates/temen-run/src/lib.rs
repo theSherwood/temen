@@ -2054,15 +2054,7 @@ pub fn instantiate_wire(wire: Arc<[u8]>) -> Result<Instance, String> {
             .map_err(|e| format!("wire decode failed (fail-closed): {e:?}"))?;
         return instantiate(module);
     }
-    let stub_funcs: Vec<temen_ir::Func> = scanned
-        .func_sigs
-        .into_iter()
-        .map(|ft| temen_ir::Func {
-            params: ft.params,
-            results: ft.results,
-            blocks: Vec::new(),
-        })
-        .collect();
+    let stub_funcs: Vec<temen_ir::Func> = scanned.stub_funcs();
     let stub = Module {
         data_ptrs: scanned.data_ptrs,
         data_funcrefs: scanned.data_funcrefs,

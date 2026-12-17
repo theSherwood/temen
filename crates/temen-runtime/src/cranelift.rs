@@ -5091,10 +5091,7 @@ fn build_and_compile_osr_entry(
     for &bi in &reachable {
         for &(cap_b, cap_v) in &f.blocks[bi as usize].captures {
             if !orig_to_osr.contains_key(&cap_b) && !outer_map.contains_key(&(cap_b, cap_v)) {
-                let orig_r = *orig_layout
-                    .val_regs
-                    .get(cap_b as usize)?
-                    .get(cap_v as usize)?;
+                let orig_r = orig_layout.val_reg(cap_b as usize, cap_v as usize)?;
                 let ty = *orig_layout.reg_types.get(orig_r as usize)?;
                 let idx = outer_captures.len() as u32;
                 outer_map.insert((cap_b, cap_v), idx);
@@ -5108,15 +5105,12 @@ fn build_and_compile_osr_entry(
     let mut osr_params = Vec::with_capacity(n_header_params + outer_captures.len());
     let mut entry_regs = Vec::with_capacity(n_header_params + outer_captures.len());
     for (i, &ty) in header.params.iter().enumerate() {
-        let orig_r = *orig_layout.val_regs.get(header_block as usize)?.get(i)?;
+        let orig_r = orig_layout.val_reg(header_block as usize, i)?;
         osr_params.push(ty);
         entry_regs.push((orig_r, ty));
     }
     for &(cap_b, cap_v, ty) in &outer_captures {
-        let orig_r = *orig_layout
-            .val_regs
-            .get(cap_b as usize)?
-            .get(cap_v as usize)?;
+        let orig_r = orig_layout.val_reg(cap_b as usize, cap_v as usize)?;
         osr_params.push(ty);
         entry_regs.push((orig_r, ty));
     }
@@ -5203,8 +5197,8 @@ fn build_and_compile_osr_entry(
     let mut osr_to_orig_reg: Vec<Option<u32>> = vec![None; osr_layout.num_regs as usize];
     let mut reachable_orig_regs = Vec::new();
     for (osr_bi, &orig_bi) in osr_to_orig_block.iter().enumerate().skip(1) {
-        let osr_vregs = &osr_layout.val_regs[osr_bi];
-        let orig_vregs = &orig_layout.val_regs[orig_bi as usize];
+        let osr_vregs = osr_layout.block_regs(osr_bi)?;
+        let orig_vregs = orig_layout.block_regs(orig_bi as usize)?;
         let orig_blk = &f.blocks[orig_bi as usize];
         let cap_start = orig_blk.params.len();
         let cap_end = cap_start + orig_blk.captures.len();
