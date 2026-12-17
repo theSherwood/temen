@@ -175,7 +175,10 @@ impl<'a> Func<'a> {
             reentry: None,
         };
         let cfg = Cfg::build(ctx, &mut Vec::new());
-        let (states, reentry) = propose_reentry(&cfg, ctx);
+        let mut rpo = RpoInfo::default();
+        rpo.build(&cfg);
+        let mut scratch = TransferScratch::default();
+        let (states, reentry) = propose_reentry(&cfg, &rpo, ctx, &mut scratch);
         Ok(Func {
             bytes: &cap.code,
             relocs: &cap.relocs,
@@ -235,6 +238,7 @@ impl<'a> Func<'a> {
             self.ctx(),
             false,
             None,
+            false,
             &mut scratch,
         )
         .fall
@@ -1030,6 +1034,7 @@ fn jump_table_entry(f: &Func) -> Vec<Mutant> {
             f.ctx(),
             false,
             None,
+            false,
             &mut scratch,
         )
         .fall;

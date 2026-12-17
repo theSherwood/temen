@@ -3421,6 +3421,7 @@ impl CompiledKernelModule {
                         checked.align(),
                         checked.bytes(),
                         checked.relocs(),
+                        checked.witness(),
                     ) {
                         *dirty = true;
                     }
@@ -8136,6 +8137,7 @@ fn compile_kernel_unit_checked(
                         checked.align(),
                         checked.bytes(),
                         checked.relocs(),
+                        checked.witness(),
                     ) {
                         keep_code = None;
                     }

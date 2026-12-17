@@ -38,6 +38,9 @@ struct EmittedFn {
     align: u64,
     bytes: Vec<u8>,
     relocs: Vec<EmittedReloc>,
+    /// Compact untrusted proof-carrying validator witness (`#3475`), empty for trampolines or
+    /// functions without join/loop-header blocks.
+    witness: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,7 @@ impl EmittedCode {
                     align: 0,
                     bytes: Vec::new(),
                     relocs: Vec::new(),
+                    witness: Vec::new(),
                 };
                 n_funcs
             ],
@@ -126,7 +130,8 @@ impl EmittedCode {
         self.funcs.get(idx).is_some_and(|f| !f.bytes.is_empty())
     }
 
-    /// Store one lazily compiled function into slot `idx` (`#3458`).
+    /// Store one lazily compiled function into slot `idx` (`#3458`, `#3475`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_func(
         &mut self,
         idx: usize,
@@ -135,11 +140,12 @@ impl EmittedCode {
         align: u64,
         bytes: &[u8],
         relocs: &[ModuleReloc],
+        witness: &[u8],
     ) -> bool {
         if idx >= self.funcs.len() || bytes.is_empty() {
             return false;
         }
-        match self.capture_fn(module, ids, align, bytes, relocs) {
+        match self.capture_fn(module, ids, align, bytes, relocs, witness) {
             Some(f) => {
                 self.funcs[idx] = f;
                 true
@@ -204,6 +210,7 @@ impl EmittedCode {
                     align: src.align,
                     bytes: src.bytes.clone(),
                     relocs,
+                    witness: src.witness.clone(),
                 };
             }
         }
@@ -216,6 +223,7 @@ impl EmittedCode {
         align: u64,
         bytes: &[u8],
         relocs: &[ModuleReloc],
+        witness: &[u8],
     ) -> Option<EmittedFn> {
         let mut out = Vec::with_capacity(relocs.len());
         for r in relocs {
@@ -255,6 +263,7 @@ impl EmittedCode {
             align,
             bytes: bytes.to_vec(),
             relocs: out,
+            witness: witness.to_vec(),
         })
     }
 
@@ -268,8 +277,9 @@ impl EmittedCode {
         align: u64,
         bytes: &[u8],
         relocs: &[ModuleReloc],
+        witness: &[u8],
     ) -> bool {
-        match self.capture_fn(module, ids, align, bytes, relocs) {
+        match self.capture_fn(module, ids, align, bytes, relocs, witness) {
             Some(f) => {
                 self.funcs.push(f);
                 true
@@ -287,7 +297,7 @@ impl EmittedCode {
         bytes: &[u8],
         relocs: &[ModuleReloc],
     ) -> bool {
-        match self.capture_fn(module, ids, align, bytes, relocs) {
+        match self.capture_fn(module, ids, align, bytes, relocs, &[]) {
             Some(f) => {
                 self.tramps.push(f);
                 true
@@ -417,8 +427,8 @@ impl EmittedCode {
         let total_items = n_tramps + populated.len();
         let checked = match crate::par_try_map(
             total_items,
-            || (),
-            |i, _| {
+            crate::validate::CheckScratch::default,
+            |i, scratch| {
                 if i < n_tramps {
                     let f = &self.tramps[i];
                     if f.bytes.is_empty() {
@@ -433,6 +443,8 @@ impl EmittedCode {
                         callee,
                         cc,
                         crate::validate::Frame::UNKNOWN,
+                        &f.witness,
+                        Some(scratch),
                     ) {
                         Ok(code) => Ok(Item::Tramp(code)),
                         Err(_) => Err(ReplayErr::TrampRejected),
@@ -454,6 +466,8 @@ impl EmittedCode {
                         callee,
                         cc,
                         frame,
+                        &f.witness,
+                        Some(scratch),
                     )
                     .ok();
                     Ok(Item::Func(ok_code))
@@ -510,7 +524,9 @@ impl EmittedCode {
         let n_funcs = self.funcs.len().min(ids.len());
         let n_tramps = self.tramps.len().min(tramp_ids.len());
         let (import_ids, parsed_libcalls) = self.resolve_tables(module, resolve_import)?;
-        let check_one = |i: usize| -> Result<Option<crate::validate::CheckedCode<'_>>, JitError> {
+        let check_one = |i: usize,
+                         scratch: &mut crate::validate::CheckScratch|
+         -> Result<Option<crate::validate::CheckedCode<'_>>, JitError> {
             if i < n_funcs {
                 let f = &self.funcs[i];
                 if f.bytes.is_empty() {
@@ -530,6 +546,8 @@ impl EmittedCode {
                     callee,
                     cc,
                     frame,
+                    &f.witness,
+                    Some(scratch),
                 )
                 .ok())
             } else {
@@ -546,6 +564,8 @@ impl EmittedCode {
                     callee,
                     cc,
                     crate::validate::Frame::UNKNOWN,
+                    &f.witness,
+                    Some(scratch),
                 )
                 .ok())
             }
@@ -557,8 +577,8 @@ impl EmittedCode {
         }
         let checked = match crate::par_try_map(
             n_funcs + n_tramps,
-            || (),
-            |i, _| match check_one(i) {
+            crate::validate::CheckScratch::default,
+            |i, scratch| match check_one(i, scratch) {
                 Ok(Some(code)) => Ok(code),
                 Ok(None) => Err(ReplayErr::Rejected),
                 Err(e) => Err(ReplayErr::Fatal(e)),
@@ -633,12 +653,14 @@ impl EmittedCode {
                     _ => out.extend(r.addend.to_le_bytes()),
                 }
             }
+            out.extend((f.witness.len() as u32).to_le_bytes());
+            out.extend(&f.witness);
         }
     }
 
     fn decode_list(r: &mut Reader<'_>) -> Option<Vec<EmittedFn>> {
         let count = r.u32()? as usize;
-        let mut list = Vec::with_capacity(count.min(r.0.len() / 16));
+        let mut list = Vec::with_capacity(count.min(r.0.len() / 20));
         for _ in 0..count {
             let align = r.u64()?;
             let len = r.u32()? as usize;
@@ -675,10 +697,13 @@ impl EmittedCode {
                     target,
                 });
             }
+            let wlen = r.u32()? as usize;
+            let witness = r.take(wlen)?.to_vec();
             list.push(EmittedFn {
                 align,
                 bytes: code,
                 relocs,
+                witness,
             });
         }
         Some(list)
@@ -845,7 +870,7 @@ struct DirInner {
 
 /// The bytes a kept file starts with, its format's version after them.
 const MAGIC: &[u8; 8] = b"temenjit";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 impl CodeDir {
     /// The directory at `path`, made (only its owner can enter it) if it does not exist. Fails
@@ -1032,17 +1057,20 @@ mod tests {
                         reloc(22, Reloc::Abs8, 1234, Target::Import(0)),
                         reloc(30, Reloc::Abs8, 1_i64 << 40, Target::LibCall(0)),
                     ],
+                    witness: vec![1, 2, 3],
                 },
                 EmittedFn {
                     align: 1,
                     bytes: vec![0xc3],
                     relocs: vec![],
+                    witness: vec![],
                 },
             ],
             tramps: vec![EmittedFn {
                 align: 16,
                 bytes: vec![0x90, 0xc3],
                 relocs: vec![],
+                witness: vec![],
             }],
             pic_facts: None,
         }
@@ -1218,11 +1246,13 @@ mod tests {
                 addend: 0,
                 target: Target::Import(0),
             }],
+            witness: vec![1, 0, 0],
         };
         a.tramps.push(EmittedFn {
             align: 16,
             bytes: vec![0xc3],
             relocs: vec![],
+            witness: vec![],
         });
 
         let mut b = EmittedCode::with_empty_funcs(3);
@@ -1234,6 +1264,7 @@ mod tests {
             align: 16,
             bytes: vec![0xcc],
             relocs: vec![],
+            witness: vec![9, 9],
         };
         // Slot 2 is populated only in `b` (must merge and remap Import(0) -> "krt_cap_call").
         b.funcs[2] = EmittedFn {
@@ -1253,11 +1284,13 @@ mod tests {
                     target: Target::LibCall(0),
                 },
             ],
+            witness: vec![1, 7, 8],
         };
         b.tramps.push(EmittedFn {
             align: 16,
             bytes: vec![0xc3],
             relocs: vec![],
+            witness: vec![],
         });
 
         a.merge_from(&b);
@@ -1395,5 +1428,103 @@ mod tests {
         without.pic_facts = None;
         without.merge_from(&decoded);
         assert_eq!(without.pic_facts.as_ref(), Some(&facts));
+    }
+
+    /// #3475: `CodeDir` v5 persists compact untrusted validator witnesses for functions with
+    /// join/loop blocks, replays cleanly using the witness, falls back fail-closed if the witness
+    /// bytes are corrupted, and rejects poisoned machine code even when paired with an old witness.
+    #[cfg(all(unix, target_arch = "x86_64", not(loom)))]
+    #[test]
+    fn code_dir_v5_pcc_witness_replays_and_rejects_poisoned_code() {
+        use crate::kernel_engine::{compile_kernel_module_cached, BoundMode, KernelMemory};
+        let path =
+            std::env::temp_dir().join(format!("temen-jit-pcc-witness-v5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = CodeDir::open(&path).expect("open");
+
+        // Loop summing `0..n` in linear memory so Cranelift emits loop-header & join blocks.
+        let m = temen_text::parse_module(
+            "memory 16\n\
+             func (i64) -> (i64) {\n\
+             block 0 (v0: i64) {\n\
+               v1 = i64.const 0\n\
+               v2 = i64.const 0\n\
+               br 1 (v1, v2)\n\
+             }\n\
+             block 1 (v0: i64, v1: i64) {\n\
+               v2 = i64.const 10\n\
+               v3 = i64.lt_s v0 v2\n\
+               br_if v3 2 (v0, v1) 3 (v1)\n\
+             }\n\
+             block 2 (v0: i64, v1: i64) {\n\
+               v2 = i64.add v1 v0\n\
+               v3 = i64.const 1\n\
+               v4 = i64.add v0 v3\n\
+               br 1 (v4, v2)\n\
+             }\n\
+             block 3 (v0: i64) {\n\
+               return v0\n\
+             }\n\
+             }\n",
+        )
+        .expect("parse loop module");
+        let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
+        let key = kernel_key(
+            &digest,
+            2,
+            false,
+            crate::mem::page_size() as u64,
+            crate::mem::trailing_guard() as u64,
+            1u64 << 16,
+        );
+        let compile =
+            || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, Some(&dir));
+        let run_sum = |km: &crate::kernel_engine::CompiledKernelModule| {
+            let mem = KernelMemory::try_new(16, &[]).expect("mem");
+            let poll = std::sync::atomic::AtomicU64::new(0);
+            let mut fuel = temen_kernel::FuelCell::unlimited();
+            let mut tls = 0i64;
+            let br: Arc<dyn crate::kernel_engine::KernelBridge> =
+                Arc::new(crate::LeafBridge::default());
+            let out = km
+                .run_entry(0, &[0], &mem, &poll, &mut fuel, &mut tls, br)
+                .expect("run");
+            assert_eq!(out, vec![45]);
+        };
+
+        // 1. Cold compile populates `CodeDir` v5 with a non-empty PCC witness on the loop func.
+        let km1 = compile().expect("cold compile");
+        assert!(!km1.replayed_from_code_dir());
+        run_sum(&km1);
+        let good = dir.load(&key).expect("cold compile kept code");
+        assert!(
+            !good.funcs[0].witness.is_empty(),
+            "loop function must persist a non-empty PCC witness in CodeDir v5"
+        );
+
+        // 2. Warm replay using the witness succeeds without recompiling.
+        let km2 = compile().expect("warm PCC replay");
+        assert!(km2.replayed_from_code_dir());
+        run_sum(&km2);
+
+        // 3. Corrupting ONLY the witness bytes falls back fail-closed to `propose` + `verify_rpo`
+        //    and still replays the intact machine code cleanly.
+        let mut bad_witness = good.clone();
+        bad_witness.funcs[0].witness = vec![0xff, 0x01, 0x02];
+        dir.keep(&key, &bad_witness);
+        let km3 = compile().expect("corrupt witness fallback replay");
+        assert!(km3.replayed_from_code_dir());
+        run_sum(&km3);
+
+        // 4. Poisoning machine code while keeping the old witness MUST fail closed and recompile.
+        let mut poisoned = good.clone();
+        poisoned.funcs[0].bytes = vec![0x0f, 0x05, 0xc3];
+        poisoned.funcs[0].relocs.clear();
+        dir.keep(&key, &poisoned);
+        let km4 = compile().expect("poisoned code with old witness must recompile");
+        assert!(!km4.replayed_from_code_dir());
+        run_sum(&km4);
+
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
