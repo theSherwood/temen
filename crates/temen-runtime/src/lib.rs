@@ -972,6 +972,7 @@ pub fn compile_cranelift_with_full_opts(
             freezable,
             lazy: false,
             min_reserved_log2: None,
+            memory_size_log2: None,
             code_dir,
             precomputed_digest,
         },
@@ -1039,6 +1040,7 @@ enum CodeFlavor {
         freezable: bool,
         lazy: bool,
         min_reserved_log2: Option<u8>,
+        memory_size_log2: Option<u8>,
     },
 }
 
@@ -1386,6 +1388,24 @@ impl CodeCache {
         )
     }
 
+    /// Look up or compile wire-encoded runnable module bytes to `Engine::Cranelift` with
+    /// `BoundMode::DynamicVmCtx` and an optional window `size_log2` override (`#3470`, `#3478`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_wire_cranelift_with_window(
+        &self,
+        wire: Arc<[u8]>,
+        memory_size_log2: Option<u8>,
+    ) -> Result<Engine, BuildError> {
+        self.get_or_compile_wire_cranelift_opts(
+            wire,
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            false,
+            self.freezable,
+            None,
+            memory_size_log2,
+        )
+    }
+
     /// Look up or compile wire-encoded runnable module bytes to `Engine::Cranelift` with an
     /// explicit [`BoundMode`] (`#3470`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1394,7 +1414,7 @@ impl CodeCache {
         wire: Arc<[u8]>,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
-        self.get_or_compile_wire_cranelift_opts(wire, mode, false, self.freezable, None)
+        self.get_or_compile_wire_cranelift_opts(wire, mode, false, self.freezable, None, None)
     }
 
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1405,6 +1425,7 @@ impl CodeCache {
         demand_paged: bool,
         freezable: bool,
         min_reserved_log2: Option<u8>,
+        memory_size_log2: Option<u8>,
     ) -> Result<Engine, BuildError> {
         let digest = temen_encode::digest256(&wire);
         self.get_or_compile_by_digest(
@@ -1415,6 +1436,7 @@ impl CodeCache {
                 freezable,
                 lazy: self.lazy,
                 min_reserved_log2,
+                memory_size_log2,
             },
             |digest| {
                 compile_cranelift_from_wire_with_kernel_opts(
@@ -1425,6 +1447,7 @@ impl CodeCache {
                         freezable,
                         lazy: self.lazy,
                         min_reserved_log2,
+                        memory_size_log2,
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
                     },
@@ -1474,6 +1497,7 @@ impl CodeCache {
                 freezable,
                 lazy: self.lazy,
                 min_reserved_log2,
+                memory_size_log2: None,
             },
             |digest| {
                 compile_cranelift_with_kernel_opts(
@@ -1484,6 +1508,7 @@ impl CodeCache {
                         freezable,
                         lazy: self.lazy,
                         min_reserved_log2,
+                        memory_size_log2: None,
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
                     },
@@ -1630,6 +1655,7 @@ pub fn run_cranelift(
                 freezable,
                 lazy: false,
                 min_reserved_log2,
+                memory_size_log2: None,
                 code_dir: None,
                 precomputed_digest: None,
             },

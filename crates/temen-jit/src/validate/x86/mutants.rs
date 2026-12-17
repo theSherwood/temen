@@ -228,20 +228,20 @@ impl<'a> Func<'a> {
 
     /// The state before instruction `k` of block `b`, which the entry reaches.
     fn before(&self, b: usize, k: usize) -> State {
-        let s = self.states[b].clone().unwrap_or_else(State::top);
+        let mut s = self.states[b].clone().unwrap_or_else(State::top);
         let mut scratch = TransferScratch::default();
-        transfer_block(
+        let _ = transfer_block(
             &self.cfg.block(b)[..k],
             self.cfg.block_relocs(self.ctx(), b),
-            s,
+            &mut s,
             None,
             self.ctx(),
             false,
             None,
             false,
             &mut scratch,
-        )
-        .fall
+        );
+        s
     }
 
     /// The mutant with the instruction at `pos` rewritten to `insn`, if the decoder reads the
@@ -1026,18 +1026,18 @@ fn jump_table_entry(f: &Func) -> Vec<Mutant> {
             continue;
         }
         let Some(r) = d.operands.rm_reg else { continue };
-        let out_st = transfer_block(
+        let mut out_st = State::top();
+        let _ = transfer_block(
             insns,
             f.cfg.block_relocs(f.ctx(), b),
-            State::top(),
+            &mut out_st,
             None,
             f.ctx(),
             false,
             None,
             false,
             &mut scratch,
-        )
-        .fall;
+        );
         let Fact::TableTarget { at, .. } = out_st.regs[r as usize & 15] else {
             continue;
         };

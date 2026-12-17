@@ -306,9 +306,12 @@ impl KernelFnTable {
                             .unwrap_or(core::ptr::null()),
                         got_ptrs[dst_lib],
                     ),
-                    LinkedCallTarget::CapThunk { call_sym_idx } => {
-                        (pic.call_sym_cap_thunks[call_sym_idx], got_ptrs[lib_idx])
-                    }
+                    LinkedCallTarget::CapThunk { call_sym_idx } => (
+                        libs[lib_idx]
+                            .ensure_cap_thunk_compiled(call_sym_idx)
+                            .unwrap_or(core::ptr::null()),
+                        got_ptrs[lib_idx],
+                    ),
                 };
                 words[w] = code_ptr as usize as u64;
                 words[w + 1] = callee_got as usize as u64;
@@ -3046,7 +3049,9 @@ pub struct KernelPicMeta {
     pub layout: temen_ir::PicLayout,
     /// Per-`layout.call_syms[i]` `CallConv::Tail` fallback thunks invoking `krt_cap_call` when a
     /// `CallSym` binds to a retained capability import rather than another library's function.
-    pub call_sym_cap_thunks: Vec<*const u8>,
+    /// When `lazy_active` is enabled (`#3478`), slots start null and are compiled on demand by
+    /// [`CompiledKernelModule::ensure_cap_thunk_compiled`] only when linked as `CapThunk`.
+    pub call_sym_cap_thunks: Vec<AtomicPtr<u8>>,
     /// LinkUnit function exports (`name -> local func_idx`).
     pub unit_exports: Vec<(String, u32)>,
     /// LinkUnit data exports (`name`, `offset`, `tls`).
@@ -3112,6 +3117,13 @@ enum LazyFuncSource {
 }
 
 impl LazyFuncSource {
+    fn module(&self) -> &IrModule {
+        match self {
+            LazyFuncSource::Ast(m) => m,
+            LazyFuncSource::Wire { stub_module, .. } => stub_module,
+        }
+    }
+
     fn with_func<R>(
         &self,
         idx: usize,
@@ -3158,6 +3170,7 @@ struct LazyCompileState {
     inner: Mutex<LazyCompileInner>,
     source: LazyFuncSource,
     func_ids: Vec<FuncId>,
+    pic_cap_thunk_ids: Vec<FuncId>,
     host: HostThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
@@ -3451,6 +3464,78 @@ impl CompiledKernelModule {
             .map(|a| a as *const u8);
         }
         compile_on_current_stack().map(|a| a as *const u8)
+    }
+
+    /// Return the finalized code pointer for Stage 4 PIC capability fallback thunk `ci`,
+    /// compiling and validating it on demand when this module is lazy (`#3478`).
+    pub fn ensure_cap_thunk_compiled(&self, ci: usize) -> Result<*const u8, Trap> {
+        let Some(pic_meta) = self.pic_meta.as_deref() else {
+            return Err(Trap::IndirectCallType);
+        };
+        let Some(slot) = pic_meta.call_sym_cap_thunks.get(ci) else {
+            return Err(Trap::IndirectCallType);
+        };
+        let ptr = slot.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(ptr as *const u8);
+        }
+        let ModuleJit::Lazy(ref state) = self._jit else {
+            return Err(Trap::IndirectCallType);
+        };
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = slot.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            return Ok(ptr as *const u8);
+        }
+        let Some(ref pi) = state.pic else {
+            return Err(Trap::IndirectCallType);
+        };
+        let Some(&imp_idx) = pi.layout.call_syms.get(ci) else {
+            return Err(Trap::IndirectCallType);
+        };
+        let Some(&thunk_id) = state.pic_cap_thunk_ids.get(ci) else {
+            return Err(Trap::IndirectCallType);
+        };
+        let guest = crate::validate::Guest {
+            abi: crate::validate::Abi::Kernel {
+                dynamic_window: state.bound_mode == BoundMode::DynamicVmCtx,
+            },
+            window: state.window,
+            table: state.table_len,
+            types: &state.type_contracts.contracts,
+            own: &state.type_contracts.own,
+            type_hashes: &state.type_contracts.hashes,
+            got: Some(crate::validate::GotLayout {
+                total_bytes: pi.layout.total_bytes(),
+                call_start: pi.layout.call_syms_byte_start(),
+                call_sigs: &state.pic_call_sigs,
+            }),
+        };
+        let callee = |id: u32| state.contracts.get(id as usize).copied().flatten();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let checked = compile_one_pic_cap_thunk(
+            &mut inner.jit,
+            state.source.module(),
+            pi,
+            imp_idx,
+            thunk_id,
+            &state.host,
+            &guest,
+            &callee,
+            &mut fb_ctx,
+        )
+        .map_err(|_| Trap::IndirectCallType)?;
+        let code_len = checked.bytes().len();
+        crate::validate::define_checked(&mut inner.jit, thunk_id, &checked)
+            .map_err(|_| Trap::IndirectCallType)?;
+        inner
+            .jit
+            .finalize_definitions()
+            .map_err(|_| Trap::IndirectCallType)?;
+        let ptr = inner.jit.get_finalized_function(thunk_id);
+        inner.code_bytes = inner.code_bytes.saturating_add(code_len);
+        slot.store(ptr as *mut u8, Ordering::Release);
+        Ok(ptr)
     }
 
     /// Tight `[lo, hi)` virtual address span covering all finalized executable code in this module.
@@ -6576,6 +6661,9 @@ pub struct KernelCompileOpts<'a> {
     /// Optional guaranteed minimum runtime virtual reservation (`log2`, clamped to `>= size_log2`
     /// and `<= 40`). When `>= 33` (8 GiB), `in_window` elides all `ExtendI32U` accesses (`#3412`).
     pub min_reserved_log2: Option<u8>,
+    /// Optional override for the runnable module's declared linear-memory `size_log2` (`#3478`),
+    /// allowing wire-backed runs with `RunConfig::memory_size_log2` to stay on the zero-AST path.
+    pub memory_size_log2: Option<u8>,
     pub code_dir: Option<&'a crate::CodeDir>,
     pub precomputed_digest: Option<[u8; 32]>,
 }
@@ -6588,6 +6676,7 @@ impl Default for KernelCompileOpts<'_> {
             freezable: true,
             lazy: false,
             min_reserved_log2: None,
+            memory_size_log2: None,
             code_dir: None,
             precomputed_digest: None,
         }
@@ -6853,7 +6942,19 @@ fn compile_kernel_from_wire_inner(
         opts.min_reserved_log2
     };
 
-    let scanned = scan_wire(&wire, is_library)?;
+    let memory_override = if is_library {
+        None
+    } else {
+        opts.memory_size_log2
+    };
+    let mut scanned = scan_wire(&wire, is_library)?;
+    let mem_overridden = if let Some(size_log2) = memory_override {
+        let changed = scanned.memory.map(|m| m.size_log2) != Some(size_log2);
+        scanned.memory = Some(temen_ir::Memory { size_log2 });
+        changed
+    } else {
+        false
+    };
     temen_verify::verify_scanned_meta(&scanned)
         .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
 
@@ -6862,7 +6963,7 @@ fn compile_kernel_from_wire_inner(
         .as_ref()
         .is_some_and(|di| !di.locs.is_empty() || !di.vars.is_empty());
     let use_wire_lazy = opts.lazy && !has_debug && scanned.func_count() > 0;
-    let digest = opts.precomputed_digest.or_else(|| {
+    let base_digest = opts.precomputed_digest.or_else(|| {
         if is_library {
             Some(temen_encode::link_unit_wire_digest(
                 &wire,
@@ -6873,6 +6974,16 @@ fn compile_kernel_from_wire_inner(
             opts.code_dir.map(|_| temen_encode::digest256(&wire))
         }
     });
+    let digest = match (base_digest, mem_overridden, memory_override) {
+        (Some(d), true, Some(size_log2)) => {
+            let mut buf = [0u8; 41];
+            buf[..32].copy_from_slice(&d);
+            buf[32..40].copy_from_slice(b"mem_log2");
+            buf[40] = size_log2;
+            Some(temen_encode::digest256(&buf))
+        }
+        (d, _, _) => d,
+    };
 
     // Warm `CodeDir` fast path (`#3470`): when an owner-only, checksummed, binary-stamped
     // `CodeDir` entry already exists for this exact wire digest + compile shape, full-module
@@ -6943,7 +7054,11 @@ fn compile_kernel_from_wire_inner(
             CompileUnitResult::ReplayRejected => {
                 // Corrupt/incompatible cache entry: re-scan and fall through to fail-closed full
                 // verification + fresh compile below.
-                scan_wire(&wire, is_library)?
+                let mut rescan = scan_wire(&wire, is_library)?;
+                if let Some(size_log2) = memory_override {
+                    rescan.memory = Some(temen_ir::Memory { size_log2 });
+                }
+                rescan
             }
         }
     } else {
@@ -6956,9 +7071,12 @@ fn compile_kernel_from_wire_inner(
         .map_err(|e| KernelCompileError::Backend(format!("wire verify: {e:?}")))?;
 
     if !use_wire_lazy {
-        let m = scanned
+        let mut m = scanned
             .decode_all()
             .map_err(|e| KernelCompileError::Backend(format!("wire decode: {e:?}")))?;
+        if let Some(size_log2) = memory_override {
+            m.memory = Some(temen_ir::Memory { size_log2 });
+        }
         if is_library {
             let exports = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
             let data_exports = m.data_exports.clone();
@@ -7106,6 +7224,7 @@ pub fn compile_kernel_module_cached_with_opts(
             freezable,
             lazy: false,
             min_reserved_log2: None,
+            memory_size_log2: None,
             code_dir,
             precomputed_digest,
         },
@@ -8320,40 +8439,31 @@ fn compile_kernel_unit_checked(
         }
     }
 
-    // Stage 4 (`#3192`): compile per-`call_sym` capability fallback thunks (`kpic_cap_{ci}`),
-    // validated through the exact same `Entry::Guest(&guest)` fail-closed validator gate.
-    if let Some(ref pi) = pic_info {
-        for (ci, &imp_idx) in pi.layout.call_syms.iter().enumerate() {
-            let ft = m
-                .import_op_sig(imp_idx, 0)
-                .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
-            let thunk_id = pic_cap_thunk_ids[ci];
-            let mut ctx = jit.make_context();
-            ctx.func.signature = kernel_sig(&ft.params, &ft.results)?;
-            let cap_call_ref = jit.declare_func_in_func(host.cap_call, &mut ctx.func);
-            let cap_call_r_ref = jit.declare_func_in_func(host.cap_call_r, &mut ctx.func);
-            lower_pic_cap_thunk(
-                &ft.params,
-                &ft.results,
-                pi.layout.import_slot_off(imp_idx),
-                cap_call_ref,
-                cap_call_r_ref,
-                &mut ctx.func,
-                &mut fb_ctx,
-            )?;
-            let sret_n = uses_sret(&ft.results).then_some(ft.results.len() as u32);
-            let checked = crate::validate::compile_verified(
-                jit.isa(),
-                &mut ctx,
-                thunk_id,
-                crate::validate::Entry::Guest(&guest),
-                &callee,
-                sret_n,
-            )
-            .map_err(map_jit_err)?;
-            code_bytes = code_bytes.saturating_add(checked.bytes().len());
-            defined_spans.push((thunk_id, checked.bytes().len()));
-            crate::validate::define_checked(&mut jit, thunk_id, &checked).map_err(map_jit_err)?;
+    // Stage 4 (`#3192`, `#3478`): compile per-`call_sym` capability fallback thunks
+    // (`kpic_cap_{ci}`), validated through the exact same `Entry::Guest(&guest)` fail-closed
+    // validator gate. When `lazy_active` is enabled, defer compilation to
+    // `CompiledKernelModule::ensure_cap_thunk_compiled` so PIC units do not burn Cranelift time
+    // on warm startup compiling fallback thunks for `call_syms` bound to `LibFunc`.
+    if !lazy_active {
+        if let Some(ref pi) = pic_info {
+            for (ci, &imp_idx) in pi.layout.call_syms.iter().enumerate() {
+                let thunk_id = pic_cap_thunk_ids[ci];
+                let checked = compile_one_pic_cap_thunk(
+                    &mut jit,
+                    m,
+                    pi,
+                    imp_idx,
+                    thunk_id,
+                    &host,
+                    &guest,
+                    &callee,
+                    &mut fb_ctx,
+                )?;
+                code_bytes = code_bytes.saturating_add(checked.bytes().len());
+                defined_spans.push((thunk_id, checked.bytes().len()));
+                crate::validate::define_checked(&mut jit, thunk_id, &checked)
+                    .map_err(map_jit_err)?;
+            }
         }
     }
 
@@ -8476,9 +8586,15 @@ fn compile_kernel_unit_checked(
         .into_iter()
         .map(|(fidx, tid, ps, rs)| (fidx, (jit.get_finalized_function(tid), ps, rs)))
         .collect();
-    let call_sym_cap_thunks: Vec<*const u8> = pic_cap_thunk_ids
+    let call_sym_cap_thunks: Vec<AtomicPtr<u8>> = pic_cap_thunk_ids
         .iter()
-        .map(|&id| jit.get_finalized_function(id))
+        .map(|&id| {
+            if lazy_active {
+                AtomicPtr::new(core::ptr::null_mut())
+            } else {
+                AtomicPtr::new(jit.get_finalized_function(id) as *mut u8)
+            }
+        })
         .collect();
     let initial_data = m
         .data
@@ -8594,6 +8710,7 @@ fn compile_kernel_unit_checked(
             }),
             source: lazy_source,
             func_ids,
+            pic_cap_thunk_ids,
             host,
             bound_mode,
             baked_reserved,
@@ -8647,6 +8764,52 @@ fn compile_kernel_unit_checked(
         }),
         replayed,
     ))
+}
+
+/// Compile and validate one Stage 4 PIC `call_sym` capability fallback thunk (`#3192`, `#3478`),
+/// shared by both eager compilation and lazy `CompiledKernelModule::ensure_cap_thunk_compiled`.
+#[allow(clippy::too_many_arguments)]
+fn compile_one_pic_cap_thunk(
+    jit: &mut JITModule,
+    m: &IrModule,
+    pi: &PicLowerInfo,
+    imp_idx: u32,
+    thunk_id: FuncId,
+    host: &HostThunks,
+    guest: &crate::validate::Guest<'_>,
+    callee: &(dyn Fn(u32) -> Option<crate::validate::Contract> + Sync),
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<crate::validate::CheckedCode<'static>, KernelCompileError> {
+    let ft = m
+        .import_op_sig(imp_idx, 0)
+        .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
+    let mut ctx = jit.make_context();
+    ctx.func.signature = kernel_sig(&ft.params, &ft.results)?;
+    let cap_call_ref = jit.declare_func_in_func(host.cap_call, &mut ctx.func);
+    let cap_call_r_ref = jit.declare_func_in_func(host.cap_call_r, &mut ctx.func);
+    lower_pic_cap_thunk(
+        &ft.params,
+        &ft.results,
+        pi.layout.import_slot_off(imp_idx),
+        cap_call_ref,
+        cap_call_r_ref,
+        &mut ctx.func,
+        fb_ctx,
+    )?;
+    let sret_n = uses_sret(&ft.results).then_some(ft.results.len() as u32);
+    crate::validate::compile_verified(
+        jit.isa(),
+        &mut ctx,
+        thunk_id,
+        crate::validate::Entry::Guest(guest),
+        callee,
+        sret_n,
+    )
+    .map_err(|e| match e {
+        crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
+        crate::JitError::Backend(msg) => KernelCompileError::Backend(msg),
+        other => KernelCompileError::Backend(format!("{other:?}")),
+    })
 }
 
 /// Validator contracts for every function declared in `kernel_engine`'s `JITModule` (#3212).
