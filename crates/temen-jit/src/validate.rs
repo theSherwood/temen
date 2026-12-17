@@ -652,8 +652,10 @@ pub(crate) fn check_compiled(
 }
 
 /// Validate borrowed machine-code bytes (e.g. replayed from a [`CodeDir`](crate::CodeDir) or a
-/// relocated lazy-entry copy) and wrap them in [`CheckedCode`] (#2536).
-#[cfg_attr(not(test), allow(dead_code))]
+/// relocated lazy-entry copy) and wrap them in [`CheckedCode`] (#2536), optionally feeding an
+/// untrusted [`CodeDir`](crate::CodeDir) proof witness and reusable per-worker [`CheckScratch`]
+/// (`#3475`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_bytes<'a>(
     align: u64,
     bytes: &'a [u8],
@@ -662,42 +664,11 @@ pub(crate) fn check_bytes<'a>(
     callee: &dyn Fn(u32) -> Option<Contract>,
     cc: cranelift_codegen::isa::CallConv,
     frame: Frame,
-) -> Result<CheckedCode<'a>, String> {
-    verify_inner(bytes, &relocs, entry, callee, cc, frame, None, false, None)?;
-    Ok(CheckedCode {
-        align,
-        bytes: CheckedBytes::Borrowed(bytes),
-        relocs,
-        witness: Vec::new(),
-    })
-}
-
-/// Like [`check_bytes`], supplying an optional untrusted [`CodeDir`](crate::CodeDir) proof witness
-/// and reusable per-worker [`CheckScratch`] (`#3475`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_bytes_with_witness<'a>(
-    align: u64,
-    bytes: &'a [u8],
-    relocs: Vec<cranelift_module::ModuleReloc>,
-    entry: Entry,
-    callee: &dyn Fn(u32) -> Option<Contract>,
-    cc: cranelift_codegen::isa::CallConv,
-    frame: Frame,
     witness: &[u8],
-    scratch: &mut CheckScratch,
+    scratch: Option<&mut CheckScratch>,
 ) -> Result<CheckedCode<'a>, String> {
     let w = (!witness.is_empty()).then_some(witness);
-    verify_inner(
-        bytes,
-        &relocs,
-        entry,
-        callee,
-        cc,
-        frame,
-        w,
-        false,
-        Some(scratch),
-    )?;
+    verify_inner(bytes, &relocs, entry, callee, cc, frame, w, false, scratch)?;
     Ok(CheckedCode {
         align,
         bytes: CheckedBytes::Borrowed(bytes),
@@ -12086,6 +12057,8 @@ pub(crate) mod x86 {
                 &|_| None,
                 CallConv::SystemV,
                 Frame::UNKNOWN,
+                &[],
+                None,
             );
             assert!(ok.is_ok(), "clean ret was rejected: {:?}", ok.err());
 
@@ -12101,6 +12074,8 @@ pub(crate) mod x86 {
                     &|_| None,
                     CallConv::SystemV,
                     Frame::UNKNOWN,
+                    &[],
+                    None,
                 )
                 .err()
                 .unwrap_or_else(|| panic!("fail-closed gate accepted {name}"));

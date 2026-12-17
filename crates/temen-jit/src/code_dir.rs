@@ -435,7 +435,7 @@ impl EmittedCode {
                         return Err(ReplayErr::TrampRejected);
                     }
                     let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
-                    match crate::validate::check_bytes_with_witness(
+                    match crate::validate::check_bytes(
                         f.align,
                         &f.bytes,
                         relocs,
@@ -444,7 +444,7 @@ impl EmittedCode {
                         cc,
                         crate::validate::Frame::UNKNOWN,
                         &f.witness,
-                        scratch,
+                        Some(scratch),
                     ) {
                         Ok(code) => Ok(Item::Tramp(code)),
                         Err(_) => Err(ReplayErr::TrampRejected),
@@ -458,7 +458,7 @@ impl EmittedCode {
                         stack_args: callee(id.as_u32()).and_then(|c| c.pops),
                         sret_results: sret(fi),
                     };
-                    let ok_code = crate::validate::check_bytes_with_witness(
+                    let ok_code = crate::validate::check_bytes(
                         f.align,
                         &f.bytes,
                         relocs,
@@ -467,7 +467,7 @@ impl EmittedCode {
                         cc,
                         frame,
                         &f.witness,
-                        scratch,
+                        Some(scratch),
                     )
                     .ok();
                     Ok(Item::Func(ok_code))
@@ -538,7 +538,7 @@ impl EmittedCode {
                     stack_args: callee(id.as_u32()).and_then(|c| c.pops),
                     sret_results: sret(i),
                 };
-                Ok(crate::validate::check_bytes_with_witness(
+                Ok(crate::validate::check_bytes(
                     f.align,
                     &f.bytes,
                     relocs,
@@ -547,7 +547,7 @@ impl EmittedCode {
                     cc,
                     frame,
                     &f.witness,
-                    scratch,
+                    Some(scratch),
                 )
                 .ok())
             } else {
@@ -556,7 +556,7 @@ impl EmittedCode {
                     return Ok(None);
                 }
                 let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
-                Ok(crate::validate::check_bytes_with_witness(
+                Ok(crate::validate::check_bytes(
                     f.align,
                     &f.bytes,
                     relocs,
@@ -565,7 +565,7 @@ impl EmittedCode {
                     cc,
                     crate::validate::Frame::UNKNOWN,
                     &f.witness,
-                    scratch,
+                    Some(scratch),
                 )
                 .ok())
             }
