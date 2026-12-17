@@ -68,14 +68,15 @@ pub use parallel::{
     ParallelTierRun, RunDoor, SpawnWindow, ThreadStart,
 };
 pub use pic_link::{
-    alloc_library_unit, compile_library_bytecode, gc_library_unit, link_libraries,
-    link_libraries_closed, link_unit_digest, CompiledLibrary, LibraryLinkError, LinkedProgram,
-    LIBTEMEN_ALLOC_BYTES, LIBTEMEN_GC_BYTES,
+    alloc_library_unit, compile_library_bytecode, compile_library_from_wire_bytecode,
+    gc_library_unit, link_libraries, link_libraries_closed, link_unit_digest, CompiledLibrary,
+    LibraryLinkError, LinkedProgram, LIBTEMEN_ALLOC_BYTES, LIBTEMEN_GC_BYTES,
 };
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub use pic_link::{
     compile_library_cranelift, compile_library_cranelift_cached,
-    compile_library_cranelift_lazy_cached, compile_library_cranelift_with_opts, LibraryCompileOpts,
+    compile_library_cranelift_lazy_cached, compile_library_cranelift_with_opts,
+    compile_library_from_wire_cranelift_with_opts, LibraryCompileOpts,
 };
 pub use powerbox::{
     CodeCap, GrantKind, ImportSlotRule, InitialGrant, LiveOfferHandle, OfferPolicy, Runtime,
@@ -851,6 +852,7 @@ impl RunConfig {
 /// Failure when verifying or compiling a [`Module`] into an [`Engine`].
 #[derive(Debug)]
 pub enum BuildError {
+    Decode(temen_encode::DecodeError),
     Verify(VerifyError),
     Compile(CompileError),
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -860,6 +862,7 @@ pub enum BuildError {
 impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            BuildError::Decode(e) => write!(f, "decode error: {e:?}"),
             BuildError::Verify(e) => write!(f, "verify error: {e:?}"),
             BuildError::Compile(e) => write!(f, "compile error: {e}"),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -875,6 +878,12 @@ pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
     let code = compile_module(module).map_err(BuildError::Compile)?;
     Ok(Engine::Bytecode(Arc::new(code)))
+}
+
+/// Decode, verify, and compile wire-encoded runnable module bytes to `Engine::Bytecode` (`#3470`).
+pub fn compile_bytecode_from_wire(wire: &[u8]) -> Result<Engine, BuildError> {
+    let module = temen_encode::decode_module(wire).map_err(BuildError::Decode)?;
+    compile_bytecode(&module)
 }
 
 /// Verify `module` and compile it to `Engine::Cranelift` with default entry-hoisted
@@ -924,6 +933,18 @@ pub fn compile_cranelift_with_kernel_opts(
 ) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
     let compiled = temen_jit::kernel_engine::compile_kernel_module_with_opts(module, opts)
+        .map_err(BuildError::Cranelift)?;
+    Ok(Engine::Cranelift(Arc::new(compiled)))
+}
+
+/// Scan and compile wire-encoded runnable module bytes directly to `Engine::Cranelift` without
+/// upfront AST decoding or IR re-encoding (`#3470`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_from_wire_with_kernel_opts(
+    wire: Arc<[u8]>,
+    opts: temen_jit::kernel_engine::KernelCompileOpts<'_>,
+) -> Result<Engine, BuildError> {
+    let compiled = temen_jit::kernel_engine::compile_kernel_module_from_wire(wire, opts)
         .map_err(BuildError::Cranelift)?;
     Ok(Engine::Cranelift(Arc::new(compiled)))
 }
@@ -1157,20 +1178,15 @@ impl CodeCache {
         self.disk_replays.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn get_or_compile_lib(
+    fn get_or_compile_lib_by_digest(
         &self,
-        unit: &temen_ir::LinkUnit,
+        digest: [u8; 32],
         is_cranelift: bool,
         lazy: bool,
         freezable: bool,
         compile: impl FnOnce() -> Result<CompiledLibrary, BuildError>,
     ) -> Result<CompiledLibrary, BuildError> {
-        let key = (
-            crate::pic_link::link_unit_digest(unit),
-            is_cranelift,
-            lazy,
-            freezable,
-        );
+        let key = (digest, is_cranelift, lazy, freezable);
         let slot = {
             let mut map = self.lib_slots.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -1194,12 +1210,41 @@ impl CodeCache {
         Ok(lib)
     }
 
+    fn get_or_compile_lib(
+        &self,
+        unit: &temen_ir::LinkUnit,
+        is_cranelift: bool,
+        lazy: bool,
+        freezable: bool,
+        compile: impl FnOnce() -> Result<CompiledLibrary, BuildError>,
+    ) -> Result<CompiledLibrary, BuildError> {
+        self.get_or_compile_lib_by_digest(
+            crate::pic_link::link_unit_digest(unit),
+            is_cranelift,
+            lazy,
+            freezable,
+            compile,
+        )
+    }
+
     /// Look up or compile a Stage 4 PIC [`temen_ir::LinkUnit`] to `Engine::Bytecode`.
     pub fn get_or_compile_library_bytecode(
         &self,
         unit: &temen_ir::LinkUnit,
     ) -> Result<CompiledLibrary, BuildError> {
         self.get_or_compile_lib(unit, false, false, true, || compile_library_bytecode(unit))
+    }
+
+    /// Look up or compile a wire-encoded Stage 4 PIC unit (`.temeno` / PIC `.temen`) to
+    /// `Engine::Bytecode` without re-encoding `raw_unit_ir` (`#3470`).
+    pub fn get_or_compile_library_wire_bytecode(
+        &self,
+        wire: Arc<[u8]>,
+    ) -> Result<CompiledLibrary, BuildError> {
+        let digest = temen_encode::digest256(&wire);
+        self.get_or_compile_lib_by_digest(digest, false, false, true, || {
+            compile_library_from_wire_bytecode(wire)
+        })
     }
 
     /// Look up or compile a Stage 4 PIC [`temen_ir::LinkUnit`] to `Engine::Cranelift`.
@@ -1220,6 +1265,26 @@ impl CodeCache {
         })
     }
 
+    /// Look up or compile a wire-encoded Stage 4 PIC unit (`.temeno` / PIC `.temen`) to
+    /// `Engine::Cranelift` without upfront AST decoding or IR re-encoding (`#3470`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_library_wire_cranelift(
+        &self,
+        wire: Arc<[u8]>,
+    ) -> Result<CompiledLibrary, BuildError> {
+        let digest = temen_encode::digest256(&wire);
+        self.get_or_compile_lib_by_digest(digest, true, self.lazy, self.freezable, || {
+            compile_library_from_wire_cranelift_with_opts(
+                wire,
+                LibraryCompileOpts {
+                    lazy: self.lazy,
+                    freezable: self.freezable,
+                    code_dir: self.disk_dir.as_ref(),
+                },
+            )
+        })
+    }
+
     /// Look up or compile the standard Stage 4 PIC guest allocator (`libtemen_alloc`, `#3271`) to
     /// `Engine::Bytecode`, sharing one compiled artifact across every domain on this cache.
     pub fn get_or_compile_alloc_library_bytecode(&self) -> Result<CompiledLibrary, BuildError> {
@@ -1230,7 +1295,7 @@ impl CodeCache {
     /// `Engine::Cranelift`, sharing one compiled artifact across every domain on this cache.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub fn get_or_compile_alloc_library_cranelift(&self) -> Result<CompiledLibrary, BuildError> {
-        self.get_or_compile_library_cranelift(alloc_library_unit())
+        self.get_or_compile_library_wire_cranelift(Arc::from(LIBTEMEN_ALLOC_BYTES))
     }
 
     /// Look up or compile the standard Stage 4 PIC non-moving guest GC (`libtemen_gc`, `#3427`) to
@@ -1243,16 +1308,15 @@ impl CodeCache {
     /// `Engine::Cranelift`, sharing one compiled artifact across every domain on this cache.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub fn get_or_compile_gc_library_cranelift(&self) -> Result<CompiledLibrary, BuildError> {
-        self.get_or_compile_library_cranelift(gc_library_unit())
+        self.get_or_compile_library_wire_cranelift(Arc::from(LIBTEMEN_GC_BYTES))
     }
 
-    fn get_or_compile(
+    fn get_or_compile_by_digest(
         &self,
-        module: &Module,
+        digest: [u8; 32],
         flavor: CodeFlavor,
         compile: impl FnOnce([u8; 32]) -> Result<Engine, BuildError>,
     ) -> Result<Engine, BuildError> {
-        let digest = crate::durable::module_digest(module);
         let key = (digest, flavor);
         let slot = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1277,9 +1341,27 @@ impl CodeCache {
         Ok(eng)
     }
 
+    fn get_or_compile(
+        &self,
+        module: &Module,
+        flavor: CodeFlavor,
+        compile: impl FnOnce([u8; 32]) -> Result<Engine, BuildError>,
+    ) -> Result<Engine, BuildError> {
+        let digest = crate::durable::module_digest(module);
+        self.get_or_compile_by_digest(digest, flavor, compile)
+    }
+
     /// Look up or compile `module` to `Engine::Bytecode`.
     pub fn get_or_compile_bytecode(&self, module: &Module) -> Result<Engine, BuildError> {
         self.get_or_compile(module, CodeFlavor::Bytecode, |_| compile_bytecode(module))
+    }
+
+    /// Look up or compile wire-encoded runnable module bytes to `Engine::Bytecode` (`#3470`).
+    pub fn get_or_compile_wire_bytecode(&self, wire: &[u8]) -> Result<Engine, BuildError> {
+        let digest = temen_encode::digest256(wire);
+        self.get_or_compile_by_digest(digest, CodeFlavor::Bytecode, |_| {
+            compile_bytecode_from_wire(wire)
+        })
     }
 
     /// Look up or compile `module` to `Engine::Cranelift` with default `BoundMode::DynamicVmCtx`.
@@ -1288,6 +1370,63 @@ impl CodeCache {
         self.get_or_compile_cranelift_with_mode(
             module,
             temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+        )
+    }
+
+    /// Look up or compile wire-encoded runnable module bytes to `Engine::Cranelift` with default
+    /// `BoundMode::DynamicVmCtx`, skipping upfront AST decoding and IR re-encoding (`#3470`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_wire_cranelift(&self, wire: Arc<[u8]>) -> Result<Engine, BuildError> {
+        self.get_or_compile_wire_cranelift_with_mode(
+            wire,
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+        )
+    }
+
+    /// Look up or compile wire-encoded runnable module bytes to `Engine::Cranelift` with an
+    /// explicit [`BoundMode`] (`#3470`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_wire_cranelift_with_mode(
+        &self,
+        wire: Arc<[u8]>,
+        mode: temen_jit::kernel_engine::BoundMode,
+    ) -> Result<Engine, BuildError> {
+        self.get_or_compile_wire_cranelift_opts(wire, mode, false, self.freezable, None)
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn get_or_compile_wire_cranelift_opts(
+        &self,
+        wire: Arc<[u8]>,
+        mode: temen_jit::kernel_engine::BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+        min_reserved_log2: Option<u8>,
+    ) -> Result<Engine, BuildError> {
+        let digest = temen_encode::digest256(&wire);
+        self.get_or_compile_by_digest(
+            digest,
+            CodeFlavor::Cranelift {
+                mode: bound_mode_tag(mode),
+                demand_paged,
+                freezable,
+                lazy: self.lazy,
+                min_reserved_log2,
+            },
+            |digest| {
+                compile_cranelift_from_wire_with_kernel_opts(
+                    wire,
+                    temen_jit::kernel_engine::KernelCompileOpts {
+                        bound_mode: mode,
+                        demand_paged,
+                        freezable,
+                        lazy: self.lazy,
+                        min_reserved_log2,
+                        code_dir: self.disk_dir.as_ref(),
+                        precomputed_digest: Some(digest),
+                    },
+                )
+            },
         )
     }
 

@@ -10,15 +10,15 @@
 //! Calling [`crate::run_linked`] across N concurrent domains shares the exact same validated
 //! machine code / bytecode pages with zero recompilation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use temen_bytecode::{BytecodeFnTable, BytecodeGot, BytecodeGotCall, Code};
-use temen_encode::{decode_unit, digest256, encode_unit};
+use temen_encode::{decode_unit, digest256, encode_unit, link_unit_wire_digest};
 use temen_ir::{
     lookup_data_sym, relocate_pic_data, resolve_import_shape_from_types, Data, DataExport,
-    DataFuncref, DataPtr, IfaceOp, ImplExport, Import, ImportMode, ImportShape, LinkError,
-    LinkUnit, PicLayout, ResolvedShape, TypeEntry, HEAP_BASE_SYM, POWERBOX_STACK_ALIGN,
+    DataFuncref, DataPtr, DataPtrTarget, IfaceOp, ImplExport, Import, ImportMode, ImportShape,
+    LinkError, LinkUnit, PicLayout, ResolvedShape, TypeEntry, HEAP_BASE_SYM, POWERBOX_STACK_ALIGN,
     POWERBOX_STACK_RESERVE, TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
 };
 use temen_kernel::TypeId;
@@ -83,24 +83,11 @@ pub fn gc_library_unit() -> &'static LinkUnit {
 /// used by [`crate::CodeCache`] to deduplicate PIC library compilations.
 pub fn link_unit_digest(unit: &LinkUnit) -> [u8; 32] {
     let mod_bytes = encode_unit(&unit.module);
-    let mut buf = Vec::with_capacity(mod_bytes.len() + 64);
-    buf.extend_from_slice(b"temen-pic-unit-v1");
-    buf.extend_from_slice(&(mod_bytes.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&mod_bytes);
-    buf.extend_from_slice(&(unit.exports.len() as u32).to_le_bytes());
-    for (name, idx) in &unit.exports {
-        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&idx.to_le_bytes());
-    }
-    buf.extend_from_slice(&(unit.data_exports.len() as u32).to_le_bytes());
-    for de in &unit.data_exports {
-        buf.extend_from_slice(&(de.name.len() as u32).to_le_bytes());
-        buf.extend_from_slice(de.name.as_bytes());
-        buf.extend_from_slice(&de.offset.to_le_bytes());
-        buf.push(u8::from(de.tls));
-    }
-    digest256(&buf)
+    link_unit_wire_digest(
+        &mod_bytes,
+        unit.exports.iter().map(|(n, i)| (n.as_str(), *i)),
+        &unit.data_exports,
+    )
 }
 
 /// Compile-once, domain-independent PIC shared library artifact (`#3192`).
@@ -248,6 +235,51 @@ impl CompiledLibrary {
             CompiledLibrary::Cranelift(c) => c.flush_code_dir(),
         }
     }
+
+    /// True if this Cranelift library was replayed from an on-disk `CodeDir` (`#3470`).
+    pub fn replayed_from_code_dir(&self) -> bool {
+        match self {
+            CompiledLibrary::Bytecode(_) => false,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.replayed_from_disk,
+        }
+    }
+
+    /// Deduplicated `(exported_symbols, needed_symbols)` sets for Stage 4 PIC dependency
+    /// resolution (`#3470`), read directly from compiled PIC metadata without decoding the unit IR.
+    pub fn symbol_summary(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut exports = BTreeSet::new();
+        let mut needed = BTreeSet::new();
+        let Some(v) = self.pic_view() else {
+            return (exports, needed);
+        };
+        for (name, _) in v.unit_exports {
+            exports.insert(name.clone());
+        }
+        for de in v.data_exports {
+            exports.insert(de.name.clone());
+        }
+        for imp in v.imports {
+            if matches!(imp.shape, ImportShape::Func(_)) {
+                needed.insert(imp.name.clone());
+            }
+        }
+        for r in v.data_funcrefs {
+            needed.insert(r.name.clone());
+        }
+        for p in v.data_ptrs {
+            if let DataPtrTarget::Sym { name, .. } = &p.target {
+                needed.insert(name.clone());
+            }
+        }
+        for (name, _) in &v.layout.data_syms {
+            needed.insert(name.clone());
+        }
+        for name in &v.layout.ref_syms {
+            needed.insert(name.clone());
+        }
+        (exports, needed)
+    }
 }
 
 /// Verify `unit` as an object-dialect link unit and compile it once to a PIC `Engine::Bytecode`
@@ -256,8 +288,41 @@ pub fn compile_library_bytecode(unit: &LinkUnit) -> Result<CompiledLibrary, Buil
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
     let mut code = temen_bytecode::compile_library(unit).map_err(BuildError::Compile)?;
     if let Some(ref mut pm) = code.pic_meta {
-        pm.unit_digest = link_unit_digest(unit);
-        pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));
+        let raw_unit_ir: Arc<[u8]> = Arc::from(encode_unit(&unit.module));
+        pm.unit_digest = link_unit_wire_digest(
+            &raw_unit_ir,
+            unit.exports.iter().map(|(n, i)| (n.as_str(), *i)),
+            &unit.data_exports,
+        );
+        pm.raw_unit_ir = raw_unit_ir;
+    }
+    Ok(CompiledLibrary::Bytecode(Arc::new(code)))
+}
+
+/// Decode, verify, and compile a wire-encoded link unit (`.temeno` or PIC `.temen`) to a PIC
+/// `Engine::Bytecode` [`CompiledLibrary`] without re-encoding `raw_unit_ir` (`#3470`).
+pub fn compile_library_from_wire_bytecode(wire: Arc<[u8]>) -> Result<CompiledLibrary, BuildError> {
+    let module = decode_unit(&wire).map_err(BuildError::Decode)?;
+    let exports = module
+        .exports
+        .iter()
+        .map(|e| (e.name.clone(), e.func))
+        .collect();
+    let data_exports = module.data_exports.clone();
+    let unit = LinkUnit {
+        module,
+        exports,
+        data_exports,
+    };
+    temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
+    let mut code = temen_bytecode::compile_library(&unit).map_err(BuildError::Compile)?;
+    if let Some(ref mut pm) = code.pic_meta {
+        pm.unit_digest = link_unit_wire_digest(
+            &wire,
+            unit.exports.iter().map(|(n, i)| (n.as_str(), *i)),
+            &unit.data_exports,
+        );
+        pm.raw_unit_ir = wire;
     }
     Ok(CompiledLibrary::Bytecode(Arc::new(code)))
 }
@@ -334,7 +399,12 @@ pub fn compile_library_cranelift_with_opts(
     opts: LibraryCompileOpts<'_>,
 ) -> Result<CompiledLibrary, BuildError> {
     temen_verify::verify_link_unit_module(&unit.module).map_err(BuildError::Verify)?;
-    let digest = link_unit_digest(unit);
+    let raw_unit_ir: Arc<[u8]> = Arc::from(encode_unit(&unit.module));
+    let digest = link_unit_wire_digest(
+        &raw_unit_ir,
+        unit.exports.iter().map(|(n, i)| (n.as_str(), *i)),
+        &unit.data_exports,
+    );
     let mut compiled = temen_jit::kernel_engine::compile_kernel_library_with_opts(
         unit,
         temen_jit::kernel_engine::KernelCompileOpts {
@@ -348,8 +418,32 @@ pub fn compile_library_cranelift_with_opts(
     .map_err(BuildError::Cranelift)?;
     if let Some(ref mut pm) = compiled.pic_meta {
         pm.unit_digest = digest;
-        pm.raw_unit_ir = Arc::from(encode_unit(&unit.module));
+        pm.raw_unit_ir = raw_unit_ir;
     }
+    Ok(CompiledLibrary::Cranelift(Arc::new(compiled)))
+}
+
+/// Scan and compile a wire-encoded Stage 4 PIC unit (`.temeno` or PIC `.temen`) directly to a
+/// PIC `Engine::Cranelift` [`CompiledLibrary`] without upfront AST decoding or IR re-encoding
+/// (`#3470`).
+///
+/// On a warm `CodeDir` hit, skips upfront full-module verification and `scan_pic_facts` completely
+/// while preserving fail-closed machine-code validation and metadata verification.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_library_from_wire_cranelift_with_opts(
+    wire: Arc<[u8]>,
+    opts: LibraryCompileOpts<'_>,
+) -> Result<CompiledLibrary, BuildError> {
+    let compiled = temen_jit::kernel_engine::compile_kernel_library_from_wire(
+        wire,
+        temen_jit::kernel_engine::KernelCompileOpts {
+            lazy: opts.lazy,
+            freezable: opts.freezable,
+            code_dir: opts.code_dir,
+            ..Default::default()
+        },
+    )
+    .map_err(BuildError::Cranelift)?;
     Ok(CompiledLibrary::Cranelift(Arc::new(compiled)))
 }
 

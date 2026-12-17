@@ -73,6 +73,9 @@ pub(crate) enum RuntimeGrant {
     ModuleLoader,
     /// Pre-verified `Module` capability (`HostCap::module(Arc<Module>)`).
     Module(Arc<Module>),
+    /// Wire-encoded `Module` capability (`HostCap::module_wire(Arc<[u8]>)`, `#3470`): compiled
+    /// directly from v17 wire bytes without upfront AST decoding or IR re-encoding.
+    ModuleWire(Arc<[u8]>),
     /// Stage 4 compile-once PIC `LinkedProgram` capability (`HostCap::linked_program`, `#3331`).
     LinkedProgram(Arc<temen_runtime::LinkedProgram>),
     /// Child 3-dim `Budget` split from root (`HostCap::budget` / `HostCap::detached_budget`).
@@ -256,6 +259,42 @@ fn compile_for_backend(
         (Backend::Jit, Some(cache)) => cache.get_or_compile_cranelift(m).ok(),
         (Backend::Jit, None) => compile_cranelift(m).ok(),
     }
+}
+
+/// Compile wire-encoded runnable module bytes for `backend` (`Bytecode` or `Jit`) without upfront
+/// AST decoding or IR re-encoding (`#3470`).
+fn compile_wire_for_backend(
+    backend: Backend,
+    wire: Arc<[u8]>,
+    code_cache: Option<&Arc<CodeCache>>,
+) -> Option<Engine> {
+    match (backend, code_cache) {
+        (Backend::Bytecode, Some(cache)) => cache.get_or_compile_wire_bytecode(&wire).ok(),
+        (Backend::Bytecode, None) => temen_runtime::compile_bytecode_from_wire(&wire).ok(),
+        (Backend::Jit, Some(cache)) => cache.get_or_compile_wire_cranelift(wire).ok(),
+        (Backend::Jit, None) => temen_runtime::compile_cranelift_from_wire_with_kernel_opts(
+            wire,
+            temen_jit::kernel_engine::KernelCompileOpts::default(),
+        )
+        .ok(),
+    }
+}
+
+/// Compile `inst` for `backend`, preferring `inst.wire` when available and no window/hook override
+/// altered the module (`#3470`).
+fn compile_instance_for_backend(
+    backend: Backend,
+    inst: &Instance,
+    module: &Module,
+    config: &RunConfig,
+    code_cache: Option<&Arc<CodeCache>>,
+) -> Option<Engine> {
+    if let Some(ref wire) = inst.wire {
+        if config.memory_size_log2.is_none() && inst.hooks.is_none() {
+            return compile_wire_for_backend(backend, Arc::clone(wire), code_cache);
+        }
+    }
+    compile_for_backend(backend, module, code_cache)
 }
 
 /// Format a `temen-runtime` trap + optional `-g` source backtrace in `temen-run`'s standard
@@ -501,6 +540,18 @@ fn wire_host_cap(
         }
         RuntimeGrant::Module(module) => {
             let eng = compile_for_backend(backend, module, code_cache)?;
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Module(eng),
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::ModuleWire(wire) => {
+            let eng = compile_wire_for_backend(backend, Arc::clone(wire), code_cache)?;
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Module(eng),
@@ -1078,7 +1129,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
             setup.outputs.std_pb.set_virtual_clock(Arc::clone(vc));
             setup.cfg.virtual_clock = Some(Arc::clone(vc));
         }
-        let engine = compile_for_backend(b, module, code_cache)?;
+        let engine = compile_instance_for_backend(b, inst, module, config, code_cache)?;
         Some((engine, setup))
     };
     let (engine, setup) = match backend {
@@ -1229,7 +1280,7 @@ impl RuntimeSession {
                 setup.outputs.std_pb.set_virtual_clock(Arc::clone(vc));
                 setup.cfg.virtual_clock = Some(Arc::clone(vc));
             }
-            let engine = compile_for_backend(b, module, code_cache)?;
+            let engine = compile_instance_for_backend(b, inst, module, config, code_cache)?;
             Some((engine, setup))
         };
         let (engine, setup) = match backend {
@@ -1650,5 +1701,101 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(last_twin_traps(), vec![(2, KernelTrap::Unreachable)]);
+    }
+
+    /// #3470: `instantiate_wire` + `HostCap::module_wire` execute on `Backend::Jit` via
+    /// `JitCodeCache` without upfront AST decoding, replay from `CodeDir` on a fresh cache with
+    /// zero recompiles, and reject malformed wire bytes fail-closed.
+    #[cfg(unix)]
+    #[test]
+    fn instantiate_wire_and_module_wire_codedir_roundtrip() {
+        let root_mod = temen_text::parse_module(
+            r#"
+memory 17
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 42
+  return v0
+}
+}
+"#,
+        )
+        .expect("parse root");
+        let child_mod = temen_text::parse_module(
+            r#"
+memory 17
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  return v0
+}
+}
+"#,
+        )
+        .expect("parse child");
+
+        let root_wire: Arc<[u8]> = Arc::from(temen_encode::encode_module(&root_mod));
+        let child_wire: Arc<[u8]> = Arc::from(temen_encode::encode_module(&child_mod));
+
+        let dir_path = std::env::temp_dir().join(format!(
+            "temen-run-wire-3470-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+
+        // Cold run populates CodeDir for both root and granted child wire module.
+        let cold_cache = crate::JitCodeCache::kept_in(&dir_path)
+            .expect("open cold cache")
+            .with_lazy(true)
+            .with_freezable(false);
+        let inst1 = crate::instantiate_wire(Arc::clone(&root_wire)).expect("instantiate_wire");
+        let cfg1 = RunConfig {
+            jit_code: Some(cold_cache.clone()),
+            ..RunConfig::default()
+        };
+        let run1 = inst1
+            .run_with_caps(
+                Backend::Jit,
+                &cfg1,
+                &[("child_mod", HostCap::module_wire(Arc::clone(&child_wire)))],
+            )
+            .expect("cold run_with_caps");
+        assert_eq!(run1.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert_eq!(cold_cache.disk_replays(), 0);
+        cold_cache.flush_code_dir();
+
+        // Warm run on a fresh JitCodeCache replays BOTH root and child from disk.
+        let warm_cache = crate::JitCodeCache::kept_in(&dir_path)
+            .expect("open warm cache")
+            .with_lazy(true)
+            .with_freezable(false);
+        let inst2 = crate::instantiate_wire(Arc::clone(&root_wire)).expect("instantiate_wire warm");
+        let cfg2 = RunConfig {
+            jit_code: Some(warm_cache.clone()),
+            ..RunConfig::default()
+        };
+        let run2 = inst2
+            .run_with_caps(
+                Backend::Jit,
+                &cfg2,
+                &[("child_mod", HostCap::module_wire(Arc::clone(&child_wire)))],
+            )
+            .expect("warm run_with_caps");
+        assert_eq!(run2.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert_eq!(
+            warm_cache.disk_replays(),
+            2,
+            "both wire root and HostCap::module_wire child must replay from CodeDir"
+        );
+
+        // Fail-closed: corrupt wire rejected by instantiate_wire.
+        assert!(crate::instantiate_wire(Arc::from(&b"not-a-temen-module"[..])).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

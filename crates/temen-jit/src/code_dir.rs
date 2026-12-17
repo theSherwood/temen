@@ -28,6 +28,9 @@ pub(crate) struct EmittedCode {
     libcalls: Vec<String>,
     funcs: Vec<EmittedFn>,
     tramps: Vec<EmittedFn>,
+    /// Cached Stage 4 PIC layout + `pic_unit_flags` bitmask (`#3470`), populated for PIC
+    /// libraries so warm `CodeDir` hits skip scanning function bodies altogether.
+    pub(crate) pic_facts: Option<(temen_ir::PicLayout, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,7 +104,12 @@ impl EmittedCode {
                 n_funcs
             ],
             tramps: Vec::new(),
+            pic_facts: None,
         }
+    }
+
+    pub(crate) fn func_count(&self) -> usize {
+        self.funcs.len()
     }
 
     pub(crate) fn func_lens(&self) -> impl Iterator<Item = usize> + '_ {
@@ -146,6 +154,9 @@ impl EmittedCode {
     pub(crate) fn merge_from(&mut self, other: &EmittedCode) {
         if other.funcs.len() != self.funcs.len() || other.tramps.len() != self.tramps.len() {
             return;
+        }
+        if self.pic_facts.is_none() {
+            self.pic_facts = other.pic_facts.clone();
         }
         let imp_map: Vec<u32> = other
             .imports
@@ -673,11 +684,78 @@ impl EmittedCode {
         Some(list)
     }
 
+    fn encode_pic_facts(out: &mut Vec<u8>, pic_facts: Option<&(temen_ir::PicLayout, u8)>) {
+        match pic_facts {
+            None => out.push(0),
+            Some((layout, flags)) => {
+                out.push(1);
+                out.push(*flags);
+                out.push(u8::from(layout.uses_data_top));
+                out.extend(layout.num_imports.to_le_bytes());
+                out.extend((layout.data_syms.len() as u32).to_le_bytes());
+                for (name, tls) in &layout.data_syms {
+                    out.extend((name.len() as u32).to_le_bytes());
+                    out.extend(name.as_bytes());
+                    out.push(u8::from(*tls));
+                }
+                Self::encode_syms(out, &layout.ref_syms);
+                out.extend((layout.call_syms.len() as u32).to_le_bytes());
+                for &idx in &layout.call_syms {
+                    out.extend(idx.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn decode_pic_facts(r: &mut Reader<'_>) -> Option<Option<(temen_ir::PicLayout, u8)>> {
+        match r.u8()? {
+            0 => Some(None),
+            1 => {
+                let flags = r.u8()?;
+                let uses_data_top = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let num_imports = r.u32()?;
+                let n_data = r.u32()? as usize;
+                let mut data_syms = Vec::with_capacity(n_data.min(256));
+                for _ in 0..n_data {
+                    let name = r.str()?;
+                    let tls = match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    };
+                    data_syms.push((name, tls));
+                }
+                let ref_syms = Self::decode_syms(r)?;
+                let n_calls = r.u32()? as usize;
+                let mut call_syms = Vec::with_capacity(n_calls.min(256));
+                for _ in 0..n_calls {
+                    call_syms.push(r.u32()?);
+                }
+                Some(Some((
+                    temen_ir::PicLayout {
+                        data_syms,
+                        ref_syms,
+                        call_syms,
+                        num_imports,
+                        uses_data_top,
+                    },
+                    flags,
+                )))
+            }
+            _ => None,
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         Self::encode_syms(out, &self.imports);
         Self::encode_syms(out, &self.libcalls);
         Self::encode_list(out, &self.funcs);
         Self::encode_list(out, &self.tramps);
+        Self::encode_pic_facts(out, self.pic_facts.as_ref());
     }
 
     /// The code `bytes` encodes, all of it; `None` for anything else.
@@ -687,11 +765,13 @@ impl EmittedCode {
         let libcalls = Self::decode_syms(&mut r)?;
         let funcs = Self::decode_list(&mut r)?;
         let tramps = Self::decode_list(&mut r)?;
+        let pic_facts = Self::decode_pic_facts(&mut r)?;
         r.0.is_empty().then_some(EmittedCode {
             imports,
             libcalls,
             funcs,
             tramps,
+            pic_facts,
         })
     }
 }
@@ -765,7 +845,7 @@ struct DirInner {
 
 /// The bytes a kept file starts with, its format's version after them.
 const MAGIC: &[u8; 8] = b"temenjit";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 impl CodeDir {
     /// The directory at `path`, made (only its owner can enter it) if it does not exist. Fails
@@ -964,6 +1044,7 @@ mod tests {
                 bytes: vec![0x90, 0xc3],
                 relocs: vec![],
             }],
+            pic_facts: None,
         }
     }
 
@@ -1284,5 +1365,35 @@ mod tests {
         assert_eq!(km3.lazy_compiled_count(), 0);
 
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// #3470: `CodeDir` v4 persists and reloads `EmittedCode::pic_facts` (`PicLayout` +
+    /// `pic_unit_flags`) and preserves it across sparse `merge_from`.
+    #[test]
+    fn code_dir_v4_round_trips_and_merges_pic_facts() {
+        let mut emitted = sample();
+        let facts = (
+            temen_ir::PicLayout {
+                data_syms: vec![("g_a".into(), false), ("t_b".into(), true)],
+                ref_syms: vec!["fn_c".into()],
+                call_syms: vec![0, 2],
+                num_imports: 3,
+                uses_data_top: true,
+            },
+            temen_ir::pic_flag::USES_DATA_SELF | temen_ir::pic_flag::USES_REF_FUNC,
+        );
+        emitted.pic_facts = Some(facts.clone());
+
+        let mut buf = Vec::new();
+        emitted.encode(&mut buf);
+        let decoded = EmittedCode::decode(&buf).expect("decode v4 with pic_facts");
+        assert_eq!(decoded, emitted);
+        assert_eq!(decoded.pic_facts.as_ref(), Some(&facts));
+
+        // Merging into an entry without `pic_facts` preserves the cached facts.
+        let mut without = sample();
+        without.pic_facts = None;
+        without.merge_from(&decoded);
+        assert_eq!(without.pic_facts.as_ref(), Some(&facts));
     }
 }
