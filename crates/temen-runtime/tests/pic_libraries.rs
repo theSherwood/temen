@@ -3776,3 +3776,231 @@ block 0 (v0: i64) {
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
+/// `#3471`: A §14 child vat spawned from a Stage 4 PIC `LinkedProgram` (`GrantKind::LinkedProgram`)
+/// with a `Jit` grant must materialize its dispatch table with the grant's `table_log2` so
+/// `Jit.compile_linked` (including `ref.func` slot reservation + `call.sym` into a linked PIC
+/// library), `Jit.install`, and `call.dyn` succeed identically on Bytecode and Cranelift.
+#[test]
+fn stage4_pic_linked_program_child_runs_guest_jit_compile_linked() {
+    let lib_src = r#"
+memory 18
+export 0 func "helper" 0
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 100
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+"#;
+    // Dynamic unit submitted via `Jit.compile_linked` from inside the Stage 4 PIC child vat:
+    // imports `"helper"` from the child's linked PIC library AND takes `ref.func 1` (requiring
+    // free dispatch slots in the child's `KernelFnTable` / `BytecodeFnTable`).
+    let dyn_unit = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "helper" 0
+export 0 func "entry" 0
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vf = ref.func 1
+  v1 = call.dyn 0 (i64) -> (i64) vf (v0)
+  vzero = i32.const 0
+  v2 = call.sym 0 vzero (v1)
+  return v2
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 2
+  v2 = i64.mul v0 v1
+  return v2
+}
+}
+"#,
+    );
+    let dyn_bytes = temen_encode::encode_unit(&dyn_unit.module);
+
+    // Child app linked against `lib_src`: resolves `helper` via `ref.sym`, builds a minimal
+    // `SymbolTable` in linear memory binding `"helper" -> Slot(slot)`, invokes `Jit.compile_linked`,
+    // `Jit.install`, and `call.dyn` on the installed slot.
+    let mut data_hex = String::new();
+    for b in &dyn_bytes {
+        data_hex.push_str(&format!("\\x{b:02x}"));
+    }
+    let child_src = format!(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "helper" 0
+import 1 cap "jit" 11
+export 0 func "main" 0
+data 65536 "{data_hex}"
+data 73728 "helper"
+data 73760 "jit"
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vjp = data.self 73760
+  vjl = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vjp, vjl)
+  vslot = ref.sym "helper"
+  vst = i64.const 80000
+  v1_32 = i32.const 1
+  v6_32 = i32.const 6
+  v0_32 = i32.const 0
+  i32.store vst v1_32 offset=0
+  i32.store vst v6_32 offset=4
+  vnm = data.self 73728
+  v8_64 = i64.const 8
+  vdst_nm = i64.add vst v8_64
+  v6_64 = i64.const 6
+  mem.copy vdst_nm vnm v6_64
+  i32.store8 vst v0_32 offset=14
+  i32.store vst vslot offset=15
+  i32.store vst v0_32 offset=19
+  i32.store8 vst v0_32 offset=23
+  vir = data.self 65536
+  vir_len = i64.const {ir_len}
+  vsym_len = i64.const 24
+  vcode = call.cap 11 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vst, vsym_len)
+  vz64 = i64.const 0
+  vneg = i64.lt_s vcode vz64
+  br.if vneg -> block 1 (), block 2 ()
+}}
+block 1 () {{
+  return vcode
+}}
+block 2 () {{
+  vcode32 = i32.wrap_i64 vcode
+  vinst_slot = call.cap 11 3 (i32) -> (i64) vjit (vcode32)
+  vneg2 = i64.lt_s vinst_slot vz64
+  br.if vneg2 -> block 3 (), block 4 ()
+}}
+block 3 () {{
+  return vinst_slot
+}}
+block 4 () {{
+  vfn = i32.wrap_i64 vinst_slot
+  varg = i64.const 21
+  vres = call.dyn 0 (i64) -> (i64) vfn (varg)
+  return vres
+}}
+}}
+"#,
+        ir_len = dyn_bytes.len()
+    );
+
+    let parent_src = r#"
+memory 18
+data 32768 "inst"
+data 32784 "budget"
+data 32800 "child"
+data 32816 "jit"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpb = i64.const 32784
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpc = i64.const 32800
+  vlc = i64.const 5
+  vcode = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+  vpj = i64.const 32816
+  vlj = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpj, vlj)
+
+  ; Grant record at 36000: "jit" -> vjit
+  vg = i64.const 36000
+  vz32 = i32.const 0
+  vn0 = i32.const 32816
+  vl0 = i32.const 3
+  i32.store vg vn0 offset=0
+  i32.store vg vl0 offset=4
+  i32.store vg vjit offset=8
+  i32.store vg vz32 offset=12
+
+  ; Spawn record at 36864: 1 grant ("jit")
+  vr = i64.const 36864
+  vm1 = i32.const -1
+  vg32 = i32.const 36000
+  vgn1 = i32.const 1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vcode offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn1 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vh_c = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vs, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vh_c)
+  return vv
+}
+}
+"#;
+
+    let lib_unit = unit(lib_src);
+    let child_unit = unit(&child_src);
+    let parent_mod = parse_module(parent_src).expect("parse parent");
+
+    let bc_lib = compile_library_bytecode(&lib_unit).expect("compile bc lib");
+    let bc_child = compile_library_bytecode(&child_unit).expect("compile bc child");
+    let bc_prog = Arc::new(link_libraries(&[bc_child, bc_lib], Some("main")).expect("link bc"));
+
+    let mut cases: Vec<(
+        &str,
+        temen_runtime::Engine,
+        RunMode,
+        Arc<temen_runtime::LinkedProgram>,
+    )> = vec![
+        (
+            "bytecode-coop",
+            temen_runtime::compile_bytecode(&parent_mod).expect("bc parent"),
+            RunMode::Cooperative,
+            Arc::clone(&bc_prog),
+        ),
+        (
+            "bytecode-parallel",
+            temen_runtime::compile_bytecode(&parent_mod).expect("bc parent"),
+            RunMode::Parallel,
+            bc_prog,
+        ),
+    ];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let cr_lib = compile_library_cranelift(&lib_unit).expect("compile cr lib");
+        let cr_child = compile_library_cranelift(&child_unit).expect("compile cr child");
+        let cr_prog = Arc::new(link_libraries(&[cr_child, cr_lib], Some("main")).expect("link cr"));
+        cases.push((
+            "cranelift-parallel",
+            temen_runtime::compile_cranelift(&parent_mod).expect("cr parent"),
+            RunMode::Parallel,
+            cr_prog,
+        ));
+    }
+
+    for (label, parent_eng, mode, child_prog) in cases {
+        let mut cfg = RunConfig::default();
+        cfg.mode = mode;
+        cfg.initial_grants = vec![
+            InitialGrant::new("inst", GrantKind::Instantiator),
+            InitialGrant::new("budget", GrantKind::Budget),
+            InitialGrant::new("child", GrantKind::LinkedProgram(child_prog)),
+            InitialGrant::new("jit", GrantKind::Jit(temen_runtime::JitGrantConfig::new(8))),
+        ];
+        let out = temen_runtime::run_engine(parent_eng, &[], cfg);
+        // entry(21) -> local_func_1(21) = 42 -> helper(42) = 142.
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![142]),
+            "{label}: Stage 4 PIC LinkedProgram child must run Jit.compile_linked + install + call.dyn"
+        );
+    }
+}

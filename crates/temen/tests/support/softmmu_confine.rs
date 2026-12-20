@@ -291,14 +291,47 @@ fn run_ref(
             if !ref_check_span(ptes, page_log2, va_limit, dst, len, true) {
                 return RefOutcome::Fault(dst);
             }
-            let mut tmp = Vec::with_capacity(len as usize);
-            for i in 0..len {
-                let pa = ref_translate(ptes, page_log2, va_limit, src + i, false).unwrap();
-                tmp.push(mem[pa]);
-            }
-            for (i, b) in tmp.into_iter().enumerate() {
-                let pa = ref_translate(ptes, page_log2, va_limit, dst + i as u64, true).unwrap();
-                mem[pa] = b;
+            // Canonical page-chunked VA `memmove` (matches hardware MMU `memmove`, `temen-mem`
+            // `copy_within`, and SoftMMU's `emit_softmmu_memcopy_body` even when distinct VPNs
+            // alias the same physical frame, while still validating both spans upfront so faults
+            // and RO pages never partially write).
+            let page = 1u64 << page_log2;
+            let page_mask = page - 1;
+            let mut rem = len;
+            if dst > src && (dst - src) < len {
+                let mut d_cur = dst + len;
+                let mut s_cur = src + len;
+                while rem > 0 {
+                    let d_avail = match d_cur & page_mask {
+                        0 => page,
+                        o => o,
+                    };
+                    let s_avail = match s_cur & page_mask {
+                        0 => page,
+                        o => o,
+                    };
+                    let chunk = rem.min(d_avail.min(s_avail));
+                    d_cur -= chunk;
+                    s_cur -= chunk;
+                    let d_pa = ref_translate(ptes, page_log2, va_limit, d_cur, true).unwrap();
+                    let s_pa = ref_translate(ptes, page_log2, va_limit, s_cur, false).unwrap();
+                    mem.copy_within(s_pa..s_pa + chunk as usize, d_pa);
+                    rem -= chunk;
+                }
+            } else {
+                let mut d_cur = dst;
+                let mut s_cur = src;
+                while rem > 0 {
+                    let d_avail = page - (d_cur & page_mask);
+                    let s_avail = page - (s_cur & page_mask);
+                    let chunk = rem.min(d_avail.min(s_avail));
+                    let d_pa = ref_translate(ptes, page_log2, va_limit, d_cur, true).unwrap();
+                    let s_pa = ref_translate(ptes, page_log2, va_limit, s_cur, false).unwrap();
+                    mem.copy_within(s_pa..s_pa + chunk as usize, d_pa);
+                    d_cur += chunk;
+                    s_cur += chunk;
+                    rem -= chunk;
+                }
             }
             RefOutcome::Ok(0)
         }

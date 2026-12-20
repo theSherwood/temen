@@ -413,7 +413,12 @@ impl Domain {
         let Some(Some(entry)) = t.fibers.get_mut(slot as usize) else {
             return false;
         };
-        if entry.gen != gen || !matches!(entry.state, FiberSlotState::Running { .. }) {
+        if entry.gen != gen
+            || !matches!(
+                entry.state,
+                FiberSlotState::Running { .. } | FiberSlotState::WakeReady { .. }
+            )
+        {
             return false;
         }
         entry.state = FiberSlotState::Suspended;
@@ -1049,5 +1054,24 @@ mod tests {
         );
         ctl.clear_freeze();
         assert!(!domain.is_freezing());
+    }
+
+    #[test]
+    fn suspend_fiber_clears_stale_wake_ready() {
+        // temen#3469: a concurrent wake while a fiber is `Running` promotes it to `WakeReady`;
+        // a subsequent explicit `suspend_fiber` must clear `WakeReady` back to `Suspended` so the
+        // next `claim_fiber_resume` delivers `wake: None` (preserving the explicit resume arg).
+        let domain = Domain::new(DomainId(7), BudgetId::ROOT, Arc::new(NoopLifecycleHooks));
+        let (ctx, handle) = domain.create_fiber();
+        assert_eq!(
+            domain.claim_fiber_resume(handle, CarrierId(0)),
+            FiberResumeClaim::Claimed { ctx, wake: None }
+        );
+        assert!(domain.wake_fiber_by_ctx(ctx, WakeReason::Ready));
+        assert!(domain.suspend_fiber(handle));
+        assert_eq!(
+            domain.claim_fiber_resume(handle, CarrierId(0)),
+            FiberResumeClaim::Claimed { ctx, wake: None }
+        );
     }
 }

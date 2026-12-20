@@ -7934,7 +7934,17 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         }
         (None, Some(prog)) => {
             let (entry_lib, entry_func) = prog.entry();
-            let Ok(seed) = prog.materialize_domain_seed(entry_lib, entry_func, 0) else {
+            let child_jit_table_log2 = child_grants
+                .iter()
+                .filter_map(|(_, entry)| match entry.kind {
+                    CapKind::Jit { config, .. } => Some(config.table_log2),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let Ok(seed) =
+                prog.materialize_domain_seed(entry_lib, entry_func, child_jit_table_log2)
+            else {
                 return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
             };
             let eng = seed.engine.clone();
