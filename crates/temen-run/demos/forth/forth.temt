@@ -1165,7 +1165,7 @@ block 0 (ni: i64, no: i64) {
   blp = i64.const 65736
   z = i64.const 0
   i64.store blp z
-  ; "TEMEN\0\0\0" kind=0 version=19 flags=0
+  ; "TEMEN\0\0\0" kind=0 version=20 flags=0
   c84 = i64.const 84
   call 30 (c84)
   c69 = i64.const 69
@@ -1180,8 +1180,8 @@ block 0 (ni: i64, no: i64) {
   call 30 (z)
   call 30 (z)
   call 30 (z)
-  nineteen = i64.const 19
-  call 30 (nineteen)
+  v20 = i64.const 20
+  call 30 (v20)
   call 30 (z)
   call 30 (z)
   call 30 (z)
@@ -1193,6 +1193,9 @@ block 0 (ni: i64, no: i64) {
   call 30 (one)
   twenty = i64.const 20
   call 30 (twenty)
+  call 30 (z)
+  ; v20 (#3472): empty symbol table (nsyms=0, total_bytes=0)
+  call 30 (z)
   call 30 (z)
   ; no data, no data-image funcref slots, no imports, no exports
   call 30 (z)

@@ -80,13 +80,11 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (19) & 0xff); eb(buf, (19) >> 8); // version (u16)
+  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);
   eb(buf, 17);
   eb(buf, 0); // no shadow arena (v11: the durable arena is module-declared; this unit spawns nothing)
-  eb(buf, 0); // no data segments
-  eb(buf, 0); // no data-image funcref slots (v13 section)
 }
 // A `(i64, i64) -> (i64)` signature.
 static void emit_i64_pair_sig(char *buf) {
@@ -116,6 +114,9 @@ static void body_end(char *buf, long at) {
 // `op` (0 = add, 2 = mul).
 static long emit_binop(char *buf, int op) {
   emit_header(buf);
+  eb(buf, 0); eb(buf, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
   eb(buf, 0); // 0 imports
   eb(buf, 0); // 0 exports (v3 export section)
   eb(buf, 0); // 0 interfaces (v6 interface section)
@@ -144,18 +145,18 @@ static long emit_binop(char *buf, int op) {
 // Values: v0,v1 = params; v2 = handle const; v3 = mul(a,a); v4 = handle const; v5 = add(v3,b).
 static long emit_poly(char *buf) {
   emit_header(buf);
-  eb(buf, 2); // 2 imports (v7: ns + name + shape ref)
-  eb(buf, 3); // "mul"
-  eb(buf, 'm');
-  eb(buf, 'u');
-  eb(buf, 'l');
+  // v20 symbol table: 2 symbols ("mul", "add"), total_bytes=6, lens=[3, 3], blob="muladd".
+  eb(buf, 2); eb(buf, 6); eb(buf, 3); eb(buf, 3);
+  eb(buf, 'm'); eb(buf, 'u'); eb(buf, 'l');
+  eb(buf, 'a'); eb(buf, 'd'); eb(buf, 'd');
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
+  eb(buf, 2); // 2 imports (v20 SymId + shape ref)
+  uleb(buf, 0); // SymId 0 ("mul")
   eb(buf, 0);   // shape tag: func
   uleb(buf, 0); //   -> type entry 0
   eb(buf, 0);   // mode: required (v4)
-  eb(buf, 3); // "add"
-  eb(buf, 'a');
-  eb(buf, 'd');
-  eb(buf, 'd');
+  uleb(buf, 1); // SymId 1 ("add")
   eb(buf, 0);   // shape tag: func
   uleb(buf, 0); //   -> type entry 0
   eb(buf, 0);   // mode: required (v4)
