@@ -83,31 +83,31 @@ fn intern_sym(table: &mut Vec<String>, name: &str) -> u32 {
     idx
 }
 
-/// Summary of a batch-parallel lazy [`CodeDir`] replay (`#3467`): all signature entry trampolines
-/// plus every valid populated guest function in the cached sparse `EmittedCode`.
+/// Summary of a batch-parallel lazy [`CodeDir`] replay (`#3467`, `#2825`): every valid populated
+/// signature entry trampoline and guest function in the cached sparse `EmittedCode`.
 pub(crate) struct LazyReplayBatch {
     pub(crate) tramp_bytes: usize,
     pub(crate) func_bytes: usize,
+    pub(crate) replayed_tramps: Vec<(usize, usize)>,
     pub(crate) replayed_funcs: Vec<(usize, usize)>,
 }
 
 impl EmittedCode {
-    /// Allocate a sparse [`EmittedCode`] with `n_funcs` empty slots (for lazy per-function
-    /// population into [`CodeDir`], `#3458`).
-    pub(crate) fn with_empty_funcs(n_funcs: usize) -> Self {
+    /// Allocate a sparse [`EmittedCode`] with `n_funcs` empty function slots and `n_tramps` empty
+    /// signature-trampoline slots (for lazy per-function and per-signature population into
+    /// [`CodeDir`], `#3458`, `#2825`).
+    pub(crate) fn with_empty_slots(n_funcs: usize, n_tramps: usize) -> Self {
+        let empty = || EmittedFn {
+            align: 0,
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            witness: Vec::new(),
+        };
         Self {
             imports: Vec::new(),
             libcalls: Vec::new(),
-            funcs: vec![
-                EmittedFn {
-                    align: 0,
-                    bytes: Vec::new(),
-                    relocs: Vec::new(),
-                    witness: Vec::new(),
-                };
-                n_funcs
-            ],
-            tramps: Vec::new(),
+            funcs: vec![empty(); n_funcs],
+            tramps: vec![empty(); n_tramps],
             pic_facts: None,
         }
     }
@@ -128,6 +128,12 @@ impl EmittedCode {
     #[cfg(test)]
     pub(crate) fn has_func(&self, idx: usize) -> bool {
         self.funcs.get(idx).is_some_and(|f| !f.bytes.is_empty())
+    }
+
+    /// True if signature trampoline slot `idx` holds cached machine code (non-empty bytes).
+    #[cfg(test)]
+    pub(crate) fn has_tramp(&self, idx: usize) -> bool {
+        self.tramps.get(idx).is_some_and(|f| !f.bytes.is_empty())
     }
 
     /// Store one lazily compiled function into slot `idx` (`#3458`, `#3475`).
@@ -154,27 +160,35 @@ impl EmittedCode {
         }
     }
 
-    /// Merge populated function slots from `other` into empty slots of `self` (used before writing
-    /// a lazy `CodeDir` entry back to disk so sequential/concurrent runs union their compiled
-    /// functions, `#3458`). Requires matching function and trampoline counts.
-    pub(crate) fn merge_from(&mut self, other: &EmittedCode) {
-        if other.funcs.len() != self.funcs.len() || other.tramps.len() != self.tramps.len() {
-            return;
+    /// Store one lazily compiled signature entry trampoline into slot `idx` (`#2825`).
+    pub(crate) fn set_tramp(
+        &mut self,
+        idx: usize,
+        module: &JITModule,
+        ids: &[FuncId],
+        align: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
+    ) -> bool {
+        if idx >= self.tramps.len() || bytes.is_empty() {
+            return false;
         }
-        if self.pic_facts.is_none() {
-            self.pic_facts = other.pic_facts.clone();
+        match self.capture_fn(module, ids, align, bytes, relocs, &[]) {
+            Some(f) => {
+                self.tramps[idx] = f;
+                true
+            }
+            None => false,
         }
-        let imp_map: Vec<u32> = other
-            .imports
-            .iter()
-            .map(|s| intern_sym(&mut self.imports, s))
-            .collect();
-        let lc_map: Vec<u32> = other
-            .libcalls
-            .iter()
-            .map(|s| intern_sym(&mut self.libcalls, s))
-            .collect();
-        for (dst, src) in self.funcs.iter_mut().zip(&other.funcs) {
+    }
+
+    fn merge_fn_list(
+        dst_list: &mut [EmittedFn],
+        src_list: &[EmittedFn],
+        imp_map: &[u32],
+        lc_map: &[u32],
+    ) {
+        for (dst, src) in dst_list.iter_mut().zip(src_list) {
             if !dst.bytes.is_empty() || src.bytes.is_empty() {
                 continue;
             }
@@ -214,6 +228,31 @@ impl EmittedCode {
                 };
             }
         }
+    }
+
+    /// Merge populated function and trampoline slots from `other` into empty slots of `self`
+    /// (used before writing a lazy `CodeDir` entry back to disk so sequential/concurrent runs
+    /// union their compiled functions and signature trampolines, `#3458`, `#2825`). Requires
+    /// matching function and trampoline counts.
+    pub(crate) fn merge_from(&mut self, other: &EmittedCode) {
+        if other.funcs.len() != self.funcs.len() || other.tramps.len() != self.tramps.len() {
+            return;
+        }
+        if self.pic_facts.is_none() {
+            self.pic_facts = other.pic_facts.clone();
+        }
+        let imp_map: Vec<u32> = other
+            .imports
+            .iter()
+            .map(|s| intern_sym(&mut self.imports, s))
+            .collect();
+        let lc_map: Vec<u32> = other
+            .libcalls
+            .iter()
+            .map(|s| intern_sym(&mut self.libcalls, s))
+            .collect();
+        Self::merge_fn_list(&mut self.funcs, &other.funcs, &imp_map, &lc_map);
+        Self::merge_fn_list(&mut self.tramps, &other.tramps, &imp_map, &lc_map);
     }
 
     fn capture_fn(
@@ -387,15 +426,15 @@ impl EmittedCode {
         relocs
     }
 
-    /// Validate and define all signature entry trampolines and every valid populated guest
-    /// function in a sparse lazy `CodeDir` entry in ONE parallel pass (`#3467`).
+    /// Validate and define every valid populated signature entry trampoline and guest function
+    /// in a sparse lazy `CodeDir` entry in ONE parallel pass (`#3467`, `#2825`).
     ///
-    /// - Trampolines must all validate; if any trampoline fails, returns `Ok(None)` so the caller
-    ///   recompiles the module from scratch.
-    /// - Populated guest functions are validated in parallel via [`crate::par_try_map`]. Any
-    ///   single poisoned guest function is skipped (left undefined so its slot stays null and
-    ///   self-heals via Cranelift on first invocation) rather than discarding valid siblings.
-    /// - Empty guest function slots are skipped and remain lazy (compiled on demand).
+    /// - Empty trampoline and guest function slots are skipped and remain lazy (compiled on
+    ///   demand).
+    /// - Populated trampolines and guest functions are validated in parallel via
+    ///   [`crate::par_try_map`]. Any single poisoned slot is skipped (left undefined so its slot
+    ///   stays null and self-heals via Cranelift on first invocation) rather than discarding valid
+    ///   siblings.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replay_lazy_populated(
         &self,
@@ -412,30 +451,29 @@ impl EmittedCode {
         let n_tramps = self.tramps.len().min(tramp_ids.len());
         let (import_ids, parsed_libcalls) = self.resolve_tables(module, resolve_import)?;
 
-        let populated: Vec<usize> = (0..n_funcs)
+        let populated_tramps: Vec<usize> = (0..n_tramps)
+            .filter(|&i| !self.tramps[i].bytes.is_empty())
+            .collect();
+        let populated_funcs: Vec<usize> = (0..n_funcs)
             .filter(|&i| !self.funcs[i].bytes.is_empty())
             .collect();
 
         enum Item<'a> {
-            Tramp(crate::validate::CheckedCode<'a>),
+            Tramp(Option<crate::validate::CheckedCode<'a>>),
             Func(Option<crate::validate::CheckedCode<'a>>),
         }
-        enum ReplayErr {
-            TrampRejected,
-        }
 
-        let total_items = n_tramps + populated.len();
-        let checked = match crate::par_try_map(
+        let n_pt = populated_tramps.len();
+        let total_items = n_pt + populated_funcs.len();
+        let checked: Vec<Item<'_>> = crate::par_try_map(
             total_items,
             crate::validate::CheckScratch::default,
-            |i, scratch| {
-                if i < n_tramps {
-                    let f = &self.tramps[i];
-                    if f.bytes.is_empty() {
-                        return Err(ReplayErr::TrampRejected);
-                    }
+            |i, scratch| -> Result<Item<'_>, ()> {
+                if i < n_pt {
+                    let ti = populated_tramps[i];
+                    let f = &self.tramps[ti];
                     let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
-                    match crate::validate::check_bytes(
+                    let ok_code = crate::validate::check_bytes(
                         f.align,
                         &f.bytes,
                         relocs,
@@ -445,12 +483,11 @@ impl EmittedCode {
                         crate::validate::Frame::UNKNOWN,
                         &f.witness,
                         Some(scratch),
-                    ) {
-                        Ok(code) => Ok(Item::Tramp(code)),
-                        Err(_) => Err(ReplayErr::TrampRejected),
-                    }
+                    )
+                    .ok();
+                    Ok(Item::Tramp(ok_code))
                 } else {
-                    let fi = populated[i - n_tramps];
+                    let fi = populated_funcs[i - n_pt];
                     let f = &self.funcs[fi];
                     let id = ids[fi];
                     let relocs = Self::build_relocs(f, ids, &import_ids, &parsed_libcalls);
@@ -473,36 +510,40 @@ impl EmittedCode {
                     Ok(Item::Func(ok_code))
                 }
             },
-        ) {
-            Ok(v) => v,
-            Err(ReplayErr::TrampRejected) => return Ok(None),
-        };
+        )
+        .expect("lazy replay closures are infallible");
 
         let mut tramp_bytes = 0usize;
         let mut func_bytes = 0usize;
-        let mut replayed_funcs = Vec::with_capacity(populated.len());
+        let mut replayed_tramps = Vec::with_capacity(n_pt);
+        let mut replayed_funcs = Vec::with_capacity(populated_funcs.len());
         for (i, item) in checked.iter().enumerate() {
             match item {
-                Item::Tramp(code) => {
-                    tramp_bytes = tramp_bytes.saturating_add(self.tramps[i].bytes.len());
-                    crate::validate::define_checked(module, tramp_ids[i], code)?;
+                Item::Tramp(Some(code)) => {
+                    let ti = populated_tramps[i];
+                    let len = self.tramps[ti].bytes.len();
+                    tramp_bytes = tramp_bytes.saturating_add(len);
+                    crate::validate::define_checked(module, tramp_ids[ti], code)?;
+                    replayed_tramps.push((ti, len));
                 }
                 Item::Func(Some(code)) => {
-                    let fi = populated[i - n_tramps];
+                    let fi = populated_funcs[i - n_pt];
                     let len = self.funcs[fi].bytes.len();
                     func_bytes = func_bytes.saturating_add(len);
                     crate::validate::define_checked(module, ids[fi], code)?;
                     replayed_funcs.push((fi, len));
                 }
-                Item::Func(None) => {
-                    // Poisoned guest function slot: leave undefined so `ensure_func_compiled`
-                    // self-heals via Cranelift on first invocation and overwrites on flush.
+                Item::Tramp(None) | Item::Func(None) => {
+                    // Poisoned slot: leave undefined so `ensure_trampoline_compiled` /
+                    // `ensure_func_compiled` self-heals via Cranelift on first invocation and
+                    // overwrites on flush.
                 }
             }
         }
         Ok(Some(LazyReplayBatch {
             tramp_bytes,
             func_bytes,
+            replayed_tramps,
             replayed_funcs,
         }))
     }
@@ -1236,7 +1277,7 @@ mod tests {
 
     #[test]
     fn sparse_emitted_code_round_trip_and_merge_from() {
-        let mut a = EmittedCode::with_empty_funcs(3);
+        let mut a = EmittedCode::with_empty_slots(3, 2);
         a.imports.push("krt_fuel_refill".into());
         a.libcalls.push("FloorF64".into());
         a.funcs[0] = EmittedFn {
@@ -1250,14 +1291,14 @@ mod tests {
             }],
             witness: vec![1, 0, 0],
         };
-        a.tramps.push(EmittedFn {
+        a.tramps[0] = EmittedFn {
             align: 16,
             bytes: vec![0xc3],
             relocs: vec![],
             witness: vec![],
-        });
+        };
 
-        let mut b = EmittedCode::with_empty_funcs(3);
+        let mut b = EmittedCode::with_empty_slots(3, 2);
         b.imports.push("krt_cap_call".into());
         b.imports.push("krt_fuel_refill".into());
         b.libcalls.push("CeilF64".into());
@@ -1288,17 +1329,21 @@ mod tests {
             ],
             witness: vec![1, 7, 8],
         };
-        b.tramps.push(EmittedFn {
+        b.tramps[1] = EmittedFn {
             align: 16,
-            bytes: vec![0xc3],
+            bytes: vec![0x90, 0xc3],
             relocs: vec![],
             witness: vec![],
-        });
+        };
 
         a.merge_from(&b);
         assert!(a.has_func(0));
         assert!(!a.has_func(1));
         assert!(a.has_func(2));
+        assert!(a.has_tramp(0));
+        assert!(a.has_tramp(1));
+        assert_eq!(a.tramps[0].bytes, vec![0xc3]);
+        assert_eq!(a.tramps[1].bytes, vec![0x90, 0xc3]);
         assert_eq!(a.funcs[0].bytes, vec![0x90, 0xc3], "receiver slot must win");
         assert_eq!(a.funcs[2].bytes, vec![0x48, 0x31, 0xc0, 0xc3]);
         assert_eq!(

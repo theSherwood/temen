@@ -288,7 +288,8 @@ fn compile_wire_for_backend(
 
 /// Compile `inst` for `backend`, preferring `inst.wire` when available and no hooks altered the
 /// module (`#3470`, `#3478`). On `Backend::Jit`, `config.memory_size_log2` stays on the zero-AST
-/// wire path.
+/// wire path; when compiling from `inst.module`, passes `Arc<Module>` directly so the JIT does
+/// not clone the IR AST (`#2825`).
 fn compile_instance_for_backend(
     backend: Backend,
     inst: &Instance,
@@ -305,6 +306,12 @@ fn compile_instance_for_backend(
                 code_cache,
             );
         }
+    }
+    if backend == Backend::Jit && core::ptr::eq(module, inst.module.as_ref()) {
+        return match code_cache {
+            Some(cache) => cache.get_or_compile_cranelift_arc(&inst.module).ok(),
+            None => temen_runtime::compile_cranelift_arc(&inst.module).ok(),
+        };
     }
     compile_for_backend(backend, module, code_cache)
 }
@@ -1205,8 +1212,8 @@ pub(crate) struct RuntimePowerboxProgram {
 
 impl RuntimePowerboxProgram {
     pub(crate) fn compile(inst: Instance) -> Result<Self, String> {
-        let engine =
-            compile_cranelift(&inst.module).map_err(|e| format!("JIT compile failed: {e}"))?;
+        let engine = temen_runtime::compile_cranelift_arc(&inst.module)
+            .map_err(|e| format!("JIT compile failed: {e}"))?;
         Ok(Self { inst, engine })
     }
 
