@@ -1787,3 +1787,142 @@ block 0 () {
         "VirtualClock must still override wall_clock without wall sleep"
     );
 }
+
+/// #3482: Outlined `MemoryNotify` bounce wrappers execute via `run_parallel_bounce`'s
+/// zero-allocation fast-path: returns 0 when uncontended, wakes a parked thread cleanly, and
+/// fails closed with `MemoryFault` on unmapped addresses.
+#[test]
+fn parallel_bounce_memory_notify_fast_path_wakes_and_confines() {
+    let src = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vr = call 2()
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vflag = i64.const 16388
+  vone = i32.const 1
+  i32.atomic.store vflag vone
+  vaddr = i64.const 16384
+  vzero = i32.const 0
+  vinf = i64.const -1
+  vst = i32.atomic.wait vaddr vzero vinf
+  v42 = i64.const 42
+  vste = i64.extend_i32_s vst
+  vret = i64.add v42 vste
+  return vret
+}
+}
+func () -> (i64) {
+block 0 () {
+  vaddr = i64.const 16384
+  vone = i32.const 1
+  ; Outlined `atomic.notify` wrapper and `thread.spawn`/`thread.join` wrappers.
+  vn0 = atomic.notify vaddr vone
+  vz = i64.const 0
+  vt = thread.spawn 1 vz vz
+  br 1(vn0, vt)
+}
+block 1 (vn0: i32, vt: i32) {
+  vflag = i64.const 16388
+  vr = i32.atomic.load vflag
+  vzero = i32.const 0
+  vnot_ready = i32.eq vr vzero
+  br_if vnot_ready 1(vn0, vt) 2(vn0, vt)
+}
+block 2 (vn0: i32, vt: i32) {
+  vaddr = i64.const 16384
+  vone = i32.const 1
+  i32.atomic.store vaddr vone
+  vn1 = atomic.notify vaddr vone
+  vj_st, vj_val = thread.join vt
+  v0 = i64.extend_i32_s vn0
+  v1 = i64.extend_i32_s vn1
+  va = i64.add v0 v1
+  vc = i64.add va vj_val
+  return vc
+}
+}
+"#;
+    let mut m = temen_text::parse_module(src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    temen_wasm_jit::outline_cap_calls(&mut m);
+    // Find the outlined `MemoryNotify` wrapper function index.
+    let notify_wrapper = m
+        .funcs
+        .iter()
+        .position(|f| {
+            f.blocks.len() == 1
+                && f.blocks[0].insts.len() == 1
+                && matches!(f.blocks[0].insts[0], temen_ir::Inst::MemoryNotify { .. })
+        })
+        .expect("outlined MemoryNotify wrapper") as u32;
+    let (_, emitted) = temen_wasm_jit::compile_module_tierup_b2(
+        &m,
+        true,
+        10,
+        temen_wasm_jit::BounceHost {
+            parks: true,
+            ..Default::default()
+        },
+    )
+    .expect("B2 emit");
+    assert!(emitted[1] && emitted[2], "thread & worker functions emit: {emitted:?}");
+
+    let checked_fast_path = Arc::new(AtomicUsize::new(0));
+    let checked_cb = Arc::clone(&checked_fast_path);
+    let page = temen_mem::host_page_size();
+    let mut cfg = base_cfg();
+    cfg.external_region = Some(Arc::new(
+        temen_mem::Region::owned_zeroed(1 << 16, page).unwrap(),
+    ));
+    cfg.parallel_tier = Some(ParallelTier {
+        config: TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit {
+                eligible: Arc::from(emitted),
+                page_checked: false,
+                hot: temen_runtime::Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| match call.target {
+            temen_runtime::EmittedTarget::Region { func, .. } => {
+                if func == 2 {
+                    // Exercise the zero-alloc MemoryNotify fast-path directly:
+                    // 1) Uncontended valid address returns 0.
+                    let mut io_ok = [16400i64, 1, 0, 0, 0, 0, 0, 0];
+                    let n = call.bounce(notify_wrapper, &mut io_ok, 0)?;
+                    assert_eq!((n, io_ok[0]), (1, 0), "uncontended notify must return 0");
+                    // 2) Address past the virtual reservation fails closed with MemoryFault.
+                    let mut io_bad = [(1u64 << temen_ir::default_reserved_log2()) as i64, 1, 0, 0, 0, 0, 0, 0];
+                    assert_eq!(
+                        call.bounce(notify_wrapper, &mut io_bad, 0),
+                        Err(Trap::MemoryFault),
+                        "out-of-reservation notify must trap MemoryFault"
+                    );
+                    checked_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
+                io[..call.argv.len()].copy_from_slice(call.argv);
+                let n = call.bounce(func, &mut io, 0)?;
+                call.results = io[..n].to_vec();
+                Ok(())
+            }
+            _ => Err(Trap::Malformed),
+        }),
+    });
+    let out = run_parallel(&m, &[], cfg);
+    // Either waiter parked and was woken (vn1=1, vst=0 -> 1+42=43) or saw store before parking
+    // (vn1=0, vst=1 -> 0+43=43) — exact invariant sum is always 43!
+    assert_eq!(out.exit, ContextExit::Returned(vec![43]));
+    assert!(checked_fast_path.load(Ordering::Relaxed) >= 1);
+}

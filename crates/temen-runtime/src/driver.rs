@@ -8477,6 +8477,10 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
 /// Synchronous cross-tier bounce called from [`crate::EmittedCall::bounce`] on a parallel carrier
 /// thread: runs `target` through the unified [`drive_parallel_loop`] so bounces may block on
 /// futex/pipe/stdin/declared-cap waits or re-enter emitted code seamlessly (Invariant 15).
+///
+/// `#3482`: Single-instruction outlined `MemoryNotify` wrappers fast-path directly into
+/// `BytecodeMem::confine_for_notify` + `WaitIndex::notify` without allocating a `CarrierTask` or
+/// `ExecState` when unmetered, unobserved, and no domain poll flags are pending.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_parallel_bounce(
     world: &Arc<DomainWorld>,
@@ -8491,6 +8495,15 @@ pub(crate) fn run_parallel_bounce(
     target: u32,
     io: &mut [i64],
 ) -> Result<usize, Trap> {
+    if !world.metered
+        && kind != ContextKind::GuestFiber
+        && world.domain.poll_flags().is_empty()
+        && world.runtime.observer().is_none()
+    {
+        if let Some(n) = try_fast_parallel_bounce(world, target, io)? {
+            return Ok(n);
+        }
+    }
     let bounce_exec = resolve_bounce_exec(world, target, io)?;
     let mut bounce_task = CarrierTask {
         ctx,
@@ -8525,6 +8538,64 @@ pub(crate) fn run_parallel_bounce(
         ContextExit::Exited(code) => Err(Trap::Exit(code)),
         ContextExit::Trapped(t) => Err(t),
     }
+}
+
+/// `#3482`: Zero-allocation fast-path for single-instruction outlined `MemoryNotify` bounce
+/// wrappers (`outline_cap_calls`), executing the exact same confinement (`confine_for_notify`) and
+/// `WaitIndex::notify` kernel path as `Step::FutexNotify` without constructing `ExecState` or
+/// `CarrierTask`. Returns `Ok(None)` for any other bounce target.
+fn try_fast_parallel_bounce(
+    world: &DomainWorld,
+    target: u32,
+    io: &mut [i64],
+) -> Result<Option<usize>, Trap> {
+    let img = world.image();
+    let code = img.code();
+    let (unit_code, func_idx) = if let Some(fn_table) = world.bytecode_fn_table() {
+        let slot = target & ((fn_table.len().saturating_sub(1)) as u32);
+        let Some((uc, _uid, fidx)) = fn_table.resolve_slot(slot) else {
+            return Ok(None);
+        };
+        (uc, fidx)
+    } else {
+        let mask = (code.funcs.len().next_power_of_two().saturating_sub(1)) as u32;
+        (Arc::clone(code), target & mask)
+    };
+    let Some(f) = unit_code.funcs.get(func_idx as usize) else {
+        return Ok(None);
+    };
+    if f.num_params != 2 || f.num_results != 1 {
+        return Ok(None);
+    }
+    let [temen_bytecode::compile::BcOp::MemoryNotify {
+        dst,
+        addr: 0,
+        count: 1,
+    }, temen_bytecode::compile::BcOp::Return {
+        vals_start,
+        vals_len: 1,
+    }] = f.ops.as_slice()
+    else {
+        return Ok(None);
+    };
+    if f.arg_regs.get(*vals_start as usize).copied() != Some(*dst) {
+        return Ok(None);
+    }
+    if io.len() < 2 {
+        return Err(Trap::CapFault);
+    }
+    let Some(mem) = img.bytecode_mem.as_deref() else {
+        return Err(Trap::MemoryFault);
+    };
+    let eff = temen_mask::Window::with_mapped(mem.reserved_log2(), mem.mapped())
+        .checked_reserved(io[0] as u64, 0, 1)
+        .ok_or(Trap::MemoryFault)?;
+    let key = world.futex_key(eff);
+    let woken = world
+        .waits
+        .notify(key, io[1] as i32 as u32, WakeReason::Ready);
+    io[0] = i64::from(woken as i32);
+    Ok(Some(1))
 }
 
 /// Parallel Carrier driver (runs `Root` on the caller's thread and each spawned `Thread` on its

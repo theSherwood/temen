@@ -1257,3 +1257,67 @@ block 0 (v0: i64) {
         "pure sibling function must still emit: {emitted:?}"
     );
 }
+
+/// #3482 — on shared memory (Worker driver), calls to outlined `i32.atomic.wait` / `i64.atomic.wait`
+/// wrappers emit an inline SoftMMU + hardware `i32/i64.atomic.load` fast-path for `WAIT_NOT_EQUAL`
+/// and `timeout == 0` before bouncing to `env.call_interp`, and validate cleanly under the wasm
+/// threads proposal.
+#[test]
+fn shared_memory_outlined_memory_wait_inlines_atomic_fast_path() {
+    let src = r#"
+memory 16
+func (i64, i32, i64) -> (i32) {
+block 0 (va: i64, ve: i32, vt: i64) {
+  vr = i32.atomic.wait va ve vt
+  return vr
+}
+}
+func (i64, i64, i64) -> (i32) {
+block 0 (va: i64, ve: i64, vt: i64) {
+  vr = i64.atomic.wait va ve vt
+  return vr
+}
+}
+"#;
+    let mut m = build(src);
+    temen_wasm_jit::outline_cap_calls(&mut m);
+    let parks = BounceHost {
+        parks: true,
+        ..BounceHost::default()
+    };
+    let (wasm_shared, emitted_shared) =
+        compile_module_tierup_b2(&m, true, 10, parks).expect("shared B2 emit");
+    assert!(
+        emitted_shared[0] && emitted_shared[1],
+        "wait callers must emit on parks=true: {emitted_shared:?}"
+    );
+    let features = wasmparser::WasmFeatures::default() | wasmparser::WasmFeatures::THREADS;
+    wasmparser::Validator::new_with_features(features)
+        .validate_all(&wasm_shared)
+        .expect("shared-memory MemoryWait fast-path must validate with threads enabled");
+
+    let mut saw_i32_atomic_load = false;
+    let mut saw_i64_atomic_load = false;
+    for payload in wasmparser::Parser::new(0).parse_all(&wasm_shared) {
+        if let Ok(wasmparser::Payload::CodeSectionEntry(body)) = payload {
+            let mut ops = body.get_operators_reader().expect("ops");
+            while !ops.eof() {
+                match ops.read().expect("op") {
+                    wasmparser::Operator::I32AtomicLoad { .. } => saw_i32_atomic_load = true,
+                    wasmparser::Operator::I64AtomicLoad { .. } => saw_i64_atomic_load = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        saw_i32_atomic_load && saw_i64_atomic_load,
+        "shared MemoryWait fast-path must emit I32AtomicLoad and I64AtomicLoad (i32={saw_i32_atomic_load}, i64={saw_i64_atomic_load})"
+    );
+
+    let (wasm_unshared, _) =
+        compile_module_tierup_b2(&m, false, 10, parks).expect("unshared B2 emit");
+    wasmparser::Validator::new()
+        .validate_all(&wasm_unshared)
+        .expect("unshared emit must validate without threads");
+}
