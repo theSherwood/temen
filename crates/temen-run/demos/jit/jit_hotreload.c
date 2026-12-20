@@ -80,13 +80,11 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (19) & 0xff); eb(buf, (19) >> 8); // version (u16)
+  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);
   eb(buf, 17);
   eb(buf, 0); // no shadow arena (v11: the durable arena is module-declared; this unit spawns nothing)
-  eb(buf, 0); // no data segments
-  eb(buf, 0); // no data-image funcref slots (v13 section)
 }
 static void emit_i64_pair_sig(char *buf) {
   eb(buf, 2);
@@ -114,6 +112,9 @@ static void body_end(char *buf, long at) {
 // `f(a, b) = a + k`, self-contained. Values: v0,v1 = params; v2 = k; v3 = a + k.
 static long emit_adder(char *buf, long k) {
   emit_header(buf);
+  eb(buf, 0); eb(buf, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
   eb(buf, 0); // 0 imports
   eb(buf, 0); // 0 exports (v3 export section)
   eb(buf, 0); // 0 interfaces (v6 interface section)
@@ -141,9 +142,12 @@ static long emit_adder(char *buf, long k) {
 // as `g` and `h`; each binds to whichever `f` is current at load. Values: v2 = handle const; v3 = f.
 static long emit_caller(char *buf) {
   emit_header(buf);
-  eb(buf, 1); // 1 import: ("", "f") -> func type 0 (v7)
-  eb(buf, 1);
-  eb(buf, 'f');
+  // v20 symbol table: 1 symbol ("f"), total_bytes=1, len[0]=1, blob="f".
+  eb(buf, 1); eb(buf, 1); eb(buf, 1); eb(buf, 'f');
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
+  eb(buf, 1); // 1 import: SymId 0 ("f") -> func type 0 (v20)
+  uleb(buf, 0); // SymId 0 ("f")
   eb(buf, 0);   // shape tag: func
   uleb(buf, 0); //   -> type entry 0
   eb(buf, 0);   // mode: required (v4)

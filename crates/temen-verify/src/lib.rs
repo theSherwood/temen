@@ -196,6 +196,9 @@ pub enum VerifyError {
     DynIfaceInvalid { func: u32, block: u32, ty: u32 },
     /// An [`Inst::ExportHandle`]'s index is past the end of [`Module::impl_exports`].
     ExportHandleOutOfRange { func: u32, block: u32, export: u32 },
+    /// An object-dialect unit's v20 `HeaderPicFacts` section disagreed with its metadata or
+    /// function bodies (missing, extra, duplicate, out-of-order entry, or flag mismatch, `#3472`).
+    HeaderPicFactsMismatch,
 }
 
 /// Error returned by zero-AST streaming wire verification ([`verify_encoded_module`] /
@@ -287,6 +290,7 @@ pub fn verify_scanned_meta(m: &temen_encode::ScannedModule<'_>) -> Result<(), En
         m.func_count(),
         m.object,
     )?;
+    let _ = verify_header_pic_facts_meta(m)?;
     verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m)?;
     Ok(())
 }
@@ -304,11 +308,12 @@ pub fn verify_scanned_func_at(
     let (f_params, f_results) = m
         .func_sig(fi)
         .ok_or(temen_encode::DecodeError::UnexpectedEof)?;
-    verify_scanned_func(
+    let _ = verify_scanned_func(
         fi as u32,
         m.bodies[fi],
         m.body_blocks_off[fi],
         m.object,
+        m.syms.as_ref(),
         f_params,
         f_results,
         m,
@@ -316,8 +321,10 @@ pub fn verify_scanned_func_at(
         &m.types,
         m.impl_exports.len(),
         m.memory.is_some(),
+        None,
         &mut scratch,
-    )
+    )?;
+    Ok(())
 }
 
 /// Eagerly verify an already-scanned [`temen_encode::ScannedModule`] in parallel across v17 body
@@ -347,7 +354,8 @@ pub fn verify_scanned_module_on(
         m.func_count(),
         m.object,
     )?;
-    verify_scanned_funcs(m, threads)?;
+    let pic_check = verify_header_pic_facts_meta(m)?;
+    verify_scanned_funcs(m, pic_check.as_ref(), threads)?;
     verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m)?;
     Ok(())
 }
@@ -714,6 +722,164 @@ fn verify_funcs(m: &Module, threads: usize) -> Result<(), VerifyError> {
     temen_ir::par::try_each(m.funcs.len(), threads, scratch, check).map(drop)
 }
 
+/// Pre-built O(1) lookup tables for fail-closed verification of a v20 object unit's
+/// `HeaderPicFacts` against its function bodies (`#3472`).
+struct HeaderPicCheck {
+    /// Indexed by `sym.0 * 2 + tls as usize`: `u32::MAX` if undeclared, else slot in `data_syms`.
+    data_slot_by_sym: Vec<u32>,
+    /// Indexed by `sym.0`: `u32::MAX` if undeclared, else slot in `ref_syms`.
+    ref_slot_by_sym: Vec<u32>,
+    /// Indexed by `import_idx`: `u32::MAX` if undeclared, else slot in `call_syms`.
+    call_slot_by_import: Vec<u32>,
+    data_len: usize,
+    ref_len: usize,
+    call_len: usize,
+    expected_uses_data_top: bool,
+    expected_flags: u8,
+}
+
+impl HeaderPicCheck {
+    #[inline]
+    fn data_slot(&self, sym: temen_encode::SymId, tls: bool) -> u32 {
+        self.data_slot_by_sym
+            .get((sym.0 as usize).saturating_mul(2) + tls as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn ref_slot(&self, sym: temen_encode::SymId) -> u32 {
+        self.ref_slot_by_sym
+            .get(sym.0 as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn call_slot(&self, import: u32) -> u32 {
+        self.call_slot_by_import
+            .get(import as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+}
+
+/// Per-function PIC observations returned from parallel `verify_scanned_func` so the caller can
+/// verify exact whole-unit coverage and canonical first-occurrence order against `HeaderPicFacts`.
+#[derive(Default)]
+struct FuncPicObserved {
+    flags: u8,
+    uses_data_top: bool,
+    first_data: Vec<(u32, u32)>,
+    first_ref: Vec<(u32, u32)>,
+    first_call: Vec<(u32, u32)>,
+}
+
+fn verify_header_pic_facts_meta(
+    m: &temen_encode::ScannedModule<'_>,
+) -> Result<Option<HeaderPicCheck>, VerifyError> {
+    let Some(ref hpf) = m.header_pic_facts else {
+        return if m.object {
+            Err(VerifyError::HeaderPicFactsMismatch)
+        } else {
+            Ok(None)
+        };
+    };
+    if !m.object || (hpf.flags & !temen_encode::PIC_FLAGS_VALID_MASK != 0) {
+        return Err(VerifyError::HeaderPicFactsMismatch);
+    }
+
+    let mut data_map: alloc::collections::BTreeMap<(&[u8], bool), u32> =
+        alloc::collections::BTreeMap::new();
+    for (idx, &(sym, tls)) in hpf.data_syms.iter().enumerate() {
+        let bytes = m.syms.get(sym).ok_or(VerifyError::HeaderPicFactsMismatch)?;
+        if data_map.insert((bytes, tls), idx as u32).is_some() {
+            return Err(VerifyError::HeaderPicFactsMismatch);
+        }
+    }
+
+    let mut ref_map: alloc::collections::BTreeMap<&[u8], u32> = alloc::collections::BTreeMap::new();
+    for (idx, &sym) in hpf.ref_syms.iter().enumerate() {
+        let bytes = m.syms.get(sym).ok_or(VerifyError::HeaderPicFactsMismatch)?;
+        if ref_map.insert(bytes, idx as u32).is_some() {
+            return Err(VerifyError::HeaderPicFactsMismatch);
+        }
+    }
+
+    let mut call_slot_by_import = alloc::vec![u32::MAX; m.imports.len()];
+    for (idx, &imp) in hpf.call_syms.iter().enumerate() {
+        let Some(slot) = call_slot_by_import.get_mut(imp as usize) else {
+            return Err(VerifyError::HeaderPicFactsMismatch);
+        };
+        if *slot != u32::MAX {
+            return Err(VerifyError::HeaderPicFactsMismatch);
+        }
+        *slot = idx as u32;
+    }
+
+    let nsyms = m.syms.len();
+    let mut data_slot_by_sym = alloc::vec![u32::MAX; nsyms.saturating_mul(2)];
+    let mut ref_slot_by_sym = alloc::vec![u32::MAX; nsyms];
+    for i in 0..nsyms {
+        let bytes = m
+            .syms
+            .get(temen_encode::SymId(i as u32))
+            .ok_or(VerifyError::HeaderPicFactsMismatch)?;
+        if let Some(&slot) = data_map.get(&(bytes, false)) {
+            data_slot_by_sym[i * 2] = slot;
+        }
+        if let Some(&slot) = data_map.get(&(bytes, true)) {
+            data_slot_by_sym[i * 2 + 1] = slot;
+        }
+        if let Some(&slot) = ref_map.get(bytes) {
+            ref_slot_by_sym[i] = slot;
+        }
+    }
+
+    Ok(Some(HeaderPicCheck {
+        data_slot_by_sym,
+        ref_slot_by_sym,
+        call_slot_by_import,
+        data_len: hpf.data_syms.len(),
+        ref_len: hpf.ref_syms.len(),
+        call_len: hpf.call_syms.len(),
+        expected_uses_data_top: hpf.uses_data_top,
+        expected_flags: hpf.flags,
+    }))
+}
+
+#[inline]
+fn record_first_pic_slot(
+    seen: &mut Vec<u32>,
+    epoch: u32,
+    slot: u32,
+    ord: u32,
+    out: &mut Vec<(u32, u32)>,
+) {
+    let idx = slot as usize;
+    if seen.len() <= idx {
+        seen.resize(idx + 1, 0);
+    }
+    if seen[idx] != epoch {
+        seen[idx] = epoch;
+        out.push((slot, ord));
+    }
+}
+
+fn check_canonical_pic_order(first_seen: &[Option<(usize, u32)>]) -> Result<(), VerifyError> {
+    let mut prev: Option<(usize, u32)> = None;
+    for &entry in first_seen {
+        let pos = entry.ok_or(VerifyError::HeaderPicFactsMismatch)?;
+        if let Some(p) = prev {
+            if pos <= p {
+                return Err(VerifyError::HeaderPicFactsMismatch);
+            }
+        }
+        prev = Some(pos);
+    }
+    Ok(())
+}
+
 /// Reusable per-worker buffers for zero-AST streaming function verification (`#3416`).
 struct StreamScratch<'a> {
     stream: temen_encode::FuncStream<'a>,
@@ -729,6 +895,10 @@ struct StreamScratch<'a> {
     deferred_captures: Vec<(u32, u32)>,
     deferred_edges: Vec<(u32, BlockIdx, usize, usize)>,
     deferred_edge_tys: Vec<ValType>,
+    pic_epoch: u32,
+    pic_data_seen: Vec<u32>,
+    pic_ref_seen: Vec<u32>,
+    pic_call_seen: Vec<u32>,
 }
 
 impl Default for StreamScratch<'_> {
@@ -747,16 +917,23 @@ impl Default for StreamScratch<'_> {
             deferred_captures: Vec::new(),
             deferred_edges: Vec::new(),
             deferred_edge_tys: Vec::new(),
+            pic_epoch: 0,
+            pic_data_seen: Vec::new(),
+            pic_ref_seen: Vec::new(),
+            pic_call_seen: Vec::new(),
         }
     }
 }
 
-/// Stream-verify every v17 function body slice in parallel with zero AST materialization (`#3416`).
+/// Stream-verify every v20 function body slice in parallel with zero AST materialization (`#3416`),
+/// checking object-dialect `HeaderPicFacts` parity in the same pass (`#3472`).
 fn verify_scanned_funcs<'a>(
-    m: &temen_encode::ScannedModule<'a>,
+    m: &'a temen_encode::ScannedModule<'_>,
+    pic_check: Option<&HeaderPicCheck>,
     threads: usize,
 ) -> Result<(), EncodedVerifyError> {
     let has_memory = m.memory.is_some();
+    let syms = m.syms.as_ref();
     let check = |scratch: &mut StreamScratch<'a>, fi: usize| {
         let (f_params, f_results) = m
             .func_sig(fi)
@@ -766,6 +943,7 @@ fn verify_scanned_funcs<'a>(
             m.bodies[fi],
             m.body_blocks_off[fi],
             m.object,
+            syms,
             f_params,
             f_results,
             m,
@@ -773,10 +951,45 @@ fn verify_scanned_funcs<'a>(
             &m.types,
             m.impl_exports.len(),
             has_memory,
+            pic_check,
             scratch,
         )
     };
-    temen_ir::par::try_each(m.bodies.len(), threads, StreamScratch::<'a>::default, check).map(drop)
+    let observed =
+        temen_ir::par::try_each(m.bodies.len(), threads, StreamScratch::<'a>::default, check)?;
+    if let Some(pc) = pic_check {
+        let mut all_flags = 0u8;
+        let mut all_data_top = false;
+        let mut first_data: Vec<Option<(usize, u32)>> = alloc::vec![None; pc.data_len];
+        let mut first_ref: Vec<Option<(usize, u32)>> = alloc::vec![None; pc.ref_len];
+        let mut first_call: Vec<Option<(usize, u32)>> = alloc::vec![None; pc.call_len];
+        for (fi, obs) in observed.iter().enumerate() {
+            all_flags |= obs.flags;
+            all_data_top |= obs.uses_data_top;
+            for &(slot, ord) in &obs.first_data {
+                if let Some(cell) = first_data.get_mut(slot as usize) {
+                    cell.get_or_insert((fi, ord));
+                }
+            }
+            for &(slot, ord) in &obs.first_ref {
+                if let Some(cell) = first_ref.get_mut(slot as usize) {
+                    cell.get_or_insert((fi, ord));
+                }
+            }
+            for &(slot, ord) in &obs.first_call {
+                if let Some(cell) = first_call.get_mut(slot as usize) {
+                    cell.get_or_insert((fi, ord));
+                }
+            }
+        }
+        if all_flags != pc.expected_flags || all_data_top != pc.expected_uses_data_top {
+            return Err(VerifyError::HeaderPicFactsMismatch.into());
+        }
+        check_canonical_pic_order(&first_data)?;
+        check_canonical_pic_order(&first_ref)?;
+        check_canonical_pic_order(&first_call)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -785,6 +998,7 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
     body: &'a [u8],
     blocks_off: usize,
     object: bool,
+    syms: temen_encode::SymTableRef<'a>,
     f_params: &[ValType],
     f_results: &[ValType],
     funcs: &F,
@@ -792,9 +1006,10 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
     type_section: &[temen_ir::TypeEntry],
     n_impl_exports: usize,
     has_memory: bool,
+    pic_check: Option<&HeaderPicCheck>,
     s: &mut StreamScratch<'a>,
-) -> Result<(), EncodedVerifyError> {
-    let nblocks = s.stream.open(body, blocks_off, object)?;
+) -> Result<FuncPicObserved, EncodedVerifyError> {
+    let nblocks = s.stream.open(body, blocks_off, object, syms)?;
     if nblocks == 0 {
         // Ensure zero trailing bytes even on empty-block malformed bodies.
         s.stream.finish()?;
@@ -809,6 +1024,17 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
     s.deferred_captures.clear();
     s.deferred_edges.clear();
     s.deferred_edge_tys.clear();
+    let mut obs = FuncPicObserved::default();
+    if pic_check.is_some() {
+        s.pic_epoch = s.pic_epoch.wrapping_add(1);
+        if s.pic_epoch == 0 {
+            s.pic_data_seen.fill(0);
+            s.pic_ref_seen.fill(0);
+            s.pic_call_seen.fill(0);
+            s.pic_epoch = 1;
+        }
+    }
+    let mut inst_ord: u32 = 0;
 
     while let Some((bi, parent, ninsts)) = s
         .stream
@@ -859,6 +1085,83 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
 
         for _ in 0..ninsts {
             let inst = s.stream.next_inst()?;
+            if let Some(pc) = pic_check {
+                let ord = inst_ord;
+                inst_ord = inst_ord.wrapping_add(1);
+                match &inst {
+                    temen_encode::StreamInst::DataSym { sym, tls, .. } => {
+                        let slot = pc.data_slot(*sym, *tls);
+                        if slot == u32::MAX {
+                            return Err(VerifyError::HeaderPicFactsMismatch.into());
+                        }
+                        record_first_pic_slot(
+                            &mut s.pic_data_seen,
+                            s.pic_epoch,
+                            slot,
+                            ord,
+                            &mut obs.first_data,
+                        );
+                    }
+                    temen_encode::StreamInst::RefSym { sym, .. } => {
+                        let slot = pc.ref_slot(*sym);
+                        if slot == u32::MAX {
+                            return Err(VerifyError::HeaderPicFactsMismatch.into());
+                        }
+                        record_first_pic_slot(
+                            &mut s.pic_ref_seen,
+                            s.pic_epoch,
+                            slot,
+                            ord,
+                            &mut obs.first_ref,
+                        );
+                    }
+                    temen_encode::StreamInst::CallSym { import, .. } => {
+                        let slot = pc.call_slot(*import);
+                        if slot == u32::MAX {
+                            return Err(VerifyError::HeaderPicFactsMismatch.into());
+                        }
+                        record_first_pic_slot(
+                            &mut s.pic_call_seen,
+                            s.pic_epoch,
+                            slot,
+                            ord,
+                            &mut obs.first_call,
+                        );
+                    }
+                    temen_encode::StreamInst::Plain(Inst::DataTop) => {
+                        if !pc.expected_uses_data_top {
+                            return Err(VerifyError::HeaderPicFactsMismatch.into());
+                        }
+                        obs.uses_data_top = true;
+                    }
+                    temen_encode::StreamInst::Plain(Inst::RefFunc { .. }) => {
+                        obs.flags |= temen_ir::pic_flag::USES_REF_FUNC;
+                    }
+                    temen_encode::StreamInst::Plain(Inst::ThreadSpawn { .. }) => {
+                        obs.flags |=
+                            temen_ir::pic_flag::USES_REF_FUNC | temen_ir::pic_flag::USES_THREADS;
+                    }
+                    temen_encode::StreamInst::Plain(
+                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. },
+                    ) => {
+                        obs.flags |= temen_ir::pic_flag::USES_FIBERS;
+                    }
+                    temen_encode::StreamInst::Plain(Inst::SetJmp { .. } | Inst::LongJmp { .. }) => {
+                        obs.flags |= temen_ir::pic_flag::USES_SETJMP;
+                    }
+                    temen_encode::StreamInst::Plain(Inst::DataSelf { tls: true, .. }) => {
+                        obs.flags |=
+                            temen_ir::pic_flag::USES_DATA_SELF | temen_ir::pic_flag::USES_TLS_SELF;
+                    }
+                    temen_encode::StreamInst::Plain(Inst::DataSelf { tls: false, .. }) => {
+                        obs.flags |= temen_ir::pic_flag::USES_DATA_SELF;
+                    }
+                    _ => {}
+                }
+                if obs.flags & !pc.expected_flags != 0 {
+                    return Err(VerifyError::HeaderPicFactsMismatch.into());
+                }
+            }
             type_stream_inst(
                 fi,
                 bi,
@@ -953,7 +1256,7 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
             }
         }
     }
-    Ok(())
+    Ok(obs)
 }
 
 /// What [`verify_func`] keeps from one function of a module to the next, so the functions share one
@@ -3009,5 +3312,110 @@ mod streaming_tests {
                 "single-byte mutation parity mismatch at byte {pos}"
             );
         }
+    }
+
+    #[test]
+    fn header_pic_facts_verified_fail_closed_3472() {
+        let m = Module {
+            funcs: alloc::vec![Func {
+                params: alloc::vec![],
+                results: alloc::vec![ValType::I64],
+                blocks: alloc::vec![Block {
+                    parent: 0,
+                    params: alloc::vec![],
+                    captures: alloc::vec![],
+                    insts: alloc::vec![
+                        Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
+                            name: b"sym_a".to_vec().into_boxed_slice(),
+                            addend: 0,
+                            tls: false,
+                        })),
+                        Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
+                            name: b"sym_b".to_vec().into_boxed_slice(),
+                            addend: 0,
+                            tls: false,
+                        })),
+                        Inst::DataTop,
+                        Inst::RefFunc { func: 0 },
+                    ],
+                    term: Terminator::Return(alloc::vec![0]),
+                }],
+            }],
+            ..Module::default()
+        };
+        let wire = temen_encode::encode_unit(&m);
+        let scanned = verify_encoded_unit(&wire).expect("valid v20 unit must verify");
+
+        // 1. Forged flags (missing USES_REF_FUNC or spurious USES_THREADS) must fail closed.
+        let mut wrong_flag = temen_encode::scan_unit(&wire).unwrap();
+        wrong_flag.header_pic_facts.as_mut().unwrap().flags = 0;
+        assert_eq!(
+            verify_scanned_module(&wrong_flag),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        let mut extra_flag = temen_encode::scan_unit(&wire).unwrap();
+        extra_flag.header_pic_facts.as_mut().unwrap().flags |= temen_ir::pic_flag::USES_THREADS;
+        assert_eq!(
+            verify_scanned_module(&extra_flag),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        // 2. Lying about uses_data_top must fail closed.
+        let mut wrong_top = temen_encode::scan_unit(&wire).unwrap();
+        wrong_top.header_pic_facts.as_mut().unwrap().uses_data_top = false;
+        assert_eq!(
+            verify_scanned_module(&wrong_top),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        // 3. Swapping canonical first-occurrence order of data_syms must fail closed.
+        let mut swapped = temen_encode::scan_unit(&wire).unwrap();
+        swapped
+            .header_pic_facts
+            .as_mut()
+            .unwrap()
+            .data_syms
+            .swap(0, 1);
+        assert_eq!(
+            verify_scanned_module(&swapped),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        // 4. Omitting a referenced DataSym must fail closed.
+        let mut omitted = temen_encode::scan_unit(&wire).unwrap();
+        omitted.header_pic_facts.as_mut().unwrap().data_syms.pop();
+        assert_eq!(
+            verify_scanned_module(&omitted),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        // 5. Adding an unused RefSym in header must fail closed.
+        let mut extra_ref = temen_encode::scan_unit(&wire).unwrap();
+        extra_ref
+            .header_pic_facts
+            .as_mut()
+            .unwrap()
+            .ref_syms
+            .push(temen_encode::SymId(0));
+        assert_eq!(
+            verify_scanned_module(&extra_ref),
+            Err(EncodedVerifyError::Verify(
+                VerifyError::HeaderPicFactsMismatch
+            ))
+        );
+
+        // Sanity: unmodified scanned unit verifies on parallel path too.
+        verify_scanned_module_on(&scanned, 2).expect("parallel verify");
     }
 }

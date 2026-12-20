@@ -9,21 +9,25 @@ use temen_ir::Module;
 /// from the body in `base_bytes`, a module that differs from `m` only in function 0. `None` if the
 /// bodies agree as far as the shorter goes.
 pub fn first_divergence(
-    m: &Module,
+    _m: &Module,
     bytes: &[u8],
     base_bytes: &[u8],
-    enc: impl Fn(&Module) -> Vec<u8>,
+    _enc: impl Fn(&Module) -> Vec<u8>,
 ) -> Option<usize> {
-    // The same module with no functions ends with what comes before the bodies, then the count:
-    // one byte, as it is for any count under 128. Function 0's length follows the count.
-    assert!(m.funcs.len() < 128 && m.debug_info.is_none());
-    let none = Module {
-        funcs: Vec::new(),
-        ..m.clone()
+    // Wire v20 (#3472): `SymTable` and object-dialect `HeaderPicFacts` depend on instructions in
+    // function bodies (e.g. `data.sym`, `ref.sym`, `call.sym`, `data.top`, `data.self`), so `bytes`
+    // and `base_bytes` may have different header lengths. Scan each blob independently to locate
+    // function 0's body start.
+    let body_start = |b: &[u8]| {
+        let scanned = if temen_encode::is_object_wire(b) {
+            temen_encode::scan_unit(b).expect("scan object wire")
+        } else {
+            temen_encode::scan_module(b).expect("scan module wire")
+        };
+        let body = scanned.bodies[0];
+        body.as_ptr() as usize - b.as_ptr() as usize
     };
-    let len_at = enc(&none).len();
-    let body = |b: &[u8]| len_at + b[len_at..].iter().position(|&x| x & 0x80 == 0).unwrap() + 1;
-    let (at, base_at) = (body(bytes), body(base_bytes));
+    let (at, base_at) = (body_start(bytes), body_start(base_bytes));
     let i = bytes[at..]
         .iter()
         .zip(&base_bytes[base_at..])

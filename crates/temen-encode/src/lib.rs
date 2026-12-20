@@ -408,9 +408,152 @@ pub mod wire {
 // v17 (#2596) prefixes each function body with its length in bytes, so a decoder finds every body
 // without decoding the ones before it, and decodes them on threads. An emitter that writes a body
 // before it knows the length may pad the length's LEB128 (a placeholder it patches).
-const VERSION: u16 = 19;
+// v20 (#3472) interns all module/unit symbol names into a contiguous module-level `SymTable`
+// (`SymId(u32)` handles referenced by header sections and object-dialect `DATA_SYM`/`REF_SYM`) and
+// emits verified object-only `HeaderPicFacts` before function bodies so PIC layout & dependency
+// closure run in O(header) without scanning function bodies.
+const VERSION: u16 = 20;
 
 // The object dialect is its own header `kind` (`wire::KIND_OBJECT`), not a flag bit.
+
+/// Valid bitmask for [`HeaderPicFacts::flags`] (`temen_ir::pic_flag::*` bits 0..=5).
+pub const PIC_FLAGS_VALID_MASK: u8 = temen_ir::pic_flag::USES_REF_FUNC
+    | temen_ir::pic_flag::USES_THREADS
+    | temen_ir::pic_flag::USES_FIBERS
+    | temen_ir::pic_flag::USES_SETJMP
+    | temen_ir::pic_flag::USES_DATA_SELF
+    | temen_ir::pic_flag::USES_TLS_SELF;
+
+/// Index into a module/unit's interned [`SymTable`] (wire v20, `#3472`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SymId(pub u32);
+
+/// Borrowed lightweight view over a decoded [`SymTable`] (zero heap allocations, `Copy`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SymTableRef<'a> {
+    blob: &'a [u8],
+    ends: &'a [u32],
+}
+
+impl<'a> SymTableRef<'a> {
+    /// Empty symbol table view.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            blob: &[],
+            ends: &[],
+        }
+    }
+
+    /// Construct a view from a raw symbol blob slice and cumulative end offsets.
+    #[inline]
+    pub const fn from_parts(blob: &'a [u8], ends: &'a [u32]) -> Self {
+        Self { blob, ends }
+    }
+
+    /// Number of interned symbols.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// True if the table holds zero symbols.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Raw bytes for symbol `id`, or `None` if out of range.
+    #[inline]
+    pub fn get(&self, id: SymId) -> Option<&'a [u8]> {
+        let i = id.0 as usize;
+        let end = *self.ends.get(i)? as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        self.blob.get(start..end)
+    }
+
+    /// UTF-8 symbol string for `id`, failing closed on out-of-range index or invalid UTF-8.
+    #[inline]
+    pub fn get_str(&self, id: SymId) -> Result<&'a str, DecodeError> {
+        let bytes = self.get(id).ok_or(DecodeError::BadSymId(id.0))?;
+        core::str::from_utf8(bytes).map_err(|_| DecodeError::BadUtf8)
+    }
+}
+
+/// Zero-copy wire symbol table (wire v20, `#3472`): borrows all symbol bytes as one contiguous
+/// `&'a [u8]` slice directly from the wire buffer with a single flat `ends: Vec<u32>` offset table.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SymTable<'a> {
+    blob: &'a [u8],
+    ends: Vec<u32>,
+}
+
+impl<'a> SymTable<'a> {
+    /// Empty symbol table.
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            blob: &[],
+            ends: Vec::new(),
+        }
+    }
+
+    /// Borrow a lightweight `Copy` [`SymTableRef`] view.
+    #[inline]
+    pub fn as_ref(&self) -> SymTableRef<'_> {
+        SymTableRef {
+            blob: self.blob,
+            ends: &self.ends,
+        }
+    }
+
+    /// Number of interned symbols.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// True if the table holds zero symbols.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Raw bytes for symbol `id`, or `None` if out of range.
+    #[inline]
+    pub fn get(&self, id: SymId) -> Option<&'a [u8]> {
+        let i = id.0 as usize;
+        let end = *self.ends.get(i)? as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        self.blob.get(start..end)
+    }
+
+    /// UTF-8 symbol string for `id`, failing closed on out-of-range index or invalid UTF-8.
+    #[inline]
+    pub fn get_str(&self, id: SymId) -> Result<&'a str, DecodeError> {
+        let bytes = self.get(id).ok_or(DecodeError::BadSymId(id.0))?;
+        core::str::from_utf8(bytes).map_err(|_| DecodeError::BadUtf8)
+    }
+
+    /// Consume the table and return its owned cumulative end-offset vector (for lazy wire decoders
+    /// that keep `wire: Arc<[u8]>` + `sym_blob_span` without copying symbol bytes).
+    #[inline]
+    pub fn into_ends(self) -> Vec<u32> {
+        self.ends
+    }
+}
+
+/// Object-dialect header PIC facts (wire v20, `#3472`): deduplicated symbol references and unit
+/// feature flags emitted in canonical `PicLayout::from_module` + `pic_unit_flags` order.
+/// Verified fail-closed against all function bodies by `temen_verify::verify_scanned_module`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HeaderPicFacts {
+    pub data_syms: Vec<(SymId, bool)>,
+    pub ref_syms: Vec<SymId>,
+    pub call_syms: Vec<u32>,
+    pub uses_data_top: bool,
+    pub flags: u8,
+}
 
 /// Why decoding rejected a byte stream.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -426,6 +569,12 @@ pub enum DecodeError {
     /// [`decode_module`], the runnable-module path. Link it first; objects decode only via
     /// [`decode_unit`].
     ObjectInput,
+    /// The v20 interned symbol table had inconsistent lengths or overflowed its byte span.
+    BadSymTable,
+    /// A symbol index (`SymId`) was out of bounds of the module's symbol table.
+    BadSymId(u32),
+    /// Object-dialect `HeaderPicFacts::flags` had reserved bits set outside `PIC_FLAGS_VALID_MASK`.
+    BadPicFlags(u8),
     /// A `data.ptr` relocation's target tag byte was neither 0 (self) nor 1 (sym).
     BadDataPtrTag(u8),
     /// An impl-export's policy byte (v10, CALLS.md 7.4) was neither 0 (single) nor 1 (threaded).
@@ -670,8 +819,166 @@ enum Dialect {
     Identity,
 }
 
+struct SymInterner<'a> {
+    map: alloc::collections::BTreeMap<&'a [u8], SymId>,
+    entries: Vec<&'a [u8]>,
+    total_bytes: usize,
+}
+
+impl<'a> SymInterner<'a> {
+    fn new() -> Self {
+        Self {
+            map: alloc::collections::BTreeMap::new(),
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn intern(&mut self, bytes: &'a [u8]) -> SymId {
+        if let Some(&id) = self.map.get(bytes) {
+            return id;
+        }
+        let id = SymId(
+            u32::try_from(self.entries.len()).expect("symbol table exceeded u32::MAX entries"),
+        );
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(bytes.len())
+            .expect("symbol table byte length overflow");
+        self.entries.push(bytes);
+        self.map.insert(bytes, id);
+        id
+    }
+
+    #[inline]
+    fn get(&self, bytes: &[u8]) -> SymId {
+        *self
+            .map
+            .get(bytes)
+            .expect("symbol must have been pre-interned during encode_impl")
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        write_uleb(out, self.entries.len() as u64);
+        write_uleb(out, self.total_bytes as u64);
+        for &s in &self.entries {
+            write_uleb(out, s.len() as u64);
+        }
+        for &s in &self.entries {
+            out.extend_from_slice(s);
+        }
+    }
+}
+
 fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     let object = dialect == Dialect::Object;
+    let imports: &[Import] = match dialect {
+        Dialect::Identity => &[],
+        Dialect::Module | Dialect::Object => &m.imports,
+    };
+
+    // v20 (#3472): intern all module/unit symbol names into one flat contiguous `SymTable`, and
+    // for object units collect canonical `HeaderPicFacts` in the same linear pass.
+    let mut syms = SymInterner::new();
+    if object {
+        for p in &m.data_ptrs {
+            if let DataPtrTarget::Sym { name, .. } = &p.target {
+                syms.intern(name.as_bytes());
+            }
+        }
+        for r in &m.data_funcrefs {
+            syms.intern(r.name.as_bytes());
+        }
+    }
+    for imp in imports {
+        syms.intern(imp.name.as_bytes());
+    }
+    for e in &m.exports {
+        syms.intern(e.name.as_bytes());
+    }
+    if object {
+        for e in &m.data_exports {
+            syms.intern(e.name.as_bytes());
+        }
+    }
+    for t in &m.types {
+        if let temen_ir::TypeEntry::Interface(elems) = t {
+            for e in elems {
+                syms.intern(e.name.as_bytes());
+            }
+        }
+    }
+    for e in &m.impl_exports {
+        syms.intern(e.name.as_bytes());
+    }
+    let header_pic_facts = if object {
+        let mut data_syms: Vec<(SymId, bool)> = Vec::new();
+        let mut data_seen: alloc::collections::BTreeSet<(SymId, bool)> =
+            alloc::collections::BTreeSet::new();
+        let mut ref_syms: Vec<SymId> = Vec::new();
+        let mut ref_seen: alloc::collections::BTreeSet<SymId> = alloc::collections::BTreeSet::new();
+        let mut call_syms: Vec<u32> = Vec::new();
+        let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        let mut uses_data_top = false;
+        let mut flags = 0u8;
+        for f in &m.funcs {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match inst {
+                        Inst::DataSym(d) => {
+                            let sym = syms.intern(&d.name);
+                            if data_seen.insert((sym, d.tls)) {
+                                data_syms.push((sym, d.tls));
+                            }
+                        }
+                        Inst::RefSym { name } => {
+                            let sym = syms.intern(name);
+                            if ref_seen.insert(sym) {
+                                ref_syms.push(sym);
+                            }
+                        }
+                        Inst::CallSym(c) => {
+                            if call_seen.insert(c.import) {
+                                call_syms.push(c.import);
+                            }
+                        }
+                        Inst::DataTop => uses_data_top = true,
+                        Inst::RefFunc { .. } => {
+                            flags |= temen_ir::pic_flag::USES_REF_FUNC;
+                        }
+                        Inst::ThreadSpawn { .. } => {
+                            flags |= temen_ir::pic_flag::USES_REF_FUNC
+                                | temen_ir::pic_flag::USES_THREADS;
+                        }
+                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
+                            flags |= temen_ir::pic_flag::USES_FIBERS;
+                        }
+                        Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                            flags |= temen_ir::pic_flag::USES_SETJMP;
+                        }
+                        Inst::DataSelf { tls: true, .. } => {
+                            flags |= temen_ir::pic_flag::USES_DATA_SELF
+                                | temen_ir::pic_flag::USES_TLS_SELF;
+                        }
+                        Inst::DataSelf { tls: false, .. } => {
+                            flags |= temen_ir::pic_flag::USES_DATA_SELF;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Some(HeaderPicFacts {
+            data_syms,
+            ref_syms,
+            call_syms,
+            uses_data_top,
+            flags,
+        })
+    } else {
+        None
+    };
+
     let est_data: usize = m.data.iter().map(|d| d.bytes.len() + 12).sum();
     let est_code: usize = m
         .funcs
@@ -684,7 +991,7 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
                 + 16
         })
         .sum();
-    let mut out = Vec::with_capacity(64 + est_data + est_code);
+    let mut out = Vec::with_capacity(64 + syms.total_bytes + est_data + est_code);
     // The unified TEMEN wire header (WIRE.md): the object dialect is its own `kind`, not a flag.
     wire::write_header(
         &mut out,
@@ -698,8 +1005,7 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     );
     // Memory descriptor: presence flag, then `size_log2`, then a reserved `0` flags byte (the
     // retired shadow-arena flags `1`/`2` now fail closed in `decode_impl` with `BadMemoryFlag`,
-    // `#3319`). Keeping the `0` flags byte preserves wire compatibility with all un-instrumented
-    // `.temen` / `.temeno` modules.
+    // `#3319`). Keeping `memory` first after the wire header keeps `module_window_log2` O(1).
     match &m.memory {
         None => out.push(0),
         Some(mem) => {
@@ -708,6 +1014,8 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
             out.push(0);
         }
     }
+    // v20 (#3472): interned symbol table (`nsyms`, `total_bytes`, `lens[0..nsyms]`, contiguous blob).
+    syms.write(&mut out);
     // Data segments (§3a / D40): count, then each `readonly` flag, `offset`, and length-prefixed
     // bytes.
     write_uleb(&mut out, m.data.len() as u64);
@@ -725,10 +1033,10 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     for &at in &m.data_funcref_slots {
         write_uleb(&mut out, at);
     }
-    // Object-only `data.ptr` relocation section (v9, D-LINK), directly after the data image it
-    // patches: count, then each entry's `at` offset and tagged target (0 = self + uleb offset,
-    // 1 = sym + name string + sleb addend). Absent from the runnable dialect entirely — `link`
-    // resolves and clears these, and a runnable survivor is a verify error (`UnlinkedDataPtr`).
+    // Object-only `data.ptr` relocation section (v9, D-LINK; v20 interned SymId), directly after
+    // the data image it patches: count, then each entry's `at` offset and tagged target (0 = self
+    // + uleb offset, 1 = sym + SymId + sleb addend). Absent from the runnable dialect entirely —
+    // `link` resolves and clears these, and a runnable survivor is a verify error.
     if object {
         write_uleb(&mut out, m.data_ptrs.len() as u64);
         for p in &m.data_ptrs {
@@ -742,7 +1050,7 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
                 }
                 DataPtrTarget::Sym { name, addend } => {
                     out.push(1);
-                    write_str(&mut out, name);
+                    write_uleb(&mut out, syms.get(name.as_bytes()).0 as u64);
                     write_sleb(&mut out, *addend);
                 }
             }
@@ -753,14 +1061,13 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
             "data.ptr relocations are object-dialect; resolve via link before encode_module"
         );
     }
-    // Object-only `data.funcref` relocation section (D-LINK, data→code), next to `data.ptr`: count,
-    // then each entry's `at` offset and target func `name`. Like `data.ptr`, absent from the runnable
-    // dialect — `link` resolves and clears these.
+    // Object-only `data.funcref` relocation section (D-LINK, data→code; v20 interned SymId), next
+    // to `data.ptr`: count, then each entry's `at` offset and target func `SymId`.
     if object {
         write_uleb(&mut out, m.data_funcrefs.len() as u64);
         for r in &m.data_funcrefs {
             write_uleb(&mut out, r.at);
-            write_str(&mut out, &r.name);
+            write_uleb(&mut out, syms.get(r.name.as_bytes()).0 as u64);
         }
     } else if dialect == Dialect::Module {
         assert!(
@@ -784,20 +1091,10 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
             "a thread-local template is object-dialect; place it via link before encode_module"
         );
     }
-    // §7 import section (v2): count, then each import's `name` and op `sig`. Usually empty — an
-    // import-free module (every prior frontend's output, and any unit whose symbols were already
-    // resolved) writes a single `0` here. A non-empty section is a unit shipped with **unresolved**
-    // symbols, for a loader to bind by name (DESIGN.md §22 host-assisted resolve).
-    let imports: &[Import] = match dialect {
-        Dialect::Identity => &[],
-        Dialect::Module | Dialect::Object => &m.imports,
-    };
+    // §7 import section (v2; v20 interned SymId): count, then each import's `SymId` and op `sig`.
     write_uleb(&mut out, imports.len() as u64);
     for imp in imports {
-        // v8: one name string (dotted namespacing by convention), then the shape reference —
-        // tag byte (0 = func, 1 = interface) + uleb type-section index. Signatures live in the
-        // type section; the wire never duplicates them.
-        write_str(&mut out, &imp.name);
+        write_uleb(&mut out, syms.get(imp.name.as_bytes()).0 as u64);
         match imp.shape {
             temen_ir::ImportShape::Func(t) => {
                 out.push(0);
@@ -814,27 +1111,22 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
             temen_ir::ImportMode::Rebindable => 1,
         });
     }
-    // Export section (v3): count, then each export's `name` and target funcidx. Usually a handful
-    // (the named entry points); empty for a bare kernel addressed only by index.
+    // Export section (v3; v20 interned SymId): count, then each export's `SymId` and target funcidx.
     write_uleb(&mut out, m.exports.len() as u64);
     for e in &m.exports {
-        write_str(&mut out, &e.name);
+        write_uleb(&mut out, syms.get(e.name.as_bytes()).0 as u64);
         write_uleb(&mut out, e.func as u64);
     }
-    // Object-only data-export section (v9), next to the function exports it mirrors: count, then
-    // each `name` and unit-local window `offset`. Link metadata only — backends ignore data
-    // exports, so the runnable dialect does not carry them.
+    // Object-only data-export section (v9; v20 interned SymId), next to the function exports.
     if object {
         write_uleb(&mut out, m.data_exports.len() as u64);
         for e in &m.data_exports {
-            write_str(&mut out, &e.name);
+            write_uleb(&mut out, syms.get(e.name.as_bytes()).0 as u64);
             write_uleb(&mut out, e.offset);
             out.push(e.tls as u8); // v12: a thread-local export (#1715)
         }
     }
-    // Type section (v6, OQ3): count, then each entry tagged — 0 = a function signature
-    // (params/results type lists), 1 = an interface (a tuple of uleb indices to Func
-    // entries). One index space; declarations only, no code.
+    // Type section (v6, OQ3; v20 interned SymId for interface op names).
     write_uleb(&mut out, m.types.len() as u64);
     for t in &m.types {
         match t {
@@ -844,23 +1136,19 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
                 write_types(&mut out, &sig.results);
             }
             temen_ir::TypeEntry::Interface(elems) => {
-                // v7: each element is a **named** op — required name + uleb index to a Func
-                // entry. Names are the coverage-binding contract, excluded from the intern key.
                 out.push(1);
                 write_uleb(&mut out, elems.len() as u64);
                 for e in elems {
-                    write_str(&mut out, &e.name);
+                    write_uleb(&mut out, syms.get(e.name.as_bytes()).0 as u64);
                     write_uleb(&mut out, e.ty as u64);
                 }
             }
         }
     }
-    // Impl-export section (v5; +iface in v6): count, then each offer's `name`, its declared
-    // interface index, and its per-op funcidx list — op `i`'s signature is `funcs[ops[i]]`'s
-    // declared type, verifier-checked against the declared interface.
+    // Impl-export section (v5; +iface in v6; v20 interned SymId).
     write_uleb(&mut out, m.impl_exports.len() as u64);
     for e in &m.impl_exports {
-        write_str(&mut out, &e.name);
+        write_uleb(&mut out, syms.get(e.name.as_bytes()).0 as u64);
         write_uleb(&mut out, e.interface as u64);
         write_uleb(&mut out, e.ops.len() as u64);
         for &f in &e.ops {
@@ -869,12 +1157,31 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
         // v10 (CALLS.md 7.4): the provider's declared concurrency policy.
         write_uleb(&mut out, e.threaded as u64);
     }
+    // v20 (#3472): object-only `HeaderPicFacts` section right before function bodies so PIC layout
+    // and transitive library dependency closure execute in O(header) without scanning bodies.
+    if let Some(ref hpf) = header_pic_facts {
+        out.push(hpf.flags);
+        out.push(hpf.uses_data_top as u8);
+        write_uleb(&mut out, hpf.data_syms.len() as u64);
+        for &(sym, tls) in &hpf.data_syms {
+            write_uleb(&mut out, sym.0 as u64);
+            out.push(tls as u8);
+        }
+        write_uleb(&mut out, hpf.ref_syms.len() as u64);
+        for &sym in &hpf.ref_syms {
+            write_uleb(&mut out, sym.0 as u64);
+        }
+        write_uleb(&mut out, hpf.call_syms.len() as u64);
+        for &imp in &hpf.call_syms {
+            write_uleb(&mut out, imp as u64);
+        }
+    }
     write_uleb(&mut out, m.funcs.len() as u64);
     // v17 (#2596): each body after its length.
     let mut body = Vec::new();
     for f in &m.funcs {
         body.clear();
-        encode_func(&mut body, f, object);
+        encode_func(&mut body, f, object, &syms);
         write_uleb(&mut out, body.len() as u64);
         out.extend_from_slice(&body);
     }
@@ -1046,7 +1353,7 @@ fn encode_debug_info(out: &mut Vec<u8>, di: &DebugInfo) {
     }
 }
 
-fn encode_func(out: &mut Vec<u8>, f: &Func, object: bool) {
+fn encode_func(out: &mut Vec<u8>, f: &Func, object: bool, syms: &SymInterner<'_>) {
     write_types(out, &f.params);
     write_types(out, &f.results);
     write_uleb(out, f.blocks.len() as u64);
@@ -1063,13 +1370,13 @@ fn encode_func(out: &mut Vec<u8>, f: &Func, object: bool) {
         }
         write_uleb(out, b.insts.len() as u64);
         for inst in &b.insts {
-            encode_inst(out, inst, object);
+            encode_inst(out, inst, object, syms);
         }
         encode_term(out, &b.term);
     }
 }
 
-fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool) {
+fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<'_>) {
     match inst {
         // Manifest capability call, mirroring `call.cap` but carrying an import *index* (into
         // the module's import section) instead of a bound `(type_id, op)`: dispatch goes through
@@ -1112,8 +1419,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool) {
                 "data.sym is link-form; resolve via link before encode_module"
             );
             out.push(self::op::DATA_SYM);
-            write_uleb(out, d.name.len() as u64);
-            out.extend_from_slice(&d.name);
+            write_uleb(out, syms.get(&d.name).0 as u64);
             write_sleb(out, d.addend);
             out.push(d.tls as u8); // v12 (#1715)
         }
@@ -1130,8 +1436,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool) {
                 "ref.sym is link-form; resolve via link before encode_module"
             );
             out.push(self::op::REF_SYM);
-            write_uleb(out, name.len() as u64);
-            out.extend_from_slice(name);
+            write_uleb(out, syms.get(name).0 as u64);
         }
         // v7 dynamic-mode dispatch by type-section reference (§3.5): interface index, op,
         // self-describing sig, runtime handle operand, args.
@@ -2244,6 +2549,7 @@ pub enum StreamInst<'a> {
         args: ValSpan,
     },
     RefSym {
+        sym: SymId,
         name: &'a [u8],
     },
     CallIndirect {
@@ -2271,6 +2577,7 @@ pub enum StreamInst<'a> {
         args: ValSpan,
     },
     DataSym {
+        sym: SymId,
         name: &'a [u8],
         addend: i64,
         tls: bool,
@@ -2298,7 +2605,7 @@ impl StreamInst<'_> {
                 func,
                 args: args.slice(vals).into(),
             },
-            StreamInst::RefSym { name } => Inst::RefSym { name: name.into() },
+            StreamInst::RefSym { name, .. } => Inst::RefSym { name: name.into() },
             StreamInst::CallIndirect { ty, idx, args } => {
                 Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                     ty,
@@ -2341,13 +2648,13 @@ impl StreamInst<'_> {
                 handle,
                 args: args.slice(vals).into(),
             })),
-            StreamInst::DataSym { name, addend, tls } => {
-                Inst::DataSym(Box::new(temen_ir::DataSym {
-                    name: name.into(),
-                    addend,
-                    tls,
-                }))
-            }
+            StreamInst::DataSym {
+                name, addend, tls, ..
+            } => Inst::DataSym(Box::new(temen_ir::DataSym {
+                name: name.into(),
+                addend,
+                tls,
+            })),
             StreamInst::CallImportDyn {
                 ty,
                 op,
@@ -2459,6 +2766,11 @@ impl StreamTerm {
 pub struct ScannedModule<'a> {
     pub object: bool,
     pub memory: Option<Memory>,
+    /// v20 (#3472): zero-copy interned symbol table borrowing directly from the wire buffer.
+    pub syms: SymTable<'a>,
+    /// Byte span `(lo, hi)` of `syms.blob` within the original wire slice passed to `scan_*`, so
+    /// lazy wire decoders can reconstruct `SymTableRef` without copying symbol bytes.
+    pub sym_blob_span: (usize, usize),
     pub data: Vec<Data>,
     pub data_funcref_slots: Vec<u64>,
     pub data_ptrs: Vec<DataPtr>,
@@ -2469,6 +2781,9 @@ pub struct ScannedModule<'a> {
     pub data_exports: Vec<DataExport>,
     pub impl_exports: Vec<temen_ir::ImplExport>,
     pub types: Vec<temen_ir::TypeEntry>,
+    /// v20 (#3472): object-dialect header PIC facts (present iff `object == true`), verified
+    /// fail-closed against all function bodies by `temen_verify::verify_scanned_module`.
+    pub header_pic_facts: Option<HeaderPicFacts>,
     /// Flat contiguous pool of all function `(params, results)` types (`#3473`).
     sig_types: Vec<ValType>,
     /// Per-function `(params_start, params_end, results_end)` offsets into `sig_types`.
@@ -2533,20 +2848,52 @@ impl<'a> ScannedModule<'a> {
     /// compilation, `#3411` / `#3416`).
     pub fn decode_func(&self, idx: usize) -> Result<Func, DecodeError> {
         let body = *self.bodies.get(idx).ok_or(DecodeError::UnexpectedEof)?;
-        decode_func_body(body, self.object)
+        decode_func_body(body, self.object, self.syms.as_ref())
     }
 
-    /// Stream all function bodies once via [`FuncStream`] (zero per-instruction / per-block /
-    /// per-terminator AST allocations, `#3470` / `#3473`) to collect the canonical
-    /// [`temen_ir::PicLayout`] and [`temen_ir::pic_unit_flags`] bitmask matching
-    /// `PicLayout::from_module` + `pic_unit_flags`.
+    /// Return the canonical [`temen_ir::PicLayout`] and [`temen_ir::pic_unit_flags`] bitmask
+    /// matching `PicLayout::from_module` + `pic_unit_flags`.
+    ///
+    /// For v20 object units (`header_pic_facts.is_some()`), this runs in **O(header)** with zero
+    /// function-body scanning (`#3472`). For runnable modules scanned via `scan_unit`, falls back
+    /// to streaming function bodies once via [`FuncStream`].
     pub fn scan_pic_facts(&self) -> Result<(temen_ir::PicLayout, u8), DecodeError> {
+        if let Some(ref hpf) = self.header_pic_facts {
+            let mut data_syms = Vec::with_capacity(hpf.data_syms.len());
+            let mut data_seen = alloc::collections::BTreeSet::new();
+            for &(sym, tls) in &hpf.data_syms {
+                let bytes = self.syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
+                let s = core::str::from_utf8(bytes).unwrap_or_default();
+                if data_seen.insert((s, tls)) {
+                    data_syms.push((String::from(s), tls));
+                }
+            }
+            let mut ref_syms = Vec::with_capacity(hpf.ref_syms.len());
+            let mut ref_seen = alloc::collections::BTreeSet::new();
+            for &sym in &hpf.ref_syms {
+                let bytes = self.syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
+                let s = core::str::from_utf8(bytes).unwrap_or_default();
+                if ref_seen.insert(s) {
+                    ref_syms.push(String::from(s));
+                }
+            }
+            return Ok((
+                temen_ir::PicLayout {
+                    data_syms,
+                    ref_syms,
+                    call_syms: hpf.call_syms.clone(),
+                    num_imports: self.imports.len() as u32,
+                    uses_data_top: hpf.uses_data_top,
+                },
+                hpf.flags,
+            ));
+        }
+
         let mut data_syms: Vec<(String, bool)> = Vec::new();
-        let mut data_seen: alloc::collections::BTreeSet<(&'a [u8], bool)> =
+        let mut data_seen: alloc::collections::BTreeSet<(&[u8], bool)> =
             alloc::collections::BTreeSet::new();
         let mut ref_syms: Vec<String> = Vec::new();
-        let mut ref_seen: alloc::collections::BTreeSet<&'a [u8]> =
-            alloc::collections::BTreeSet::new();
+        let mut ref_seen: alloc::collections::BTreeSet<&[u8]> = alloc::collections::BTreeSet::new();
         let mut call_syms: Vec<u32> = Vec::new();
         let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
         let mut uses_data_top = false;
@@ -2555,8 +2902,9 @@ impl<'a> ScannedModule<'a> {
         let mut stream = FuncStream::new();
         let mut params = Vec::new();
         let mut captures = Vec::new();
+        let syms = self.syms.as_ref();
         for (fi, &body) in self.bodies.iter().enumerate() {
-            stream.open(body, self.body_blocks_off[fi], self.object)?;
+            stream.open(body, self.body_blocks_off[fi], self.object, syms)?;
             while let Some((_bi, _parent, ninsts)) =
                 stream.next_block(&mut params, &mut captures)?
             {
@@ -2570,7 +2918,7 @@ impl<'a> ScannedModule<'a> {
                                 ));
                             }
                         }
-                        StreamInst::RefSym { name } => {
+                        StreamInst::RefSym { name, .. } => {
                             if ref_seen.insert(name) {
                                 ref_syms.push(String::from(
                                     core::str::from_utf8(name).unwrap_or_default(),
@@ -2624,12 +2972,61 @@ impl<'a> ScannedModule<'a> {
         ))
     }
 
+    /// O(header) deduplicated `(exported_symbols, needed_symbols)` summary for a v20 object unit
+    /// (`#3472`), matching `CompiledLibrary::symbol_summary()` without compiling or scanning any
+    /// function bodies. Returns `None` for non-object modules.
+    pub fn unit_symbol_summary(
+        &self,
+    ) -> Option<(
+        alloc::collections::BTreeSet<String>,
+        alloc::collections::BTreeSet<String>,
+    )> {
+        let hpf = self.header_pic_facts.as_ref()?;
+        let mut exports = alloc::collections::BTreeSet::new();
+        let mut needed = alloc::collections::BTreeSet::new();
+        for e in &self.exports {
+            exports.insert(e.name.clone());
+        }
+        for de in &self.data_exports {
+            exports.insert(de.name.clone());
+        }
+        for imp in &self.imports {
+            if matches!(imp.shape, temen_ir::ImportShape::Func(_)) {
+                needed.insert(imp.name.clone());
+            }
+        }
+        for r in &self.data_funcrefs {
+            needed.insert(r.name.clone());
+        }
+        for p in &self.data_ptrs {
+            if let DataPtrTarget::Sym { name, .. } = &p.target {
+                needed.insert(name.clone());
+            }
+        }
+        for &(sym, _) in &hpf.data_syms {
+            if let Some(bytes) = self.syms.get(sym) {
+                needed.insert(String::from(
+                    core::str::from_utf8(bytes).unwrap_or_default(),
+                ));
+            }
+        }
+        for &sym in &hpf.ref_syms {
+            if let Some(bytes) = self.syms.get(sym) {
+                needed.insert(String::from(
+                    core::str::from_utf8(bytes).unwrap_or_default(),
+                ));
+            }
+        }
+        Some((exports, needed))
+    }
+
     /// Materialize the full [`Module`] AST by decoding all function bodies in parallel.
     pub fn decode_all(self) -> Result<Module, DecodeError> {
         let bytes = self.body_bytes();
         let funcs = decode_funcs(
             &self.bodies,
             self.object,
+            self.syms.as_ref(),
             temen_ir::par::threads(bytes >= 1 << 16),
         )?;
         Ok(Module {
@@ -2661,10 +3058,14 @@ pub fn scan_unit(bytes: &[u8]) -> Result<ScannedModule<'_>, DecodeError> {
     scan_impl(bytes, true)
 }
 
-/// Decode one standalone v17 function body slice into an owned [`Func`].
-pub fn decode_func_body(body: &[u8], object: bool) -> Result<Func, DecodeError> {
+/// Decode one standalone v20 function body slice into an owned [`Func`].
+pub fn decode_func_body(
+    body: &[u8],
+    object: bool,
+    syms: SymTableRef<'_>,
+) -> Result<Func, DecodeError> {
     let mut c = Cursor::new(body);
-    let f = decode_func(&mut c, object)?;
+    let f = decode_func(&mut c, object, syms)?;
     if c.at_end() {
         Ok(f)
     } else {
@@ -2672,12 +3073,13 @@ pub fn decode_func_body(body: &[u8], object: bool) -> Result<Func, DecodeError> 
     }
 }
 
-/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`): walks a v17
+/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`): walks a
 /// function body block by block and instruction by instruction using reusable scratch buffers with
 /// zero per-block, per-instruction, or per-terminator heap allocations.
 pub struct FuncStream<'a> {
     c: Cursor<'a>,
     object: bool,
+    syms: SymTableRef<'a>,
     nblocks: usize,
     next_bi: u32,
     vals: Vec<ValIdx>,
@@ -2696,6 +3098,7 @@ impl<'a> FuncStream<'a> {
         Self {
             c: Cursor::new(&[]),
             object: false,
+            syms: SymTableRef::empty(),
             nblocks: 0,
             next_bi: 0,
             vals: Vec::new(),
@@ -2710,10 +3113,12 @@ impl<'a> FuncStream<'a> {
         body: &'a [u8],
         blocks_off: usize,
         object: bool,
+        syms: SymTableRef<'a>,
     ) -> Result<usize, DecodeError> {
         self.c.bytes = body;
         self.c.pos = blocks_off;
         self.object = object;
+        self.syms = syms;
         self.next_bi = 0;
         self.nblocks = self.c.count()?;
         Ok(self.nblocks)
@@ -2751,7 +3156,7 @@ impl<'a> FuncStream<'a> {
     #[inline]
     pub fn next_inst(&mut self) -> Result<StreamInst<'a>, DecodeError> {
         self.vals.clear();
-        decode_inst_stream(&mut self.c, self.object, &mut self.vals)
+        decode_inst_stream(&mut self.c, self.object, self.syms, &mut self.vals)
     }
 
     /// Decode the current block's terminator into [`StreamTerm`] using the single canonical wire
@@ -2868,6 +3273,34 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         }
         other => return Err(DecodeError::BadMemoryFlag(other)),
     };
+    // v20 (#3472): interned symbol table. Grows incrementally (attacker-influenced counts) and
+    // borrows `blob` zero-copy directly from `bytes[sym_blob_lo..sym_blob_hi]`.
+    let nsyms = c.count()?;
+    let total_bytes = c.count()?;
+    let mut sym_ends = Vec::new();
+    let mut acc: usize = 0;
+    for _ in 0..nsyms {
+        let len = c.count()?;
+        acc = acc.checked_add(len).ok_or(DecodeError::BadSymTable)?;
+        if acc > total_bytes {
+            return Err(DecodeError::BadSymTable);
+        }
+        sym_ends.push(u32::try_from(acc).map_err(|_| DecodeError::CountTooLarge)?);
+    }
+    if acc != total_bytes {
+        return Err(DecodeError::BadSymTable);
+    }
+    let sym_blob_lo = wire::HEADER_LEN + c.pos;
+    let sym_blob = c.take(total_bytes)?;
+    let sym_blob_hi = wire::HEADER_LEN + c.pos;
+    let syms = SymTable {
+        blob: sym_blob,
+        ends: sym_ends,
+    };
+    let read_sym_str = |c: &mut Cursor<'_>| -> Result<String, DecodeError> {
+        let id = SymId(c.idx()?);
+        Ok(syms.get_str(id)?.to_owned())
+    };
     // Data segments (§3a / D40), mirroring the encoder. Grow incrementally rather than
     // `with_capacity(ndata)` — `ndata` is attacker-influenced, and pre-reserving ~40 B/elem is a
     // ~40x allocation amplification (audit #7); every other decoder collection grows on demand.
@@ -2891,9 +3324,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     for _ in 0..nslots {
         data_funcref_slots.push(c.uleb()?);
     }
-    // Object-only `data.ptr` relocation section (v9), mirroring the encoder. Well-formedness
-    // beyond byte shape (`at` inside a data segment, resolvable names) is the linker's job —
-    // the decoder stays a pure fail-closed byte reader.
+    // Object-only `data.ptr` relocation section (v9; v20 interned SymId), mirroring the encoder.
     let mut data_ptrs = Vec::new();
     if object {
         let nptrs = c.count()?;
@@ -2903,7 +3334,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             let target = match c.byte()? {
                 0 => DataPtrTarget::SelfOff(c.uleb()?),
                 1 => DataPtrTarget::Sym {
-                    name: c.str()?,
+                    name: read_sym_str(&mut c)?,
                     addend: c.sleb()?,
                 },
                 b => return Err(DecodeError::BadDataPtrTag(b)),
@@ -2911,14 +3342,13 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             data_ptrs.push(DataPtr { at, target, tls });
         }
     }
-    // Object-only `data.funcref` relocation section, mirroring the encoder. Byte shape only — the
-    // linker resolves `name` and range-checks `at`.
+    // Object-only `data.funcref` relocation section (v20 interned SymId), mirroring the encoder.
     let mut data_funcrefs = Vec::new();
     if object {
         let nrefs = c.count()?;
         for _ in 0..nrefs {
             let at = c.uleb()?;
-            let name = c.str()?;
+            let name = read_sym_str(&mut c)?;
             data_funcrefs.push(temen_ir::DataFuncref { at, name });
         }
     }
@@ -2937,13 +3367,11 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             });
         }
     }
-    // §7 import section (v2): mirrors the encoder. Grows on demand (the count is attacker-influenced).
+    // §7 import section (v2; v20 interned SymId): mirrors the encoder.
     let nimports = c.count()?;
     let mut imports = Vec::new();
     for _ in 0..nimports {
-        // v8: one name string, then the shape tag + type-section index (range-checked by the
-        // verifier, not here — the decoder stays a pure fail-closed byte reader).
-        let name = c.str()?;
+        let name = read_sym_str(&mut c)?;
         let shape = match c.byte()? {
             0 => temen_ir::ImportShape::Func(c.uleb()? as u32),
             1 => temen_ir::ImportShape::Interface(c.uleb()? as u32),
@@ -2957,30 +3385,26 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         };
         imports.push(Import { name, shape, mode });
     }
-    // Export section (v3): mirrors the encoder. Grows on demand (the count is attacker-influenced).
-    // Funcidx range + name uniqueness are the verifier's job, not the decoder's (it stays a pure,
-    // fail-closed byte reader).
+    // Export section (v3; v20 interned SymId): mirrors the encoder.
     let nexports = c.count()?;
     let mut exports = Vec::new();
     for _ in 0..nexports {
-        let name = c.str()?;
+        let name = read_sym_str(&mut c)?;
         let func = c.uleb()? as FuncIdx;
         exports.push(Export { name, func });
     }
-    // Object-only data-export section (v9), mirroring the encoder.
+    // Object-only data-export section (v9; v20 interned SymId), mirroring the encoder.
     let mut data_exports = Vec::new();
     if object {
         let ndexports = c.count()?;
         for _ in 0..ndexports {
-            let name = c.str()?;
+            let name = read_sym_str(&mut c)?;
             let offset = c.uleb()?;
             let tls = c.flag()?;
             data_exports.push(DataExport { name, offset, tls });
         }
     }
-    // Type section (v6): mirrors the encoder. Grows on demand (attacker-influenced
-    // counts); all cross-reference checks are the verifier's job. An unknown tag fails
-    // closed.
+    // Type section (v6; v20 interned SymId for interface op names): mirrors the encoder.
     let ntypes = c.count()?;
     let mut types = Vec::new();
     for _ in 0..ntypes {
@@ -2993,8 +3417,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
                 let nelems = c.count()?;
                 let mut elems = Vec::new();
                 for _ in 0..nelems {
-                    // v7: required op name + Func-entry index.
-                    let name = c.str()?;
+                    let name = read_sym_str(&mut c)?;
                     let ty = c.uleb()? as u32;
                     elems.push(temen_ir::IfaceOp { name, ty });
                 }
@@ -3003,21 +3426,17 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             b => return Err(DecodeError::BadTypeTag(b)),
         });
     }
-    // Impl-export section (v5; +iface in v6): mirrors the encoder. Funcidx/iface range,
-    // non-empty ops, and name uniqueness are the verifier's job, not the decoder's.
+    // Impl-export section (v5; +iface in v6; v20 interned SymId): mirrors the encoder.
     let nimpl = c.count()?;
     let mut impl_exports = Vec::new();
     for _ in 0..nimpl {
-        let name = c.str()?;
+        let name = read_sym_str(&mut c)?;
         let interface = c.uleb()? as u32;
         let nops = c.count()?;
         let mut ops = Vec::new();
         for _ in 0..nops {
             ops.push(c.uleb()? as FuncIdx);
         }
-        // v10 (CALLS.md 7.4): the declared concurrency policy — any value past the two defined
-        // ones is a malformed module (fail-closed, never a guessed policy). Always present now
-        // that the v9 window (which had no policy byte) is retired.
         let threaded = match c.uleb()? {
             0 => false,
             1 => true,
@@ -3030,6 +3449,47 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             threaded,
         });
     }
+    // v20 (#3472): object-only `HeaderPicFacts` section right before function bodies.
+    let header_pic_facts = if object {
+        let flags = c.byte()?;
+        if flags & !PIC_FLAGS_VALID_MASK != 0 {
+            return Err(DecodeError::BadPicFlags(flags));
+        }
+        let uses_data_top = c.flag()?;
+        let ndata_syms = c.count()?;
+        let mut data_syms = Vec::new();
+        for _ in 0..ndata_syms {
+            let sym = SymId(c.idx()?);
+            if syms.get(sym).is_none() {
+                return Err(DecodeError::BadSymId(sym.0));
+            }
+            let tls = c.flag()?;
+            data_syms.push((sym, tls));
+        }
+        let nref_syms = c.count()?;
+        let mut ref_syms = Vec::new();
+        for _ in 0..nref_syms {
+            let sym = SymId(c.idx()?);
+            if syms.get(sym).is_none() {
+                return Err(DecodeError::BadSymId(sym.0));
+            }
+            ref_syms.push(sym);
+        }
+        let ncall_syms = c.count()?;
+        let mut call_syms = Vec::new();
+        for _ in 0..ncall_syms {
+            call_syms.push(c.idx()?);
+        }
+        Some(HeaderPicFacts {
+            data_syms,
+            ref_syms,
+            call_syms,
+            uses_data_top,
+            flags,
+        })
+    } else {
+        None
+    };
     // v17 (#2596): each body after its length. The lengths come first, so every body is found
     // without decoding the ones before it; scan only each body's `(params, results)` header here.
     let nfuncs = c.count()?;
@@ -3080,6 +3540,8 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     Ok(ScannedModule {
         object,
         memory,
+        syms,
+        sym_blob_span: (sym_blob_lo, sym_blob_hi),
         data,
         data_funcref_slots,
         data_ptrs,
@@ -3090,6 +3552,7 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         data_exports,
         impl_exports,
         types,
+        header_pic_facts,
         sig_types,
         sig_spans,
         bodies,
@@ -3282,11 +3745,12 @@ fn decode_debug_info(c: &mut Cursor) -> Result<DebugInfo, DecodeError> {
 fn decode_funcs<'a>(
     bodies: &[&'a [u8]],
     object: bool,
+    syms: SymTableRef<'a>,
     threads: usize,
 ) -> Result<Vec<Func>, DecodeError> {
     let each = |c: &mut Cursor<'a>, i: usize| {
         (c.bytes, c.pos) = (bodies[i], 0);
-        let f = decode_func(c, object)?;
+        let f = decode_func(c, object, syms)?;
         match c.at_end() {
             true => Ok(f),
             false => Err(DecodeError::TrailingBytes),
@@ -3295,7 +3759,11 @@ fn decode_funcs<'a>(
     temen_ir::par::try_each(bodies.len(), threads, || Cursor::new(&[]), each)
 }
 
-fn decode_func(c: &mut Cursor, object: bool) -> Result<Func, DecodeError> {
+fn decode_func<'a>(
+    c: &mut Cursor<'a>,
+    object: bool,
+    syms: SymTableRef<'a>,
+) -> Result<Func, DecodeError> {
     let params = decode_types(c)?;
     let results = decode_types(c)?;
     let nblocks = c.count()?;
@@ -3305,7 +3773,7 @@ fn decode_func(c: &mut Cursor, object: bool) -> Result<Func, DecodeError> {
         |s| &mut s.blocks,
         |c| {
             bi += 1;
-            decode_block(c, bi - 1, object)
+            decode_block(c, bi - 1, object, syms)
         },
     )?;
     Ok(Func {
@@ -3315,7 +3783,12 @@ fn decode_func(c: &mut Cursor, object: bool) -> Result<Func, DecodeError> {
     })
 }
 
-fn decode_block(c: &mut Cursor, bi: u32, object: bool) -> Result<Block, DecodeError> {
+fn decode_block<'a>(
+    c: &mut Cursor<'a>,
+    bi: u32,
+    object: bool,
+    syms: SymTableRef<'a>,
+) -> Result<Block, DecodeError> {
     let parent = c.block_back(bi)?;
     let params = decode_types(c)?;
     let ncaptures = c.count()?;
@@ -3325,7 +3798,7 @@ fn decode_block(c: &mut Cursor, bi: u32, object: bool) -> Result<Block, DecodeEr
         |c| Ok((c.block_back(bi)?, c.idx()?)),
     )?;
     let ninsts = c.count()?;
-    let insts = c.list(ninsts, |s| &mut s.insts, |c| decode_inst(c, object))?;
+    let insts = c.list(ninsts, |s| &mut s.insts, |c| decode_inst(c, object, syms))?;
     let term = decode_term(c)?;
     Ok(Block {
         parent,
@@ -3336,10 +3809,14 @@ fn decode_block(c: &mut Cursor, bi: u32, object: bool) -> Result<Block, DecodeEr
     })
 }
 
-fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
+fn decode_inst<'a>(
+    c: &mut Cursor<'a>,
+    object: bool,
+    syms: SymTableRef<'a>,
+) -> Result<Inst, DecodeError> {
     let mut vals = core::mem::take(&mut c.spare.idxs);
     vals.clear();
-    let res = decode_inst_stream(c, object, &mut vals).map(|si| si.into_inst(&vals));
+    let res = decode_inst_stream(c, object, syms, &mut vals).map(|si| si.into_inst(&vals));
     c.spare.idxs = vals;
     res
 }
@@ -3347,6 +3824,7 @@ fn decode_inst(c: &mut Cursor, object: bool) -> Result<Inst, DecodeError> {
 fn decode_inst_stream<'a>(
     c: &mut Cursor<'a>,
     object: bool,
+    syms: SymTableRef<'a>,
     vals: &mut Vec<ValIdx>,
 ) -> Result<StreamInst<'a>, DecodeError> {
     let b = c.byte()?;
@@ -3394,20 +3872,22 @@ fn decode_inst_stream<'a>(
             });
         }
         op::DATA_SYM if object => {
-            // The name is raw length-prefixed bytes (matching the IR — not UTF-8 checked, unlike
-            // section name strings; the linker compares bytes).
-            let len = c.count()?;
-            let name = c.take(len)?;
+            // v20 (#3472): interned `SymId` into the module's symbol table (raw bytes — not
+            // UTF-8 checked, matching the IR).
+            let sym = SymId(c.idx()?);
+            let name = syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
             let addend = c.sleb()?;
             return Ok(StreamInst::DataSym {
+                sym,
                 name,
                 addend,
                 tls: c.flag()?,
             });
         }
         op::REF_SYM if object => {
-            let len = c.count()?;
-            return Ok(StreamInst::RefSym { name: c.take(len)? });
+            let sym = SymId(c.idx()?);
+            let name = syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
+            return Ok(StreamInst::RefSym { sym, name });
         }
         op::CALL_IMPORT_DYN => {
             return Ok(StreamInst::CallImportDyn {
@@ -5066,7 +5546,8 @@ mod body_length_tests {
 
     fn body(f: &Func) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_func(&mut out, f, false);
+        let syms = SymInterner::new();
+        encode_func(&mut out, f, false, &syms);
         out
     }
 
@@ -5084,14 +5565,15 @@ mod body_length_tests {
         long.push(0);
         let short = &good[..good.len() - 1];
         for threads in [1, 4] {
-            let funcs = decode_funcs(&[&good], false, threads).expect("decodes");
+            let funcs =
+                decode_funcs(&[&good], false, SymTableRef::empty(), threads).expect("decodes");
             assert_eq!(funcs, vec![consts(3)]);
             assert_eq!(
-                decode_funcs(&[&long], false, threads),
+                decode_funcs(&[&long], false, SymTableRef::empty(), threads),
                 Err(DecodeError::TrailingBytes)
             );
             assert_eq!(
-                decode_funcs(&[short], false, threads),
+                decode_funcs(&[short], false, SymTableRef::empty(), threads),
                 Err(DecodeError::UnexpectedEof)
             );
         }
@@ -5108,7 +5590,7 @@ mod body_length_tests {
         let bodies: [&[u8]; 5] = [&good, &long, &good, short, &good];
         for threads in [1, 2, 3, 4, 8] {
             assert_eq!(
-                decode_funcs(&bodies, false, threads),
+                decode_funcs(&bodies, false, SymTableRef::empty(), threads),
                 Err(DecodeError::TrailingBytes),
                 "{threads} threads"
             );
@@ -5157,7 +5639,7 @@ mod body_length_tests {
         // Function body: 0 params, 0 results, 1 block (parent 0, 0 captures, 0 params, 1 inst).
         b.extend([0, 0, 1, 0, 0, 0, 1, 0xEA]);
         assert_eq!(
-            decode_funcs(&[&b], false, 1),
+            decode_funcs(&[&b], false, SymTableRef::empty(), 1),
             Err(DecodeError::BadOpcode(0xEA))
         );
     }
@@ -5404,7 +5886,12 @@ mod body_length_tests {
         let mut captures = Vec::new();
         for (fi, f) in m.funcs.iter().enumerate() {
             let nblocks = stream
-                .open(scanned.bodies[fi], scanned.body_blocks_off[fi], true)
+                .open(
+                    scanned.bodies[fi],
+                    scanned.body_blocks_off[fi],
+                    true,
+                    scanned.syms.as_ref(),
+                )
                 .expect("open");
             assert_eq!(nblocks, f.blocks.len());
             let mut bi_seen = 0;
@@ -5468,5 +5955,98 @@ mod body_length_tests {
             mutated[pos] ^= 0x01;
             assert_ne!(digest256(&mutated), expected, "bit flip at byte {pos}");
         }
+    }
+
+    /// #3472: Wire v20 interns repeated symbol names into a single contiguous `SymTable`, emits
+    /// O(header) `HeaderPicFacts` + `unit_symbol_summary`, and rejects malformed symbol tables,
+    /// out-of-range `SymId`s, and reserved `HeaderPicFacts::flags` bits fail-closed.
+    #[test]
+    fn wire_v20_symtable_interning_and_header_pic_facts_3472() {
+        let long_sym = "nim_stdlib_very_long_mangled_symbol_name_for_interning_check_1234567890";
+        let mut insts = Vec::new();
+        for _ in 0..32 {
+            insts.push(Inst::DataSym(Box::new(temen_ir::DataSym {
+                name: long_sym.as_bytes().to_vec().into_boxed_slice(),
+                addend: 8,
+                tls: false,
+            })));
+            insts.push(Inst::RefSym {
+                name: long_sym.as_bytes().to_vec().into_boxed_slice(),
+            });
+        }
+        let mut m = module(vec![Func {
+            params: vec![],
+            results: vec![ValType::I64],
+            blocks: vec![Block {
+                parent: 0,
+                captures: vec![],
+                params: vec![],
+                insts,
+                term: Terminator::Return(vec![0]),
+            }],
+        }]);
+        m.exports.push(Export {
+            name: String::from("main_entry"),
+            func: 0,
+        });
+        m.data_exports.push(DataExport {
+            name: String::from("shared_data"),
+            offset: 0,
+            tls: false,
+        });
+
+        let wire = encode_unit(&m);
+        // 64 inline references to a 71-byte symbol would be >4500 bytes; interned v20 must stay compact.
+        assert!(
+            wire.len() < 600,
+            "expected interned wire < 600 bytes, got {}",
+            wire.len()
+        );
+        let scanned = scan_unit(&wire).expect("scan_unit");
+        assert_eq!(scanned.syms.len(), 3, "only 3 unique symbols interned");
+        let (blob_lo, blob_hi) = scanned.sym_blob_span;
+        assert_eq!(
+            &wire[blob_lo..blob_hi],
+            scanned.syms.as_ref().blob,
+            "sym_blob_span must point exactly to zero-copy wire slice"
+        );
+        let (layout, flags) = scanned.scan_pic_facts().expect("scan_pic_facts");
+        assert_eq!(layout, temen_ir::PicLayout::from_module(&m));
+        assert_eq!(flags, temen_ir::pic_unit_flags(&m));
+
+        let (exports, needed) = scanned
+            .unit_symbol_summary()
+            .expect("object unit_symbol_summary");
+        assert!(exports.contains("main_entry"));
+        assert!(exports.contains("shared_data"));
+        assert!(needed.contains(long_sym));
+
+        // Full round-trip equality with original AST.
+        assert_eq!(decode_unit(&wire).expect("decode_unit"), m);
+
+        // Reserved bit in HeaderPicFacts::flags must fail closed with BadPicFlags.
+        let mut bad_flags = wire.clone();
+        // Find HeaderPicFacts byte: in this unit, flags is 0 right before uses_data_top=0, ndata=1, sym=2, tls=0, nref=1, sym=2, ncall=0.
+        let pat = [0u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8];
+        let pos = bad_flags
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .expect("locate HeaderPicFacts in wire");
+        bad_flags[pos] = 0x80;
+        assert_eq!(
+            scan_unit(&bad_flags).err(),
+            Some(DecodeError::BadPicFlags(0x80))
+        );
+
+        // Out-of-range SymId in HeaderPicFacts must fail closed with BadSymId.
+        let mut bad_sym = wire.clone();
+        bad_sym[pos + 3] = 99;
+        assert_eq!(scan_unit(&bad_sym).err(), Some(DecodeError::BadSymId(99)));
+
+        // Mismatched total_bytes in SymTable must fail closed with BadSymTable.
+        // Header (16B) + memory (1B: 0) -> nsyms at byte 17, total_bytes at byte 18.
+        let mut bad_tbl = wire.clone();
+        bad_tbl[18] = bad_tbl[18].wrapping_add(1);
+        assert_eq!(scan_unit(&bad_tbl).err(), Some(DecodeError::BadSymTable));
     }
 }

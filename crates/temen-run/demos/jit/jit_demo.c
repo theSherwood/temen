@@ -146,7 +146,7 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (19) & 0xff); eb(buf, (19) >> 8); // version (u16)
+  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   // Memory descriptor: present, size_log2 17. The validator's memory-match precondition
   // requires the blob to declare the SAME window as this module — chibicc keeps a small
@@ -154,6 +154,7 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 1);
   eb(buf, 17);
   eb(buf, 0); // no shadow arena (v11: the durable arena is module-declared; this unit spawns nothing)
+  eb(buf, 0); eb(buf, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
   eb(buf, 0); // no data segments (the validator rejects them anyway)
   eb(buf, 0); // no data-image funcref slots (v13 section)
   eb(buf, 0); // no imports — this unit is self-contained (v2 import section)

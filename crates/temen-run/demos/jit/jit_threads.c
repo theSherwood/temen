@@ -121,13 +121,14 @@ static long emit_unit(char *buf, long k, long w) {
   eb(&e, 'T'); eb(&e, 'E'); eb(&e, 'M'); eb(&e, 'E'); eb(&e, 'N');
   eb(&e, 0); eb(&e, 0); eb(&e, 0);
   eb(&e, 0); eb(&e, 0);                 // kind = module
-  eb(&e, (19) & 0xff); eb(&e, (19) >> 8); // version (u16)
+  eb(&e, (20) & 0xff); eb(&e, (20) >> 8); // version (u16)
   eb(&e, 0); eb(&e, 0); eb(&e, 0); eb(&e, 0); // flags
   // Memory descriptor: present, size_log2 17 — must match this module's window (the validator's
   // memory-match precondition), which chibicc keeps at the 64 KiB default for a small program.
   eb(&e, 1);
   eb(&e, 17);
   eb(&e, 0); // no shadow arena (v11: the durable arena is module-declared; this unit spawns nothing)
+  eb(&e, 0); eb(&e, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
   eb(&e, 0); // no data segments
   eb(&e, 0); // no data-image funcref slots (v13 section)
   eb(&e, 0); // no imports — self-contained unit (v2 import section)

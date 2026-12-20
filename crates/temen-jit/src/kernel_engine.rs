@@ -3106,6 +3106,8 @@ enum LazyFuncSource {
     Wire {
         wire: Arc<[u8]>,
         body_spans: Vec<(usize, usize)>,
+        sym_blob_span: (usize, usize),
+        sym_ends: Vec<u32>,
         object: bool,
         stub_module: Arc<IrModule>,
     },
@@ -3134,13 +3136,16 @@ impl LazyFuncSource {
             LazyFuncSource::Wire {
                 wire,
                 body_spans,
+                sym_blob_span: (sym_lo, sym_hi),
+                sym_ends,
                 object,
                 stub_module,
             } => {
                 let &(lo, hi) = body_spans
                     .get(idx)
                     .ok_or_else(|| KernelCompileError::Backend("func span out of bounds".into()))?;
-                let decoded = temen_encode::decode_func_body(&wire[lo..hi], *object)
+                let syms = temen_encode::SymTableRef::from_parts(&wire[*sym_lo..*sym_hi], sym_ends);
+                let decoded = temen_encode::decode_func_body(&wire[lo..hi], *object, syms)
                     .map_err(|e| KernelCompileError::Backend(format!("wire func decode: {e:?}")))?;
                 run(stub_module, &decoded)
             }
@@ -6999,20 +7004,25 @@ pub fn compile_kernel_library_from_wire(
     compile_kernel_from_wire_inner(wire, true, opts)
 }
 
+struct WireStub {
+    stub_module: IrModule,
+    stub_link_unit: Option<temen_ir::LinkUnit>,
+    body_spans: Vec<(usize, usize)>,
+    sym_blob_span: (usize, usize),
+    sym_ends: Vec<u32>,
+    total_body_bytes: usize,
+    object: bool,
+}
+
 fn build_wire_stub(
     wire: &Arc<[u8]>,
     scanned: temen_encode::ScannedModule<'_>,
     is_library: bool,
-) -> (
-    IrModule,
-    Option<temen_ir::LinkUnit>,
-    Vec<(usize, usize)>,
-    usize,
-    bool,
-) {
+) -> WireStub {
     let base_addr = wire.as_ptr() as usize;
     let total_body_bytes = scanned.body_bytes();
     let object = scanned.object;
+    let sym_blob_span = scanned.sym_blob_span;
     let body_spans: Vec<(usize, usize)> = scanned
         .bodies
         .iter()
@@ -7031,6 +7041,7 @@ fn build_wire_stub(
             .collect(),
         data_exports: scanned.data_exports.clone(),
     });
+    let sym_ends = scanned.syms.into_ends();
     let stub_module = IrModule {
         data_ptrs: scanned.data_ptrs,
         data_funcrefs: scanned.data_funcrefs,
@@ -7046,13 +7057,15 @@ fn build_wire_stub(
         types: scanned.types,
         debug_info: scanned.debug_info,
     };
-    (
+    WireStub {
         stub_module,
         stub_link_unit,
         body_spans,
+        sym_blob_span,
+        sym_ends,
         total_body_bytes,
         object,
-    )
+    }
 }
 
 fn scan_wire(
@@ -7159,8 +7172,15 @@ fn compile_kernel_from_wire_inner(
 
     let scanned = if let Some(emitted) = preloaded {
         let pic_facts = emitted.pic_facts.clone();
-        let (stub_module, stub_link_unit, body_spans, total_body_bytes, object) =
-            build_wire_stub(&wire, scanned, is_library);
+        let WireStub {
+            stub_module,
+            stub_link_unit,
+            body_spans,
+            sym_blob_span,
+            sym_ends,
+            total_body_bytes,
+            object,
+        } = build_wire_stub(&wire, scanned, is_library);
         match compile_kernel_unit_checked(
             ModuleInput::OwnedWire(Box::new(stub_module)),
             bound_mode,
@@ -7176,6 +7196,8 @@ fn compile_kernel_from_wire_inner(
             Some(WireLazySource {
                 wire: Arc::clone(&wire),
                 body_spans,
+                sym_blob_span,
+                sym_ends,
                 total_body_bytes,
                 object,
                 preloaded_emitted: Some(emitted),
@@ -7260,8 +7282,15 @@ fn compile_kernel_from_wire_inner(
     } else {
         None
     };
-    let (stub_module, stub_link_unit, body_spans, total_body_bytes, object) =
-        build_wire_stub(&wire, scanned, is_library);
+    let WireStub {
+        stub_module,
+        stub_link_unit,
+        body_spans,
+        sym_blob_span,
+        sym_ends,
+        total_body_bytes,
+        object,
+    } = build_wire_stub(&wire, scanned, is_library);
 
     let (mut compiled, replayed) = compile_kernel_unit_inner_with_arc(
         ModuleInput::OwnedWire(Box::new(stub_module)),
@@ -7278,6 +7307,8 @@ fn compile_kernel_from_wire_inner(
         Some(WireLazySource {
             wire: Arc::clone(&wire),
             body_spans,
+            sym_blob_span,
+            sym_ends,
             total_body_bytes,
             object,
             preloaded_emitted: None,
@@ -7820,6 +7851,8 @@ fn compile_one_guest_func(
 struct WireLazySource {
     wire: Arc<[u8]>,
     body_spans: Vec<(usize, usize)>,
+    sym_blob_span: (usize, usize),
+    sym_ends: Vec<u32>,
     total_body_bytes: usize,
     object: bool,
     preloaded_emitted: Option<crate::code_dir::EmittedCode>,
@@ -8826,6 +8859,8 @@ fn compile_kernel_unit_checked(
             Some(WireLazySource {
                 wire,
                 body_spans,
+                sym_blob_span,
+                sym_ends,
                 object,
                 ..
             }),
@@ -8845,6 +8880,8 @@ fn compile_kernel_unit_checked(
                 LazyFuncSource::Wire {
                     wire,
                     body_spans,
+                    sym_blob_span,
+                    sym_ends,
                     object,
                     stub_module: Arc::from(stub),
                 },
@@ -8854,6 +8891,8 @@ fn compile_kernel_unit_checked(
             Some(WireLazySource {
                 wire,
                 body_spans,
+                sym_blob_span,
+                sym_ends,
                 object,
                 ..
             }),
@@ -8879,6 +8918,8 @@ fn compile_kernel_unit_checked(
                 LazyFuncSource::Wire {
                     wire,
                     body_spans,
+                    sym_blob_span,
+                    sym_ends,
                     object,
                     stub_module,
                 },

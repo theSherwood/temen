@@ -88,13 +88,11 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (19) & 0xff); eb(buf, (19) >> 8); // version (u16)
+  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);  // memory present
   eb(buf, 17); // size_log2 = 17 (must match this module's 128 KiB window, #1059 NULL guard)
   eb(buf, 0); // no shadow arena (v11: the durable arena is module-declared; this unit spawns nothing)
-  eb(buf, 0);  // no data segments
-  eb(buf, 0);  // no data-image funcref slots (v13 section)
 }
 
 // A `(i64, i64) -> (i64)` signature: params (count 2, both i64=1), results (count 1, i64).
@@ -126,6 +124,9 @@ static void body_end(char *buf, long at) {
 // 0x40 = i64.add, 0x83 = return. Values: v0,v1 = params; v2 = mul; v3 = add.
 static long emit_service(char *buf) {
   emit_header(buf);
+  eb(buf, 0); eb(buf, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
   eb(buf, 0); // 0 imports
   eb(buf, 0); // 0 exports (v3 export section)
   eb(buf, 0); // 0 interfaces (v6)
@@ -161,10 +162,13 @@ static long emit_service(char *buf) {
 // Values: v0,v1 = params; v2 = handle const; v3 = F(a,b); v4 = v3+100.
 static long emit_client(char *buf) {
   emit_header(buf);
-  // Import section (v8): one import, "F" : func -> type entry 0.
+  // v20 symbol table: 1 symbol ("F"), total_bytes=1, len[0]=1, blob="F".
+  eb(buf, 1); eb(buf, 1); eb(buf, 1); eb(buf, 'F');
+  eb(buf, 0); // no data segments
+  eb(buf, 0); // no data-image funcref slots (v13 section)
+  // Import section (v8; v20 SymId): one import, SymId 0 ("F") : func -> type entry 0.
   eb(buf, 1); // 1 import
-  eb(buf, 1); // name length
-  eb(buf, 'F');
+  uleb(buf, 0);           // SymId 0 ("F")
   eb(buf, 0);             // shape tag: func
   uleb(buf, 0);           //   -> type entry 0
   eb(buf, 0);             // mode: required (v4)
