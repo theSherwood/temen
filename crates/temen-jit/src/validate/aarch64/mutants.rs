@@ -167,16 +167,11 @@ impl<'a> Func<'a> {
         if !findings.is_empty() {
             return Err(findings);
         }
-        let ctx = Ctx {
-            bytes: &cap.code,
-            relocs: &cap.relocs,
-            guest,
-            frame,
-            reentry: None,
-        };
+        let ctx = Ctx::new(&cap.code, &cap.relocs, guest, frame, None);
         let mut cfg_findings = Vec::new();
         let cfg = build_cfg(ctx, &mut cfg_findings);
-        let (states, reentry) = propose_reentry(&cfg, ctx);
+        let mut scratch = TransferScratch::default();
+        let (states, reentry) = propose_reentry(&cfg, ctx, &mut scratch);
         Ok(Func {
             bytes: &cap.code,
             relocs: &cap.relocs,
@@ -189,13 +184,13 @@ impl<'a> Func<'a> {
     }
 
     fn ctx(&self) -> Ctx<'_> {
-        Ctx {
-            bytes: self.bytes,
-            relocs: self.relocs,
-            guest: self.guest,
-            frame: self.frame,
-            reentry: Some(&self.reentry),
-        }
+        Ctx::new(
+            self.bytes,
+            self.relocs,
+            self.guest,
+            self.frame,
+            Some(&self.reentry),
+        )
     }
 
     fn check(&self, bytes: &[u8]) -> Vec<Finding> {
@@ -206,7 +201,8 @@ impl<'a> Func<'a> {
         (0..self.cfg.leaders.len())
             .filter(|&b| self.states[b].is_some())
             .flat_map(|b| {
-                self.cfg.blocks[b]
+                self.cfg
+                    .block(b)
                     .iter()
                     .enumerate()
                     .map(move |(k, &(pos, d))| (b, k, pos, d))
@@ -224,34 +220,14 @@ impl<'a> Func<'a> {
         if k == 0 {
             return s;
         }
-        transfer_slice(
-            &self.cfg,
-            b,
-            &self.cfg.blocks[b][..k],
-            s,
-            None,
-            self.ctx(),
-            None,
-            false,
-        )
-        .0
-        .unwrap_or_else(State::top)
+        transfer_slice_prefix(&self.cfg, b, &self.cfg.block(b)[..k], s, self.ctx())
+            .unwrap_or_else(State::top)
     }
 
     /// Exact abstract state immediately AFTER instruction `k` (for non-terminators).
     fn after(&self, b: usize, k: usize) -> Option<State> {
         let s = self.states[b].clone()?;
-        transfer_slice(
-            &self.cfg,
-            b,
-            &self.cfg.blocks[b][..=k],
-            s,
-            None,
-            self.ctx(),
-            None,
-            false,
-        )
-        .0
+        transfer_slice_prefix(&self.cfg, b, &self.cfg.block(b)[..=k], s, self.ctx())
     }
 
     /// Rewrite the 32-bit word at `pos` to `word`, keeping the mutant only when `decode` agrees
@@ -306,7 +282,7 @@ fn unknown_reg(st: &State, not: &[u8]) -> Option<u8> {
 /// Whether `r` is used as a base or index of a memory access later in block `b` before anything
 /// writes `r`.
 fn addresses_later_in_block(f: &Func, b: usize, k: usize, r: u8) -> bool {
-    for &(_, d) in &f.cfg.blocks[b][k + 1..] {
+    for &(_, d) in &f.cfg.block(b)[k + 1..] {
         if let Some(m) = d.mem {
             let uses = match m.addr {
                 MemAddr::BaseDisp { base, .. } => base == r,
@@ -853,7 +829,7 @@ fn reload_narrow(f: &Func) -> Vec<Mutant> {
             continue;
         }
         let used_later = addresses_later_in_block(f, b, k, dst)
-            || f.cfg.blocks[b][k + 1..].iter().any(|&(cpos, cd)| {
+            || f.cfg.block(b)[k + 1..].iter().any(|&(cpos, cd)| {
                 let is_call_arg = match cd.kind {
                     Kind::DirectCall { .. } | Kind::DirectJmp { .. } => f
                         .ctx()
@@ -964,8 +940,22 @@ fn stack_check(f: &Func) -> Vec<Mutant> {
             continue;
         }
         // Confirm this branch actually sets `checked = true` on its fall-through or taken edge.
-        let outs = transfer_block(&f.cfg, b, f.states[b].clone().unwrap(), None, f.ctx(), None);
-        if !outs.iter().any(|(_, os)| os.checked) {
+        let mut work_state = f.states[b].clone().unwrap();
+        let mut scratch = TransferScratch::default();
+        let edges = transfer_block_into(
+            &f.cfg,
+            b,
+            &mut work_state,
+            &mut scratch,
+            None,
+            f.ctx(),
+            None,
+        );
+        let mut any_checked = false;
+        for_each_out_edge(edges, &work_state, &scratch, |_, ev| {
+            any_checked |= ev.checked;
+        });
+        if !any_checked {
             continue;
         }
         if let Some(m) = f.rewrite(
@@ -1051,7 +1041,7 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
         if k == 0 {
             continue;
         }
-        let (prev_pos, prev_d) = f.cfg.blocks[b][k - 1];
+        let (prev_pos, prev_d) = f.cfg.block(b)[k - 1];
         if f.ctx().patched(prev_pos, 4) || !matches!(prev_d.kind, Kind::Fall) {
             continue;
         }
@@ -1090,7 +1080,7 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
 fn callee_saved_restore(f: &Func) -> Vec<Mutant> {
     let mut out = Vec::new();
     for (b, k, pos, d) in f.insns() {
-        let Some(&(_, last_d)) = f.cfg.blocks[b].last() else {
+        let Some(&(_, last_d)) = f.cfg.block(b).last() else {
             continue;
         };
         if !matches!(last_d.kind, Kind::Ret) {
