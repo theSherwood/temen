@@ -3258,7 +3258,7 @@ fn emit_module_inner(
 
     let softmmu_helpers = emitted
         .iter()
-        .any(|&fi| touches_memory(&m.funcs[fi]))
+        .any(|&fi| touches_memory_in(m, &m.funcs[fi], shared_memory))
         .then(|| {
             let next_widx = IMPORTED_FUNCS + emitted.len() as u32 + extra_bodies.len() as u32;
             softmmu::append_softmmu_helpers(
@@ -4174,7 +4174,7 @@ fn emit_func(
         atomic_addr_l,
         mapped_l,
         table_l,
-        touches_mem: touches_memory(f),
+        touches_mem: touches_memory_in(m, f, shared),
         spill_l,
         depth: 0,
         structure: None,
@@ -4357,7 +4357,7 @@ fn emit_split_group(
         atomic_addr_l,
         mapped_l,
         table_l,
-        touches_mem: touches_memory(f),
+        touches_mem: touches_memory_in(m, f, shared),
         spill_l,
         depth: 0,
         structure: None,
@@ -5027,6 +5027,58 @@ fn touches_memory(f: &Func) -> bool {
                     | Inst::MemFill { .. }
                     | Inst::V128Load { .. }
                     | Inst::V128Store { .. }
+            )
+        })
+    })
+}
+
+/// `#3482`: Recognizes the 1-instruction `MemoryWait` wrapper produced by [`outline_cap_calls`]
+/// (`(addr: i64, expected: ty, timeout: i64) -> i32`) so shared-memory Worker emitters can inline
+/// the uncontended `WAIT_NOT_EQUAL` / `timeout == 0` fast-path via hardware atomic loads before
+/// bouncing to the host `WaitIndex`.
+fn outlined_memory_wait_ty(f: &Func) -> Option<IntTy> {
+    if f.results.as_slice() != [ValType::I32] || f.blocks.len() != 1 {
+        return None;
+    }
+    let b = &f.blocks[0];
+    if b.insts.len() != 1 {
+        return None;
+    }
+    let Inst::MemoryWait {
+        ty,
+        addr: 0,
+        expected: 1,
+        timeout: 2,
+    } = b.insts[0]
+    else {
+        return None;
+    };
+    if f.params.as_slice() != [ValType::I64, ty.val(), ValType::I64] {
+        return None;
+    }
+    if b.term != Terminator::Return(vec![3]) {
+        return None;
+    }
+    Some(ty)
+}
+
+/// Like [`touches_memory`], also counting shared-memory calls to outlined `MemoryWait` wrappers
+/// whose inline uncontended fast-path translates `addr` through SoftMMU (`#3482`).
+fn touches_memory_in(m: &Module, f: &Func, shared: bool) -> bool {
+    if touches_memory(f) {
+        return true;
+    }
+    if !shared {
+        return false;
+    }
+    f.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Call { func, .. }
+                    if m.funcs
+                        .get(*func as usize)
+                        .is_some_and(|callee| outlined_memory_wait_ty(callee).is_some())
             )
         })
     })
@@ -5917,6 +5969,50 @@ fn emit_block_body(
                         {
                             return Err(Error::Unsupported("cross-tier call arity too large"));
                         }
+                        // `#3482`: On shared-memory Worker threads, fast-path outlined `MemoryWait`
+                        // wrappers inline via SoftMMU + hardware `atomic.load`: return `1`
+                        // (`WAIT_NOT_EQUAL`) or `2` (`WAIT_TIMED_OUT` for `timeout == 0`) with zero
+                        // JS/Rust bounce, and fall through to `env.call_interp` only when genuinely
+                        // parking on `WaitIndex` (preserving Invariant #6 cancellation and bytecode
+                        // interoperability).
+                        let wait_fast = if cx.shared && cx.softmmu.is_some() && args.len() == 3 {
+                            outlined_memory_wait_ty(callee)
+                        } else {
+                            None
+                        };
+                        if let Some(ty) = wait_fast {
+                            let (_load, _store, width) = atomic_ops(ty);
+                            let dst = cx.local_of[k][next_val];
+                            emit_softmmu_atomic_addr(
+                                cx,
+                                code,
+                                cx.local_of[k][args[0] as usize],
+                                0,
+                                width,
+                                false, // read
+                            );
+                            emit_atomic(code, 0x10, ty); // i32/i64.atomic.load
+                            get(code, cx, args[1]); // expected
+                            code.push(intcmp_opcode(ty, CmpOp::Ne));
+                            code.push(OP_IF);
+                            code.push(BLOCKTYPE_VOID);
+                            cx.depth += 1;
+                            code.push(OP_I32_CONST);
+                            sleb32(code, 1); // WAIT_NOT_EQUAL
+                            code.push(OP_LOCAL_SET);
+                            uleb(code, dst as u64);
+                            code.push(OP_ELSE);
+                            get(code, cx, args[2]); // timeout_ns
+                            code.push(0x50); // i64.eqz
+                            code.push(OP_IF);
+                            code.push(BLOCKTYPE_VOID);
+                            cx.depth += 1;
+                            code.push(OP_I32_CONST);
+                            sleb32(code, 2); // WAIT_TIMED_OUT
+                            code.push(OP_LOCAL_SET);
+                            uleb(code, dst as u64);
+                            code.push(OP_ELSE);
+                        }
                         // Store each arg to env + ENV_SCRATCH_OFF + slot_off (widen/reinterpret).
                         for (i, a) in args.iter().enumerate() {
                             code.push(OP_LOCAL_GET);
@@ -5953,6 +6049,12 @@ fn emit_block_body(
                             emit_slot_load(code, callee.results[i]);
                             code.push(OP_LOCAL_SET);
                             uleb(code, cx.local_of[k][next_val + i] as u64);
+                        }
+                        if wait_fast.is_some() {
+                            code.push(OP_END);
+                            cx.depth -= 1;
+                            code.push(OP_END);
+                            cx.depth -= 1;
                         }
                     }
                 }
