@@ -896,6 +896,20 @@ pub fn compile_cranelift(module: &Module) -> Result<Engine, BuildError> {
     compile_cranelift_with_mode(module, temen_jit::kernel_engine::BoundMode::DynamicVmCtx)
 }
 
+/// Like [`compile_cranelift`], sharing the caller's `Arc<Module>` so the JIT does not clone the
+/// IR AST into `source_module` / `LazyFuncSource::Ast` (`#2825`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_arc(module: &Arc<Module>) -> Result<Engine, BuildError> {
+    compile_cranelift_with_kernel_opts(
+        module,
+        temen_jit::kernel_engine::KernelCompileOpts {
+            bound_mode: temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            module_arc: Some(module),
+            ..Default::default()
+        },
+    )
+}
+
 /// Verify `module` and compile it to `Engine::Cranelift` with an explicit [`BoundMode`].
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_cranelift_with_mode(
@@ -975,6 +989,7 @@ pub fn compile_cranelift_with_full_opts(
             memory_size_log2: None,
             code_dir,
             precomputed_digest,
+            module_arc: None,
         },
     )
 }
@@ -1450,9 +1465,24 @@ impl CodeCache {
                         memory_size_log2,
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
+                        module_arc: None,
                     },
                 )
             },
+        )
+    }
+
+    /// Look up or compile `module` to `Engine::Cranelift` with default `BoundMode::DynamicVmCtx`,
+    /// sharing the caller's `Arc<Module>` so the JIT does not clone the IR AST (`#2825`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift_arc(&self, module: &Arc<Module>) -> Result<Engine, BuildError> {
+        self.get_or_compile_cranelift_opts_arc(
+            module,
+            Some(module),
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+            false,
+            self.freezable,
+            None,
         )
     }
 
@@ -1489,6 +1519,26 @@ impl CodeCache {
         freezable: bool,
         min_reserved_log2: Option<u8>,
     ) -> Result<Engine, BuildError> {
+        self.get_or_compile_cranelift_opts_arc(
+            module,
+            None,
+            mode,
+            demand_paged,
+            freezable,
+            min_reserved_log2,
+        )
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    fn get_or_compile_cranelift_opts_arc(
+        &self,
+        module: &Module,
+        module_arc: Option<&Arc<Module>>,
+        mode: temen_jit::kernel_engine::BoundMode,
+        demand_paged: bool,
+        freezable: bool,
+        min_reserved_log2: Option<u8>,
+    ) -> Result<Engine, BuildError> {
         self.get_or_compile(
             module,
             CodeFlavor::Cranelift {
@@ -1511,6 +1561,7 @@ impl CodeCache {
                         memory_size_log2: None,
                         code_dir: self.disk_dir.as_ref(),
                         precomputed_digest: Some(digest),
+                        module_arc,
                     },
                 )
             },
@@ -1658,6 +1709,7 @@ pub fn run_cranelift(
                 memory_size_log2: None,
                 code_dir: None,
                 precomputed_digest: None,
+                module_arc: None,
             },
         )?,
     };
