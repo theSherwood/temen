@@ -3806,7 +3806,7 @@ export 0 func "entry" 0
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vf = ref.func 1
-  v1 = call.dyn 0 (i64) -> (i64) vf (v0)
+  v1 = call.dyn (i64) -> (i64) vf (v0)
   vzero = i32.const 0
   v2 = call.sym 0 vzero (v1)
   return v2
@@ -3826,19 +3826,23 @@ block 0 (v0: i64) {
     // Child app linked against `lib_src`: resolves `helper` via `ref.sym`, builds a minimal
     // `SymbolTable` in linear memory binding `"helper" -> Slot(slot)`, invokes `Jit.compile_linked`,
     // `Jit.install`, and `call.dyn` on the installed slot.
+    let sym_bytes = encode_dlopen_symtab(None, &[("helper", temen_ir::Resolved::Slot(1))], &[]);
     let mut data_hex = String::new();
     for b in &dyn_bytes {
         data_hex.push_str(&format!("\\x{b:02x}"));
+    }
+    let mut sym_hex = String::new();
+    for b in &sym_bytes {
+        sym_hex.push_str(&format!("\\x{b:02x}"));
     }
     let child_src = format!(
         r#"
 memory 18
 type 0 func (i64) -> (i64)
 import 0 func "helper" 0
-import 1 cap "jit" 11
 export 0 func "main" 0
 data 65536 "{data_hex}"
-data 73728 "helper"
+data 73728 "{sym_hex}"
 data 73760 "jit"
 func () -> (i64) {{
 block 0 () {{
@@ -3846,51 +3850,36 @@ block 0 () {{
   vjp = data.self 73760
   vjl = i64.const 3
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vjp, vjl)
-  vslot = ref.sym "helper"
-  vst = i64.const 80000
-  v1_32 = i32.const 1
-  v6_32 = i32.const 6
-  v0_32 = i32.const 0
-  i32.store vst v1_32 offset=0
-  i32.store vst v6_32 offset=4
-  vnm = data.self 73728
-  v8_64 = i64.const 8
-  vdst_nm = i64.add vst v8_64
-  v6_64 = i64.const 6
-  mem.copy vdst_nm vnm v6_64
-  i32.store8 vst v0_32 offset=14
-  i32.store vst vslot offset=15
-  i32.store vst v0_32 offset=19
-  i32.store8 vst v0_32 offset=23
   vir = data.self 65536
   vir_len = i64.const {ir_len}
-  vsym_len = i64.const 24
-  vcode = call.cap 11 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vst, vsym_len)
+  vst = data.self 73728
+  vsym_len = i64.const {sym_len}
+  vcode = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vst, vsym_len)
   vz64 = i64.const 0
   vneg = i64.lt_s vcode vz64
-  br.if vneg -> block 1 (), block 2 ()
+  br_if vneg 1 (vcode) 2 (vjit, vcode, vz64)
 }}
-block 1 () {{
-  return vcode
+block 1 (vc: i64) {{
+  return vc
 }}
-block 2 () {{
-  vcode32 = i32.wrap_i64 vcode
-  vinst_slot = call.cap 11 3 (i32) -> (i64) vjit (vcode32)
-  vneg2 = i64.lt_s vinst_slot vz64
-  br.if vneg2 -> block 3 (), block 4 ()
+block 2 (vj: i32, vc: i64, vz: i64) {{
+  vinst_slot = call.cap 9 3 (i64) -> (i64) vj (vc)
+  vneg2 = i64.lt_s vinst_slot vz
+  br_if vneg2 3 (vinst_slot) 4 (vinst_slot)
 }}
-block 3 () {{
-  return vinst_slot
+block 3 (vs: i64) {{
+  return vs
 }}
-block 4 () {{
-  vfn = i32.wrap_i64 vinst_slot
+block 4 (vs: i64) {{
+  vfn = i32.wrap_i64 vs
   varg = i64.const 21
-  vres = call.dyn 0 (i64) -> (i64) vfn (varg)
+  vres = call.dyn (i64) -> (i64) vfn (varg)
   return vres
 }}
 }}
 "#,
-        ir_len = dyn_bytes.len()
+        ir_len = dyn_bytes.len(),
+        sym_len = sym_bytes.len(),
     );
 
     let parent_src = r#"
@@ -3987,15 +3976,29 @@ block 0 () {
     }
 
     for (label, parent_eng, mode, child_prog) in cases {
-        let mut cfg = RunConfig::default();
-        cfg.mode = mode;
-        cfg.initial_grants = vec![
-            InitialGrant::new("inst", GrantKind::Instantiator),
-            InitialGrant::new("budget", GrantKind::Budget),
-            InitialGrant::new("child", GrantKind::LinkedProgram(child_prog)),
-            InitialGrant::new("jit", GrantKind::Jit(temen_runtime::JitGrantConfig::new(8))),
-        ];
-        let out = temen_runtime::run_engine(parent_eng, &[], cfg);
+        let cfg = RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::LinkedProgram(child_prog),
+                },
+                InitialGrant {
+                    name: "jit".into(),
+                    kind: GrantKind::Jit(temen_runtime::JitGrantConfig::new(8)),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = temen_runtime::run(parent_eng, 0, &[], cfg);
         // entry(21) -> local_func_1(21) = 42 -> helper(42) = 142.
         assert_eq!(
             out.exit,
