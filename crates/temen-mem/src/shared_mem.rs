@@ -104,7 +104,7 @@ pub fn host_region_granularity() -> u64 {
 /// # Safety
 /// `ptr` must be page-aligned and point to a readable/writable mapping of at least `len` bytes
 /// for the duration of the call.
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_atomic_load(ptr: *mut u8, len: usize, off: u64, width: u32) -> u64 {
     use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
     let (off, w) = (off as usize, width as usize);
@@ -126,7 +126,7 @@ unsafe fn ptr_atomic_load(ptr: *mut u8, len: usize, off: u64, width: u32) -> u64
 
 /// # Safety
 /// Same as [`ptr_atomic_load`].
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_atomic_store(ptr: *mut u8, len: usize, off: u64, width: u32, val: u64) {
     use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
     let (off, w) = (off as usize, width as usize);
@@ -148,7 +148,7 @@ unsafe fn ptr_atomic_store(ptr: *mut u8, len: usize, off: u64, width: u32, val: 
 
 /// # Safety
 /// Same as [`ptr_atomic_load`].
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_atomic_rmw(
     ptr: *mut u8,
     len: usize,
@@ -192,7 +192,7 @@ unsafe fn ptr_atomic_rmw(
 
 /// # Safety
 /// Same as [`ptr_atomic_load`].
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_atomic_cmpxchg(
     ptr: *mut u8,
     len: usize,
@@ -230,7 +230,7 @@ unsafe fn ptr_atomic_cmpxchg(
 
 /// # Safety
 /// `ptr` must point to a valid mapping of `[0, len)` bytes for the duration of the call.
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_read_into(ptr: *mut u8, len: usize, off: u64, out: &mut [u8]) {
     use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
     let start = off as usize;
@@ -251,7 +251,7 @@ unsafe fn ptr_read_into(ptr: *mut u8, len: usize, off: u64, out: &mut [u8]) {
 
 /// # Safety
 /// `ptr` must point to a valid writable mapping of `[0, len)` bytes for the duration of the call.
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(miri)))]
 unsafe fn ptr_write_from(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
     use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
     let start = off as usize;
@@ -268,7 +268,7 @@ unsafe fn ptr_write_from(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
 
 // ================================ Platform SharedMem ================================
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod imp {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -490,7 +490,7 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod imp {
     use super::*;
     use core::ffi::c_void;
@@ -634,7 +634,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(any(miri, not(any(unix, windows))))]
 mod imp {
     use super::*;
     use crate::Region;
@@ -756,9 +756,9 @@ mod tests {
     fn shared_mem_rw_and_atomics() {
         let m = SharedMem::try_new(8192).expect("alloc shared mem");
         assert_eq!(m.len(), 8192);
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         assert!(m.os_fd().is_some());
-        #[cfg(windows)]
+        #[cfg(all(windows, not(miri)))]
         assert!(m.os_section().is_some());
 
         m.write_from(16, b"hello");
