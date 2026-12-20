@@ -6596,16 +6596,16 @@ fn step_carrier_once_inner<O: StepObserver>(
                 world.expire_fiber_if_timed_out(handle);
                 match world.domain.claim_fiber_resume(handle, carrier_id) {
                     FiberResumeClaim::Claimed { ctx, wake } => {
-                        let (mut fiber_exec, started, reexec_on_wake) = {
+                        let (mut fiber_exec, started, was_parked, reexec_on_wake) = {
                             let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(rec) = fibers.get_mut(&ctx) else {
                                 let exit = ContextExit::Trapped(Trap::FiberFault);
                                 world.ctl.end(exit.clone());
                                 return CarrierPause::Finished(exit);
                             };
-                            let reexec = world
-                                .take_fiber_parked(rec)
-                                .is_some_and(|p| p.reexec_on_wake);
+                            let parked = world.take_fiber_parked(rec);
+                            let was_parked = parked.is_some();
+                            let reexec = parked.is_some_and(|p| p.reexec_on_wake);
                             let Some(exec) = rec.exec.take() else {
                                 // Invalid funcref / wrong entry signature checked at first resume.
                                 let exit = ContextExit::Trapped(Trap::FiberFault);
@@ -6617,11 +6617,13 @@ fn step_carrier_once_inner<O: StepObserver>(
                             if was_started {
                                 rec.consumed = false;
                             }
-                            (exec, was_started, reexec)
+                            (exec, was_started, was_parked, reexec)
                         };
                         if !started {
                             fiber_exec.set_entry_arg1(val);
-                        } else if let Some(reason) = wake {
+                        } else if let Some(reason) =
+                            wake.filter(|r| was_parked || matches!(r, WakeReason::Freeze))
+                        {
                             if matches!(reason, WakeReason::Freeze) {
                                 if world.trigger_frame_freeze() {
                                     if !reexec_on_wake {

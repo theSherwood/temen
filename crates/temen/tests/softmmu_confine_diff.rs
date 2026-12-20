@@ -22,3 +22,14 @@ fn softmmu_confine_seeded_fuzz_smoke() {
         crate::softmmu_confine::fuzz_one_softmmu_confine(&buf);
     }
 }
+
+#[test]
+fn softmmu_confine_pagestate_aliased_memmove_regression() {
+    // Reproducer from temen#3480 (pagestate crash-b5a75671abd72bf7a6ecf1eb71cb0a1aad05e7a1):
+    // distinct VPNs aliasing the same physical frame during MemMove.
+    let rest: &[u8] = &[
+        0x00, 0x48, 0x75, 0x62, 0x27, 0x0d, 0x62, 0x27, 0x76, 0x02, 0x00, 0x3e, 0x35, 0x0d, 0x00,
+        0x69, 0x00, 0x84, 0xdb, 0x84, 0x36, 0x0d, 0xc4, 0x34,
+    ];
+    crate::softmmu_confine::fuzz_one_softmmu_confine(rest);
+}

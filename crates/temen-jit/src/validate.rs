@@ -1239,6 +1239,128 @@ pub(crate) mod common {
             ),
         }
     }
+
+    /// DFS loop-header classification + Reverse Postorder (RPO) over a CFG rooted at block `0`,
+    /// shared by `x86` and `aarch64` (`INVARIANTS.md` #15).
+    ///
+    /// Using true DFS back-edges instead of `pred >= self` avoids spuriously widening acyclic
+    /// cold-block rejoins placed after their rejoin in byte order.
+    #[derive(Default)]
+    pub(crate) struct RpoOrder {
+        pub is_header: Vec<bool>,
+        pub rpo_to_blk: Vec<usize>,
+        pub rpo: Vec<usize>,
+        color: Vec<u8>,
+        stack: Vec<(usize, usize)>,
+        postorder: Vec<usize>,
+    }
+
+    impl RpoOrder {
+        pub fn compute_into<'a>(&mut self, nb: usize, succs: impl Fn(usize) -> &'a [usize]) {
+            self.is_header.clear();
+            self.is_header.resize(nb, false);
+            self.postorder.clear();
+            self.postorder.reserve(nb);
+            if nb > 0 {
+                self.color.clear();
+                self.color.resize(nb, 0); // 0 = unvisited, 1 = on stack, 2 = done
+                self.stack.clear();
+                self.stack.push((0, 0));
+                self.color[0] = 1;
+                while let Some((u, next_si)) = self.stack.last_mut() {
+                    let u = *u;
+                    let su = succs(u);
+                    if *next_si < su.len() {
+                        let v = su[*next_si];
+                        *next_si += 1;
+                        match self.color[v] {
+                            0 => {
+                                self.color[v] = 1;
+                                self.stack.push((v, 0));
+                            }
+                            1 => self.is_header[v] = true,
+                            _ => {}
+                        }
+                    } else {
+                        self.color[u] = 2;
+                        self.postorder.push(u);
+                        self.stack.pop();
+                    }
+                }
+            }
+            self.rpo_to_blk.clear();
+            self.rpo_to_blk.extend(self.postorder.iter().rev().copied());
+            self.rpo.clear();
+            self.rpo.resize(nb, usize::MAX);
+            for (idx, &u) in self.rpo_to_blk.iter().enumerate() {
+                self.rpo[u] = idx;
+            }
+        }
+    }
+
+    /// Two-pass RPO bitset worklist (`cur` for forward edges `to_rpo > from_rpo`, `next` for RPO
+    /// back-edges `to_rpo <= from_rpo`). Shared by `x86::propose` and `aarch64::propose` (#3400,
+    /// #3460) so large multi-case loops meet all back-edges at the header in one pass instead of
+    /// cascading O(K^2) re-propagations.
+    pub(crate) struct RpoWorklist {
+        cur: Vec<u64>,
+        next: Vec<u64>,
+        any_next: bool,
+    }
+
+    impl RpoWorklist {
+        pub fn new(nr: usize) -> Self {
+            let words = nr.div_ceil(64);
+            let mut cur = vec![0u64; words];
+            if nr > 0 {
+                cur[0] = 1;
+            }
+            Self {
+                cur,
+                next: vec![0u64; words],
+                any_next: false,
+            }
+        }
+
+        #[inline]
+        pub fn push(&mut self, from_rpo: usize, to_rpo: usize) {
+            if to_rpo == usize::MAX {
+                return;
+            }
+            if to_rpo > from_rpo {
+                self.cur[to_rpo / 64] |= 1u64 << (to_rpo % 64);
+            } else {
+                self.next[to_rpo / 64] |= 1u64 << (to_rpo % 64);
+                self.any_next = true;
+            }
+        }
+
+        #[inline]
+        pub fn words(&self) -> usize {
+            self.cur.len()
+        }
+
+        #[inline]
+        pub fn pop_word(&mut self, w: usize) -> Option<usize> {
+            let word = self.cur[w];
+            if word == 0 {
+                return None;
+            }
+            let tz = word.trailing_zeros() as usize;
+            self.cur[w] = word & !(1u64 << tz);
+            Some(w * 64 + tz)
+        }
+
+        #[inline]
+        pub fn advance_pass(&mut self) -> bool {
+            if !self.any_next {
+                return false;
+            }
+            std::mem::swap(&mut self.cur, &mut self.next);
+            self.any_next = false;
+            true
+        }
+    }
 }
 
 #[cfg(any(target_arch = "aarch64", all(test, not(loom))))]
@@ -3200,79 +3322,34 @@ pub(crate) mod x86 {
     /// between [`propose`] and [`verify_rpo`].
     #[derive(Default)]
     struct RpoInfo {
-        rpo_to_blk: Vec<usize>,
-        rpo: Vec<usize>,
+        order: super::common::RpoOrder,
         pred_count: Vec<u32>,
         single_forward: Vec<bool>,
-        is_header: Vec<bool>,
         witness_blocks: Vec<usize>,
         witness_idx: Vec<u32>,
-        color: Vec<u8>,
-        stack: Vec<(usize, usize)>,
-        postorder: Vec<usize>,
     }
 
     impl RpoInfo {
         fn build(&mut self, cfg: &Cfg) {
             let nb = cfg.leaders.len();
-            self.is_header.clear();
-            self.is_header.resize(nb, false);
-            self.postorder.clear();
-            self.postorder.reserve(nb);
-            if nb > 0 {
-                // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
-                // Using true DFS back-edges instead of `pred >= self` avoids spuriously widening
-                // acyclic cold-block rejoins (#3399).
-                self.color.clear();
-                self.color.resize(nb, 0);
-                self.stack.clear();
-                self.stack.push((0, 0));
-                self.color[0] = 1;
-                while let Some((u, next_si)) = self.stack.last_mut() {
-                    let u = *u;
-                    let succs = cfg.succs(u);
-                    if *next_si < succs.len() {
-                        let v = succs[*next_si];
-                        *next_si += 1;
-                        match self.color[v] {
-                            0 => {
-                                self.color[v] = 1;
-                                self.stack.push((v, 0));
-                            }
-                            1 => self.is_header[v] = true,
-                            _ => {}
-                        }
-                    } else {
-                        self.color[u] = 2;
-                        self.postorder.push(u);
-                        self.stack.pop();
-                    }
-                }
-            }
-            self.rpo_to_blk.clear();
-            self.rpo_to_blk.extend(self.postorder.iter().rev().copied());
-            self.rpo.clear();
-            self.rpo.resize(nb, usize::MAX);
-            for (idx, &u) in self.rpo_to_blk.iter().enumerate() {
-                self.rpo[u] = idx;
-            }
+            self.order.compute_into(nb, |u| cfg.succs(u));
             // Count predecessors over REACHABLE blocks only so unreachable dead code never
             // inflates `pred_count` or requires witness entries.
             self.pred_count.clear();
             self.pred_count.resize(nb, 0);
             self.single_forward.clear();
             self.single_forward.resize(nb, false);
-            for (ru, &u) in self.rpo_to_blk.iter().enumerate() {
+            for (ru, &u) in self.order.rpo_to_blk.iter().enumerate() {
                 for &v in cfg.succs(u) {
                     let c = self.pred_count[v];
                     self.pred_count[v] = c + 1;
-                    self.single_forward[v] = c == 0 && ru < self.rpo[v];
+                    self.single_forward[v] = c == 0 && ru < self.order.rpo[v];
                 }
             }
             self.witness_blocks.clear();
             self.witness_idx.clear();
             self.witness_idx.resize(nb, u32::MAX);
-            for &b in &self.rpo_to_blk {
+            for &b in &self.order.rpo_to_blk {
                 let auto_entry = b == 0 && self.pred_count[0] == 0;
                 let auto_single = b != 0 && self.pred_count[b] == 1 && self.single_forward[b];
                 if !auto_entry && !auto_single {
@@ -4208,28 +4285,16 @@ pub(crate) mod x86 {
                 pred_counts[ti] += 1;
             }
         }
-        let is_header = &rpo_info.is_header;
-        let rpo_to_blk = &rpo_info.rpo_to_blk;
-        let rpo = &rpo_info.rpo;
-        let nr = rpo_to_blk.len();
+        let order = &rpo_info.order;
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
-        let words = nr.div_ceil(64);
-        let mut cur = vec![0u64; words];
-        let mut next = vec![0u64; words];
-        if nr > 0 {
-            cur[0] = 1;
-        }
+        let mut wl = super::common::RpoWorklist::new(order.rpo_to_blk.len());
         let mut meet_scratch = MeetScratch::default();
         let mut budget = nb.saturating_mul(64).saturating_add(64);
         'passes: loop {
-            let mut any_next = false;
-            for w in 0..words {
-                while cur[w] != 0 {
-                    let tz = cur[w].trailing_zeros() as usize;
-                    cur[w] &= !(1u64 << tz);
-                    let r = w * 64 + tz;
-                    let i = rpo_to_blk[r];
+            for w in 0..wl.words() {
+                while let Some(r) = wl.pop_word(w) {
+                    let i = order.rpo_to_blk[r];
                     let preds = &pred_buf[pred_offs[i] as usize..pred_offs[i + 1] as usize];
                     // Fast path when `in_st[i]` already exists: if every active incoming edge
                     // already implies `prev`, the monotonic meet `prev ⊓ cur` cannot move
@@ -4273,7 +4338,7 @@ pub(crate) mod x86 {
                     }
                     if had_input {
                         if let Some(mut s) = acc {
-                            if is_header[i] {
+                            if order.is_header[i] {
                                 s.widen_against(in_st[i].as_ref());
                             }
                             // A block's out-state is a function of its in-state (`transfer_block`
@@ -4296,13 +4361,7 @@ pub(crate) mod x86 {
                                 out_st[i] = Some(Out::from_meta(fall, &scratch.taken_regs, meta));
                                 in_st[i] = Some(s);
                                 for &succ in cfg.succs(i) {
-                                    let sr = rpo[succ];
-                                    if sr > r {
-                                        cur[sr / 64] |= 1u64 << (sr % 64);
-                                    } else {
-                                        next[sr / 64] |= 1u64 << (sr % 64);
-                                        any_next = true;
-                                    }
+                                    wl.push(r, order.rpo[succ]);
                                 }
                             }
                         }
@@ -4313,10 +4372,9 @@ pub(crate) mod x86 {
                     budget -= 1;
                 }
             }
-            if !any_next {
+            if !wl.advance_pass() {
                 break;
             }
-            std::mem::swap(&mut cur, &mut next);
         }
         in_st
     }
@@ -4395,7 +4453,7 @@ pub(crate) mod x86 {
         witness_has_ties: &mut Vec<bool>,
         scratch: &mut TransferScratch,
     ) {
-        if rpo.rpo_to_blk.is_empty() {
+        if rpo.order.rpo_to_blk.is_empty() {
             return;
         }
         // A `_setjmp`'s second return keeps exactly `reentry`, which every frame write must respect.
@@ -4434,9 +4492,9 @@ pub(crate) mod x86 {
             return;
         }
 
-        let nr = rpo.rpo_to_blk.len();
+        let nr = rpo.order.rpo_to_blk.len();
         for rpo_pos in 0..nr {
-            let i = rpo.rpo_to_blk[rpo_pos];
+            let i = rpo.order.rpo_to_blk[rpo_pos];
             let wi = rpo.witness_idx[i];
             if wi != u32::MAX {
                 let Some(s) = witness.get(wi as usize) else {
@@ -4499,7 +4557,7 @@ pub(crate) mod x86 {
             // First check all witness successors (borrowing `out`), counting single-pred forward
             // successors and preferring `next_rpo_blk` as `move_target` so the fallthrough block
             // keeps `cur_state` in place with zero copies or pool swaps.
-            let next_rpo_blk = rpo.rpo_to_blk.get(rpo_pos + 1).copied();
+            let next_rpo_blk = rpo.order.rpo_to_blk.get(rpo_pos + 1).copied();
             let mut move_target: Option<usize> = None;
             let mut single_count = 0usize;
             for &j in succs {
@@ -4578,7 +4636,7 @@ pub(crate) mod x86 {
         // entry and edge checks through the single unified checker.
         rpo.witness_blocks.clear();
         rpo.witness_idx.fill(u32::MAX);
-        for &b in &rpo.rpo_to_blk {
+        for &b in &rpo.order.rpo_to_blk {
             rpo.witness_idx[b] = rpo.witness_blocks.len() as u32;
             rpo.witness_blocks.push(b);
         }

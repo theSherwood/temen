@@ -1289,16 +1289,15 @@ impl KernelBridge for CraneliftBridge {
             self.world.expire_fiber_if_timed_out(handle);
             match self.world.domain.claim_fiber_resume(handle, carrier_id) {
                 FiberResumeClaim::Claimed { ctx, wake } => {
-                    let (kfiber_opt, exec_opt, started, reexec_on_wake) = {
+                    let (kfiber_opt, exec_opt, started, was_parked, reexec_on_wake) = {
                         let mut fibers =
                             self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                         let Some(rec) = fibers.get_mut(&ctx) else {
                             return Err(Trap::FiberFault.into());
                         };
-                        let reexec = self
-                            .world
-                            .take_fiber_parked(rec)
-                            .is_some_and(|p| p.reexec_on_wake);
+                        let parked = self.world.take_fiber_parked(rec);
+                        let was_parked = parked.is_some();
+                        let reexec = parked.is_some_and(|p| p.reexec_on_wake);
                         let kf = rec.kfiber.take();
                         let ex = if kf.is_none() { rec.exec.take() } else { None };
                         if kf.is_none() && ex.is_none() {
@@ -1307,7 +1306,7 @@ impl KernelBridge for CraneliftBridge {
                         let was_started = rec.started;
                         rec.started = true;
                         rec.consumed = false;
-                        (kf, ex, was_started, reexec)
+                        (kf, ex, was_started, was_parked, reexec)
                     };
 
                     if let Some(mut fexec) = exec_opt {
@@ -1315,7 +1314,7 @@ impl KernelBridge for CraneliftBridge {
                         // `KernelMemory` (`#3319`).
                         if !started {
                             fexec.set_entry_arg1(val);
-                        } else if let Some(reason) = wake {
+                        } else if let Some(reason) = wake.filter(|_| was_parked) {
                             if !reexec_on_wake {
                                 let status = i64::from(
                                     wake_to_futex_status(reason)
@@ -1461,7 +1460,7 @@ impl KernelBridge for CraneliftBridge {
 
                     let resume_arg = if !started {
                         val
-                    } else if let Some(reason) = wake {
+                    } else if let Some(reason) = wake.filter(|_| was_parked) {
                         if !reexec_on_wake {
                             i64::from(
                                 wake_to_futex_status(reason)
