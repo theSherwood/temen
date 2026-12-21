@@ -3518,25 +3518,19 @@ impl Terminator {
 }
 
 /// A basic block: a typed parameter list, a straight-line body, one terminator.
+///
+/// SSA values are numbered function-flat in block order (`#3496`): block 0's params start at `0`,
+/// followed by block 0's instruction results, then block 1's params, block 1's instruction results,
+/// and so on. An operand may directly reference any earlier value defined in this block or any
+/// proper ancestor in the `parent` dominance certificate.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Block {
     /// This block's parent in the function's dominance certificate (DESIGN.md §3a): an earlier
     /// block that dominates it. The entry block has none and holds `0`.
     pub parent: BlockIdx,
     pub params: Vec<ValType>,
-    /// The values of ancestor blocks this block uses, each as `(block, value)`. They take the
-    /// block-local indices after the params, in order, before the instruction results.
-    pub captures: Vec<(BlockIdx, ValIdx)>,
     pub insts: Vec<Inst>,
     pub term: Terminator,
-}
-
-impl Block {
-    /// How many values the block has before its first instruction result: its params, then its
-    /// captures.
-    pub fn inputs(&self) -> usize {
-        self.params.len() + self.captures.len()
-    }
 }
 
 /// A function: signature plus its blocks (`blocks[0]` is the entry block, whose
@@ -3723,76 +3717,129 @@ impl Func {
 pub struct Forwards {
     /// Each block's first param's place in `src`, then one past the last block's last.
     first: Vec<u32>,
-    /// Per param, the value it forwards (`block << 32 | index`), or [`Forwards::OWN`].
-    src: Vec<u64>,
+    /// Per param, the flat [`ValIdx`] it forwards, or [`Forwards::OWN`].
+    src: Vec<u32>,
 }
 
 impl Forwards {
     /// A param that is its own value.
-    const OWN: u64 = u64::MAX;
+    const OWN: u32 = u32::MAX;
     /// A param no edge has spoken for yet (only while [`Func::forwards`] runs).
-    const UNKNOWN: u64 = u64::MAX - 1;
+    const UNKNOWN: u32 = u32::MAX - 1;
     /// Passes over a function before the analysis gives up and calls every param its own. A pass
     /// costs one look at each edge argument; real code settles in a few.
     const PASSES: usize = 32;
 
-    /// The value block `b`'s param `i` forwards, as its block and its index there (a param of
-    /// that block that is its own, or a result in it), or `None` for a param that is its own or
-    /// that the block does not have (an edge's extra argument stays an argument).
-    pub fn source(&self, b: usize, i: usize) -> Option<(BlockIdx, ValIdx)> {
+    /// The flat [`ValIdx`] block `b`'s param `i` forwards (a param that is its own, or an
+    /// instruction result), or `None` for a param that is its own or that the block does not have
+    /// (an edge's extra argument stays an argument).
+    pub fn source(&self, b: usize, i: usize) -> Option<ValIdx> {
         let (lo, hi) = (
             *self.first.get(b)? as usize,
             *self.first.get(b + 1)? as usize,
         );
         match *self.src[lo..hi].get(i)? {
             Self::OWN => None,
-            v => Some(((v >> 32) as BlockIdx, v as ValIdx)),
+            v => Some(v),
         }
     }
 }
 
 impl Func {
+    /// Starting flat [`ValIdx`] of each block, plus the function's total value count as the final
+    /// sentinel (`starts.len() == self.blocks.len() + 1`).
+    pub fn block_val_starts(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Vec<ValIdx> {
+        let mut starts = Vec::with_capacity(self.blocks.len() + 1);
+        let mut next = 0u32;
+        for b in &self.blocks {
+            starts.push(next);
+            next += b.params.len() as u32;
+            for inst in &b.insts {
+                next += inst.result_count(fn_results, imports, types) as u32;
+            }
+        }
+        starts.push(next);
+        starts
+    }
+
+    /// Defining block of each flat [`ValIdx`] plus `block_val_starts` (`def_blk.len() == total_vals`,
+    /// `starts.len() == self.blocks.len() + 1`).
+    pub fn def_blocks(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> (Vec<BlockIdx>, Vec<ValIdx>) {
+        let mut starts = Vec::with_capacity(self.blocks.len() + 1);
+        let mut def_blk = Vec::new();
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let bi = bi as BlockIdx;
+            starts.push(def_blk.len() as ValIdx);
+            def_blk.resize(def_blk.len() + b.params.len(), bi);
+            for inst in &b.insts {
+                let n = inst.result_count(fn_results, imports, types);
+                def_blk.resize(def_blk.len() + n, bi);
+            }
+        }
+        starts.push(def_blk.len() as ValIdx);
+        (def_blk, starts)
+    }
+
     /// This function's block params that only forward a value ([`Forwards`]).
     ///
-    /// A fixpoint over the edges from reachable blocks, in reverse postorder. A value is
-    /// `block << 32 | index`. An argument that names a param stands for what that param forwards,
-    /// or for the param once it is its own. A param whose arguments, its own aside, all stand for
-    /// one value forwards it; two values make it its own.
-    pub fn forwards(&self) -> Forwards {
+    /// A fixpoint over the edges from reachable blocks, in reverse postorder. Operands are
+    /// function-flat [`ValIdx`]es (`#3496`). An argument that names a block param stands for what
+    /// that param forwards, or for the param once it is its own. A param whose arguments, its own
+    /// aside, all stand for one value forwards it; two values make it its own.
+    pub fn forwards(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Forwards {
+        let starts = self.block_val_starts(fn_results, imports, types);
+        self.forwards_with_starts(&starts)
+    }
+
+    /// Like [`Func::forwards`], reusing a precomputed [`Func::block_val_starts`] slice.
+    pub fn forwards_with_starts(&self, starts: &[ValIdx]) -> Forwards {
         let n = self.blocks.len();
         let mut first = Vec::with_capacity(n + 1);
-        let mut total = 0usize;
+        let mut total_params = 0usize;
         for b in &self.blocks {
-            first.push(total as u32);
-            total += b.params.len();
+            first.push(total_params as u32);
+            total_params += b.params.len();
         }
-        first.push(total as u32);
-        // Only a param past the entry's can forward, so a function with none has nothing to settle.
-        // Nor can a function whose every param meets two distinct arguments (its own aside), as
-        // they stand and unresolved, on the edges into it: the fixpoint needs a param that meets
-        // one to start from. That is a raised function's shape (#2586), so it is the common case,
-        // and `none_forward` finds it in one pass. Every param its own is correct for any
-        // function; it is what the fixpoint itself falls back to.
-        if self.blocks.iter().skip(1).all(|b| b.params.is_empty()) || self.none_forward(&first) {
+        first.push(total_params as u32);
+        let total_vals = starts.last().copied().unwrap_or(0) as usize;
+        if self.blocks.iter().skip(1).all(|b| b.params.is_empty())
+            || self.none_forward(&first, starts)
+        {
             return Forwards {
                 first,
-                src: vec![Forwards::OWN; total],
+                src: vec![Forwards::OWN; total_params],
             };
         }
-        // An edge into a block from a reachable one: its source block (a value's high half), where
-        // that block's params start in `src`, how many it has, and the arguments.
-        #[derive(Clone, Copy)]
-        struct In<'a> {
-            from: u64,
-            at: usize,
-            np: usize,
-            args: &'a [ValIdx],
+        // Map each flat ValIdx to its index in `src` if it is a block param, else `u32::MAX`.
+        let mut param_slot = vec![u32::MAX; total_vals];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let v0 = starts[b] as usize;
+            let p0 = first[b];
+            for i in 0..blk.params.len() {
+                if v0 + i < total_vals {
+                    param_slot[v0 + i] = p0 + i as u32;
+                }
+            }
         }
-        // The blocks reachable from the entry, in reverse postorder. The walk sees each edge of a
-        // reachable block once, and keeps those into a block with params.
+        // The blocks reachable from the entry, in reverse postorder.
         let mut reach = vec![false; n];
         let mut post = Vec::with_capacity(n);
-        let mut into: Vec<(BlockIdx, In)> = Vec::new();
+        let mut into: Vec<(BlockIdx, &[ValIdx])> = Vec::new();
         let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
         reach[0] = true;
         while let Some(top) = stack.last_mut() {
@@ -3802,13 +3849,7 @@ impl Func {
                     top.1 += 1;
                     let t = t as usize;
                     if self.blocks.get(t).is_some_and(|tb| !tb.params.is_empty()) {
-                        let e = In {
-                            from: (b as u64) << 32,
-                            at: first[b] as usize,
-                            np: self.blocks[b].params.len(),
-                            args,
-                        };
-                        into.push((t as BlockIdx, e));
+                        into.push((t as BlockIdx, args));
                     }
                     if t < n && !reach[t] {
                         reach[t] = true;
@@ -3821,22 +3862,20 @@ impl Func {
                 }
             }
         }
-        // The blocks with params to settle: reachable, past the entry, with params.
         let order: Vec<usize> = post
             .into_iter()
             .rev()
             .filter(|&b| b != 0 && !self.blocks[b].params.is_empty())
             .collect();
-        // Each block's edges in, as one run: block `t`'s are `into[starts[t]..starts[t + 1]]`.
         into.sort_unstable_by_key(|&(t, _)| t);
-        let mut starts = vec![0u32; n + 1];
+        let mut edge_starts = vec![0u32; n + 1];
         for &(t, _) in &into {
-            starts[t as usize + 1] += 1;
+            edge_starts[t as usize + 1] += 1;
         }
         for t in 0..n {
-            starts[t + 1] += starts[t];
+            edge_starts[t + 1] += edge_starts[t];
         }
-        let mut src = vec![Forwards::OWN; total];
+        let mut src = vec![Forwards::OWN; total_params];
         for &t in &order {
             let lo = first[t] as usize;
             src[lo..lo + self.blocks[t].params.len()].fill(Forwards::UNKNOWN);
@@ -3845,25 +3884,28 @@ impl Func {
         for _ in 0..Forwards::PASSES {
             let mut changed = false;
             for &t in &order {
+                let tv0 = starts[t];
                 for i in 0..self.blocks[t].params.len() {
                     let at = first[t] as usize + i;
                     if src[at] == Forwards::OWN {
                         continue;
                     }
-                    let me = (t as u64) << 32 | i as u64;
+                    let me = tv0 + i as ValIdx;
                     let mut val = Forwards::UNKNOWN;
-                    for (_, e) in &into[starts[t] as usize..starts[t + 1] as usize] {
-                        let Some(&a) = e.args.get(i) else {
+                    for &(_, args) in &into[edge_starts[t] as usize..edge_starts[t + 1] as usize] {
+                        let Some(&a) = args.get(i) else {
                             val = Forwards::OWN;
                             break;
                         };
-                        let mut v = e.from | a as u64;
-                        if (a as usize) < e.np {
-                            v = match src[e.at + a as usize] {
-                                Forwards::OWN => v,
-                                Forwards::UNKNOWN => continue,
-                                w => w,
-                            };
+                        let mut v = a;
+                        if let Some(&ps) = param_slot.get(a as usize) {
+                            if ps != u32::MAX {
+                                v = match src[ps as usize] {
+                                    Forwards::OWN => v,
+                                    Forwards::UNKNOWN => continue,
+                                    w => w,
+                                };
+                            }
                         }
                         if v == me || v == val {
                             continue;
@@ -3881,8 +3923,6 @@ impl Func {
                 }
             }
             if !changed {
-                // A param no edge spoke for (a cycle of params that never meets a value) is its
-                // own, and whatever counted on it looks again.
                 let mut forced = false;
                 for &t in &order {
                     let at = first[t] as usize;
@@ -3905,17 +3945,11 @@ impl Func {
         Forwards { first, src }
     }
 
-    /// Whether one pass over the blocks in index order shows that no param past the entry meets
-    /// fewer than two distinct arguments ([`Func::forwards`]'s fast path, #2586). The pass walks a
-    /// block's edges only once an edge already walked reaches it, so it sees just edges from
-    /// reachable blocks, as the fixpoint does. A raised function numbers its blocks in reverse
-    /// postorder, so the pass reaches all of them; where it misses one, it cannot tell, and says
-    /// so. Seeing fewer edges only makes a param look more like one that forwards, so a `true`
-    /// here holds for the full analysis too, save for a cycle of params that all forward one value
-    /// while each meets two arguments, which `raise` leaves no function.
-    fn none_forward(&self, first: &[u32]) -> bool {
-        const TWO: u64 = u64::MAX;
-        const NONE: u64 = u64::MAX - 1;
+    /// Fast path for [`Func::forwards`]: checks in one pass whether no param past entry meets
+    /// fewer than two distinct arguments.
+    fn none_forward(&self, first: &[u32], starts: &[ValIdx]) -> bool {
+        const TWO: u32 = u32::MAX;
+        const NONE: u32 = u32::MAX - 1;
         let mut one = vec![NONE; first.last().map_or(0, |&f| f as usize)];
         let mut reached = vec![false; self.blocks.len()];
         reached[0] = true;
@@ -3931,10 +3965,12 @@ impl Func {
                 };
                 reached[t as usize] = true;
                 let at = first[t as usize] as usize;
+                let tv0 = starts[t as usize];
                 for (i, s) in one[at..at + tb.params.len()].iter_mut().enumerate() {
+                    let me = tv0 + i as ValIdx;
                     let v = match args.get(i) {
-                        Some(&a) if b == t as usize && a as usize == i => continue,
-                        Some(&a) => (b as u64) << 32 | a as u64,
+                        Some(&a) if a == me => continue,
+                        Some(&a) => a,
                         None => TWO,
                     };
                     *s = if *s == NONE || *s == v { v } else { TWO };
@@ -5023,7 +5059,6 @@ mod forwards_tests {
     fn blk(params: usize, consts: usize, term: Terminator) -> Block {
         Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32; params],
             insts: (0..consts).map(|_| Inst::ConstI32(0)).collect(),
             term,
@@ -5057,104 +5092,108 @@ mod forwards_tests {
 
     #[test]
     fn a_chain_forwards_to_the_value_and_the_entry_param() {
-        // b0(x): c; br b1(c, x) — b1(p, q): br b2(p, q) — b2(r, s): return
+        // b0(v0): v1=c; br b1(v1, v0)
+        // b1(v2, v3): br b2(v2, v3)
+        // b2(v4, v5): return
         let f = func(vec![
             blk(1, 1, br(1, &[1, 0])),
-            blk(2, 0, br(2, &[0, 1])),
+            blk(2, 0, br(2, &[2, 3])),
             blk(2, 0, Terminator::Return(Vec::new())),
         ]);
-        let w = f.forwards();
+        let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(0, 0), None, "an entry param is its own");
-        assert_eq!(w.source(1, 0), Some((0, 1)));
-        assert_eq!(w.source(1, 1), Some((0, 0)));
-        assert_eq!(w.source(2, 0), Some((0, 1)));
-        assert_eq!(w.source(2, 1), Some((0, 0)));
+        assert_eq!(w.source(1, 0), Some(1));
+        assert_eq!(w.source(1, 1), Some(0));
+        assert_eq!(w.source(2, 0), Some(1));
+        assert_eq!(w.source(2, 1), Some(0));
         assert_eq!(w.source(1, 2), None, "a param the block does not have");
         assert_eq!(w.source(3, 0), None, "a block the function does not have");
     }
 
     #[test]
     fn a_function_of_phis_forwards_nothing() {
-        // A raised function's params are phis (#2586): each meets two values, so the tally alone
-        // settles the function, every param its own.
-        // b0(x): c; br_if x b1(c) b1(x)
-        // b1(p): d; br_if p b1(d) b2()
+        // b0(v0): v1=c; br_if v0 b1(v1) b1(v0)
+        // b1(v2): v3=d; br_if v2 b1(v3) b2()
         // b2(): return
         let f = func(vec![
             blk(1, 1, br_if(0, (1, &[1]), (1, &[0]))),
-            blk(1, 1, br_if(0, (1, &[1]), (2, &[]))),
+            blk(1, 1, br_if(2, (1, &[3]), (2, &[]))),
             blk(0, 0, Terminator::Return(Vec::new())),
         ]);
-        assert_eq!(f.forwards().source(1, 0), None, "a phi of two values");
+        assert_eq!(
+            f.forwards(&[], &[], &[]).source(1, 0),
+            None,
+            "a phi of two values"
+        );
     }
 
     #[test]
     fn a_cycle_whose_params_each_meet_two_arguments_is_its_own() {
-        // The tally's blind spot (#2586): b1 and b2 each enter the other and are each entered
-        // from b0 with the same value, so both always hold `c`, yet each meets two arguments as
-        // they stand. Every param its own is still correct, and `raise` leaves no such cycle.
-        // b0(x): c; br_if x b1(c) b2(c)
-        // b1(p): br b2(p)
-        // b2(q): br_if q b1(q) b3()
+        // b0(v0): v1=c; br_if v0 b1(v1) b2(v1)
+        // b1(v2): br b2(v2)
+        // b2(v3): br_if v3 b1(v3) b3()
         let f = func(vec![
             blk(1, 1, br_if(0, (1, &[1]), (2, &[1]))),
-            blk(1, 0, br(2, &[0])),
-            blk(1, 0, br_if(0, (1, &[0]), (3, &[]))),
+            blk(1, 0, br(2, &[2])),
+            blk(1, 0, br_if(3, (1, &[3]), (3, &[]))),
             blk(0, 0, Terminator::Return(Vec::new())),
         ]);
-        let w = f.forwards();
+        let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(1, 0), None);
         assert_eq!(w.source(2, 0), None);
     }
 
     #[test]
     fn a_loop_forwards_its_invariant_and_keeps_its_counter() {
-        // b0(x): c; br b1(c, x)
-        // b1(inv, n): br_if n b2(inv, n) b3(inv)
-        // b2(inv, n): m; br b1(inv, m)
-        // b3(inv): return inv
+        // b0(v0): v1=c; br b1(v1, v0)
+        // b1(v2=inv, v3=n): br_if v3 b2(v2, v3) b3(v2)
+        // b2(v4=inv, v5=n): v6=m; br b1(v4, v6)
+        // b3(v7=inv): return v7
         let f = func(vec![
             blk(1, 1, br(1, &[1, 0])),
-            blk(2, 0, br_if(1, (2, &[0, 1]), (3, &[0]))),
-            blk(2, 1, br(1, &[0, 2])),
-            blk(1, 0, Terminator::Return(vec![0])),
+            blk(2, 0, br_if(3, (2, &[2, 3]), (3, &[2]))),
+            blk(2, 1, br(1, &[4, 6])),
+            blk(1, 0, Terminator::Return(vec![7])),
         ]);
-        let w = f.forwards();
-        assert_eq!(w.source(1, 0), Some((0, 1)));
+        let w = f.forwards(&[], &[], &[]);
+        assert_eq!(w.source(1, 0), Some(1));
         assert_eq!(w.source(1, 1), None, "the counter is a phi");
-        assert_eq!(w.source(2, 0), Some((0, 1)));
-        assert_eq!(w.source(2, 1), Some((1, 1)), "the counter forwards the phi");
-        assert_eq!(w.source(3, 0), Some((0, 1)));
+        assert_eq!(w.source(2, 0), Some(1));
+        assert_eq!(w.source(2, 1), Some(3), "the counter forwards the phi");
+        assert_eq!(w.source(3, 0), Some(1));
     }
 
     #[test]
     fn a_join_of_two_values_is_its_own_and_is_forwarded_on() {
-        // b0(x): c1 c2; br_if x b1(c1) b2(c2) — b1(a): br b3(a) — b2(b): br b3(b)
-        // b3(m): br b4(m) — b4(k): return k
+        // b0(v0): v1,v2; br_if v0 b1(v1) b2(v2)
+        // b1(v3): br b3(v3)
+        // b2(v4): br b3(v4)
+        // b3(v5): br b4(v5)
+        // b4(v6): return v6
         let f = func(vec![
             blk(1, 2, br_if(0, (1, &[1]), (2, &[2]))),
-            blk(1, 0, br(3, &[0])),
-            blk(1, 0, br(3, &[0])),
-            blk(1, 0, br(4, &[0])),
-            blk(1, 0, Terminator::Return(vec![0])),
+            blk(1, 0, br(3, &[3])),
+            blk(1, 0, br(3, &[4])),
+            blk(1, 0, br(4, &[5])),
+            blk(1, 0, Terminator::Return(vec![6])),
         ]);
-        let w = f.forwards();
-        assert_eq!(w.source(1, 0), Some((0, 1)));
-        assert_eq!(w.source(2, 0), Some((0, 2)));
+        let w = f.forwards(&[], &[], &[]);
+        assert_eq!(w.source(1, 0), Some(1));
+        assert_eq!(w.source(2, 0), Some(2));
         assert_eq!(w.source(3, 0), None);
-        assert_eq!(w.source(4, 0), Some((3, 0)));
+        assert_eq!(w.source(4, 0), Some(5));
     }
 
     #[test]
     fn edges_from_unreachable_blocks_do_not_count() {
-        // b0(x): br b1(x) — b1(y): return y — b2(z) (unreachable): c; br b1(c)
+        // b0(v0): br b1(v0) — b1(v1): return v1 — b2(v2) (unreachable): v3=c; br b1(v3)
         let f = func(vec![
             blk(1, 0, br(1, &[0])),
-            blk(1, 0, Terminator::Return(vec![0])),
-            blk(1, 1, br(1, &[1])),
+            blk(1, 0, Terminator::Return(vec![1])),
+            blk(1, 1, br(1, &[3])),
         ]);
-        let w = f.forwards();
-        assert_eq!(w.source(1, 0), Some((0, 0)));
+        let w = f.forwards(&[], &[], &[]);
+        assert_eq!(w.source(1, 0), Some(0));
         assert_eq!(
             w.source(2, 0),
             None,
@@ -5164,30 +5203,32 @@ mod forwards_tests {
 
     #[test]
     fn self_loops_and_cycles_of_params_forward_what_enters_them() {
-        // b0(x): br b1(x)
-        // b1(p): br_if p b1(p) b2(p) — b2(q): br_if q b1(q) b3(q) — b3(r): return r
+        // b0(v0): br b1(v0)
+        // b1(v1): br_if v1 b1(v1) b2(v1)
+        // b2(v2): br_if v2 b1(v2) b3(v2)
+        // b3(v3): return v3
         let f = func(vec![
             blk(1, 0, br(1, &[0])),
-            blk(1, 0, br_if(0, (1, &[0]), (2, &[0]))),
-            blk(1, 0, br_if(0, (1, &[0]), (3, &[0]))),
-            blk(1, 0, Terminator::Return(vec![0])),
+            blk(1, 0, br_if(1, (1, &[1]), (2, &[1]))),
+            blk(1, 0, br_if(2, (1, &[2]), (3, &[2]))),
+            blk(1, 0, Terminator::Return(vec![3])),
         ]);
-        let w = f.forwards();
+        let w = f.forwards(&[], &[], &[]);
         for b in 1..4 {
-            assert_eq!(w.source(b, 0), Some((0, 0)), "block {b}");
+            assert_eq!(w.source(b, 0), Some(0), "block {b}");
         }
     }
 
     #[test]
     fn a_branch_back_to_the_entry_keeps_its_params() {
-        // b0(x): c; br_if x b0(c) b1(x) — b1(y): return y
+        // b0(v0): v1=c; br_if v0 b0(v1) b1(v0) — b1(v2): return v2
         let f = func(vec![
             blk(1, 1, br_if(0, (0, &[1]), (1, &[0]))),
-            blk(1, 0, Terminator::Return(vec![0])),
+            blk(1, 0, Terminator::Return(vec![2])),
         ]);
-        let w = f.forwards();
+        let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(0, 0), None);
-        assert_eq!(w.source(1, 0), Some((0, 0)));
+        assert_eq!(w.source(1, 0), Some(0));
     }
 
     /// A small deterministic generator (xorshift), so the test needs no crate.
@@ -5202,28 +5243,35 @@ mod forwards_tests {
     }
 
     /// A random function: blocks with random params and constants, each ending in a branch to
-    /// random blocks with random arguments from its own values, or a return.
+    /// random blocks with random arguments from its own flat values, or a return.
     fn random_func(r: &mut Rng) -> Func {
         let n = 2 + r.below(10);
         let params: Vec<usize> = (0..n)
             .map(|b| if b == 0 { 1 } else { r.below(5) })
             .collect();
+        let consts: Vec<usize> = (0..n).map(|_| r.below(3)).collect();
+        let mut starts = Vec::with_capacity(n + 1);
+        let mut next = 0u32;
+        for b in 0..n {
+            starts.push(next);
+            next += (params[b] + consts[b]) as u32;
+        }
+        starts.push(next);
         let blocks = (0..n)
             .map(|b| {
-                let consts = r.below(3);
-                let locals = params[b] + consts;
+                let locals = params[b] + consts[b];
+                let base = starts[b];
                 let args = |r: &mut Rng, t: usize| -> Vec<ValIdx> {
                     (0..params[t])
                         .map(|_| {
                             if locals == 0 {
                                 0
                             } else {
-                                r.below(locals) as ValIdx
+                                base + r.below(locals) as ValIdx
                             }
                         })
                         .collect()
                 };
-                // A block with no values has nothing to pass or test: it returns.
                 let term = match (locals, r.below(4)) {
                     (0, _) | (_, 0) => Terminator::Return(Vec::new()),
                     (_, 1) => {
@@ -5238,7 +5286,7 @@ mod forwards_tests {
                         let (t, e) = (r.below(n), r.below(n));
                         let (ta, ea) = (args(r, t), args(r, e));
                         Terminator::BrIf {
-                            cond: 0,
+                            cond: base,
                             then_blk: t as BlockIdx,
                             then_args: ta,
                             else_blk: e as BlockIdx,
@@ -5246,7 +5294,6 @@ mod forwards_tests {
                         }
                     }
                 };
-                // A target with params needs a block that has values to pass.
                 let term = match &term {
                     Terminator::Br { target, .. }
                         if locals == 0 && params[*target as usize] > 0 =>
@@ -5255,7 +5302,7 @@ mod forwards_tests {
                     }
                     _ => term,
                 };
-                blk(params[b], consts, term)
+                blk(params[b], consts[b], term)
             })
             .collect();
         func(blocks)
@@ -5311,14 +5358,16 @@ mod forwards_tests {
         let (mut forwarded, mut checked) = (0, 0);
         for _ in 0..3000 {
             let f = random_func(&mut r);
-            let w = f.forwards();
+            let (def_blk, starts) = f.def_blocks(&[], &[], &[]);
+            let w = f.forwards_with_starts(&starts);
             let dom = dominators(&f);
             for (b, blk) in f.blocks.iter().enumerate() {
                 for i in 0..blk.params.len() {
-                    let Some((sb, si)) = w.source(b, i) else {
+                    let Some(sv) = w.source(b, i) else {
                         continue;
                     };
-                    let (sb, si) = (sb as usize, si as usize);
+                    let sb = def_blk[sv as usize] as usize;
+                    let si = (sv - starts[sb]) as usize;
                     forwarded += 1;
                     assert!(dom[b].as_ref().is_some_and(|d| d[sb]), "{f:?}: ({b}, {i})");
                     assert!(sb != b, "{f:?}: ({b}, {i}) forwards its own block's value");
@@ -5326,41 +5375,33 @@ mod forwards_tests {
                     assert!(own, "{f:?}: ({b}, {i}) forwards a param that forwards");
                 }
             }
-            // Walk random paths: every value an instruction defines is fresh each time it runs, a
-            // param takes its argument's value, and a forwarded param must hold its value's
-            // latest definition whenever its block is entered.
+            let total = *starts.last().unwrap() as usize;
             let mut next = 0u64;
             for _ in 0..8 {
-                let mut cur: Vec<Vec<Option<u64>>> = f
-                    .blocks
-                    .iter()
-                    .map(|b| vec![None; b.params.len() + b.insts.len()])
-                    .collect();
+                let mut cur: Vec<Option<u64>> = vec![None; total];
                 let (mut b, mut incoming) = (0usize, vec![Some(u64::MAX)]);
                 for _ in 0..64 {
                     let blk = &f.blocks[b];
+                    let base = starts[b] as usize;
                     for (i, v) in incoming.iter().enumerate() {
-                        cur[b][i] = *v;
+                        cur[base + i] = *v;
                     }
                     for i in 0..blk.params.len() {
-                        if let Some((sb, si)) = w.source(b, i) {
+                        if let Some(sv) = w.source(b, i) {
                             checked += 1;
-                            assert_eq!(
-                                cur[b][i], cur[sb as usize][si as usize],
-                                "{f:?}: ({b}, {i})"
-                            );
+                            assert_eq!(cur[base + i], cur[sv as usize], "{f:?}: ({b}, {i})");
                         }
                     }
                     for k in 0..blk.insts.len() {
                         next += 1;
-                        cur[b][blk.params.len() + k] = Some(next);
+                        cur[base + blk.params.len() + k] = Some(next);
                     }
                     let edges = blk.term.edges();
                     if edges.is_empty() {
                         break;
                     }
                     let (t, args) = edges[r.below(edges.len())];
-                    incoming = args.iter().map(|a| cur[b][*a as usize]).collect();
+                    incoming = args.iter().map(|a| cur[*a as usize]).collect();
                     b = t as usize;
                 }
             }

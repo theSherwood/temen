@@ -5083,33 +5083,41 @@ fn build_and_compile_osr_entry(
 
     let orig_layout = temen_ir::frame_layout::compute_func_regs(orig_mod, f)?;
 
-    // Collect deduplicated outer captures `(anc_blk, anc_val)` referenced by any reachable block.
-    let mut outer_map: std::collections::HashMap<(u32, u32), u32> =
-        std::collections::HashMap::new();
-    let mut outer_captures: Vec<(u32, u32, temen_ir::ValType)> = Vec::new();
+    // Collect deduplicated outer flat SSA values referenced by any reachable block.
+    let mut outer_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut outer_vals: Vec<(u32, temen_ir::ValType)> = Vec::new();
     for &bi in &reachable {
-        for &(cap_b, cap_v) in &f.blocks[bi as usize].captures {
-            if !orig_to_osr.contains_key(&cap_b) && !outer_map.contains_key(&(cap_b, cap_v)) {
-                let orig_r = orig_layout.val_reg(cap_b as usize, cap_v as usize)?;
-                let ty = *orig_layout.reg_types.get(orig_r as usize)?;
-                let idx = outer_captures.len() as u32;
-                outer_map.insert((cap_b, cap_v), idx);
-                outer_captures.push((cap_b, cap_v, ty));
+        let blk = &f.blocks[bi as usize];
+        let mut record_outer = |&v: &u32| {
+            let Some(&def_b) = orig_layout.val_def_blk.get(v as usize) else {
+                return;
+            };
+            if !orig_to_osr.contains_key(&def_b) && !outer_map.contains_key(&v) {
+                if let Some(&ty) = orig_layout.reg_types.get(v as usize) {
+                    let idx = outer_vals.len() as u32;
+                    outer_map.insert(v, idx);
+                    outer_vals.push((v, ty));
+                }
             }
+        };
+        for inst in &blk.insts {
+            inst.for_each_operand(&mut record_outer);
         }
+        blk.term.for_each_operand(&mut record_outer);
     }
 
     let header = &f.blocks[header_block as usize];
+    let header_lo = orig_layout.param_base(header_block as usize)?;
     let n_header_params = header.params.len();
-    let mut osr_params = Vec::with_capacity(n_header_params + outer_captures.len());
-    let mut entry_regs = Vec::with_capacity(n_header_params + outer_captures.len());
+    let mut osr_params = Vec::with_capacity(n_header_params + outer_vals.len());
+    let mut entry_regs = Vec::with_capacity(n_header_params + outer_vals.len());
     for (i, &ty) in header.params.iter().enumerate() {
-        let orig_r = orig_layout.val_reg(header_block as usize, i)?;
+        let orig_r = orig_layout.val_reg(header_lo as usize + i)?;
         osr_params.push(ty);
         entry_regs.push((orig_r, ty));
     }
-    for &(cap_b, cap_v, ty) in &outer_captures {
-        let orig_r = orig_layout.val_reg(cap_b as usize, cap_v as usize)?;
+    for &(orig_v, ty) in &outer_vals {
+        let orig_r = orig_layout.val_reg(orig_v as usize)?;
         osr_params.push(ty);
         entry_regs.push((orig_r, ty));
     }
@@ -5121,11 +5129,27 @@ fn build_and_compile_osr_entry(
         return None;
     }
 
+    // Build `orig_val -> osr_val` mapping across outer values (entry trampoline params) and
+    // reachable block definitions (flat SSA).
+    let mut orig_to_osr_val: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::with_capacity(outer_vals.len() + reachable.len() * 4);
+    for &(orig_v, _) in &outer_vals {
+        let outer_idx = outer_map[&orig_v];
+        orig_to_osr_val.insert(orig_v, (n_header_params as u32) + outer_idx);
+    }
+    let mut next_osr_val = osr_params.len() as u32;
+    for &bi in &reachable {
+        let &(lo, hi) = orig_layout.block_val_spans.get(bi as usize)?;
+        for orig_v in lo..hi {
+            orig_to_osr_val.insert(orig_v, next_osr_val);
+            next_osr_val = next_osr_val.checked_add(1)?;
+        }
+    }
+
     let mut osr_blocks = Vec::with_capacity(reachable.len() + 1);
     osr_blocks.push(temen_ir::Block {
         parent: 0,
         params: osr_params.clone(),
-        captures: Vec::new(),
         insts: Vec::new(),
         term: temen_ir::Terminator::Br {
             target: 1,
@@ -5139,45 +5163,35 @@ fn build_and_compile_osr_entry(
         } else {
             *orig_to_osr.get(&orig_blk.parent)?
         };
-        let mut captures = Vec::with_capacity(orig_blk.captures.len());
-        for &(cap_b, cap_v) in &orig_blk.captures {
-            if let Some(&osr_cap_b) = orig_to_osr.get(&cap_b) {
-                captures.push((osr_cap_b, cap_v));
-            } else {
-                let outer_idx = *outer_map.get(&(cap_b, cap_v))?;
-                captures.push((0, (n_header_params as u32) + outer_idx));
-            }
+        let mut insts = orig_blk.insts.clone();
+        let mut remap_ok = true;
+        for inst in &mut insts {
+            inst.for_each_operand_mut(&mut |v| {
+                if let Some(&mapped) = orig_to_osr_val.get(v) {
+                    *v = mapped;
+                } else {
+                    remap_ok = false;
+                }
+            });
         }
         let mut term = orig_blk.term.clone();
-        match &mut term {
-            temen_ir::Terminator::Br { target, .. } => {
-                *target = orig_to_osr[target];
+        term.for_each_operand_mut(&mut |v| {
+            if let Some(&mapped) = orig_to_osr_val.get(v) {
+                *v = mapped;
+            } else {
+                remap_ok = false;
             }
-            temen_ir::Terminator::BrIf {
-                then_blk, else_blk, ..
-            } => {
-                *then_blk = orig_to_osr[then_blk];
-                *else_blk = orig_to_osr[else_blk];
-            }
-            temen_ir::Terminator::BrTable {
-                targets, default, ..
-            } => {
-                for (t, _) in targets.iter_mut() {
-                    *t = orig_to_osr[t];
-                }
-                default.0 = orig_to_osr[&default.0];
-            }
-            temen_ir::Terminator::Return(_)
-            | temen_ir::Terminator::Unreachable
-            | temen_ir::Terminator::ReturnCall { .. }
-            | temen_ir::Terminator::ReturnCallIndirect { .. }
-            | temen_ir::Terminator::LongJmp { .. } => {}
+        });
+        if !remap_ok {
+            return None;
         }
+        term.for_each_target_mut(&mut |t| {
+            *t = orig_to_osr[t];
+        });
         osr_blocks.push(temen_ir::Block {
             parent,
             params: orig_blk.params.clone(),
-            captures,
-            insts: orig_blk.insts.clone(),
+            insts,
             term,
         });
     }
@@ -5197,16 +5211,10 @@ fn build_and_compile_osr_entry(
     let mut osr_to_orig_reg: Vec<Option<u32>> = vec![None; osr_layout.num_regs as usize];
     let mut reachable_orig_regs = Vec::new();
     for (osr_bi, &orig_bi) in osr_to_orig_block.iter().enumerate().skip(1) {
-        let osr_vregs = osr_layout.block_regs(osr_bi)?;
-        let orig_vregs = orig_layout.block_regs(orig_bi as usize)?;
-        let orig_blk = &f.blocks[orig_bi as usize];
-        let cap_start = orig_blk.params.len();
-        let cap_end = cap_start + orig_blk.captures.len();
-        for (vi, (&osr_r, &orig_r)) in osr_vregs.iter().zip(orig_vregs.iter()).enumerate() {
-            if vi >= cap_start && vi < cap_end {
-                // Capture alias: belongs to an ancestor block, not newly defined here.
-                continue;
-            }
+        let &(osr_lo, osr_hi) = osr_layout.block_val_spans.get(osr_bi)?;
+        let &(orig_lo, orig_hi) = orig_layout.block_val_spans.get(orig_bi as usize)?;
+        debug_assert_eq!(osr_hi - osr_lo, orig_hi - orig_lo);
+        for (osr_r, orig_r) in (osr_lo..osr_hi).zip(orig_lo..orig_hi) {
             osr_to_orig_reg[osr_r as usize] = Some(orig_r);
             reachable_orig_regs.push(orig_r);
         }

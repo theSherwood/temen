@@ -183,6 +183,9 @@ use temen_ir::{
     Ordering, SsaLoc, StoreOp, Terminator, TypeDef, ValIdx, ValType, VarInfo, VarLoc,
 };
 
+type BlockCaptures = Vec<(BlockIdx, ValIdx)>;
+type FuncCaptures = Vec<BlockCaptures>;
+
 /// The §6 debug-info + computed-`goto` data models (built by the [`ll`] reader, consumed by the
 /// translator). The `llvm-sys` readers they once held are gone — [`ll`] recovers the structure from
 /// textual `.ll`, so no libLLVM is linked.
@@ -1047,8 +1050,9 @@ fn translate_impl(
     if let Some(di) = di {
         dbg.types = di.types.clone();
     }
+    let mut func_captures: HashMap<usize, FuncCaptures> = HashMap::new();
     for (i, f) in defined.iter().enumerate() {
-        let (func, frame_size) = translate_func(
+        let (func, frame_size, fc) = translate_func(
             f,
             base + i as u32,
             i as u32,
@@ -1080,6 +1084,7 @@ fn translate_impl(
             other => other,
         })?;
         any_frame |= frame_size > 0;
+        func_captures.insert(base as usize + i, fc);
         funcs.push(func);
     }
 
@@ -1512,8 +1517,45 @@ fn translate_impl(
         exports: exported,
         data_symbols,
     };
-    // Dominance form (#2454): a value reaches the blocks it dominates as a capture, not as a param of
-    // every block between. The data-SP is the function's first param, which a block captures.
+    // Resolve temporary per-block captures and shift every block from 0-based local indices into
+    // canonical function-flat SSA (#3496), then raise into dominance form (#2454) and fold
+    // integer immediates (#2585).
+    {
+        let fn_results: Vec<usize> = t.module.funcs.iter().map(|f| f.results.len()).collect();
+        let imports = &t.module.imports;
+        let types = &t.module.types;
+        for (fi, f) in t.module.funcs.iter_mut().enumerate() {
+            let starts = f.block_val_starts(&fn_results, imports, types);
+            let fc = func_captures.get(&fi);
+            for (bi, b) in f.blocks.iter_mut().enumerate() {
+                let np = b.params.len() as ValIdx;
+                let caps = fc
+                    .and_then(|v| v.get(bi))
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                let nc = caps.len() as ValIdx;
+                let base_v = starts[bi];
+                if base_v == 0 && nc == 0 {
+                    continue;
+                }
+                let mut remap = |v: &mut ValIdx| {
+                    let old = *v;
+                    *v = if old < np {
+                        base_v + old
+                    } else if old < np + nc {
+                        let (sb, sv) = caps[(old - np) as usize];
+                        starts[sb as usize] + sv
+                    } else {
+                        base_v + (old - nc)
+                    };
+                };
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut remap);
+                }
+                b.term.for_each_operand_mut(&mut remap);
+            }
+        }
+    }
     t.module.raise();
     // A constant an integer op reads is the op's immediate (#2585).
     t.module.fold_immediates();
@@ -3231,7 +3273,7 @@ fn translate_func(
     taken: &RefCell<HashSet<u32>>,
     sig_types: &RefCell<Vec<temen_ir::TypeEntry>>,
     link: Option<&LinkCtx>,
-) -> Result<(Func, u64), Error> {
+) -> Result<(Func, u64, FuncCaptures), Error> {
     // A `(...)`-defined function (`f.is_var_arg`) lowers like any other: its IR signature is
     // `(sp, fixed-params…)` — the variadic arguments are not IR parameters but are read by `va_start`
     // from the caller-deposited overflow area (§varargs). `frame_layout` reserves the incoming-pointer
@@ -3240,8 +3282,8 @@ fn translate_func(
         return unsup(format!("declaration-only function `{}`", f.name));
     }
     // The IR signature prepends the data-SP (§3d): `(sp:i64, c-params…) -> results`. The data-SP
-    // is the entry block's value 0, which every other block captures; a call passes
-    // `sp + frame_size`.
+    // is the entry block's value 0, which every other block reads directly under flat SSA; a call
+    // passes `sp + frame_size`.
     let mut params: Vec<ValType> = vec![ValType::I64];
     for p in &f.parameters {
         params.extend(param_vtypes(&p.ty)?);
@@ -3259,6 +3301,8 @@ fn translate_func(
 
     let n = f.basic_blocks.len();
     let mut blocks: Vec<Option<Block>> = (0..n).map(|_| None).collect();
+    // Temporary per-block capture source tables resolved when flattening to function-flat SSA.
+    let mut block_captures: Vec<Vec<(BlockIdx, ValIdx)>> = vec![Vec::new(); n];
     // What each block captures once it is translated: the value each capture slot holds.
     let mut capture_ids: Vec<Vec<ValueId>> = vec![Vec::new(); n];
     // Synthetic blocks appended *after* all real blocks (so real block indices are unchanged): a
@@ -3267,9 +3311,9 @@ fn translate_func(
     let mut aux_blocks: Vec<Block> = Vec::new();
     let mut defs = Defs::new();
     // In reverse postorder: a value's defining block dominates every block that uses it, so it is
-    // translated first, and a block captures what it reads from elsewhere from there (#2454).
+    // translated first, and a block records its ancestor reads for flat-SSA resolution (#3496).
     for bi in order.iter().map(|&b| b as usize) {
-        let (block, ids) = translate_block(
+        let (block, caps, ids) = translate_block(
             &f.basic_blocks[bi],
             bi,
             func_idx,
@@ -3303,6 +3347,7 @@ fn translate_func(
             link,
         )?;
         blocks[bi] = Some(block);
+        block_captures[bi] = caps;
         capture_ids[bi] = ids;
     }
     // A block the entry can't reach runs never; it keeps its params, so the module stays well
@@ -3313,7 +3358,6 @@ fn translate_func(
         .map(|(bi, b)| {
             b.unwrap_or_else(|| Block {
                 parent: 0,
-                captures: vec![],
                 params: block_param_types(&block_params[bi], &scan),
                 insts: vec![],
                 term: Terminator::Unreachable,
@@ -3322,19 +3366,6 @@ fn translate_func(
         .chain(aux_blocks)
         .collect();
 
-    // §6 debug-info variables. The `di` reader gives this function's source locals; resolve each to
-    // an IR location:
-    //   - `dbg.declare` (`-O0`): an alloca *ordinal* → the alloca's data-stack offset (same textual
-    //     order `frame_layout` lays out) → `VarLoc::Window`.
-    //   - `dbg.value` bound to argument `k` (`-O2`/`-Og`): the argument is ValueId `k`, an entry
-    //     param, which a block that reads it captures; its block-local value index is its slot in
-    //     the entry's params or that block's captures, so one `SsaLoc` per such block (effective from
-    //     block entry) gives an `SsaList` covering where the argument is read.
-    // §6 function name: the `DISubprogram` source name → this IR function index. (Only under `-g`: a
-    // stripped build deliberately carries no debug info to keep `.temen` lean — `translate.rs`'s
-    // `llvm_without_g_has_no_debug_info` guards that. The emitted wasm name section (#865) therefore
-    // falls back to `gfN` guest indices for a stripped guest; real symbol names need a `-g` build or a
-    // future opt-in symbol-recording flag.)
     if let Some(src) = di.and_then(|d| d.func_names.get(&f.name)) {
         dbg.func_names.push(FuncName {
             func: func_idx,
@@ -3353,19 +3384,20 @@ fn translate_func(
                     let arg = index as ValueId;
                     let mut locs = Vec::new();
                     if let Some(pos) = block_params[0].iter().position(|&p| p == arg) {
+                        let arg_val = pos as u32;
                         locs.push(SsaLoc {
                             block: 0,
                             inst: 0,
-                            value: pos as u32,
+                            value: arg_val,
                         });
-                    }
-                    for (bi, ids) in capture_ids.iter().enumerate() {
-                        if let Some(pos) = ids.iter().position(|&c| c == arg) {
-                            locs.push(SsaLoc {
-                                block: bi as u32,
-                                inst: 0,
-                                value: (blocks[bi].params.len() + pos) as u32,
-                            });
+                        for (bi, ids) in capture_ids.iter().enumerate() {
+                            if ids.contains(&arg) {
+                                locs.push(SsaLoc {
+                                    block: bi as u32,
+                                    inst: 0,
+                                    value: arg_val,
+                                });
+                            }
                         }
                     }
                     if locs.is_empty() {
@@ -3391,6 +3423,7 @@ fn translate_func(
             blocks,
         },
         frame_size,
+        block_captures,
     ))
 }
 
@@ -4154,7 +4187,6 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
     for (k, arm) in arms.iter().enumerate() {
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: params.clone(),
             insts: vec![
                 Inst::RefFunc { func: arm.func },
@@ -4254,7 +4286,6 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
         };
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: params.clone(),
             insts,
             term: Terminator::Return(ret),
@@ -4335,7 +4366,6 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
         };
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: params.clone(),
             insts,
             term: Terminator::Return(ret),
@@ -5027,7 +5057,6 @@ fn synth_start(
         results,
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: params.clone(),
             insts,
             term,
@@ -5151,7 +5180,6 @@ fn synth_start_argv(
     let v_i0 = next;
     let b0 = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts,
         term: Terminator::Br {
@@ -5163,7 +5191,6 @@ fn synth_start_argv(
     // ---- block 1: loop_head(argc=0, i=1, p=2) — continue while i <u argc, else finish. ----
     let b1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -5185,7 +5212,6 @@ fn synth_start_argv(
     // ---- block 2: body(argc=0, i=1, p=2) — argv[i] = p, then scan p to its NUL. ----
     let b2 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(entry_sp as i64), // v3 = argv base
@@ -5203,7 +5229,6 @@ fn synth_start_argv(
     // ---- block 3: scan(argc=0, i=1, p=2, q=3) — advance q to the byte past the NUL. ----
     let b3 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::Load {
@@ -5233,7 +5258,6 @@ fn synth_start_argv(
     // ---- block 4: next(argc=0, i=1, p_next=2) — i++ and loop. ----
     let b4 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(1), // v3
@@ -5305,7 +5329,6 @@ fn synth_start_argv(
         };
         let b5 = Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64],
             insts: d,
             term,
@@ -5336,7 +5359,6 @@ fn synth_start_argv(
     // ---- block 5: argv_done(argc=0, p=1) — terminate argv[], compute envp_base, load envc, loop. ----
     let b5 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64], // argc, p (= &first env string)
         insts: vec![
             Inst::ConstI64(entry_sp as i64), // v2 = argv base
@@ -5366,7 +5388,6 @@ fn synth_start_argv(
     // ---- block 6: env_head(envc=0, j=1, q=2, envp_base=3) — continue while j <u envc, else done. ----
     let b6 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -5386,7 +5407,6 @@ fn synth_start_argv(
     // ---- block 7: env_body(envc=0, j=1, q=2, envp_base=3) — envp[j] = q, then scan q. ----
     let b7 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(8), // v4
@@ -5403,7 +5423,6 @@ fn synth_start_argv(
     // ---- block 8: env_scan(envc=0, j=1, q=2, envp_base=3, r=4) — advance r to the byte past NUL. ----
     let b8 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I64,
             ValType::I64,
@@ -5439,7 +5458,6 @@ fn synth_start_argv(
     // ---- block 9: env_next(envc=0, j=1, q_next=2, envp_base=3) — j++ and loop. ----
     let b9 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(1), // v4
@@ -5506,7 +5524,6 @@ fn synth_start_argv(
     };
     let b10 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: e,
         term,
@@ -5974,7 +5991,6 @@ fn synth_eh_destroy(dtor_sig: u32) -> Func {
     // block0(sp=0, exn=1, dtor=2): have = dtor != 0; br_if have call(sp,exn,dtor) done()
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![
             Inst::ConstI64(0), // v3
@@ -5997,7 +6013,6 @@ fn synth_eh_destroy(dtor_sig: u32) -> Func {
     // `dtor(sp, exn)` (void — the `(data-SP, this)` calling convention), then return.
     let call = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![
             Inst::Convert {
@@ -6014,7 +6029,6 @@ fn synth_eh_destroy(dtor_sig: u32) -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![],
         term: Terminator::Return(vec![]),
@@ -6036,7 +6050,6 @@ fn synth_eh_unwind() -> Func {
     // block0(base=0): k = *(base+EH_HSP_O); if k == 0 -> terminate() else unwind(hsp_addr, k, base)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![
             Inst::ConstI64(EH_HSP_O as i64), // v1
@@ -6070,7 +6083,6 @@ fn synth_eh_unwind() -> Func {
     // terminate(): an uncaught exception — trap (the on-ramp's `unreachable` is the clean fault).
     let terminate = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![],
         term: Terminator::Unreachable,
@@ -6078,7 +6090,6 @@ fn synth_eh_unwind() -> Func {
     // unwind(hsp_addr=0, k=1, base=2): *(hsp_addr) = k-1; longjmp(base+EH_BUFS_O + (k-1)*EH_SLOT, 1).
     let unwind = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(1), // v3
@@ -6133,7 +6144,6 @@ fn synth_memcpy() -> Func {
     // block0(dst=0, src=1, len=2): i = 0; br loop(dst, src, len, i)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![Inst::ConstI64(0)],
         term: Terminator::Br {
@@ -6145,7 +6155,6 @@ fn synth_memcpy() -> Func {
     // loop(dst=0, src=1, len=2, i=3): cond = i <u len; br_if cond body done
     let test = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params.clone(),
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -6164,7 +6173,6 @@ fn synth_memcpy() -> Func {
     // body(dst=0, src=1, len=2, i=3): dst[i] = src[i]; br loop(dst, src, len, i+1)
     let body = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params,
         insts: vec![
             Inst::IntBin {
@@ -6205,7 +6213,6 @@ fn synth_memcpy() -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![],
         term: Terminator::Return(vec![]),
@@ -6229,7 +6236,6 @@ fn synth_memcmp() -> Func {
                                                                  // block0(a=0, b=1, len=2): i = 0; br loop(a, b, len, i)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![Inst::ConstI64(0)], // v3 = i
         term: Terminator::Br {
@@ -6241,7 +6247,6 @@ fn synth_memcmp() -> Func {
                                                                                     // loop(a=0, b=1, len=2, i=3): cond = i <u len; br_if cond → body, else → equal
     let test = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params.clone(),
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -6260,7 +6265,6 @@ fn synth_memcmp() -> Func {
     // body(a=0, b=1, len=2, i=3): av = a[i]; bv = b[i]; if av != bv → diff(av,bv) else loop(.., i+1)
     let body = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params,
         insts: vec![
             Inst::IntBin {
@@ -6310,7 +6314,6 @@ fn synth_memcmp() -> Func {
     // diff(av=0, bv=1): return av - bv (signed i32 difference of two unsigned bytes).
     let diff = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32, ValType::I32],
         insts: vec![Inst::IntBin {
             ty: IntTy::I32,
@@ -6323,7 +6326,6 @@ fn synth_memcmp() -> Func {
     // equal(): all bytes matched → 0.
     let equal = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI32(0)], // v0
         term: Terminator::Return(vec![0]),
@@ -6350,7 +6352,6 @@ fn synth_memchr() -> Func {
     let params = vec![ValType::I64, ValType::I32, ValType::I64]; // s, c, n (matches the call ABI)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![Inst::IntBin {
             ty: IntTy::I64,
@@ -6366,7 +6367,6 @@ fn synth_memchr() -> Func {
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I32]; // cur, end, c
     let test = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params.clone(),
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -6384,7 +6384,6 @@ fn synth_memchr() -> Func {
     };
     let body = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params,
         insts: vec![
             Inst::Load {
@@ -6423,14 +6422,12 @@ fn synth_memchr() -> Func {
     };
     let found = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64], // p
         insts: vec![],
         term: Terminator::Return(vec![0]),
     };
     let notfound = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI64(0)], // v0
         term: Terminator::Return(vec![0]),
@@ -6459,7 +6456,6 @@ fn synth_utoa() -> Func {
     let params = vec![ValType::I64, ValType::I64, ValType::I64]; // value, base, bufend
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -6476,7 +6472,6 @@ fn synth_utoa() -> Func {
     };
     let lp = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             i64bin(BinOp::RemU, 0, 1), // v3 = value % base
@@ -6538,7 +6533,6 @@ fn synth_utoa() -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64], // start
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -6662,7 +6656,6 @@ fn synth_udivmod128() -> Func {
     // done(qlo, qhi, rlo, rhi): return the pair-of-pairs.
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t; 4],
         insts: vec![],
         term: Terminator::Return(vec![0, 1, 2, 3]),
@@ -6688,7 +6681,6 @@ fn synth_strlen() -> Func {
     let params = vec![ValType::I64]; // p
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -6698,7 +6690,6 @@ fn synth_strlen() -> Func {
     };
     let lp = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64], // cur, start
         insts: vec![
             Inst::Load {
@@ -6737,7 +6728,6 @@ fn synth_strlen() -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64], // len
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -6758,7 +6748,6 @@ fn synth_strcmp() -> Func {
     let params = vec![ValType::I64, ValType::I64]; // a, b
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -6768,7 +6757,6 @@ fn synth_strcmp() -> Func {
     };
     let lp = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64], // pa, pb
         insts: vec![
             Inst::Load {
@@ -6830,7 +6818,6 @@ fn synth_strcmp() -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32], // diff
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -6851,7 +6838,6 @@ fn synth_strncmp() -> Func {
     let params = vec![ValType::I64, ValType::I64, ValType::I64]; // a, b, n
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![Inst::ConstI64(0)], // v3 = i = 0
         term: Terminator::Br {
@@ -6863,7 +6849,6 @@ fn synth_strncmp() -> Func {
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64];
     let test = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params.clone(),
         insts: vec![Inst::IntCmp {
             ty: IntTy::I64,
@@ -6881,7 +6866,6 @@ fn synth_strncmp() -> Func {
     };
     let body = Block {
         parent: 0,
-        captures: vec![],
         params: loop_params,
         insts: vec![
             Inst::IntBin {
@@ -6949,14 +6933,12 @@ fn synth_strncmp() -> Func {
     };
     let retz = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI32(0)],
         term: Terminator::Return(vec![0]),
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -6976,7 +6958,6 @@ fn synth_strchr() -> Func {
     let params = vec![ValType::I64, ValType::I32]; // s, c
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![
             Inst::ConstI32(255), // v2
@@ -6994,7 +6975,6 @@ fn synth_strchr() -> Func {
     };
     let lp = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I32], // p, cc
         insts: vec![
             Inst::Load {
@@ -7039,7 +7019,6 @@ fn synth_strchr() -> Func {
     };
     let finish = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I32, ValType::I32], // p, cc, ch
         insts: vec![
             Inst::IntCmp {
@@ -7071,7 +7050,6 @@ fn synth_strcpy() -> Func {
     let params = vec![ValType::I64, ValType::I64]; // dst, src
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -7081,7 +7059,6 @@ fn synth_strcpy() -> Func {
     };
     let lp = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64], // d, s, orig
         insts: vec![
             Inst::Load {
@@ -7126,7 +7103,6 @@ fn synth_strcpy() -> Func {
     };
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64], // orig
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -7152,7 +7128,6 @@ fn synth_strspn() -> Func {
                                                    // block0 entry(s=0, set=1): outer(p=s, set, s0=s)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -7163,7 +7138,6 @@ fn synth_strspn() -> Func {
     // block1 outer(p=0, set=1, s0=2)
     let outer = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             l8(0),             // v3 = cp = *p
@@ -7186,7 +7160,6 @@ fn synth_strspn() -> Func {
     // block2 inner(q=0, cp=1, p=2, set=3, s0=4)
     let inner = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I64,
             ValType::I32,
@@ -7234,7 +7207,6 @@ fn synth_strspn() -> Func {
     // block3 inner_done(cq=0, cp=1, p=2, set=3, s0=4)
     let inner_done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I32,
             ValType::I32,
@@ -7268,7 +7240,6 @@ fn synth_strspn() -> Func {
     // block4 done(p=0, s0=1)
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![Inst::IntBin {
             ty: IntTy::I64,
@@ -7299,7 +7270,6 @@ fn synth_strcspn() -> Func {
                                                    // block0 entry(s=0, set=1): outer(p=s, set, s0=s)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -7310,7 +7280,6 @@ fn synth_strcspn() -> Func {
     // block1 outer(p=0, set=1, s0=2)
     let outer = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             l8(0),             // v3 = cp = *p
@@ -7333,7 +7302,6 @@ fn synth_strcspn() -> Func {
     // block2 inner(q=0, cp=1, p=2, set=3, s0=4)
     let inner = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I64,
             ValType::I32,
@@ -7382,7 +7350,6 @@ fn synth_strcspn() -> Func {
     // `cp` IS in `set`, which for strCspn ENDS the run; no match continues the outer scan.
     let inner_done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I32,
             ValType::I32,
@@ -7416,7 +7383,6 @@ fn synth_strcspn() -> Func {
     // block4 done(p=0, s0=1)
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![Inst::IntBin {
             ty: IntTy::I64,
@@ -7447,7 +7413,6 @@ fn synth_strrchr() -> Func {
                                                    // block0 entry(s=0, c=1): loop(p=s, c8=c&255, best=NULL)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![
             Inst::ConstI32(255), // v2
@@ -7467,7 +7432,6 @@ fn synth_strrchr() -> Func {
     // block1 loop(p=0, c8=1, best=2)
     let scan = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I32, ValType::I64],
         insts: vec![
             l8(0), // v3 = cp = *p
@@ -7508,7 +7472,6 @@ fn synth_strrchr() -> Func {
     // block2 done(best=0)
     let done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -7533,7 +7496,6 @@ fn synth_strpbrk() -> Func {
                                                    // block0 entry(s=0, set=1): outer(p=s, set)
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term: Terminator::Br {
@@ -7544,7 +7506,6 @@ fn synth_strpbrk() -> Func {
     // block1 outer(p=0, set=1)
     let outer = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![
             l8(0),             // v2 = cp = *p
@@ -7567,7 +7528,6 @@ fn synth_strpbrk() -> Func {
     // block2 inner(q=0, cp=1, p=2, set=3)
     let inner = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I32, ValType::I64, ValType::I64],
         insts: vec![
             l8(0),             // v4 = cq = *q
@@ -7609,7 +7569,6 @@ fn synth_strpbrk() -> Func {
     // block3 inner_done(match=0, p=1, set=2)
     let inner_done = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(1), // v3
@@ -7631,7 +7590,6 @@ fn synth_strpbrk() -> Func {
     // block4 found(p=0)
     let found = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -7639,7 +7597,6 @@ fn synth_strpbrk() -> Func {
     // block5 retnull()
     let retnull = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI64(0)], // v0
         term: Terminator::Return(vec![0]),
@@ -7663,7 +7620,6 @@ fn synth_trap_stub(params: Vec<ValType>, results: Vec<ValType>) -> Func {
         results,
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: vec![],
             term: Terminator::Unreachable,
@@ -7681,7 +7637,6 @@ fn synth_const_i64(params: Vec<ValType>, val: i64) -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: vec![Inst::ConstI64(val)], // value index `nparams`
             term: Terminator::Return(vec![nparams]),
@@ -7711,7 +7666,6 @@ fn synth_ldexp() -> Func {
                                                    // block0 entry(x=0, n=1): n>1023 → hi1; else chk_lo
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![
             Inst::ConstI32(1023), // v2
@@ -7733,7 +7687,6 @@ fn synth_ldexp() -> Func {
     // block1 chk_lo(x=0, n=1): n < -1022 → lo1; else finish
     let chk_lo = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI32(-1022), // v2
@@ -7755,7 +7708,6 @@ fn synth_ldexp() -> Func {
     // block2 hi1(x=0, n=1): y = x·2^1023; m = n-1023; m>1023 → hi2 else finish
     let hi1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI64(TWO_P1023), // v2
@@ -7787,7 +7739,6 @@ fn synth_ldexp() -> Func {
     // block3 hi2(y=0, m=1): y·2^1023; clamp m-1023 to 1023; → finish
     let hi2 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI64(TWO_P1023), // v2
@@ -7821,7 +7772,6 @@ fn synth_ldexp() -> Func {
     // block4 lo1(x=0, n=1): y = x·2^-969; m = n+969; m<-1022 → lo2 else finish
     let lo1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI64(TWO_M969), // v2
@@ -7853,7 +7803,6 @@ fn synth_ldexp() -> Func {
     // block5 lo2(y=0, m=1): y·2^-969; clamp m+969 to -1022; → finish
     let lo2 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI64(TWO_M969), // v2
@@ -7887,7 +7836,6 @@ fn synth_ldexp() -> Func {
     // block6 finish(y=0, m=1): return y · 2^m, 2^m built from the (0x3ff+m) exponent field
     let finish = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I32],
         insts: vec![
             Inst::ConstI32(1023), // v2
@@ -7964,7 +7912,6 @@ fn synth_frexp() -> Func {
     // block0 entry(x=v0:f64, eptr=v1:i64): classify finite-and-nonzero vs special (zero/inf/nan).
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I64],
         insts: vec![
             reinterp_to_i(0),      // v2 = ix (raw bits of x)
@@ -8007,7 +7954,6 @@ fn synth_frexp() -> Func {
     // block1 finite(x=v0:f64, ix=v1:i64, ex=v2:i64, eptr=v3:i64): subnormal → normalize; else pack.
     let finite = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(0), // v4
@@ -8032,7 +7978,6 @@ fn synth_frexp() -> Func {
     // block2 special(x=v0:f64, eptr=v1:i64): *eptr = 0; return x + x (quiets/signals NaN, ±0/±inf pass).
     let special = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I64],
         insts: vec![
             Inst::ConstI32(0), // v2
@@ -8055,7 +8000,6 @@ fn synth_frexp() -> Func {
     // block3 sub(x=v0:f64, eptr=v1:i64): scale by 2^54 into the normal range, recompute ex and e.
     let sub_blk = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::I64],
         insts: vec![
             Inst::ConstI64(0x4350_0000_0000_0000), // v2 = bits(2^54)
@@ -8084,7 +8028,6 @@ fn synth_frexp() -> Func {
     // store e (as int), return the reconstructed mantissa.
     let pack = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(0x800f_ffff_ffff_ffffu64 as i64), // v3 = sign|mantissa mask
@@ -8201,7 +8144,6 @@ fn synth_fmod() -> Func {
     // 0 entry(x=v0:f64, y=v1:f64)
     let b0 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::F64],
         insts: vec![
             to_i(0),                 // v2 = ux
@@ -8237,7 +8179,6 @@ fn synth_fmod() -> Func {
     // 1 special(x=v0, y=v1): (x*y)/(x*y) → NaN
     let b1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::F64, ValType::F64],
         insts: vec![
             fbin(FBinOp::Mul, 0, 1), // v2 = x*y
@@ -8248,7 +8189,6 @@ fn synth_fmod() -> Func {
     // 2 magcmp(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
     let b2 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(1),                 // v5
@@ -8267,7 +8207,6 @@ fn synth_fmod() -> Func {
     // 3 lecase(ux=v0, uy=v1, sx=v2, ux1=v3, uy1=v4)
     let b3 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![cmp(CmpOp::Eq, 3, 4)], // v5 = (|x| == |y|)
         term: Terminator::BrIf {
@@ -8281,7 +8220,6 @@ fn synth_fmod() -> Func {
     // 4 retx(ux=v0): return reinterpret(ux)
     let b4 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![to_f(0)], // v1
         term: Terminator::Return(vec![1]),
@@ -8289,7 +8227,6 @@ fn synth_fmod() -> Func {
     // 5 retzero(sx=v0): return reinterpret(sx<<63)  (±0)
     let b5 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![ci(63), shl(0, 1), to_f(2)], // v1,v2,v3
         term: Terminator::Return(vec![3]),
@@ -8297,7 +8234,6 @@ fn synth_fmod() -> Func {
     // 6 normx_check(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
     let b6 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(0),                // v5
@@ -8316,7 +8252,6 @@ fn synth_fmod() -> Func {
     // 7 normx_normal(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): set the implicit bit
     let b7 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(MANT),     // v5
@@ -8332,7 +8267,6 @@ fn synth_fmod() -> Func {
     // 8 normx_loop_head(ux=v0, i=v1, uy=v2, ex=v3, ey=v4, sx=v5)
     let b8 = Block {
         parent: 0,
-        captures: vec![],
         params: p6(),
         insts: vec![
             ci(63),               // v6
@@ -8351,7 +8285,6 @@ fn synth_fmod() -> Func {
     // 9 normx_loop_body(ux=v0, i=v1, uy=v2, ex=v3, ey=v4, sx=v5): ex--, i<<=1
     let b9 = Block {
         parent: 0,
-        captures: vec![],
         params: p6(),
         insts: vec![
             ci(1),     // v6
@@ -8366,7 +8299,6 @@ fn synth_fmod() -> Func {
     // 10 normx_loop_done(ux=v0, ex=v1, uy=v2, ey=v3, sx=v4): ux <<= 1-ex
     let b10 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(1),     // v5
@@ -8381,7 +8313,6 @@ fn synth_fmod() -> Func {
     // 11 normy_check(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
     let b11 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(0),                // v5
@@ -8400,7 +8331,6 @@ fn synth_fmod() -> Func {
     // 12 normy_normal(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
     let b12 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(MANT),     // v5
@@ -8416,7 +8346,6 @@ fn synth_fmod() -> Func {
     // 13 normy_loop_head(ux=v0, uy=v1, i=v2, ex=v3, ey=v4, sx=v5)
     let b13 = Block {
         parent: 0,
-        captures: vec![],
         params: p6(),
         insts: vec![
             ci(63),               // v6
@@ -8435,7 +8364,6 @@ fn synth_fmod() -> Func {
     // 14 normy_loop_body(ux=v0, uy=v1, i=v2, ex=v3, ey=v4, sx=v5): ey--, i<<=1
     let b14 = Block {
         parent: 0,
-        captures: vec![],
         params: p6(),
         insts: vec![
             ci(1),     // v6
@@ -8450,7 +8378,6 @@ fn synth_fmod() -> Func {
     // 15 normy_loop_done(ux=v0, uy=v1, ey=v2, ex=v3, sx=v4): uy <<= 1-ey
     let b15 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(1),     // v5
@@ -8465,7 +8392,6 @@ fn synth_fmod() -> Func {
     // 16 mainloop_head(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): while ex > ey
     let b16 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![cmp(CmpOp::GtS, 2, 3)], // v5 = ex > ey
         term: Terminator::BrIf {
@@ -8479,7 +8405,6 @@ fn synth_fmod() -> Func {
     // 17 mainloop_body(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): i = ux-uy; classify
     let b17 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             sub(0, 1),            // v5 = i
@@ -8499,7 +8424,6 @@ fn synth_fmod() -> Func {
     // 18 mb_nonneg(i=v0, uy=v1, ex=v2, ey=v3, sx=v4): if i==0 → ±0 else ux=i, shift
     let b18 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(0),                // v5
@@ -8516,7 +8440,6 @@ fn synth_fmod() -> Func {
     // 19 mb_shift(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): ux<<=1; ex--
     let b19 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             ci(1),     // v5
@@ -8531,7 +8454,6 @@ fn synth_fmod() -> Func {
     // 20 postsub(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): the final subtract after the loop
     let b20 = Block {
         parent: 0,
-        captures: vec![],
         params: p5(),
         insts: vec![
             sub(0, 1),            // v5 = i
@@ -8551,7 +8473,6 @@ fn synth_fmod() -> Func {
     // 21 postsub_nonneg(i=v0, ex=v1, sx=v2): if i==0 → ±0 else ux=i
     let b21 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(0),                // v3
@@ -8568,7 +8489,6 @@ fn synth_fmod() -> Func {
     // 22 finalnorm_head(ux=v0, ex=v1, sx=v2): while ux>>52 == 0
     let b22 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(52),               // v3
@@ -8587,7 +8507,6 @@ fn synth_fmod() -> Func {
     // 23 finalnorm_body(ux=v0, ex=v1, sx=v2): ux<<=1; ex--
     let b23 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(1),     // v3
@@ -8602,7 +8521,6 @@ fn synth_fmod() -> Func {
     // 24 finalnorm_done(ux=v0, ex=v1, sx=v2): scale by ex
     let b24 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(0),                 // v3
@@ -8619,7 +8537,6 @@ fn synth_fmod() -> Func {
     // 25 scale_pos(ux=v0, ex=v1, sx=v2): ux = (ux - (1<<52)) | (ex<<52)
     let b25 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(IMPLICIT), // v3
@@ -8636,7 +8553,6 @@ fn synth_fmod() -> Func {
     // 26 scale_nonpos(ux=v0, ex=v1, sx=v2): ux >>= 1-ex (subnormal output)
     let b26 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             ci(1),      // v3
@@ -8651,7 +8567,6 @@ fn synth_fmod() -> Func {
     // 27 finish(ux=v0, sx=v1): ux |= sx<<63; return reinterpret(ux)
     let b27 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![
             ci(63),    // v2
@@ -8715,7 +8630,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 0: entry(name=0) — load argc, jump into the argv-skip loop.
     let b0 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64], // name
         insts: vec![
             Inst::ConstI64(args_base), // v1
@@ -8736,7 +8650,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 1: skip_head(name=0, argc=1, i=2, p=3) — while i <u argc skip a string, else env_setup.
     let b1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![ltu64(2, 1)], // v4 = i < argc
         term: Terminator::BrIf {
@@ -8751,7 +8664,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 2: skip_scan(name=0, argc=1, i=2, p=3) — advance p past this string's NUL.
     let b2 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![
             load8(3),          // v4 = *p
@@ -8772,7 +8684,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 3: skip_next(name=0, argc=1, i=2, p=3) — i++ and loop.
     let b3 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![Inst::ConstI64(1), add(2, 4)], // v4=1, v5 = i+1
         term: Terminator::Br {
@@ -8784,7 +8695,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 4: env_setup(name=0, p=1) — load envc, enter the env-match loop.
     let b4 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(args_base + 4), // v2
@@ -8804,7 +8714,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 5: env_head(name=0, envc=1, j=2, p=3) — while j <u envc try a match, else return NULL.
     let b5 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![ltu64(2, 1)], // v4 = j < envc
         term: Terminator::BrIf {
@@ -8819,7 +8728,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 6: cmp(name=0, envc=1, j=2, p=3, a=4, b=5) — *a==0 ⇒ key ended, check '='; else compare.
     let b6 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64; 6],
         insts: vec![
             load8(4),          // v6 = *a (name char)
@@ -8839,7 +8747,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // `ca` (the just-read name byte) is an i32, the rest are pointers/counts.
     let b7 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![
             ValType::I64,
             ValType::I64,
@@ -8865,7 +8772,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 8: cmp_adv(name=0, envc=1, j=2, p=3, a=4, b=5) — a++, b++ and re-compare.
     let b8 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64; 6],
         insts: vec![
             Inst::ConstI64(1), // v6
@@ -8881,7 +8787,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 9: check_sep(name=0, envc=1, j=2, p=3, b=4) — key matched; is *b the '=' separator?
     let b9 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64; 5],
         insts: vec![
             load8(4),                    // v5 = *b
@@ -8900,7 +8805,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 10: found(b=0) — the value is the byte just past the '='.
     let b10 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64],
         insts: vec![Inst::ConstI64(1), add(0, 1)], // v1=1, v2 = b+1
         term: Terminator::Return(vec![2]),
@@ -8909,7 +8813,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 11: env_scan(name=0, envc=1, j=2, p=3, r=4) — advance r past this entry's NUL.
     let b11 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64; 5],
         insts: vec![
             load8(4),          // v5 = *r
@@ -8930,7 +8833,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 12: env_next(name=0, envc=1, j=2, p_next=3) — j++ and loop.
     let b12 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
         insts: vec![Inst::ConstI64(1), add(2, 4)], // v4=1, v5 = j+1
         term: Terminator::Br {
@@ -8942,7 +8844,6 @@ fn synth_getenv(scratch: u64) -> Func {
     // block 13: not_found() — return NULL.
     let b13 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI64(0)], // v0
         term: Terminator::Return(vec![0]),
@@ -9128,7 +9029,6 @@ impl Bdr {
     fn block(self, params: Vec<ValType>, term: Terminator) -> Block {
         Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: self.insts,
             term,
@@ -18244,48 +18144,6 @@ impl Parts {
     }
 }
 
-/// Drop the captures block `b` never reads, and renumber what follows them. `ids` holds the value each
-/// capture slot holds; it is trimmed to match. Returns the renumbering, which maps each kept capture
-/// and each instruction result to its new index.
-fn drop_unread_captures(b: &mut Block, ids: &mut Vec<ValueId>) -> impl Fn(ValIdx) -> ValIdx {
-    let np = b.params.len() as ValIdx;
-    let nc = b.captures.len() as ValIdx;
-    let mut read = vec![false; nc as usize];
-    let mut note = |&v: &ValIdx| {
-        if (np..np + nc).contains(&v) {
-            read[(v - np) as usize] = true;
-        }
-    };
-    for inst in &b.insts {
-        inst.for_each_operand(&mut note);
-    }
-    b.term.for_each_operand(&mut note);
-    // Each capture slot's new index, and how many slots before each were dropped.
-    let mut to: Vec<ValIdx> = Vec::with_capacity(nc as usize);
-    let mut kept: ValIdx = 0;
-    for &r in &read {
-        to.push(np + kept);
-        kept += r as ValIdx;
-    }
-    let dropped = nc - kept;
-    let remap = move |v: ValIdx| match v {
-        v if v < np => v,
-        v if v < np + nc => to[(v - np) as usize],
-        v => v - dropped,
-    };
-    if dropped > 0 {
-        let mut r = read.iter();
-        b.captures.retain(|_| *r.next().unwrap());
-        let mut r = read.iter();
-        ids.retain(|_| *r.next().unwrap());
-        for inst in &mut b.insts {
-            inst.for_each_operand_mut(&mut |v| *v = remap(*v));
-        }
-        b.term.for_each_operand_mut(&mut |v| *v = remap(*v));
-    }
-    remap
-}
-
 /// A block under construction: the straight-line body, the value-id → block-local-index map
 /// (seeded with the block's parameters), and the running block-local value counter.
 struct BlockCtx<'a> {
@@ -19481,7 +19339,7 @@ fn translate_block(
     taken: &RefCell<HashSet<u32>>,
     sig_types: &RefCell<Vec<temen_ir::TypeEntry>>,
     link: Option<&LinkCtx>,
-) -> Result<(Block, Vec<ValueId>), Error> {
+) -> Result<(Block, BlockCaptures, Vec<ValueId>), Error> {
     let param_ids = &block_params[bi];
     // Materialize the block parameters. A scalar value (incl. the data-SP, which types as `i64`) is
     // one slot; a **wide-vector** value fans out into `K = full_chunks + tail_lanes` consecutive
@@ -19629,22 +19487,25 @@ fn translate_block(
         Some(t) => t,
         None => translate_term(&mut ctx, &bb.term, bi, f, s, block_params, defs, aux_blocks)?,
     };
-    let mut block = Block {
+    let block = Block {
         parent: 0,
-        captures,
         params,
         insts: ctx.insts,
         term,
     };
-    // Record where each value this block defines lives, for the blocks it dominates to capture. A
-    // value the lowering binds to one of this block's captures (an `extractvalue` of a captured
-    // struct, a no-op cast) lives where that capture's source does, so record the source: what reads
-    // it captures it from there, and this block needn't hold it.
-    let (np, sources) = (block.params.len() as ValIdx, block.captures.clone());
-    let to = drop_unread_captures(&mut block, &mut capture_ids);
-    let place = |i: ValIdx| match i.checked_sub(np).and_then(|c| sources.get(c as usize)) {
-        Some(&source) => source,
-        None => (bi as BlockIdx, to(i)),
+    // Record where each value this block defines lives (in 0-based capture-free local indices),
+    // for dominated blocks to reference. A value bound to a temporary capture slot resolves to
+    // that capture's defining source directly.
+    let np = block.params.len() as ValIdx;
+    let nc = captures.len() as ValIdx;
+    let place = |i: ValIdx| {
+        if i < np {
+            (bi as BlockIdx, i)
+        } else if i < np + nc {
+            captures[(i - np) as usize]
+        } else {
+            (bi as BlockIdx, i - nc)
+        }
     };
     let here = |v: &ValueId| s.defined_in(*v) == bi;
     for (&v, &i) in ctx.idx_of.iter().filter(|(v, _)| here(v)) {
@@ -19663,7 +19524,7 @@ fn translate_block(
     {
         defs.insert(v, Parts::Many(parts.iter().map(|&i| place(i)).collect()));
     }
-    Ok((block, capture_ids))
+    Ok((block, captures, capture_ids))
 }
 
 /// Map an LLVM memory ordering to the Temen IR [`Ordering`].
@@ -25334,7 +25195,6 @@ fn lower_invoke(
     let bcall_idx = (f.basic_blocks.len() + aux_blocks.len()) as u32;
     aux_blocks.push(Block {
         parent: 0,
-        captures: vec![],
         params: t_types,
         insts,
         term: Terminator::Br {
@@ -25731,7 +25591,6 @@ fn lower_sparse_switch(
         };
         aux_blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: t_types.clone(),
             insts,
             term: Terminator::BrIf {
@@ -25849,13 +25708,14 @@ mod bigint_tests {
                 init[off + 4 * k..off + 4 * k + 4].copy_from_slice(&l.to_le_bytes());
             }
         }
-        let m = Module {
+        let mut m = Module {
             funcs: vec![func],
             memory: Some(temen_ir::Memory {
                 size_log2: WIN_LOG2,
             }),
             ..Default::default()
         };
+        m.shift_blocks_to_flat();
         let mut fuel = 1_000_000_000u64;
         let argv: Vec<Value> = args.iter().map(|&x| Value::I64(x)).collect();
         let (res, win) = temen_interp::run_capture(&m, 0, &argv, &mut fuel, &init);
@@ -25869,13 +25729,14 @@ mod bigint_tests {
                 init[off + 4 * k..off + 4 * k + 4].copy_from_slice(&l.to_le_bytes());
             }
         }
-        let m = Module {
+        let mut m = Module {
             funcs,
             memory: Some(temen_ir::Memory {
                 size_log2: WIN_LOG2,
             }),
             ..Default::default()
         };
+        m.shift_blocks_to_flat();
         let mut fuel = 5_000_000_000u64;
         let argv: Vec<Value> = args.iter().map(|&x| Value::I64(x)).collect();
         let (res, win) = temen_interp::run_capture(&m, 0, &argv, &mut fuel, &init);

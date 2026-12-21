@@ -391,7 +391,6 @@ fn sequential_distinct_callees_share_one_callinfo() {
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64, ValType::I64],
             insts: vec![Inst::Call {
                 func: entry,

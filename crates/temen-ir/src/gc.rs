@@ -6,8 +6,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    Block, BlockIdx, Data, Export, Func, FuncIdx, FuncName, Inst, Module, Moves, Terminator,
-    ValIdx, ValType, CHILD_EXPORT, GLOBAL_SCOPE,
+    Block, BlockIdx, Data, Export, Func, FuncIdx, FuncName, Import, Inst, Module, Moves,
+    Terminator, TypeEntry, ValIdx, ValType, CHILD_EXPORT, GLOBAL_SCOPE,
 };
 
 /// What [`stub_unreachable_funcs`] did.
@@ -304,7 +304,6 @@ pub fn keep_entries(m: &mut Module, keep: &[&str]) -> Result<KeptEntries, GcErro
 pub(crate) fn trap_body(params: &[ValType]) -> Vec<Block> {
     alloc::vec![Block {
         parent: 0,
-        captures: vec![],
         params: params.to_vec(),
         insts: Vec::new(),
         term: Terminator::Unreachable,
@@ -439,13 +438,16 @@ pub fn prune_unused_imports(m: &mut Module) -> PrunedImports {
 /// Instructions don't move, so line locations stay put, and value-keyed debug locations follow
 /// their values (a variable dead in a block loses its entry there).
 pub fn prune_block_params(m: &mut Module) {
-    for (i, f) in m.funcs.iter_mut().enumerate() {
-        let live = live_block_params(&mut f.blocks);
+    let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+    for i in 0..m.funcs.len() {
+        let starts = m.funcs[i].block_val_starts(&fn_results, &m.imports, &m.types);
+        let live = live_block_params(&mut m.funcs[i].blocks, &starts);
         if live.iter().all(|l| l.iter().all(|&x| x)) {
             continue;
         }
-        let moves = dropped_params_moves(&f.blocks, &live);
-        f.blocks = drop_block_params(core::mem::take(&mut f.blocks), &live);
+        let (blocks, moves) =
+            drop_block_params_with_moves(core::mem::take(&mut m.funcs[i].blocks), &starts, &live);
+        m.funcs[i].blocks = blocks;
         if let Some(di) = &mut m.debug_info {
             moves.remap_debug(di, i as FuncIdx);
         }
@@ -454,29 +456,57 @@ pub fn prune_block_params(m: &mut Module) {
 
 /// [`prune_block_params`] for one function's blocks, debug info aside — the form an optimizer's
 /// fixpoint runs (temen-opt drops debug info anyway).
-pub fn prune_dead_block_params(mut blocks: Vec<Block>) -> Vec<Block> {
-    let live = live_block_params(&mut blocks);
-    drop_block_params(blocks, &live)
+pub fn prune_dead_block_params(
+    mut blocks: Vec<Block>,
+    fn_results: &[usize],
+    imports: &[Import],
+    types: &[TypeEntry],
+) -> Vec<Block> {
+    let starts = blocks_val_starts(&blocks, fn_results, imports, types);
+    let live = live_block_params(&mut blocks, &starts);
+    if live.iter().all(|l| l.iter().all(|&x| x)) {
+        return blocks;
+    }
+    drop_block_params_with_moves(blocks, &starts, &live).0
+}
+
+fn blocks_val_starts(
+    blocks: &[Block],
+    fn_results: &[usize],
+    imports: &[Import],
+    types: &[TypeEntry],
+) -> Vec<ValIdx> {
+    let mut starts = Vec::with_capacity(blocks.len() + 1);
+    let mut next = 0u32;
+    for b in blocks {
+        starts.push(next);
+        next += b.params.len() as u32;
+        for inst in &b.insts {
+            next += inst.result_count(fn_results, imports, types) as u32;
+        }
+    }
+    starts.push(next);
+    starts
 }
 
 /// Which block parameters are live (see [`prune_block_params`]): `live[b][p]` for parameter `p` of
-/// block `b`. Takes the blocks mutably only to read their operands through the one exhaustive
-/// visitor ([`Inst::for_each_operand_mut`]); nothing is changed.
-fn live_block_params(blocks: &mut [Block]) -> Vec<Vec<bool>> {
-    let mut live: Vec<Vec<bool>> = blocks.iter().map(|b| vec![false; b.params.len()]).collect();
-    // A param another block captures is read there.
-    for blk in blocks.iter() {
-        for &(a, v) in &blk.captures {
-            if let Some(l) = live.get_mut(a as usize).and_then(|l| l.get_mut(v as usize)) {
-                *l = true;
+/// block `b`.
+fn live_block_params(blocks: &mut [Block], starts: &[ValIdx]) -> Vec<Vec<bool>> {
+    let total_vals = starts.last().copied().unwrap_or(0) as usize;
+    let mut param_owner: Vec<Option<(usize, usize)>> = vec![None; total_vals];
+    for (b, blk) in blocks.iter().enumerate() {
+        let v0 = starts[b] as usize;
+        for p in 0..blk.params.len() {
+            if v0 + p < total_vals {
+                param_owner[v0 + p] = Some((b, p));
             }
         }
     }
-    for (b, blk) in blocks.iter_mut().enumerate() {
-        let np = blk.params.len() as ValIdx;
+    let mut live: Vec<Vec<bool>> = blocks.iter().map(|b| vec![false; b.params.len()]).collect();
+    for blk in blocks.iter_mut() {
         let mut mark = |v: &mut ValIdx| {
-            if *v < np {
-                live[b][*v as usize] = true;
+            if let Some(Some((ob, op))) = param_owner.get(*v as usize) {
+                live[*ob][*op] = true;
             }
         };
         for inst in &mut blk.insts {
@@ -495,14 +525,17 @@ fn live_block_params(blocks: &mut [Block]) -> Vec<Vec<bool>> {
     let mut changed = true;
     while changed {
         changed = false;
-        for (b, blk) in blocks.iter().enumerate() {
-            let np = blk.params.len() as ValIdx;
+        for blk in blocks.iter() {
             for (succ, args) in blk.term.edges() {
                 for (j, &a) in args.iter().enumerate() {
                     let flows = live.get(succ as usize).and_then(|s| s.get(j)) == Some(&true);
-                    if a < np && flows && !live[b][a as usize] {
-                        live[b][a as usize] = true;
-                        changed = true;
+                    if flows {
+                        if let Some(Some((ob, op))) = param_owner.get(a as usize) {
+                            if !live[*ob][*op] {
+                                live[*ob][*op] = true;
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -511,22 +544,35 @@ fn live_block_params(blocks: &mut [Block]) -> Vec<Vec<bool>> {
     live
 }
 
-/// Drop the parameters `live` does not mark, and their arguments on every edge into them.
-fn drop_block_params(blocks: Vec<Block>, live: &[Vec<bool>]) -> Vec<Block> {
-    blocks
-        .into_iter()
-        .zip(live)
-        .map(|(mut blk, keep)| {
-            // Edge arguments first: one can be a dead parameter of this very block, passed on to a
-            // dead one; once they are gone nothing references a dead parameter.
-            blk.term.retain_edge_args(|succ, j| live[succ as usize][j]);
-            // A capture follows its value down past the dropped params of its block.
-            for (a, v) in &mut blk.captures {
-                *v = moved_value(&live[*a as usize], *v).expect("a captured parameter is live");
+/// Drop the parameters `live` does not mark, their arguments on every edge into them, and compact
+/// flat [`ValIdx`]es across the function.
+fn drop_block_params_with_moves(
+    mut blocks: Vec<Block>,
+    starts: &[ValIdx],
+    live: &[Vec<bool>],
+) -> (Vec<Block>, Moves) {
+    let n = blocks.len();
+    let total_vals = starts.last().copied().unwrap_or(0) as usize;
+    let mut val_to: Vec<Option<ValIdx>> = Vec::with_capacity(total_vals);
+    let mut next: ValIdx = 0;
+    for (b, (blk, keep)) in blocks.iter().zip(live).enumerate() {
+        for &k in keep {
+            if k {
+                val_to.push(Some(next));
+                next += 1;
+            } else {
+                val_to.push(None);
             }
-            if keep.iter().all(|&k| k) {
-                return blk;
-            }
+        }
+        let n_res = (starts[b + 1] - starts[b]) as usize - blk.params.len();
+        for _ in 0..n_res {
+            val_to.push(Some(next));
+            next += 1;
+        }
+    }
+    for (blk, keep) in blocks.iter_mut().zip(live) {
+        blk.term.retain_edge_args(|succ, j| live[succ as usize][j]);
+        if !keep.iter().all(|&k| k) {
             let mut params = Vec::with_capacity(blk.params.len());
             for (&t, &k) in blk.params.iter().zip(keep) {
                 if k {
@@ -534,45 +580,15 @@ fn drop_block_params(blocks: Vec<Block>, live: &[Vec<bool>]) -> Vec<Block> {
                 }
             }
             blk.params = params;
-            let mut to = |v: &mut ValIdx| {
-                *v = moved_value(keep, *v).expect("a dropped parameter is never read");
-            };
-            for inst in &mut blk.insts {
-                inst.for_each_operand_mut(&mut to);
-            }
-            blk.term.for_each_operand_mut(&mut to);
-            blk
-        })
-        .collect()
-}
-
-/// Where block-local value `v` went when [`drop_block_params`] dropped the block's dead
-/// parameters (`keep`): a kept parameter moves down past the dropped ones before it, an instruction
-/// result down by all of them, and a dropped parameter is gone (`None`).
-fn moved_value(keep: &[bool], v: ValIdx) -> Option<ValIdx> {
-    match keep.get(v as usize) {
-        Some(true) => Some(keep[..v as usize].iter().filter(|&&k| k).count() as ValIdx),
-        Some(false) => None,
-        None => Some(v - keep.iter().filter(|&&k| !k).count() as ValIdx),
+        }
+        let mut to = |v: &mut ValIdx| {
+            *v = val_to[*v as usize].expect("a dropped parameter is never read");
+        };
+        for inst in &mut blk.insts {
+            inst.for_each_operand_mut(&mut to);
+        }
+        blk.term.for_each_operand_mut(&mut to);
     }
-}
-
-/// Where [`drop_block_params`] moves each block's values, so debug info can follow them
-/// ([`Moves::remap_debug`]): a kept parameter down past the dropped ones before it, a capture and
-/// an instruction result down by all of them.
-fn dropped_params_moves(blocks: &[Block], live: &[Vec<bool>]) -> Moves {
-    Moves::new(
-        blocks
-            .iter()
-            .zip(live)
-            .enumerate()
-            .map(|(b, (blk, keep))| {
-                let inputs = (0..blk.inputs() as ValIdx)
-                    .map(|v| moved_value(keep, v))
-                    .collect();
-                let kept = keep.iter().filter(|&&k| k).count() + blk.captures.len();
-                (Some(b as BlockIdx), inputs, kept as ValIdx)
-            })
-            .collect(),
-    )
+    let moves = Moves::new((0..n as BlockIdx).map(Some).collect(), val_to);
+    (blocks, moves)
 }

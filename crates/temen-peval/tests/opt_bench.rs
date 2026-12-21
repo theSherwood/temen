@@ -174,7 +174,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
 
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t()],
         insts: vec![Inst::ConstI64(0), Inst::ConstI64(0), Inst::ConstI64(0)],
         term: Terminator::Br {
@@ -184,7 +183,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t()],
         insts: vec![
             Inst::ConstI64(0),
@@ -207,14 +205,12 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t()],
         insts: vec![],
         term: Terminator::Return(vec![0]),
     };
     let setacc = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t(), t()],
         insts: vec![Inst::ConstI64(9), add(2, 5)],
         term: Terminator::Br {
@@ -224,7 +220,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let seti_input = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t(), t()],
         insts: vec![Inst::ConstI64(9), add(2, 5)],
         term: Terminator::Br {
@@ -234,7 +229,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let add_i = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t(), t()],
         insts: vec![add(0, 1), Inst::ConstI64(9), add(2, 6)],
         term: Terminator::Br {
@@ -244,7 +238,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let dec_i = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t(), t()],
         insts: vec![
             Inst::ConstI64(1),
@@ -264,7 +257,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let jnz = Block {
         parent: 0,
-        captures: vec![],
         params: vec![t(), t(), t(), t(), t()],
         insts: vec![
             Inst::ConstI64(0),
@@ -286,7 +278,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
         },
     };
 
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![t()],
             results: vec![t()],
@@ -299,7 +291,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode_program(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn sum_program() -> [(u8, i64); 6] {
@@ -334,7 +326,6 @@ fn licm_cse_kernel() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32, ValType::I32],
                 insts: vec![Inst::ConstI32(0)], // v3 = acc0
                 term: Terminator::Br {
@@ -344,7 +335,6 @@ fn licm_cse_kernel() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], // i,acc,a,b
                 insts: vec![
                     bin32(BinOp::Mul, 2, 3), // v4 = a*b
@@ -364,7 +354,6 @@ fn licm_cse_kernel() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -387,7 +376,6 @@ fn sccp_const_loop() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![Inst::ConstI32(0)], // v1
                 term: Terminator::Br {
@@ -397,7 +385,6 @@ fn sccp_const_loop() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // i, acc
                 insts: vec![
                     Inst::ConstI32(0), // v2
@@ -421,7 +408,6 @@ fn sccp_const_loop() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -439,7 +425,6 @@ fn reassoc_chain() -> Module {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(1),       // v1
@@ -469,7 +454,6 @@ fn correlated_branch() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![
                     Inst::ConstI32(5),
@@ -492,7 +476,6 @@ fn correlated_branch() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32],
                 insts: vec![],
                 term: Terminator::BrIf {
@@ -505,14 +488,12 @@ fn correlated_branch() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![Inst::ConstI32(100), bin32(BinOp::Add, 0, 1)],
                 term: Terminator::Return(vec![2]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![Inst::ConstI32(200), bin32(BinOp::Add, 0, 1)],
                 term: Terminator::Return(vec![2]),
@@ -523,11 +504,11 @@ fn correlated_branch() -> Module {
 }
 
 fn module1(f: Func, memory: Option<Memory>) -> Module {
-    Module {
+    crate::flat(Module {
         funcs: vec![f],
         memory,
         ..Default::default()
-    }
+    })
 }
 
 /// A memory-access shape that exercises the Phase-4 passes: a redundant same-address load
@@ -550,7 +531,6 @@ fn mem_case() -> Module {
     };
     let thru = |t: u32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I64, ValType::I64],
         insts: vec![],
         term: Terminator::Br {
@@ -564,7 +544,6 @@ fn mem_case() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64, ValType::I32], // v0=p, v1=sel
                 insts: vec![
                     ld(0, 0),  // v2 = mem[p+0]
@@ -583,7 +562,6 @@ fn mem_case() -> Module {
             thru(3), // b2 -> b3
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64, ValType::I64], // p3, s
                 insts: vec![
                     ld(0, 0),  // v2 = mem[p3+0]  (join reload → load_elim)
@@ -593,7 +571,7 @@ fn mem_case() -> Module {
             },
         ],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
@@ -602,7 +580,7 @@ fn mem_case() -> Module {
             bytes: 5i64.to_le_bytes().to_vec(),
         }],
         ..Default::default()
-    }
+    })
 }
 
 /// An interprocedural shape: the entry `call.dyn`s a constant funcref, so **devirt** turns it
@@ -633,7 +611,6 @@ fn interproc_case() -> Module {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts: vec![
                 Inst::RefFunc { func: 1 }, // v2 = funcref(1)
@@ -651,7 +628,6 @@ fn interproc_case() -> Module {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts: vec![
                 Inst::ConstI64(3),
@@ -670,17 +646,16 @@ fn interproc_case() -> Module {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts: vec![add(0, 1)],
             term: Terminator::Return(vec![2]),
         }],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![entry, leaf, dead],
         types: vec![temen_ir::TypeEntry::Func(sig)], // #922: call.dyn sig, index 0
         ..Default::default()
-    }
+    })
 }
 
 /// A caller with a **multi-block** callee (internal control flow), so the inliner must splice the
@@ -699,7 +674,6 @@ fn multiblock_inline_case() -> Module {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64], // a, b
             insts: vec![
                 add(0, 1), // v2 = k = a + b  (captured across the call)
@@ -719,7 +693,6 @@ fn multiblock_inline_case() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64, ValType::I64], // a, b
                 insts: vec![Inst::IntCmp {
                     ty: IntTy::I64,
@@ -737,24 +710,22 @@ fn multiblock_inline_case() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64], // b
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64], // a
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             },
         ],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![entry, max],
         ..Default::default()
-    }
+    })
 }
 
 /// A caller passing a constant `flag=1` to a helper **too big to inline** (its dead arm exceeds
@@ -775,7 +746,6 @@ fn const_prop_case() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32],
                 insts: vec![
                     Inst::ConstI32(0),
@@ -796,14 +766,12 @@ fn const_prop_case() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // r (dead arm once flag is known 1)
                 insts: arm,
                 term: Terminator::Return(vec![last]),
@@ -815,7 +783,6 @@ fn const_prop_case() -> Module {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(1),
@@ -827,10 +794,10 @@ fn const_prop_case() -> Module {
             term: Terminator::Return(vec![2]),
         }],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![entry, helper],
         ..Default::default()
-    }
+    })
 }
 
 fn corpus() -> Vec<Case> {
@@ -1006,7 +973,6 @@ fn heavy_invariant_loop() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64, ValType::I64, ValType::I64],
                 insts: vec![Inst::ConstI64(0)], // v3 = acc0
                 term: Terminator::Br {
@@ -1016,7 +982,6 @@ fn heavy_invariant_loop() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64], // i,acc,a,b
                 insts: vec![
                     bin(BinOp::Mul, 2, 3),  // v4 = a*b
@@ -1047,7 +1012,6 @@ fn heavy_invariant_loop() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),

@@ -1737,7 +1737,6 @@ mod freezable_gate_tests {
             blocks: vec![Block {
                 params: vec![ValType::I64],
                 parent: 0,
-                captures: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             }],

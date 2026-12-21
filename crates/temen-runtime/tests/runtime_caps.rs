@@ -640,12 +640,12 @@ block 0 () {
   vok = i32.ge_s vr_dur vz
   br_if vok 1 () 2 ()
 }
-block 1 (vih = 0.vih, vr_dur = 0.vr_dur, vo = 0.vo) {
+block 1 () {
   vst, vatt = call.cap 6 1 (i32) -> (i64, i64) vih (vr_dur)
   i64.store vo vatt offset=16
   return vatt
 }
-block 2 (vd64 = 0.vd64) {
+block 2 () {
   return vd64
 }
 }
@@ -2540,12 +2540,12 @@ block 0 () {
   vth = thread.spawn 1 vreg64 v64k
   br 1 (vz)
 }
-block 1 (vi: i64, vreg = 0.vreg, vth = 0.vth) {
+block 1 (vi: i64) {
   vrounds = i64.const 250
   vdone = i64.ge_u vi vrounds
   br_if vdone 5 () 2 (vi)
 }
-block 2 (vi: i64, vreg = 0.vreg) {
+block 2 (vi: i64) {
   v1 = i64.const 1
   vpay_addr = i64.const 65664
   vb_addr = i64.const 65600
@@ -2557,7 +2557,7 @@ block 2 (vi: i64, vreg = 0.vreg) {
   i32.atomic.store vb_addr vnext32
   br 3 (vi)
 }
-block 3 (vexp: i64, vreg = 0.vreg) {
+block 3 (vexp: i64) {
   va_addr = i64.const 65536
   vgot = i32.atomic.load va_addr
   vgot64 = i64.extend_i32_u vgot
@@ -2569,7 +2569,7 @@ block 4 (vexp: i64) {
   vnext_i = i64.add vexp v1
   br 1 (vnext_i)
 }
-block 5 (vth = 0.vth) {
+block 5 () {
   vjs, vjv = thread.join vth
   vpay_addr = i64.const 65664
   vfinal = i64.atomic.load vpay_addr
@@ -2577,7 +2577,7 @@ block 5 (vth = 0.vth) {
   i64.store vo vfinal offset=40
   return vfinal
 }
-block 6 (vexp: i64, vreg = 0.vreg) {
+block 6 (vexp: i64) {
   vz = i64.const 0
   v1 = i64.const 1
   v64 = i64.const 64
@@ -2592,12 +2592,12 @@ block 0 (vreg64: i64, vbase: i64) {
   vz = i64.const 0
   br 1 (vz)
 }
-block 1 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {
+block 1 (vi: i64) {
   vrounds = i64.const 250
   vdone = i64.ge_u vi vrounds
   br_if vdone 6 () 2 (vi)
 }
-block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {
+block 2 (vexp: i64) {
   v64 = i64.const 64
   vb_addr = i64.add vbase v64
   vgot = i32.atomic.load vb_addr
@@ -2605,14 +2605,14 @@ block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {
   vready = i64.ne vgot64 vexp
   br_if vready 4 (vexp) 3 (vexp)
 }
-block 3 (vexp: i64, vreg = 0.vreg) {
+block 3 (vexp: i64) {
   vz = i64.const 0
   v64 = i64.const 64
   vinf = i64.const -1
   vw = call.cap 4 8 (i64, i64, i64, i64, i64) -> (i64) vreg (vz, vz, v64, vexp, vinf)
   br 2 (vexp)
 }
-block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {
+block 4 (vi: i64) {
   v1 = i64.const 1
   v128 = i64.const 128
   vrounds = i64.const 250
@@ -2626,7 +2626,7 @@ block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {
   vlast = i64.ge_u vnext vrounds
   br_if vlast 5 (vnext) 7 (vnext)
 }
-block 5 (vnext: i64, vreg = 0.vreg) {
+block 5 (vnext: i64) {
   vz = i64.const 0
   v1 = i64.const 1
   v64 = i64.const 64
@@ -2637,7 +2637,7 @@ block 6 () {
   vrounds = i64.const 250
   return vrounds
 }
-block 7 (vnext: i64, vreg = 0.vreg) {
+block 7 (vnext: i64) {
   vz = i64.const 0
   v1 = i64.const 1
   v64 = i64.const 64
@@ -2754,12 +2754,12 @@ block 0 () {
   vth = thread.spawn 1 vpost_m64 vwseq_addr
   br 1 (vz)
 }
-block 1 (vi: i64, vpost_w = 0.vpost_w, vth = 0.vth) {
+block 1 (vi: i64) {
   vrounds = i64.const 100
   vdone = i64.ge_u vi vrounds
   br_if vdone 5 () 2 (vi)
 }
-block 2 (vi: i64, vpost_w = 0.vpost_w) {
+block 2 (vi: i64) {
   vmseq_addr = i64.const 65544
   vinf = i64.const -1
   vw = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_w (vmseq_addr, vi, vinf)
@@ -2777,7 +2777,7 @@ block 4 (vexp: i64) {
   vnext = i64.add vexp v1
   br 1 (vnext)
 }
-block 5 (vth = 0.vth) {
+block 5 () {
   vjs, vjv = thread.join vth
   v64k = i64.const 65536
   vm_badge = i64.load v64k offset=0
@@ -2808,31 +2808,31 @@ block 0 (vpost_m64: i64, vwseq_addr: i64) {
   vz = i64.const 0
   br 1 (vz)
 }
-block 1 (vi: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+block 1 (vi: i64) {
   vrounds = i64.const 100
   vdone = i64.ge_u vi vrounds
   br_if vdone 6 () 2 (vi)
 }
-block 2 (vexp: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+block 2 (vexp: i64) {
   vgot = i32.atomic.load vwseq_addr
   vgot64 = i64.extend_i32_u vgot
   vok = i64.ne vgot64 vexp
   br_if vok 4 (vexp) 3 (vexp)
 }
-block 3 (vexp: i64, vwseq_addr = 0.vwseq_addr) {
+block 3 (vexp: i64) {
   vinf = i64.const -1
   vexp32 = i32.wrap_i64 vexp
   vw = i32.atomic.wait vwseq_addr vexp32 vinf
   br 2 (vexp)
 }
-block 4 (vi: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+block 4 (vi: i64) {
   v1 = i64.const 1
   vrounds = i64.const 100
   vnext = i64.add vi v1
   vlast = i64.ge_u vnext vrounds
   br_if vlast 5 (vnext) 7 (vnext)
 }
-block 5 (vnext: i64, vpost_m = 0.vpost_m) {
+block 5 (vnext: i64) {
   vsig = call.cap 5 0 () -> (i64) vpost_m ()
   br 1 (vnext)
 }
@@ -2840,7 +2840,7 @@ block 6 () {
   vrounds = i64.const 100
   return vrounds
 }
-block 7 (vnext: i64, vpost_m = 0.vpost_m, vwseq_addr = 0.vwseq_addr) {
+block 7 (vnext: i64) {
   vinf = i64.const -1
   vw2 = call.cap 5 2 (i64, i64, i64) -> (i64) vpost_m (vwseq_addr, vnext, vinf)
   br 1 (vnext)
@@ -2913,7 +2913,7 @@ fn bench_fused_vs_separate_ring_ping_pong() {
 
     let build_mod = |fused: bool| {
         let main_wait_blk = if fused {
-            r#"block 6 (vexp: i64, vreg = 0.vreg) {
+            r#"block 6 (vexp: i64) {
   vz = i64.const 0
   v1 = i64.const 1
   v64 = i64.const 64
@@ -2922,7 +2922,7 @@ fn bench_fused_vs_separate_ring_ping_pong() {
   br 3 (vexp)
 }"#
         } else {
-            r#"block 6 (vexp: i64, vreg = 0.vreg) {
+            r#"block 6 (vexp: i64) {
   v1_32 = i32.const 1
   vb_addr = i64.const 65600
   va_addr = i64.const 65536
@@ -2934,7 +2934,7 @@ fn bench_fused_vs_separate_ring_ping_pong() {
 }"#
         };
         let worker_wait_blk = if fused {
-            r#"block 7 (vnext: i64, vreg = 0.vreg) {
+            r#"block 7 (vnext: i64) {
   vz = i64.const 0
   v1 = i64.const 1
   v64 = i64.const 64
@@ -2943,7 +2943,7 @@ fn bench_fused_vs_separate_ring_ping_pong() {
   br 1 (vnext)
 }"#
         } else {
-            r#"block 7 (vnext: i64, vbase = 0.vbase) {
+            r#"block 7 (vnext: i64) {
   v1_32 = i32.const 1
   v64 = i64.const 64
   vb_addr = i64.add vbase v64
@@ -2972,12 +2972,12 @@ block 0 () {{
   vth = thread.spawn 1 vreg64 v64k
   br 1 (vz)
 }}
-block 1 (vi: i64, vreg = 0.vreg, vth = 0.vth) {{
+block 1 (vi: i64) {{
   vrounds = i64.const {ROUNDS}
   vdone = i64.ge_u vi vrounds
   br_if vdone 5 () 2 (vi)
 }}
-block 2 (vi: i64, vreg = 0.vreg) {{
+block 2 (vi: i64) {{
   v1 = i64.const 1
   vb_addr = i64.const 65600
   vnext = i64.add vi v1
@@ -2985,7 +2985,7 @@ block 2 (vi: i64, vreg = 0.vreg) {{
   i32.atomic.store vb_addr vnext32
   br 3 (vi)
 }}
-block 3 (vexp: i64, vreg = 0.vreg) {{
+block 3 (vexp: i64) {{
   va_addr = i64.const 65536
   vgot = i32.atomic.load va_addr
   vgot64 = i64.extend_i32_u vgot
@@ -2997,7 +2997,7 @@ block 4 (vexp: i64) {{
   vnext_i = i64.add vexp v1
   br 1 (vnext_i)
 }}
-block 5 (vth = 0.vth) {{
+block 5 () {{
   vjs, vjv = thread.join vth
   return vjv
 }}
@@ -3009,12 +3009,12 @@ block 0 (vreg64: i64, vbase: i64) {{
   vz = i64.const 0
   br 1 (vz)
 }}
-block 1 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+block 1 (vi: i64) {{
   vrounds = i64.const {ROUNDS}
   vdone = i64.ge_u vi vrounds
   br_if vdone 6 () 2 (vi)
 }}
-block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+block 2 (vexp: i64) {{
   v64 = i64.const 64
   vb_addr = i64.add vbase v64
   vgot = i32.atomic.load vb_addr
@@ -3022,7 +3022,7 @@ block 2 (vexp: i64, vreg = 0.vreg, vbase = 0.vbase) {{
   vready = i64.ne vgot64 vexp
   br_if vready 4 (vexp) 3 (vexp)
 }}
-block 3 (vexp: i64, vbase = 0.vbase) {{
+block 3 (vexp: i64) {{
   v64 = i64.const 64
   vb_addr = i64.add vbase v64
   vinf = i64.const -1
@@ -3030,7 +3030,7 @@ block 3 (vexp: i64, vbase = 0.vbase) {{
   vw = i32.atomic.wait vb_addr vexp32 vinf
   br 2 (vexp)
 }}
-block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {{
+block 4 (vi: i64) {{
   v1 = i64.const 1
   vrounds = i64.const {ROUNDS}
   vnext = i64.add vi v1
@@ -3039,7 +3039,7 @@ block 4 (vi: i64, vreg = 0.vreg, vbase = 0.vbase) {{
   vlast = i64.ge_u vnext vrounds
   br_if vlast 5 (vnext) 7 (vnext)
 }}
-block 5 (vnext: i64, vbase = 0.vbase) {{
+block 5 (vnext: i64) {{
   v1_32 = i32.const 1
   vn = atomic.notify vbase v1_32
   br 1 (vnext)

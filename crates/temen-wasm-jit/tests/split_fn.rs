@@ -26,9 +26,7 @@ fn parse(src: &str) -> temen_ir::Module {
 /// `src` raised into dominance form (#2454).
 fn raised(src: &str) -> temen_ir::Module {
     let mut m = parse(src);
-    for f in &mut m.funcs {
-        f.raise();
-    }
+    m.raise();
     temen_verify::verify_module(&m).expect("verify raised");
     m
 }

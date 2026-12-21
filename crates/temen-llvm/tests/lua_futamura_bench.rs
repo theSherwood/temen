@@ -260,7 +260,6 @@ fn with_readback(residual: &Module, read_addr: u64) -> (Module, u32) {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64, ValType::I64],
             insts: vec![
                 Inst::ConstI64(read_addr as i64),

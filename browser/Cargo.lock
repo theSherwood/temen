@@ -585,6 +585,7 @@ dependencies = [
 name = "temen-verify"
 version = "0.0.0"
 dependencies = [
+ "temen-encode",
  "temen-ir",
 ]
 

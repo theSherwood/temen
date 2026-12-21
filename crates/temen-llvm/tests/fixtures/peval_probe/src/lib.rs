@@ -62,7 +62,6 @@ pub fn build_module() -> Module {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![],
             insts: vec![
                 Inst::ConstI32(21),

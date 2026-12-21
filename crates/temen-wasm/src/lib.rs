@@ -859,10 +859,10 @@ pub fn transpile(wasm: &[u8]) -> Result<Transpiled, Error> {
         },
         exports,
     };
-    // Dominance form (#2454): a wasm local is threaded through every block as a param, and a block
-    // that only passes one on captures it instead.
+    // Shift 0-based per-block local indices to canonical function-flat SSA (#3496), then raise
+    // into dominance form (#2454) and fold integer immediates (#2585).
+    t.module.shift_blocks_to_flat();
     t.module.raise();
-    // A constant an integer op reads is the op's immediate (#2585).
     t.module.fold_immediates();
     Ok(t)
 }
@@ -1606,7 +1606,6 @@ fn build_spawn_shim(wts: u32) -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts,
             term: Terminator::Return(vec![ret]),
@@ -1645,7 +1644,6 @@ fn build_start_wrapper(
         results,
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts,
             term: Terminator::Return(ret),
@@ -1789,7 +1787,6 @@ fn lower_func(
         .into_iter()
         .map(|b| Block {
             parent: 0,
-            captures: vec![],
             params: b.params,
             insts: b.insts,
             // An un-terminated block is unreachable code wasm validation allows; make it explicit.

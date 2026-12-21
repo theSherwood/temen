@@ -1870,7 +1870,10 @@ block 2 (vn0: i32, vt: i32) {
         },
     )
     .expect("B2 emit");
-    assert!(emitted[1] && emitted[2], "thread & worker functions emit: {emitted:?}");
+    assert!(
+        emitted[1] && emitted[2],
+        "thread & worker functions emit: {emitted:?}"
+    );
 
     let checked_fast_path = Arc::new(AtomicUsize::new(0));
     let checked_cb = Arc::clone(&checked_fast_path);
@@ -1903,7 +1906,16 @@ block 2 (vn0: i32, vt: i32) {
                     let n = call.bounce(notify_wrapper, &mut io_ok, 0)?;
                     assert_eq!((n, io_ok[0]), (1, 0), "uncontended notify must return 0");
                     // 2) Address past the virtual reservation fails closed with MemoryFault.
-                    let mut io_bad = [(1u64 << temen_ir::default_reserved_log2()) as i64, 1, 0, 0, 0, 0, 0, 0];
+                    let mut io_bad = [
+                        (1u64 << temen_ir::default_reserved_log2()) as i64,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ];
                     assert_eq!(
                         call.bounce(notify_wrapper, &mut io_bad, 0),
                         Err(Trap::MemoryFault),

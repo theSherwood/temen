@@ -26,7 +26,6 @@ fn unary(op: BinOp, imm: i64) -> Func {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I64],
             insts: vec![
                 Inst::ConstI64(imm),
@@ -54,7 +53,6 @@ fn dispatch_module() -> Module {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I32, I64],
             insts: vec![
                 Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
@@ -72,7 +70,7 @@ fn dispatch_module() -> Module {
             term: Terminator::Return(vec![3]),
         }],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![
             entry,                  // 0: dispatch (sig [I32,I64]->[I64], not a candidate)
             unary(BinOp::Add, 1),   // 1: x + 1
@@ -91,7 +89,7 @@ fn dispatch_module() -> Module {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(ty)], // #922: call.dyn sig, index 0
         debug_info: None,
-    }
+    })
 }
 
 #[test]
@@ -206,7 +204,6 @@ fn branchy_module() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![I32, I64], // sel=0, x=1
                 insts: vec![
                     Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
@@ -232,7 +229,6 @@ fn branchy_module() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 // b1(r) = -r
                 params: vec![I64],
                 insts: vec![
@@ -248,7 +244,6 @@ fn branchy_module() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 // b2(x) = x
                 params: vec![I64],
                 insts: vec![],
@@ -256,7 +251,7 @@ fn branchy_module() -> Module {
             },
         ],
     };
-    Module {
+    crate::flat(Module {
         funcs: vec![
             entry,
             unary(BinOp::Add, 1),
@@ -275,7 +270,7 @@ fn branchy_module() -> Module {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(ty)], // #922: call.dyn sig, index 0
         debug_info: None,
-    }
+    })
 }
 
 #[test]
@@ -321,7 +316,6 @@ fn wide_span_uses_chain_fallback_and_stays_faithful() {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I32, I64],
             insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                 ty: 0, // #922: interned at type-section index 0
@@ -336,7 +330,7 @@ fn wide_span_uses_chain_fallback_and_stays_faithful() {
         funcs.push(unary(BinOp::Add, 0)); // fillers, sig [I64]->[I64] (not candidates)
     }
     funcs.push(unary2(BinOp::Mul, 7)); // index 300: candidate B (x*7)
-    let m = Module {
+    let m = crate::flat(Module {
         funcs,
         memory: None,
         data: vec![],
@@ -350,7 +344,7 @@ fn wide_span_uses_chain_fallback_and_stays_faithful() {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(hty)], // #922: call.dyn sig, index 0
         debug_info: None,
-    };
+    });
     verify_module(&m).expect("source verifies");
     let low = lower_indirect_dispatch(&m, 8);
     verify_module(&low).expect("chain-lowered verifies");
@@ -371,7 +365,6 @@ fn unary2(op: BinOp, imm: i64) -> Func {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I64, I64],
             insts: vec![
                 Inst::ConstI64(imm),
@@ -400,7 +393,6 @@ fn high_index_cluster_uses_offset_table() {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I32, I64],
             insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                 ty: 0, // #922: interned at type-section index 0
@@ -416,7 +408,7 @@ fn high_index_cluster_uses_offset_table() {
     }
     funcs.push(unary2(BinOp::Add, 11)); // index 298: candidate A (x+11)
     funcs.push(unary2(BinOp::Mul, 5)); //  index 299: candidate B (x*5)
-    let m = Module {
+    let m = crate::flat(Module {
         funcs,
         memory: None,
         data: vec![],
@@ -430,7 +422,7 @@ fn high_index_cluster_uses_offset_table() {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(hty)], // #922: call.dyn sig, index 0
         debug_info: None,
-    };
+    });
     verify_module(&m).expect("source verifies");
     let low = lower_indirect_dispatch(&m, 8);
     verify_module(&low).expect("offset-table-lowered verifies");
@@ -472,13 +464,12 @@ fn large_tail_uses_shared_continuation() {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I32, I64],
             insts,
             term: Terminator::Return(vec![last]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             entry,
             unary(BinOp::Add, 1),
@@ -497,7 +488,7 @@ fn large_tail_uses_shared_continuation() {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(ty)], // #922: call.dyn sig, index 0
         debug_info: None,
-    };
+    });
     verify_module(&m).expect("source verifies");
     let low = lower_indirect_dispatch(&m, 8);
     verify_module(&low).expect("shared-continuation-lowered verifies");

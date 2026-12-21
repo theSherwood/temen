@@ -40,7 +40,6 @@ fn calls_imports(slots: &[u32]) -> Func {
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![],
             insts: slots
                 .iter()
@@ -64,7 +63,6 @@ fn stub() -> Func {
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![],
             insts: vec![],
             term: Terminator::Unreachable,

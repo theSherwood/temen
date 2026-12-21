@@ -1165,7 +1165,6 @@ fn gen_loop_func(
         args.push(c0);
         Block {
             parent: 0,
-            captures: vec![],
             params: params.clone(),
             insts: e.insts,
             term: Terminator::Br { target: 1, args },
@@ -1185,7 +1184,6 @@ fn gen_loop_func(
         );
         Block {
             parent: 0,
-            captures: vec![],
             params: hparams.clone(),
             insts: h.insts,
             // pass all header params (carry + counter) to the body; carry only to exit
@@ -1218,7 +1216,6 @@ fn gen_loop_func(
         args.push(next);
         Block {
             parent: 0,
-            captures: vec![],
             params: hparams.clone(),
             insts: b.insts,
             term: Terminator::Br { target: 1, args },
@@ -1233,7 +1230,6 @@ fn gen_loop_func(
         let outs = x.edge_args(&results);
         Block {
             parent: 0,
-            captures: vec![],
             params: carry.clone(),
             insts: x.insts,
             term: Terminator::Return(outs),
@@ -1270,7 +1266,6 @@ fn gen_func(g: &mut Gen, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
         let term = gen_term(&mut bb, bi, nblocks, &bparams, &results);
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: params_i,
             insts: bb.insts,
             term,
@@ -1304,7 +1299,7 @@ pub fn gen_module(g: &mut Gen) -> Module {
     } else {
         Vec::new()
     };
-    Module {
+    let mut m = Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -1318,7 +1313,9 @@ pub fn gen_module(g: &mut Gen) -> Module {
         impl_exports: Vec::new(),
         types: std::mem::take(&mut g.cur_types), // #922: the interned call-site type section
         debug_info: None,
-    }
+    };
+    m.shift_blocks_to_flat();
+    m
 }
 
 /// Generate initialized data segments (§3a / D40) within the window `[0, size)`. Both

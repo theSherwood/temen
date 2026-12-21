@@ -33,7 +33,6 @@ fn handler(op: BinOp, imm: i64) -> Func {
         results: vec![I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![I64, I64],
             insts: vec![
                 Inst::ConstI64(imm),
@@ -62,7 +61,6 @@ fn dispatch_loop_module() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![I64],
                 insts: vec![],
                 term: Terminator::Br {
@@ -72,7 +70,6 @@ fn dispatch_loop_module() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![I64, I64],
                 insts: vec![
                     Inst::ConstI64(0),
@@ -93,7 +90,6 @@ fn dispatch_loop_module() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![I64, I64],
                 insts: vec![
                     Inst::Convert {
@@ -134,14 +130,13 @@ fn dispatch_loop_module() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![I64],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             },
         ],
     };
-    Module {
+    let mut m = Module {
         funcs: vec![
             run,
             handler(BinOp::Add, 1),
@@ -161,7 +156,9 @@ fn dispatch_loop_module() -> Module {
         impl_exports: vec![],
         types: vec![TypeEntry::Func(hty)], // #922: the call.dyn handler sig, index 0
         debug_info: None,
-    }
+    };
+    m.shift_blocks_to_flat();
+    m
 }
 
 // ---- backend runners: (module, n) -> result i64 ----

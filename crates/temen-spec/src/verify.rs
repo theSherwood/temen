@@ -156,29 +156,80 @@ fn verify_func(
         }
         b = f.blocks[b].parent as usize;
     };
-    let mut block_types: Vec<Vec<ValType>> = Vec::new();
+    let mut types: Vec<ValType> = Vec::new();
+    let mut def_blk: Vec<usize> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut types: Vec<ValType> = b.params.clone();
-        // Rule 2: a capture names a value of a proper ancestor, typed as that value.
-        for &(a, v) in &b.captures {
-            if bi == 0 || !ancestor(a as usize, b.parent as usize) {
-                return Err(format!("block{bi} captures block{a}, not an ancestor"));
-            }
-            let t = block_types[a as usize]
-                .get(v as usize)
-                .ok_or_else(|| format!("block{bi} captures v{v}, which block{a} lacks"))?;
-            types.push(*t);
-        }
+        types.extend_from_slice(&b.params);
+        def_blk.resize(types.len(), bi);
         for inst in &b.insts {
-            check_inst(inst, &mut types, funcs, imports, tsec, n_impl, has_memory)?;
+            let push = {
+                let scope = ValScope {
+                    bi,
+                    parent: b.parent as usize,
+                    types: &types,
+                    def_blk: &def_blk,
+                    ancestor: &ancestor,
+                };
+                check_inst(inst, &scope, funcs, imports, tsec, n_impl, has_memory)?
+            };
+            types.extend_from_slice(&push);
+            def_blk.resize(types.len(), bi);
         }
-        check_term(&b.term, &types, f, funcs, tsec, has_memory, &|t| {
+        let scope = ValScope {
+            bi,
+            parent: b.parent as usize,
+            types: &types,
+            def_blk: &def_blk,
+            ancestor: &ancestor,
+        };
+        check_term(&b.term, &scope, f, funcs, tsec, has_memory, &|t| {
             // Rule 1: a non-entry target's parent is this block or an ancestor of it.
             t == 0 || ancestor(f.blocks[t].parent as usize, bi)
         })?;
-        block_types.push(types);
     }
     Ok(())
+}
+
+/// Read-only flat SSA value scope for the current block, enforcing Rule 2 (dominance).
+struct ValScope<'a> {
+    bi: usize,
+    parent: usize,
+    types: &'a [ValType],
+    def_blk: &'a [usize],
+    ancestor: &'a dyn Fn(usize, usize) -> bool,
+}
+
+impl ValScope<'_> {
+    fn type_of(&self, v: ValIdx) -> Result<ValType, String> {
+        let Some(&t) = self.types.get(v as usize) else {
+            return Err(format!(
+                "value v{v} not defined yet ({} defined)",
+                self.types.len()
+            ));
+        };
+        let db = self.def_blk[v as usize];
+        if db != self.bi && (self.bi == 0 || !(self.ancestor)(db, self.parent)) {
+            return Err(format!(
+                "block{} uses v{v} from non-ancestor block{db}",
+                self.bi
+            ));
+        }
+        Ok(t)
+    }
+
+    fn want(&self, v: ValIdx, want: ValType) -> R {
+        let t = self.type_of(v)?;
+        let ok = t == want
+            || matches!(
+                (t, want),
+                (ValType::I32 | ValType::Cap, ValType::I32 | ValType::Cap)
+            );
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("v{v}: expected {want:?}, found {t:?}"))
+        }
+    }
 }
 
 /// Resolve interface entry `t`'s op-`op` signature through the type section, or `None` when
@@ -215,28 +266,6 @@ fn iface_well_formed(tsec: &[temen_ir::TypeEntry], t: u32) -> bool {
     }
 }
 
-/// §3b rule 3: operand `v` is defined strictly earlier and has exactly type `want`.
-fn want(types: &[ValType], v: ValIdx, want: ValType) -> R {
-    // `cap` is `i32`-width data in guest code (IMPORTS.md §3.5): value-compatible with `i32`
-    // wherever operands flow, while staying distinct in signatures (structural matching and the
-    // boundary `cap` translation key on the marker, comparing `FuncType`s directly).
-    let compat = |t: ValType| {
-        t == want
-            || matches!(
-                (t, want),
-                (ValType::I32 | ValType::Cap, ValType::I32 | ValType::Cap)
-            )
-    };
-    match types.get(v as usize) {
-        None => Err(format!(
-            "value v{v} not defined yet ({} defined)",
-            types.len()
-        )),
-        Some(t) if compat(*t) => Ok(()),
-        Some(t) => Err(format!("v{v}: expected {want:?}, found {t:?}")),
-    }
-}
-
 fn need_memory(has_memory: bool) -> R {
     if has_memory {
         Ok(())
@@ -245,20 +274,20 @@ fn need_memory(has_memory: bool) -> R {
     }
 }
 
-/// One instruction: check operands, append result type(s). Exhaustive over `Inst`, so
+/// One instruction: check operands, return result type(s) to append. Exhaustive over `Inst`, so
 /// a new instruction forces a rule decision here (the same forcing function as
 /// [`crate::coverage`]).
 fn check_inst(
     inst: &Inst,
-    types: &mut Vec<ValType>,
+    scope: &ValScope<'_>,
     funcs: &[Func],
     imports: &[Import],
     tsec: &[temen_ir::TypeEntry],
     n_impl: usize,
     has_memory: bool,
-) -> R {
+) -> Result<Vec<ValType>, String> {
     use ValType as V;
-    let w = |v: ValIdx, t: V| want(types, v, t);
+    let w = |v: ValIdx, t: V| scope.want(v, t);
     // DESIGN.md §3c (#2534): a host-dispatched call passes at most `CAP_MAX_ARITY` arguments and
     // results, each way.
     if let Some((sig, _)) = inst.host_call(imports, tsec) {
@@ -318,9 +347,7 @@ fn check_inst(
         // §3b: the one polymorphic op — `a` fixes the type, `b` must match exactly.
         Inst::Select { cond, a, b } => {
             w(*cond, V::I32)?;
-            let t = *types
-                .get(*a as usize)
-                .ok_or_else(|| format!("select a v{a} not defined"))?;
+            let t = scope.type_of(*a)?;
             w(*b, t)?;
             vec![t]
         }
@@ -461,7 +488,7 @@ fn check_inst(
             let callee = funcs
                 .get(*func as usize)
                 .ok_or_else(|| format!("call to out-of-range fn{func}"))?;
-            check_args(types, args, &callee.params)?;
+            check_args(scope, args, &callee.params)?;
             callee.results.clone()
         }
         Inst::CallIndirect(c) => {
@@ -469,7 +496,7 @@ fn check_inst(
             w(*idx, V::I32)?;
             let sig = func_sig(tsec, *ty)
                 .ok_or_else(|| format!("call_indirect type {ty} is not a func type"))?;
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             sig.results.clone()
         }
         Inst::RefFunc { func } => {
@@ -485,7 +512,7 @@ fn check_inst(
             w(*handle, V::I32)?; // forgeable index; safety is the runtime check (D37)
             let sig = func_sig(tsec, *sig)
                 .ok_or_else(|| format!("cap.call type {sig} is not a func type"))?;
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             sig.results.clone()
         }
         // §7/§22 symbolic call (v8, #3492): derives signature from the import manifest.
@@ -511,7 +538,7 @@ fn check_inst(
                 return Err(format!("import {import} op 0 out of range for its shape"));
             };
             w(*handle, V::I32)?;
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             sig.results.clone()
         }
         // §7 / IMPORTS.md phase 1 (#3492): derives signature from the import manifest.
@@ -534,7 +561,7 @@ fn check_inst(
                     "import {import} op {op} out of range for its shape"
                 ));
             };
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             sig.results.clone()
         }
         // §3.5 dynamic-mode dispatch by type-section reference (#3492): derives sig from (ty, op).
@@ -551,7 +578,7 @@ fn check_inst(
                 ));
             };
             w(*handle, V::I32)?;
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             sig.results.clone()
         }
         // §3.5 `export.handle`: index must name a declared impl export; appends the handle.
@@ -709,11 +736,10 @@ fn check_inst(
             vec![V::V128]
         }
     };
-    types.extend_from_slice(&push);
-    Ok(())
+    Ok(push)
 }
 
-fn check_args(types: &[ValType], args: &[ValIdx], params: &[ValType]) -> R {
+fn check_args(scope: &ValScope<'_>, args: &[ValIdx], params: &[ValType]) -> R {
     if args.len() != params.len() {
         return Err(format!(
             "call arg count {} != param count {}",
@@ -722,7 +748,7 @@ fn check_args(types: &[ValType], args: &[ValIdx], params: &[ValType]) -> R {
         ));
     }
     for (a, p) in args.iter().zip(params) {
-        want(types, *a, *p)?;
+        scope.want(*a, *p)?;
     }
     Ok(())
 }
@@ -731,7 +757,7 @@ fn check_args(types: &[ValType], args: &[ValIdx], params: &[ValType]) -> R {
 /// (`Block::term`), so what remains is edge/return/tail-call/longjmp checking.
 fn check_term(
     term: &Terminator,
-    types: &[ValType],
+    scope: &ValScope<'_>,
     f: &Func,
     funcs: &[Func],
     tsec: &[temen_ir::TypeEntry],
@@ -757,7 +783,7 @@ fn check_term(
             ));
         }
         for (a, p) in args.iter().zip(&tb.params) {
-            want(types, *a, *p)?;
+            scope.want(*a, *p)?;
         }
         Ok(())
     };
@@ -770,7 +796,7 @@ fn check_term(
             else_blk,
             else_args,
         } => {
-            want(types, *cond, V::I32)?;
+            scope.want(*cond, V::I32)?;
             edge(*then_blk, then_args)?;
             edge(*else_blk, else_args)
         }
@@ -779,7 +805,7 @@ fn check_term(
             targets,
             default,
         } => {
-            want(types, *idx, V::I32)?;
+            scope.want(*idx, V::I32)?;
             for (t, args) in targets {
                 edge(*t, args)?;
             }
@@ -794,7 +820,7 @@ fn check_term(
                 ));
             }
             for (v, r) in vals.iter().zip(&f.results) {
-                want(types, *v, *r)?;
+                scope.want(*v, *r)?;
             }
             Ok(())
         }
@@ -804,17 +830,17 @@ fn check_term(
             let callee = funcs
                 .get(*func as usize)
                 .ok_or_else(|| format!("return_call to out-of-range fn{func}"))?;
-            check_args(types, args, &callee.params)?;
+            check_args(scope, args, &callee.params)?;
             if callee.results != f.results {
                 return Err("tail-callee results != function results".into());
             }
             Ok(())
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
-            want(types, *idx, V::I32)?;
+            scope.want(*idx, V::I32)?;
             let sig = func_sig(tsec, *ty)
                 .ok_or_else(|| format!("return_call_indirect type {ty} is not a func type"))?;
-            check_args(types, args, &sig.params)?;
+            check_args(scope, args, &sig.params)?;
             if sig.results != f.results {
                 return Err("tail-callee results != function results".into());
             }
@@ -822,8 +848,8 @@ fn check_term(
         }
         Terminator::LongJmp { buf, val } => {
             need_memory(has_memory)?;
-            want(types, *buf, V::I64)?;
-            want(types, *val, V::I32)?;
+            scope.want(*buf, V::I64)?;
+            scope.want(*val, V::I32)?;
             Ok(())
         }
         Terminator::Unreachable => Ok(()),

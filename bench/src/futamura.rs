@@ -413,7 +413,6 @@ pub fn with_readback(
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: vec![
                 Inst::ConstI64(read_addr as i64),

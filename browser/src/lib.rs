@@ -7773,10 +7773,10 @@ impl CoopTierupRun {
         let env = self.run.active_domain_id();
         let ver = self.run.mem_map_version();
         if ver != self.pagestate_version || env != self.pagestate_env {
-            let (ptr, len, cover) = self
-                .run
-                .mem_live_pagestate()
-                .unwrap_or((core::ptr::null(), 0, 0));
+            let (ptr, len, cover) =
+                self.run
+                    .mem_live_pagestate()
+                    .unwrap_or((core::ptr::null(), 0, 0));
             self.pagestate_ptr = ptr;
             self.pagestate_len = len;
             self.pagestate_cover = cover;

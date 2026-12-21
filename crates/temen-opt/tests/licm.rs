@@ -10,7 +10,7 @@ use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
 fn module(f: Func) -> Module {
-    Module {
+    crate::flat(Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -24,7 +24,7 @@ fn module(f: Func) -> Module {
         data_exports: vec![],
         impl_exports: vec![],
         debug_info: None,
-    }
+    })
 }
 
 fn run(m: &Module, args: &[Value]) -> Result<Vec<Value>, Trap> {
@@ -73,7 +73,6 @@ fn loop_module(body: Inst) -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32, ValType::I32], // n, a, b
                 insts: vec![Inst::ConstI32(0)],                         // v3 = acc0
                 term: Terminator::Br {
@@ -83,7 +82,6 @@ fn loop_module(body: Inst) -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], // i, acc, a', b'
                 insts: vec![
                     body,                  // v4 = body(...)
@@ -101,7 +99,6 @@ fn loop_module(body: Inst) -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // r
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -195,7 +192,6 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // n, a
                 insts: vec![Inst::ConstI32(0)],           // v2 = acc0
                 term: Terminator::Br {
@@ -205,7 +201,6 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32, ValType::I32], // i, acc, a'
                 insts: vec![
                     Inst::ConstI32(100),   // v3 = k (loop-body constant)
@@ -224,7 +219,6 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // r
                 insts: vec![],
                 term: Terminator::Return(vec![0]),

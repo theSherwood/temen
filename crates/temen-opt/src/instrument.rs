@@ -210,26 +210,33 @@ fn instrument_func(
     spec: MemHookSpec,
     stats: &mut MemHookStats,
 ) {
+    // Function-flat SSA (`#3496`): `remap[old] = new` spans the entire function so inserting hook
+    // instructions in any block seamlessly remaps all later instructions and cross-block uses.
+    if !f
+        .blocks
+        .iter()
+        .any(|blk| blk.insts.iter().any(|i| mem_event_of(i).is_some()))
+    {
+        return;
+    }
+    let mut remap: Vec<ValIdx> = Vec::new();
+    let mut next: ValIdx = 0;
+
+    // Push a single-result instruction, returning its new value index.
+    let push1 = |insts: &mut Vec<Inst>, next: &mut ValIdx, i: Inst| -> ValIdx {
+        insts.push(i);
+        let v = *next;
+        *next += 1;
+        v
+    };
+
     for blk in &mut f.blocks {
-        if !blk.insts.iter().any(|i| mem_event_of(i).is_some()) {
-            continue;
+        for _ in 0..blk.params.len() {
+            remap.push(next);
+            next += 1;
         }
-        // Rebuild the block with hook calls inserted. The wire form is block-local SSA (params
-        // first, then one index per instruction result), so insertion shifts every later index:
-        // `remap[old] = new` carries the fixup, applied through the exhaustive operand remapper.
-        let params = blk.params.len() as u32;
         let old_insts = core::mem::take(&mut blk.insts);
         let mut insts: Vec<Inst> = Vec::with_capacity(old_insts.len());
-        let mut remap: Vec<ValIdx> = (0..params).collect();
-        let mut next: ValIdx = params;
-
-        // Push a single-result instruction, returning its new value index.
-        let push1 = |insts: &mut Vec<Inst>, next: &mut ValIdx, i: Inst| -> ValIdx {
-            insts.push(i);
-            let v = *next;
-            *next += 1;
-            v
-        };
 
         for inst in old_insts {
             if let Some(ev) = mem_event_of(&inst) {
@@ -358,7 +365,6 @@ mod tests {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts,
                     term: Terminator::Return(vec![4]),

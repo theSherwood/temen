@@ -90,31 +90,52 @@ pub use temen_ir::cfg;
 /// constant it is. Borrowed when `m` already is (no block captures, every parent the entry, no
 /// immediate). Debug info follows the values.
 pub fn block_local(m: &Module) -> alloc::borrow::Cow<'_, Module> {
+    let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
     let local = |f: &Func| {
         f.blocks.iter().all(|b| {
             b.parent == 0
-                && b.captures.is_empty()
                 && !(b.insts.iter())
                     .any(|i| matches!(i, Inst::IntBinImm { .. } | Inst::IntCmpImm { .. }))
-        })
+        }) && !f.has_cross_block_uses(&fn_results, &m.imports, &m.types)
     };
     if m.funcs.iter().all(local) {
         return alloc::borrow::Cow::Borrowed(m);
     }
     let mut out = m.clone();
+    let out_results: Vec<usize> = out.funcs.iter().map(|f| f.results.len()).collect();
     for i in 0..out.funcs.len() {
         let f = &out.funcs[i];
-        let types = match f.blocks.iter().any(|b| !b.captures.is_empty()) {
-            true => temen_verify::func_value_types(f, &out.funcs, &out.imports, &out.types),
-            false => Vec::new(),
+        let needs_loc = f.has_cross_block_uses(&out_results, &out.imports, &out.types);
+        let types = if needs_loc {
+            temen_verify::func_value_types(f, &out.funcs, &out.imports, &out.types)
+        } else {
+            Vec::new()
         };
-        let moves = out.funcs[i].localize(&types);
+        let moves = out.funcs[i].localize(&types, &out_results, &out.imports, &out.types);
         if let Some(di) = &mut out.debug_info {
             moves.remap_debug(di, i as u32);
         }
     }
     out.unfold_immediates();
     alloc::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn shift_func_to_local(
+    f: &mut Func,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) {
+    f.shift_blocks_to_local(fn_results, imports, types);
+}
+
+pub(crate) fn shift_func_to_flat(
+    f: &mut Func,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) {
+    f.shift_blocks_to_flat(fn_results, imports, types);
 }
 pub mod gvn;
 pub mod instrument;
@@ -438,11 +459,12 @@ pub fn optimize_func_with(
     };
     // Constant reassociation (OPT.md Phase 2): fold `(x OP c1) OP c2` chains so the fixpoint below
     // then folds the combined constants and DCEs the dead inner ops.
-    let f = if cfg.reassociate {
+    let mut f = if cfg.reassociate {
         reassociate::reassociate(&f, fn_results, imports, types)
     } else {
         f
     };
+    shift_func_to_local(&mut f, fn_results, imports, types);
     let mut blocks: Vec<Block> = f
         .blocks
         .iter()
@@ -452,7 +474,7 @@ pub fn optimize_func_with(
         let before = blocks.clone();
         blocks = prune_unreachable(blocks);
         blocks = merge_blocks(blocks, fn_results, imports, types);
-        blocks = drop_dead_params(blocks);
+        blocks = drop_dead_params(blocks, fn_results, imports, types);
         // Copy propagation + identity forwarding: rewrite uses of a value that is a copy of an
         // earlier one (a constant-condition `select`, or an algebraic identity like `x+0`/`x*1`)
         // to that earlier value, so the copy instruction becomes dead for the DCE pass below.
@@ -497,11 +519,13 @@ pub fn optimize_func_with(
             break;
         }
     }
-    Func {
-        params: f.params.clone(),
-        results: f.results.clone(),
+    let mut out = Func {
+        params: f.params,
+        results: f.results,
         blocks,
-    }
+    };
+    shift_func_to_flat(&mut out, fn_results, imports, types);
+    out
 }
 
 /// Forward pass over one block: replace foldable instructions with constants in place, then
@@ -536,7 +560,6 @@ fn fold_block(
 
     Block {
         parent: 0,
-        captures: vec![],
         params: b.params.clone(),
         insts,
         term: resolve_term(&b.term, &known),
@@ -1904,7 +1927,6 @@ fn copy_propagate(
     map_term_operands(&mut term, &mut |o| repl[o as usize]);
     Block {
         parent: 0,
-        captures: vec![],
         params: b.params.clone(),
         insts,
         term,
@@ -1964,7 +1986,6 @@ fn local_cse(
     map_term_operands(&mut term, &mut |o| repl[o as usize]);
     Block {
         parent: 0,
-        captures: vec![],
         params: b.params.clone(),
         insts,
         term,
@@ -2121,7 +2142,6 @@ fn mem_forward(
     map_term_operands(&mut term, &mut |o| map[o as usize]);
     Block {
         parent: 0,
-        captures: vec![],
         params: b.params.clone(),
         insts,
         term,
@@ -2522,7 +2542,6 @@ fn dce_block(
 
     Block {
         parent: 0,
-        captures: vec![],
         params: b.params.clone(),
         insts,
         term,
@@ -2636,8 +2655,21 @@ fn remove_block(blocks: &mut Vec<Block>, b: usize) {
 /// Drop every block parameter no path carries to a use, and its argument on every edge — the one
 /// pass the "locals as block parameters" frontends need too, so it lives in temen-ir
 /// ([`temen_ir::prune_block_params`]); the fixpoint runs its per-function form.
-fn drop_dead_params(blocks: Vec<Block>) -> Vec<Block> {
-    temen_ir::prune_dead_block_params(blocks)
+fn drop_dead_params(
+    blocks: Vec<Block>,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Vec<Block> {
+    let mut f = Func {
+        params: Vec::new(),
+        results: Vec::new(),
+        blocks,
+    };
+    f.shift_blocks_to_flat(fn_results, imports, types);
+    f.blocks = temen_ir::prune_dead_block_params(f.blocks, fn_results, imports, types);
+    f.shift_blocks_to_local(fn_results, imports, types);
+    f.blocks
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2804,7 +2836,6 @@ fn jump_thread(
         .enumerate()
         .map(|(q, b)| Block {
             parent: 0,
-            captures: vec![],
             params: b.params.clone(),
             insts: b.insts.clone(),
             term: redirect_edges(&b.term, blocks, &consts[q]),
@@ -2853,7 +2884,6 @@ mod pic_reloc_tests {
                     results: vec![ValType::I64],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::Call {
                             func: 1,
@@ -2867,7 +2897,6 @@ mod pic_reloc_tests {
                     results: vec![ValType::I64],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::ConstI64(42)],
                         term: Terminator::Return(vec![0]),

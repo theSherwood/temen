@@ -18,7 +18,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use temen_ir::{Block, Export, Func, FuncIdx, Inst, Module, Terminator, ValType};
-use temen_verify::block_value_types;
+use temen_verify::func_value_types;
 
 use crate::{each_operand, get, map_operands, map_term_operands, Known};
 
@@ -361,7 +361,6 @@ fn inline_single_block_call(
 
     Block {
         parent: 0,
-        captures: vec![],
         params: caller.params.clone(),
         insts: new_insts,
         term,
@@ -513,7 +512,6 @@ fn inline_multi_block_call(
 ) {
     let placeholder = Block {
         parent: 0,
-        captures: vec![],
         params: Vec::new(),
         insts: Vec::new(),
         term: Terminator::Unreachable,
@@ -574,7 +572,6 @@ fn inline_multi_block_call(
     pre_args.extend(cap.iter().copied());
     blocks[bi] = Block {
         parent: 0,
-        captures: vec![],
         params,
         insts: pre_insts,
         term: Terminator::Br {
@@ -596,7 +593,6 @@ fn inline_multi_block_call(
         let term = transform_callee_term(&cb.term, np, capc, off, cont, &cap_params);
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params,
             insts,
             term,
@@ -629,7 +625,6 @@ fn inline_multi_block_call(
     cont_params.extend(cap_types.iter().copied());
     blocks.push(Block {
         parent: 0,
-        captures: vec![],
         params: cont_params,
         insts: cont_insts,
         term: cont_term,
@@ -665,6 +660,9 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
     let imports = &m.imports;
     let types = &m.types;
     let mut funcs = m.funcs.clone();
+    for f in &mut funcs {
+        crate::shift_func_to_local(f, &fn_results, imports, types);
+    }
     let mut budget = limits.budget;
     let mut touched = vec![false; funcs.len()];
 
@@ -719,7 +717,12 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
                     // Callee has internal control flow: splice its CFG in, threading captured values
                     // through. The block now ends at the call; the rest of it moved to the appended
                     // continuation.
-                    let block_types = block_value_types(&funcs[ci], bi, &funcs, imports, types);
+                    let tmp = Func {
+                        params: funcs[ci].blocks[bi].params.clone(),
+                        results: Vec::new(),
+                        blocks: vec![funcs[ci].blocks[bi].clone()],
+                    };
+                    let block_types = func_value_types(&tmp, &funcs, imports, types);
                     let callee_fn = funcs[callee].clone();
                     inline_multi_block_call(
                         &mut funcs[ci].blocks,
@@ -740,6 +743,9 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
 
     if !touched.contains(&true) {
         return m.clone();
+    }
+    for f in &mut funcs {
+        crate::shift_func_to_flat(f, &fn_results, imports, types);
     }
     Module {
         data_ptrs: m.data_ptrs.clone(),
@@ -803,7 +809,6 @@ fn substitute_params(entry: &Block, subs: &[(usize, Known)]) -> Block {
     map_term_operands(&mut term, &mut |o| remap(o));
     Block {
         parent: 0,
-        captures: vec![],
         params: entry.params.clone(),
         insts,
         term,
@@ -920,8 +925,12 @@ pub fn const_prop(m: &Module) -> Module {
         }
     }
 
-    let mut val: Vec<Vec<Cp>> = m
-        .funcs
+    let mut local_funcs = m.funcs.clone();
+    for f in &mut local_funcs {
+        crate::shift_func_to_local(f, &fn_results, imports, types);
+    }
+
+    let mut val: Vec<Vec<Cp>> = local_funcs
         .iter()
         .enumerate()
         .map(|(i, f)| vec![if opaque[i] { Cp::Top } else { Cp::Bottom }; f.params.len()])
@@ -950,7 +959,7 @@ pub fn const_prop(m: &Module) -> Module {
         };
         if let Cp::Const(Known::I32(g)) = cp {
             let g = g as usize;
-            if g < n && m.funcs[g].params == ft.params && m.funcs[g].results == ft.results {
+            if g < n && local_funcs[g].params == ft.params && local_funcs[g].results == ft.results {
                 return Some(g);
             }
         }
@@ -959,8 +968,7 @@ pub fn const_prop(m: &Module) -> Module {
 
     loop {
         let mut changed = false;
-        for ci in 0..n {
-            let caller = &m.funcs[ci];
+        for (ci, caller) in local_funcs.iter().enumerate() {
             let np = caller.params.len();
             for (bi, b) in caller.blocks.iter().enumerate() {
                 let fp = if bi == 0 { np } else { 0 };
@@ -1020,8 +1028,7 @@ pub fn const_prop(m: &Module) -> Module {
 
     // If any indirect index is still `Top` at the fixpoint, an unknown funcref could reach any function
     // with arguments we never counted — unsound to specialize anyone.
-    for ci in 0..n {
-        let caller = &m.funcs[ci];
+    for (ci, caller) in local_funcs.iter().enumerate() {
         let np = caller.params.len();
         for (bi, b) in caller.blocks.iter().enumerate() {
             let fp = if bi == 0 { np } else { 0 };
@@ -1043,7 +1050,7 @@ pub fn const_prop(m: &Module) -> Module {
         }
     }
 
-    let mut funcs = m.funcs.clone();
+    let mut funcs = local_funcs;
     let mut changed = false;
     for i in 0..n {
         if opaque[i] {
@@ -1064,6 +1071,9 @@ pub fn const_prop(m: &Module) -> Module {
 
     if !changed {
         return m.clone();
+    }
+    for f in &mut funcs {
+        crate::shift_func_to_flat(f, &fn_results, imports, types);
     }
     Module {
         data_ptrs: m.data_ptrs.clone(),
@@ -1157,6 +1167,9 @@ pub fn devirtualize(m: &Module) -> Module {
     let types = &m.types;
     let num_funcs = m.funcs.len();
     let mut funcs = m.funcs.clone();
+    for f in &mut funcs {
+        crate::shift_func_to_local(f, &fn_results, imports, types);
+    }
     let mut changed = false;
 
     for f in &mut funcs {
@@ -1193,6 +1206,9 @@ pub fn devirtualize(m: &Module) -> Module {
 
     if !changed {
         return m.clone();
+    }
+    for f in &mut funcs {
+        crate::shift_func_to_flat(f, &fn_results, imports, types);
     }
     Module {
         data_ptrs: m.data_ptrs.clone(),

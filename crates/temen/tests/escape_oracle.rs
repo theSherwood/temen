@@ -492,26 +492,26 @@ block 0 (v0: i64) {
   v7 = i64.eq v5 v6
   br_if v7 1() 2()
   }
-block 1 (p = 0.v0) {
+block 1 () {
   v1 = call 1 ()
   v2 = i64.const 24
-  v3 = i64.add p v2
+  v3 = i64.add v0 v2
   v4 = i64.load v3 offset=4
   v5 = i64.add v1 v4
   br 3(v5)
   }
-block 2 (p = 0.v0) {
+block 2 () {
   v1 = i32.const 9
-  i32.store8 p v1 offset=40
-  v2 = i64.load p
+  i32.store8 v0 v1 offset=40
+  v2 = i64.load v0
   br 3(v2)
   }
-block 3 (r: i64, p = 0.v0) {
+block 3 (r: i64) {
   v1 = i64.const 48
-  v2 = i64.add p v1
+  v2 = i64.add v0 v1
   v3 = i64.load v2
-  v4 = i64.load p offset=8
-  v5 = i64.load p
+  v4 = i64.load v0 offset=8
+  v5 = i64.load v0
   v6 = i64.add r v3
   v7 = i64.add v6 v4
   v8 = i64.add v7 v5

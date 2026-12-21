@@ -45,7 +45,6 @@ fn inst_module(params: Vec<ValType>, op: Inst, needs_mem: bool, extra: Vec<Func>
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: vec![op],
             term: Terminator::Unreachable,
@@ -70,7 +69,6 @@ fn term_module(
 ) -> Module {
     let mut blocks = vec![Block {
         parent: 0,
-        captures: vec![],
         params: params.clone(),
         insts: vec![],
         term,
@@ -92,7 +90,6 @@ fn term_module(
 fn sink_block(params: Vec<ValType>) -> Block {
     Block {
         parent: 0,
-        captures: vec![],
         params,
         insts: vec![],
         term: Terminator::Unreachable,
@@ -479,7 +476,6 @@ pub fn struct_rows() -> Vec<StructRow> {
         results: vec![i64t],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![i64t, i64t],
             insts: vec![],
             term: Terminator::Return(vec![0]),

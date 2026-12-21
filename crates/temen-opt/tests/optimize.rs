@@ -37,20 +37,19 @@ fn single_block_fn(
     insts: Vec<Inst>,
     ret: u32,
 ) -> Module {
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: params.clone(),
             results,
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params,
                 insts,
                 term: Terminator::Return(vec![ret]),
             }],
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -120,14 +119,13 @@ fn folds_compare_and_conversion() {
 #[test]
 fn resolves_branch_and_prunes_dead_block() {
     // (x: i64) -> i64 : if 1 { x + 10 } else { x + 20 }  -> always x + 10
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],     // x = 0
                     insts: vec![Inst::ConstI32(1)], // 1
                     term: Terminator::BrIf {
@@ -140,7 +138,6 @@ fn resolves_branch_and_prunes_dead_block() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // y = 0
                     insts: vec![
                         Inst::ConstI64(10), // 1
@@ -155,7 +152,6 @@ fn resolves_branch_and_prunes_dead_block() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],
                     insts: vec![
                         Inst::ConstI64(20), // 1
@@ -171,7 +167,7 @@ fn resolves_branch_and_prunes_dead_block() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![Value::I64(5)], vec![Value::I64(-100)]]);
     // The branch resolves, the else-block is pruned, and the lone taken successor merges back
@@ -186,19 +182,17 @@ fn resolves_br_table_and_prunes() {
     // () -> i32 : br_table over const 1 -> selects targets[1] (block 2, returns 200)
     let blk = |c: i32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![],
         insts: vec![Inst::ConstI32(c)],
         term: Terminator::Return(vec![0]),
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I32],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![Inst::ConstI32(1)], // 0
                     term: Terminator::BrTable {
@@ -213,7 +207,7 @@ fn resolves_br_table_and_prunes() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![]]);
     // Table resolves to one edge, the unselected blocks are pruned, and the lone target merges
@@ -288,7 +282,7 @@ fn preserves_loops_with_nonconstant_conditions() {
     // (n: i32) -> i32 : sum_{k=1..=n} k, a real back-edge loop. The header compare is
     // data-dependent, so nothing folds away and no block is pruned — the optimizer must
     // leave the loop structurally intact and behaviorally identical.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
@@ -296,7 +290,6 @@ fn preserves_loops_with_nonconstant_conditions() {
                 // block 0: entry(n) -> header(acc=0, i=n)
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I32],     // n = 0
                     insts: vec![Inst::ConstI32(0)], // 1
                     term: Terminator::Br {
@@ -307,7 +300,6 @@ fn preserves_loops_with_nonconstant_conditions() {
                 // block 1: header(acc, i): if i == 0 -> exit(acc) else body(acc, i)
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I32, ValType::I32], // acc=0, i=1
                     insts: vec![
                         Inst::ConstI32(0), // 2
@@ -329,7 +321,6 @@ fn preserves_loops_with_nonconstant_conditions() {
                 // block 2: exit(acc) -> return acc
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I32],
                     insts: vec![],
                     term: Terminator::Return(vec![0]),
@@ -337,7 +328,6 @@ fn preserves_loops_with_nonconstant_conditions() {
                 // block 3: body(acc, i): acc+=i; i-=1; -> header
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I32, ValType::I32], // acc=0, i=1
                     insts: vec![
                         Inst::IntBin {
@@ -362,7 +352,7 @@ fn preserves_loops_with_nonconstant_conditions() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(
         &m,
@@ -383,14 +373,13 @@ fn preserves_loops_with_nonconstant_conditions() {
 #[test]
 fn merges_straight_line_chain() {
     // (x: i64) -> i64 : entry -> b1 -> b2, all unconditional, computing x + 1.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // x
                     insts: vec![],
                     term: Terminator::Br {
@@ -400,7 +389,6 @@ fn merges_straight_line_chain() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // a
                     insts: vec![
                         Inst::ConstI64(1), // 1
@@ -418,7 +406,6 @@ fn merges_straight_line_chain() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // b
                     insts: vec![],
                     term: Terminator::Return(vec![0]),
@@ -426,7 +413,7 @@ fn merges_straight_line_chain() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![Value::I64(10)], vec![Value::I64(-1)]]);
     // The whole chain fuses into one block.
@@ -440,14 +427,13 @@ fn merges_straight_line_chain() {
 /// argument, so only a liveness that follows the edges sees it is dead.
 fn loop_threading_junk() -> Module {
     let i64s = |n: usize| vec![ValType::I64; n];
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: i64s(1),
             results: i64s(1),
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: i64s(1), // 0: n
                     insts: vec![
                         Inst::ConstI64(0),   // 1: acc
@@ -460,7 +446,6 @@ fn loop_threading_junk() -> Module {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: i64s(3), // 0: n, 1: acc, 2: junk
                     insts: vec![
                         Inst::ConstI64(0), // 3
@@ -481,7 +466,6 @@ fn loop_threading_junk() -> Module {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: i64s(3), // 0: n, 1: acc, 2: junk
                     insts: vec![
                         Inst::IntBin {
@@ -505,7 +489,6 @@ fn loop_threading_junk() -> Module {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: i64s(2), // 0: acc, 1: junk
                     insts: vec![],
                     term: Terminator::Return(vec![0]),
@@ -513,7 +496,7 @@ fn loop_threading_junk() -> Module {
             ],
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -536,14 +519,13 @@ fn drops_a_dead_value_threaded_around_a_loop() {
 fn drops_dead_block_parameter_across_predecessors() {
     // A diamond whose join block has two predecessors (so it cannot be merged) and an unused
     // `junk` parameter that both edges supply. The parameter and both edge args must be dropped.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(0), // 1
@@ -566,7 +548,6 @@ fn drops_dead_block_parameter_across_predecessors() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I64], // 0: v, 1: junk (unused)
                     insts: vec![],
                     term: Terminator::Return(vec![0]),
@@ -574,7 +555,7 @@ fn drops_dead_block_parameter_across_predecessors() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(
         &m,
@@ -645,13 +626,12 @@ fn drops_dead_arithmetic_keeps_live_path() {
 #[test]
 fn keeps_dead_load_but_drops_dead_arithmetic() {
     // A load can fault, so a *dead* load must be kept; a dead pure add is removed.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I32],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(16384), // 0 : addr (above the #1094 NULL guard)
@@ -675,7 +655,7 @@ fn keeps_dead_load_but_drops_dead_arithmetic() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![]]);
     let insts = &opt.funcs[0].blocks[0].insts;
@@ -699,13 +679,12 @@ fn keeps_dead_load_but_drops_dead_arithmetic() {
 fn keeps_store_effect_across_renumbering() {
     // A store has a side effect (and produces no SSA result), so it is kept even with a dead
     // pure op before it — and the zero-result store must not corrupt value renumbering.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I32],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(16392), // 0 : addr (above the #1094 NULL guard)
@@ -731,7 +710,7 @@ fn keeps_store_effect_across_renumbering() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![]]);
     let insts = &opt.funcs[0].blocks[0].insts;
@@ -750,14 +729,13 @@ fn keeps_store_effect_across_renumbering() {
 #[test]
 fn dce_removes_dead_branch_condition() {
     // After the constant `br_if` resolves to `br`, the whole condition computation is dead.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // x = 0
                     insts: vec![
                         Inst::ConstI32(5), // 1
@@ -779,14 +757,12 @@ fn dce_removes_dead_branch_condition() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],
                     insts: vec![],
                     term: Terminator::Return(vec![0]),
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],
                     insts: vec![Inst::ConstI64(999)],
                     term: Terminator::Return(vec![1]),
@@ -794,7 +770,7 @@ fn dce_removes_dead_branch_condition() {
             ],
         }],
         ..Default::default()
-    };
+    });
 
     let opt = check_equiv(&m, &[vec![Value::I64(5)]]);
     // The condition computation is dead and gone; the resolved branch's lone successor merges

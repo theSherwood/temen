@@ -80,7 +80,7 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
+  eb(buf, (22) & 0xff); eb(buf, (22) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);
   eb(buf, 17);
@@ -126,17 +126,16 @@ static long emit_binop(char *buf, int op) {
   eb(buf, 1); // 1 function
   eb(buf, 0); // func 0 -> sig 0
   long body = body_begin(buf);
-  eb(buf, 1); // 1 block (v21: entry block 0 omits its params)
+  eb(buf, 1); // 1 block (v21: entry block 0 omits its params; v22: no captures)
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 0); // no captures (v14)
   eb(buf, 1);      // 1 instruction
-  eb(buf, 0x4F); // v2 = <op> v0 v1
+  eb(buf, 0x4F); // v2 = <op> v0 v1 (v22 delta at cur_val=2: v0->1, v1->0)
   eb(buf, op);
+  uleb(buf, 1);
   uleb(buf, 0);
+  eb(buf, 0x83); // return v2       (v22 delta at cur_val=3: v2->0)
   uleb(buf, 1);
-  eb(buf, 0x83); // return v2
-  uleb(buf, 1);
-  uleb(buf, 2);
+  uleb(buf, 0);
   body_end(buf, body);
   return n_out;
 }
@@ -169,29 +168,28 @@ static long emit_poly(char *buf) {
   eb(buf, 1); // 1 function
   eb(buf, 0); // func 0 -> sig 0
   long body = body_begin(buf);
-  eb(buf, 1); // 1 block (v21: entry block 0 omits its params)
+  eb(buf, 1); // 1 block (v21: entry block 0 omits its params; v22: no captures)
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 0); // no captures (v14)
   eb(buf, 4);    // 4 instructions
   eb(buf, 0x10); // v2 = i32.const 0  (import handle placeholder)
   sleb(buf, 0);
-  eb(buf, 0x7B); // v3 = call.sym "mul" (import 0) (a, a) — v21 (#3492: sig derived from import)
+  eb(buf, 0x7B); // v3 = call.sym "mul" (v22 delta at cur_val=3: v2->0, v0->2, v0->2)
   uleb(buf, 0);
-  uleb(buf, 2); // handle = v2
+  uleb(buf, 0); // handle = v2
   eb(buf, 2);   // 2 args
-  uleb(buf, 0);
-  uleb(buf, 0);
+  uleb(buf, 2);
+  uleb(buf, 2);
   eb(buf, 0x10); // v4 = i32.const 0  (import handle placeholder)
   sleb(buf, 0);
-  eb(buf, 0x7B); // v5 = call.sym "add" (import 1) (v3, b) — v21 (#3492: sig derived from import)
+  eb(buf, 0x7B); // v5 = call.sym "add" (v22 delta at cur_val=5: v4->0, v3->1, v1->3)
   uleb(buf, 1);
-  uleb(buf, 4); // handle = v4
+  uleb(buf, 0); // handle = v4
   eb(buf, 2);   // 2 args
+  uleb(buf, 1);
   uleb(buf, 3);
+  eb(buf, 0x83); // return v5           (v22 delta at cur_val=6: v5->0)
   uleb(buf, 1);
-  eb(buf, 0x83); // return v5
-  uleb(buf, 1);
-  uleb(buf, 5);
+  uleb(buf, 0);
   body_end(buf, body);
   return n_out;
 }

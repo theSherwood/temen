@@ -82,7 +82,7 @@
 ;   63 do_fiber(id)     64 do_defining(id)  65 next_num()      66 tramp(xt,x)    67 spawn(xt,x)
 ;   68 join(t)          69 wait(addr,exp)   70 notify(addr,n)  71 emit_execute(ni,no)
 ;   72 find_do(skip)    73 do_loop(id)   74 prompt(ptr,len)  75 child_start(x)  76 sandbox(p,n)
-;   77 key()            78 scan_input()     79 end_input()
+;   77 key()            78 scan_input()     79 end_input()      80 sval(v)
 
 memory 20
 
@@ -751,9 +751,7 @@ block 3 (off: i64, np: i64, i: i64) {
   br 2(off, np, i1)
   }
 block 4 (off: i64) {
-  ; no captures (wire v14)
-  z = i64.const 0
-  call 56 (z)
+  ; wire v22 (#3496): no captures table.
   cip = i64.const 65616
   ni = i64.load cip
   call 56 (ni)
@@ -796,7 +794,7 @@ func (i64, i64, i64) -> () {
 block 0 (c: i64, t: i64, e: i64) {
   op = i64.const 129
   call 6 (op)
-  call 7 (c)
+  call 80 (c)
   call 18 (t)
   call 18 (e)
   call 15 ()
@@ -828,7 +826,7 @@ block 2 (d: i64, i: i64) {
   base = i64.const 66560
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   i1 = i64.add i one
   br 1(d, i1)
@@ -849,7 +847,7 @@ block 5 (r: i64, k: i64) {
   base = i64.const 65824
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   k1 = i64.add k one
   br 4(r, k1)
@@ -880,7 +878,7 @@ block 2 (d: i64, i: i64) {
   base = i64.const 66560
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   i1 = i64.add i one
   br 1(d, i1)
@@ -970,8 +968,8 @@ func (i64, i64, i64, i64) -> (i64) {
 block 0 (fam: i64, op: i64, a: i64, b: i64) {
   call 6 (fam)
   call 6 (op)
-  call 7 (a)
-  call 7 (b)
+  call 80 (a)
+  call 80 (b)
   cip = i64.const 65616
   n = i64.load cip
   one = i64.const 1
@@ -986,7 +984,7 @@ block 0 (fam: i64, op: i64, a: i64, b: i64) {
 func (i64, i64) -> (i64) {
 block 0 (op: i64, a: i64) {
   call 6 (op)
-  call 7 (a)
+  call 80 (a)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -1003,8 +1001,8 @@ block 0 (op: i64, a: i64) {
 func (i64, i64, i64) -> () {
 block 0 (op: i64, a: i64, v: i64) {
   call 6 (op)
-  call 7 (a)
-  call 7 (v)
+  call 80 (a)
+  call 80 (v)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -1040,7 +1038,7 @@ block 1 (slot: i64, ni: i64, no: i64) {
   call 6 (op2)
   ti = call 21 (ni, no)
   call 7 (ti)
-  call 7 (f)
+  call 80 (f)
   call 7 (ni)
   dp = i64.const 65576
   d = i64.load dp
@@ -1058,7 +1056,7 @@ block 3 (no: i64, d: i64, i: i64) {
   base = i64.const 66560
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   i1 = i64.add i one
   br 2(no, d, i1)
@@ -1092,7 +1090,7 @@ block 7 () {
 func (i64, i64) -> (i64) {
 block 0 (op: i64, a: i64) {
   call 6 (op)
-  call 7 (a)
+  call 80 (a)
   cip = i64.const 65616
   n = i64.load cip
   one = i64.const 1
@@ -1135,7 +1133,7 @@ block 3 (no: i64, d: i64, i: i64) {
   base = i64.const 66560
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   i1 = i64.add i one
   br 2(no, d, i1)
@@ -1171,7 +1169,7 @@ block 0 (ni: i64, no: i64) {
   blp = i64.const 65736
   z = i64.const 0
   i64.store blp z
-  ; "TEMEN\0\0\0" kind=0 version=21 flags=0
+  ; "TEMEN\0\0\0" kind=0 version=22 flags=0
   c84 = i64.const 84
   call 30 (c84)
   c69 = i64.const 69
@@ -1186,8 +1184,8 @@ block 0 (ni: i64, no: i64) {
   call 30 (z)
   call 30 (z)
   call 30 (z)
-  v21 = i64.const 21
-  call 30 (v21)
+  v22 = i64.const 22
+  call 30 (v22)
   call 30 (z)
   call 30 (z)
   call 30 (z)
@@ -1895,8 +1893,8 @@ block 1 (pay: i64) {
   call 6 (pay)
   ord = i64.const 4
   call 6 (ord)
-  call 7 (addr)
-  call 7 (n)
+  call 80 (addr)
+  call 80 (n)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -1919,9 +1917,9 @@ block 2 () {
   call 6 (one)
   ord = i64.const 4
   call 6 (ord)
-  call 7 (addr)
-  call 7 (ex)
-  call 7 (nw)
+  call 80 (addr)
+  call 80 (ex)
+  call 80 (nw)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -1940,7 +1938,7 @@ block 3 () {
   call 6 (one)
   ord = i64.const 4
   call 6 (ord)
-  call 7 (addr)
+  call 80 (addr)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -1962,8 +1960,8 @@ block 4 () {
   call 6 (one)
   ord = i64.const 4
   call 6 (ord)
-  call 7 (addr)
-  call 7 (x)
+  call 80 (addr)
+  call 80 (x)
   z = i64.const 0
   call 7 (z)
   cip = i64.const 65616
@@ -3674,8 +3672,8 @@ block 2 (x: i64) {
   f = call 9 ()
   op = i64.const 202
   call 6 (op)
-  call 7 (f)
-  call 7 (x)
+  call 80 (f)
+  call 80 (x)
   cip = i64.const 65616
   n = i64.load cip
   one = i64.const 1
@@ -3699,8 +3697,8 @@ block 3 () {
 block 4 (x: i64, f: i64) {
   op = i64.const 203
   call 6 (op)
-  call 7 (f)
-  call 7 (x)
+  call 80 (f)
+  call 80 (x)
   z = i64.const 0
   call 6 (z)
   cip = i64.const 65616
@@ -3727,7 +3725,7 @@ block 5 () {
 block 6 (x: i64) {
   op = i64.const 204
   call 6 (op)
-  call 7 (x)
+  call 80 (x)
   cip = i64.const 65616
   n = i64.load cip
   one = i64.const 1
@@ -3902,7 +3900,7 @@ block 2 (ni: i64, no: i64, xt: i64) {
   call 6 (op)
   ti = call 21 (ni, no)
   call 7 (ti)
-  call 7 (xt32)
+  call 80 (xt32)
   call 7 (ni)
   dp = i64.const 65576
   d = i64.load dp
@@ -3920,7 +3918,7 @@ block 4 (no: i64, d: i64, i: i64) {
   base = i64.const 66560
   a = i64.add base off
   v = i64.load a
-  call 7 (v)
+  call 80 (v)
   one = i64.const 1
   i1 = i64.add i one
   br 3(no, d, i1)
@@ -4671,6 +4669,21 @@ block 2 () {
   }
 block 3 () {
   call 41 ()
+  return
+  }
+}
+
+; 80 sval(v): wire v22 (#3496) delta-encoded SSA operand `cur_val - 1 - v` into scratch.
+; Every block emitted by this kernel is block-local, so the block's flat base offset cancels:
+; `(base + NEXTV) - 1 - (base + v) == NEXTV - 1 - v`.
+func (i64) -> () {
+block 0 (v: i64) {
+  nx = i64.const 65584
+  cur = i64.load nx
+  one = i64.const 1
+  m = i64.sub cur one
+  d = i64.sub m v
+  call 7 (d)
   return
   }
 }

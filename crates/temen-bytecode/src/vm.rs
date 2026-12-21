@@ -1528,10 +1528,9 @@ impl ExecState {
         let idx = s.frames.len().checked_sub(1 + frame_from_top)?;
         let fr = s.frames.get(idx)?;
         let cur = s.frame_code(idx, code);
-        if let Some(def_inst) = cur.val_def(fr.func, block, val_idx) {
-            if def_inst > inst {
-                return None;
-            }
+        let def_inst = cur.val_def(fr.func, block, val_idx)?;
+        if def_inst > inst {
+            return None;
         }
         let reg = cur.val_reg(fr.func, block, val_idx)?;
         s.regs.get(fr.base_reg + reg as usize).copied()
@@ -4804,9 +4803,9 @@ mod tests {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![
+                    // b0: v0=n, v1=0
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],
                         insts: vec![Inst::ConstI64(0)],
                         term: Terminator::Br {
@@ -4814,55 +4813,53 @@ mod tests {
                             args: vec![1, 1], // i=0, acc=0
                         },
                     },
+                    // b1: v2=i, v3=acc, v4=(i < n)
                     Block {
                         parent: 0,
-                        captures: vec![(0, 0)],                   // v2 = n
-                        params: vec![ValType::I64, ValType::I64], // v0=i, v1=acc
-                        insts: vec![
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: temen_ir::CmpOp::LtS,
-                                a: 0,
-                                b: 2,
-                            }, // v3 = i < n
-                        ],
+                        params: vec![ValType::I64, ValType::I64],
+                        insts: vec![Inst::IntCmp {
+                            ty: IntTy::I64,
+                            op: temen_ir::CmpOp::LtS,
+                            a: 2,
+                            b: 0,
+                        }],
                         term: Terminator::BrIf {
-                            cond: 3,
+                            cond: 4,
                             then_blk: 2,
                             then_args: vec![],
                             else_blk: 3,
                             else_args: vec![],
                         },
                     },
+                    // b2: v5=acc+i, v6=i+1
                     Block {
                         parent: 1,
-                        captures: vec![(1, 0), (1, 1)], // v0=i, v1=acc
                         params: vec![],
                         insts: vec![
                             Inst::IntBin {
                                 ty: IntTy::I64,
                                 op: temen_ir::BinOp::Add,
-                                a: 1,
-                                b: 0,
-                            }, // v2 = acc + i
+                                a: 3,
+                                b: 2,
+                            },
                             Inst::IntBinImm {
                                 ty: IntTy::I64,
                                 op: temen_ir::BinOp::Add,
-                                a: 0,
+                                a: 2,
                                 imm: 1,
-                            }, // v3 = i + 1
+                            },
                         ],
                         term: Terminator::Br {
                             target: 1,
-                            args: vec![3, 2], // back-edge!
+                            args: vec![6, 5], // back-edge!
                         },
                     },
+                    // b3: return acc (v3)
                     Block {
                         parent: 1,
-                        captures: vec![(1, 1)],
                         params: vec![],
                         insts: vec![],
-                        term: Terminator::Return(vec![0]),
+                        term: Terminator::Return(vec![3]),
                     },
                 ],
             }],
@@ -4887,9 +4884,9 @@ mod tests {
                 params: vec![ValType::I64, ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![
+                    // b0: v0=n, v1=acc, v2=(n == 0)
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I64],
                         insts: vec![Inst::IntCmpImm {
                             ty: IntTy::I64,
@@ -4905,16 +4902,16 @@ mod tests {
                             else_args: vec![],
                         },
                     },
+                    // b1: return acc (v1)
                     Block {
                         parent: 0,
-                        captures: vec![(0, 1)],
                         params: vec![],
                         insts: vec![],
-                        term: Terminator::Return(vec![0]),
+                        term: Terminator::Return(vec![1]),
                     },
+                    // b2: v3=n-1, v4=acc+n
                     Block {
                         parent: 0,
-                        captures: vec![(0, 0), (0, 1)],
                         params: vec![],
                         insts: vec![
                             Inst::IntBinImm {
@@ -4932,7 +4929,7 @@ mod tests {
                         ],
                         term: Terminator::ReturnCall {
                             func: 0,
-                            args: vec![2, 3],
+                            args: vec![3, 4],
                         },
                     },
                 ],
@@ -4966,7 +4963,6 @@ mod tests {
                     results: vec![ValType::I64],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I32, ValType::I64],
                         insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                             ty: 0,
@@ -4981,7 +4977,6 @@ mod tests {
                     results: vec![ValType::I64],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],
                         insts: vec![Inst::IntBinImm {
                             ty: IntTy::I64,
@@ -5018,9 +5013,9 @@ mod tests {
                     params: vec![],
                     results: vec![ValType::I32],
                     blocks: vec![
+                        // b0: v0=0(i64), v1=setjmp(v0), v2=(v1==0)
                         Block {
                             parent: 0,
-                            captures: vec![],
                             params: vec![],
                             insts: vec![
                                 Inst::ConstI64(0),
@@ -5040,26 +5035,26 @@ mod tests {
                                 else_args: vec![],
                             },
                         },
+                        // b1: v3=99, call f1(v0, v3), v4=-1
                         Block {
                             parent: 0,
-                            captures: vec![(0, 0)],
                             params: vec![],
                             insts: vec![
                                 Inst::ConstI32(99),
                                 Inst::Call {
                                     func: 1,
-                                    args: Box::new([0, 1]),
+                                    args: Box::new([0, 3]),
                                 },
                                 Inst::ConstI32(-1),
                             ],
-                            term: Terminator::Return(vec![2]),
+                            term: Terminator::Return(vec![4]),
                         },
+                        // b2: return v1
                         Block {
                             parent: 0,
-                            captures: vec![(0, 1)],
                             params: vec![],
                             insts: vec![],
-                            term: Terminator::Return(vec![0]),
+                            term: Terminator::Return(vec![1]),
                         },
                     ],
                 },
@@ -5068,7 +5063,6 @@ mod tests {
                     results: vec![],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I32],
                         insts: vec![],
                         term: Terminator::LongJmp { buf: 0, val: 1 },
@@ -5091,7 +5085,6 @@ mod tests {
                 results: vec![ValType::I32],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![Inst::ConstI32(-7)],
                     term: Terminator::Return(vec![0]),
@@ -5117,9 +5110,9 @@ mod tests {
                     params: vec![ValType::I64],
                     results: vec![ValType::I32],
                     blocks: vec![
+                        // b0: v0=n, v1=0(i64), v2=setjmp(v1), v3=(v2==0)
                         Block {
                             parent: 0,
-                            captures: vec![],
                             params: vec![ValType::I64],
                             insts: vec![
                                 Inst::ConstI64(0),
@@ -5139,9 +5132,9 @@ mod tests {
                                 else_args: vec![],
                             },
                         },
+                        // b1: v4=call f1(v0), v5=-1
                         Block {
                             parent: 0,
-                            captures: vec![(0, 0)],
                             params: vec![],
                             insts: vec![
                                 Inst::Call {
@@ -5150,14 +5143,14 @@ mod tests {
                                 },
                                 Inst::ConstI32(-1),
                             ],
-                            term: Terminator::Return(vec![2]),
+                            term: Terminator::Return(vec![5]),
                         },
+                        // b2: return v2
                         Block {
                             parent: 0,
-                            captures: vec![(0, 2)],
                             params: vec![],
                             insts: vec![],
-                            term: Terminator::Return(vec![0]),
+                            term: Terminator::Return(vec![2]),
                         },
                     ],
                 },
@@ -5165,9 +5158,9 @@ mod tests {
                     params: vec![ValType::I64],
                     results: vec![ValType::I64],
                     blocks: vec![
+                        // b0: v0=n, v1=(v0 <= 1)
                         Block {
                             parent: 0,
-                            captures: vec![],
                             params: vec![ValType::I64],
                             insts: vec![Inst::IntCmpImm {
                                 ty: IntTy::I64,
@@ -5183,16 +5176,16 @@ mod tests {
                                 else_args: vec![],
                             },
                         },
+                        // b1: v2=0(i64), v3=77(i32)
                         Block {
                             parent: 0,
-                            captures: vec![],
                             params: vec![],
                             insts: vec![Inst::ConstI64(0), Inst::ConstI32(77)],
-                            term: Terminator::LongJmp { buf: 0, val: 1 },
+                            term: Terminator::LongJmp { buf: 2, val: 3 },
                         },
+                        // b2: v4=n-1, v5=call f1(v4)
                         Block {
                             parent: 0,
-                            captures: vec![(0, 0)],
                             params: vec![],
                             insts: vec![
                                 Inst::IntBinImm {
@@ -5203,10 +5196,10 @@ mod tests {
                                 },
                                 Inst::Call {
                                     func: 1,
-                                    args: Box::new([1]),
+                                    args: Box::new([4]),
                                 },
                             ],
-                            term: Terminator::Return(vec![2]),
+                            term: Terminator::Return(vec![5]),
                         },
                     ],
                 },
@@ -5307,7 +5300,6 @@ mod tests {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I64],
                     insts: vec![
                         Inst::ConstF32(1.5f32.to_bits()),

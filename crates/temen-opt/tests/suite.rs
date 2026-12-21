@@ -18,3 +18,10 @@ mod peephole;
 mod sccp;
 mod simplify;
 mod ssa;
+
+/// Shift a hand-built test module whose blocks use 0-based local value indices into canonical
+/// function-flat SSA (`#3496`).
+pub(crate) fn flat(mut m: temen_ir::Module) -> temen_ir::Module {
+    m.shift_blocks_to_flat();
+    m
+}

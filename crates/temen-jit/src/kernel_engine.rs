@@ -3153,6 +3153,14 @@ impl LazyFuncSource {
                     &wire[lo..hi],
                     &stub.params,
                     &stub.results,
+                    |callee| {
+                        stub_module
+                            .funcs
+                            .get(callee as usize)
+                            .map(|f| f.results.len())
+                    },
+                    &stub_module.imports,
+                    &stub_module.types,
                     *object,
                     syms,
                 )
@@ -6852,19 +6860,9 @@ pub fn module_uses_u32_mem_addrs(m: &IrModule) -> bool {
         return false;
     }
     for f in &m.funcs {
-        let mut blk_u32: Vec<Vec<bool>> = Vec::with_capacity(f.blocks.len());
+        let mut flags: Vec<bool> = Vec::new();
         for blk in &f.blocks {
-            let mut flags =
-                Vec::with_capacity(blk.params.len() + blk.captures.len() + blk.insts.len());
-            flags.resize(blk.params.len(), false);
-            for &(anc_blk, anc_val) in &blk.captures {
-                let is_u32 = blk_u32
-                    .get(anc_blk as usize)
-                    .and_then(|v| v.get(anc_val as usize))
-                    .copied()
-                    .unwrap_or(false);
-                flags.push(is_u32);
-            }
+            flags.resize(flags.len() + blk.params.len(), false);
             for inst in &blk.insts {
                 let addr_idx = match inst {
                     Inst::Load { addr, .. }
@@ -6892,7 +6890,6 @@ pub fn module_uses_u32_mem_addrs(m: &IrModule) -> bool {
                     flags.push(produces_u32);
                 }
             }
-            blk_u32.push(flags);
         }
     }
     false
@@ -8276,27 +8273,23 @@ fn compile_kernel_unit_checked(
         });
     type RawFuncSrcLocs = (u32, Vec<(u32, u32, u32)>);
     let mut raw_srclocs: Vec<RawFuncSrcLocs> = Vec::new();
-    type VarLabelMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
+    type VarLabelMap = std::collections::HashMap<u32, Vec<(u32, u32)>>;
     type VarLocRanges = Vec<(u32, u32, crate::VarMachineLoc)>;
     type RawVarLocs = Vec<(u32, Vec<(u32, VarLocRanges)>)>;
     let mut var_meta: Vec<(u32, String, Option<u32>)> = Vec::new();
     let mut var_label_map: VarLabelMap = std::collections::HashMap::new();
     if let Some(di) = m.debug_info.as_ref() {
         for v in &di.vars {
-            let points: Vec<(u32, u32)> = match &v.loc {
-                temen_ir::VarLoc::Ssa { value } => vec![(0, *value)],
-                temen_ir::VarLoc::SsaList(locs) => {
-                    locs.iter().map(|l| (l.block, l.value)).collect()
-                }
+            let values: Vec<u32> = match &v.loc {
+                temen_ir::VarLoc::Ssa { value } => vec![*value],
+                temen_ir::VarLoc::SsaList(locs) => locs.iter().map(|l| l.value).collect(),
                 _ => continue,
             };
             let label = var_meta.len() as u32;
             var_meta.push((v.func, v.name.clone(), v.type_id));
-            for (block, value) in points {
-                var_label_map
-                    .entry((v.func, block))
-                    .or_default()
-                    .push((value, label));
+            let entry = var_label_map.entry(v.func).or_default();
+            for value in values {
+                entry.push((value, label));
             }
         }
     }
@@ -9441,12 +9434,13 @@ struct FreezeCtx<'a> {
     func_idx: u32,
     f: &'a Func,
     layout: temen_ir::frame_layout::FuncRegLayout,
-    /// Deduplicated sorted `(anc_blk, anc_val)` cross-block captures appearing in `f`.
-    captures: Vec<(usize, usize)>,
+    /// Deduplicated sorted flat `ValIdx`s used in a block other than their defining block.
+    captures: Vec<u32>,
     /// Number of 64-bit bitset words per block (`captures.len().div_ceil(64)`).
     words: usize,
     /// Exact CFG backward liveness (`#3395`): bit `k` of `live_in[bi]` is set iff `captures[k]`
-    /// is read by `bi` or by some block reachable from `bi` before `captures[k].0` is re-entered.
+    /// is read by `bi` or by some block reachable from `bi` before `def_blk[captures[k]]` is
+    /// re-entered.
     live_in: Vec<u64>,
     /// Union of `live_in[s]` across all CFG successors `s` of `bi`.
     live_out: Vec<u64>,
@@ -9456,15 +9450,20 @@ impl<'a> FreezeCtx<'a> {
     fn new(m: &IrModule, func_idx: u32, f: &'a Func) -> Option<Self> {
         let layout = temen_ir::frame_layout::compute_func_regs(m, f)?;
         let n = f.blocks.len();
-        let mut captures: Vec<(usize, usize)> = Vec::new();
-        for other in &f.blocks {
-            for &(ab, av) in &other.captures {
-                let abu = ab as usize;
-                let avu = av as usize;
-                if abu < n && layout.block_regs(abu).is_some_and(|r| avu < r.len()) {
-                    captures.push((abu, avu));
+        let mut captures: Vec<u32> = Vec::new();
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bi_u32 = bi as u32;
+            let mut note = |v: &u32| {
+                if let Some(&ab) = layout.val_def_blk.get(*v as usize) {
+                    if ab != bi_u32 && (ab as usize) < n {
+                        captures.push(*v);
+                    }
                 }
+            };
+            for inst in &blk.insts {
+                inst.for_each_operand(&mut note);
             }
+            blk.term.for_each_operand(&mut note);
         }
         captures.sort_unstable();
         captures.dedup();
@@ -9474,16 +9473,26 @@ impl<'a> FreezeCtx<'a> {
         if words > 0 {
             let mut use_bits = vec![0u64; n * words];
             let mut def_bits = vec![0u64; n * words];
-            for (k, &(ab, _)) in captures.iter().enumerate() {
+            for (k, &v) in captures.iter().enumerate() {
+                let ab = layout.val_def_blk[v as usize] as usize;
                 def_bits[ab * words + (k / 64)] |= 1u64 << (k % 64);
             }
             for (bi, blk) in f.blocks.iter().enumerate() {
+                let bi_u32 = bi as u32;
                 let row = bi * words;
-                for &(ab, av) in &blk.captures {
-                    if let Ok(k) = captures.binary_search(&(ab as usize, av as usize)) {
-                        use_bits[row + (k / 64)] |= 1u64 << (k % 64);
+                let mut note = |v: &u32| {
+                    if let Some(&ab) = layout.val_def_blk.get(*v as usize) {
+                        if ab != bi_u32 {
+                            if let Ok(k) = captures.binary_search(v) {
+                                use_bits[row + (k / 64)] |= 1u64 << (k % 64);
+                            }
+                        }
                     }
+                };
+                for inst in &blk.insts {
+                    inst.for_each_operand(&mut note);
                 }
+                blk.term.for_each_operand(&mut note);
             }
             live_in.copy_from_slice(&use_bits);
             loop {
@@ -9561,15 +9570,15 @@ impl<'a> FreezeCtx<'a> {
         false
     }
 
-    fn for_each_live_in(&self, bi: usize, mut cb: impl FnMut(usize, usize)) {
+    fn for_each_live_in(&self, bi: usize, mut cb: impl FnMut(u32)) {
         self.for_each_bit(&self.live_in, bi, &mut cb);
     }
 
-    fn for_each_live_out(&self, bi: usize, mut cb: impl FnMut(usize, usize)) {
+    fn for_each_live_out(&self, bi: usize, mut cb: impl FnMut(u32)) {
         self.for_each_bit(&self.live_out, bi, &mut cb);
     }
 
-    fn for_each_bit(&self, bits: &[u64], bi: usize, cb: &mut impl FnMut(usize, usize)) {
+    fn for_each_bit(&self, bits: &[u64], bi: usize, cb: &mut impl FnMut(u32)) {
         if self.words == 0 {
             return;
         }
@@ -9579,8 +9588,7 @@ impl<'a> FreezeCtx<'a> {
             while word != 0 {
                 let tz = word.trailing_zeros() as usize;
                 let k = w * 64 + tz;
-                let (ab, av) = self.captures[k];
-                cb(ab, av);
+                cb(self.captures[k]);
                 word &= word - 1;
             }
         }
@@ -9615,39 +9623,36 @@ impl SsaVal {
     }
 }
 
-/// Per-IR-block SSA value table for cross-block captures and freeze stubs (`#3400`).
+/// Function-flat SSA value table for cross-block dominance uses and freeze stubs (`#3400`, `#3496`).
 ///
 /// Using direct CLIF `Value`s when `!uses_setjmp` avoids declaring thousands of Cranelift
 /// `Variable`s on unsealed blocks, which previously forced Cranelift's SSA builder to thread
 /// hundreds of speculative loop-header phi parameters across nested loops and blow past the
 /// 16 KiB red-zone stack-frame limit (`validate::x86::RED_ZONE`).
 enum BlockVals {
-    Ssa(Vec<Vec<Value>>),
-    Vars(Vec<Vec<Variable>>),
+    Ssa(Vec<Value>),
+    Vars(Vec<Variable>),
 }
 
 impl BlockVals {
     #[inline]
-    fn read(&self, bi: usize, slot: usize, b: &mut FunctionBuilder) -> Value {
+    fn read(&self, slot: usize, b: &mut FunctionBuilder) -> Value {
         match self {
-            BlockVals::Ssa(vals) => vals[bi][slot],
-            BlockVals::Vars(vars) => b.use_var(vars[bi][slot]),
+            BlockVals::Ssa(vals) => vals[slot],
+            BlockVals::Vars(vars) => b.use_var(vars[slot]),
         }
     }
 
     #[inline]
-    fn define(&mut self, bi: usize, slot: usize, val: Value, b: &mut FunctionBuilder) {
+    fn define(&mut self, slot: usize, val: Value, b: &mut FunctionBuilder) {
         match self {
-            BlockVals::Ssa(vals) => {
-                debug_assert_eq!(vals[bi].len(), slot);
-                vals[bi].push(val);
-            }
-            BlockVals::Vars(vars) => b.def_var(vars[bi][slot], val),
+            BlockVals::Ssa(vals) => vals[slot] = val,
+            BlockVals::Vars(vars) => b.def_var(vars[slot], val),
         }
     }
 
     #[cfg(setjmp_rt)]
-    fn as_vars(&self) -> &[Vec<Variable>] {
+    fn as_vars(&self) -> &[Variable] {
         match self {
             BlockVals::Vars(vars) => vars,
             BlockVals::Ssa(_) => unreachable!("setjmp functions always lower with BlockVals::Vars"),
@@ -9661,7 +9666,7 @@ enum FreezeSite<'a> {
     /// Function-entry safepoint before `block 0`: captures `(0, 0)` with function params.
     Entry { params: &'a [Value] },
     /// Back-edge safepoint to `target` with `edge_args`: captures `(target, 0)` with `target`'s
-    /// block params and dominating ancestor captures.
+    /// block params and dominating ancestor live-ins.
     BackEdge {
         target: u32,
         edge_args: &'a [ValIdx],
@@ -9672,6 +9677,7 @@ enum FreezeSite<'a> {
     Inst {
         bi: usize,
         inst_idx: usize,
+        cur_val: usize,
         include_self_operands: bool,
         vals: &'a [Value],
         block_vals: &'a BlockVals,
@@ -10013,9 +10019,9 @@ fn collect_max_sret_bytes(m: &IrModule, f: &Func, is_pic: bool) -> u32 {
 }
 
 /// Compute CFG reachability from block `0` and check whether all reachable blocks satisfy D74
-/// dominance-certificate order (`parent < bi`, captures from strict ancestors, edges targeting
-/// blocks whose parent dominates the source). Linear O(N + E) via Euler-tour intervals.
-fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
+/// dominance-certificate order (`parent < bi`, cross-block operands from strict ancestors, edges
+/// targeting blocks whose parent dominates the source). Linear O(N + E) via Euler-tour intervals.
+fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) {
     let n = f.blocks.len();
     let mut reachable = vec![false; n];
     if n == 0 {
@@ -10090,11 +10096,23 @@ fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
         if !reachable[bi] {
             continue;
         }
-        for &(ab, _) in &blk.captures {
+        let mut ops_ok = true;
+        let mut check_op = |v: &u32| {
+            let Some(&ab) = def_blk.get(*v as usize) else {
+                ops_ok = false;
+                return;
+            };
             let abu = ab as usize;
-            if abu >= bi || !reachable[abu] || !is_ancestor(abu, bi) {
-                return (reachable, false);
+            if abu != bi && (abu >= bi || !reachable[abu] || !is_ancestor(abu, bi)) {
+                ops_ok = false;
             }
+        };
+        for inst in &blk.insts {
+            inst.for_each_operand(&mut check_op);
+        }
+        blk.term.for_each_operand(&mut check_op);
+        if !ops_ok {
+            return (reachable, false);
         }
         let check_edge = |t: u32| -> bool {
             let ti = t as usize;
@@ -10129,7 +10147,7 @@ fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
 }
 
 type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
-type VarLabelsMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
+type VarLabelsMap = std::collections::HashMap<u32, Vec<(u32, u32)>>;
 
 #[allow(clippy::too_many_arguments)]
 fn lower_func(
@@ -10162,7 +10180,9 @@ fn lower_func(
         return Err(KernelCompileError::Unsupported("setjmp"));
     }
 
-    let (reachable, dom_ok) = compute_reachable_and_dom_ok(f);
+    let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
+    let (def_blk, block_val_starts) = f.def_blocks(&fn_results, &m.imports, &m.types);
+    let (reachable, dom_ok) = compute_reachable_and_dom_ok(f, &def_blk);
     let use_direct_ssa = !uses_setjmp && dom_ok;
 
     let sret = uses_sret(&f.results);
@@ -10174,6 +10194,7 @@ fn lower_func(
         }
     }
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.imports, &m.types);
+    let total_vals = val_types.len();
     let (has_mem, raw_mem_needs) = collect_mem_needs(f);
     let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
         (true, raw_mem_needs)
@@ -10376,28 +10397,19 @@ fn lower_func(
     b.ins()
         .jump(clif_blocks[0].expect("entry block 0 reachable"), &init_args);
 
-    // Track per-block SSA values directly as CLIF `Value`s when `!uses_setjmp` and D74 dominance
-    // holds, falling back to Cranelift `Variable`s only when `setjmp` laundering is needed.
+    // Function-flat SSA value table (`0..total_vals`): direct CLIF `Value`s when `!uses_setjmp`
+    // and D74 dominance holds, falling back to Cranelift `Variable`s only when `setjmp`
+    // laundering is needed.
+    let mut vals: Vec<Value> = vec![Value::from_u32(0); total_vals];
+    let mut ubs: Vec<u64> = vec![temen_ir::bounds::UB_TOP; total_vals];
     let mut block_vals = if use_direct_ssa {
-        let mut ssa = Vec::with_capacity(f.blocks.len());
-        for (bi, _) in f.blocks.iter().enumerate() {
-            if reachable[bi] {
-                ssa.push(Vec::with_capacity(val_types[bi].len()));
-            } else {
-                ssa.push(Vec::new());
-            }
-        }
-        BlockVals::Ssa(ssa)
+        BlockVals::Ssa(vec![Value::from_u32(0); total_vals])
     } else {
-        let mut block_vars: Vec<Vec<Variable>> = Vec::with_capacity(f.blocks.len());
-        for (bi, _blk) in f.blocks.iter().enumerate() {
-            let mut vars = Vec::with_capacity(val_types[bi].len());
-            for &vt in &val_types[bi] {
-                vars.push(b.declare_var(clif_ty(vt)?));
-            }
-            block_vars.push(vars);
+        let mut vars: Vec<Variable> = Vec::with_capacity(total_vals);
+        for &vt in &val_types {
+            vars.push(b.declare_var(clif_ty(vt)?));
         }
-        BlockVals::Vars(block_vars)
+        BlockVals::Vars(vars)
     };
 
     let mut checked = CheckedBases::new(&lctx, uses_setjmp, f.blocks.len());
@@ -10407,23 +10419,31 @@ fn lower_func(
         };
         b.switch_to_block(cb);
         checked.enter(bi, blk.parent as usize);
+        let mut next_slot = block_val_starts[bi] as usize;
         let params: Vec<Value> = b.block_params(cb).to_vec();
-        let mut vals: Vec<Value> = Vec::with_capacity(val_types[bi].len());
-        let mut ubs: Vec<u64> = Vec::with_capacity(val_types[bi].len());
-        for (i, &pv) in params.iter().enumerate() {
-            block_vals.define(bi, i, pv, &mut b);
-            vals.push(pv);
-            ubs.push(temen_ir::bounds::UB_TOP);
+        for &pv in &params {
+            block_vals.define(next_slot, pv, &mut b);
+            vals[next_slot] = pv;
+            ubs[next_slot] = temen_ir::bounds::UB_TOP;
+            next_slot += 1;
         }
-        for (j, &(anc_blk, anc_val)) in blk.captures.iter().enumerate() {
-            let cv = block_vals.read(anc_blk as usize, anc_val as usize, &mut b);
-            let slot = params.len() + j;
-            block_vals.define(bi, slot, cv, &mut b);
-            vals.push(cv);
-            ubs.push(temen_ir::bounds::UB_TOP);
+        // In `setjmp` / `!dom_ok` mode (`BlockVals::Vars`), refresh any cross-block operands read
+        // by this block from their Cranelift `Variable` so values laundered across `_setjmp` stay
+        // fresh in `vals`.
+        if !use_direct_ssa {
+            let bi_u32 = bi as u32;
+            let mut reload = |v: &u32| {
+                let vi = *v as usize;
+                if vi < def_blk.len() && def_blk[vi] != bi_u32 {
+                    vals[vi] = block_vals.read(vi, &mut b);
+                }
+            };
+            for inst in &blk.insts {
+                inst.for_each_operand(&mut reload);
+            }
+            blk.term.for_each_operand(&mut reload);
         }
 
-        let mut next_slot = vals.len();
         for (inst_idx, inst) in blk.insts.iter().enumerate() {
             if let Some(map) = srclocs {
                 if let Some(&loc) = map.get(&(func_idx, bi as u32, inst_idx as u32)) {
@@ -10432,10 +10452,21 @@ fn lower_func(
             }
             if let Inst::SetJmp { buf } = inst {
                 checked.forget();
-                let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vals)?;
-                block_vals.define(bi, next_slot, r, &mut b);
-                vals.push(r);
-                ubs.push(temen_ir::bounds::UB_TOP);
+                let r = emit_setjmp(
+                    &mut b,
+                    &lctx,
+                    f,
+                    bi,
+                    inst_idx,
+                    next_slot,
+                    &def_blk,
+                    *buf,
+                    &mut vals,
+                    &block_vals,
+                )?;
+                block_vals.define(next_slot, r, &mut b);
+                vals[next_slot] = r;
+                ubs[next_slot] = temen_ir::bounds::UB_TOP;
                 next_slot += 1;
                 continue;
             }
@@ -10444,6 +10475,7 @@ fn lower_func(
                 &lctx,
                 bi,
                 inst_idx,
+                next_slot,
                 inst,
                 &vals,
                 &ubs,
@@ -10474,26 +10506,16 @@ fn lower_func(
                     _ => temen_ir::bounds::ub_of(inst, &ubs),
                 };
                 checked.note(v, inst, &vals);
-                block_vals.define(bi, next_slot, v, &mut b);
-                vals.push(v);
-                ubs.push(ub);
+                block_vals.define(next_slot, v, &mut b);
+                vals[next_slot] = v;
+                ubs[next_slot] = ub;
                 next_slot += 1;
             } else {
                 for v in produced {
-                    block_vals.define(bi, next_slot, v, &mut b);
-                    vals.push(v);
-                    ubs.push(temen_ir::bounds::UB_TOP);
+                    block_vals.define(next_slot, v, &mut b);
+                    vals[next_slot] = v;
+                    ubs[next_slot] = temen_ir::bounds::UB_TOP;
                     next_slot += 1;
-                }
-            }
-        }
-
-        if let Some(map) = var_labels {
-            if let Some(points) = map.get(&(func_idx, bi as u32)) {
-                for &(value, label) in points {
-                    if let Some(&v) = vals.get(value as usize) {
-                        b.set_val_label(v, cranelift_codegen::ir::ValueLabel::from_u32(label));
-                    }
                 }
             }
         }
@@ -10508,6 +10530,17 @@ fn lower_func(
             &clif_blocks,
         )?;
         checked.leave(bi);
+    }
+
+    if let Some(map) = var_labels {
+        if let Some(points) = map.get(&func_idx) {
+            for &(value, label) in points {
+                let vi = value as usize;
+                if vi < def_blk.len() && clif_blocks[def_blk[vi] as usize].is_some() {
+                    b.set_val_label(vals[vi], cranelift_codegen::ir::ValueLabel::from_u32(label));
+                }
+            }
+        }
     }
 
     // Trap block (only emitted if at least one `emit_jump_trap` created it): flush register-cached
@@ -10566,8 +10599,8 @@ fn emit_jump_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, tc: Value) {
     b.ins().jump(tb, &[BlockArg::Value(tc)]);
 }
 
-/// Emit `Inst::SetJmp` with `#2537`/`#2652` explicit stack-slot laundering of every live IR value,
-/// ancestor capture variable, and context variable across the inline `_setjmp(slot)` call.
+/// Emit `Inst::SetJmp` with `#2537`/`#2652` explicit stack-slot laundering of every live IR value
+/// and context variable across the inline `_setjmp(slot)` call.
 #[allow(clippy::too_many_arguments)]
 fn emit_setjmp(
     b: &mut FunctionBuilder,
@@ -10575,45 +10608,29 @@ fn emit_setjmp(
     f: &Func,
     bi: usize,
     inst_idx: usize,
+    cur_val: usize,
+    def_blk: &[u32],
     buf: ValIdx,
     vals: &mut [Value],
     block_vals: &BlockVals,
 ) -> Result<Value, KernelCompileError> {
     #[cfg(not(setjmp_rt))]
     {
-        let _ = (b, lctx, f, bi, inst_idx, buf, vals, block_vals);
+        let _ = (
+            b, lctx, f, bi, inst_idx, cur_val, def_blk, buf, vals, block_vals,
+        );
         Err(KernelCompileError::Unsupported("setjmp"))
     }
     #[cfg(setjmp_rt)]
     {
         const STRIDE: usize = 16; // 16-byte aligned so v128 values fit natively.
-        let block_vars = block_vals.as_vars();
+        let vars = block_vals.as_vars();
         let bufv = vals[buf as usize];
         let blk = &f.blocks[bi];
 
-        // 1. Collect live local values in `blk` (used after `inst_idx` or captured by any block).
-        let mut live_local = std::collections::BTreeSet::new();
-        let defined = vals.len();
-        let mut note = |v: &u32| {
-            let i = *v as usize;
-            if i < defined {
-                live_local.insert(i);
-            }
-        };
-        for inst in &blk.insts[inst_idx + 1..] {
-            inst.for_each_operand(&mut note);
-        }
-        blk.term.for_each_operand(&mut note);
-        for other in &f.blocks {
-            for &(ab, av) in &other.captures {
-                if ab as usize == bi && (av as usize) < defined {
-                    live_local.insert(av as usize);
-                }
-            }
-        }
-
-        // 2. Collect strict ancestors of `bi` so we can launder ancestor `block_vars` captured by
-        //    any block dominated by `bi`.
+        // 1. Collect strict ancestors of `bi` so we can launder every defined value (in `bi` or
+        //    any strict ancestor of `bi`) that may be read later in `bi` or in any block dominated
+        //    by `bi`.
         let mut strict_ancestors = std::collections::BTreeSet::new();
         {
             let mut cur = bi;
@@ -10623,9 +10640,25 @@ fn emit_setjmp(
                 cur = p;
             }
         }
-        let mut live_anc_vars: Vec<Variable> = Vec::new();
-        let mut seen_anc = std::collections::BTreeSet::new();
+        let mut live_vals = std::collections::BTreeSet::new();
+        let mut note_if_defined = |v: &u32| {
+            let vi = *v as usize;
+            if vi >= def_blk.len() {
+                return;
+            }
+            let db = def_blk[vi] as usize;
+            if (db == bi && vi < cur_val) || strict_ancestors.contains(&db) {
+                live_vals.insert(vi);
+            }
+        };
+        for inst in &blk.insts[inst_idx + 1..] {
+            inst.for_each_operand(&mut note_if_defined);
+        }
+        blk.term.for_each_operand(&mut note_if_defined);
         for (other_i, other) in f.blocks.iter().enumerate() {
+            if other_i == bi {
+                continue;
+            }
             // Check if `bi` dominates `other_i`.
             let mut dom = false;
             let mut cur = other_i;
@@ -10642,15 +10675,13 @@ fn emit_setjmp(
             if !dom {
                 continue;
             }
-            for &(ab, av) in &other.captures {
-                let abu = ab as usize;
-                if strict_ancestors.contains(&abu) && seen_anc.insert((abu, av as usize)) {
-                    live_anc_vars.push(block_vars[abu][av as usize]);
-                }
+            for inst in &other.insts {
+                inst.for_each_operand(&mut note_if_defined);
             }
+            other.term.for_each_operand(&mut note_if_defined);
         }
 
-        // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
+        // 2. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
         //    and `demand_page` table pointer). `fuel_ptr`/`fuel_rem` are flushed before `_setjmp`
         //    and reloaded fresh after it returns (covering both initial return and `longjmp`).
         let mut ctx_vars = vec![lctx.vmctx.as_var(), lctx.mem_guard.as_var()];
@@ -10678,14 +10709,10 @@ fn emit_setjmp(
             ctx_vars.push(lctx.dyn_limits[&k].as_var());
         }
 
-        let local_list: Vec<(usize, Type)> = live_local
-            .into_iter()
-            .map(|i| (i, b.func.dfg.value_type(vals[i])))
-            .collect();
-        let mut anc_saved: Vec<(Variable, Type, Value)> = Vec::with_capacity(live_anc_vars.len());
-        for var in live_anc_vars {
-            let v = b.use_var(var);
-            anc_saved.push((var, b.func.dfg.value_type(v), v));
+        let mut val_saved: Vec<(usize, Type, Value)> = Vec::with_capacity(live_vals.len());
+        for vi in live_vals {
+            let v = b.use_var(vars[vi]);
+            val_saved.push((vi, b.func.dfg.value_type(v), v));
         }
         let mut ctx_saved: Vec<(Variable, Type, Value)> = Vec::with_capacity(ctx_vars.len());
         for var in ctx_vars {
@@ -10693,18 +10720,14 @@ fn emit_setjmp(
             ctx_saved.push((var, b.func.dfg.value_type(v), v));
         }
 
-        let total = local_list.len() + anc_saved.len() + ctx_saved.len();
+        let total = val_saved.len() + ctx_saved.len();
         let slot = b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             (total * STRIDE) as u32,
             4,
         ));
         let mut k = 0usize;
-        for &(i, _) in &local_list {
-            b.ins().stack_store(vals[i], slot, (k * STRIDE) as i32);
-            k += 1;
-        }
-        for &(_, _, v) in &anc_saved {
+        for &(_, _, v) in &val_saved {
             b.ins().stack_store(v, slot, (k * STRIDE) as i32);
             k += 1;
         }
@@ -10713,7 +10736,7 @@ fn emit_setjmp(
             k += 1;
         }
 
-        // 4. Flush register-cached fuel, allocate checkpoint slot, and call libc `_setjmp` inline.
+        // 3. Flush register-cached fuel, allocate checkpoint slot, and call libc `_setjmp` inline.
         emit_fuel_flush(b, lctx);
         let vm = lctx.vmctx.read(b);
         let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
@@ -10722,17 +10745,12 @@ fn emit_setjmp(
         let c2 = b.ins().call(lctx.thunks.setjmp, &[jbuf]);
         let r = b.inst_results(c2)[0];
 
-        // 5. Reload all laundered values and redefine SSA Variables before reading vmctx trap.
+        // 4. Reload all laundered values and redefine SSA Variables before reading vmctx trap.
         let mut k = 0usize;
-        for &(i, ty) in &local_list {
+        for &(vi, ty, _) in &val_saved {
             let v = b.ins().stack_load(ty, slot, (k * STRIDE) as i32);
-            vals[i] = v;
-            b.def_var(block_vars[bi][i], v);
-            k += 1;
-        }
-        for &(var, ty, _) in &anc_saved {
-            let v = b.ins().stack_load(ty, slot, (k * STRIDE) as i32);
-            b.def_var(var, v);
+            vals[vi] = v;
+            b.def_var(vars[vi], v);
             k += 1;
         }
         for &(var, ty, _) in &ctx_saved {
@@ -10790,7 +10808,7 @@ fn emit_freeze_stub(
         FreezeSite::Entry { params } => {
             let mut live = std::collections::BTreeMap::new();
             for (i, &pv) in params.iter().enumerate() {
-                if let Some(reg) = fctx.layout.val_reg(0, i) {
+                if let Some(reg) = fctx.layout.val_reg(i) {
                     live.insert(reg, pv);
                 }
             }
@@ -10804,16 +10822,16 @@ fn emit_freeze_stub(
         } => {
             let t = target as usize;
             let mut live = std::collections::BTreeMap::new();
-            for (k, &arg_idx) in edge_args.iter().enumerate() {
-                if let Some(reg) = fctx.layout.val_reg(t, k) {
-                    live.insert(reg, vals[arg_idx as usize]);
+            if let Some(base) = fctx.layout.param_base(t) {
+                for (k, &arg_idx) in edge_args.iter().enumerate() {
+                    live.insert(base + k as u32, vals[arg_idx as usize]);
                 }
             }
-            fctx.for_each_live_in(t, |anc, av| {
+            fctx.for_each_live_in(t, |v| {
+                let anc = fctx.layout.val_def_blk[v as usize] as usize;
                 if fctx.strictly_dominates(anc, t) {
-                    let reg = fctx.layout.val_reg(anc, av).unwrap();
-                    live.entry(reg)
-                        .or_insert_with(|| block_vals.read(anc, av, b));
+                    live.entry(v)
+                        .or_insert_with(|| block_vals.read(v as usize, b));
                 }
             });
             (target, 0, live)
@@ -10821,17 +10839,21 @@ fn emit_freeze_stub(
         FreezeSite::Inst {
             bi,
             inst_idx,
+            cur_val,
             include_self_operands,
             vals,
             block_vals,
         } => {
             let blk = &fctx.f.blocks[bi];
-            let defined = vals.len();
             let mut live_local = std::collections::BTreeSet::new();
             let mut note = |v: &u32| {
-                let i = *v as usize;
-                if i < defined {
-                    live_local.insert(i);
+                let vi = *v as usize;
+                if let Some(&db) = fctx.layout.val_def_blk.get(vi) {
+                    if (db as usize == bi && vi < cur_val)
+                        || fctx.strictly_dominates(db as usize, bi)
+                    {
+                        live_local.insert(vi);
+                    }
                 }
             };
             let start = if include_self_operands {
@@ -10844,21 +10866,18 @@ fn emit_freeze_stub(
             }
             blk.term.for_each_operand(&mut note);
             let mut live = std::collections::BTreeMap::new();
-            let bi_regs = fctx.layout.block_regs(bi).unwrap();
-            for av in live_local {
-                let reg = bi_regs[av];
-                live.insert(reg, vals[av]);
+            for vi in live_local {
+                live.insert(vi as u32, vals[vi]);
             }
-            fctx.for_each_live_out(bi, |ab, av| {
+            fctx.for_each_live_out(bi, |v| {
+                let vi = v as usize;
+                let ab = fctx.layout.val_def_blk[vi] as usize;
                 if ab == bi {
-                    if av < defined {
-                        let reg = bi_regs[av];
-                        live.entry(reg).or_insert(vals[av]);
+                    if vi < cur_val {
+                        live.entry(v).or_insert(vals[vi]);
                     }
                 } else if fctx.strictly_dominates(ab, bi) {
-                    let reg = fctx.layout.val_reg(ab, av).unwrap();
-                    live.entry(reg)
-                        .or_insert_with(|| block_vals.read(ab, av, b));
+                    live.entry(v).or_insert_with(|| block_vals.read(vi, b));
                 }
             });
             (bi as u32, inst_idx as u32, live)
@@ -11637,6 +11656,7 @@ fn lower_inst(
     lctx: &LowerCtx,
     bi: usize,
     inst_idx: usize,
+    cur_val: usize,
     inst: &Inst,
     vals: &[Value],
     ubs: &[u64],
@@ -11647,6 +11667,7 @@ fn lower_inst(
     let site_reexec = FreezeSite::Inst {
         bi,
         inst_idx,
+        cur_val,
         include_self_operands: true,
         vals,
         block_vals,
@@ -11654,6 +11675,7 @@ fn lower_inst(
     let site_post = FreezeSite::Inst {
         bi,
         inst_idx,
+        cur_val,
         include_self_operands: false,
         vals,
         block_vals,
@@ -13949,17 +13971,17 @@ block 0 (vn: i64) {
   vo = i64.const 1
   br 1 (vz, vo, vz)
 }
-block 1 (va: i64, vb: i64, vi: i64, vn = 0.vn) {
+block 1 (va: i64, vb: i64, vi: i64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (va = 1.va, vb = 1.vb, vi = 1.vi) {
+block 2 in 1 () {
   vnext = i64.add va vb
   vone = i64.const 1
   vi1 = i64.add vi vone
   br 1 (vb, vnext, vi1)
 }
-block 3 in 1 (va = 1.va) {
+block 3 in 1 () {
   vp = i64.const 16448
   i64.store vp va
   vr = i64.load vp
@@ -14001,11 +14023,11 @@ block 0 (vbase: i64, vn: i64) {
   vz = i64.const 0
   br 1 (vz, vz)
 }
-block 1 (vi: i64, vacc: i64, vbase = 0.vbase, vn = 0.vn) {
+block 1 (vi: i64, vacc: i64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (vi = 1.vi, vacc = 1.vacc, vbase = 0.vbase) {
+block 2 in 1 () {
   v3 = i64.const 3
   voff = i64.shl vi v3
   vptr = i64.add vbase voff
@@ -14015,7 +14037,7 @@ block 2 in 1 (vi = 1.vi, vacc = 1.vacc, vbase = 0.vbase) {
   vi1 = i64.add vi v1
   br 1 (vi1, vacc1)
 }
-block 3 in 1 (vacc = 1.vacc) {
+block 3 in 1 () {
   return vacc
 }
 }
@@ -14029,11 +14051,11 @@ block 0 (vxbase: i64, vybase: i64, vn: i64, va: f64) {
   vfz = f64.const 0.0
   br 1 (vz, vfz)
 }
-block 1 (vi: i64, vsum: f64, vxbase = 0.vxbase, vybase = 0.vybase, vn = 0.vn, va = 0.va) {
+block 1 (vi: i64, vsum: f64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (vi = 1.vi, vsum = 1.vsum, vxbase = 0.vxbase, vybase = 0.vybase, va = 0.va) {
+block 2 in 1 () {
   v3 = i64.const 3
   voff = i64.shl vi v3
   vpx = i64.add vxbase voff
@@ -14047,7 +14069,7 @@ block 2 in 1 (vi = 1.vi, vsum = 1.vsum, vxbase = 0.vxbase, vybase = 0.vybase, va
   vi1 = i64.add vi v1
   br 1 (vi1, vsum1)
 }
-block 3 in 1 (vsum = 1.vsum) {
+block 3 in 1 () {
   return vsum
 }
 }
@@ -14060,17 +14082,17 @@ block 0 (vcur: i64, vn: i64) {
   vz = i64.const 0
   br 1 (vz, vcur)
 }
-block 1 (vi: i64, vcur: i64, vn = 0.vn) {
+block 1 (vi: i64, vcur: i64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (vi = 1.vi, vcur = 1.vcur) {
+block 2 in 1 () {
   vnxt = call 1 (vcur)
   v1 = i64.const 1
   vi1 = i64.add vi v1
   br 1 (vi1, vnxt)
 }
-block 3 in 1 (vcur = 1.vcur) {
+block 3 in 1 () {
   return vcur
 }
 }
@@ -15623,10 +15645,10 @@ block 2 (n: i64, f: f64, vv: v128) {
     fn freeze_ctx_exact_backward_liveness_3395() {
         use temen_ir::{BinOp, Block, Func, Inst, IntTy, Module, Terminator, ValType};
         // Diamond CFG:
-        //   b0 (cond: i32) -> defines v1=10, v2=20, v3=30; br_if cond b1 else b2
-        //   b1 (parent 0, captures (0,1)) -> uses (0,1); br b3
-        //   b2 (parent 0, captures (0,2)) -> uses (0,2); br b3
-        //   b3 (parent 0, captures (0,3)) -> returns (0,3)
+        //   b0 (v0: i32) -> defines v1=10, v2=20, v3=30; br_if v0 b1 else b2
+        //   b1 (parent 0) -> uses v1; br b3
+        //   b2 (parent 0) -> uses v2; br b3
+        //   b3 (parent 0) -> returns v3
         let f = Func {
             params: vec![ValType::I32],
             results: vec![ValType::I64],
@@ -15634,7 +15656,6 @@ block 2 (n: i64, f: f64, vv: v128) {
                 Block {
                     params: vec![ValType::I32],
                     parent: 0,
-                    captures: vec![],
                     insts: vec![Inst::ConstI64(10), Inst::ConstI64(20), Inst::ConstI64(30)],
                     term: Terminator::BrIf {
                         cond: 0,
@@ -15647,12 +15668,11 @@ block 2 (n: i64, f: f64, vv: v128) {
                 Block {
                     params: vec![],
                     parent: 0,
-                    captures: vec![(0, 1)],
                     insts: vec![Inst::IntBin {
                         ty: IntTy::I64,
                         op: BinOp::Add,
-                        a: 0,
-                        b: 0,
+                        a: 1,
+                        b: 1,
                     }],
                     term: Terminator::Br {
                         target: 3,
@@ -15662,12 +15682,11 @@ block 2 (n: i64, f: f64, vv: v128) {
                 Block {
                     params: vec![],
                     parent: 0,
-                    captures: vec![(0, 2)],
                     insts: vec![Inst::IntBin {
                         ty: IntTy::I64,
                         op: BinOp::Add,
-                        a: 0,
-                        b: 0,
+                        a: 2,
+                        b: 2,
                     }],
                     term: Terminator::Br {
                         target: 3,
@@ -15677,9 +15696,8 @@ block 2 (n: i64, f: f64, vv: v128) {
                 Block {
                     params: vec![],
                     parent: 0,
-                    captures: vec![(0, 3)],
                     insts: vec![],
-                    term: Terminator::Return(vec![0]),
+                    term: Terminator::Return(vec![3]),
                 },
             ],
         };
@@ -15689,22 +15707,22 @@ block 2 (n: i64, f: f64, vv: v128) {
 
         let collect_in = |bi: usize| {
             let mut v = Vec::new();
-            fctx.for_each_live_in(bi, |a, b| v.push((a, b)));
+            fctx.for_each_live_in(bi, |val| v.push(val));
             v
         };
         let collect_out = |bi: usize| {
             let mut v = Vec::new();
-            fctx.for_each_live_out(bi, |a, b| v.push((a, b)));
+            fctx.for_each_live_out(bi, |val| v.push(val));
             v
         };
         assert_eq!(collect_in(0), vec![]);
-        assert_eq!(collect_out(0), vec![(0, 1), (0, 2), (0, 3)]);
-        // Sibling captures `(0, 2)` and `(0, 1)` must NOT leak into the opposite branch.
-        assert_eq!(collect_in(1), vec![(0, 1), (0, 3)]);
-        assert_eq!(collect_out(1), vec![(0, 3)]);
-        assert_eq!(collect_in(2), vec![(0, 2), (0, 3)]);
-        assert_eq!(collect_out(2), vec![(0, 3)]);
-        assert_eq!(collect_in(3), vec![(0, 3)]);
+        assert_eq!(collect_out(0), vec![1, 2, 3]);
+        // Sibling values `v2` and `v1` must NOT leak into the opposite branch.
+        assert_eq!(collect_in(1), vec![1, 3]);
+        assert_eq!(collect_out(1), vec![3]);
+        assert_eq!(collect_in(2), vec![2, 3]);
+        assert_eq!(collect_out(2), vec![3]);
+        assert_eq!(collect_in(3), vec![3]);
         assert_eq!(collect_out(3), vec![]);
     }
 
@@ -17263,7 +17281,7 @@ block 5 () {
         // variable across every loop header and blew past `RED_ZONE = 0x4000`.
         const LOOPS: usize = 64;
         let mut blocks: Vec<Block> = Vec::with_capacity(1 + LOOPS * 2 + 1);
-        // block 0: params (base: i64, n: i64), defines 8 ancestor values `v2..v9` (derived addrs).
+        // block 0: params (v0=base: i64, v1=n: i64), defines 8 ancestor values `v2..v9` (derived addrs).
         let mut b0_insts = Vec::new();
         for k in 0..8i64 {
             b0_insts.push(Inst::IntBinImm {
@@ -17275,7 +17293,6 @@ block 5 () {
         }
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts: b0_insts,
             term: Terminator::Br {
@@ -17283,72 +17300,80 @@ block 5 () {
                 args: vec![1, 0], // (iter = n, acc = base)
             },
         });
+        let mut next_v: u32 = 10; // block 0 defined v0..v9
         for i in 0..LOOPS {
             let hdr = (1 + i * 2) as u32;
             let body = hdr + 1;
             let next_hdr = body + 1;
             let parent = if i == 0 { 0 } else { hdr - 2 };
-            let mut caps = vec![(0u32, 1u32), (0u32, 2 + (i as u32 % 8))];
-            if i > 0 {
-                caps.push((hdr - 2, 0));
-                caps.push((hdr - 2, 1));
-            }
+            let addr_v = 2 + (i as u32 % 8);
+            // hdr params: iter_v, acc_v; insts: c0, cmp
+            let iter_v = next_v;
+            let acc_v = next_v + 1;
+            let c0_v = next_v + 2;
+            let cmp_v = next_v + 3;
+            next_v += 4;
             let c0 = Inst::ConstI64(0);
-            let done_val = (2 + caps.len()) as u32;
             let cmp = Inst::IntCmp {
                 ty: IntTy::I64,
                 op: CmpOp::Eq,
-                a: 0,
-                b: done_val,
+                a: iter_v,
+                b: c0_v,
             };
             blocks.push(Block {
                 parent,
-                captures: caps,
                 params: vec![ValType::I64, ValType::I64],
                 insts: vec![c0, cmp],
                 term: Terminator::BrIf {
-                    cond: done_val + 1,
+                    cond: cmp_v,
                     then_blk: next_hdr,
-                    then_args: if i + 1 == LOOPS { vec![1] } else { vec![2, 1] },
+                    then_args: if i + 1 == LOOPS {
+                        vec![acc_v]
+                    } else {
+                        vec![1, acc_v] // n is flat v1
+                    },
                     else_blk: body,
                     else_args: vec![],
                 },
             });
-            let body_caps = vec![(hdr, 0), (hdr, 1), (0, 2 + (i as u32 % 8))];
+            // body: load, new_acc, new_iter
+            let load_v = next_v;
+            let new_acc_v = next_v + 1;
+            let new_iter_v = next_v + 2;
+            next_v += 3;
             let load = Inst::Load {
                 op: LoadOp::I64,
-                addr: 2,
+                addr: addr_v,
                 offset: 0,
             };
             let new_acc = Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
-                a: 1,
-                b: 3,
+                a: acc_v,
+                b: load_v,
             };
             let new_iter = Inst::IntBinImm {
                 ty: IntTy::I64,
                 op: BinOp::Sub,
-                a: 0,
+                a: iter_v,
                 imm: 1,
             };
             blocks.push(Block {
                 parent: hdr,
-                captures: body_caps,
                 params: vec![],
                 insts: vec![load, new_acc, new_iter],
                 term: Terminator::Br {
                     target: hdr,
-                    args: vec![5, 4],
+                    args: vec![new_iter_v, new_acc_v],
                 },
             });
         }
+        let exit_v = next_v;
         blocks.push(Block {
             parent: (1 + (LOOPS - 1) * 2) as u32,
-            captures: vec![],
             params: vec![ValType::I64],
             insts: vec![],
-            term: Terminator::Return(vec![0]),
+            term: Terminator::Return(vec![exit_v]),
         });
 
         let mut init = Vec::with_capacity(64);
@@ -17434,7 +17459,6 @@ block 5 () {
             results: callee_results,
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64],
                 insts: callee_insts,
                 term: Terminator::Return(callee_rets),
@@ -17481,7 +17505,6 @@ block 5 () {
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64],
                 insts: caller_insts,
                 term: Terminator::Return(vec![acc]),
@@ -17563,7 +17586,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::I64],
-                captures: vec![],
                 insts: vec![
                     Inst::ConstI64(10),
                     Inst::IntBin {
@@ -17583,7 +17605,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::Ref],
-                captures: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             }],
@@ -17595,7 +17616,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::I32],
-                captures: vec![],
                 insts: vec![
                     Inst::ConstI32(1),
                     Inst::IntBin {
@@ -17615,7 +17635,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::Cap],
-                captures: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             }],
@@ -17627,7 +17646,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::I64],
-                captures: vec![],
                 insts: vec![
                     Inst::ConstI64(1),
                     Inst::IntBin {
@@ -17668,7 +17686,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::I64],
-                captures: vec![],
                 insts: vec![
                     Inst::ConstI32(1),
                     Inst::ConstI32(2),
@@ -17687,7 +17704,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::V128],
-                captures: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             }],
@@ -17699,7 +17715,6 @@ block 5 () {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::F64, ValType::F64],
-                captures: vec![],
                 insts: vec![Inst::FBin {
                     op: FBinOp::Add,
                     ty: FloatTy::F64,

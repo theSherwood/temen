@@ -5,18 +5,19 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    cap_id, data_funcref_targets, import_slot_mut, trap_body, CallIndirect, CapCall, Data,
+    cap_id, data_funcref_targets, import_slot_mut, trap_body, Block, CallIndirect, CapCall, Data,
     DataExport, DataFuncref, DataPtr, DataPtrTarget, DebugInfo, Export, Field, Func, FuncIdx,
     FuncName, FuncType, IfaceOp, ImplExport, Import, ImportShape, Inst, Loc, Memory, Module,
     Terminator, TypeDef, TypeEntry, TypeId, VarInfo, VarLoc, GLOBAL_SCOPE, HEAP_BASE_SYM,
     POWERBOX_STACK_ALIGN, POWERBOX_STACK_RESERVE, TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
 };
 #[cfg(test)]
-use crate::{powerbox_entry_sp, Block, CallSym, DataSym, ImportMode, ValType};
+use crate::{powerbox_entry_sp, CallSym, DataSym, ImportMode, ValType};
 
 /// A capability binding resolved from an import name at link time (§7 / DESIGN.md §22): the
 /// concrete interface `type_id` and operation `op` a name bound to. Returned by the resolver
@@ -213,35 +214,34 @@ pub fn resolve_imports_with(
     let imports = out.imports.clone();
     let types = out.types.clone();
     for f in &mut out.funcs {
-        for b in &mut f.blocks {
-            // Map each value index to its defining instruction (block params and captures → `None`)
-            // — a `Slot` import patches the `ConstI32` that defines its handle operand, so we may need
-            // to reach a *different* instruction than the `CallSym` we're rewriting.
-            let mut def_of: Vec<Option<usize>> = vec![None; b.inputs()];
+        // Map each flat ValIdx to its defining `(block_idx, inst_idx)` (block params -> `None`).
+        let mut def_of: Vec<Option<(usize, usize)>> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            def_of.resize(def_of.len() + b.params.len(), None);
             for (p, inst) in b.insts.iter().enumerate() {
                 for _ in 0..inst.result_count(&fn_results, &imports, &types) {
-                    def_of.push(Some(p));
+                    def_of.push(Some((bi, p)));
                 }
             }
-            for i in 0..b.insts.len() {
-                let (import, handle) = match &b.insts[i] {
+        }
+        for bi in 0..f.blocks.len() {
+            let ninsts = f.blocks[bi].insts.len();
+            for i in 0..ninsts {
+                let (import, handle) = match &f.blocks[bi].insts[i] {
                     Inst::CallSym(c) => (c.import, c.handle),
                     _ => continue,
                 };
                 let bind = *bound
                     .get(import as usize)
                     .ok_or(ImportError::BadImportIndex(import))?;
-                // Derive the interned `types` signature index canonically from `imports[import]`
-                // (op 0) rather than carrying a redundant `.sig` copy on `CallSym` (`#3492`).
                 let sig = crate::import_op_sig_idx(&imports, &types, import, 0)
                     .map(|(t, _)| t)
                     .ok_or(ImportError::BadImportIndex(import))?;
-                // Pull the call's args out of the placeholder so we can rebuild it.
-                let args = match &mut b.insts[i] {
+                let args = match &mut f.blocks[bi].insts[i] {
                     Inst::CallSym(c) => core::mem::take(&mut c.args),
                     _ => unreachable!(),
                 };
-                b.insts[i] = match bind {
+                let replacement = match bind {
                     Resolved::Cap(cap) => Inst::CapCall(Box::new(CapCall {
                         type_id: cap.type_id,
                         op: cap.op,
@@ -249,12 +249,9 @@ pub fn resolve_imports_with(
                         handle,
                         args,
                     })),
-                    // Static-link a function symbol → a direct call (handle unused; sig re-checked).
                     Resolved::Func(func) => Inst::Call { func, args },
-                    // Dynamic-link a function symbol → a `call.dyn` through the table slot: patch
-                    // the handle's `ConstI32` placeholder to `slot` and reuse it as the index.
                     Resolved::Slot(slot) => {
-                        patch_placeholder(&mut b.insts, &def_of, handle, slot as i32)?;
+                        patch_placeholder(&mut f.blocks, &def_of, handle, slot as i32)?;
                         Inst::CallIndirect(Box::new(CallIndirect {
                             ty: sig,
                             idx: handle,
@@ -262,6 +259,7 @@ pub fn resolve_imports_with(
                         }))
                     }
                 };
+                f.blocks[bi].insts[i] = replacement;
             }
         }
     }
@@ -269,21 +267,21 @@ pub fn resolve_imports_with(
     Ok(out)
 }
 
-/// Patch the `ConstI32` placeholder defining value `handle` to `value` — the [`Resolved::Slot`]
-/// rewrite. Fails closed if the operand's defining instruction is not a `ConstI32` in the same
-/// block (a block param, or hoisted).
+/// Patch the `ConstI32` placeholder defining flat value `handle` to `value` — the
+/// [`Resolved::Slot`] rewrite. Fails closed if the operand's defining instruction is not a
+/// `ConstI32`.
 fn patch_placeholder(
-    insts: &mut [Inst],
-    def_of: &[Option<usize>],
+    blocks: &mut [Block],
+    def_of: &[Option<(usize, usize)>],
     handle: u32,
     value: i32,
 ) -> Result<(), ImportError> {
-    let def = def_of
+    let (bi, def) = def_of
         .get(handle as usize)
         .copied()
         .flatten()
         .ok_or(ImportError::SlotHandleNotConst)?;
-    match &mut insts[def] {
+    match &mut blocks[bi].insts[def] {
         Inst::ConstI32(c) => {
             *c = value;
             Ok(())
@@ -2019,7 +2017,6 @@ mod import_tests {
         };
         let block = Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // v0 = a capability handle
             insts: vec![
                 Inst::ConstI64(0), // v1 = buf
@@ -2252,7 +2249,6 @@ mod link_layout_tests {
                     results: vec![],
                     blocks: vec![Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::DataTop], // v0 = data.top (dead; marks has_data_top)
                         term: Terminator::Return(vec![]),
@@ -2344,7 +2340,6 @@ mod load_unit_tests {
                 results: vec![ValType::I64, ValType::I64, ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![
                         Inst::DataSelf {

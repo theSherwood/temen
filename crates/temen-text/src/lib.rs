@@ -437,22 +437,17 @@ fn print_func_at(
         types(&f.results)
     );
     line += 1;
+    let mut next: u32 = 0; // function-flat SSA value index (#3496)
     for (bi, b) in f.blocks.iter().enumerate() {
         // Block header: its parent in the dominance certificate when that is not the entry, then
-        // its named, typed params (indices 0..k) and its captures, each named for the value of an
-        // earlier block it takes (`v5 = 2.v3`, #2454).
-        let mut inputs: Vec<String> = b
+        // its named, typed params (`vN: type`).
+        let inputs: Vec<String> = b
             .params
             .iter()
             .enumerate()
-            .map(|(i, t)| format!("v{}: {}", i, t.as_str()))
+            .map(|(i, t)| format!("v{}: {}", next + i as u32, t.as_str()))
             .collect();
-        inputs.extend(
-            b.captures
-                .iter()
-                .enumerate()
-                .map(|(j, &(a, v))| format!("v{} = {a}.v{v}", b.params.len() + j)),
-        );
+        next += b.params.len() as u32;
         let parent = match b.parent {
             0 => String::new(),
             p => format!(" in {p}"),
@@ -460,11 +455,10 @@ fn print_func_at(
         let _ = writeln!(s, "  block {bi}{parent} ({}) {{", inputs.join(", "));
         line += 1;
 
-        let mut next = b.inputs() as u32; // next value index in this block
-                                          // The value index of the immediately-preceding instruction when it is an `i32.const 0` — the
-                                          // ignored dispatch handle a `self.*` sugar CapCall points at. Lets the printer spell the
-                                          // sugar only when its handle is that adjacent const (so parse re-pairs them exactly); any
-                                          // other CapCall CAP_SELF prints as the raw `call.cap`, which round-trips on its own.
+        // The value index of the immediately-preceding instruction when it is an `i32.const 0` — the
+        // ignored dispatch handle a `self.*` sugar CapCall points at. Lets the printer spell the
+        // sugar only when its handle is that adjacent const (so parse re-pairs them exactly); any
+        // other CapCall CAP_SELF prints as the raw `call.cap`, which round-trips on its own.
         let mut prev_const0: Option<u32> = None;
         for (ii, inst) in b.insts.iter().enumerate() {
             if let Some(ref mut map) = lines {
@@ -2115,7 +2109,6 @@ struct PBlock {
     label: String,
     parent: u32,
     params: Vec<ValType>,
-    captures: Vec<(u32, u32)>,
     insts: Vec<Inst>,
     term: PTerm,
     /// Source positions for the auto debug line table (empty unless `auto_debug`).
@@ -2124,8 +2117,8 @@ struct PBlock {
 
 /// Per-block source positions gathered while parsing, for synthesizing debug info: the block's
 /// terminator line (its scope end), the line of each instruction, and each SSA value's `(name,
-/// block-local index, scope-start line)` — params scoped from the header, results from just after the
-/// line that defines them (so a value shows only once assigned).
+/// function-flat index, scope-start line)` — params scoped from the header, results from just after
+/// the line that defines them (so a value shows only once assigned).
 #[derive(Default)]
 struct PBlockDbg {
     term_line: u32,
@@ -2222,15 +2215,25 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace)?;
 
         let mut pblocks = Vec::new();
-        // Each parsed block's value names, so a later block's captures can name them.
-        let mut block_names: Vec<HashMap<String, u32>> = Vec::new();
+        // Function-flat SSA value counter (#3496).
+        let mut next_idx: u32 = 0;
+        // Per-block visible scope (`name -> flat ValIdx`) at the end of each earlier block, plus
+        // the union of all earlier blocks' definitions so unverified sibling-use IR round-trips
+        // through `print_module` -> `parse_module` and reaches `temen-verify`.
+        let mut block_scopes: Vec<HashMap<String, u32>> = Vec::new();
+        let mut func_names: HashMap<String, u32> = HashMap::default();
         while self.peek() != Some(&Tok::RBrace) {
             if self.at_end() {
                 return err("unterminated function body");
             }
-            let (pb, names) = self.parse_block(pblocks.len() as u32, &block_names)?;
+            let (pb, scope) = self.parse_block(
+                pblocks.len() as u32,
+                &mut next_idx,
+                &block_scopes,
+                &mut func_names,
+            )?;
             pblocks.push(pb);
-            block_names.push(names);
+            block_scopes.push(scope);
         }
         self.expect(&Tok::RBrace)?;
 
@@ -2319,7 +2322,6 @@ impl<'a> Parser<'a> {
             blocks.push(Block {
                 parent: b.parent,
                 params: b.params,
-                captures: b.captures,
                 insts: b.insts,
                 term,
             });
@@ -2509,13 +2511,14 @@ impl<'a> Parser<'a> {
     fn parse_block(
         &mut self,
         block_idx: u32,
-        earlier: &[HashMap<String, u32>],
+        next_idx: &mut u32,
+        block_scopes: &[HashMap<String, u32>],
+        func_names: &mut HashMap<String, u32>,
     ) -> Result<(PBlock, HashMap<String, u32>), ParseError> {
-        // The one block form (settled §3.5, legacy labels retired): `block N [in P] (name: type,
-        // ..., name = B.value, ...) { insts… term }` — the index is a checked positional label and
-        // the body is braced (labels are the index's decimal string, so numeric branch targets
-        // resolve). `in P` names the block's parent in the dominance certificate, the entry when
-        // absent; after the params come the captures, each naming a value of earlier block `B`.
+        // The one block form (settled §3.5, flat SSA #3496): `block N [in P] (name: type, ...)
+        // { insts… term }` — the index is a checked positional label and the body is braced
+        // (labels are the index's decimal string, so numeric branch targets resolve). `in P` names
+        // the block's parent in the dominance certificate, the entry when absent.
         let header_line = self.cur_line();
         let label = self.ident()?;
         if label != "block" {
@@ -2537,45 +2540,40 @@ impl<'a> Parser<'a> {
         } else {
             0
         };
-        // Per-block value-name table; parameters take indices 0..k, then the captures.
-        let mut names: HashMap<String, u32> = HashMap::default();
+        // Visible value-name scope in this block: starts from all earlier function definitions
+        // overlaid with the parent's dominating scope so ancestor bindings take precedence over
+        // siblings while unverified sibling references still parse to their flat `ValIdx`.
+        let mut names: HashMap<String, u32> = func_names.clone();
+        if block_idx > 0 {
+            if let Some(parent_scope) = block_scopes.get(parent as usize) {
+                for (k, &v) in parent_scope {
+                    names.insert(k.clone(), v);
+                }
+            }
+        }
+        // Track names defined in *this* block so duplicate local definitions are still rejected,
+        // while child blocks may shadow names from ancestor blocks.
+        let mut local_defined: HashMap<String, ()> = HashMap::default();
         let mut params = Vec::new();
-        let mut captures = Vec::new();
         // Auto debug positions (only filled when synthesizing debug info).
         let mut dbg = PBlockDbg::default();
 
         self.expect(&Tok::LParen)?;
         while self.peek() != Some(&Tok::RParen) {
-            if !params.is_empty() || !captures.is_empty() {
+            if !params.is_empty() {
                 self.expect(&Tok::Comma)?;
             }
             let n = self.ident()?;
-            let idx = (params.len() + captures.len()) as u32;
-            if self.peek() == Some(&Tok::Equals) {
-                self.pos += 1;
-                let b = self.parse_int()?;
-                self.expect(&Tok::Dot)?;
-                let v = self.ident()?;
-                let Some(their) = usize::try_from(b).ok().and_then(|b| earlier.get(b)) else {
-                    return err(format!(
-                        "capture `{n}` names block {b}, which does not come before this one"
-                    ));
-                };
-                let Some(&vi) = their.get(&v) else {
-                    return err(format!("capture `{n}`: block {b} has no value `{v}`"));
-                };
-                captures.push((b as u32, vi));
-            } else {
-                if !captures.is_empty() {
-                    return err(format!("param `{n}` follows a capture: params come first"));
-                }
-                self.expect(&Tok::Colon)?;
-                params.push(self.parse_type()?);
-            }
-            if names.insert(n.clone(), idx).is_some() {
+            self.expect(&Tok::Colon)?;
+            params.push(self.parse_type()?);
+            let idx = *next_idx;
+            *next_idx += 1;
+            if local_defined.insert(n.clone(), ()).is_some() {
                 return err(format!("duplicate value name `{n}`"));
             }
-            // A parameter or capture is live from the block header.
+            names.insert(n.clone(), idx);
+            func_names.insert(n.clone(), idx);
+            // A parameter is live from the block header.
             if self.auto_debug {
                 dbg.vars.push((n, idx, header_line));
             }
@@ -2584,7 +2582,6 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace)?;
 
         let mut insts = Vec::new();
-        let mut next_idx = (params.len() + captures.len()) as u32;
 
         // Parse instruction lines until we hit a terminator keyword.
         loop {
@@ -2611,7 +2608,6 @@ impl<'a> Parser<'a> {
                         label,
                         parent,
                         params,
-                        captures,
                         insts,
                         term,
                         dbg,
@@ -2632,11 +2628,11 @@ impl<'a> Parser<'a> {
             if self.pending_self_handle {
                 self.pending_self_handle = false;
                 let handle_idx = if matches!(insts.last(), Some(Inst::ConstI32(0))) {
-                    next_idx - 1
+                    *next_idx - 1
                 } else {
-                    let idx = next_idx;
+                    let idx = *next_idx;
                     insts.push(Inst::ConstI32(0));
-                    next_idx += 1;
+                    *next_idx += 1;
                     if self.auto_debug {
                         dbg.inst_lines.push(cur);
                     }
@@ -2659,15 +2655,18 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     for name in lhs {
-                        if names.insert(name.clone(), next_idx).is_some() {
+                        let idx = *next_idx;
+                        if local_defined.insert(name.clone(), ()).is_some() {
                             return err(format!("duplicate value name `{name}`"));
                         }
+                        names.insert(name.clone(), idx);
+                        func_names.insert(name.clone(), idx);
                         // A result is live from *after* the line that assigns it (so it shows only
                         // once computed — the stop is *before* the op).
                         if self.auto_debug {
-                            dbg.vars.push((name, next_idx, cur + 1));
+                            dbg.vars.push((name, idx, cur + 1));
                         }
-                        next_idx += 1;
+                        *next_idx += 1;
                     }
                 }
                 None if n == 0 => {}
@@ -4169,13 +4168,14 @@ block 2 (vr: i64) {
         assert_eq!(loc(1, 0).line, 8);
         assert_eq!(loc(1, 2).line, 10);
 
-        // Loop params i/acc are ssa 0/1, live from the block header (line 7); the result `vsum`
-        // (block-local index 2) is scoped from just after its defining line (8 → 9).
+        // Loop params i/acc are function-flat ssa 2/3 (block 0 defined vn=0, vacc0=1), live from
+        // the block header (line 7); the result `vsum` (flat index 4) is scoped from just after
+        // its defining line (8 → 9).
         let var = |n: &str| di.vars.iter().find(|v| v.name == n).unwrap();
-        assert!(matches!(var("vi").loc, VarLoc::Ssa { value: 0 }));
+        assert!(matches!(var("vi").loc, VarLoc::Ssa { value: 2 }));
         assert_eq!(var("vi").scope.unwrap().0, 7);
-        assert!(matches!(var("vacc").loc, VarLoc::Ssa { value: 1 }));
-        assert!(matches!(var("vsum").loc, VarLoc::Ssa { value: 2 }));
+        assert!(matches!(var("vacc").loc, VarLoc::Ssa { value: 3 }));
+        assert!(matches!(var("vsum").loc, VarLoc::Ssa { value: 4 }));
         assert_eq!(var("vsum").scope.unwrap().0, 9);
     }
 
@@ -4402,7 +4402,6 @@ block 0 (v0: i32) {
                 results: vec![temen_ir::ValType::F64],
                 blocks: vec![temen_ir::Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![temen_ir::Inst::ConstF64(bits)],
                     term: temen_ir::Terminator::Return(vec![0]),
@@ -4419,7 +4418,6 @@ block 0 (v0: i32) {
                 results: vec![temen_ir::ValType::F32],
                 blocks: vec![temen_ir::Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![temen_ir::Inst::ConstF32(bits)],
                     term: temen_ir::Terminator::Return(vec![0]),

@@ -47,7 +47,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
 
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],                              // 0: input
         insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
         term: Terminator::Br {
@@ -57,7 +56,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t()], // acc, pc, input
         insts: vec![
             Inst::ConstI64(16384), // 3: base (program window above the #1094 NULL guard)
@@ -79,7 +77,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -87,7 +84,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // pc += 9 then loop; new accumulator is at `nacc_idx`.
     let step = |acc_update: Vec<Inst>, nacc_idx: u32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()], // acc, pc, imm, input
         insts: {
             let mut v = acc_update;
@@ -102,7 +98,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let seti = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()],
         insts: vec![Inst::ConstI64(9), add(1, 4)],
         term: Terminator::Br {
@@ -122,7 +117,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
         4,
     );
 
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![i64t()],
             results: vec![i64t()],
@@ -135,7 +130,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode_program(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn interp_run(m: &Module, input: i64) -> i64 {

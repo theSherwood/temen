@@ -90,6 +90,7 @@ static FILE *o;
 // up one line don't start with two spaces, so a multi-`fprintf` instruction counts once.)
 static int cur_func_idx;    // module index of the function being emitted
 static int cur_block = -1;  // id of the block currently being emitted into (-1 = none)
+static int nv;
 static int cur_inst;        // next instruction index within cur_block (matches the interpreter)
 
 static void cg(const char *fmt, ...);
@@ -102,6 +103,7 @@ static void cg(const char *fmt, ...);
 typedef struct {
   char *buf;
   size_t len, cap;
+  int nvals;
 } BlkBuf;
 static BlkBuf *blk_bufs;
 static int n_blk_bufs, cap_blk_bufs;
@@ -132,9 +134,12 @@ static void blk_append(BlkBuf *b, const char *s, size_t n) {
   b->buf[b->len] = '\0';
 }
 
+static void shift_promo_to_flat(void);
+
 // Flush every buffered block in id order (each already ends with its own `  }` close),
 // then reset for the next function.
 static void flush_blocks(void) {
+  shift_promo_to_flat();
   for (int i = 0; i < n_blk_bufs; i++) {
     if (blk_bufs[i].buf && blk_bufs[i].len) {
       fwrite(blk_bufs[i].buf, 1, blk_bufs[i].len, o);
@@ -148,6 +153,7 @@ static void flush_blocks(void) {
 // Close the currently-open braced block body, if any (v8 text surface: `block N (...) { ... }`).
 static void close_block(void) {
   if (cur_block != -1) {
+    blk_of(cur_block)->nvals = nv;
     cg("  }\n");
     cur_block = -1;
   }
@@ -425,6 +431,26 @@ static void record_promo(int slot, int value) {
     promo_buf = realloc(promo_buf, cap_promo * sizeof(PromoLoc));
   }
   promo_buf[n_promo++] = (PromoLoc){cur_func_idx, slot, cur_block, cur_inst, value};
+}
+
+// Convert block-local SSA indices recorded in `promo_buf` for `cur_func_idx` to function-flat
+// SSA indices (wire v22 / #3496) using each emitted block's value count in `blk_bufs`.
+static void shift_promo_to_flat(void) {
+  if (!opt_g || n_blk_bufs <= 0)
+    return;
+  int *base = malloc((size_t)n_blk_bufs * sizeof(int));
+  int acc = 0;
+  for (int i = 0; i < n_blk_bufs; i++) {
+    base[i] = acc;
+    acc += blk_bufs[i].nvals;
+  }
+  for (int i = 0; i < n_promo; i++) {
+    if (promo_buf[i].func == cur_func_idx && promo_buf[i].block >= 0 &&
+        promo_buf[i].block < n_blk_bufs) {
+      promo_buf[i].value += base[promo_buf[i].block];
+    }
+  }
+  free(base);
 }
 
 // Set a promoted slot's current SSA value, recording the change for `-g`'s location list.

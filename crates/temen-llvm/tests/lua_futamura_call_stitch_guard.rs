@@ -350,7 +350,6 @@ fn guarded_stitch_takes_the_right_arm() {
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![]),
@@ -433,7 +432,6 @@ fn guarded_stitch_takes_the_right_arm() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(cf as i64),
@@ -460,7 +458,6 @@ fn guarded_stitch_takes_the_right_arm() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![],
                 term: Terminator::ReturnCall {
@@ -470,7 +467,6 @@ fn guarded_stitch_takes_the_right_arm() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(sp),
@@ -479,7 +475,7 @@ fn guarded_stitch_takes_the_right_arm() {
                 ],
                 term: Terminator::ReturnCall {
                     func: base_idx,
-                    args: vec![0, 1, 2],
+                    args: vec![4, 5, 6],
                 },
             },
         ],
@@ -490,7 +486,6 @@ fn guarded_stitch_takes_the_right_arm() {
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: vec![],
             term: Terminator::Return(vec![]),
@@ -501,7 +496,6 @@ fn guarded_stitch_takes_the_right_arm() {
         results: vec![],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64, ValType::I64],
             insts: vec![Inst::Call {
                 func: entry_b,

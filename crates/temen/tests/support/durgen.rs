@@ -493,7 +493,6 @@ fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts,
                 term: Terminator::Return(vec![acc]),
@@ -511,7 +510,6 @@ fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
     acc = *i64_vals.last().unwrap();
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32],
         insts: b0,
         term: Terminator::Br {
@@ -528,7 +526,6 @@ fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
     let acc1 = emit_suspend_body(g, &suspend, &mut b1, &mut i64_vals, &mut next, 1);
     let body = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32, ValType::I64],
         insts: b1,
         term: Terminator::Return(vec![acc1]),
@@ -568,7 +565,7 @@ pub fn gen_module(g: &mut Gen) -> Module {
         })
         .collect();
 
-    Module {
+    let mut m = Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -584,7 +581,9 @@ pub fn gen_module(g: &mut Gen) -> Module {
         impl_exports: Vec::new(),
         types: durgen_type_section(),
         debug_info: None,
-    }
+    };
+    m.shift_blocks_to_flat();
+    m
 }
 
 /// Build an in-scope module with a **poll-free loop ahead of the `call.cap`** — exercising the
@@ -605,7 +604,6 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
     // block0(v0: i32 handle): seed the accumulator + counter, enter the loop carrying the handle.
     let b0 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32],
         insts: vec![
             Inst::ConstI64(seed), // v1 = acc
@@ -620,7 +618,6 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
     // block1(v0: i32, v1: i64 acc, v2: i64 i): poll-free body; back-edge to self or exit.
     let b1 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32, ValType::I64, ValType::I64],
         insts: vec![
             Inst::ConstI64(step), // v3
@@ -657,7 +654,6 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
     // block2(v0: i32 handle, v1: i64 acc): the `call.cap` after the loop, folded into the result.
     let b2 = Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32, ValType::I64],
         insts: vec![
             Inst::ConstI32(clock_arg), // v2 = the i32 clock arg
@@ -678,7 +674,7 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
         term: Terminator::Return(vec![4]),
     };
 
-    Module {
+    let mut m = Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -698,7 +694,9 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
         impl_exports: Vec::new(),
         types: durgen_type_section(),
         debug_info: None,
-    }
+    };
+    m.shift_blocks_to_flat();
+    m
 }
 
 // ---- Fiber generator + freeze/thaw property ----
@@ -752,7 +750,6 @@ fn gen_fiber_func(g: &mut Gen, suspends: u32) -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64, ValType::I64],
             insts,
             term: Terminator::Return(vec![ret]),
@@ -826,7 +823,6 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts,
             term: Terminator::Return(vec![acc]),
@@ -992,7 +988,6 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts,
             term: Terminator::Return(vec![acc]),

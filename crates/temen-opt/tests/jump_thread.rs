@@ -10,7 +10,7 @@ use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
 fn module(f: Func) -> Module {
-    Module {
+    crate::flat(Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -24,7 +24,7 @@ fn module(f: Func) -> Module {
         data_exports: vec![],
         impl_exports: vec![],
         debug_info: None,
-    }
+    })
 }
 
 fn run(m: &Module, args: &[Value]) -> Result<Vec<Value>, Trap> {
@@ -52,7 +52,6 @@ fn correlated_branch() -> Module {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x = v0
                 insts: vec![
                     Inst::ConstI32(5), // v1
@@ -75,7 +74,6 @@ fn correlated_branch() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // x' = v0, flag = v1
                 insts: vec![],
                 term: Terminator::BrIf {
@@ -88,7 +86,6 @@ fn correlated_branch() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // y = v0
                 insts: vec![
                     Inst::ConstI32(100), // v1
@@ -103,7 +100,6 @@ fn correlated_branch() -> Module {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // y = v0
                 insts: vec![
                     Inst::ConstI32(200), // v1
