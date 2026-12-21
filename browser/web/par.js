@@ -339,8 +339,18 @@ export function makeRunner({ module, memory, ex }) {
       };
       ctl.end = () => give(() => ex.temen_x2_feed_end() === 1);
     }
+    // #3499: track per-run staging allocations and release them via `temen_par_dealloc` in
+    // `finally` (when the engine stays healthy) so callers can reuse one engine and its warm
+    // Worker pool across runs without accumulating linear memory.
+    const parAllocs = [];
+    const parAlloc = (len) => {
+      if (!len) return 0;
+      const p = ex.temen_par_alloc(len);
+      if (p) parAllocs.push([p, len]);
+      return p;
+    };
     const guestBytes = guest || new Uint8Array(0);
-    const gptr = guestBytes.length ? ex.temen_par_alloc(guestBytes.length) : 0;
+    const gptr = parAlloc(guestBytes.length);
     if (guestBytes.length) u8().set(guestBytes, gptr);
     // #2251: every thread gets its own Worker, so a guest's `self.parallelism` is the page's core count.
     ex.temen_par_set_workers(globalThis.navigator?.hardwareConcurrency || 1);
@@ -356,15 +366,15 @@ export function makeRunner({ module, memory, ex }) {
     if (io && ex.temen_par_powerbox_io() !== 1) throw new Error('temen_par_powerbox_io failed');
     if (onramp || warm) {
       const sin = stdin || new Uint8Array(0);
-      const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
+      const sptr = parAlloc(sin.length);
       if (sin.length) u8().set(sin, sptr);
       // Always set — an empty list clears — so one run's environment never reaches the next.
       const envb = new TextEncoder().encode((env || []).map((e) => `${e}\0`).join(''));
-      const eptr = envb.length ? ex.temen_par_alloc(envb.length) : 0;
+      const eptr = parAlloc(envb.length);
       if (envb.length) u8().set(envb, eptr);
       if (ex.temen_set_run_env(eptr, envb.length) !== 0) throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
       const names = new TextEncoder().encode(caps.join('\n'));
-      const nptr = names.length ? ex.temen_par_alloc(names.length) : 0;
+      const nptr = parAlloc(names.length);
       if (names.length) u8().set(names, nptr);
       if (warm) {
         if (ex.temen_par_powerbox_warm(sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
@@ -377,20 +387,20 @@ export function makeRunner({ module, memory, ex }) {
     if (posix) {
       const enc = new TextEncoder();
       const argvb = enc.encode((argv || []).map((a) => `${a}\0`).join(''));
-      const aptr = argvb.length ? ex.temen_par_alloc(argvb.length) : 0;
+      const aptr = parAlloc(argvb.length);
       if (argvb.length) u8().set(argvb, aptr);
       const sin = stdin || new Uint8Array(0);
-      const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
+      const sptr = parAlloc(sin.length);
       if (sin.length) u8().set(sin, sptr);
       const envb = enc.encode((env || []).map((e) => `${e}\0`).join(''));
-      const eptr = envb.length ? ex.temen_par_alloc(envb.length) : 0;
+      const eptr = parAlloc(envb.length);
       if (envb.length) u8().set(envb, eptr);
       if (ex.temen_set_run_env(eptr, envb.length) !== 0) throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
       const binsb = packBlob(bins);
-      const bptr = binsb.length ? ex.temen_par_alloc(binsb.length) : 0;
+      const bptr = parAlloc(binsb.length);
       if (binsb.length) u8().set(binsb, bptr);
       const filesb = packBlob(files);
-      const fptr = filesb.length ? ex.temen_par_alloc(filesb.length) : 0;
+      const fptr = parAlloc(filesb.length);
       if (filesb.length) u8().set(filesb, fptr);
       if (ex.temen_par_powerbox_posix(gptr, guestBytes.length, aptr, argvb.length, sptr, sin.length, bptr, binsb.length, fptr, filesb.length) !== 1) {
         throw new Error('temen_par_powerbox_posix failed (not a valid POSIX module or missing grant)');
@@ -398,10 +408,10 @@ export function makeRunner({ module, memory, ex }) {
     }
     if (shell) {
       const sin = stdin || new Uint8Array(0);
-      const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
+      const sptr = parAlloc(sin.length);
       if (sin.length) u8().set(sin, sptr);
       const binsb = packBlob(bins);
-      const bptr = binsb.length ? ex.temen_par_alloc(binsb.length) : 0;
+      const bptr = parAlloc(binsb.length);
       if (binsb.length) u8().set(binsb, bptr);
       if (ex.temen_par_powerbox_shell(gptr, guestBytes.length, sptr, sin.length, bptr, binsb.length) !== 1) {
         throw new Error('temen_par_powerbox_shell failed (not a valid shell module)');
@@ -410,15 +420,15 @@ export function makeRunner({ module, memory, ex }) {
     if (nim) {
       const enc = new TextEncoder();
       const filesb = packBlob(nim.files);
-      const fptr = filesb.length ? ex.temen_par_alloc(filesb.length) : 0;
+      const fptr = parAlloc(filesb.length);
       if (filesb.length) u8().set(filesb, fptr);
       const argvb = nim.argv instanceof Uint8Array
         ? nim.argv
         : enc.encode((nim.argv || []).map((a) => `${a}\0`).join(''));
-      const aptr = argvb.length ? ex.temen_par_alloc(argvb.length) : 0;
+      const aptr = parAlloc(argvb.length);
       if (argvb.length) u8().set(argvb, aptr);
       const cwdb = nim.cwd instanceof Uint8Array ? nim.cwd : enc.encode(nim.cwd || '/');
-      const cptr = cwdb.length ? ex.temen_par_alloc(cwdb.length) : 0;
+      const cptr = parAlloc(cwdb.length);
       if (cwdb.length) u8().set(cwdb, cptr);
       if (ex.temen_par_powerbox_nim(nim.token, fptr, filesb.length, aptr, argvb.length, cptr, cwdb.length) !== 1) {
         throw new Error('temen_par_powerbox_nim failed (invalid toolchain token or build config)');
@@ -427,7 +437,7 @@ export function makeRunner({ module, memory, ex }) {
     if (inst) {
       let uptr = 0, ulen = 0;
       if (unit) {
-        uptr = ex.temen_par_alloc(unit.length);
+        uptr = parAlloc(unit.length);
         u8().set(unit, uptr);
         ulen = unit.length;
       }
@@ -439,7 +449,7 @@ export function makeRunner({ module, memory, ex }) {
     // A runtime-compile guest reads its unit blobs from the window: they are staged here, and the run
     // copies them into its own window (`seedLen` bytes from `win`).
     const seedLen = jitBlobs.reduce((n, b) => Math.max(n, b.off + b.bytes.length), 0);
-    const win = seedLen ? ex.temen_par_alloc(seedLen) : 0;
+    const win = parAlloc(seedLen);
     if (seedLen && win === 0) throw new Error(`could not allocate ${seedLen} bytes to stage the unit blobs`);
     for (const b of jitBlobs) u8().set(b.bytes, win + b.off);
 
@@ -447,7 +457,7 @@ export function makeRunner({ module, memory, ex }) {
     // a §22 invoke), so the caller can prove the seam actually fired (a result match alone can't tell
     // "ran emitted wasm" from "silently interpreted"). Read back after the run.
     const counted = tierup || jitCodegen || jitRuntimeCodegen;
-    const tierupCell = counted ? ex.temen_par_alloc(4) : 0;
+    const tierupCell = counted ? parAlloc(4) : 0;
 
     // #1414 B6-2 / #2444: A Worker that returns cleanly from `temen_x2_run` or `temen_x2_thread` goes
     // back into `pool.idle` for reuse instead of being terminated mid-engine. Only a stop that the
@@ -690,6 +700,9 @@ export function makeRunner({ module, memory, ex }) {
         drainPool(pool);
       }
       for (const id of held) releaseForeign(memory, id);
+      if (!pool.broken && typeof ex.temen_par_dealloc === 'function') {
+        for (const [p, len] of parAllocs) ex.temen_par_dealloc(p, len);
+      }
       pool.activeRuns = Math.max(0, pool.activeRuns - 1);
       // #3310: after a multi-process build (many fork/execve foreign memories), terminate idle
       // pooled Workers as soon as the pool goes quiescent (including when an `x2done` message

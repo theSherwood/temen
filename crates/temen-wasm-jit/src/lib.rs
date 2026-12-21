@@ -3632,36 +3632,98 @@ pub fn emit_slot_trampoline(
     target: u32,
     shared_memory: bool,
 ) -> Result<Vec<u8>, Error> {
+    emit_trampoline_module(&[(target, "t", params, results)], shared_memory)
+}
+
+/// Emit a single wasm module bundling bounce trampolines for multiple dispatch-table slots
+/// (`#3499`), each exported as `"t{target}"` (e.g. `"t42"`). Slots with non-scalar or over-arity
+/// signatures are skipped (omitted from exports) so callers populate the whole static prefix in
+/// one `WebAssembly.compile` / `WebAssembly.Instance` instead of one module per slot. Returns
+/// `Ok(Vec::new())` when no slot is shimmable.
+pub fn emit_slot_trampoline_bundle(
+    slots: &[(u32, &[ValType], &[ValType])],
+    shared_memory: bool,
+) -> Result<Vec<u8>, Error> {
     let scalar =
         |t: &ValType| matches!(t, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64);
-    if !params.iter().all(scalar) || !results.iter().all(scalar) {
-        return Err(Error::Unsupported("non-scalar trampoline signature"));
+    let mut names: Vec<String> = Vec::with_capacity(slots.len());
+    let mut kept: Vec<(u32, usize, &[ValType], &[ValType])> = Vec::with_capacity(slots.len());
+    for &(target, params, results) in slots {
+        if !params.iter().all(scalar)
+            || !results.iter().all(scalar)
+            || params.len() > XCALL_MAX_SLOTS
+            || results.len() > XCALL_MAX_SLOTS
+        {
+            continue;
+        }
+        let idx = names.len();
+        names.push(format!("t{target}"));
+        kept.push((target, idx, params, results));
     }
-    let sig = FuncType {
-        params: params.to_vec(),
-        results: results.to_vec(),
-    };
-    let f = Func {
-        params: params.to_vec(),
-        results: results.to_vec(),
-        blocks: Vec::new(),
-    };
-    let body = emit_trampoline(&f, target)?; // arity-guarded there (XCALL_MAX_SLOTS)
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries: Vec<(u32, &str, &[ValType], &[ValType])> = kept
+        .into_iter()
+        .map(|(target, idx, p, r)| (target, names[idx].as_str(), p, r))
+        .collect();
+    emit_trampoline_module(&entries, shared_memory)
+}
+
+fn emit_trampoline_module(
+    entries: &[(u32, &str, &[ValType], &[ValType])],
+    shared_memory: bool,
+) -> Result<Vec<u8>, Error> {
+    let scalar =
+        |t: &ValType| matches!(t, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64);
+    let mut types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut type_map: std::collections::HashMap<(Vec<u8>, Vec<u8>), u32> =
+        std::collections::HashMap::new();
+    let mut func_types: Vec<u32> = Vec::with_capacity(entries.len());
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+
+    for &(target, _name, params, results) in entries {
+        if !params.iter().all(scalar) || !results.iter().all(scalar) {
+            return Err(Error::Unsupported("non-scalar trampoline signature"));
+        }
+        let sig = FuncType {
+            params: params.to_vec(),
+            results: results.to_vec(),
+        };
+        let f = Func {
+            params: params.to_vec(),
+            results: results.to_vec(),
+            blocks: Vec::new(),
+        };
+        let body = emit_trampoline(&f, target)?; // arity-guarded there (XCALL_MAX_SLOTS)
+        let key = indirect_type_bytes(&sig)?;
+        let ty_idx = if let Some(&idx) = type_map.get(&key) {
+            idx
+        } else {
+            let idx = (2 + types.len()) as u32;
+            type_map.insert(key.clone(), idx);
+            types.push(key);
+            idx
+        };
+        func_types.push(ty_idx);
+        bodies.push(body);
+    }
 
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]; // \0asm v1
 
-    // Type section (1): t0 = env.trap (i32)->(), t1 = env.call_interp (i32,i32)->(), t2 = the
-    // trampoline's env-prepended signature.
-    let (tp, tr) = indirect_type_bytes(&sig)?;
+    // Type section (1): t0 = env.trap (i32)->(), t1 = env.call_interp (i32,i32)->(), t2.. = unique
+    // env-prepended trampoline signatures.
     let mut sec = Vec::new();
-    uleb(&mut sec, 3);
+    uleb(&mut sec, (2 + types.len()) as u64);
     sec.extend_from_slice(&[0x60, 0x01, 0x7f, 0x00]); // (i32) -> ()
     sec.extend_from_slice(&[0x60, 0x02, 0x7f, 0x7f, 0x00]); // (i32, i32) -> ()
-    sec.push(0x60);
-    uleb(&mut sec, tp.len() as u64);
-    sec.extend_from_slice(&tp);
-    uleb(&mut sec, tr.len() as u64);
-    sec.extend_from_slice(&tr);
+    for (tp, tr) in &types {
+        sec.push(0x60);
+        uleb(&mut sec, tp.len() as u64);
+        sec.extend_from_slice(tp);
+        uleb(&mut sec, tr.len() as u64);
+        sec.extend_from_slice(tr);
+    }
     section(&mut out, 1, &sec);
 
     // Import section (2): env.memory (share-matched), env.trap (func 0), env.call_interp (func 1)
@@ -3686,24 +3748,30 @@ pub fn emit_slot_trampoline(
     uleb(&mut sec, 1);
     section(&mut out, 2, &sec);
 
-    // Function (3), export (7: "t" → func index 2), code (10).
+    // Function (3), export (7: func indices 2..), code (10).
     let mut sec = Vec::new();
-    uleb(&mut sec, 1);
-    uleb(&mut sec, 2); // type t2
+    uleb(&mut sec, func_types.len() as u64);
+    for ty_idx in func_types {
+        uleb(&mut sec, ty_idx as u64);
+    }
     section(&mut out, 3, &sec);
 
     let mut sec = Vec::new();
-    uleb(&mut sec, 1);
-    uleb(&mut sec, 1);
-    sec.extend_from_slice(b"t");
-    sec.push(0x00); // func export
-    uleb(&mut sec, 2); // imports 0..=1 are funcs, ours is 2
+    uleb(&mut sec, entries.len() as u64);
+    for (i, &(_target, name, _, _)) in entries.iter().enumerate() {
+        uleb(&mut sec, name.len() as u64);
+        sec.extend_from_slice(name.as_bytes());
+        sec.push(0x00); // func export
+        uleb(&mut sec, (2 + i) as u64); // imports 0..=1 are funcs, ours start at 2
+    }
     section(&mut out, 7, &sec);
 
     let mut sec = Vec::new();
-    uleb(&mut sec, 1);
-    uleb(&mut sec, body.len() as u64);
-    sec.extend_from_slice(&body);
+    uleb(&mut sec, bodies.len() as u64);
+    for body in &bodies {
+        uleb(&mut sec, body.len() as u64);
+        sec.extend_from_slice(body);
+    }
     section(&mut out, 10, &sec);
 
     Ok(out)
@@ -6674,5 +6742,39 @@ mod structure_tests {
             End,
         ];
         assert_eq!(Layout::dispatcher(2), want);
+    }
+
+    #[test]
+    fn slot_trampoline_bundle_validates_dedups_types_and_skips_v128() {
+        let p0 = [ValType::I64];
+        let r0 = [ValType::I64];
+        let p1 = [ValType::I32, ValType::F64];
+        let r1 = [ValType::F32];
+        let pv = [ValType::V128];
+        let slots: Vec<(u32, &[ValType], &[ValType])> = vec![
+            (3, &p0, &r0),
+            (7, &p0, &r0), // duplicate signature: shares type index with slot 3
+            (11, &p1, &r1),
+            (19, &pv, &r0), // v128 skipped, not an error
+        ];
+        let wasm = emit_slot_trampoline_bundle(&slots, false).expect("bundle emit");
+        assert!(!wasm.is_empty());
+        wasmparser::Validator::new()
+            .validate_all(&wasm)
+            .expect("valid wasm");
+        // Verify exports t3, t7, t11 present and t19 omitted.
+        let mut exports = Vec::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
+            if let wasmparser::Payload::ExportSection(r) = payload.expect("parse") {
+                for e in r {
+                    exports.push(e.expect("export").name.to_string());
+                }
+            }
+        }
+        assert_eq!(exports, vec!["t3", "t7", "t11"]);
+
+        // Empty or all-skipped input yields empty Vec.
+        let empty = emit_slot_trampoline_bundle(&[(0, &pv, &r0)], true).expect("empty bundle");
+        assert!(empty.is_empty());
     }
 }

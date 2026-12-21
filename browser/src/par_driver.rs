@@ -551,21 +551,19 @@ pub extern "C" fn temen_par_powerbox_onramp(
     } else {
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }
     };
-    let (Ok(m), Some(caps)) = (
-        temen_encode::decode_module(bytes),
-        host_cap_names(caps_ptr, caps_len),
-    ) else {
+    let (Ok(prog), Some(caps)) = (cached_program(bytes), host_cap_names(caps_ptr, caps_len)) else {
         return 0;
     };
-    if onramp_check(&m).is_err() {
+    let m = &prog.module;
+    if onramp_check(m).is_err() {
         return 0;
     }
-    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+    let Some(eng) = prog.engine() else {
         return 0;
     };
     let staged = take_staged();
     let hub = temen_runtime::DeclaredCapHub::new();
-    let Ok(mut rt) = grant_onramp_caps_runtime(&m, &eng, stdin, None, Some((&caps, &hub)), &staged)
+    let Ok(mut rt) = grant_onramp_caps_runtime(m, &eng, stdin, None, Some((&caps, &hub)), &staged)
     else {
         return 0;
     };

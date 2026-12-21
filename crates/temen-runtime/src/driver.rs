@@ -14949,6 +14949,14 @@ impl CoopPump {
             .map(|m| m.build_pte_table(fallback_base))
     }
 
+    /// Live in-place-updated SoftMMU `u32` PTE table `(byte_ptr, byte_len, covered_va_bytes)` of
+    /// the active domain (`#3499`). O(1) after first init, sharing the exact same backing table as
+    /// Executor 2 (`BytecodeMem::live_pagestate`).
+    pub fn mem_live_pagestate(&self) -> Option<(*const u8, usize, u64)> {
+        let img = self.active_world().image();
+        img.bytecode_mem.as_ref().map(|m| m.live_pagestate())
+    }
+
     /// Contiguous flat Rw prefix of the active domain's window (`None` if RO/unmapped/aliased).
     pub fn window_scalar_extent(&self) -> Option<u64> {
         let img = self.active_world().image();

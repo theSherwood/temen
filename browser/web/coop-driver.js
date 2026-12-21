@@ -426,13 +426,56 @@ export function emittedTier(ex, memory, x) {
   // `f0` (fetched by slot, cached by unit identity) or a shim for an interpreter-resident target.
   const nfuncs = x.nfuncs();
   const slotExport = (slot) => 'f' + (x.slotFunc ? x.slotFunc(slot) : 0);
+  // #3499 — instantiate the whole static bounce-shim prefix in one wasm module (cached across runs
+  // by `shimsCacheKey`) instead of compiling hundreds of individual 1-function shim modules.
+  let shimBundle;
+  const ensureShimBundle = async () => {
+    if (shimBundle !== undefined) return shimBundle;
+    if (!x.shimsBundle) { shimBundle = null; return null; }
+    let mod = cacheGet(x.shimsCacheKey);
+    if (mod === undefined) {
+      const bytes = x.shimsBundle();
+      if (!bytes || bytes.length === 0) { shimBundle = null; return null; }
+      mod = await WebAssembly.compile(bytes);
+      cachePut(x.shimsCacheKey, mod);
+    }
+    const inst = new WebAssembly.Instance(mod, imports());
+    register(inst.exports);
+    shimBundle = inst.exports;
+    return shimBundle;
+  };
+  const ensureShimBundleSync = () => {
+    if (shimBundle !== undefined) return shimBundle;
+    if (!x.shimsBundle) { shimBundle = null; return null; }
+    let mod = cacheGet(x.shimsCacheKey);
+    if (mod === undefined) {
+      const bytes = x.shimsBundle();
+      if (!bytes || bytes.length === 0) { shimBundle = null; return null; }
+      try {
+        mod = new WebAssembly.Module(bytes);
+        cachePut(x.shimsCacheKey, mod);
+      } catch {
+        shimBundle = null;
+        return null;
+      }
+    }
+    const inst = new WebAssembly.Instance(mod, imports());
+    register(inst.exports);
+    shimBundle = inst.exports;
+    return shimBundle;
+  };
   const syncTable = async () => {
     const gen = x.tableGen();
     if (gen === syncedGen) return;
+    let bundle = shimBundle;
     for (let slot = 0; slot < tsize; slot++) {
       let entry = null;
       if (slot < nfuncs) {
-        entry = program['f' + slot] ?? await shimForFast(slot, -2);
+        entry = program['f' + slot];
+        if (entry === undefined) {
+          if (bundle === undefined) bundle = await ensureShimBundle();
+          entry = bundle?.['t' + slot] ?? await shimForFast(slot, -2);
+        }
       } else {
         const uid = x.slotUnit(slot);
         if (uid >= 0n) {
@@ -455,10 +498,15 @@ export function emittedTier(ex, memory, x) {
   const syncTableSync = () => {
     const gen = x.tableGen();
     if (gen === syncedGen) return;
+    let bundle = shimBundle;
     for (let slot = 0; slot < tsize; slot++) {
       let entry = null;
       if (slot < nfuncs) {
-        entry = program['f' + slot] ?? shimForSync(slot, -2);
+        entry = program['f' + slot];
+        if (entry === undefined) {
+          if (bundle === undefined) bundle = ensureShimBundleSync();
+          entry = bundle?.['t' + slot] ?? shimForSync(slot, -2);
+        }
       } else {
         const uid = x.slotUnit(slot);
         if (uid >= 0n) {
@@ -757,6 +805,13 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       if (len === 0) return null;
       return u8().slice(Number(ex.temen_coop_shim_ptr()), Number(ex.temen_coop_shim_ptr()) + len);
     },
+    shimsBundle: ex.temen_coop_shims_bundle ? () => {
+      const len = ex.temen_coop_shims_bundle();
+      if (len === 0) return null;
+      const p = Number(ex.temen_coop_shims_bundle_ptr());
+      return u8().slice(p, p + len);
+    } : undefined,
+    shimsCacheKey: cacheKey ? `${cacheKey}#shims` : undefined,
     spillBytes: () => ex.temen_coop_spill_bytes(),
     spillPtr: () => ex.temen_coop_spill_ptr(),
   };
