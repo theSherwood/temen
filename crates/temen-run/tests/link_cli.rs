@@ -216,12 +216,10 @@ fn speed_link_micropython_validates_under_red_zone_3400() {
     #[cfg(not(unix))]
     for f in &mut linked.funcs {
         let uses_setjmp = f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    temen_ir::Inst::SetJmp { .. } | temen_ir::Inst::LongJmp { .. }
-                )
-            })
+            matches!(b.term, Terminator::LongJmp { .. })
+                || b.insts
+                    .iter()
+                    .any(|i| matches!(i, temen_ir::Inst::SetJmp { .. }))
         });
         if uses_setjmp {
             f.blocks = vec![Block {
