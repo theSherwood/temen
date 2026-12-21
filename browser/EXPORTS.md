@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**309 exports** in 38 families — 278 referenced from JS, 31 referenced by nothing, 66 behind a `cfg`.
+**312 exports** in 38 families — 281 referenced from JS, 31 referenced by nothing, 66 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -12,7 +12,7 @@
 | `bash` | 7 | 7 | 0 |
 | `callprof` | 4 | 4 | 4 |
 | `compat` | 1 | 1 | 0 |
-| `coop` | 73 | 66 | 0 |
+| `coop` | 75 | 68 | 0 |
 | `dap` | 8 | 8 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -27,7 +27,7 @@
 | `nim` | 6 | 6 | 0 |
 | `notes` | 2 | 2 | 0 |
 | `onramp` | 29 | 28 | 0 |
-| `par` | 21 | 21 | 18 |
+| `par` | 22 | 22 | 18 |
 | `parse` | 3 | 3 | 0 |
 | `pg` | 9 | 9 | 0 |
 | `plan` | 5 | 5 | 0 |
@@ -154,6 +154,8 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_set_tls`
 - `temen_coop_shim_ptr`
 - `temen_coop_shim_wasm`
+- `temen_coop_shims_bundle`
+- `temen_coop_shims_bundle_ptr`
 - `temen_coop_slot_func`
 - `temen_coop_slot_unit`
 - `temen_coop_spill_bytes`
@@ -297,6 +299,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 ### `par`
 
 - `temen_par_alloc`
+- `temen_par_dealloc`
 - `temen_par_jit_codegen_service` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_jit_set_codegen` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_par_last_panic_len`
