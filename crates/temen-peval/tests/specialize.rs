@@ -57,7 +57,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // Block 0 — entry(input): acc = 0, pc = 0; jump to the header.
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],                              // 0: input
         insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
         term: Terminator::Br {
@@ -69,7 +68,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // Block 1 — header(acc, pc, input): decode at program+pc and dispatch on the opcode.
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
         insts: vec![
             Inst::ConstI64(16384), // 3: program base (offset 16384, above the #1094 NULL guard)
@@ -93,7 +91,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // Block 2 — halt(acc): return acc.
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -102,7 +99,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // The three "pc += 9 then loop" bodies share a shape; only the accumulator update differs.
     let step_body = |acc_update: Vec<Inst>, nacc_idx: u32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: imm, 3: input
         insts: {
             let mut v = acc_update; // computes the new accumulator at index `nacc_idx`
@@ -119,7 +115,6 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // Block 3 — set: nacc = imm (forward the immediate directly; no compute needed).
     let set = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()],
         insts: vec![Inst::ConstI64(9), add(1, 4)], // 4: step, 5: npc
         term: Terminator::Br {
@@ -142,7 +137,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     // Block 6 — addin: nacc = acc + input.
     let addin_blk = step_body(vec![add(0, 3)], 4);
 
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![i64t()],
             results: vec![i64t()],
@@ -155,7 +150,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn assert_no_dispatch_left(residual: &Module) {
@@ -233,14 +228,13 @@ fn futamura_constant_program_folds_to_a_constant() {
 
 /// `g(x) = if x != 0 { x * 2 } else { 99 }`.
 fn branchy() -> Module {
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(0), // 1
@@ -261,7 +255,6 @@ fn branchy() -> Module {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: y
                     insts: vec![
                         Inst::ConstI64(2), // 1
@@ -276,7 +269,6 @@ fn branchy() -> Module {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![Inst::ConstI64(99)], // 0
                     term: Terminator::Return(vec![0]),
@@ -284,7 +276,7 @@ fn branchy() -> Module {
             ],
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -370,7 +362,6 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     // 0 — entry(input): pc = 0, sp = STACK_LO; jump to header.
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()], // 0: input
         insts: vec![Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
         term: Terminator::Br {
@@ -382,7 +373,6 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     // 1 — header(pc, sp, input): decode at program+pc, dispatch.
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: input
         insts: vec![
             Inst::ConstI64(16384),      // 3: program base (above the #1094 NULL guard)
@@ -406,7 +396,6 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     // 2 — halt(sp): pop the top slot and return it.
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()], // 0: sp
         insts: vec![
             Inst::ConstI64(8),       // 1
@@ -419,7 +408,6 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     // A "push then loop" body: store `value_idx` at [sp], sp += 8, pc += 9.
     let push_body = |value_idx: u32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
         insts: vec![
             store(1, value_idx),   // [sp] = value
@@ -441,7 +429,6 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     // A binary-op body: pop b, pop a, push (a `op` b); nsp = sp - 8.
     let binop_body = |op: BinOp| Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
         insts: vec![
             Inst::ConstI64(8),       // 4
@@ -463,7 +450,7 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
     let add = binop_body(BinOp::Add);
     let mul = binop_body(BinOp::Mul);
 
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![i64t()],
             results: vec![i64t()],
@@ -476,7 +463,7 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn assert_no_memory_ops(residual: &Module) {
@@ -546,14 +533,13 @@ fn renamed_cell_flows_across_a_dynamic_branch() {
         addr,
         offset: 0,
     };
-    let h = Module {
+    let h = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(STACK_LO as i64), // 1: R
@@ -576,7 +562,6 @@ fn renamed_cell_flows_across_a_dynamic_branch() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![], // then
                     insts: vec![
                         Inst::ConstI64(STACK_LO as i64), // 0: R
@@ -593,7 +578,6 @@ fn renamed_cell_flows_across_a_dynamic_branch() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![], // else
                     insts: vec![
                         Inst::ConstI64(STACK_LO as i64), // 0: R
@@ -612,7 +596,7 @@ fn renamed_cell_flows_across_a_dynamic_branch() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&h).expect("h verifies");
 
     let residual = specialize_with(&h, 0, &[SpecArg::Dynamic], Some(region)).expect("specializes");
@@ -681,13 +665,12 @@ fn overlay_bytes_drive_folding() {
     // A function that loads an i64 from a writable window location. Without a promise the load
     // stays in the residual; with a matching const_overlay it folds to the constant.
     let value: i64 = 0x0102_0304_0506_0708;
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(16400), // 0: addr (above the #1094 NULL guard)
@@ -709,7 +692,7 @@ fn overlay_bytes_drive_folding() {
             bytes: value.to_le_bytes().to_vec(),
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     // No promise: the load is preserved (the engine won't fold writable memory).
@@ -763,7 +746,6 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
     // 0 — entry(finput): facc = finput, pc = 0.
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![f64t()],           // 0: finput
         insts: vec![Inst::ConstI64(0)], // 1: pc
         term: Terminator::Br {
@@ -774,7 +756,6 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
     // 1 — header(facc, pc, finput): decode the opcode and dispatch.
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![f64t(), i64t(), f64t()], // 0: facc, 1: pc, 2: finput
         insts: vec![
             Inst::ConstI64(16384), // 3: base (above the #1094 NULL guard)
@@ -798,7 +779,6 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
     // 2 — halt(facc).
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![f64t()],
         insts: vec![],
         term: Terminator::Return(vec![0]),
@@ -806,7 +786,6 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
     // A float op then pc += 9: params (facc, pc, finput).
     let fstep = |op: FBinOp| Block {
         parent: 0,
-        captures: vec![],
         params: vec![f64t(), i64t(), f64t()],
         insts: vec![
             fbin(op, 0, 0),    // 3: nfacc = facc `op` facc
@@ -821,7 +800,7 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
     let addself = fstep(FBinOp::Add);
     let sq = fstep(FBinOp::Mul);
 
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![f64t()],
             results: vec![f64t()],
@@ -834,7 +813,7 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn run_f64(m: &Module, x: f64) -> f64 {
@@ -898,13 +877,12 @@ fn private_rename_allows_dynamic_heap_access() {
         addr,
         offset: 0,
     };
-    let h = Module {
+    let h = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64], // 0: ptr
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64],
                 insts: vec![
                     Inst::ConstI64(STACK_LO as i64), // 1: stack slot addr
@@ -930,7 +908,7 @@ fn private_rename_allows_dynamic_heap_access() {
             bytes: 100i64.to_le_bytes().to_vec(),
         }],
         ..Default::default()
-    };
+    });
     verify_module(&h).expect("verifies");
 
     // Without the privacy promise, the dynamic-address load under an active rename region bails.
@@ -1015,7 +993,7 @@ fn imul(a: u32, b: u32) -> Inst {
 #[test]
 fn inlines_direct_call_leaf_helper() {
     // main(x) = square(square(x)) = x^4 ; square(a) = a * a. Both calls inline to plain muls.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             // 0: main(x) -> i64
             Func {
@@ -1023,7 +1001,6 @@ fn inlines_direct_call_leaf_helper() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::Call {
@@ -1044,7 +1021,6 @@ fn inlines_direct_call_leaf_helper() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: a
                     insts: vec![imul(0, 0)],    // 1: a*a
                     term: Terminator::Return(vec![1]),
@@ -1052,7 +1028,7 @@ fn inlines_direct_call_leaf_helper() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("specializes");
@@ -1082,7 +1058,7 @@ fn inlines_static_recursion_unrolled() {
     // main(base) = pow(base, 3) ; pow(b, e) = if e == 0 { 1 } else { b * pow(b, e - 1) }.
     // The exponent is static, so the recursion and its base-case test resolve at every level and
     // the whole thing unrolls into base * base * base * 1 — no call, no branch.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             // 0: main(base)
             Func {
@@ -1090,7 +1066,6 @@ fn inlines_static_recursion_unrolled() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: base
                     insts: vec![
                         Inst::ConstI64(3), // 1: e = 3
@@ -1110,7 +1085,6 @@ fn inlines_static_recursion_unrolled() {
                     // block 0(b, e): branch on e == 0
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
                         insts: vec![
                             Inst::ConstI64(0), // 2
@@ -1132,7 +1106,6 @@ fn inlines_static_recursion_unrolled() {
                     // block 1(): base case -> 1
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::ConstI64(1)], // 0
                         term: Terminator::Return(vec![0]),
@@ -1140,7 +1113,6 @@ fn inlines_static_recursion_unrolled() {
                     // block 2(b, e): b * pow(b, e - 1)
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
                         insts: vec![
                             Inst::ConstI64(1), // 2
@@ -1162,7 +1134,7 @@ fn inlines_static_recursion_unrolled() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("specializes");
@@ -1188,14 +1160,13 @@ fn inlines_static_recursion_unrolled() {
 #[test]
 fn inlines_direct_tail_call() {
     // main(x) = return_call dbl(x) ; dbl(a) = a + a. The tail call becomes a plain return.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![],
                     term: Terminator::ReturnCall {
@@ -1209,7 +1180,6 @@ fn inlines_direct_tail_call() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: a
                     insts: vec![Inst::IntBin {
                         ty: IntTy::I64,
@@ -1222,7 +1192,7 @@ fn inlines_direct_tail_call() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("specializes");
@@ -1245,14 +1215,13 @@ fn dynamic_branch_in_callee_inlines_as_cfg() {
     // callee's branch can't be traced straight-line, so the engine inlines pick's CFG as residual
     // blocks (the data-dependent branch survives). With a *static* argument the branch resolves and
     // the call folds straight-line.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![Inst::Call {
                         func: 1,
@@ -1267,7 +1236,6 @@ fn dynamic_branch_in_callee_inlines_as_cfg() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![
                             Inst::ConstI64(0), // 1
@@ -1288,14 +1256,12 @@ fn dynamic_branch_in_callee_inlines_as_cfg() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],                 // 0: a
                         insts: vec![Inst::ConstI64(2), imul(0, 1)], // 1, 2: a * 2
                         term: Terminator::Return(vec![2]),
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![
                             Inst::ConstI64(1), // 1
@@ -1312,7 +1278,7 @@ fn dynamic_branch_in_callee_inlines_as_cfg() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     // Dynamic argument: pick's CFG is inlined as residual blocks; the call is gone but the
@@ -1364,7 +1330,6 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
     // entry / header / halt / set are identical to `build_interpreter`.
     let entry = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],
         insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
         term: Terminator::Br {
@@ -1374,7 +1339,6 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let header = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
         insts: vec![
             Inst::ConstI64(16384),      // 3: base (above the #1094 NULL guard)
@@ -1396,14 +1360,12 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let halt = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t()],
         insts: vec![],
         term: Terminator::Return(vec![0]),
     };
     let set = Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()],
         insts: vec![Inst::ConstI64(9), add(1, 4)], // 4, 5: npc
         term: Terminator::Br {
@@ -1416,7 +1378,6 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
     // params: 0: acc, 1: pc, 2: imm, 3: input. The call result (nacc) lands at index 4.
     let call_step = |callee: u32, arg: u32| Block {
         parent: 0,
-        captures: vec![],
         params: vec![i64t(), i64t(), i64t(), i64t()],
         insts: vec![
             Inst::Call {
@@ -1440,7 +1401,6 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
         results: vec![i64t()],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![i64t(), i64t()], // 0: a, 1: b
             insts: vec![Inst::IntBin {
                 ty: IntTy::I64,
@@ -1452,7 +1412,7 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
         }],
     };
 
-    Module {
+    crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![i64t()],
@@ -1469,7 +1429,7 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
             bytes: encode(program),
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -1577,13 +1537,12 @@ fn narrow_constant_cells_round_trip_with_extension() {
         add(20, 11),                           // 21
         add(21, 13),                           // 22
     ];
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts,
                 term: Terminator::Return(vec![22]),
@@ -1591,7 +1550,7 @@ fn narrow_constant_cells_round_trip_with_extension() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize_with(&m, 0, &[], Some(region)).expect("specializes");
@@ -1623,13 +1582,12 @@ fn narrow_store_overwrites_overlapping_cell() {
         addr,
         offset: 0,
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results: vec![ValType::I32],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::ConstI64(STACK_LO as i64),       // 0
@@ -1644,7 +1602,7 @@ fn narrow_store_overwrites_overlapping_cell() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize_with(&m, 0, &[], Some(region)).expect("specializes");
@@ -1673,13 +1631,12 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
     // move): storing the low byte and reading it back **unsigned** round-trips to `x & 0xFF`. Both the
     // 1-byte cell and an `i64` widened read are exercised, and the residual has no residual memory op
     // (fully renamed) yet matches the interpreter.
-    let dyn_narrow_roundtrip = Module {
+    let dyn_narrow_roundtrip = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64], // 0: x
                 insts: vec![
                     Inst::ConstI64(STACK_LO as i64), // 1
@@ -1691,7 +1648,7 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&dyn_narrow_roundtrip).expect("verifies");
     let residual = specialize_with(&dyn_narrow_roundtrip, 0, &[SpecArg::Dynamic], Some(region))
         .expect("specializes");
@@ -1711,13 +1668,12 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
     }
 
     // A full-width dynamic cell read back at a narrower width is a partial overlap — refused.
-    let narrow_load_of_wide_cell = Module {
+    let narrow_load_of_wide_cell = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64], // 0: x
                 insts: vec![
                     Inst::ConstI64(STACK_LO as i64), // 1
@@ -1729,7 +1685,7 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
         }],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&narrow_load_of_wide_cell).expect("verifies");
     assert_eq!(
         specialize_with(
@@ -1753,14 +1709,13 @@ fn dynamic_cf_call_threads_caller_values() {
     // main(x) = (x + 100) + pick(x) ; pick(a) = if a != 0 { a * 2 } else { a + 1 }. The pre-call
     // value `x + 100` is live across the dynamic-CF call and must be threaded through pick's inlined
     // CFG to the continuation that adds it.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(100), // 1
@@ -1790,7 +1745,6 @@ fn dynamic_cf_call_threads_caller_values() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![
                             Inst::ConstI64(0), // 1
@@ -1811,14 +1765,12 @@ fn dynamic_cf_call_threads_caller_values() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],                 // 0: a
                         insts: vec![Inst::ConstI64(2), imul(0, 1)], // a * 2
                         term: Terminator::Return(vec![2]),
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![
                             Inst::ConstI64(1),
@@ -1835,7 +1787,7 @@ fn dynamic_cf_call_threads_caller_values() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("inlines callee CFG");
@@ -1868,14 +1820,13 @@ fn dynamic_loop_in_callee_survives_inlined() {
     // main(n) = sum(n) ; sum(n) = { acc = 0; while n != 0 { acc += n; n -= 1 } acc } — a callee with
     // a dynamic loop. Inlining it must reproduce the loop as a residual back-edge (memoization closes
     // it), not diverge.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: n
                     insts: vec![Inst::Call {
                         func: 1,
@@ -1891,7 +1842,6 @@ fn dynamic_loop_in_callee_survives_inlined() {
                     // 0 — entry(n): acc = 0; loop.
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],     // 0: n
                         insts: vec![Inst::ConstI64(0)], // 1: acc
                         term: Terminator::Br {
@@ -1902,7 +1852,6 @@ fn dynamic_loop_in_callee_survives_inlined() {
                     // 1 — header(n, acc): if n == 0 done else step.
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I64], // 0: n, 1: acc
                         insts: vec![
                             Inst::ConstI64(0), // 2
@@ -1924,7 +1873,6 @@ fn dynamic_loop_in_callee_survives_inlined() {
                     // 2 — done(acc): return acc.
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],
                         insts: vec![],
                         term: Terminator::Return(vec![0]),
@@ -1932,7 +1880,6 @@ fn dynamic_loop_in_callee_survives_inlined() {
                     // 3 — step(n, acc): acc += n; n -= 1; loop.
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64, ValType::I64], // 0: n, 1: acc
                         insts: vec![
                             Inst::IntBin {
@@ -1958,7 +1905,7 @@ fn dynamic_loop_in_callee_survives_inlined() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("inlines callee CFG");
@@ -2000,7 +1947,7 @@ fn nested_dynamic_cf_calls_inline() {
         a,
         b,
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             // 0: main(x)
             Func {
@@ -2008,7 +1955,6 @@ fn nested_dynamic_cf_calls_inline() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],
                     insts: vec![Inst::Call {
                         func: 1,
@@ -2024,7 +1970,6 @@ fn nested_dynamic_cf_calls_inline() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![Inst::ConstI64(0), cmp(CmpOp::GtS, 0, 1)], // 1, 2: a > 0
                         term: Terminator::BrIf {
@@ -2037,7 +1982,6 @@ fn nested_dynamic_cf_calls_inline() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a  (then: inner(a) + 1)
                         insts: vec![
                             Inst::Call {
@@ -2056,7 +2000,6 @@ fn nested_dynamic_cf_calls_inline() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a  (else: inner(a) - 1)
                         insts: vec![
                             Inst::Call {
@@ -2082,7 +2025,6 @@ fn nested_dynamic_cf_calls_inline() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: b
                         insts: vec![Inst::ConstI64(0), cmp(CmpOp::Ne, 0, 1)], // 1, 2: b != 0
                         term: Terminator::BrIf {
@@ -2095,14 +2037,12 @@ fn nested_dynamic_cf_calls_inline() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],                 // 0: b
                         insts: vec![Inst::ConstI64(2), imul(0, 1)], // b * 2
                         term: Terminator::Return(vec![2]),
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::ConstI64(7)],
                         term: Terminator::Return(vec![0]),
@@ -2111,7 +2051,7 @@ fn nested_dynamic_cf_calls_inline() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("inlines nested callee CFGs");
@@ -2172,13 +2112,12 @@ const F32S: [f32; 12] = [
 ];
 
 fn ret(results: Vec<ValType>, insts: Vec<Inst>, ret_idx: u32) -> Module {
-    Module {
+    crate::flat(Module {
         funcs: vec![Func {
             params: vec![],
             results,
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts,
                 term: Terminator::Return(vec![ret_idx]),
@@ -2186,7 +2125,7 @@ fn ret(results: Vec<ValType>, insts: Vec<Inst>, ret_idx: u32) -> Module {
         }],
         memory: None,
         ..Default::default()
-    }
+    })
 }
 
 fn assert_no_residual_float(r: &Module) {
@@ -2586,7 +2525,6 @@ fn double_func() -> Func {
         results: vec![ValType::I64],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64],
             insts: vec![Inst::ConstI64(2), imul(0, 1)],
             term: Terminator::Return(vec![2]),
@@ -2597,14 +2535,13 @@ fn double_func() -> Func {
 #[test]
 fn const_indirect_call_via_ref_func_inlines() {
     // main(x) = (ref.func double)(x) through call.dyn -> x * 2.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::RefFunc { func: 1 }, // 1: funcref double (folds to const 1)
@@ -2621,7 +2558,7 @@ fn const_indirect_call_via_ref_func_inlines() {
         ],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("resolves + inlines");
@@ -2647,14 +2584,13 @@ fn const_indirect_call_via_ref_func_inlines() {
 fn indirect_call_through_constant_memory_table_inlines() {
     // A handler-table interpreter shape: the function index lives in a readonly data segment; loading
     // it folds to a constant funcref, so the call.dyn resolves and the dispatch disappears.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(16384), // 1: table address (above the #1094 NULL guard)
@@ -2682,7 +2618,7 @@ fn indirect_call_through_constant_memory_table_inlines() {
         }],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("resolves + inlines");
@@ -2707,14 +2643,13 @@ fn indirect_call_through_constant_memory_table_inlines() {
 #[test]
 fn const_indirect_tail_call_inlines() {
     // main(x) = return_call.dyn (ref.func double)(x).
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],             // 0: x
                     insts: vec![Inst::RefFunc { func: 1 }], // 1
                     term: Terminator::ReturnCallIndirect {
@@ -2728,7 +2663,7 @@ fn const_indirect_tail_call_inlines() {
         ],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("resolves + inlines");
@@ -2748,14 +2683,13 @@ fn const_indirect_tail_call_inlines() {
 fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
     // The resolved callee itself has dynamic control flow — resolution + CFG inlining compose.
     // main(x) = (ref.func pick)(x) ; pick(a) = if a != 0 { a * 2 } else { a + 1 }.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::RefFunc { func: 1 },
@@ -2774,7 +2708,6 @@ fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: a
                         insts: vec![
                             Inst::ConstI64(0),
@@ -2795,14 +2728,12 @@ fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],
                         insts: vec![Inst::ConstI64(2), imul(0, 1)],
                         term: Terminator::Return(vec![2]),
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64],
                         insts: vec![
                             Inst::ConstI64(1),
@@ -2820,7 +2751,7 @@ fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
         ],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize(&m, 0, &[SpecArg::Dynamic]).expect("resolves + CFG-inlines");
@@ -2847,14 +2778,13 @@ fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
 #[test]
 fn unresolvable_indirect_calls_are_unsupported() {
     // A *dynamic* index can't be specialized.
-    let dynamic_idx = Module {
+    let dynamic_idx = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64, ValType::I32], // 0: x, 1: sel (dynamic funcref)
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I32],
                     insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                         ty: 0,
@@ -2868,7 +2798,7 @@ fn unresolvable_indirect_calls_are_unsupported() {
         ],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&dynamic_idx).expect("verifies");
     assert_eq!(
         specialize(&dynamic_idx, 0, &[SpecArg::Dynamic, SpecArg::Dynamic]),
@@ -2877,14 +2807,13 @@ fn unresolvable_indirect_calls_are_unsupported() {
 
     // A constant index whose resolved function has the wrong signature also can't be specialized
     // (it would trap `IndirectCallType` at runtime through a table the residual doesn't carry).
-    let bad_sig = Module {
+    let bad_sig = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::RefFunc { func: 1 }, // points at a (i64,i64)->i64 function
@@ -2902,7 +2831,6 @@ fn unresolvable_indirect_calls_are_unsupported() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I64],
                     insts: vec![Inst::IntBin {
                         ty: IntTy::I64,
@@ -2916,7 +2844,7 @@ fn unresolvable_indirect_calls_are_unsupported() {
         ],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
-    };
+    });
     verify_module(&bad_sig).expect("verifies");
     assert_eq!(
         specialize(&bad_sig, 0, &[SpecArg::Dynamic]),
@@ -2960,14 +2888,13 @@ fn outlining_shares_a_callee_across_call_sites() {
     // main(x) = double(x) + double(x) ; double(a) = a * 2. Both calls have the same (dynamic) arg
     // pattern, so outlining emits ONE shared residual `double`, called twice — vs inlining, which
     // duplicates the body.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::Call {
@@ -2993,7 +2920,6 @@ fn outlining_shares_a_callee_across_call_sites() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64],
                     insts: vec![Inst::ConstI64(2), imul(0, 1)],
                     term: Terminator::Return(vec![2]),
@@ -3001,7 +2927,7 @@ fn outlining_shares_a_callee_across_call_sites() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let outlined = outline(&m, 0, &[SpecArg::Dynamic]).expect("outlines");
@@ -3051,14 +2977,13 @@ fn outlining_threads_a_renamed_cell_across_a_call() {
         addr,
         offset: 0,
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64],
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: x
                     insts: vec![
                         Inst::ConstI64(STACK_LO as i64), // 1: R
@@ -3086,7 +3011,6 @@ fn outlining_threads_a_renamed_cell_across_a_call() {
                 results: vec![],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![
                         Inst::ConstI64(STACK_LO as i64), // 0: R
@@ -3115,7 +3039,7 @@ fn outlining_threads_a_renamed_cell_across_a_call() {
         ],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let residual = specialize_with_config(
@@ -3166,14 +3090,13 @@ fn outlining_specializes_dynamic_depth_recursion() {
     // sum(n) = if n == 0 { 0 } else { n + sum(n - 1) }, with n DYNAMIC. The recursion depth is a
     // runtime value, so inlining would diverge (unbounded contexts → Budget); outlining produces a
     // single finite self-recursive residual function.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: n
                     insts: vec![
                         Inst::ConstI64(0), // 1
@@ -3194,14 +3117,12 @@ fn outlining_specializes_dynamic_depth_recursion() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![Inst::ConstI64(0)],
                     term: Terminator::Return(vec![0]),
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: n
                     insts: vec![
                         Inst::ConstI64(1), // 1
@@ -3227,7 +3148,7 @@ fn outlining_specializes_dynamic_depth_recursion() {
             ],
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let outlined = outline(&m, 0, &[SpecArg::Dynamic]).expect("outlines dynamic recursion");
@@ -3259,14 +3180,13 @@ fn outlining_makes_one_function_per_static_pattern() {
     // pow(b, e) = if e == 0 { 1 } else { b * pow(b, e - 1) }, specialized with b dynamic and e = 3
     // static. Each distinct static e is its own residual: pow_3 → pow_2 → pow_1 → pow_0 (4 funcs),
     // where inlining unrolls to a single function. Both are finite (the depth is static).
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::I64, ValType::I64],
             results: vec![ValType::I64],
             blocks: vec![
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
                     insts: vec![
                         Inst::ConstI64(0),
@@ -3287,14 +3207,12 @@ fn outlining_makes_one_function_per_static_pattern() {
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![Inst::ConstI64(1)],
                     term: Terminator::Return(vec![0]),
                 },
                 Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
                     insts: vec![
                         Inst::ConstI64(1),
@@ -3315,7 +3233,7 @@ fn outlining_makes_one_function_per_static_pattern() {
             ],
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let outlined = outline(&m, 0, &[SpecArg::Dynamic, SpecArg::ConstI64(3)])
@@ -3356,7 +3274,7 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
     // f(n) = if n == 0 { 0 } else { g(n) + f(n - 1) } ; g(a) = a * a (a non-recursive helper).
     // Full outlining makes a function per call → f + g (2 functions). Selective outlining inlines
     // the helper g and only outlines f's recursive back-edge → a single self-recursive residual.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             Func {
                 params: vec![ValType::I64], // f(n)
@@ -3364,7 +3282,6 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: n
                         insts: vec![
                             Inst::ConstI64(0), // 1
@@ -3385,14 +3302,12 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![],
                         insts: vec![Inst::ConstI64(0)],
                         term: Terminator::Return(vec![0]),
                     },
                     Block {
                         parent: 0,
-                        captures: vec![],
                         params: vec![ValType::I64], // 0: n
                         insts: vec![
                             Inst::Call {
@@ -3426,7 +3341,6 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![ValType::I64], // 0: a
                     insts: vec![Inst::IntBin {
                         ty: IntTy::I64,
@@ -3439,7 +3353,7 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
             },
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
 
     let full = outline(&m, 0, &[SpecArg::Dynamic]).expect("full-outlines");
@@ -3768,13 +3682,12 @@ fn folds_v128_extract_lane_to_scalar() {
 fn dynamic_operand_v128_op_passes_through() {
     // With a *dynamic* operand a lane op can't fold, so it is emitted faithfully into the residual
     // and still runs correctly. (Constant-operand lane ops all fold — see folds_v128_exotic_lane_ops.)
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![Func {
             params: vec![ValType::V128],
             results: vec![ValType::V128],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::V128], // 0: x (dynamic)
                 insts: vec![
                     Inst::ConstV128(VB), // 1
@@ -3788,7 +3701,7 @@ fn dynamic_operand_v128_op_passes_through() {
             }],
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("verifies");
     let r = specialize(&m, 0, &[SpecArg::Dynamic]).expect("specializes");
     verify_module(&r).expect("re-verifies");

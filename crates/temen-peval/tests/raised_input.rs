@@ -132,13 +132,15 @@ fn dispatch() -> Module {
     m
 }
 
-fn captures(f: &Func) -> bool {
-    f.blocks.iter().any(|b| !b.captures.is_empty())
+fn has_cross_uses(m: &Module, f: &Func) -> bool {
+    let fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
+    f.has_cross_block_uses(&fn_results, &m.imports, &m.types)
 }
 
 /// No block of `f` takes a param that only forwards a value: `f` is in dominance form.
-fn in_dominance_form(f: &Func) -> bool {
-    let fw = f.forwards();
+fn in_dominance_form(m: &Module, f: &Func) -> bool {
+    let fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
+    let fw = f.forwards(&fn_results, &m.imports, &m.types);
     f.blocks
         .iter()
         .enumerate()
@@ -149,8 +151,8 @@ fn in_dominance_form(f: &Func) -> bool {
 fn a_whole_module_carry_keeps_every_source_function_as_it_came() {
     let m = raised(SUM);
     assert!(
-        m.funcs.iter().all(captures),
-        "every function captures once raised"
+        m.funcs.iter().all(|f| has_cross_uses(&m, f)),
+        "every function has cross-block uses once raised"
     );
     let config = SpecConfig {
         carry_whole_module: true,
@@ -163,7 +165,7 @@ fn a_whole_module_carry_keeps_every_source_function_as_it_came() {
     assert_eq!(r.funcs[..m.funcs.len()], m.funcs[..]);
     let entry = r.funcs.len() - 1;
     assert!(
-        in_dominance_form(&r.funcs[entry]),
+        in_dominance_form(&r, &r.funcs[entry]),
         "the built entry is raised"
     );
     for (n, i) in [(0, 0), (1, 0), (5, 2), (9, -3)] {
@@ -184,7 +186,10 @@ fn a_carried_cut_callee_keeps_its_captures() {
     verify_module(&r).expect("the residual verifies");
     assert_eq!(r.funcs.len(), 2, "the entry, then the carried cut callee");
     assert_eq!(r.funcs[1], m.funcs[1], "carried as it came");
-    assert!(in_dominance_form(&r.funcs[0]), "the built entry is raised");
+    assert!(
+        in_dominance_form(&r, &r.funcs[0]),
+        "the built entry is raised"
+    );
     for (n, i) in [(0, 0), (1, 0), (5, 2), (9, -3)] {
         let args = [Value::I64(n), Value::I64(i)];
         assert_eq!(run(&r, 0, &args), run(&m, 0, &args), "n = {n}, i = {i}");
@@ -202,7 +207,7 @@ fn a_built_outline_comes_out_raised() {
         .expect("specializes");
     verify_module(&r).expect("the residual verifies");
     assert!(
-        r.funcs.iter().all(in_dominance_form),
+        r.funcs.iter().all(|f| in_dominance_form(&r, f)),
         "every built function is raised"
     );
     for (n, i) in [(0, 0), (1, 0), (5, 2), (9, -3)] {
@@ -215,13 +220,13 @@ fn a_built_outline_comes_out_raised() {
 fn lowering_raises_what_it_rewrites_and_leaves_the_rest() {
     let m = dispatch();
     assert!(
-        m.funcs.iter().all(captures),
-        "every function captures once raised"
+        m.funcs.iter().all(|f| has_cross_uses(&m, f)),
+        "every function has cross-block uses once raised"
     );
     let low = lower_indirect_dispatch(&m, 8);
     verify_module(&low).expect("the lowered module verifies");
     assert_ne!(low.funcs[0], m.funcs[0], "the dispatch site is rewritten");
-    assert!(in_dominance_form(&low.funcs[0]), "and raised again");
+    assert!(in_dominance_form(&low, &low.funcs[0]), "and raised again");
     assert_eq!(low.funcs[1..], m.funcs[1..], "the targets are untouched");
     for (sel, x) in [(1, 4), (2, -3)] {
         let args = [Value::I32(sel), Value::I64(x)];
@@ -244,7 +249,7 @@ fn specializing_through_a_lowered_dispatch_matches_the_source() {
     let r = specialize_with_config(&m, 0, &args, &config).expect("specializes");
     verify_module(&r).expect("the residual verifies");
     assert!(
-        r.funcs.iter().all(in_dominance_form),
+        r.funcs.iter().all(|f| in_dominance_form(&r, f)),
         "every built function is raised"
     );
     for (sel, x) in [(1, 4), (2, -3)] {

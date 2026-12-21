@@ -1592,7 +1592,6 @@ mod tests {
             blocks: vec![Block {
                 parent: 0,
                 params: vec![ValType::I64],
-                captures: vec![],
                 insts: vec![
                     Inst::ConstI32(0),
                     Inst::CallSym(Box::new(CallSym {

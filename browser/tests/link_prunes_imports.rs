@@ -43,12 +43,10 @@ fn calls_import(slot: u32) -> Func {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I64],
             insts: vec![Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: slot,
                 op: 0,
-                sig: 0,
                 args: vec![0].into(),
             }))],
             term: Terminator::Return(vec![1]),
@@ -140,11 +138,9 @@ fn a_capability_reached_through_a_library_survives_and_still_dispatches() {
             results: vec![ValType::I32],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I64],
                 insts: vec![Inst::CallSym(Box::new(temen_ir::CallSym {
                     import: 0,
-                    sig: 0,
                     handle: 0,
                     args: vec![0].into(),
                 }))],

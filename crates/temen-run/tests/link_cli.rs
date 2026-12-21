@@ -59,7 +59,6 @@ fn unit_b() -> Module {
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::DataSelf {
@@ -224,7 +223,6 @@ fn speed_link_micropython_validates_under_red_zone_3400() {
         if uses_setjmp {
             f.blocks = vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: f.params.clone(),
                 insts: vec![],
                 term: Terminator::Unreachable,

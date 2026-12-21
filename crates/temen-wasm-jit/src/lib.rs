@@ -873,38 +873,27 @@ fn vextadd_sub(shape: VShape, signed: bool) -> Option<u32> {
     Some(base + if signed { 0 } else { 1 })
 }
 
-// ---- per-function value typing (mirrors the verifier's block-scoped numbering) -------------------
+// ---- per-function value typing (mirrors the verifier's function-flat numbering, #3496) -----------
 
-/// The types of each block's value list ([`block_value_types`]), block by block.
-fn func_value_types(m: &Module, f: &Func) -> Result<Vec<Vec<ValType>>, Error> {
-    let mut types = Vec::with_capacity(f.blocks.len());
+/// Flat value types for `f` (`1:1` with flat `ValIdx`).
+fn func_value_types(m: &Module, f: &Func) -> Result<Vec<ValType>, Error> {
+    let mut types = Vec::new();
     for b in &f.blocks {
-        let tys = block_value_types(m, b, &types, |_| {})?;
-        types.push(tys);
+        append_block_value_types(m, b, &mut types, |_| {})?;
     }
     Ok(types)
 }
 
-/// The types of one block's value list: params first, then captures (#2454), each typed as the
-/// value it names in `earlier`, the types of the blocks before this one, then each instruction's
-/// results in order. `defined` hears after each instruction how many values the block has so far:
-/// instruction `j` defines the values from the previous count (the block's inputs, for the first)
-/// up to this one. Only the v1 subset is typed; anything else is `Unsupported` (fail-closed — the
-/// module was verified, so no `unwrap` here can be reached by a malformed operand index).
-fn block_value_types(
+/// Append one block's value types (params then each instruction's results) onto flat `tys`.
+/// `defined` hears after each instruction the total flat value count so far. Only the v1 subset is
+/// typed; anything else is `Unsupported` (fail-closed).
+fn append_block_value_types(
     m: &Module,
     b: &Block,
-    earlier: &[Vec<ValType>],
+    tys: &mut Vec<ValType>,
     mut defined: impl FnMut(usize),
-) -> Result<Vec<ValType>, Error> {
-    let mut tys: Vec<ValType> = b.params.clone();
-    for &(a, v) in &b.captures {
-        let t = earlier
-            .get(a as usize)
-            .and_then(|tys| tys.get(v as usize))
-            .ok_or(Error::Unsupported("capture"))?;
-        tys.push(*t);
-    }
+) -> Result<(), Error> {
+    tys.extend_from_slice(&b.params);
     for inst in &b.insts {
         // Gate instructions outside the v1 wasm-JIT subset (they stay on the interpreter tier).
         match inst {
@@ -951,45 +940,50 @@ fn block_value_types(
                 |a| tys.get(a as usize).copied(),
             )
             .ok_or(Error::Unsupported("instruction operand/signature"))?;
-        res.append_to(&mut tys);
+        res.append_to(tys);
         defined(tys.len());
     }
-    Ok(tys)
+    Ok(())
 }
 
-/// Each value of `b`, with its type and its **slot**: its index in its type's pool of locals
-/// ([`emit_func`]). Values whose live ranges are disjoint share a slot (#2281): V8's baseline compiler
-/// walks every local at every merge, so a function that gave each of its thousand values a local of
-/// its own compiled many times slower per byte.
+/// Each value defined in `b` (`start..end` in flat `tys`), with its **slot**: its index in its
+/// type's pool of locals ([`emit_func`]). Values whose live ranges are disjoint share a slot
+/// (#2281): V8's baseline compiler walks every local at every merge, so a function that gave each
+/// of its thousand values a local of its own compiled many times slower per byte.
 ///
-/// One backward pass over the block. A value takes a free slot at its last read, or at its
-/// definition when nothing reads it, and gives it back at its definition. An instruction's operands
-/// take theirs while its results still hold theirs, so a result never shares a slot with an operand
-/// of its own instruction: a lowering may write a result before it has read every operand. The
-/// terminator's operands are live to the end of the block, and every param holds a slot from its
-/// start, since each edge into the block writes them all. The block's captures, and the values
-/// `pinned` names (those a later block captures, #2454), take no slot: each lives in a local outside
-/// the pools ([`lay_out_locals`]), and keeps [`PINNED`] here.
+/// One backward pass over the block. Values `pinned` names (those a later block reads directly,
+/// #2454/#3496) take no pool slot: each lives in a colored local outside the pools
+/// ([`lay_out_locals`]), and keeps [`PINNED`] here. Ancestor operands (`v < start`) are ignored
+/// here because their locals belong to their defining block.
 fn block_slots(
     m: &Module,
     b: &Block,
-    earlier: &[Vec<ValType>],
+    tys: &mut Vec<ValType>,
     pinned: impl Iterator<Item = usize>,
     scratch: &mut SlotScratch,
-) -> Result<(Vec<ValType>, Vec<u32>), Error> {
+) -> Result<Vec<u32>, Error> {
+    let start = tys.len();
     let SlotScratch { ends, free } = scratch;
     ends.clear();
-    let tys = block_value_types(m, b, earlier, |n| ends.push(n))?;
+    append_block_value_types(m, b, tys, |n| ends.push(n - start))?;
+    let n = tys.len() - start;
     free.iter_mut().for_each(Vec::clear);
     let mut next = [0u32; NTYPES];
-    let mut slot = vec![u32::MAX; tys.len()];
-    for v in (b.params.len()..b.inputs()).chain(pinned) {
-        slot[v] = PINNED;
+    let mut slot = vec![u32::MAX; n];
+    for v in pinned {
+        if v >= start && v - start < n {
+            slot[v - start] = PINNED;
+        }
     }
+    let b_tys = &tys[start..];
     let mut take = |v: usize, slot: &mut [u32], free: &mut [Vec<u32>; NTYPES]| {
-        if slot[v] == u32::MAX {
-            let t = val_type_slot(tys[v]);
-            slot[v] = free[t].pop().unwrap_or_else(|| {
+        if v < start {
+            return; // dominating ancestor value: already has its own pinned local
+        }
+        let rel = v - start;
+        if rel < n && slot[rel] == u32::MAX {
+            let t = val_type_slot(b_tys[rel]);
+            slot[rel] = free[t].pop().unwrap_or_else(|| {
                 next[t] += 1;
                 next[t] - 1
             });
@@ -998,19 +992,19 @@ fn block_slots(
     b.term
         .for_each_operand(&mut |v| take(*v as usize, &mut slot, free));
     for (j, inst) in b.insts.iter().enumerate().rev() {
-        let defs = j.checked_sub(1).map_or(b.inputs(), |p| ends[p])..ends[j];
+        let defs = j.checked_sub(1).map_or(b.params.len(), |p| ends[p])..ends[j];
         inst.for_each_operand(&mut |v| take(*v as usize, &mut slot, free));
         for r in defs.clone() {
-            take(r, &mut slot, free); // a result nothing reads still writes its local
+            take(start + r, &mut slot, free); // a result nothing reads still writes its local
         }
         for r in defs.filter(|&r| slot[r] != PINNED) {
-            free[val_type_slot(tys[r])].push(slot[r]);
+            free[val_type_slot(b_tys[r])].push(slot[r]);
         }
     }
     for v in 0..b.params.len() {
-        take(v, &mut slot, free); // a param nothing reads is still written by every edge in
+        take(start + v, &mut slot, free); // a param nothing reads is still written by every edge in
     }
-    Ok((tys, slot))
+    Ok(slot)
 }
 
 /// The slot of a value in no pool ([`block_slots`]).
@@ -1053,64 +1047,60 @@ const POOL_TYPES: [ValType; NTYPES] = [
 
 /// A function's values laid out in wasm locals ([`lay_out_locals`]).
 struct Locals {
-    /// Each block's value types ([`block_value_types`]).
-    types: Vec<Vec<ValType>>,
-    /// `local_of[block][value]`: the local holding each value; empty for a block not laid out.
-    local_of: Vec<Vec<u32>>,
+    /// Function-flat SSA value types (`0..total_vals`).
+    types: Vec<ValType>,
+    /// Starting flat `ValIdx` of each block, with a trailing sentinel `total_vals`
+    /// (`block_starts.len() == f.blocks.len() + 1`).
+    block_starts: Vec<usize>,
+    /// `local_of[val]`: the wasm local holding flat SSA value `val`.
+    local_of: Vec<u32>,
     /// The locals' types, in declaration order.
     decl: Vec<ValType>,
-    /// What the function's captures name (#2454).
+    /// Cross-block SSA values read outside their defining block (`#2454`, `#3496`).
     captured: Captured,
     /// The local, and type, of each captured definition in [`Captured::def`].
     pinned: Vec<(u32, ValType)>,
 }
 
 /// Lay out the values of `f`'s blocks in wasm locals from index `first` on, type by type: the type's
-/// pool ([`emit_func`], [`block_slots`]), then a local for each captured definition of that type.
-/// Only the blocks `laid_out` admits (one group's, in a split function) get locals and count
-/// towards a pool.
-///
-/// A captured value (#2454) is read in the blocks that capture it, after its own block has run, so
-/// it cannot share a pool slot, which the next block reuses. It has a local of its own: written
-/// where it is defined (by its instruction, or for a param by every edge into its block) and read
-/// wherever a block captures it. That is the value the capture names: a block's ancestors stay as
-/// they last ran until control goes back above them, and an ancestor that runs again redefines the
-/// value before any block below it can read it.
+/// pool ([`emit_func`], [`block_slots`]), then a local for each cross-block definition of that
+/// type. Only the blocks `laid_out` admits (one group's, in a split function) count towards a pool.
 fn lay_out_locals(
     m: &Module,
     f: &Func,
     first: u32,
     laid_out: impl Fn(usize) -> bool,
 ) -> Result<Locals, Error> {
-    let captured = f.captured();
+    let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
+    let captured = f.captured(&fn_results, &m.imports, &m.types);
     let mut scratch = SlotScratch::default();
-    let mut types: Vec<Vec<ValType>> = Vec::with_capacity(f.blocks.len());
-    let mut local_of: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
+    let mut types: Vec<ValType> = Vec::new();
+    let mut block_starts: Vec<usize> = Vec::with_capacity(f.blocks.len() + 1);
+    let mut local_of: Vec<u32> = Vec::new();
     for (k, b) in f.blocks.iter().enumerate() {
+        block_starts.push(types.len());
         let pinned = captured.def[captured.defined_in(k)].iter();
-        let (tys, slots) =
-            block_slots(m, b, &types, pinned.map(|&(_, v)| v as usize), &mut scratch)?;
-        types.push(tys);
-        local_of.push(slots);
+        let slots = block_slots(m, b, &mut types, pinned.map(|&v| v as usize), &mut scratch)?;
+        local_of.extend_from_slice(&slots);
     }
+    block_starts.push(types.len());
+
     // Pool size per type = the most slots of that type any laid-out block uses.
     let mut pool = [0u32; NTYPES];
-    for (k, (tys, slots)) in types.iter().zip(&local_of).enumerate() {
+    for k in 0..f.blocks.len() {
         if !laid_out(k) {
             continue;
         }
-        for (t, &s) in tys.iter().zip(slots) {
+        let lo = block_starts[k];
+        let hi = block_starts[k + 1];
+        for (t, &s) in types[lo..hi].iter().zip(&local_of[lo..hi]) {
             if s != PINNED {
                 let i = val_type_slot(*t);
                 pool[i] = pool[i].max(s + 1);
             }
         }
     }
-    let def_ty: Vec<ValType> = captured
-        .def
-        .iter()
-        .map(|&(a, v)| types[a as usize][v as usize])
-        .collect();
+    let def_ty: Vec<ValType> = captured.def.iter().map(|&v| types[v as usize]).collect();
     let (color, npinned) = color_captured(&captured, &def_ty, f.blocks.len());
     // Lay the types out one after another, each its pool then its captured definitions' locals;
     // `base[t]` is the first local of type `t`.
@@ -1128,23 +1118,26 @@ fn lay_out_locals(
             (base[i] + pool[i] + c, t)
         })
         .collect();
-    for (k, slots) in local_of.iter_mut().enumerate() {
+    for k in 0..f.blocks.len() {
+        let lo = block_starts[k];
+        let hi = block_starts[k + 1];
         if !laid_out(k) {
-            slots.clear();
+            local_of[lo..hi].fill(0);
             continue;
         }
-        let params = f.blocks[k].params.len();
-        for (v, s) in slots.iter_mut().enumerate() {
-            *s = if *s != PINNED {
-                base[val_type_slot(types[k][v])] + *s
+        for v in lo..hi {
+            let s = local_of[v];
+            local_of[v] = if s != PINNED {
+                base[val_type_slot(types[v])] + s
             } else {
-                let d = captured.def_of(k, params, v);
+                let d = captured.id(v as u32);
                 pinned[d.expect("a value in no pool is captured")].0
             };
         }
     }
     Ok(Locals {
         types,
+        block_starts,
         local_of,
         decl,
         captured,
@@ -1248,8 +1241,7 @@ fn term_in_subset(t: &Terminator) -> bool {
 /// subset — reusing [`func_value_types`] (which errors on any out-of-subset instruction) as the
 /// single source of truth, plus a type check (all values i32/i64) and the terminator check.
 fn func_in_subset(m: &Module, f: &Func) -> bool {
-    func_value_types(m, f)
-        .is_ok_and(|types| types.iter().flatten().all(|t| valtype_byte(*t).is_ok()))
+    func_value_types(m, f).is_ok_and(|types| types.iter().all(|t| valtype_byte(*t).is_ok()))
         && f.blocks.iter().all(|b| term_in_subset(&b.term))
 }
 
@@ -2115,7 +2107,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let results = ft.results.clone();
                     let block = Block {
                         parent: 0,
-                        captures: vec![],
                         params: params.clone(),
                         insts: vec![Inst::CapCall(Box::new(temen_ir::CapCall {
                             type_id: *type_id,
@@ -2154,7 +2145,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let results = ft.results.clone();
                     let block = Block {
                         parent: 0,
-                        captures: vec![],
                         params: params.clone(),
                         insts: vec![Inst::CallImport(Box::new(temen_ir::CallImport {
                             import: *import,
@@ -2195,7 +2185,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let results = ft.results.clone();
                     let block = Block {
                         parent: 0,
-                        captures: vec![],
                         params: params.clone(),
                         insts: vec![Inst::CallSym(Box::new(temen_ir::CallSym {
                             import: *import,
@@ -2225,7 +2214,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let ret = (nparams..nparams + results.len() as u32).collect();
                     let block = Block {
                         parent: 0,
-                        captures: vec![],
                         params: params.clone(),
                         insts: vec![op],
                         term: Terminator::Return(ret),
@@ -4064,10 +4052,12 @@ pub fn with_dispatcher_only<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Per-function emission state: the (block, value) → wasm-local map plus the scratch locals.
+/// Per-function emission state: the flat value → wasm-local map plus the scratch locals.
 struct FnCtx {
-    /// `local_of[block][value]` — wasm local index of each block-scoped SSA value.
-    local_of: Vec<Vec<u32>>,
+    /// `local_of[val]` — wasm local index of each function-flat SSA value (`#3496`).
+    local_of: Vec<u32>,
+    /// Starting flat `ValIdx` of each block (`len == f.blocks.len() + 1`).
+    block_starts: Vec<usize>,
     next_l: u32,
     ea_l: u32,
     fuel_l: u32,
@@ -4145,7 +4135,8 @@ fn emit_func(
     let n_params = 2 + f.params.len() as u32; // win, env, then the Temen params
 
     let Locals {
-        types: per_block_types,
+        types: all_types,
+        block_starts,
         local_of,
         decl: mut local_types,
         captured,
@@ -4182,6 +4173,7 @@ fn emit_func(
 
     let mut cx = FnCtx {
         local_of,
+        block_starts,
         next_l,
         ea_l,
         fuel_l,
@@ -4212,7 +4204,7 @@ fn emit_func(
         code.push(OP_LOCAL_GET);
         uleb(&mut code, 2 + i as u64);
         code.push(OP_LOCAL_SET);
-        uleb(&mut code, cx.local_of[0][i] as u64);
+        uleb(&mut code, cx.local_of[i] as u64);
     }
 
     emit_fuel_check(&mut cx, &mut code);
@@ -4255,6 +4247,7 @@ fn emit_func(
             }
             Layout::Code(k) => {
                 let k = k as usize;
+                let (lo, hi) = (cx.block_starts[k], cx.block_starts[k + 1]);
                 emit_block_body(
                     m,
                     f,
@@ -4262,7 +4255,7 @@ fn emit_func(
                     &mut code,
                     k,
                     &f.blocks[k],
-                    &per_block_types[k],
+                    &all_types[lo..hi],
                     wasm_of,
                     interp_leaf,
                     types,
@@ -4328,7 +4321,8 @@ fn emit_split_group(
     let nblocks = f.blocks.len();
     let group = split.block_group[group_blocks[0]];
     let Locals {
-        types: per_block_types,
+        types: all_types,
+        block_starts,
         local_of,
         decl: mut local_types,
         captured,
@@ -4365,6 +4359,7 @@ fn emit_split_group(
 
     let mut cx = FnCtx {
         local_of,
+        block_starts,
         next_l,
         ea_l,
         fuel_l,
@@ -4408,6 +4403,7 @@ fn emit_split_group(
         code.push(OP_END); // close this arm's block
         open -= 1;
         let params = &f.blocks[eb].params;
+        let eb_start = cx.block_starts[eb];
         for (i, pty) in params.iter().enumerate() {
             code.push(OP_LOCAL_GET);
             uleb(&mut code, 1); // env
@@ -4416,7 +4412,7 @@ fn emit_split_group(
             code.push(0x6a); // i32.add
             emit_slot_load(&mut code, *pty);
             code.push(OP_LOCAL_SET);
-            uleb(&mut code, cx.local_of[eb][i] as u64);
+            uleb(&mut code, cx.local_of[eb_start + i] as u64);
         }
         code.push(OP_I32_CONST);
         sleb32(&mut code, eb as i32);
@@ -4455,6 +4451,7 @@ fn emit_split_group(
     for &gb in group_blocks {
         code.push(OP_END);
         cx.depth -= 1;
+        let (lo, hi) = (cx.block_starts[gb], cx.block_starts[gb + 1]);
         emit_block_body(
             m,
             f,
@@ -4462,7 +4459,7 @@ fn emit_split_group(
             &mut code,
             gb,
             &f.blocks[gb],
-            &per_block_types[gb],
+            &all_types[lo..hi],
             wasm_of,
             interp_leaf,
             types,
@@ -4508,6 +4505,7 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
     let fuel_l = n_params; // one i64 fuel local
     let mut cx = FnCtx {
         local_of: Vec::new(),
+        block_starts: Vec::new(),
         next_l: 0,
         ea_l: 0,
         fuel_l,
@@ -4599,13 +4597,15 @@ struct FnSplit {
     group_type: u32,
 }
 
-/// `f` as a split emits it: in block-local form (#2454). A split function's groups share no locals,
-/// and an edge into another group carries only its target's params (through the env scratch), so a
-/// captured value has to travel as a param.
+/// `f` as a split emits it: in block-local form (#2454, #3496). A split function's groups share no
+/// locals, and an edge into another group carries only its target's params (through the env
+/// scratch), so any cross-block value has to travel as a param.
 fn split_form(m: &Module, f: &Func) -> Result<Func, Error> {
     let mut f = f.clone();
-    if f.blocks.iter().any(|b| !b.captures.is_empty()) {
-        f.localize(&func_value_types(m, &f)?);
+    let fn_results: Vec<usize> = m.funcs.iter().map(|ff| ff.results.len()).collect();
+    if f.has_cross_block_uses(&fn_results, &m.imports, &m.types) {
+        let tys = func_value_types(m, &f)?;
+        f.localize(&tys, &fn_results, &m.imports, &m.types);
     }
     Ok(f)
 }
@@ -5303,7 +5303,7 @@ fn emit_xgroup_edge(
         sleb32(code, (GROUP_SCRATCH_OFF + slot_off(tparams, i)) as i32);
         code.push(0x6a); // i32.add → group-scratch slot addr
         code.push(OP_LOCAL_GET);
-        uleb(code, cx.local_of[from_block][*a as usize] as u64);
+        uleb(code, cx.local_of[*a as usize] as u64);
         emit_slot_store(code, tparams[i]);
     }
     code.push(OP_LOCAL_GET);
@@ -5355,10 +5355,11 @@ fn emit_edge(
     }
     // A parallel move into the target's params. An arg already in its param's slot (a value passed
     // straight through, under the pooled slots) stays put: no other param shares that slot.
+    let target_start = cx.block_starts[target as usize];
     let moves: Vec<(u32, u32)> = args
         .iter()
-        .zip(&cx.local_of[target as usize])
-        .map(|(a, &dst)| (cx.local_of[from_block][*a as usize], dst))
+        .zip(&cx.local_of[target_start..])
+        .map(|(a, &dst)| (cx.local_of[*a as usize], dst))
         .filter(|(src, dst)| src != dst)
         .collect();
     for (src, _) in &moves {
@@ -5372,41 +5373,36 @@ fn emit_edge(
     cx.transfer(code, from_block, target);
 }
 
-/// #1627 — `last[v]` is the index of the last instruction of `b` that reads value `v`
-/// (`b.insts.len()` for the terminator; `0` if nothing does). Values are block-scoped (see
-/// [`emit_func`]), so this, with the captured values [`spill_liveness`] adds, is all the liveness a
-/// call site needs: `v` is live across the call at `j` iff `last[v] > j`.
-fn last_uses(b: &Block, n_vals: usize) -> Vec<usize> {
-    let mut last = vec![0; n_vals];
-    for (j, inst) in b.insts.iter().enumerate() {
-        inst.for_each_operand(&mut |v| {
-            if let Some(l) = last.get_mut(*v as usize) {
-                *l = j;
-            }
-        });
-    }
-    b.term.for_each_operand(&mut |v| {
-        if let Some(l) = last.get_mut(*v as usize) {
-            *l = b.insts.len();
-        }
-    });
-    last
-}
-
-/// #1627 with captures (#2454) — [`last_uses`] for spill mode, with the captured values counted
-/// too. A value of this block that a later block captures counts as read by the terminator if it is
-/// live where the block exits. The second list is the captured definitions live through the block
-/// that are none of its values (a later block captures them from an ancestor): every call in the
-/// block leaves those live.
+/// #1627 — `last[rel]` is the index of the last instruction of `b` that reads block-local value
+/// `block_start + rel` (`b.insts.len()` for the terminator; `0` if nothing does), and `anc_last`
+/// holds `(captured_id, last_inst)` for dominating ancestor values read inside `b`.
 fn spill_liveness(
     captured: &Captured,
     k: usize,
     b: &Block,
+    block_start: usize,
     n_vals: usize,
-) -> (Vec<usize>, Vec<usize>) {
-    let mut last = last_uses(b, n_vals);
+) -> (Vec<usize>, Vec<(usize, usize)>, Vec<usize>) {
+    let mut last = vec![0; n_vals];
+    let mut anc_last: Vec<(usize, usize)> = Vec::new();
+    let mut note = |v: u32, pos: usize| {
+        let vi = v as usize;
+        if vi >= block_start && vi - block_start < n_vals {
+            last[vi - block_start] = pos;
+        } else if let Some(d) = captured.id(v) {
+            if let Some(entry) = anc_last.iter_mut().find(|(id, _)| *id == d) {
+                entry.1 = pos;
+            } else {
+                anc_last.push((d, pos));
+            }
+        }
+    };
+    for (j, inst) in b.insts.iter().enumerate() {
+        inst.for_each_operand(&mut |v| note(*v, j));
+    }
+    b.term.for_each_operand(&mut |v| note(*v, b.insts.len()));
     if captured.def.is_empty() {
-        return (last, Vec::new());
+        return (last, anc_last, Vec::new());
     }
     let mut exit: Vec<usize> = term_targets(&b.term)
         .into_iter()
@@ -5414,25 +5410,27 @@ fn spill_liveness(
         .collect();
     exit.sort_unstable();
     exit.dedup();
-    let mut named = Vec::new();
-    for (v, l) in last.iter_mut().enumerate() {
-        if let Some(d) = captured.def_of(k, b.params.len(), v) {
+    let mut defined_here = Vec::new();
+    for (rel, l) in last.iter_mut().enumerate() {
+        if let Some(d) = captured.id((block_start + rel) as u32) {
             if exit.binary_search(&d).is_ok() {
                 *l = b.insts.len();
             }
-            named.push(d);
+            defined_here.push(d);
         }
     }
-    named.sort_unstable();
-    exit.retain(|d| named.binary_search(d).is_err());
-    (last, exit)
+    let _ = k;
+    defined_here.sort_unstable();
+    exit.retain(|d| defined_here.binary_search(d).is_err());
+    anc_last.retain(|(d, _)| exit.binary_search(d).is_err());
+    (last, anc_last, exit)
 }
 
 /// #1627 — before the call at instruction `j` of block `k`, push every value it leaves live
-/// (defined before it, read after it, by `last`; and the captured definitions live `through` the
-/// block, [`spill_liveness`]) to the spill stack as 8-byte words (a `v128` takes two), so a
-/// `gc.roots` in a bounce beneath this frame scans them (`CoopRun::bounce`'s `spill`). Returns
-/// whether it pushed: a call with nothing live across it pushes nothing and needs no
+/// (defined before it, read after it, by `last`/`anc_last`; and the captured definitions live
+/// `through` the block, [`spill_liveness`]) to the spill stack as 8-byte words (a `v128` takes
+/// two), so a `gc.roots` in a bounce beneath this frame scans them (`CoopRun::bounce`'s `spill`).
+/// Returns whether it pushed: a call with nothing live across it pushes nothing and needs no
 /// [`emit_spill_pop`]. Traps [`TRAP_SPILL_OVERFLOW`] rather than write past the region's end.
 /// `ref`/`cap` values are table indices and handles, never window words, so they are not pushed.
 ///
@@ -5445,6 +5443,7 @@ fn emit_spill_push(
     k: usize,
     tys: &[ValType],
     last: &[usize],
+    anc_last: &[(usize, usize)],
     through: &[usize],
     j: usize,
     defined: usize,
@@ -5452,9 +5451,17 @@ fn emit_spill_push(
     let Some(sp) = cx.spill_l else {
         return false;
     };
-    let live: Vec<(u32, ValType)> = (0..defined)
-        .filter(|&v| last[v] > j)
-        .map(|v| (cx.local_of[k][v], tys[v]))
+    let block_start = cx.block_starts[k];
+    let defined_rel = defined - block_start;
+    let live: Vec<(u32, ValType)> = (0..defined_rel)
+        .filter(|&rel| last[rel] > j)
+        .map(|rel| (cx.local_of[block_start + rel], tys[rel]))
+        .chain(
+            anc_last
+                .iter()
+                .filter(|&&(_, l)| l > j)
+                .map(|&(d, _)| cx.pinned[d]),
+        )
         .chain(through.iter().map(|&d| cx.pinned[d]))
         .filter(|(_, t)| !matches!(t, ValType::Ref | ValType::Cap))
         .collect();
@@ -5546,21 +5553,22 @@ fn emit_block_body(
     gc_reach: &[bool],
 ) -> Result<(), Error> {
     let is_xmod = |i: usize| cross_module.get(i).copied().unwrap_or(false);
-    let mut next_val = b.inputs(); // where the next instruction's results land
+    let block_start = cx.block_starts[k];
+    let mut next_val = block_start + b.params.len(); // where the next instruction's results land
 
     // Track `i64.const` values (for `Shl` alignment propagation) and guaranteed trailing-zero bits
     // (`align_tz`) so provably aligned loads/stores elide the SoftMMU page-crossing split check.
-    let mut consts: Vec<Option<i64>> = vec![None; b.inputs()];
-    let mut align_tz: Vec<u8> = vec![0; b.inputs()];
+    let mut consts: Vec<Option<i64>> = vec![None; next_val];
+    let mut align_tz: Vec<u8> = vec![0; next_val];
     let get = |code: &mut Vec<u8>, cx: &FnCtx, v: temen_ir::ValIdx| {
         code.push(OP_LOCAL_GET);
-        uleb(code, cx.local_of[k][v as usize] as u64);
+        uleb(code, cx.local_of[v as usize] as u64);
     };
     // #1627 spill mode: where each value is last read, so a call site pushes exactly the live ones.
-    let (last_use, through) = if cx.spill_l.is_some() {
-        spill_liveness(&cx.captured, k, b, value_types.len())
+    let (last_use, anc_last, through) = if cx.spill_l.is_some() {
+        spill_liveness(&cx.captured, k, b, block_start, value_types.len())
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     for (j, inst) in b.insts.iter().enumerate() {
         let val_before = next_val;
@@ -5664,7 +5672,7 @@ fn emit_block_body(
                     softmmu::emit_softmmu_v128_load(
                         cx,
                         code,
-                        cx.local_of[k][*addr as usize],
+                        cx.local_of[*addr as usize],
                         *offset,
                         aligned,
                         helpers,
@@ -5676,7 +5684,7 @@ fn emit_block_body(
                         cx,
                         code,
                         *op,
-                        cx.local_of[k][*addr as usize],
+                        cx.local_of[*addr as usize],
                         *offset,
                         aligned,
                         helpers,
@@ -5699,8 +5707,8 @@ fn emit_block_body(
                     softmmu::emit_softmmu_v128_store(
                         cx,
                         code,
-                        cx.local_of[k][*addr as usize],
-                        cx.local_of[k][*value as usize],
+                        cx.local_of[*addr as usize],
+                        cx.local_of[*value as usize],
                         *offset,
                         aligned,
                         helpers,
@@ -5712,8 +5720,8 @@ fn emit_block_body(
                         cx,
                         code,
                         *op,
-                        cx.local_of[k][*addr as usize],
-                        cx.local_of[k][*value as usize],
+                        cx.local_of[*addr as usize],
+                        cx.local_of[*value as usize],
                         *offset,
                         aligned,
                         helpers,
@@ -5730,7 +5738,7 @@ fn emit_block_body(
                 emit_softmmu_atomic_addr(
                     cx,
                     code,
-                    cx.local_of[k][*addr as usize],
+                    cx.local_of[*addr as usize],
                     *offset,
                     width,
                     false, // read
@@ -5752,7 +5760,7 @@ fn emit_block_body(
                 emit_softmmu_atomic_addr(
                     cx,
                     code,
-                    cx.local_of[k][*addr as usize],
+                    cx.local_of[*addr as usize],
                     *offset,
                     width,
                     true, // write
@@ -5772,11 +5780,11 @@ fn emit_block_body(
                 ..
             } => {
                 let (load, store, width) = atomic_ops(*ty);
-                let res = cx.local_of[k][next_val]; // holds the returned **old** value
+                let res = cx.local_of[next_val]; // holds the returned **old** value
                 emit_softmmu_atomic_addr(
                     cx,
                     code,
-                    cx.local_of[k][*addr as usize],
+                    cx.local_of[*addr as usize],
                     *offset,
                     width,
                     true, // write (RMW/cmpxchg may store)
@@ -5819,11 +5827,11 @@ fn emit_block_body(
                 ..
             } => {
                 let (load, store, width) = atomic_ops(*ty);
-                let res = cx.local_of[k][next_val]; // holds the returned **old** value
+                let res = cx.local_of[next_val]; // holds the returned **old** value
                 emit_softmmu_atomic_addr(
                     cx,
                     code,
-                    cx.local_of[k][*addr as usize],
+                    cx.local_of[*addr as usize],
                     *offset,
                     width,
                     true, // write (RMW/cmpxchg may store)
@@ -5900,7 +5908,7 @@ fn emit_block_body(
                 get(code, cx, *rb);
                 code.push(fbin_opcode(*ty, *op));
                 if matches!(op, temen_ir::FBinOp::Min | temen_ir::FBinOp::Max) {
-                    emit_canonical_nan(code, cx.local_of[k][next_val], *ty, false);
+                    emit_canonical_nan(code, cx.local_of[next_val], *ty, false);
                 }
                 set_result(cx, code, k, &mut next_val);
             }
@@ -5940,7 +5948,17 @@ fn emit_block_body(
                 let callee = &m.funcs[*func as usize];
                 let n_results = callee.results.len();
                 let spilled = gc_reach.get(*func as usize).copied().unwrap_or(false)
-                    && emit_spill_push(cx, code, k, value_types, &last_use, &through, j, next_val);
+                    && emit_spill_push(
+                        cx,
+                        code,
+                        k,
+                        value_types,
+                        &last_use,
+                        &anc_last,
+                        &through,
+                        j,
+                        next_val,
+                    );
                 match wasm_of[*func as usize] {
                     // Same-tier: a direct wasm call to the emitted function (win/env threaded).
                     Some(widx) => {
@@ -5957,7 +5975,7 @@ fn emit_block_body(
                                                    // Results pushed in order; pop into destination locals in reverse.
                         for i in (0..n_results).rev() {
                             code.push(OP_LOCAL_SET);
-                            uleb(code, cx.local_of[k][next_val + i] as u64);
+                            uleb(code, cx.local_of[next_val + i] as u64);
                         }
                     }
                     // #1110 cross-module (emit-split): `func` is emitted by a *sibling* partition.
@@ -5989,7 +6007,7 @@ fn emit_block_body(
                         emit_after_call(cx, code); // #2118: the sibling's callee may have grown the window
                         for i in (0..n_results).rev() {
                             code.push(OP_LOCAL_SET);
-                            uleb(code, cx.local_of[k][next_val + i] as u64);
+                            uleb(code, cx.local_of[next_val + i] as u64);
                         }
                     }
                     // Cross-tier: `func` is an interp leaf. Marshal args into the env scratch
@@ -6017,11 +6035,11 @@ fn emit_block_body(
                         };
                         if let Some(ty) = wait_fast {
                             let (_load, _store, width) = atomic_ops(ty);
-                            let dst = cx.local_of[k][next_val];
+                            let dst = cx.local_of[next_val];
                             emit_softmmu_atomic_addr(
                                 cx,
                                 code,
-                                cx.local_of[k][args[0] as usize],
+                                cx.local_of[args[0] as usize],
                                 0,
                                 width,
                                 false, // read
@@ -6083,7 +6101,7 @@ fn emit_block_body(
                             code.push(0x6a); // i32.add
                             emit_slot_load(code, callee.results[i]);
                             code.push(OP_LOCAL_SET);
-                            uleb(code, cx.local_of[k][next_val + i] as u64);
+                            uleb(code, cx.local_of[next_val + i] as u64);
                         }
                         if wait_fast.is_some() {
                             code.push(OP_END);
@@ -6118,7 +6136,17 @@ fn emit_block_body(
                 let n_results = ft.results.len();
                 // #1627: any slot may hold a bounce shim into a collector (see `reaches`).
                 let spilled = !gc_reach.is_empty()
-                    && emit_spill_push(cx, code, k, value_types, &last_use, &through, j, next_val);
+                    && emit_spill_push(
+                        cx,
+                        code,
+                        k,
+                        value_types,
+                        &last_use,
+                        &anc_last,
+                        &through,
+                        j,
+                        next_val,
+                    );
                 code.push(OP_LOCAL_GET);
                 uleb(code, 0); // win
                 code.push(OP_LOCAL_GET);
@@ -6138,7 +6166,7 @@ fn emit_block_body(
                 emit_after_call(cx, code);
                 for i in (0..n_results).rev() {
                     code.push(OP_LOCAL_SET);
-                    uleb(code, cx.local_of[k][next_val + i] as u64);
+                    uleb(code, cx.local_of[next_val + i] as u64);
                 }
                 if spilled {
                     emit_spill_pop(cx, code);
@@ -6258,7 +6286,7 @@ fn emit_block_body(
                     };
                 emit_simd(code, sub);
                 if let Some(ty) = nan_ty {
-                    emit_canonical_nan(code, cx.local_of[k][next_val], ty, true);
+                    emit_canonical_nan(code, cx.local_of[next_val], ty, true);
                 }
                 set_result(cx, code, k, &mut next_val);
             }
@@ -6301,10 +6329,10 @@ fn emit_block_body(
             consts[val_before] = Some(*v);
         }
     }
-    debug_assert_eq!(next_val, value_types.len());
+    debug_assert_eq!(next_val, block_start + value_types.len());
     debug_assert_eq!(
         align_tz.len(),
-        value_types.len(),
+        block_start + value_types.len(),
         "align_tz must stay in lockstep with values"
     );
 
@@ -6501,9 +6529,9 @@ fn emit_block_body(
     Ok(())
 }
 
-fn set_result(cx: &FnCtx, code: &mut Vec<u8>, k: usize, next_val: &mut usize) {
+fn set_result(cx: &FnCtx, code: &mut Vec<u8>, _k: usize, next_val: &mut usize) {
     code.push(OP_LOCAL_SET);
-    uleb(code, cx.local_of[k][*next_val] as u64);
+    uleb(code, cx.local_of[*next_val] as u64);
     *next_val += 1;
 }
 
@@ -6521,7 +6549,6 @@ mod emit_cap_tests {
                 results: vec![],
                 blocks: vec![temen_ir::Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: (0..64).map(|_| Inst::ConstI64(1)).collect(),
                     term: Terminator::Return(vec![]),

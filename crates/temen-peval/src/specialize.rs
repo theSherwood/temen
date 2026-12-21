@@ -737,23 +737,21 @@ pub fn specialize_with_config(
                 Some((ridx, pass)) => (Some(ridx), pass),
                 None => (None, false),
             };
-        let entry_func = raised(
-            build_func(
-                module,
-                config,
-                &source,
-                None,
-                func,
-                &entry_pattern,
-                &entry_mem,
-                &cut,
-                &deopt_targets,
-                deopt_handler,
-                deopt_pass_args,
-                false,
-            )?
-            .0,
-        );
+        let mut entry_func = build_func(
+            module,
+            config,
+            &source,
+            None,
+            func,
+            &entry_pattern,
+            &entry_mem,
+            &cut,
+            &deopt_targets,
+            deopt_handler,
+            deopt_pass_args,
+            false,
+        )?
+        .0;
         // Carry every source function at its own index, in the form it came in (#2672), but replace
         // any function that reaches a host boundary (a `CallImport` / capability / symbol call) with a
         // same-signature trap stub: a standalone residual can't verify an unresolved import, and such
@@ -777,6 +775,9 @@ pub fn specialize_with_config(
                 }
             })
             .collect();
+        let mut res_results: Vec<usize> = funcs.iter().map(|f| f.results.len()).collect();
+        res_results.push(entry_func.results.len());
+        entry_func = raised(entry_func, &res_results, &module.imports, &module.types);
         funcs.push(entry_func); // the rolled fast path — the residual entry, at index funcs.len()-1
         return Ok(Module {
             funcs,
@@ -816,28 +817,29 @@ pub fn specialize_with_config(
             // driver numbers them differently, so the combination is rejected.
             return Err(SpecError::Unsupported);
         }
-        outline_funcs(module, config, &source, func, entry_pattern, &entry_mem)?
-            .into_iter()
-            .map(raised)
+        let raw = outline_funcs(module, config, &source, func, entry_pattern, &entry_mem)?;
+        let res_results: Vec<usize> = raw.iter().map(|f| f.results.len()).collect();
+        raw.into_iter()
+            .map(|f| raised(f, &res_results, &module.imports, &module.types))
             .collect()
     } else if carry_roots.is_empty() {
-        vec![raised(
-            build_func(
-                module,
-                config,
-                &source,
-                None,
-                func,
-                &entry_pattern,
-                &entry_mem,
-                &BTreeMap::new(),
-                &BTreeSet::new(),
-                None,
-                false,
-                false,
-            )?
-            .0,
-        )]
+        let f = build_func(
+            module,
+            config,
+            &source,
+            None,
+            func,
+            &entry_pattern,
+            &entry_mem,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            None,
+            false,
+            false,
+        )?
+        .0;
+        let res_results = [f.results.len()];
+        vec![raised(f, &res_results, &module.imports, &module.types)]
     } else {
         // Reserve residual index 0 for the specialized entry, then carry each root and its transitive
         // direct-call closure verbatim at indices 1.. — so an opaque cut `call` / deopt tail-call
@@ -857,22 +859,31 @@ pub fn specialize_with_config(
                 Some((ridx, pass)) => (Some(ridx), pass),
                 None => (None, false),
             };
+        let entry_raw = build_func(
+            module,
+            config,
+            &source,
+            None,
+            func,
+            &entry_pattern,
+            &entry_mem,
+            &cut,
+            &deopt_targets,
+            deopt_handler,
+            deopt_pass_args,
+            false,
+        )?
+        .0;
+        let mut res_results = Vec::with_capacity(1 + carried.len());
+        res_results.push(entry_raw.results.len());
+        for &src_idx in &carried {
+            res_results.push(module.funcs[src_idx as usize].results.len());
+        }
         let mut funcs = vec![raised(
-            build_func(
-                module,
-                config,
-                &source,
-                None,
-                func,
-                &entry_pattern,
-                &entry_mem,
-                &cut,
-                &deopt_targets,
-                deopt_handler,
-                deopt_pass_args,
-                false,
-            )?
-            .0,
+            entry_raw,
+            &res_results,
+            &module.imports,
+            &module.types,
         )];
         for &orig in &carried {
             funcs.push(carry_func(&module.funcs[orig as usize], &cut)?);
@@ -1198,22 +1209,44 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Function `f` in block-local form, and its values' types per block.
+    /// Function `f` in 0-based block-local form, and its values' types per block.
     fn func(&self, f: u32) -> Option<(&Func, &[Vec<ValType>])> {
         let m = self.module;
         let src = m.funcs.get(f as usize)?;
         let read = self.read[f as usize].get_or_init(|| {
+            let fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
+            let slice_types = |g: &Func, flat: &[ValType]| -> Vec<Vec<ValType>> {
+                let starts = g.block_val_starts(&fn_results, &m.imports, &m.types);
+                let mut out = Vec::with_capacity(g.blocks.len());
+                for bi in 0..g.blocks.len() {
+                    let lo = starts[bi] as usize;
+                    let hi = starts
+                        .get(bi + 1)
+                        .map(|&s| s as usize)
+                        .unwrap_or(flat.len());
+                    out.push(flat[lo..hi].to_vec());
+                }
+                out
+            };
             let types = |g: &Func| func_value_types(g, &m.funcs, &m.imports, &m.types);
-            if src.blocks.iter().all(|b| b.captures.is_empty()) {
+            let needs_loc = src.has_cross_block_uses(&fn_results, &m.imports, &m.types);
+            if !needs_loc && src.blocks.len() <= 1 {
+                let flat = types(src);
                 return Read {
+                    types: slice_types(src, &flat),
                     local: None,
-                    types: types(src),
                 };
             }
             let mut local = src.clone();
-            local.localize(&types(src));
+            if needs_loc {
+                let flat_src = types(src);
+                local.localize(&flat_src, &fn_results, &m.imports, &m.types);
+            }
+            let flat_loc = types(&local);
+            let per_block = slice_types(&local, &flat_loc);
+            local.shift_blocks_to_local(&fn_results, &m.imports, &m.types);
             Read {
-                types: types(&local),
+                types: per_block,
                 local: Some(local),
             }
         });
@@ -1221,10 +1254,16 @@ impl<'a> Source<'a> {
     }
 }
 
-/// A function the specializer built, in dominance form (#2454). It builds one residual block at a
-/// time, threading every value a block uses through its params.
-fn raised(mut f: Func) -> Func {
-    f.raise();
+/// A function the specializer built, shifted from 0-based per-block form into canonical
+/// function-flat SSA and raised into dominance form (#2454, #3496).
+fn raised(
+    mut f: Func,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Func {
+    f.shift_blocks_to_flat(fn_results, imports, types);
+    f.raise(fn_results, imports, types);
     f
 }
 
@@ -1447,7 +1486,6 @@ impl Spec<'_> {
                 let args = self.deopt_handler_args(&mut out, &mut rnext);
                 return Ok(temen_ir::Block {
                     parent: 0,
-                    captures: vec![],
                     params,
                     insts: out,
                     term: Terminator::ReturnCall {
@@ -1520,7 +1558,6 @@ impl Spec<'_> {
 
         Ok(temen_ir::Block {
             parent: 0,
-            captures: vec![],
             params,
             insts: out,
             term,
@@ -3512,7 +3549,6 @@ fn trap_stub(f: &Func) -> Func {
         results: f.results.clone(),
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: f.params.clone(),
             insts: Vec::new(),
             term: Terminator::Unreachable,
@@ -3570,7 +3606,6 @@ fn carry_func(f: &Func, cut: &BTreeMap<u32, u32>) -> Result<Func, SpecError> {
         };
         blocks.push(temen_ir::Block {
             parent: b.parent,
-            captures: b.captures.clone(),
             params: b.params.clone(),
             insts,
             term,

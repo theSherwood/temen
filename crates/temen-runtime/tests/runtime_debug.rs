@@ -839,8 +839,8 @@ block 2 (res: i64) {
             pc: bp,
         }
     );
-    // Block 1 param 0 is `i` (= 0 on first iteration).
-    assert_eq!(insp.read_ir_value(0, 0), Some(DebugValue::I64(0)));
+    // Block 1 param 0 (`i`, flat ValIdx 2 after block 0's `n` and `v0`) is 0 on first iteration.
+    assert_eq!(insp.read_ir_value(0, 2), Some(DebugValue::I64(0)));
     assert!(insp.clock() > 0);
 
     // Step past the store, then read mapped window + uncommitted reserved tail (1 MiB > 64 KiB).

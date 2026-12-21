@@ -1984,23 +1984,23 @@ block 0 (limit: i64, scale: i64) {
   vzero = i32x4.splat vzero32
   br 1 (z, z, vzero)
 }
-block 1 in 0 (i: i64, acc: i64, vacc: v128, lim = 0.limit) {
-  done = i64.ge_u i lim
+block 1 in 0 (i: i64, acc: i64, vacc: v128) {
+  done = i64.ge_u i limit
   br_if done 3 (acc, vacc) 2 ()
 }
-block 2 in 1 (ci = 1.i, cacc = 1.acc, cvacc = 1.vacc, cscale = 0.scale, cvone = 0.vone) {
-  prod = i64.mul ci cscale
-  acc2 = i64.add cacc prod
+block 2 in 1 () {
+  prod = i64.mul i scale
+  acc2 = i64.add acc prod
   one64 = i64.const 1
-  i2 = i64.add ci one64
-  vacc2 = i32x4.add cvacc cvone
+  i2 = i64.add i one64
+  vacc2 = i32x4.add vacc vone
   br 1 (i2, acc2, vacc2)
 }
-block 3 in 1 (final_acc: i64, final_v: v128, cvc = 0.vc) {
+block 3 in 1 (final_acc: i64, final_v: v128) {
   lane0 = i32x4.extract_lane 0 final_v
   l64 = i64.extend_i32_s lane0
   s1 = i64.add final_acc l64
-  s2 = i64.add s1 cvc
+  s2 = i64.add s1 vc
   return s2
 }
 }
@@ -2088,16 +2088,16 @@ block 0 () {
   z = i64.const 0
   br 1 (z, z)
 }
-block 1 in 0 (i: i64, acc: i64, cp_stop = 0.p_stop) {
-  flag = i32.atomic.load cp_stop
+block 1 in 0 (i: i64, acc: i64) {
+  flag = i32.atomic.load p_stop
   z32 = i32.const 0
   stop = i32.ne flag z32
   br_if stop 3 (i, acc) 2 ()
 }
-block 2 in 1 (ci = 1.i, cacc = 1.acc) {
+block 2 in 1 () {
   one = i64.const 1
-  i2 = i64.add ci one
-  acc2 = i64.add cacc one
+  i2 = i64.add i one
+  acc2 = i64.add acc one
   br 1 (i2, acc2)
 }
 block 3 in 1 (i_end: i64, acc_end: i64) {

@@ -123,13 +123,7 @@ pub fn licm(
     let nvals = s.num_values as usize;
 
     // Per-value types (for the threaded parameters) and definition blocks.
-    let types_local = func_value_types(f, funcs, imports, types);
-    let mut gtype = vec![ValType::I32; nvals];
-    for (vals, tys) in s.values.iter().zip(types_local.iter()) {
-        for (&g, &ty) in vals.iter().zip(tys.iter()) {
-            gtype[g as usize] = ty;
-        }
-    }
+    let gtype = func_value_types(f, funcs, imports, types);
     let mut def_block = vec![0u32; nvals];
     for (v, d) in s.defs.iter().enumerate() {
         def_block[v] = match d {

@@ -673,14 +673,17 @@ impl BytecodeBackend {
             return Vec::new();
         };
         let fn_results: Vec<usize> = self.module.funcs.iter().map(|f| f.results.len()).collect();
-        let mut max_vals = bdef.inputs();
+        let starts = fdef.block_val_starts(&fn_results, &self.module.imports, &self.module.types);
+        let start = starts.get(pc.block).copied().unwrap_or(0) as usize;
+        let mut max_vals = bdef.params.len();
         for inst in bdef.insts.iter().take(pc.inst) {
             max_vals += inst.result_count(&fn_results, &self.module.imports, &self.module.types);
         }
         let mut out = Vec::new();
-        for idx in 0..max_vals.min(128) {
+        for rel in 0..max_vals.min(128) {
+            let idx = start + rel;
             if let Some((_, _, reg)) = self.sess.read_ssa_raw(frame_from_top, idx) {
-                let ty = bdef.params.get(idx).copied();
+                let ty = bdef.params.get(rel).copied();
                 let (vstr, tstr) = match ty {
                     Some(ValType::I32) => ((reg.0 as u32 as i32).to_string(), "i32"),
                     Some(ValType::I64) => ((reg.0 as u64 as i64).to_string(), "i64"),

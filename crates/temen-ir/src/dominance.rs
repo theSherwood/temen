@@ -1,15 +1,17 @@
-//! Converting a function between block-local form and dominance form (#2454, DESIGN.md §3a).
+//! Converting a function between block-local form and dominance form (#2454, #3496, DESIGN.md §3a).
 //!
-//! In block-local form a value crosses blocks only as a block param: every parent is the entry and
-//! no block captures. In dominance form a block captures the values of blocks that dominate it, so
-//! a value that lives long in a large function stops being threaded through every block between.
+//! SSA values are numbered function-flat in block order (`#3496`). In dominance form, a block
+//! directly references any value defined in a dominating ancestor block (`b.parent` dominance
+//! certificate) with zero capture tables and zero edge-arg threading. In block-local form, every
+//! operand in block `b` is defined in block `b` (all cross-block values are threaded as block
+//! parameters and every `b.parent == 0`), which is still used by passes that split a function into
+//! independent sub-functions (e.g. `temen-wasm-jit` split compilation).
 //!
-//! [`Func::localize`] goes to block-local form, for the passes that reason one block at a time.
-//! [`Func::raise`] goes to dominance form: a param that only forwards one value
-//! ([`Func::forwards`]) becomes a capture of that value. Both report where each value went
-//! ([`Moves`]), so debug info can follow it.
+//! [`Func::localize`] converts to block-local form.
+//! [`Func::raise`] converts to dominance form: a param that only forwards one value
+//! ([`Func::forwards`]) is substituted directly with that value and dropped along with its edge
+//! arguments. Both report where each block and value went ([`Moves`]), so debug info can follow.
 
-use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,62 +19,51 @@ use core::ops::Range;
 
 use crate::cfg::{successors, Cfg};
 use crate::{
-    Block, BlockIdx, DebugInfo, Func, FuncIdx, Module, SsaLoc, Terminator, ValIdx, ValType, VarLoc,
+    Block, BlockIdx, DebugInfo, Func, FuncIdx, Import, Module, SsaLoc, Terminator, TypeEntry,
+    ValIdx, ValType, VarLoc,
 };
 
-/// Where each block, and each value of each block, went when a pass renumbered a function: one
-/// entry per old block. Empty when nothing moved.
+/// Where each block and each flat SSA value went when a pass renumbered a function.
+/// Empty when nothing moved.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Moves(Vec<BlockMoves>);
-
-#[derive(Clone, Debug, PartialEq)]
-struct BlockMoves {
-    /// The block's new index, or `None` when the pass dropped it.
-    to: Option<BlockIdx>,
-    /// Where each of the block's old params and captures went, or `None` where it is gone.
-    inputs: Vec<Option<ValIdx>>,
-    /// How many params and captures the block has now: its first result's new index.
-    new_inputs: u32,
+pub struct Moves {
+    /// New index of each old block, or `None` when the pass dropped it.
+    block_to: Vec<Option<BlockIdx>>,
+    /// New flat [`ValIdx`] of each old flat [`ValIdx`], or `None` when it is gone.
+    val_to: Vec<Option<ValIdx>>,
 }
 
 impl Moves {
-    /// Moves from each old block's new index (or `None` where it was dropped), where each of its
-    /// params and captures went (or `None` where it is gone), and how many it has now.
-    pub(crate) fn new(blocks: Vec<(Option<BlockIdx>, Vec<Option<ValIdx>>, ValIdx)>) -> Moves {
-        Moves(
-            blocks
-                .into_iter()
-                .map(|(to, inputs, new_inputs)| BlockMoves {
-                    to,
-                    inputs,
-                    new_inputs,
-                })
-                .collect(),
-        )
+    /// Construct a `Moves` map from old-block → new-block and old-flat-val → new-flat-val tables.
+    pub(crate) fn new(block_to: Vec<Option<BlockIdx>>, val_to: Vec<Option<ValIdx>>) -> Moves {
+        Moves { block_to, val_to }
     }
 
     /// Whether the pass moved nothing.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.block_to.is_empty() && self.val_to.is_empty()
     }
 
-    /// Where old block `b`'s value `v` went, as its new block and index, or `None` when it is gone.
-    pub fn value(&self, b: BlockIdx, v: ValIdx) -> Option<(BlockIdx, ValIdx)> {
-        let Some(m) = self.0.get(b as usize) else {
-            return Some((b, v));
-        };
-        let to = m.to?;
-        match m.inputs.get(v as usize) {
-            Some(&nv) => nv.map(|nv| (to, nv)),
-            None => Some((to, v - m.inputs.len() as ValIdx + m.new_inputs)),
+    /// Where old flat value `v` went, or `None` when it is gone.
+    pub fn val(&self, v: ValIdx) -> Option<ValIdx> {
+        match self.val_to.get(v as usize) {
+            Some(&nv) => nv,
+            None => Some(v),
         }
     }
 
+    /// Where old `(block, value)` went, or `None` when either the block or value is gone.
+    pub fn value(&self, b: BlockIdx, v: ValIdx) -> Option<(BlockIdx, ValIdx)> {
+        let to_b = match self.block_to.get(b as usize) {
+            Some(&nb) => nb?,
+            None => b,
+        };
+        let to_v = self.val(v)?;
+        Some((to_b, to_v))
+    }
+
     /// Re-point function `func`'s block- and value-keyed debug info at where the pass moved them,
-    /// so a debugger reads the variable it read before. A location that went with its value or
-    /// block is dropped (the variable is not live there). A function-wide [`VarLoc::Ssa`] names one
-    /// index in every block (a φ-model slot), which no longer holds, so it becomes the list of where
-    /// that slot now sits.
+    /// so a debugger reads the variable it read before.
     pub fn remap_debug(&self, di: &mut DebugInfo, func: FuncIdx) {
         if self.is_empty() {
             return;
@@ -81,12 +72,12 @@ impl Moves {
             if l.func != func {
                 return true;
             }
-            match self.0.get(l.block as usize).map(|m| m.to) {
-                Some(Some(to)) => {
+            match self.block_to.get(l.block as usize) {
+                Some(&Some(to)) => {
                     l.block = to;
                     true
                 }
-                Some(None) => false,
+                Some(&None) => false,
                 None => true,
             }
         });
@@ -102,20 +93,10 @@ impl Moves {
         };
         for var in di.vars.iter_mut().filter(|v| v.func == func) {
             match &mut var.loc {
-                VarLoc::Ssa { value } => {
-                    let value = *value;
-                    var.loc = VarLoc::SsaList(
-                        (0..self.0.len() as BlockIdx)
-                            .filter_map(|b| {
-                                self.value(b, value).map(|(block, value)| SsaLoc {
-                                    block,
-                                    inst: 0,
-                                    value,
-                                })
-                            })
-                            .collect(),
-                    );
-                }
+                VarLoc::Ssa { value } => match self.val(*value) {
+                    Some(nv) => *value = nv,
+                    None => var.loc = VarLoc::SsaList(Vec::new()),
+                },
                 VarLoc::SsaList(locs) => remap(locs),
                 VarLoc::WindowVia { base, .. } => remap(base),
                 _ => {}
@@ -124,17 +105,17 @@ impl Moves {
     }
 }
 
-/// What a function's captures name, and where each captured value is still to be read
-/// ([`Func::captured`]). [`Func::localize`] threads a captured value as a param through the blocks
-/// where it is live; the wasm-JIT keeps each in a local and reads here which ones a call leaves live.
+/// Cross-block SSA definitions and where each is live across blocks ([`Func::captured`]).
+///
+/// [`Func::localize`] threads every cross-block definition as a block param through the blocks
+/// where it is live; `temen-wasm-jit` keeps each in a wasm local and queries liveness across calls.
 #[derive(Clone, Debug, Default)]
 pub struct Captured {
-    /// The captured definitions, each a param or an instruction result, each once, in order of block
-    /// and value. A definition is numbered by its place here.
-    pub def: Vec<(BlockIdx, ValIdx)>,
-    /// Each block's captures, as the number of the definition each names: a capture of a capture is
-    /// followed to the value it takes.
-    pub capture: Vec<Vec<usize>>,
+    /// Sorted, unique flat [`ValIdx`]es that are referenced outside their defining block.
+    /// Each cross-block definition is numbered `0..def.len()` by its index here.
+    pub def: Vec<ValIdx>,
+    /// Defining block of each entry in `def` (`def_blk.len() == def.len()`).
+    pub def_blk: Vec<BlockIdx>,
     /// Where each block's definitions start in `def`, and where the last block's end.
     first: Vec<usize>,
     /// Which definitions are live at each block's entry, `words` bits per block.
@@ -143,7 +124,12 @@ pub struct Captured {
 }
 
 impl Captured {
-    /// The numbers of the definitions block `b` holds.
+    /// Whether no value is referenced outside its defining block.
+    pub fn is_empty(&self) -> bool {
+        self.def.is_empty()
+    }
+
+    /// The numbers of the cross-block definitions block `b` holds.
     pub fn defined_in(&self, b: usize) -> Range<usize> {
         match self.first.get(b..b + 2) {
             Some(&[lo, hi]) => lo..hi,
@@ -151,24 +137,13 @@ impl Captured {
         }
     }
 
-    /// The number of value `v` of block `b`, or `None` when nothing captures it.
-    pub fn id(&self, b: BlockIdx, v: ValIdx) -> Option<usize> {
-        let r = self.defined_in(b as usize);
-        let i = self.def[r.clone()].binary_search(&(b, v)).ok()?;
-        Some(r.start + i)
+    /// The cross-block definition id of flat value `v`, or `None` when nothing outside its
+    /// defining block reads it.
+    pub fn id(&self, v: ValIdx) -> Option<usize> {
+        self.def.binary_search(&v).ok()
     }
 
-    /// The captured definition value `v` of block `b` holds: the one it names if it is a capture,
-    /// itself if a later block captures it, else `None`. `params` is the block's param count.
-    pub fn def_of(&self, b: usize, params: usize, v: usize) -> Option<usize> {
-        match v.checked_sub(params) {
-            Some(c) if c < self.capture[b].len() => Some(self.capture[b][c]),
-            _ => self.id(b as BlockIdx, v as ValIdx),
-        }
-    }
-
-    /// The definitions live at block `b`'s entry, in increasing number: those its captures read, and
-    /// those a successor needs that `b` does not define.
+    /// The cross-block definitions live at block `b`'s entry, in increasing number.
     pub fn live_in(&self, b: usize) -> impl Iterator<Item = usize> + '_ {
         let words = self
             .live
@@ -188,55 +163,72 @@ impl Captured {
 }
 
 impl Func {
-    /// What this function's captures name, and where each captured definition is live: a backward
-    /// fixpoint over the edges. Assumes a verified function.
-    pub fn captured(&self) -> Captured {
-        let n = self.blocks.len();
-        if self.blocks.iter().all(|b| b.captures.is_empty()) {
-            return Captured {
-                capture: vec![Vec::new(); n],
-                ..Captured::default()
+    /// Whether any operand in any block references a value defined in a different block.
+    pub fn has_cross_block_uses(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> bool {
+        let (def_blk, _) = self.def_blocks(fn_results, imports, types);
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            let bi = bi as BlockIdx;
+            let mut cross = false;
+            let mut check = |&v: &ValIdx| {
+                if def_blk.get(v as usize).copied() != Some(bi) {
+                    cross = true;
+                }
             };
+            for inst in &blk.insts {
+                inst.for_each_operand(&mut check);
+            }
+            blk.term.for_each_operand(&mut check);
+            if cross {
+                return true;
+            }
         }
-        // Ancestors come first, so a capture of a capture is resolved by the time it is read.
-        let mut origin: Vec<Vec<(BlockIdx, ValIdx)>> = Vec::with_capacity(n);
-        for b in &self.blocks {
-            let o = b
-                .captures
-                .iter()
-                .map(|&(a, v)| {
-                    let blk = &self.blocks[a as usize];
-                    match (v as usize).checked_sub(blk.params.len()) {
-                        Some(j) if j < blk.captures.len() => origin[a as usize][j],
-                        _ => (a, v),
+        false
+    }
+
+    /// Cross-block value uses and backward liveness fixpoint over the CFG. Assumes a verified
+    /// function.
+    pub fn captured(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Captured {
+        let n = self.blocks.len();
+        let (def_blk_all, _) = self.def_blocks(fn_results, imports, types);
+        let mut uses: Vec<(usize, ValIdx)> = Vec::new();
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            let bi_u32 = bi as BlockIdx;
+            let mut note = |&v: &ValIdx| {
+                if let Some(&db) = def_blk_all.get(v as usize) {
+                    if db != bi_u32 {
+                        uses.push((bi, v));
                     }
-                })
-                .collect();
-            origin.push(o);
+                }
+            };
+            for inst in &blk.insts {
+                inst.for_each_operand(&mut note);
+            }
+            blk.term.for_each_operand(&mut note);
         }
-        let mut def: Vec<(BlockIdx, ValIdx)> = origin.iter().flatten().copied().collect();
+        if uses.is_empty() {
+            return Captured::default();
+        }
+        let mut def: Vec<ValIdx> = uses.iter().map(|&(_, v)| v).collect();
         def.sort_unstable();
         def.dedup();
-        let mut first = vec![0; n + 1];
-        for &(b, _) in &def {
-            first[b as usize + 1] += 1;
+        let def_blk: Vec<BlockIdx> = def.iter().map(|&v| def_blk_all[v as usize]).collect();
+        let mut first = vec![0usize; n + 1];
+        for &db in &def_blk {
+            first[db as usize + 1] += 1;
         }
         for b in 0..n {
             first[b + 1] += first[b];
         }
-        let id = |d: (BlockIdx, ValIdx)| {
-            let lo = first[d.0 as usize];
-            lo + def[lo..first[d.0 as usize + 1]]
-                .binary_search(&d)
-                .expect("every origin is a definition")
-        };
-        let capture: Vec<Vec<usize>> = origin
-            .iter()
-            .map(|os| os.iter().map(|&o| id(o)).collect())
-            .collect();
-        // Live at a block's entry: what its captures read, and what a successor needs that the
-        // block does not define. A block's definitions are a run of numbers, so it kills a run of
-        // bits.
         let words = def.len().div_ceil(64);
         let kill = |b: usize, w: usize| -> u64 {
             let (lo, hi) = (first[b].max(w * 64), first[b + 1].min(w * 64 + 64));
@@ -247,10 +239,9 @@ impl Func {
             }
         };
         let mut live = vec![0u64; n * words];
-        for (b, ks) in capture.iter().enumerate() {
-            for &k in ks {
-                live[b * words + k / 64] |= 1 << (k % 64);
-            }
+        for &(bi, v) in &uses {
+            let k = def.binary_search(&v).expect("used value is in def");
+            live[bi * words + k / 64] |= 1 << (k % 64);
         }
         let succs: Vec<Vec<u32>> = self.blocks.iter().map(|b| successors(&b.term)).collect();
         let mut changed = true;
@@ -271,93 +262,97 @@ impl Func {
         }
         Captured {
             def,
-            capture,
+            def_blk,
             first,
             live,
             words,
         }
     }
 
-    /// Rewrite this function into block-local form: each capture becomes a block param at the same
-    /// index, a captured value is threaded as a param through every block between its own and the
-    /// one capturing it, and every parent becomes the entry. `types` are the function's value types
-    /// per block (temen-verify's `func_value_types`), for the params this adds. Assumes a verified
-    /// function. A function with no captures only has its parents reset, and moves nothing.
-    pub fn localize(&mut self, types: &[Vec<ValType>]) -> Moves {
+    /// Rewrite this function into block-local form (still function-flat `ValIdx` numbering):
+    /// every cross-block value use is threaded as a block parameter through every block between
+    /// its definition and its uses, and every `parent` becomes `0`.
+    /// `types` is the flat per-value type table (`temen_verify::func_value_types`). Assumes a
+    /// verified function.
+    pub fn localize(
+        &mut self,
+        types: &[ValType],
+        fn_results: &[usize],
+        imports: &[Import],
+        type_section: &[TypeEntry],
+    ) -> Moves {
         for b in &mut self.blocks {
             b.parent = 0;
         }
-        if self.blocks.iter().all(|b| b.captures.is_empty()) {
+        let captured = self.captured(fn_results, imports, type_section);
+        if captured.is_empty() {
             return Moves::default();
         }
         let n = self.blocks.len();
-        let captured = self.captured();
-        let Captured { def, capture, .. } = &captured;
-        // Each block's added params: one per live definition its captures do not already bring.
-        // `local[b]` maps a live definition to the param that holds it in `b`.
-        let mut moves = Vec::with_capacity(n);
-        let mut local: Vec<BTreeMap<usize, ValIdx>> = Vec::with_capacity(n);
+        let (def_blk_all, old_starts) = self.def_blocks(fn_results, imports, type_section);
+        let total_old = *old_starts.last().unwrap_or(&0) as usize;
+        let Captured { def, def_blk, .. } = &captured;
+
+        // Each block's added params: every cross-block definition live at entry of `b`.
         let mut added: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut local: Vec<BTreeMap<usize, ValIdx>> = Vec::with_capacity(n);
+        let mut val_to: Vec<Option<ValIdx>> = vec![None; total_old];
+        let mut next: ValIdx = 0;
+
         for (b, blk) in self.blocks.iter().enumerate() {
-            let inputs = blk.inputs() as ValIdx;
-            let mut here = BTreeMap::new();
-            for (j, &k) in capture[b].iter().enumerate() {
-                here.entry(k)
-                    .or_insert(blk.params.len() as ValIdx + j as ValIdx);
+            let old_p0 = old_starts[b];
+            let np = blk.params.len() as ValIdx;
+            for i in 0..np {
+                val_to[(old_p0 + i) as usize] = Some(next);
+                next += 1;
             }
+            let mut here = BTreeMap::new();
             let mut more = Vec::new();
             for k in captured.live_in(b) {
-                if let Entry::Vacant(e) = here.entry(k) {
-                    e.insert(inputs + more.len() as ValIdx);
-                    more.push(k);
-                }
+                here.insert(k, next);
+                more.push(k);
+                next += 1;
             }
-            moves.push(BlockMoves {
-                to: Some(b as BlockIdx),
-                inputs: (0..inputs).map(Some).collect(),
-                new_inputs: inputs + more.len() as ValIdx,
-            });
-            local.push(here);
+            for old_v in (old_p0 + np)..old_starts[b + 1] {
+                val_to[old_v as usize] = Some(next);
+                next += 1;
+            }
             added.push(more);
+            local.push(here);
         }
-        let moves = Moves(moves);
-        // A value the block defines keeps its (shifted) index; a live definition from elsewhere is
-        // the param holding it.
+
+        // Value representing cross-block def `k` inside block `b` (after renumbering).
         let in_block = |b: usize, k: usize| -> ValIdx {
-            let (db, dv) = def[k];
-            if db as usize == b {
-                moves
-                    .value(db, dv)
-                    .expect("a definition is never dropped")
-                    .1
+            if def_blk[k] as usize == b {
+                val_to[def[k] as usize].expect("def is kept")
             } else {
                 local[b][&k]
             }
         };
+
+        // Precompute extra edge arguments before mutating blocks.
         let mut edge_args: Vec<Vec<Vec<ValIdx>>> = Vec::with_capacity(n);
         for (b, blk) in self.blocks.iter().enumerate() {
             edge_args.push(
                 blk.term
                     .edges()
                     .iter()
-                    .map(|&(s, _)| {
-                        let s = s as usize;
-                        capture[s]
-                            .iter()
-                            .chain(&added[s])
-                            .map(|&k| in_block(b, k))
-                            .collect()
-                    })
+                    .map(|&(s, _)| added[s as usize].iter().map(|&k| in_block(b, k)).collect())
                     .collect(),
             );
         }
+
         for (b, blk) in self.blocks.iter_mut().enumerate() {
-            let m = &moves.0[b];
-            let first_result = blk.inputs() as ValIdx;
-            let shift = m.new_inputs - first_result;
+            let bi_u32 = b as BlockIdx;
             let mut to = |v: &mut ValIdx| {
-                if *v >= first_result {
-                    *v += shift;
+                let old_v = *v;
+                if def_blk_all[old_v as usize] == bi_u32 {
+                    *v = val_to[old_v as usize].expect("same-block def is kept");
+                } else {
+                    let k = def
+                        .binary_search(&old_v)
+                        .expect("cross-block use is in captured.def");
+                    *v = local[b][&k];
                 }
             };
             for inst in &mut blk.insts {
@@ -368,35 +363,37 @@ impl Func {
             for_each_edge_mut(&mut blk.term, |args| {
                 args.extend_from_slice(extra.next().expect("one argument list per edge"));
             });
-            let captured: Vec<ValType> = blk
-                .captures
-                .iter()
-                .map(|&(a, v)| types[a as usize][v as usize])
-                .collect();
-            blk.params.extend(captured);
-            blk.params.extend(
-                added[b]
-                    .iter()
-                    .map(|&k| types[def[k].0 as usize][def[k].1 as usize]),
-            );
-            blk.captures.clear();
+            blk.params
+                .extend(added[b].iter().map(|&k| types[def[k] as usize]));
         }
-        moves
+
+        Moves::new((0..n as BlockIdx).map(Some).collect(), val_to)
     }
 
-    /// Rewrite this function into dominance form: renumber its reachable blocks in reverse
-    /// postorder, drop the unreachable ones, make each block's parent its immediate dominator, and
-    /// turn every param that only forwards one value ([`Func::forwards`]) into a capture of that
-    /// value — or into nothing, where the block only passed it on. Its edge arguments go with it.
+    /// Rewrite this function into dominance form: renumber reachable blocks in reverse postorder,
+    /// drop unreachable blocks, set each block's `parent` to its immediate dominator, and
+    /// substitute every forwarding block param ([`Func::forwards`]) directly with the dominating
+    /// flat SSA value it forwards (removing the param and its edge arguments).
     /// Assumes a verified function.
-    pub fn raise(&mut self) -> Moves {
+    pub fn raise(
+        &mut self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Moves {
         let n = self.blocks.len();
+        if n == 0 {
+            return Moves::default();
+        }
+        let starts = self.block_val_starts(fn_results, imports, types);
+        let total_vals = *starts.last().unwrap_or(&0) as usize;
         let cfg = Cfg::new(&self.blocks);
         let order = cfg.rpo();
         let idom = cfg.dominators();
-        let fw = self.forwards();
+        let fw = self.forwards_with_starts(&starts);
         let np: Vec<usize> = self.blocks.iter().map(|b| b.params.len()).collect();
         let forwarded = |b: usize, i: usize| (i < np[b]).then(|| fw.source(b, i)).flatten();
+
         if order.len() == n
             && order.iter().enumerate().all(|(i, &b)| b as usize == i)
             && (0..n).all(|b| (0..np[b]).all(|i| forwarded(b, i).is_none()))
@@ -406,69 +403,45 @@ impl Func {
             }
             return Moves::default();
         }
-        // An argument into a param that forwards goes with the param. What a block still reads
-        // after that is what it needs.
+
         for b in &mut self.blocks {
             b.term
                 .retain_edge_args(|s, k| forwarded(s as usize, k).is_none());
         }
+
         let mut pos: Vec<Option<BlockIdx>> = vec![None; n];
         for (i, &b) in order.iter().enumerate() {
             pos[b as usize] = Some(i as BlockIdx);
         }
-        // Each block's captures: its own, each resolved through a forwarding param of its block,
-        // then the source of every forwarding param it reads, once, in first-read order.
-        let mut caps: Vec<Vec<(BlockIdx, ValIdx)>> = vec![Vec::new(); n];
+
+        // Pass 1: assign new flat ValIdx to every kept param and inst result in RPO block order.
+        let mut val_to: Vec<Option<ValIdx>> = vec![None; total_vals];
+        let mut next: ValIdx = 0;
         for &b in &order {
-            let b = b as usize;
-            let blk = &self.blocks[b];
-            let mut c: Vec<(BlockIdx, ValIdx)> = blk
-                .captures
-                .iter()
-                .map(|&(a, v)| forwarded(a as usize, v as usize).unwrap_or((a, v)))
-                .collect();
-            let mut note = |&v: &ValIdx| {
-                if let Some(s) = forwarded(b, v as usize) {
-                    if !c.contains(&s) {
-                        c.push(s);
-                    }
+            let bu = b as usize;
+            let v0 = starts[bu];
+            for i in 0..np[bu] {
+                if forwarded(bu, i).is_none() {
+                    val_to[v0 as usize + i] = Some(next);
+                    next += 1;
                 }
-            };
-            for inst in &blk.insts {
-                inst.for_each_operand(&mut note);
             }
-            blk.term.for_each_operand(&mut note);
-            caps[b] = c;
+            for old_v in (v0 + np[bu] as ValIdx)..starts[bu + 1] {
+                val_to[old_v as usize] = Some(next);
+                next += 1;
+            }
         }
-        // Where each block's params and captures go: its own params first, then its captures.
-        let moves = Moves(
-            self.blocks
-                .iter()
-                .enumerate()
-                .map(|(b, blk)| {
-                    let own = (0..np[b]).filter(|&i| forwarded(b, i).is_none()).count() as ValIdx;
-                    let mut next = 0;
-                    let mut inputs: Vec<Option<ValIdx>> = (0..np[b])
-                        .map(|i| match forwarded(b, i) {
-                            None => {
-                                next += 1;
-                                Some(next - 1)
-                            }
-                            Some(s) => caps[b]
-                                .iter()
-                                .position(|&c| c == s)
-                                .map(|j| own + j as ValIdx),
-                        })
-                        .collect();
-                    inputs.extend((0..blk.captures.len() as ValIdx).map(|j| Some(own + j)));
-                    BlockMoves {
-                        to: pos[b],
-                        inputs,
-                        new_inputs: own + caps[b].len() as ValIdx,
-                    }
-                })
-                .collect(),
-        );
+        // Pass 2: point every forwarded param at its dominating source value's new flat ValIdx.
+        for &b in &order {
+            let bu = b as usize;
+            let v0 = starts[bu];
+            for i in 0..np[bu] {
+                if let Some(src) = forwarded(bu, i) {
+                    val_to[v0 as usize + i] = val_to[src as usize];
+                }
+            }
+        }
+
         let mut old: Vec<Option<Block>> = core::mem::take(&mut self.blocks)
             .into_iter()
             .map(Some)
@@ -478,7 +451,7 @@ impl Func {
             let bu = b as usize;
             let mut blk = old[bu].take().expect("each block once");
             let mut to = |v: &mut ValIdx| {
-                *v = moves.value(b, *v).expect("a value still read is kept").1;
+                *v = val_to[*v as usize].expect("a value still read is kept");
             };
             for inst in &mut blk.insts {
                 inst.for_each_operand_mut(&mut to);
@@ -492,23 +465,90 @@ impl Func {
                     forwarded(bu, i).is_none().then_some(t).flatten()
                 })
                 .collect();
-            blk.captures = caps[bu]
-                .iter()
-                .map(|&(a, v)| moves.value(a, v).expect("a captured value is kept"))
-                .collect();
             blk.parent = idom[bu].map_or(0, new_index);
             self.blocks.push(blk);
         }
-        moves
+
+        Moves::new(pos, val_to)
+    }
+
+    /// Shift a localized function (no cross-block uses) from canonical flat SSA down to 0-based
+    /// per-block indices so per-block passes can edit blocks independently without shifting
+    /// downstream blocks on every mutation. Inverse of [`Func::shift_blocks_to_flat`].
+    pub fn shift_blocks_to_local(
+        &mut self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) {
+        let starts = self.block_val_starts(fn_results, imports, types);
+        for (bi, b) in self.blocks.iter_mut().enumerate() {
+            let base = starts[bi];
+            if base != 0 {
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut |v| *v -= base);
+                }
+                b.term.for_each_operand_mut(&mut |v| *v -= base);
+            }
+        }
+    }
+
+    /// Shift a 0-based per-block localized function up to canonical function-flat SSA (`#3496`).
+    /// Used by frontends and block-local optimizers that construct blocks with 0-based local
+    /// indices before finalizing a [`Func`].
+    pub fn shift_blocks_to_flat(
+        &mut self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) {
+        let starts = self.block_val_starts(fn_results, imports, types);
+        for (bi, b) in self.blocks.iter_mut().enumerate() {
+            let base = starts[bi];
+            if base != 0 {
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut |v| *v += base);
+                }
+                b.term.for_each_operand_mut(&mut |v| *v += base);
+            }
+        }
     }
 }
 
 impl Module {
+    /// Shift every function from 0-based per-block local indices to canonical function-flat SSA
+    /// (`#3496`), updating `debug_info` `SsaLoc` value indices by each block's flat start offset.
+    pub fn shift_blocks_to_flat(&mut self) {
+        let fn_results: Vec<usize> = self.funcs.iter().map(|f| f.results.len()).collect();
+        for i in 0..self.funcs.len() {
+            let starts = self.funcs[i].block_val_starts(&fn_results, &self.imports, &self.types);
+            self.funcs[i].shift_blocks_to_flat(&fn_results, &self.imports, &self.types);
+            if let Some(di) = &mut self.debug_info {
+                let func = i as FuncIdx;
+                let shift_locs = |locs: &mut Vec<SsaLoc>| {
+                    for l in locs.iter_mut() {
+                        if let Some(&base) = starts.get(l.block as usize) {
+                            l.value += base;
+                        }
+                    }
+                };
+                for var in di.vars.iter_mut().filter(|v| v.func == func) {
+                    match &mut var.loc {
+                        VarLoc::SsaList(locs) => shift_locs(locs),
+                        VarLoc::WindowVia { base, .. } => shift_locs(base),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// [`Func::raise`] every function, and re-point the debug info at where each moved its blocks
     /// and values.
     pub fn raise(&mut self) {
-        for (i, f) in self.funcs.iter_mut().enumerate() {
-            let moves = f.raise();
+        let fn_results: Vec<usize> = self.funcs.iter().map(|f| f.results.len()).collect();
+        for i in 0..self.funcs.len() {
+            let moves = self.funcs[i].raise(&fn_results, &self.imports, &self.types);
             if let Some(di) = &mut self.debug_info {
                 moves.remap_debug(di, i as FuncIdx);
             }

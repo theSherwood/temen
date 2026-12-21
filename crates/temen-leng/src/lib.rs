@@ -2124,7 +2124,6 @@ fn pic_import_stubs_unit(
             results: ft.results.clone(),
             blocks: vec![temen_ir::Block {
                 parent: 0,
-                captures: Vec::new(),
                 params: ft.params.clone(),
                 insts: vec![
                     temen_ir::Inst::ConstI32(0),

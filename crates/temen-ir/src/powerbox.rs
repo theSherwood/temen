@@ -712,7 +712,6 @@ pub fn child_image_at(program: &Module, entry: FuncIdx) -> Result<Module, String
         results: ef.results.clone(),
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: ef.params.clone(),
             insts: vec![Inst::Call {
                 func: entry,
@@ -871,7 +870,6 @@ fn synth_start(
             results,
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params,
                 insts,
                 term,

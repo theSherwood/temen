@@ -195,23 +195,31 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
         if find_site(f, module, cap).is_none() {
             continue;
         }
-        // Splitting a block renumbers its values, so a function is rewritten in block-local form, and
-        // raised again after (#2672).
-        f.localize(&types(f));
-        // Rewrite one eligible site per pass, re-typing the (growing) function each time; a lowered
+        // Splitting a block renumbers its values, so a function is rewritten in 0-based local
+        // form, then shifted back to flat SSA and raised again (#2672, #3496).
+        f.localize(&types(f), &fn_results, &module.imports, &module.types);
+        f.shift_blocks_to_local(&fn_results, &module.imports, &module.types);
+        // Rewrite one eligible site per pass, re-typing the split block each time; a lowered
         // site becomes direct calls and is never re-found, so this drains in finitely many passes.
         while let Some(site) = find_site(f, module, cap) {
+            let tmp = Func {
+                params: f.blocks[site.block].params.clone(),
+                results: Vec::new(),
+                blocks: vec![f.blocks[site.block].clone()],
+            };
+            let btypes = types(&tmp);
             split_site(
                 f,
                 site,
-                &types(f),
+                &btypes,
                 &module.imports,
                 &module.types,
                 mask,
                 &fn_results,
             );
         }
-        f.raise();
+        f.shift_blocks_to_flat(&fn_results, &module.imports, &module.types);
+        f.raise(&fn_results, &module.imports, &module.types);
     }
     carry_funcs(module, funcs)
 }
@@ -219,11 +227,11 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
 /// Split block `site.block` at the `call.dyn` (inst `site.k`) into a masked dispatch, one
 /// direct-call arm per candidate, an `unreachable` default, and a continuation carrying the
 /// original block tail. Live values crossing the split are threaded as block parameters (dead ones
-/// are removed by the optimizer). `types` is the pre-split value typing of the function.
+/// are removed by the optimizer). `btypes` is the pre-split value typing of `site.block`.
 fn split_site(
     f: &mut Func,
     site: Site,
-    types: &[Vec<ValType>],
+    btypes: &[ValType],
     imports: &[temen_ir::Import],
     type_section: &[temen_ir::TypeEntry],
     mask: i32,
@@ -242,7 +250,6 @@ fn split_site(
     let ci = f.blocks[bi].insts[k].clone();
     let tail_insts = f.blocks[bi].insts[k + 1..].to_vec();
     let tail_term = f.blocks[bi].term.clone();
-    let btypes = &types[bi];
 
     let (idx, args) = match &ci {
         Inst::CallIndirect(c) => {
@@ -375,7 +382,6 @@ fn split_site(
     };
     f.blocks[bi] = Block {
         parent: 0,
-        captures: vec![],
         params: b_params,
         insts: head_insts,
         term: head_term,
@@ -408,7 +414,6 @@ fn split_site(
             params.push(ValType::I32); // m
             new_blocks.push(Block {
                 parent: 0,
-                captures: vec![],
                 params,
                 insts,
                 term: Terminator::BrIf {
@@ -465,7 +470,6 @@ fn split_site(
         };
         new_blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: live_types.clone(),
             insts,
             term,
@@ -476,7 +480,6 @@ fn split_site(
     // (raised here as `unreachable`; see the module-level trap-kind note). ---
     new_blocks.push(Block {
         parent: 0,
-        captures: vec![],
         params: Vec::new(),
         insts: Vec::new(),
         term: Terminator::Unreachable,
@@ -496,7 +499,6 @@ fn split_site(
         cont_params.extend_from_slice(&ty.results);
         new_blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params: cont_params,
             insts: cont_insts,
             term: cont_term,

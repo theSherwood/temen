@@ -29,13 +29,12 @@ fn parse(src: &str) -> temen_ir::Module {
 /// `src` raised into dominance form (#2454): a split carries its captures across groups as params.
 fn raised(src: &str) -> temen_ir::Module {
     let mut m = parse(src);
-    for f in &mut m.funcs {
-        f.raise();
-    }
+    m.raise();
     temen_verify::verify_module(&m).expect("verify raised");
+    let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
     assert!(
-        m.funcs[0].blocks.iter().any(|b| !b.captures.is_empty()),
-        "raise captured nothing"
+        m.funcs[0].has_cross_block_uses(&fn_results, &m.imports, &m.types),
+        "raise produced no cross-block uses"
     );
     m
 }

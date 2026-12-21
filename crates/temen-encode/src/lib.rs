@@ -37,9 +37,10 @@ use temen_ir::{
     AtomicRmwOp, BinOp, Block, BlockIdx, CastOp, CmpOp, ConvOp, Data, DataExport, DataPtr,
     DataPtrTarget, DebugInfo, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field, FloatTy, Func,
     FuncIdx, FuncName, IToF, Import, Inst, IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering,
-    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
-    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
-    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
+    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, TypeEntry, VBinOp, VBitBinOp, VCvtOp,
+    VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
+    VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo,
+    VarLoc,
 };
 
 /// Decode the atomic/fence memory-ordering byte (its [`Ordering::index`]).
@@ -419,7 +420,7 @@ pub mod wire {
 // `.sig` index from `CALL_IMPORT`/`CALL_SYM`/`CALL_IMPORT_DYN`, interns function signatures in a
 // module-level pool (`func_sig_pool` + `func_sigs`) while omitting duplicate `blocks[0].params`,
 // and run-length-encodes `br_table` target lists.
-const VERSION: u16 = 21;
+const VERSION: u16 = 22;
 
 /// Anti-OOM cap on the logical entry count of a single `br_table` (`#3493`).
 pub const MAX_BR_TABLE_LEN: usize = 1 << 16;
@@ -629,6 +630,8 @@ pub enum DecodeError {
     BadFuncSig(u32),
     /// A v21 run-length-encoded `br_table` had an invalid run length, tag, or total length.
     BadBrTable,
+    /// A v22 delta-encoded SSA operand reached before value 0 (`delta >= cur_val`, `#3496`).
+    BadValDelta,
 }
 
 // ----------------------------------------------------------------------------
@@ -1222,11 +1225,20 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     for &sig_idx in &func_sigs {
         write_uleb(&mut out, sig_idx as u64);
     }
-    // v17 (#2596): each body after its length (v21: body starts directly at `nblocks`).
+    // v17 (#2596): each body after its length (v22: body starts at `nblocks`, flat SSA delta operands).
+    let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
     let mut body = Vec::new();
     for f in &m.funcs {
         body.clear();
-        encode_func(&mut body, f, object, &syms);
+        encode_func(
+            &mut body,
+            f,
+            &fn_results,
+            &m.imports,
+            &m.types,
+            object,
+            &syms,
+        );
         write_uleb(&mut out, body.len() as u64);
         out.extend_from_slice(&body);
     }
@@ -1398,48 +1410,49 @@ fn encode_debug_info(out: &mut Vec<u8>, di: &DebugInfo) {
     }
 }
 
-fn encode_func(out: &mut Vec<u8>, f: &Func, object: bool, syms: &SymInterner<'_>) {
+fn encode_func(
+    out: &mut Vec<u8>,
+    f: &Func,
+    fn_results: &[usize],
+    imports: &[Import],
+    types: &[TypeEntry],
+    object: bool,
+    syms: &SymInterner<'_>,
+) {
     write_uleb(out, f.blocks.len() as u64);
+    let mut cur_val: u32 = 0;
     for (bi, b) in f.blocks.iter().enumerate() {
-        // v14 (#2454): a block header names its parent and each capture's block as a distance back
-        // from the block, so a near one takes one byte. The entry's parent is itself: 0.
+        // v14 (#2454): block header names its parent as a distance back from the block.
         let back = |of: u32| (bi as u32).wrapping_sub(of) as u64;
         write_uleb(out, back(b.parent));
-        // v21 (#3493): `blocks[0].params` always equals `f.params` (checked by the verifier) so
-        // omit it on the wire; the decoder seeds `blocks[0].params = f.params`.
+        // v21 (#3493): `blocks[0].params` always equals `f.params` so omit it on the wire.
         if bi > 0 {
             write_types(out, &b.params);
         }
-        write_uleb(out, b.captures.len() as u64);
-        for &(blk, v) in &b.captures {
-            write_uleb(out, back(blk));
-            write_uleb(out, v as u64);
-        }
+        cur_val = cur_val.wrapping_add(b.params.len() as u32);
+        // v22 (#3496): no per-block captures table; SSA operands are delta-encoded from `cur_val`.
         write_uleb(out, b.insts.len() as u64);
         for inst in &b.insts {
-            encode_inst(out, inst, object, syms);
+            encode_inst(out, cur_val, inst, object, syms);
+            cur_val = cur_val.wrapping_add(inst.result_count(fn_results, imports, types) as u32);
         }
-        encode_term(out, &b.term);
+        encode_term(out, cur_val, &b.term);
     }
 }
 
-fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<'_>) {
+fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms: &SymInterner<'_>) {
     match inst {
-        // Manifest capability call, mirroring `call.cap` but carrying an import *index* (into
-        // the module's import section) instead of a bound `(type_id, op)`: dispatch goes through
-        // the instance's slot binding — the bytes are never rewritten. v21 (#3492): `.sig` dropped.
         Inst::CallImport(c) => {
             out.push(self::op::CALL_IMPORT);
             write_uleb(out, c.import as u64);
             write_uleb(out, c.op as u64);
-            write_idxs(out, &c.args);
+            write_vals(out, cur_val, &c.args);
         }
-        // v8 §7/§22 link-form symbolic call (v21 #3492: `.sig` dropped).
         Inst::CallSym(c) => {
             out.push(self::op::CALL_SYM);
             write_uleb(out, c.import as u64);
-            write_uleb(out, c.handle as u64);
-            write_idxs(out, &c.args);
+            write_val(out, cur_val, c.handle);
+            write_vals(out, cur_val, &c.args);
         }
         Inst::DataSelf { offset, tls } => {
             assert!(
@@ -1448,7 +1461,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             );
             out.push(self::op::DATA_SELF);
             write_uleb(out, *offset);
-            out.push(*tls as u8); // v12 (#1715)
+            out.push(*tls as u8);
         }
         Inst::DataSym(d) => {
             assert!(
@@ -1458,7 +1471,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(self::op::DATA_SYM);
             write_uleb(out, syms.get(&d.name).0 as u64);
             write_sleb(out, d.addend);
-            out.push(d.tls as u8); // v12 (#1715)
+            out.push(d.tls as u8);
         }
         Inst::DataTop => {
             assert!(
@@ -1475,40 +1488,35 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(self::op::REF_SYM);
             write_uleb(out, syms.get(name).0 as u64);
         }
-        // v7 dynamic-mode dispatch by type-section reference (§3.5; v21 #3492: `.sig` dropped).
         Inst::CallImportDyn(c) => {
             out.push(self::op::CALL_IMPORT_DYN);
             write_uleb(out, c.ty as u64);
             write_uleb(out, c.op as u64);
-            write_uleb(out, c.handle as u64);
-            write_idxs(out, &c.args);
+            write_val(out, cur_val, c.handle);
+            write_vals(out, cur_val, &c.args);
         }
-        // v7 `export.handle` (§3.5): reify own impl export as a capability handle.
         Inst::ExportHandle { export } => {
             out.push(op::EXPORT_HANDLE);
             write_uleb(out, *export as u64);
         }
-        // `import.attach` (v4, IMPORTS.md phase 2): rebind a rebindable import slot to a held
-        // capability — import idx, then the handle value's operand index.
         Inst::ImportAttach { import, handle } => {
             out.push(op::IMPORT_ATTACH);
             write_uleb(out, *import as u64);
-            write_uleb(out, *handle as u64);
+            write_val(out, cur_val, *handle);
         }
-        // v7 §3.5 reflection: intern own type entry / probe coverage of a held handle.
         Inst::CapSelfTypeId { ty } => {
             out.push(op::CAP_SELF_TYPE_ID);
             write_uleb(out, *ty as u64);
         }
         Inst::CapSelfCovers { handle, ty } => {
             out.push(op::CAP_SELF_COVERS);
-            write_uleb(out, *handle as u64);
+            write_val(out, cur_val, *handle);
             write_uleb(out, *ty as u64);
         }
         Inst::VcpuTlsGet => out.push(op::VCPU_TLS_GET),
         Inst::VcpuTlsSet { val } => {
             out.push(op::VCPU_TLS_SET);
-            write_uleb(out, *val as u64);
+            write_val(out, cur_val, *val);
         }
         Inst::ConstI32(c) => {
             out.push(op::CONST_I32);
@@ -1524,8 +1532,8 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 IntTy::I64 => op::I64_BIN,
             });
             out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::IntCmp { ty, op: o, a, b } => {
             out.push(match ty {
@@ -1533,22 +1541,22 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 IntTy::I64 => op::I64_CMP,
             });
             out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::IntBinImm { ty, op: o, a, imm } => {
             out.push(bin_imm_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
             write_sleb(out, *imm);
         }
         Inst::IntCmpImm { ty, op: o, a, imm } => {
             out.push(cmp_imm_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
             write_sleb(out, *imm);
         }
         Inst::IntUn { ty, op: o, a } => {
             out.push(un_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::Convert { op: o, a } => {
             out.push(match o {
@@ -1556,13 +1564,13 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 ConvOp::ExtendI32U => op::EXTEND_I32_U,
                 ConvOp::WrapI64 => op::WRAP_I64,
             });
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::Select { cond, a, b } => {
             out.push(op::SELECT);
-            write_uleb(out, *cond as u64);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *cond);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::ConstF32(bits) => {
             out.push(op::CONST_F32);
@@ -1574,12 +1582,12 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         }
         Inst::FBin { ty, op: o, a, b } => {
             out.push(fbin_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::FUn { ty, op: o, a } => {
             out.push(fun_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::Fma { ty, a, b, c } => {
             out.push(op::FMA);
@@ -1587,26 +1595,26 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 FloatTy::F32 => 0,
                 FloatTy::F64 => 1,
             });
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-            write_uleb(out, *c as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
+            write_val(out, cur_val, *c);
         }
         Inst::FCmp { ty, op: o, a, b } => {
             out.push(fcmp_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::FToISat { op: o, a } => {
             out.push(op::FTOI + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::IToFConv { op: o, a } => {
             out.push(op::ITOF + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::Cast { op: o, a } => {
             out.push(op::CAST + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::Load {
             op: LoadOp::V128,
@@ -1615,7 +1623,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         } => {
             out.push(op::SIMD);
             out.push(op::simd::LOAD);
-            write_uleb(out, *addr as u64);
+            write_val(out, cur_val, *addr);
             write_uleb(out, *offset);
         }
         Inst::Load {
@@ -1624,7 +1632,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             offset,
         } => {
             out.push(op::LOAD + o.index());
-            write_uleb(out, *addr as u64);
+            write_val(out, cur_val, *addr);
             write_uleb(out, *offset);
         }
         Inst::Store {
@@ -1635,8 +1643,8 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         } => {
             out.push(op::SIMD);
             out.push(op::simd::STORE);
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *value as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *value);
             write_uleb(out, *offset);
         }
         Inst::Store {
@@ -1646,21 +1654,21 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             offset,
         } => {
             out.push(op::STORE + o.index());
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *value as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *value);
             write_uleb(out, *offset);
         }
         Inst::MemCopy { dst, src, len } => {
             out.push(op::MEM_COPY);
-            write_uleb(out, *dst as u64);
-            write_uleb(out, *src as u64);
-            write_uleb(out, *len as u64);
+            write_val(out, cur_val, *dst);
+            write_val(out, cur_val, *src);
+            write_val(out, cur_val, *len);
         }
         Inst::MemFill { dst, val, len } => {
             out.push(op::MEM_FILL);
-            write_uleb(out, *dst as u64);
-            write_uleb(out, *val as u64);
-            write_uleb(out, *len as u64);
+            write_val(out, cur_val, *dst);
+            write_val(out, cur_val, *val);
+            write_val(out, cur_val, *len);
         }
         Inst::AtomicLoad {
             ty,
@@ -1671,7 +1679,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::ATOMIC_LOAD);
             out.push(int_ty_byte(*ty));
             out.push(order.index());
-            write_uleb(out, *addr as u64);
+            write_val(out, cur_val, *addr);
             write_uleb(out, *offset);
         }
         Inst::AtomicStore {
@@ -1684,8 +1692,8 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::ATOMIC_STORE);
             out.push(int_ty_byte(*ty));
             out.push(order.index());
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *value as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *value);
             write_uleb(out, *offset);
         }
         Inst::AtomicRmw {
@@ -1700,8 +1708,8 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(int_ty_byte(*ty));
             out.push(rmw.index());
             out.push(order.index());
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *value as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *value);
             write_uleb(out, *offset);
         }
         Inst::AtomicCmpxchg {
@@ -1715,15 +1723,15 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::ATOMIC_CMPXCHG);
             out.push(int_ty_byte(*ty));
             out.push(order.index());
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *expected as u64);
-            write_uleb(out, *replacement as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *expected);
+            write_val(out, cur_val, *replacement);
             write_uleb(out, *offset);
         }
         Inst::Call { func, args } => {
             out.push(op::CALL);
             write_uleb(out, *func as u64);
-            write_idxs(out, args);
+            write_vals(out, cur_val, args);
         }
         Inst::RefFunc { func } => {
             out.push(op::REF_FUNC);
@@ -1731,52 +1739,50 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         }
         Inst::FToITrap { op: o, a } => {
             out.push(op::FTOI_TRAP + o.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::CallIndirect(c) => {
             out.push(op::CALL_INDIRECT);
-            // Interned signature: a single `types` index (FuncType interning, #922).
             write_uleb(out, c.ty as u64);
-            write_uleb(out, c.idx as u64);
-            write_idxs(out, &c.args);
+            write_val(out, cur_val, c.idx);
+            write_vals(out, cur_val, &c.args);
         }
         Inst::CapCall(c) => {
             out.push(op::CAP_CALL);
             write_uleb(out, c.type_id as u64);
             write_uleb(out, c.op as u64);
-            // Interned signature: a single `types` index (FuncType interning, #922).
             write_uleb(out, c.sig as u64);
-            write_uleb(out, c.handle as u64);
-            write_idxs(out, &c.args);
+            write_val(out, cur_val, c.handle);
+            write_vals(out, cur_val, &c.args);
         }
         Inst::ContNew { func, arg0 } => {
             out.push(op::CONT_NEW);
-            write_uleb(out, *func as u64);
-            write_uleb(out, *arg0 as u64);
+            write_val(out, cur_val, *func);
+            write_val(out, cur_val, *arg0);
         }
         Inst::ContResume { k, arg, block } => {
             out.push(op::CONT_RESUME);
-            write_uleb(out, *k as u64);
-            write_uleb(out, *arg as u64);
+            write_val(out, cur_val, *k);
+            write_val(out, cur_val, *arg);
             out.push(u8::from(*block));
         }
         Inst::Suspend { value } => {
             out.push(op::SUSPEND);
-            write_uleb(out, *value as u64);
+            write_val(out, cur_val, *value);
         }
         Inst::SetJmp { buf } => {
             out.push(op::SETJMP);
-            write_uleb(out, *buf as u64);
+            write_val(out, cur_val, *buf);
         }
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             out.push(op::THREAD_SPAWN);
             write_uleb(out, *func as u64);
-            write_uleb(out, *arg0 as u64);
-            write_uleb(out, *arg1 as u64);
+            write_val(out, cur_val, *arg0);
+            write_val(out, cur_val, *arg1);
         }
         Inst::ThreadJoin { handle } => {
             out.push(op::THREAD_JOIN);
-            write_uleb(out, *handle as u64);
+            write_val(out, cur_val, *handle);
         }
         Inst::MemoryWait {
             ty,
@@ -1786,14 +1792,14 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         } => {
             out.push(op::ATOMIC_WAIT);
             out.push(int_ty_byte(*ty));
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *expected as u64);
-            write_uleb(out, *timeout as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *expected);
+            write_val(out, cur_val, *timeout);
         }
         Inst::MemoryNotify { addr, count } => {
             out.push(op::ATOMIC_NOTIFY);
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *count as u64);
+            write_val(out, cur_val, *addr);
+            write_val(out, cur_val, *count);
         }
         Inst::AtomicFence { order } => {
             out.push(op::ATOMIC_FENCE);
@@ -1810,7 +1816,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::SIMD);
             out.push(op::simd::SPLAT);
             out.push(shape.index());
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::ExtractLane {
             shape,
@@ -1823,15 +1829,15 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(shape.index());
             out.push(*lane);
             out.push(*signed as u8);
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::ReplaceLane { shape, lane, a, b } => {
             out.push(op::SIMD);
             out.push(op::simd::REPLACE_LANE);
             out.push(shape.index());
             out.push(*lane);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::VShift {
             shape,
@@ -1843,15 +1849,15 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::simd::VSHIFT);
             out.push(shape.index());
             out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *amt as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *amt);
         }
         Inst::Shuffle { lanes, a, b } => {
             out.push(op::SIMD);
             out.push(op::simd::SHUFFLE);
             out.extend_from_slice(&lanes[..]);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
         }
         Inst::VUn { op: u, a } => {
             out.push(op::SIMD);
@@ -1883,7 +1889,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 }
                 VUnOp::Not => out.push(op::simd::NOT),
             }
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
         Inst::VBin { op: b, a, b: rhs } => {
             out.push(op::SIMD);
@@ -1941,8 +1947,8 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                 }
                 VBinOp::Swizzle => out.push(op::simd::SWIZZLE),
             }
-            write_uleb(out, *a as u64);
-            write_uleb(out, *rhs as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *rhs);
         }
         Inst::VTernary { op: t, a, b, c } => {
             out.push(op::SIMD);
@@ -1954,9 +1960,9 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                     out.push(neg as u8);
                 }
             }
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-            write_uleb(out, *c as u64);
+            write_val(out, cur_val, *a);
+            write_val(out, cur_val, *b);
+            write_val(out, cur_val, *c);
         }
         Inst::VReduce { op: r, a } => {
             out.push(op::SIMD);
@@ -1971,7 +1977,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
                     out.push(shape.index());
                 }
             }
-            write_uleb(out, *a as u64);
+            write_val(out, cur_val, *a);
         }
     }
 }
@@ -1996,38 +2002,38 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
     if sub == op::simd::SHUFFLE {
         return Ok(StreamInst::Shuffle {
             lanes: dec_byte16(c)?,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         });
     }
     Ok(StreamInst::Plain(match sub {
         op::simd::CONST => Inst::ConstV128(dec_byte16(c)?),
         op::simd::LOAD => Inst::Load {
             op: LoadOp::V128,
-            addr: c.idx()?,
+            addr: c.val()?,
             offset: c.uleb()?,
         },
         op::simd::STORE => Inst::Store {
             op: StoreOp::V128,
-            addr: c.idx()?,
-            value: c.idx()?,
+            addr: c.val()?,
+            value: c.val()?,
             offset: c.uleb()?,
         },
         op::simd::SPLAT => Inst::Splat {
             shape: dec_shape(c)?,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::EXTRACT_LANE => Inst::ExtractLane {
             shape: dec_shape(c)?,
             lane: c.byte()?,
             signed: c.byte()? != 0,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::REPLACE_LANE => Inst::ReplaceLane {
             shape: dec_shape(c)?,
             lane: c.byte()?,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::simd::VSHIFT => {
             let shape = dec_shape(c)?;
@@ -2035,8 +2041,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             Inst::VShift {
                 shape,
                 op: VShiftOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
-                a: c.idx()?,
-                amt: c.idx()?,
+                a: c.val()?,
+                amt: c.val()?,
             }
         }
         op::simd::VINT_BIN => {
@@ -2045,8 +2051,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VIntBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::Int(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VINT_CMP => {
@@ -2055,8 +2061,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VICmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::IntCmp(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VFLOAT_CMP => {
@@ -2065,8 +2071,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VFCmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::FloatCmp(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VFLOAT_BIN => {
@@ -2075,8 +2081,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VFloatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::Float(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VFLOAT_UN => {
@@ -2085,7 +2091,7 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VFloatUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VUn {
                 op: VUnOp::Float(shape, op),
-                a: c.idx()?,
+                a: c.val()?,
             }
         }
         op::simd::VINT_UN => {
@@ -2094,7 +2100,7 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VIntUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VUn {
                 op: VUnOp::Int(shape, op),
-                a: c.idx()?,
+                a: c.val()?,
             }
         }
         op::simd::VSAT_BIN => {
@@ -2103,8 +2109,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VSatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::Sat(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VWIDEN => {
@@ -2113,7 +2119,7 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VUn {
                 op: VUnOp::Widen(shape, op),
-                a: c.idx()?,
+                a: c.val()?,
             }
         }
         op::simd::VNARROW => {
@@ -2122,8 +2128,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VNarrowOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::Narrow(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VCONVERT => {
@@ -2131,7 +2137,7 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VCvtOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VUn {
                 op: VUnOp::Convert(op),
-                a: c.idx()?,
+                a: c.val()?,
             }
         }
         op::simd::VPMINMAX => {
@@ -2140,28 +2146,28 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VPMinMaxOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::PMinMax(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VPOPCNT => Inst::VUn {
             op: VUnOp::Popcnt,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::VAVGR => Inst::VBin {
             op: VBinOp::Avgr(dec_shape(c)?),
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::simd::VDOT => Inst::VBin {
             op: VBinOp::Dot,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::simd::VDOT_I8 => Inst::VBin {
             op: VBinOp::DotI8,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::simd::VEXTMUL => {
             let shape = dec_shape(c)?;
@@ -2169,8 +2175,8 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let op = VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::ExtMul(shape, op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::VEXTADD => {
@@ -2178,59 +2184,59 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             let signed = c.byte()? != 0;
             Inst::VUn {
                 op: VUnOp::ExtAddPairwise { shape, signed },
-                a: c.idx()?,
+                a: c.val()?,
             }
         }
         op::simd::VQ15MULR => Inst::VBin {
             op: VBinOp::Q15MulrSat,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::simd::VFMA => {
             let shape = dec_shape(c)?;
             let neg = c.byte()? != 0;
             Inst::VTernary {
                 op: VTernaryOp::Fma { shape, neg },
-                a: c.idx()?,
-                b: c.idx()?,
-                c: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
+                c: c.val()?,
             }
         }
         op::simd::VANY_TRUE => Inst::VReduce {
             op: VReduceOp::AnyTrue,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::VALL_TRUE => Inst::VReduce {
             op: VReduceOp::AllTrue(dec_shape(c)?),
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::VBITMASK => Inst::VReduce {
             op: VReduceOp::Bitmask(dec_shape(c)?),
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::VBIT_BIN => {
             let ob = c.byte()?;
             let op = VBitBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
             Inst::VBin {
                 op: VBinOp::Bit(op),
-                a: c.idx()?,
-                b: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
             }
         }
         op::simd::NOT => Inst::VUn {
             op: VUnOp::Not,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::simd::BITSELECT => Inst::VTernary {
             op: VTernaryOp::Bitselect,
-            a: c.idx()?,
-            b: c.idx()?,
-            c: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
+            c: c.val()?,
         },
         op::simd::SWIZZLE => Inst::VBin {
             op: VBinOp::Swizzle,
-            a: c.idx()?,
-            b: c.idx()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         other => return Err(DecodeError::BadOpcode(other)),
     }))
@@ -2255,11 +2261,11 @@ fn fcmp_base(ty: FloatTy) -> u8 {
     }
 }
 
-fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
+fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
     match t {
         Terminator::Br { target, args } => {
             out.push(op::BR);
-            write_edge(out, *target, args);
+            write_edge(out, cur_val, *target, args);
         }
         Terminator::BrIf {
             cond,
@@ -2269,21 +2275,18 @@ fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
             else_args,
         } => {
             out.push(op::BR_IF);
-            write_uleb(out, *cond as u64);
-            write_edge(out, *then_blk, then_args);
-            write_edge(out, *else_blk, else_args);
+            write_val(out, cur_val, *cond);
+            write_edge(out, cur_val, *then_blk, then_args);
+            write_edge(out, cur_val, *else_blk, else_args);
         }
         Terminator::BrTable {
             idx,
             targets,
             default,
         } => {
-            // v21 (#3493): run-length-encoded `br_table`: `idx`, `default`, `table_len`, `nruns`,
-            // then `nruns` × `(run_len, is_default ? 1 : (0, edge))`. Compresses sparse C switches
-            // dramatically while letting streaming verifiers check each unique run once.
             out.push(op::BR_TABLE);
-            write_uleb(out, *idx as u64);
-            write_edge(out, default.0, &default.1);
+            write_val(out, cur_val, *idx);
+            write_edge(out, cur_val, default.0, &default.1);
             write_uleb(out, targets.len() as u64);
             let mut runs: Vec<(u64, Option<&temen_ir::Edge>)> = Vec::new();
             let mut i = 0;
@@ -2310,7 +2313,7 @@ fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
                 match edge {
                     Some((target, args)) => {
                         out.push(0);
-                        write_edge(out, *target, args);
+                        write_edge(out, cur_val, *target, args);
                     }
                     None => out.push(1),
                 }
@@ -2318,24 +2321,23 @@ fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
         }
         Terminator::Return(vals) => {
             out.push(op::RETURN);
-            write_idxs(out, vals);
+            write_vals(out, cur_val, vals);
         }
         Terminator::ReturnCall { func, args } => {
             out.push(op::RETURN_CALL);
             write_uleb(out, *func as u64);
-            write_idxs(out, args);
+            write_vals(out, cur_val, args);
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             out.push(op::RETURN_CALL_INDIRECT);
-            // Interned signature: a single `types` index (FuncType interning, #922).
             write_uleb(out, *ty as u64);
-            write_uleb(out, *idx as u64);
-            write_idxs(out, args);
+            write_val(out, cur_val, *idx);
+            write_vals(out, cur_val, args);
         }
         Terminator::LongJmp { buf, val } => {
             out.push(op::TERM_LONGJMP);
-            write_uleb(out, *buf as u64);
-            write_uleb(out, *val as u64);
+            write_val(out, cur_val, *buf);
+            write_val(out, cur_val, *val);
         }
         Terminator::Unreachable => out.push(op::UNREACHABLE),
     }
@@ -2360,9 +2362,15 @@ fn un_base(ty: IntTy) -> u8 {
     }
 }
 
-fn write_edge(out: &mut Vec<u8>, target: u32, args: &[ValIdx]) {
+/// Write a v22 delta-encoded SSA operand (`cur_val - 1 - v`, `#3496`).
+#[inline]
+fn write_val(out: &mut Vec<u8>, cur_val: u32, v: ValIdx) {
+    write_uleb(out, cur_val.wrapping_sub(1).wrapping_sub(v) as u64);
+}
+
+fn write_edge(out: &mut Vec<u8>, cur_val: u32, target: u32, args: &[ValIdx]) {
     write_uleb(out, target as u64);
-    write_idxs(out, args);
+    write_vals(out, cur_val, args);
 }
 
 fn write_types(out: &mut Vec<u8>, ts: &[ValType]) {
@@ -2377,10 +2385,10 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_idxs(out: &mut Vec<u8>, idxs: &[u32]) {
-    write_uleb(out, idxs.len() as u64);
-    for i in idxs {
-        write_uleb(out, *i as u64);
+fn write_vals(out: &mut Vec<u8>, cur_val: u32, vals: &[ValIdx]) {
+    write_uleb(out, vals.len() as u64);
+    for &v in vals {
+        write_val(out, cur_val, v);
     }
 }
 
@@ -2689,6 +2697,40 @@ impl StreamInst<'_> {
             },
         }
     }
+
+    /// Number of SSA results this instruction appends to `cur_val` (v22 `#3496`).
+    #[inline]
+    pub fn result_count(
+        &self,
+        fn_results: impl Fn(u32) -> Option<usize>,
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> usize {
+        match self {
+            StreamInst::Plain(inst) => inst.result_count(&[], imports, types),
+            StreamInst::DataSym { .. } | StreamInst::RefSym { .. } | StreamInst::Shuffle { .. } => {
+                1
+            }
+            StreamInst::Call { func, .. } => fn_results(*func).unwrap_or(0),
+            StreamInst::CallIndirect { ty, .. } | StreamInst::CapCall { sig: ty, .. } => {
+                match types.get(*ty as usize) {
+                    Some(TypeEntry::Func(ft)) => ft.results.len(),
+                    _ => 0,
+                }
+            }
+            StreamInst::CallImport { import, op, .. } => {
+                temen_ir::import_op_sig_idx(imports, types, *import, *op)
+                    .map_or(0, |(_, ft)| ft.results.len())
+            }
+            StreamInst::CallSym { import, .. } => {
+                temen_ir::import_op_sig_idx(imports, types, *import, 0)
+                    .map_or(0, |(_, ft)| ft.results.len())
+            }
+            StreamInst::CallImportDyn { ty, op, .. } => {
+                temen_ir::iface_op_sig_idx(types, *ty, *op).map_or(0, |(_, ft)| ft.results.len())
+            }
+        }
+    }
 }
 
 /// Zero-allocation streamed block terminator (`#3473`). Argument lists live in [`FuncStream::vals`]
@@ -2891,7 +2933,16 @@ impl<'a> ScannedModule<'a> {
     pub fn decode_func(&self, idx: usize) -> Result<Func, DecodeError> {
         let body = *self.bodies.get(idx).ok_or(DecodeError::UnexpectedEof)?;
         let (params, results) = self.func_sig(idx).ok_or(DecodeError::UnexpectedEof)?;
-        decode_func_body(body, params, results, self.object, self.syms.as_ref())
+        decode_func_body(
+            body,
+            params,
+            results,
+            |fi| self.func_sig(fi as usize).map(|(_, r)| r.len()),
+            &self.imports,
+            &self.types,
+            self.object,
+            self.syms.as_ref(),
+        )
     }
 
     /// Return the canonical [`temen_ir::PicLayout`] and [`temen_ir::pic_unit_flags`] bitmask
@@ -2944,33 +2995,31 @@ impl<'a> ScannedModule<'a> {
 
         let mut stream = FuncStream::new();
         let mut params = Vec::new();
-        let mut captures = Vec::new();
         let syms = self.syms.as_ref();
         for (fi, &body) in self.bodies.iter().enumerate() {
             stream.open(body, self.func_params(fi), self.object, syms)?;
-            while let Some((_bi, _parent, ninsts)) =
-                stream.next_block(&mut params, &mut captures)?
-            {
+            while let Some((_bi, _parent, ninsts)) = stream.next_block(&mut params)? {
                 for _ in 0..ninsts {
-                    match stream.next_inst()? {
+                    let inst = stream.next_inst()?;
+                    match &inst {
                         StreamInst::DataSym { name, tls, .. } => {
-                            if data_seen.insert((name, tls)) {
+                            if data_seen.insert((*name, *tls)) {
                                 data_syms.push((
                                     String::from(core::str::from_utf8(name).unwrap_or_default()),
-                                    tls,
+                                    *tls,
                                 ));
                             }
                         }
                         StreamInst::RefSym { name, .. } => {
-                            if ref_seen.insert(name) {
+                            if ref_seen.insert(*name) {
                                 ref_syms.push(String::from(
                                     core::str::from_utf8(name).unwrap_or_default(),
                                 ));
                             }
                         }
                         StreamInst::CallSym { import, .. } => {
-                            if call_seen.insert(import) {
-                                call_syms.push(import);
+                            if call_seen.insert(*import) {
+                                call_syms.push(*import);
                             }
                         }
                         StreamInst::Plain(Inst::DataTop) => uses_data_top = true,
@@ -2998,6 +3047,12 @@ impl<'a> ScannedModule<'a> {
                         }
                         _ => {}
                     }
+                    let nres = inst.result_count(
+                        |f| self.func_sig(f as usize).map(|(_, r)| r.len()),
+                        &self.imports,
+                        &self.types,
+                    );
+                    stream.advance_vals(nres)?;
                 }
                 if matches!(stream.read_term()?, StreamTerm::LongJmp { .. }) {
                     flags |= temen_ir::pic_flag::USES_SETJMP;
@@ -3073,6 +3128,8 @@ impl<'a> ScannedModule<'a> {
             &self.sig_types,
             &self.sig_spans,
             &self.func_sigs,
+            &self.imports,
+            &self.types,
             self.object,
             self.syms.as_ref(),
             temen_ir::par::threads(bytes >= 1 << 16),
@@ -3106,17 +3163,30 @@ pub fn scan_unit(bytes: &[u8]) -> Result<ScannedModule<'_>, DecodeError> {
     scan_impl(bytes, true)
 }
 
-/// Decode one standalone v21 function body slice (starting at `nblocks`) into an owned [`Func`],
-/// given its signature `(params, results)` from the module's interned signature pool (`#3493`).
+/// Decode one standalone v22 function body slice (starting at `nblocks`) into an owned [`Func`],
+/// given its signature `(params, results)` and module signature tables (`#3496`).
+#[allow(clippy::too_many_arguments)]
 pub fn decode_func_body(
     body: &[u8],
     params: &[ValType],
     results: &[ValType],
+    fn_results: impl Fn(u32) -> Option<usize>,
+    imports: &[Import],
+    types: &[TypeEntry],
     object: bool,
     syms: SymTableRef<'_>,
 ) -> Result<Func, DecodeError> {
     let mut c = Cursor::new(body);
-    let f = decode_func(&mut c, params, results, object, syms)?;
+    let f = decode_func(
+        &mut c,
+        params,
+        results,
+        &fn_results,
+        imports,
+        types,
+        object,
+        syms,
+    )?;
     if c.at_end() {
         Ok(f)
     } else {
@@ -3124,7 +3194,7 @@ pub fn decode_func_body(
     }
 }
 
-/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`, `#3493`):
+/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`, `#3493`, `#3496`):
 /// walks a function body block by block and instruction by instruction using reusable scratch
 /// buffers with zero per-block, per-instruction, or per-terminator heap allocations.
 pub struct FuncStream<'a> {
@@ -3159,8 +3229,8 @@ impl<'a> FuncStream<'a> {
         }
     }
 
-    /// Position this stream at the start of v21 `body` (`nblocks`) with its module-level
-    /// `func_params` (used to seed `blocks[0].params` in v21, `#3493`), and return `nblocks`.
+    /// Position this stream at the start of v22 `body` (`nblocks`) with its module-level
+    /// `func_params`, and return `nblocks`.
     pub fn open(
         &mut self,
         body: &'a [u8],
@@ -3170,6 +3240,7 @@ impl<'a> FuncStream<'a> {
     ) -> Result<usize, DecodeError> {
         self.c.bytes = body;
         self.c.pos = 0;
+        self.c.cur_val = 0;
         self.func_params = func_params;
         self.object = object;
         self.syms = syms;
@@ -3178,12 +3249,11 @@ impl<'a> FuncStream<'a> {
         Ok(self.nblocks)
     }
 
-    /// Read the next block header (`parent`, `params`, `captures`, `ninsts`) into caller-owned
-    /// reusable buffers. Returns `Ok(None)` after all `nblocks` have been yielded.
+    /// Read the next block header (`parent`, `params`, `ninsts`) into caller-owned reusable buffer
+    /// and advance `cur_val` by `params.len()`. Returns `Ok(None)` after all `nblocks`.
     pub fn next_block(
         &mut self,
         params_out: &mut Vec<ValType>,
-        captures_out: &mut Vec<(BlockIdx, ValIdx)>,
     ) -> Result<Option<(u32, u32, usize)>, DecodeError> {
         if self.next_bi as usize >= self.nblocks {
             return Ok(None);
@@ -3193,7 +3263,6 @@ impl<'a> FuncStream<'a> {
         let parent = self.c.block_back(bi)?;
         params_out.clear();
         if bi == 0 {
-            // v21 (#3493): entry block params are omitted on the wire and seeded from `f.params`.
             params_out.extend_from_slice(self.func_params);
         } else {
             let nparams = self.c.count()?;
@@ -3201,11 +3270,7 @@ impl<'a> FuncStream<'a> {
                 params_out.push(decode_type(&mut self.c)?);
             }
         }
-        captures_out.clear();
-        let ncaptures = self.c.count()?;
-        for _ in 0..ncaptures {
-            captures_out.push((self.c.block_back(bi)?, self.c.idx()?));
-        }
+        self.c.advance_vals(params_out.len())?;
         let ninsts = self.c.count()?;
         Ok(Some((bi, parent, ninsts)))
     }
@@ -3216,6 +3281,19 @@ impl<'a> FuncStream<'a> {
     pub fn next_inst(&mut self) -> Result<StreamInst<'a>, DecodeError> {
         self.vals.clear();
         decode_inst_stream(&mut self.c, self.object, self.syms, &mut self.vals)
+    }
+
+    /// Advance the v22 delta-decoding `cur_val` counter by `n` results produced by the previous
+    /// instruction (`#3496`).
+    #[inline]
+    pub fn advance_vals(&mut self, n: usize) -> Result<(), DecodeError> {
+        self.c.advance_vals(n)
+    }
+
+    /// Directly set the v22 delta-decoding `cur_val` counter (`#3496`).
+    #[inline]
+    pub fn set_cur_val(&mut self, cur_val: u32) {
+        self.c.cur_val = cur_val;
     }
 
     /// Decode the current block's terminator into [`StreamTerm`] using the single canonical wire
@@ -3809,21 +3887,38 @@ fn decode_debug_info(c: &mut Cursor) -> Result<DebugInfo, DecodeError> {
 /// up, shared among up to `threads` threads (#2596). A module gets the host's threads for 64 KiB of
 /// bodies or more, about half a millisecond of decoding. The error is the lowest-numbered failing
 /// body's, the one an in-order decode meets first ([`temen_ir::par::try_each`]).
+#[allow(clippy::too_many_arguments)]
 fn decode_funcs<'a>(
     bodies: &[&'a [u8]],
     sig_types: &[ValType],
     sig_spans: &[(u32, u32, u32)],
     func_sigs: &[u32],
+    imports: &[Import],
+    types: &[TypeEntry],
     object: bool,
     syms: SymTableRef<'a>,
     threads: usize,
 ) -> Result<Vec<Func>, DecodeError> {
+    let fn_results = |fi: u32| -> Option<usize> {
+        let &si = func_sigs.get(fi as usize)?;
+        let &(_, p_hi, r_hi) = sig_spans.get(si as usize)?;
+        Some((r_hi - p_hi) as usize)
+    };
     let each = |c: &mut Cursor<'a>, i: usize| {
-        (c.bytes, c.pos) = (bodies[i], 0);
+        (c.bytes, c.pos, c.cur_val) = (bodies[i], 0, 0);
         let (p_lo, p_hi, r_hi) = sig_spans[func_sigs[i] as usize];
         let params = &sig_types[p_lo as usize..p_hi as usize];
         let results = &sig_types[p_hi as usize..r_hi as usize];
-        let f = decode_func(c, params, results, object, syms)?;
+        let f = decode_func(
+            c,
+            params,
+            results,
+            &fn_results,
+            imports,
+            types,
+            object,
+            syms,
+        )?;
         match c.at_end() {
             true => Ok(f),
             false => Err(DecodeError::TrailingBytes),
@@ -3832,13 +3927,18 @@ fn decode_funcs<'a>(
     temen_ir::par::try_each(bodies.len(), threads, || Cursor::new(&[]), each)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_func<'a>(
     c: &mut Cursor<'a>,
     params: &[ValType],
     results: &[ValType],
+    fn_results: &dyn Fn(u32) -> Option<usize>,
+    imports: &[Import],
+    types: &[TypeEntry],
     object: bool,
     syms: SymTableRef<'a>,
 ) -> Result<Func, DecodeError> {
+    c.cur_val = 0;
     let nblocks = c.count()?;
     let mut bi = 0;
     let blocks = c.list(
@@ -3846,7 +3946,7 @@ fn decode_func<'a>(
         |s| &mut s.blocks,
         |c| {
             bi += 1;
-            decode_block(c, bi - 1, params, object, syms)
+            decode_block(c, bi - 1, params, fn_results, imports, types, object, syms)
         },
     )?;
     Ok(Func {
@@ -3856,33 +3956,34 @@ fn decode_func<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_block<'a>(
     c: &mut Cursor<'a>,
     bi: u32,
     func_params: &[ValType],
+    fn_results: &dyn Fn(u32) -> Option<usize>,
+    imports: &[Import],
+    types: &[TypeEntry],
     object: bool,
     syms: SymTableRef<'a>,
 ) -> Result<Block, DecodeError> {
     let parent = c.block_back(bi)?;
-    // v21 (#3493): entry block params are omitted on the wire and seeded from `f.params`.
     let params = if bi == 0 {
         func_params.to_vec()
     } else {
         decode_types(c)?
     };
-    let ncaptures = c.count()?;
-    let captures = c.list(
-        ncaptures,
-        |s| &mut s.captures,
-        |c| Ok((c.block_back(bi)?, c.idx()?)),
-    )?;
+    c.advance_vals(params.len())?;
     let ninsts = c.count()?;
-    let insts = c.list(ninsts, |s| &mut s.insts, |c| decode_inst(c, object, syms))?;
+    let insts = c.list(
+        ninsts,
+        |s| &mut s.insts,
+        |c| decode_inst(c, fn_results, imports, types, object, syms),
+    )?;
     let term = decode_term(c)?;
     Ok(Block {
         parent,
         params,
-        captures,
         insts,
         term,
     })
@@ -3890,12 +3991,24 @@ fn decode_block<'a>(
 
 fn decode_inst<'a>(
     c: &mut Cursor<'a>,
+    fn_results: &dyn Fn(u32) -> Option<usize>,
+    imports: &[Import],
+    types: &[TypeEntry],
     object: bool,
     syms: SymTableRef<'a>,
 ) -> Result<Inst, DecodeError> {
     let mut vals = core::mem::take(&mut c.spare.idxs);
     vals.clear();
-    let res = decode_inst_stream(c, object, syms, &mut vals).map(|si| si.into_inst(&vals));
+    let si = decode_inst_stream(c, object, syms, &mut vals);
+    let res = match si {
+        Ok(si) => {
+            let nres = si.result_count(fn_results, imports, types);
+            let inst = si.into_inst(&vals);
+            c.advance_vals(nres)?;
+            Ok(inst)
+        }
+        Err(e) => Err(e),
+    };
     c.spare.idxs = vals;
     res
 }
@@ -3914,15 +4027,14 @@ fn decode_inst_stream<'a>(
         op::CALL => {
             return Ok(StreamInst::Call {
                 func: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         op::CALL_INDIRECT => {
-            // Interned signature: a single `types` index (FuncType interning, #922).
             return Ok(StreamInst::CallIndirect {
                 ty: c.idx()?,
-                idx: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                idx: c.val()?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         op::CAP_CALL => {
@@ -3930,27 +4042,25 @@ fn decode_inst_stream<'a>(
                 type_id: c.idx()?,
                 op: c.idx()?,
                 sig: c.idx()?,
-                handle: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                handle: c.val()?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         op::CALL_IMPORT => {
             return Ok(StreamInst::CallImport {
                 import: c.idx()?,
                 op: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         op::CALL_SYM => {
             return Ok(StreamInst::CallSym {
                 import: c.idx()?,
-                handle: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                handle: c.val()?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         op::DATA_SYM if object => {
-            // v20 (#3472): interned `SymId` into the module's symbol table (raw bytes — not
-            // UTF-8 checked, matching the IR).
             let sym = SymId(c.idx()?);
             let name = syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
             let addend = c.sleb()?;
@@ -3970,8 +4080,8 @@ fn decode_inst_stream<'a>(
             return Ok(StreamInst::CallImportDyn {
                 ty: c.idx()?,
                 op: c.idx()?,
-                handle: c.idx()?,
-                args: decode_idxs_into(c, vals)?,
+                handle: c.val()?,
+                args: decode_vals_into(c, vals)?,
             });
         }
         _ => {}
@@ -3988,7 +4098,6 @@ fn decode_inst_stream<'a>(
         op::I32_BIN => int_bin(IntTy::I32, c)?,
         op::I64_BIN => int_bin(IntTy::I64, c)?,
 
-        // v21 (#3491): 0x30 (I32_EQZ) and 0x50 (I64_EQZ) retired; use `i32.eq`/`i64.eq` imm 0.
         op::I32_CMP_IMM..=op::I32_CMP_IMM_END => int_cmp_imm(IntTy::I32, b - op::I32_CMP_IMM, c)?,
         op::I64_CMP_IMM..=op::I64_CMP_IMM_END => int_cmp_imm(IntTy::I64, b - op::I64_CMP_IMM, c)?,
         op::I32_CMP => int_cmp(IntTy::I32, c)?,
@@ -3996,21 +4105,21 @@ fn decode_inst_stream<'a>(
 
         op::EXTEND_I32_S => Inst::Convert {
             op: ConvOp::ExtendI32S,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::EXTEND_I32_U => Inst::Convert {
             op: ConvOp::ExtendI32U,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::WRAP_I64 => Inst::Convert {
             op: ConvOp::WrapI64,
-            a: c.idx()?,
+            a: c.val()?,
         },
 
         op::SELECT => Inst::Select {
-            cond: c.idx()?,
-            a: c.idx()?,
-            b: c.idx()?,
+            cond: c.val()?,
+            a: c.val()?,
+            b: c.val()?,
         },
         op::REF_FUNC => Inst::RefFunc { func: c.idx()? },
         op::FMA => {
@@ -4021,17 +4130,15 @@ fn decode_inst_stream<'a>(
             };
             Inst::Fma {
                 ty,
-                a: c.idx()?,
-                b: c.idx()?,
-                c: c.idx()?,
+                a: c.val()?,
+                b: c.val()?,
+                c: c.val()?,
             }
         }
         op::FTOI_TRAP..=op::FTOI_TRAP_END => Inst::FToITrap {
             op: FToI::from_index(b - op::FTOI_TRAP).ok_or(DecodeError::BadOpcode(b))?,
-            a: c.idx()?,
+            a: c.val()?,
         },
-        // v9 link-form data addresses: object-dialect only — in a runnable module these bytes
-        // fall through to the BadOpcode arm (the guard fails), exactly as under v8.
         op::DATA_SELF if object => Inst::DataSelf {
             offset: c.uleb()?,
             tls: c.flag()?,
@@ -4040,17 +4147,15 @@ fn decode_inst_stream<'a>(
         op::EXPORT_HANDLE => Inst::ExportHandle { export: c.idx()? },
         op::CAP_SELF_TYPE_ID => Inst::CapSelfTypeId { ty: c.idx()? },
         op::CAP_SELF_COVERS => Inst::CapSelfCovers {
-            handle: c.idx()?,
+            handle: c.val()?,
             ty: c.idx()?,
         },
         op::IMPORT_ATTACH => Inst::ImportAttach {
             import: c.idx()?,
-            handle: c.idx()?,
+            handle: c.val()?,
         },
-        // 0x7F/0xBE (the retired `self.*` reflection opcodes) are wire gaps now — the ops
-        // travel as `call.cap CAP_SELF op N` (decoded by the `CAP_CALL` arm).
         op::VCPU_TLS_GET => Inst::VcpuTlsGet,
-        op::VCPU_TLS_SET => Inst::VcpuTlsSet { val: c.idx()? },
+        op::VCPU_TLS_SET => Inst::VcpuTlsSet { val: c.val()? },
 
         op::CONST_F32 => Inst::ConstF32(c.u32_le()?),
         op::CONST_F64 => Inst::ConstF64(c.u64_le()?),
@@ -4064,97 +4169,95 @@ fn decode_inst_stream<'a>(
 
         op::CAST..=op::CAST_END => Inst::Cast {
             op: CastOp::from_index(b - op::CAST).ok_or(DecodeError::BadOpcode(b))?,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::FTOI..=op::FTOI_END => Inst::FToISat {
             op: FToI::from_index(b - op::FTOI).ok_or(DecodeError::BadOpcode(b))?,
-            a: c.idx()?,
+            a: c.val()?,
         },
         op::ITOF..=op::ITOF_END => Inst::IToFConv {
             op: IToF::from_index(b - op::ITOF).ok_or(DecodeError::BadOpcode(b))?,
-            a: c.idx()?,
+            a: c.val()?,
         },
 
         op::LOAD..=op::LOAD_END => Inst::Load {
             op: LoadOp::from_index(b - op::LOAD).ok_or(DecodeError::BadOpcode(b))?,
-            addr: c.idx()?,
+            addr: c.val()?,
             offset: c.uleb()?,
         },
         op::STORE..=op::STORE_END => Inst::Store {
             op: StoreOp::from_index(b - op::STORE).ok_or(DecodeError::BadOpcode(b))?,
-            addr: c.idx()?,
-            value: c.idx()?,
+            addr: c.val()?,
+            value: c.val()?,
             offset: c.uleb()?,
         },
-        // v21 (#3491): `MemCopy` is overlap-safe; 0x8E (`MEM_MOVE`) is retired.
         op::MEM_COPY => Inst::MemCopy {
-            dst: c.idx()?,
-            src: c.idx()?,
-            len: c.idx()?,
+            dst: c.val()?,
+            src: c.val()?,
+            len: c.val()?,
         },
         op::MEM_FILL => Inst::MemFill {
-            dst: c.idx()?,
-            val: c.idx()?,
-            len: c.idx()?,
+            dst: c.val()?,
+            val: c.val()?,
+            len: c.val()?,
         },
 
         op::ATOMIC_LOAD => Inst::AtomicLoad {
             ty: int_ty_from(c.byte()?, b)?,
             order: ord_from(c.byte()?, b)?,
-            addr: c.idx()?,
+            addr: c.val()?,
             offset: c.uleb()?,
         },
         op::ATOMIC_STORE => Inst::AtomicStore {
             ty: int_ty_from(c.byte()?, b)?,
             order: ord_from(c.byte()?, b)?,
-            addr: c.idx()?,
-            value: c.idx()?,
+            addr: c.val()?,
+            value: c.val()?,
             offset: c.uleb()?,
         },
         op::ATOMIC_RMW => Inst::AtomicRmw {
             ty: int_ty_from(c.byte()?, b)?,
             op: AtomicRmwOp::from_index(c.byte()?).ok_or(DecodeError::BadOpcode(b))?,
             order: ord_from(c.byte()?, b)?,
-            addr: c.idx()?,
-            value: c.idx()?,
+            addr: c.val()?,
+            value: c.val()?,
             offset: c.uleb()?,
         },
         op::ATOMIC_CMPXCHG => Inst::AtomicCmpxchg {
             ty: int_ty_from(c.byte()?, b)?,
             order: ord_from(c.byte()?, b)?,
-            addr: c.idx()?,
-            expected: c.idx()?,
-            replacement: c.idx()?,
+            addr: c.val()?,
+            expected: c.val()?,
+            replacement: c.val()?,
             offset: c.uleb()?,
         },
 
         op::CONT_NEW => Inst::ContNew {
-            func: c.idx()?,
-            arg0: c.idx()?,
+            func: c.val()?,
+            arg0: c.val()?,
         },
         op::CONT_RESUME => Inst::ContResume {
-            k: c.idx()?,
-            arg: c.idx()?,
+            k: c.val()?,
+            arg: c.val()?,
             block: c.byte()? != 0,
         },
-        op::SUSPEND => Inst::Suspend { value: c.idx()? },
-        op::SETJMP => Inst::SetJmp { buf: c.idx()? },
-        // v21 (#3491): 0xEF (inst `LONGJMP`) retired; `longjmp` is now terminator `0x87`.
+        op::SUSPEND => Inst::Suspend { value: c.val()? },
+        op::SETJMP => Inst::SetJmp { buf: c.val()? },
         op::THREAD_SPAWN => Inst::ThreadSpawn {
             func: c.idx()?,
-            arg0: c.idx()?,
-            arg1: c.idx()?,
+            arg0: c.val()?,
+            arg1: c.val()?,
         },
-        op::THREAD_JOIN => Inst::ThreadJoin { handle: c.idx()? },
+        op::THREAD_JOIN => Inst::ThreadJoin { handle: c.val()? },
         op::ATOMIC_WAIT => Inst::MemoryWait {
             ty: int_ty_from(c.byte()?, b)?,
-            addr: c.idx()?,
-            expected: c.idx()?,
-            timeout: c.idx()?,
+            addr: c.val()?,
+            expected: c.val()?,
+            timeout: c.val()?,
         },
         op::ATOMIC_NOTIFY => Inst::MemoryNotify {
-            addr: c.idx()?,
-            count: c.idx()?,
+            addr: c.val()?,
+            count: c.val()?,
         },
         op::ATOMIC_FENCE => Inst::AtomicFence {
             order: ord_from(c.byte()?, b)?,
@@ -4169,8 +4272,8 @@ fn fbin(ty: FloatTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::FBin {
         ty,
         op,
-        a: c.idx()?,
-        b: c.idx()?,
+        a: c.val()?,
+        b: c.val()?,
     })
 }
 
@@ -4179,7 +4282,7 @@ fn fun(ty: FloatTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::FUn {
         ty,
         op,
-        a: c.idx()?,
+        a: c.val()?,
     })
 }
 
@@ -4188,8 +4291,8 @@ fn fcmp(ty: FloatTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::FCmp {
         ty,
         op,
-        a: c.idx()?,
-        b: c.idx()?,
+        a: c.val()?,
+        b: c.val()?,
     })
 }
 
@@ -4199,8 +4302,8 @@ fn int_bin(ty: IntTy, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::IntBin {
         ty,
         op,
-        a: c.idx()?,
-        b: c.idx()?,
+        a: c.val()?,
+        b: c.val()?,
     })
 }
 
@@ -4210,8 +4313,8 @@ fn int_cmp(ty: IntTy, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::IntCmp {
         ty,
         op,
-        a: c.idx()?,
-        b: c.idx()?,
+        a: c.val()?,
+        b: c.val()?,
     })
 }
 
@@ -4225,7 +4328,7 @@ fn imm(ty: IntTy, c: &mut Cursor) -> Result<i64, DecodeError> {
 
 fn int_bin_imm(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     let op = BinOp::from_index(index).ok_or(DecodeError::BadOpcode(index))?;
-    let a = c.idx()?;
+    let a = c.val()?;
     Ok(Inst::IntBinImm {
         ty,
         op,
@@ -4236,7 +4339,7 @@ fn int_bin_imm(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError
 
 fn int_cmp_imm(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     let op = CmpOp::from_index(index).ok_or(DecodeError::BadOpcode(index))?;
-    let a = c.idx()?;
+    let a = c.val()?;
     Ok(Inst::IntCmpImm {
         ty,
         op,
@@ -4250,7 +4353,7 @@ fn int_un(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     Ok(Inst::IntUn {
         ty,
         op,
-        a: c.idx()?,
+        a: c.val()?,
     })
 }
 
@@ -4278,7 +4381,7 @@ fn decode_term_stream(
             StreamTerm::Br { target, args }
         }
         op::BR_IF => {
-            let cond = c.idx()?;
+            let cond = c.val()?;
             let (then_blk, then_args) = decode_edge_into(c, vals)?;
             let (else_blk, else_args) = decode_edge_into(c, vals)?;
             StreamTerm::BrIf {
@@ -4290,8 +4393,7 @@ fn decode_term_stream(
             }
         }
         op::BR_TABLE => {
-            // v21 (#3493): `idx`, `default`, `table_len`, `nruns`, then `nruns` × `(run_len, tag[, edge])`.
-            let idx = c.idx()?;
+            let idx = c.val()?;
             let default = decode_edge_into(c, vals)?;
             let table_len_u64 = c.uleb()?;
             if table_len_u64 > MAX_BR_TABLE_LEN as u64 {
@@ -4329,20 +4431,19 @@ fn decode_term_stream(
                 default,
             }
         }
-        op::RETURN => StreamTerm::Return(decode_idxs_into(c, vals)?),
+        op::RETURN => StreamTerm::Return(decode_vals_into(c, vals)?),
         op::RETURN_CALL => StreamTerm::ReturnCall {
             func: c.idx()?,
-            args: decode_idxs_into(c, vals)?,
+            args: decode_vals_into(c, vals)?,
         },
         op::RETURN_CALL_INDIRECT => StreamTerm::ReturnCallIndirect {
-            // Interned signature: a single `types` index (FuncType interning, #922).
             ty: c.idx()?,
-            idx: c.idx()?,
-            args: decode_idxs_into(c, vals)?,
+            idx: c.val()?,
+            args: decode_vals_into(c, vals)?,
         },
         op::TERM_LONGJMP => StreamTerm::LongJmp {
-            buf: c.idx()?,
-            val: c.idx()?,
+            buf: c.val()?,
+            val: c.val()?,
         },
         op::UNREACHABLE => StreamTerm::Unreachable,
         other => return Err(DecodeError::BadOpcode(other)),
@@ -4351,15 +4452,15 @@ fn decode_term_stream(
 
 fn decode_edge_into(c: &mut Cursor, vals: &mut Vec<ValIdx>) -> Result<StreamEdge, DecodeError> {
     let target = c.idx()?;
-    let args = decode_idxs_into(c, vals)?;
+    let args = decode_vals_into(c, vals)?;
     Ok((target, args))
 }
 
-fn decode_idxs_into(c: &mut Cursor, out: &mut Vec<ValIdx>) -> Result<ValSpan, DecodeError> {
+fn decode_vals_into(c: &mut Cursor, out: &mut Vec<ValIdx>) -> Result<ValSpan, DecodeError> {
     let n = c.count()?;
     let start = out.len();
     for _ in 0..n {
-        out.push(c.idx()?);
+        out.push(c.val()?);
     }
     Ok(ValSpan {
         start: u32::try_from(start).map_err(|_| DecodeError::CountTooLarge)?,
@@ -4389,6 +4490,8 @@ fn decode_type(c: &mut Cursor) -> Result<ValType, DecodeError> {
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Running flat SSA value count in the current function body (v22 `#3496`).
+    cur_val: u32,
     /// The buffers [`Cursor::list`] decodes into, kept from one list to the next.
     spare: Spare,
 }
@@ -4397,7 +4500,6 @@ struct Cursor<'a> {
 #[derive(Default)]
 struct Spare {
     blocks: Vec<Block>,
-    captures: Vec<(BlockIdx, ValIdx)>,
     insts: Vec<Inst>,
     stream_br_runs: Vec<StreamBrTableRun>,
     types: Vec<ValType>,
@@ -4409,6 +4511,7 @@ impl<'a> Cursor<'a> {
         Cursor {
             bytes,
             pos: 0,
+            cur_val: 0,
             spare: Spare::default(),
         }
     }
@@ -4535,10 +4638,31 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    /// Read a value index (`u32`).
+    /// Read a non-SSA index (`u32`).
     fn idx(&mut self) -> Result<u32, DecodeError> {
         let v = self.uleb()?;
         u32::try_from(v).map_err(|_| DecodeError::IntTooLarge)
+    }
+
+    /// Read a v22 delta-encoded SSA operand (`cur_val - 1 - delta`, `#3496`).
+    #[inline]
+    fn val(&mut self) -> Result<ValIdx, DecodeError> {
+        let delta = self.idx()?;
+        self.cur_val
+            .checked_sub(1)
+            .and_then(|top| top.checked_sub(delta))
+            .ok_or(DecodeError::BadValDelta)
+    }
+
+    /// Advance `cur_val` by `n` newly defined SSA values (block params or instruction results).
+    #[inline]
+    fn advance_vals(&mut self, n: usize) -> Result<(), DecodeError> {
+        let n = u32::try_from(n).map_err(|_| DecodeError::CountTooLarge)?;
+        self.cur_val = self
+            .cur_val
+            .checked_add(n)
+            .ok_or(DecodeError::IntTooLarge)?;
+        Ok(())
     }
 
     /// Read a block reference written as a distance back from block `bi` (a parent or a capture's
@@ -4664,7 +4788,6 @@ mod object_tests {
                 results: vec![ValType::I64],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![
                         Inst::DataSelf {
@@ -5067,7 +5190,6 @@ mod debug_tests {
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![]),
@@ -5113,7 +5235,6 @@ mod debug_tests {
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![]),
@@ -5145,7 +5266,6 @@ mod debug_tests {
                 results: vec![],
                 blocks: vec![Block {
                     parent: 0,
-                    captures: vec![],
                     params: vec![],
                     insts: vec![],
                     term: Terminator::Return(vec![]),
@@ -5199,7 +5319,6 @@ mod debug_tests {
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![],
                 term: Terminator::Return(vec![]),
@@ -5524,14 +5643,13 @@ mod list_tests {
                 Block {
                     parent: 0,
                     params: vec![ValType::I64, ValType::I32],
-                    captures: vec![],
                     insts: vec![
-                        Inst::ConstI64(7),
-                        Inst::ConstI64(9),
+                        Inst::ConstI64(7), // v2
+                        Inst::ConstI64(9), // v3
                         Inst::Call {
                             func: 1,
                             args: vec![0, 2, 3].into(),
-                        },
+                        }, // v4
                     ],
                     term: Terminator::BrIf {
                         cond: 1,
@@ -5543,9 +5661,8 @@ mod list_tests {
                 },
                 Block {
                     parent: 0,
-                    params: vec![ValType::I64],
-                    captures: vec![(0, 0), (0, 3), (0, 4)],
-                    insts: vec![Inst::ConstI64(1)],
+                    params: vec![ValType::I64],     // v5
+                    insts: vec![Inst::ConstI64(1)], // v6
                     term: Terminator::BrTable {
                         idx: 1,
                         targets: vec![(2, vec![]), (2, vec![])],
@@ -5555,9 +5672,8 @@ mod list_tests {
                 Block {
                     parent: 0,
                     params: vec![],
-                    captures: vec![(0, 4)],
                     insts: vec![],
-                    term: Terminator::Return(vec![0]),
+                    term: Terminator::Return(vec![4]),
                 },
             ],
         }
@@ -5589,7 +5705,6 @@ mod list_tests {
             assert!(exact(&f.blocks));
             for b in &f.blocks {
                 assert!(exact(&b.params));
-                assert!(exact(&b.captures));
                 // A call's args are a boxed slice (#2713), exact by construction.
                 assert!(exact(&b.insts));
                 let mut edges: Vec<&Vec<ValIdx>> = Vec::new();
@@ -5630,7 +5745,6 @@ mod body_length_tests {
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: (0..n).map(|i| Inst::ConstI32(i as i32)).collect(),
                 term: Terminator::Return(vec![]),
@@ -5641,7 +5755,7 @@ mod body_length_tests {
     fn body(f: &Func) -> Vec<u8> {
         let mut out = Vec::new();
         let syms = SymInterner::new();
-        encode_func(&mut out, f, false, &syms);
+        encode_func(&mut out, f, &[], &[], &[], false, &syms);
         out
     }
 
@@ -5666,6 +5780,8 @@ mod body_length_tests {
                 &[],
                 &empty_spans,
                 &sig0,
+                &[],
+                &[],
                 false,
                 SymTableRef::empty(),
                 threads,
@@ -5678,6 +5794,8 @@ mod body_length_tests {
                     &[],
                     &empty_spans,
                     &sig0,
+                    &[],
+                    &[],
                     false,
                     SymTableRef::empty(),
                     threads,
@@ -5690,6 +5808,8 @@ mod body_length_tests {
                     &[],
                     &empty_spans,
                     &sig0,
+                    &[],
+                    &[],
                     false,
                     SymTableRef::empty(),
                     threads,
@@ -5717,6 +5837,8 @@ mod body_length_tests {
                     &[],
                     &empty_spans,
                     &sigs,
+                    &[],
+                    &[],
                     false,
                     SymTableRef::empty(),
                     threads,
@@ -5732,15 +5854,12 @@ mod body_length_tests {
     #[test]
     fn a_padded_body_length_decodes() {
         let m = module(vec![consts(1), consts(200), consts(0)]);
-        // The module up to its signature pool + function section: pop trailing `nsigs=0, nfuncs=0`.
         let mut bytes = encode_module(&module(vec![]));
         assert_eq!(bytes.pop(), Some(0)); // nfuncs = 0
         assert_eq!(bytes.pop(), Some(0)); // nsigs = 0
-                                          // 1 interned sig: () -> ()
         write_uleb(&mut bytes, 1);
         write_uleb(&mut bytes, 0);
         write_uleb(&mut bytes, 0);
-        // nfuncs + func_sigs
         write_uleb(&mut bytes, m.funcs.len() as u64);
         for _ in &m.funcs {
             write_uleb(&mut bytes, 0);
@@ -5777,14 +5896,16 @@ mod body_length_tests {
         let empty_spans = [(0u32, 0u32, 0u32)];
         let sig0 = [0u32];
         for retired in [0xEAu8, 0x30, 0x50, 0x8E, 0xEF] {
-            // v21 function body: 1 block (parent 0, 0 captures, 1 inst, opcode).
-            let b = [1u8, 0, 0, 1, retired];
+            // v22 function body: 1 block (parent 0, 1 inst, opcode).
+            let b = [1u8, 0, 1, retired];
             assert_eq!(
                 decode_funcs(
                     &[&b[..]],
                     &[],
                     &empty_spans,
                     &sig0,
+                    &[],
+                    &[],
                     false,
                     SymTableRef::empty(),
                     1,
@@ -5795,12 +5916,62 @@ mod body_length_tests {
         }
     }
 
-    /// #3493 / #3491 / #3494: Wire v21 deduplicates function signatures into `func_sig_pool`,
-    /// omits `blocks[0].params`, run-length-encodes `br_table` (splitting runs > MAX_BR_TABLE_RUN),
-    /// and round-trips `Terminator::LongJmp`, atomic orderings, and consolidated SIMD ops.
+    /// #3496: Wire v22 delta-encodes SSA operands (`cur_val - 1 - v`) and rejects any delta
+    /// reaching before value 0 (`delta >= cur_val`) fail-closed with `BadValDelta`.
+    #[test]
+    fn wire_v22_delta_operands_and_bad_val_delta() {
+        let empty_spans = [(0u32, 0u32, 0u32)];
+        let sig0 = [0u32];
+        // 1 block, parent=0, 1 inst: i32.add with delta=0 when cur_val==0 -> BadValDelta.
+        let bad = [1u8, 0, 1, op::I32_BIN, 0, 0, 0, op::UNREACHABLE];
+        assert_eq!(
+            decode_funcs(
+                &[&bad[..]],
+                &[],
+                &empty_spans,
+                &sig0,
+                &[],
+                &[],
+                false,
+                SymTableRef::empty(),
+                1,
+            ),
+            Err(DecodeError::BadValDelta)
+        );
+        // 1 block, parent=0, 2 insts: const.i32 5 (v0), i32.add delta=1 delta=0 (delta=1 >= cur_val=1).
+        let bad2 = [
+            1u8,
+            0,
+            2,
+            op::CONST_I32,
+            5,
+            op::I32_BIN,
+            0,
+            1,
+            0,
+            op::UNREACHABLE,
+        ];
+        assert_eq!(
+            decode_funcs(
+                &[&bad2[..]],
+                &[],
+                &empty_spans,
+                &sig0,
+                &[],
+                &[],
+                false,
+                SymTableRef::empty(),
+                1,
+            ),
+            Err(DecodeError::BadValDelta)
+        );
+    }
+
+    /// #3493 / #3491 / #3494: Wire v21/v22 deduplicates function signatures into `func_sig_pool`,
+    /// omits `blocks[0].params`, run-length-encodes `br_table`, and round-trips
+    /// `Terminator::LongJmp`, atomic orderings, and consolidated SIMD ops.
     #[test]
     fn wire_v21_sig_pool_rle_br_table_and_longjmp() {
-        // 300-entry sparse switch: 250 default, 1 target(1), 49 default (spans > MAX_BR_TABLE_RUN).
         let mut targets = vec![(0u32, vec![]); 300];
         targets[250] = (1, vec![0]);
         let f_switch = Func {
@@ -5810,7 +5981,6 @@ mod body_length_tests {
                 Block {
                     parent: 0,
                     params: vec![ValType::I32],
-                    captures: vec![],
                     insts: vec![
                         Inst::AtomicLoad {
                             ty: IntTy::I32,
@@ -5832,14 +6002,12 @@ mod body_length_tests {
                 },
                 Block {
                     parent: 0,
-                    params: vec![ValType::I32],
-                    captures: vec![],
+                    params: vec![ValType::I32], // v3
                     insts: vec![],
-                    term: Terminator::LongJmp { buf: 0, val: 0 },
+                    term: Terminator::LongJmp { buf: 3, val: 0 },
                 },
             ],
         };
-        // 50 identical-signature functions should produce sig_pool.len() == 1.
         let m = module(vec![f_switch.clone(); 50]);
         let wire = encode_module(&m);
         let scanned = scan_module(&wire).expect("scan_module");
@@ -5849,7 +6017,6 @@ mod body_length_tests {
             "50 identical sigs interned to 1"
         );
         assert_eq!(scanned.func_count(), 50);
-        // Single RLE switch of 300 entries compresses heavily (~20 bytes vs >600 bytes raw).
         assert!(
             scanned.bodies[0].len() < 48,
             "expected compact RLE br_table body, got {} bytes",
@@ -5868,7 +6035,6 @@ mod body_length_tests {
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![
                     Inst::DataSelf {
@@ -5931,7 +6097,6 @@ mod body_length_tests {
         assert_eq!(layout, temen_ir::PicLayout::from_module(&m));
         assert_eq!(flags, temen_ir::pic_unit_flags(&m));
 
-        // Streaming `Digest256Hasher` / `link_unit_wire_digest` must match contiguous `digest256`.
         let mut raw = Vec::new();
         raw.extend_from_slice(b"temen-pic-unit-v1");
         raw.extend_from_slice(&(wire.len() as u64).to_le_bytes());
@@ -5967,56 +6132,55 @@ mod body_length_tests {
                 blocks: vec![
                     Block {
                         parent: 0,
-                        params: vec![ValType::I32, ValType::V128],
-                        captures: vec![],
+                        params: vec![ValType::I32, ValType::V128], // v0, v1
                         insts: vec![
                             Inst::Call {
                                 func: 1,
                                 args: vec![0].into_boxed_slice(),
-                            },
+                            }, // v2
                             Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                                 ty: 0,
                                 idx: 0,
                                 args: vec![0, 2].into_boxed_slice(),
-                            })),
+                            })), // v3
                             Inst::CapCall(Box::new(temen_ir::CapCall {
                                 type_id: 1,
                                 op: 2,
                                 sig: 0,
                                 handle: 0,
                                 args: vec![0].into_boxed_slice(),
-                            })),
+                            })), // v4
                             Inst::CallImport(Box::new(temen_ir::CallImport {
                                 import: 0,
                                 op: 0,
                                 args: vec![0].into_boxed_slice(),
-                            })),
+                            })), // v5
                             Inst::CallSym(Box::new(temen_ir::CallSym {
                                 import: 0,
                                 handle: 0,
                                 args: vec![0].into_boxed_slice(),
-                            })),
+                            })), // v6
                             Inst::DataSym(Box::new(temen_ir::DataSym {
                                 name: b"sym_data".to_vec().into_boxed_slice(),
                                 addend: -16,
                                 tls: true,
-                            })),
+                            })), // v7
                             Inst::RefSym {
                                 name: b"sym_fn".to_vec().into_boxed_slice(),
-                            },
+                            }, // v8
                             Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
                                 ty: 1,
                                 op: 0,
                                 handle: 0,
                                 args: vec![0].into_boxed_slice(),
-                            })),
+                            })), // v9
                             Inst::Shuffle {
                                 lanes: Box::new([
                                     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
                                 ]),
                                 a: 1,
                                 b: 1,
-                            },
+                            }, // v10
                         ],
                         term: Terminator::BrTable {
                             idx: 0,
@@ -6026,31 +6190,28 @@ mod body_length_tests {
                     },
                     Block {
                         parent: 0,
-                        params: vec![ValType::I32],
-                        captures: vec![(0, 0)],
+                        params: vec![ValType::I32], // v11
                         insts: vec![],
                         term: Terminator::BrIf {
-                            cond: 0,
+                            cond: 11,
                             then_blk: 2,
-                            then_args: vec![1],
+                            then_args: vec![0],
                             else_blk: 3,
                             else_args: vec![],
                         },
                     },
                     Block {
                         parent: 0,
-                        params: vec![ValType::I32],
-                        captures: vec![],
+                        params: vec![ValType::I32], // v12
                         insts: vec![],
                         term: Terminator::ReturnCall {
                             func: 1,
-                            args: vec![0],
+                            args: vec![12],
                         },
                     },
                     Block {
                         parent: 0,
                         params: vec![],
-                        captures: vec![(0, 0)],
                         insts: vec![],
                         term: Terminator::ReturnCallIndirect {
                             ty: 0,
@@ -6066,7 +6227,6 @@ mod body_length_tests {
                 blocks: vec![Block {
                     parent: 0,
                     params: vec![ValType::I32],
-                    captures: vec![],
                     insts: vec![Inst::ConstI64(42)],
                     term: Terminator::Return(vec![1]),
                 }],
@@ -6076,6 +6236,16 @@ mod body_length_tests {
             params: vec![ValType::I32],
             results: vec![ValType::I64],
         }));
+        m.types
+            .push(temen_ir::TypeEntry::Interface(vec![temen_ir::IfaceOp {
+                name: String::from("op0"),
+                ty: 0,
+            }]));
+        m.imports.push(Import {
+            name: String::from("imp0"),
+            shape: temen_ir::ImportShape::Func(0),
+            mode: temen_ir::ImportMode::Required,
+        });
 
         let wire = encode_unit(&m);
         let scanned = scan_unit(&wire).expect("scan_unit");
@@ -6090,10 +6260,8 @@ mod body_length_tests {
         }
         assert_eq!(scanned.stub_funcs().len(), m.funcs.len());
 
-        // Stream every function and materialize via into_inst/into_terminator; must match AST.
         let mut stream = FuncStream::new();
         let mut params = Vec::new();
-        let mut captures = Vec::new();
         for (fi, f) in m.funcs.iter().enumerate() {
             let nblocks = stream
                 .open(
@@ -6105,19 +6273,21 @@ mod body_length_tests {
                 .expect("open");
             assert_eq!(nblocks, f.blocks.len());
             let mut bi_seen = 0;
-            while let Some((bi, parent, ninsts)) = stream
-                .next_block(&mut params, &mut captures)
-                .expect("block")
-            {
+            while let Some((bi, parent, ninsts)) = stream.next_block(&mut params).expect("block") {
                 assert_eq!(bi as usize, bi_seen);
                 let blk = &f.blocks[bi_seen];
                 assert_eq!(parent, blk.parent);
                 assert_eq!(params, blk.params);
-                assert_eq!(captures, blk.captures);
                 assert_eq!(ninsts, blk.insts.len());
                 for want in &blk.insts {
                     let si = stream.next_inst().expect("inst");
+                    let nres = si.result_count(
+                        |f| scanned.func_sig(f as usize).map(|(_, r)| r.len()),
+                        &scanned.imports,
+                        &scanned.types,
+                    );
                     assert_eq!(&si.into_inst(&stream.vals), want);
+                    stream.advance_vals(nres).expect("advance");
                 }
                 let st = stream.read_term().expect("term");
                 assert_eq!(
@@ -6137,7 +6307,6 @@ mod body_length_tests {
             .collect();
         let expected = digest256(&data);
 
-        // Single-byte and every chunk size 1..=65 must match contiguous hashing identically.
         for chunk_len in 1..=65 {
             let mut h = Digest256Hasher::new();
             for chunk in data.chunks(chunk_len) {
@@ -6146,7 +6315,6 @@ mod body_length_tests {
             assert_eq!(h.finish(), expected, "chunk_len={chunk_len}");
         }
 
-        // Irregular multi-part split (empty, partial, exact 32, unaligned spanning 32B boundary).
         let mut h = Digest256Hasher::new();
         h.update(&[]);
         h.update(&data[..3]);
@@ -6156,7 +6324,6 @@ mod body_length_tests {
         h.update(&data[101..]);
         assert_eq!(h.finish(), expected);
 
-        // Every length 0..=96 produces a unique digest and flips on any 1-bit mutation.
         let mut prev = digest256(&[]);
         for len in 1..=96 {
             let cur = digest256(&data[..len]);
@@ -6170,7 +6337,7 @@ mod body_length_tests {
         }
     }
 
-    /// #3472: Wire v20 interns repeated symbol names into a single contiguous `SymTable`, emits
+    /// #3472: Wire v20+ interns repeated symbol names into a single contiguous `SymTable`, emits
     /// O(header) `HeaderPicFacts` + `unit_symbol_summary`, and rejects malformed symbol tables,
     /// out-of-range `SymId`s, and reserved `HeaderPicFacts::flags` bits fail-closed.
     #[test]
@@ -6192,7 +6359,6 @@ mod body_length_tests {
             results: vec![ValType::I64],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts,
                 term: Terminator::Return(vec![0]),
@@ -6209,7 +6375,6 @@ mod body_length_tests {
         });
 
         let wire = encode_unit(&m);
-        // 64 inline references to a 71-byte symbol would be >4500 bytes; interned v20 must stay compact.
         assert!(
             wire.len() < 600,
             "expected interned wire < 600 bytes, got {}",
@@ -6234,12 +6399,9 @@ mod body_length_tests {
         assert!(exports.contains("shared_data"));
         assert!(needed.contains(long_sym));
 
-        // Full round-trip equality with original AST.
         assert_eq!(decode_unit(&wire).expect("decode_unit"), m);
 
-        // Reserved bit in HeaderPicFacts::flags must fail closed with BadPicFlags.
         let mut bad_flags = wire.clone();
-        // Find HeaderPicFacts byte: in this unit, flags is 0 right before uses_data_top=0, ndata=1, sym=2, tls=0, nref=1, sym=2, ncall=0.
         let pat = [0u8, 0u8, 1u8, 2u8, 0u8, 1u8, 2u8, 0u8];
         let pos = bad_flags
             .windows(pat.len())
@@ -6251,13 +6413,10 @@ mod body_length_tests {
             Some(DecodeError::BadPicFlags(0x80))
         );
 
-        // Out-of-range SymId in HeaderPicFacts must fail closed with BadSymId.
         let mut bad_sym = wire.clone();
         bad_sym[pos + 3] = 99;
         assert_eq!(scan_unit(&bad_sym).err(), Some(DecodeError::BadSymId(99)));
 
-        // Mismatched total_bytes in SymTable must fail closed with BadSymTable.
-        // Header (16B) + memory (1B: 0) -> nsyms at byte 17, total_bytes at byte 18.
         let mut bad_tbl = wire.clone();
         bad_tbl[18] = bad_tbl[18].wrapping_add(1);
         assert_eq!(scan_unit(&bad_tbl).err(), Some(DecodeError::BadSymTable));

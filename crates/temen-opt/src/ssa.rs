@@ -59,16 +59,15 @@ pub struct SsaFunc {
     pub num_values: u32,
 }
 
-/// Convert a block-local function into the internal global-SSA form. `fn_results` gives every
-/// function's result arity (a `Call` appends its callee's results), exactly as [`crate::optimize_func`]
-/// takes it. Pure renaming — no instruction is added, removed, or reordered.
+/// Build the optimizer's `SsaFunc` metadata (`values` and `defs`) from a function-flat SSA [`Func`].
+/// Because [`Func`] is already function-flat SSA (`#3496`), operands are already global [`Value`]
+/// ids — no operand rewriting is needed.
 pub fn to_ssa(
     f: &Func,
     fn_results: &[usize],
     imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> SsaFunc {
-    // First pass: hand each local slot of each block a fresh global id, recording its def site.
     let mut values: Vec<Vec<Value>> = Vec::with_capacity(f.blocks.len());
     let mut defs: Vec<Def> = Vec::new();
     let mut next: Value = 0;
@@ -96,43 +95,29 @@ pub fn to_ssa(
         values.push(local);
     }
 
-    // Second pass: rewrite every operand from its block-local index to the block's global id.
-    let mut blocks: Vec<Block> = Vec::with_capacity(f.blocks.len());
-    for (b, blk) in f.blocks.iter().enumerate() {
-        let g = &values[b];
-        let mut nb = blk.clone();
-        for inst in &mut nb.insts {
-            map_operands(inst, &mut |local| g[local as usize]);
-        }
-        map_term_operands(&mut nb.term, &mut |local| g[local as usize]);
-        blocks.push(nb);
-    }
-
     SsaFunc {
         params: f.params.clone(),
         results: f.results.clone(),
-        blocks,
+        blocks: f.blocks.clone(),
         values,
         defs,
         num_values: next,
     }
 }
 
-/// Lower the internal global-SSA form back to a block-local [`Func`]. The exact inverse of
-/// [`to_ssa`] on an untransformed function, so `from_ssa(to_ssa(f)) == f`.
-///
-/// Every global value is defined and (today) used only within one block — the block-local invariant
-/// the wire form guarantees and no current pass breaks — so inverting each block's own `values` table
-/// covers every operand it references.
+/// Compact the optimizer's internal [`SsaFunc`] back to canonical dense function-flat SSA [`Func`].
+/// The exact inverse of [`to_ssa`] on an untransformed function, so `from_ssa(to_ssa(f)) == f`.
 pub fn from_ssa(s: &SsaFunc) -> Func {
-    // `inv[global] = block-local index`. A value is referenced only in its defining block, whose
-    // slots we set just before remapping it, so stale entries from other blocks are never read.
     let mut inv = vec![u32::MAX; s.num_values as usize];
-    let mut blocks: Vec<Block> = Vec::with_capacity(s.blocks.len());
-    for (b, blk) in s.blocks.iter().enumerate() {
-        for (local, &glob) in s.values[b].iter().enumerate() {
-            inv[glob as usize] = local as u32;
+    let mut next_flat: u32 = 0;
+    for vals in &s.values {
+        for &glob in vals {
+            inv[glob as usize] = next_flat;
+            next_flat += 1;
         }
+    }
+    let mut blocks: Vec<Block> = Vec::with_capacity(s.blocks.len());
+    for blk in &s.blocks {
         let mut nb = blk.clone();
         for inst in &mut nb.insts {
             map_operands(inst, &mut |glob| inv[glob as usize]);

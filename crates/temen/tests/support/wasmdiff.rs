@@ -217,9 +217,7 @@ pub fn fuzz_one_wasm(g: &mut Gen) {
     let args = gen_args(g, &params);
     // Half the modules are raised into dominance form (#2454), so the tier's captures are covered.
     if g.boolean() {
-        for f in &mut m.funcs {
-            f.raise();
-        }
+        m.raise();
         verify_module(&m)
             .unwrap_or_else(|e| panic!("raised module fails to verify: {e:?}\n{m:#?}"));
     }

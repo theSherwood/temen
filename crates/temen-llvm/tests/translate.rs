@@ -509,14 +509,9 @@ define i64 @run() {
     // The buffer's GEPs are 24, 24 + 8, and 4 × 8.
     assert_eq!(offsets(&f), [0, 0, 12, 12, 24, 24, 32, 32, 32, 32, 32]);
     assert_eq!(adds(&f), 0, "every address constant is an offset");
-    // `join` reads `%f0`, `%f1` and `%e`, all the data-SP plus a constant, and `%q` and `%z8`, both
-    // `%p` plus one: it captures each source once.
-    for b in &f.blocks {
-        let mut sources = b.captures.clone();
-        sources.sort_unstable();
-        sources.dedup();
-        assert_eq!(sources.len(), b.captures.len(), "{:?}", b.captures);
-    }
+    // With function-flat SSA (#3496), `join` references `%p` and the data-SP directly by their
+    // defining flat value indices with no capture table.
+    temen_verify::verify_module(&t.module).expect("folded module verifies");
 
     let keep = "\
 define i64 @id(ptr %p) {

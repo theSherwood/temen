@@ -51,7 +51,6 @@ fn func(params: Vec<ValType>, results: Vec<ValType>, insts: Vec<Inst>, term: Ter
         results,
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params,
             insts,
             term,
@@ -232,7 +231,6 @@ fn directed_rule_rejects() {
     );
     f.blocks.push(Block {
         parent: 0,
-        captures: vec![],
         params: vec![V::I32],
         insts: vec![],
         term: T::Return(vec![0]),
@@ -253,7 +251,6 @@ fn directed_rule_rejects() {
     );
     f.blocks.push(Block {
         parent: 0,
-        captures: vec![],
         params: vec![V::I32],
         insts: vec![],
         term: T::Return(vec![0]),
@@ -680,9 +677,7 @@ fn verifier_agreement_on_generated_modules() {
         let mut g = Gen::from_seed(seed);
         let generated = irgen::gen_module(&mut g);
         let mut raised = generated.clone();
-        for f in &mut raised.funcs {
-            f.raise();
-        }
+        raised.raise();
         for m in [generated, raised] {
             accept(&m, &format!("irgen seed {seed}"));
             for kind in 0..specfuzz::MUTATIONS {

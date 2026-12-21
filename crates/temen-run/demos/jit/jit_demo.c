@@ -146,7 +146,7 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
+  eb(buf, (22) & 0xff); eb(buf, (22) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   // Memory descriptor: present, size_log2 17. The validator's memory-match precondition
   // requires the blob to declare the SAME window as this module — chibicc keeps a small
@@ -171,38 +171,38 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 1); // one function
   eb(buf, 0); // func 0 -> sig 0
   long body = body_begin(buf);
-  // One block (v21: entry block 0 omits its params; decoder seeds them from func sig).
+  // One block (v21: entry block 0 omits its params; v22: no captures table).
   eb(buf, 1);
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 0); // no captures (v14)
   // Instruction count: one per op (ADDK/MULK carry their constant as an immediate).
   long ni = 0;
   for (int i = 0; prog[i].op != OP_END; i++)
     ni++;
   uleb(buf, ni);
-  // The straight-line body. Opcodes mirror temen-encode (v17): an i64 binop with an immediate is
-  // 0x40 + BinOp index (add = 0x40, mul = 0x42), then a uleb operand index and an sleb immediate; one
-  // of two values is 0x4F, then the BinOp index (add = 0, mul = 2) and two uleb operand indices.
+  // The straight-line body. Opcodes mirror temen-encode (v22): an i64 binop with an immediate is
+  // 0x40 + BinOp index (add = 0x40, mul = 0x42), then a delta-encoded operand (next - 1 - v) and
+  // an sleb immediate; one of two values is 0x4F, then the BinOp index (add = 0, mul = 2) and two
+  // delta-encoded operand indices.
   long acc = a_idx;
   long next = nparams; // results follow the block params
   for (int i = 0; prog[i].op != OP_END; i++) {
     int mul = (prog[i].op == OP_MULB || prog[i].op == OP_MULK);
     if (prog[i].op == OP_ADDK || prog[i].op == OP_MULK) {
       eb(buf, mul ? 0x42 : 0x40);
-      uleb(buf, acc);
+      uleb(buf, next - 1 - acc);
       sleb(buf, prog[i].k);
     } else {
       eb(buf, 0x4F);
       eb(buf, mul ? 2 : 0);
-      uleb(buf, acc);
-      uleb(buf, b_idx);
+      uleb(buf, next - 1 - acc);
+      uleb(buf, next - 1 - b_idx);
     }
     acc = next++;
   }
   // return <acc>
   eb(buf, 0x83);
   uleb(buf, 1);
-  uleb(buf, acc);
+  uleb(buf, next - 1 - acc);
   body_end(buf, body);
   return n_out;
 }

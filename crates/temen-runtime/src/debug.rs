@@ -2986,7 +2986,7 @@ pub struct DebugInspector {
     sess: RuntimeDebugSession,
     module: temen_ir::Module,
     entry_func: temen_ir::FuncIdx,
-    type_cache: std::sync::Mutex<HashMap<u32, Vec<Vec<temen_ir::ValType>>>>,
+    type_cache: std::sync::Mutex<HashMap<u32, Vec<temen_ir::ValType>>>,
 }
 
 impl DebugInspector {
@@ -3076,7 +3076,7 @@ impl DebugInspector {
     }
 
     pub fn read_ir_value(&self, frame_from_top: usize, value_idx: usize) -> Option<DebugValue> {
-        let (func, block, reg) = self.sess.read_ssa_raw(frame_from_top, value_idx)?;
+        let (func, _block, reg) = self.sess.read_ssa_raw(frame_from_top, value_idx)?;
         let ty = {
             let mut cache = self.type_cache.lock().unwrap_or_else(|e| e.into_inner());
             let ftypes = cache.entry(func).or_insert_with(|| {
@@ -3090,7 +3090,7 @@ impl DebugInspector {
                     &self.module.types,
                 )
             });
-            *ftypes.get(block as usize)?.get(value_idx)?
+            *ftypes.get(value_idx)?
         };
         Some(DebugValue::from_reg(reg, ty))
     }

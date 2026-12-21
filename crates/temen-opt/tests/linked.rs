@@ -103,7 +103,6 @@ fn func(params: usize, blocks: Vec<Block>) -> Func {
 fn block(params: usize, insts: Vec<Inst>, term: Terminator) -> Block {
     Block {
         parent: 0,
-        captures: vec![],
         params: vec![ValType::I32; params],
         insts,
         term,
@@ -125,10 +124,10 @@ fn br_if(cond: u32, then: (u32, Vec<u32>), els: (u32, Vec<u32>)) -> Terminator {
 }
 
 fn module(funcs: Vec<Func>) -> Module {
-    let m = Module {
+    let m = crate::flat(Module {
         funcs,
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     m
 }
@@ -268,6 +267,8 @@ fn unreachable_blocks_are_dropped() {
 #[test]
 fn debug_positions_move_with_their_blocks() {
     let mut m = module(vec![early_join()]);
+    let orig_fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
+    let orig_starts = m.funcs[0].block_val_starts(&orig_fn_results, &m.imports, &m.types);
     let loc = |block: u32, line: u32| Loc {
         func: 0,
         block,
@@ -286,7 +287,7 @@ fn debug_positions_move_with_their_blocks() {
             loc: VarLoc::SsaList(vec![SsaLoc {
                 block: 1,
                 inst: 0,
-                value: 0,
+                value: orig_starts[1],
             }]),
             type_id: None,
             scope: None,
@@ -297,10 +298,17 @@ fn debug_positions_move_with_their_blocks() {
     o.raise();
     let f = &o.funcs[0];
     // Find each block by what it holds: the `10` arm, the `20` arm, the join.
-    let at = |want: &Block| f.blocks.iter().position(|b| b == want).unwrap() as u32;
-    let ten = at(&block(0, vec![Inst::ConstI32(10)], br(at_join(f), vec![0])));
-    let twenty = at(&block(0, vec![Inst::ConstI32(20)], br(at_join(f), vec![0])));
+    let at_const = |c: i32| {
+        f.blocks
+            .iter()
+            .position(|b| b.insts == [Inst::ConstI32(c)])
+            .unwrap() as u32
+    };
+    let ten = at_const(10);
+    let twenty = at_const(20);
     let join = at_join(f);
+    let fn_results: Vec<usize> = o.funcs.iter().map(|g| g.results.len()).collect();
+    let starts = f.block_val_starts(&fn_results, &o.imports, &o.types);
     let d = o.debug_info.as_ref().expect("debug info kept");
     let lines: Vec<(u32, u32)> = d.locs.iter().map(|l| (l.block, l.line)).collect();
     assert_eq!(lines, vec![(ten, 10), (twenty, 20), (join, 30)]);
@@ -309,7 +317,7 @@ fn debug_positions_move_with_their_blocks() {
         VarLoc::SsaList(vec![SsaLoc {
             block: join,
             inst: 0,
-            value: 0,
+            value: starts[join as usize],
         }])
     );
 }
@@ -688,7 +696,6 @@ fn optimize_linked_folds_no_floats() {
         results: vec![ValType::F64, ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![],
             insts: vec![
                 Inst::ConstF64(1.5f64.to_bits()),
@@ -777,10 +784,10 @@ fn a_call_that_does_not_match_its_callee_stays_unverifiable() {
             Terminator::Return(vec![3]),
         )],
     );
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![callee, caller],
         ..Default::default()
-    };
+    });
     assert!(
         matches!(
             verify_module(&m),

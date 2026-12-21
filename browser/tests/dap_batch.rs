@@ -33,8 +33,8 @@ block 2 (v7: i32) {
 debug.file 0 "sum.c"
 debug.fname 0 "sum"
 debug.loc 0 1 0 0 7 5
-debug.var 0 "i" ssa 0 "int"
-debug.var 0 "acc" ssa 1 "int"
+debug.var 0 "i" ssa 2 "int"
+debug.var 0 "acc" ssa 3 "int"
 "#;
 
 fn req(seq: i64, command: &str, args: Json) -> Json {

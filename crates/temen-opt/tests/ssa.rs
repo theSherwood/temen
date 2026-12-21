@@ -23,7 +23,7 @@ fn assert_roundtrip(m: &Module) {
 }
 
 fn one_func_module(f: Func) -> Module {
-    Module {
+    crate::flat(Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -37,7 +37,7 @@ fn one_func_module(f: Func) -> Module {
         data_exports: vec![],
         impl_exports: vec![],
         debug_info: None,
-    }
+    })
 }
 
 #[test]
@@ -48,7 +48,6 @@ fn straight_line_identity() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // v0 = a
             insts: vec![
                 Inst::ConstI32(7), // v1
@@ -80,7 +79,6 @@ fn block_params_and_brif_identity() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],     // v0 = a
                 insts: vec![Inst::ConstI32(0)], // v1
                 term: Terminator::BrIf {
@@ -93,7 +91,6 @@ fn block_params_and_brif_identity() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // v0 = the phi
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -112,7 +109,6 @@ fn br_table_and_loop_identity() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],     // v0 = n
                 insts: vec![Inst::ConstI32(0)], // v1 = acc0
                 term: Terminator::Br {
@@ -122,7 +118,6 @@ fn br_table_and_loop_identity() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // v0 = i, v1 = acc
                 insts: vec![
                     Inst::IntBin {
@@ -147,7 +142,6 @@ fn br_table_and_loop_identity() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // v0 = result
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -166,7 +160,6 @@ fn multi_result_call_identity_and_defs() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![],
             term: Terminator::Return(vec![0]),
@@ -177,7 +170,6 @@ fn multi_result_call_identity_and_defs() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // v0 = a
             insts: vec![
                 Inst::Call {
@@ -194,7 +186,7 @@ fn multi_result_call_identity_and_defs() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
@@ -208,7 +200,7 @@ fn multi_result_call_identity_and_defs() {
         data_exports: vec![],
         impl_exports: vec![],
         debug_info: None,
-    };
+    });
     assert_roundtrip(&m);
 
     // The Call's single result is a global value defined at (block 0, inst 0, result 0).
@@ -242,7 +234,6 @@ fn roundtrip_preserves_behavior_through_interp() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // v0 = a
             insts: vec![
                 Inst::ConstI32(0), // v1 = addr
@@ -354,7 +345,6 @@ fn random_func(rng: &mut Lcg) -> Func {
         };
         blocks.push(Block {
             parent: 0,
-            captures: vec![],
             params,
             insts,
             term,

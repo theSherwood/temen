@@ -23,7 +23,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use temen_ir::{Func, ValType};
+use temen_ir::Func;
 use temen_verify::func_value_types;
 
 use crate::cfg::Cfg;
@@ -49,14 +49,8 @@ pub fn gvn(
         return from_ssa(&s);
     }
 
-    // Per-value types, in the same block-local order as `values`, from the verifier's own typing.
-    let types_local = func_value_types(f, funcs, imports, types);
-    let mut gtype = vec![ValType::I32; nvals];
-    for (vals, tys) in s.values.iter().zip(types_local.iter()) {
-        for (&g, &ty) in vals.iter().zip(tys.iter()) {
-            gtype[g as usize] = ty;
-        }
-    }
+    // Per-value types, already flat in global SSA order, from the verifier's own typing.
+    let gtype = func_value_types(f, funcs, imports, types);
 
     let cfg = Cfg::new(&f.blocks);
     let idom = cfg.dominators();

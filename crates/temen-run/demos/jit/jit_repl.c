@@ -111,7 +111,7 @@ static long emit_unit(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
+  eb(buf, (22) & 0xff); eb(buf, (22) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   // Memory descriptor: present, size_log2 17 — must match this module's window (the validator's
   // memory-match precondition), which chibicc keeps at the 64 KiB default for a small program.
@@ -135,25 +135,24 @@ static long emit_unit(char *buf) {
   eb(buf, 1); // one function
   eb(buf, 0); // func 0 -> sig 0
   long body = body_begin(buf);
-  // One block (v21: entry block 0 omits its params).
+  // One block (v21: entry block 0 omits its params; v22: no captures).
   eb(buf, 1);
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 0); // no captures (v14)
   // 2 instructions: mul, add 10.
   uleb(buf, 2);
-  // v2 = i64.mul v0 v1   (a * b; 0x4F: an i64 binop of two values, then the BinOp index)
+  // v2 = i64.mul v0 v1   (v22 delta at cur_val=2: v0->1, v1->0)
   eb(buf, 0x4F);
   eb(buf, 2);
-  uleb(buf, 0);
   uleb(buf, 1);
-  // v3 = i64.add v2 10   (an immediate: uleb operand index, sleb immediate)
+  uleb(buf, 0);
+  // v3 = i64.add v2 10   (v22 delta at cur_val=3: v2->0)
   eb(buf, 0x40);
-  uleb(buf, 2);
+  uleb(buf, 0);
   sleb(buf, 10);
-  // return v3
+  // return v3            (v22 delta at cur_val=4: v3->0)
   eb(buf, 0x83);
   uleb(buf, 1);
-  uleb(buf, 3);
+  uleb(buf, 0);
   body_end(buf, body);
   return n_out;
 }

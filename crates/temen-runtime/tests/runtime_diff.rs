@@ -153,17 +153,17 @@ block 0 (vn: i64) {
   vo = i64.const 1
   br 1 (vz, vo, vz)
 }
-block 1 (va: i64, vb: i64, vi: i64, vn = 0.vn) {
+block 1 (va: i64, vb: i64, vi: i64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (va = 1.va, vb = 1.vb, vi = 1.vi) {
+block 2 in 1 () {
   vnext = i64.add va vb
   vone = i64.const 1
   vi1 = i64.add vi vone
   br 1 (vb, vnext, vi1)
 }
-block 3 in 1 (va = 1.va) {
+block 3 in 1 () {
   vp0 = i64.const 16448
   i64.store vp0 va
   vp1 = i64.const 16512
@@ -1047,11 +1047,11 @@ block 0 (varg: i32) {
   veq = i32.eq vrc vz
   br_if veq 1 () 2 ()
 }
-block 1 in 0 (vbuf = 0.vbuf, varg = 0.varg) {
+block 1 in 0 () {
   call 1 (vbuf, varg)
   unreachable
 }
-block 2 in 0 (vrc = 0.vrc, vkeep = 0.vkeep) {
+block 2 in 0 () {
   vrc64 = i64.extend_i32_s vrc
   vsum = i64.add vkeep vrc64
   return vsum
@@ -1169,14 +1169,14 @@ block 0 (va0: i64, va1: i64) {
   veq = i32.eq vrc vz
   br_if veq 1 () 2 ()
 }
-block 1 in 0 (vbuf = 0.vbuf) {
+block 1 in 0 () {
   v10 = i64.const 10
   vmsg = suspend v10
   vmsg32 = i32.wrap_i64 vmsg
   call 2 (vbuf, vmsg32)
   unreachable
 }
-block 2 in 0 (vrc = 0.vrc, va0 = 0.va0) {
+block 2 in 0 () {
   vrc64 = i64.extend_i32_s vrc
   vret = i64.add va0 vrc64
   return vret
@@ -2537,11 +2537,11 @@ block 0 (vn: i64, vu: i64) {
   vz = i64.const 0
   br 1 (vz)
 }
-block 1 (vi: i64, vn = 0.vn) {
+block 1 (vi: i64) {
   vlt = i64.lt_s vi vn
   br_if vlt 2 () 3 ()
 }
-block 2 in 1 (vi = 1.vi) {
+block 2 in 1 () {
   v1 = i64.const 1
   vx = call.import 0.inc (v1)
   vn1 = i64.add vi v1

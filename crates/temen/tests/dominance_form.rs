@@ -13,28 +13,30 @@ use temen_interp::{run, Trap, Value};
 /// Every function of `m` raised into dominance form.
 fn raised(m: &Module) -> Module {
     let mut r = m.clone();
-    for f in &mut r.funcs {
-        f.raise();
-    }
+    r.raise();
     r
 }
 
 /// Every function of `m` localized back into block-local form.
 fn localized(m: &Module) -> Module {
     let mut r = m.clone();
+    let fn_results: Vec<usize> = r.funcs.iter().map(|f| f.results.len()).collect();
     let types: Vec<_> = r
         .funcs
         .iter()
         .map(|f| func_value_types(f, &r.funcs, &r.imports, &r.types))
         .collect();
+    let imports = r.imports.clone();
+    let type_entries = r.types.clone();
     for (f, t) in r.funcs.iter_mut().zip(&types) {
-        f.localize(t);
+        f.localize(t, &fn_results, &imports, &type_entries);
     }
     r
 }
 
-fn captures(f: &Func) -> usize {
-    f.blocks.iter().map(|b| b.captures.len()).sum()
+fn has_cross_uses(m: &Module, f: &Func) -> bool {
+    let fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
+    f.has_cross_block_uses(&fn_results, &m.imports, &m.types)
 }
 
 fn params(f: &Func) -> usize {
@@ -76,7 +78,7 @@ fn raise_and_localize_generated_programs() {
                 temen::text::print_module(&r)
             )
         });
-        funcs_with_captures += r.funcs.iter().filter(|f| captures(f) > 0).count();
+        funcs_with_captures += r.funcs.iter().filter(|f| has_cross_uses(&r, f)).count();
         params_before += m.funcs.iter().map(params).sum::<usize>();
         params_after += r.funcs.iter().map(params).sum::<usize>();
         let bytes = temen::encode::encode_module(&r);
@@ -91,7 +93,7 @@ fn raise_and_localize_generated_programs() {
         let back = temen::text::print_module(&temen::text::parse_module(&text).unwrap());
         assert_eq!(back, text, "seed {seed}: text");
         let l = localized(&r);
-        assert!(l.funcs.iter().all(|f| captures(f) == 0));
+        assert!(l.funcs.iter().all(|f| !has_cross_uses(&l, f)));
         verify_module(&l).unwrap_or_else(|e| {
             panic!(
                 "seed {seed}: localized module fails to verify: {e:?}\nraised:\n{}\nlocalized:\n{}",
@@ -168,11 +170,11 @@ fn raise_and_localize_generated_programs() {
         }
     }
     println!(
-        "{funcs_with_captures} functions captured; block params {params_before} -> {params_after}"
+        "{funcs_with_captures} functions with cross-block uses; block params {params_before} -> {params_after}"
     );
     assert!(
         funcs_with_captures > 100,
-        "raise rarely captured: the test is near-vacuous"
+        "raise rarely introduced cross-block uses: the test is near-vacuous"
     );
 }
 
@@ -180,7 +182,7 @@ fn verify_text(src: &str) -> Result<(), VerifyError> {
     verify_module(&temen::text::parse_module(src).unwrap())
 }
 
-/// A capture names a value of a proper ancestor, under parents that rule 1 makes dominators.
+/// A cross-block use names a value of a proper ancestor, under parents that rule 1 makes dominators.
 #[test]
 fn verifier_accepts_a_capture_of_a_dominating_value() {
     let src = "\
@@ -190,15 +192,15 @@ block 0 (x: i64, c: i32) {
   y = i64.add x one
   br_if c 1() 2()
 }
-block 1 in 0 (y1 = 0.y) {
-  z = i64.add y1 y1
+block 1 in 0 () {
+  z = i64.add y y
   br 3(z)
 }
-block 2 in 0 (x2 = 0.x) {
-  br 3(x2)
+block 2 in 0 () {
+  br 3(x)
 }
-block 3 in 0 (r: i64, y3 = 0.y) {
-  s = i64.add r y3
+block 3 in 0 (r: i64) {
+  s = i64.add r y
   return s
 }
 }
@@ -282,7 +284,7 @@ block 2 in 1 () {
     );
 }
 
-/// Rule 2: block 2 captures a value of block 1, its sibling under the entry, which does not dominate it.
+/// Rule 2: block 2 uses a value of block 1, its sibling under the entry, which does not dominate it.
 #[test]
 fn verifier_rejects_a_capture_of_a_sibling() {
     let src = "\
@@ -294,17 +296,18 @@ block 1 in 0 () {
   k = i32.const 7
   return k
 }
-block 2 in 0 (k2 = 1.k) {
-  return k2
+block 2 in 0 () {
+  return k
 }
 }
 ";
     assert_eq!(
         verify_text(src),
-        Err(VerifyError::CaptureNotAncestor {
+        Err(VerifyError::ValueNotDominated {
             func: 0,
             block: 2,
-            captured: 1
+            value: 1,
+            def_block: 1
         })
     );
 }
@@ -318,26 +321,26 @@ block 0 () {
   k = i32.const 7
   br 1()
 }
-block 1 in 0 (k1 = 0.k) {
-  return k1
+block 1 in 0 () {
+  return k
 }
 }
 ",
     )
     .unwrap();
-    m.funcs[0].blocks[1].captures[0].1 = 5;
+    m.funcs[0].blocks[1].term = temen::ir::Terminator::Return(vec![5]);
     assert_eq!(
         verify_module(&m),
-        Err(VerifyError::CaptureOutOfRange {
+        Err(VerifyError::ValueOutOfRange {
             func: 0,
             block: 1,
-            captured: 0,
-            value: 5
+            value: 5,
+            defined: 1,
         })
     );
 }
 
-/// A capture carries its value's type: using an `i64` capture as an `i32` is a type error.
+/// A cross-block use carries its value's type: using an `i64` as an `i32` is a type error.
 #[test]
 fn verifier_types_a_capture_as_its_value() {
     let src = "\
@@ -346,8 +349,8 @@ block 0 () {
   k = i64.const 7
   br 1()
 }
-block 1 in 0 (k1 = 0.k) {
-  return k1
+block 1 in 0 () {
+  return k
 }
 }
 ";
@@ -357,7 +360,7 @@ block 1 in 0 (k1 = 0.k) {
     ));
 }
 
-/// The entry is the root: it can name no parent and capture nothing.
+/// The entry is the root: it can name no parent.
 #[test]
 fn verifier_rejects_a_parent_or_capture_on_the_entry() {
     let mut m = temen::text::parse_module(
@@ -379,20 +382,10 @@ block 0 () {
             parent: 3
         })
     );
-    m.funcs[0].blocks[0].parent = 0;
-    m.funcs[0].blocks[0].captures.push((0, 0));
-    assert_eq!(
-        verify_module(&m),
-        Err(VerifyError::CaptureNotAncestor {
-            func: 0,
-            block: 0,
-            captured: 0
-        })
-    );
 }
 
-/// A `longjmp` back into a block resumes with the values its descendants capture as they were at the
-/// `setjmp`, though the frame re-ran their block since: block 3 captures block 1's `y`, which the loop
+/// A `longjmp` back into a block resumes with the values its descendants read as they were at the
+/// `setjmp`, though the frame re-ran their block since: block 3 reads block 1's `y`, which the loop
 /// redefines before block 4 jumps back. Every engine that runs it agrees with the block-local form.
 #[test]
 fn a_longjmp_restores_the_values_a_block_below_captures() {
@@ -403,8 +396,8 @@ block 0 (x: i64) {
   zero = i64.const 0
   br 1(zero)
 }
-block 1 in 0 (i: i64, x1 = 0.x) {
-  y = i64.add x1 i
+block 1 in 0 (i: i64) {
+  y = i64.add x i
   first = i64.eqz i
   br_if first 2() 4()
 }
@@ -415,8 +408,8 @@ block 2 in 1 () {
   again = i32.ne sj none
   br_if again 3() 5()
 }
-block 3 in 2 (y3 = 1.y) {
-  return y3
+block 3 in 2 () {
+  return y
 }
 block 4 in 1 () {
   buf2 = i64.const 40000

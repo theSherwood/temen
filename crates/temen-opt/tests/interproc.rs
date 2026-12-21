@@ -60,7 +60,6 @@ fn add_const(k: i32) -> Func {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::ConstI32(k), add(0, 1)],
             term: Terminator::Return(vec![2]),
@@ -75,7 +74,6 @@ fn entry_calling(callee: u32) -> Func {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::Call {
                 func: callee,
@@ -91,7 +89,7 @@ fn impl_export_ops_are_dfe_roots() {
     // An interface offer's op functions (IMPORTS.md §3.2) are entered from another domain via
     // wiring — invisible to intra-module reachability, so DFE must treat them as roots and remap
     // their funcidxs with the survivors.
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             entry_calling(2), // 0: entry
             add_const(999),   // 1: DEAD — uncalled, unoffered
@@ -115,7 +113,7 @@ fn impl_export_ops_are_dfe_roots() {
             threaded: false,
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let opt = dead_func_elim(&m);
@@ -148,13 +146,12 @@ fn drops_uncalled_function_and_renumbers() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![add(0, 0)], // a + a = a*2
             term: Terminator::Return(vec![1]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             entry_calling(2), // 0
             add_const(999),   // 1 (dead)
@@ -166,7 +163,7 @@ fn drops_uncalled_function_and_renumbers() {
             func: 3,
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let opt = dead_func_elim(&m);
@@ -230,7 +227,6 @@ fn keeps_all_functions_when_indirect_dispatch_present() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::RefFunc { func: 2 }, // v1 = funcref(2)
@@ -243,7 +239,7 @@ fn keeps_all_functions_when_indirect_dispatch_present() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             entry,          // 0
             add_const(999), // 1 (uncalled, but must be kept — indirect dispatch present)
@@ -251,7 +247,7 @@ fn keeps_all_functions_when_indirect_dispatch_present() {
         ],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let opt = dead_func_elim(&m);
@@ -284,20 +280,19 @@ fn keeps_functions_when_a_ref_func_value_is_observable() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::RefFunc { func: 2 }], // v1 = funcref(2), returned as a plain i32
             term: Terminator::Return(vec![1]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![
             entry,          // 0 — returns the funcref value 2
             add_const(999), // 1 — DEAD (never referenced), yet dropping it would renumber func 2
             add_const(1),   // 2 — kept alive by the ref.func, its index is what the entry returns
         ],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     // The entry observably returns the funcref integer 2.
@@ -334,7 +329,6 @@ fn keeps_functions_when_the_data_image_holds_an_index() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI64(32768),
@@ -347,7 +341,7 @@ fn keeps_functions_when_the_data_image_holds_an_index() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, add_const(999), add_const(1)],
         memory: Some(temen_ir::Memory { size_log2: 16 }),
         data: vec![temen_ir::Data {
@@ -357,7 +351,7 @@ fn keeps_functions_when_the_data_image_holds_an_index() {
         }],
         data_funcref_slots: vec![32768],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     assert_eq!(run(&m, 0, &[Value::I32(0)]), Ok(vec![Value::I32(2)]));
     assert_eq!(
@@ -382,7 +376,6 @@ fn affine_helper() -> Func {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![
                 Inst::ConstI32(3),
@@ -406,7 +399,6 @@ fn inlines_leaf_helper_then_dfe_removes_it() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![Inst::Call {
                 func: 1,
@@ -415,10 +407,10 @@ fn inlines_leaf_helper_then_dfe_removes_it() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, affine_helper()],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     // Inlining alone: the call is spliced away (helper still present, now uncalled).
@@ -463,7 +455,6 @@ fn inlines_with_live_code_after_the_call() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::ConstI32(1), add(0, 1)],
             term: Terminator::Return(vec![2]),
@@ -474,7 +465,6 @@ fn inlines_with_live_code_after_the_call() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::Call {
@@ -487,10 +477,10 @@ fn inlines_with_live_code_after_the_call() {
             term: Terminator::Return(vec![3]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, inc],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let inl = inline_calls(&m);
@@ -527,7 +517,6 @@ fn abs_callee() -> Func {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x = v0
                 insts: vec![Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)], // v1=0, v2 = x<0
                 term: Terminator::BrIf {
@@ -540,7 +529,6 @@ fn abs_callee() -> Func {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x = v0
                 insts: vec![
                     Inst::ConstI32(0),
@@ -556,7 +544,6 @@ fn abs_callee() -> Func {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x = v0
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -575,7 +562,6 @@ fn inlines_a_multiblock_callee_threading_a_captured_value() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // a = v0
             insts: vec![
                 Inst::ConstI32(10), // v1 = k
@@ -588,10 +574,10 @@ fn inlines_a_multiblock_callee_threading_a_captured_value() {
             term: Terminator::Return(vec![3]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, abs_callee()],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let inl = inline_calls(&m);
@@ -624,7 +610,6 @@ fn multiblock_inline_through_the_full_pipeline() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::Call {
                 func: 1,
@@ -633,10 +618,10 @@ fn multiblock_inline_through_the_full_pipeline() {
             term: Terminator::Return(vec![1]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, abs_callee()],
         ..Default::default()
-    };
+    });
     let opt = optimize_module(&m);
     verify_module(&opt).expect("optimized re-verifies");
     assert_eq!(n_calls(&opt), 0, "callee inlined");
@@ -663,7 +648,6 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],     // n = v0
                 insts: vec![Inst::ConstI32(0)], // v1 = 0
                 term: Terminator::Br {
@@ -673,7 +657,6 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // i=v0, acc=v1
                 insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)], // v2=0, v3 = i!=0
                 term: Terminator::BrIf {
@@ -686,7 +669,6 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32], // i=v0, acc=v1
                 insts: vec![
                     Inst::ConstI32(1), // v2 = 1
@@ -705,7 +687,6 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // acc = v0
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
@@ -718,7 +699,6 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(100),
@@ -731,10 +711,10 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
             term: Terminator::Return(vec![3]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, sum],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     let inl = inline_calls(&m);
     verify_module(&inl).expect("inlined module re-verifies");
@@ -768,7 +748,6 @@ fn devirtualizes_constant_funcref_then_inlines_and_dfes() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::RefFunc { func: 1 }, // v1 = funcref(1)
@@ -781,11 +760,11 @@ fn devirtualizes_constant_funcref_then_inlines_and_dfes() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, add_const(1), add_const(100)],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     // Devirtualization alone rewrites the indirect call to a direct one (no renumbering).
@@ -835,7 +814,6 @@ fn does_not_devirtualize_on_signature_mismatch() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::RefFunc { func: 1 }, // funcref to the 2-arg function
@@ -853,17 +831,16 @@ fn does_not_devirtualize_on_signature_mismatch() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![add(0, 1)],
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, two_arg],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
 
     let dv = devirtualize(&m);
@@ -899,7 +876,6 @@ fn sel_helper() -> Func {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32],
                 insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)], // v3 = flag != 0
                 term: Terminator::BrIf {
@@ -912,14 +888,12 @@ fn sel_helper() -> Func {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // v
                 insts: vec![],
                 term: Terminator::Return(vec![0]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // v
                 insts: vec![
                     Inst::ConstI32(0),
@@ -955,7 +929,6 @@ fn const_arg_folds_a_branch_in_the_callee() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // x
             insts: vec![
                 Inst::ConstI32(1),
@@ -973,10 +946,10 @@ fn const_arg_folds_a_branch_in_the_callee() {
             term: Terminator::Return(vec![5]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     assert_eq!(n_brif(&m), 1, "precondition: the helper branches on flag");
 
@@ -1003,7 +976,6 @@ fn a_parameter_with_differing_constants_is_not_specialized() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32], // x
             insts: vec![
                 Inst::ConstI32(1),
@@ -1021,10 +993,10 @@ fn a_parameter_with_differing_constants_is_not_specialized() {
             term: Terminator::Return(vec![5]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     let opt = optimize_module_with(&m, &cp_only());
     verify_module(&opt).expect("re-verifies");
@@ -1048,7 +1020,6 @@ fn an_exported_function_is_not_specialized() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(1),
@@ -1060,14 +1031,14 @@ fn an_exported_function_is_not_specialized() {
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         exports: vec![Export {
             name: "sel".into(),
             func: 1,
         }],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     // const_prop alone must leave the exported callee's branch in place.
     let cp = const_prop(&m);
@@ -1103,7 +1074,6 @@ fn const_prop_bails_on_an_unresolvable_indirect_index() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![
                 Inst::ConstI32(1),
@@ -1121,11 +1091,11 @@ fn const_prop_bails_on_an_unresolvable_indirect_index() {
             term: Terminator::Return(vec![5]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     let cp = const_prop(&m);
     verify_module(&cp).expect("re-verifies");
@@ -1153,7 +1123,6 @@ fn const_funcref_argument_devirtualizes_through_the_callee() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(2), // funcref g (== funcidx 2)
@@ -1170,7 +1139,6 @@ fn const_funcref_argument_devirtualizes_through_the_callee() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                 ty: 0, // #922: sig interned at type-section index 0
@@ -1185,17 +1153,16 @@ fn const_funcref_argument_devirtualizes_through_the_callee() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::ConstI32(1), add(0, 1)], // a + 1
             term: Terminator::Return(vec![2]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, apply, g],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     assert_eq!(
         n_call_indirect(&m),
@@ -1230,7 +1197,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32, ValType::I32],
             insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
                 ty: 0, // #922: sig interned at type-section index 0
@@ -1245,7 +1211,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![Inst::ConstI32(1), add(0, 1)],
             term: Terminator::Return(vec![2]),
@@ -1256,7 +1221,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![add(0, 0)],
             term: Terminator::Return(vec![1]),
@@ -1269,7 +1233,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32, ValType::I32],
                 insts: vec![],
                 term: Terminator::BrIf {
@@ -1282,7 +1245,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x
                 insts: vec![
                     Inst::ConstI32(2), // funcref plus1 (funcidx 2)
@@ -1295,7 +1257,6 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // x
                 insts: vec![
                     Inst::ConstI32(3), // funcref times2 (funcidx 3)
@@ -1308,11 +1269,11 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
             },
         ],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, apply, plus1, times2],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     let opt = optimize_module(&m);
     verify_module(&opt).expect("re-verifies");
@@ -1342,7 +1303,6 @@ fn an_indirect_call_with_a_runtime_arg_blocks_specialization() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 1)], // flag != 0
                 term: Terminator::BrIf {
@@ -1355,14 +1315,12 @@ fn an_indirect_call_with_a_runtime_arg_blocks_specialization() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![Inst::ConstI32(10)],
                 term: Terminator::Return(vec![0]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![Inst::ConstI32(20)],
                 term: Terminator::Return(vec![0]),
@@ -1379,7 +1337,6 @@ fn an_indirect_call_with_a_runtime_arg_blocks_specialization() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![ValType::I32],
             insts: vec![
                 Inst::ConstI32(1),
@@ -1398,11 +1355,11 @@ fn an_indirect_call_with_a_runtime_arg_blocks_specialization() {
             term: Terminator::Return(vec![5]),
         }],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, g],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     let opt = optimize_module(&m);
     verify_module(&opt).expect("re-verifies");
@@ -1428,7 +1385,6 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
         results: vec![ValType::I32],
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: vec![],
             insts: vec![
                 Inst::ConstI32(1),
@@ -1446,7 +1402,6 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // p = v0
                 insts: vec![Inst::ConstI32(5), Inst::ConstI32(7)],
                 term: Terminator::BrIf {
@@ -1459,7 +1414,6 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32], // q = v0 (a phi: 5 or 7)
                 insts: vec![Inst::Call {
                     func: 2,
@@ -1475,7 +1429,6 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
         blocks: vec![
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![ValType::I32],
                 insts: vec![Inst::ConstI32(5), cmp(CmpOp::Eq, 0, 1)], // v == 5
                 term: Terminator::BrIf {
@@ -1488,24 +1441,22 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![Inst::ConstI32(100)],
                 term: Terminator::Return(vec![0]),
             },
             Block {
                 parent: 0,
-                captures: vec![],
                 params: vec![],
                 insts: vec![Inst::ConstI32(200)],
                 term: Terminator::Return(vec![0]),
             },
         ],
     };
-    let m = Module {
+    let m = crate::flat(Module {
         funcs: vec![entry, h, k],
         ..Default::default()
-    };
+    });
     verify_module(&m).expect("input verifies");
     // h(1): p=1 -> q=5 -> k(5) -> 100.
     assert_eq!(run(&m, 0, &[]), Ok(vec![Value::I32(100)]));

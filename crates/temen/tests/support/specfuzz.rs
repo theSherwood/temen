@@ -277,17 +277,6 @@ pub fn mutate(m: &mut Module, kind: u64) {
         }
         v
     };
-    let captures = |m: &mut Module| -> Vec<(usize, usize, usize)> {
-        let mut v = Vec::new();
-        for (fi, f) in m.funcs.iter().enumerate() {
-            for (bi, b) in f.blocks.iter().enumerate() {
-                for j in 0..b.captures.len() {
-                    v.push((fi, bi, j));
-                }
-            }
-        }
-        v
-    };
     match kind % MUTATIONS {
         // Retarget the first unconditional branch far out of range.
         0 => {
@@ -364,28 +353,82 @@ pub fn mutate(m: &mut Module, kind: u64) {
                 m.funcs[fi].blocks[bi].parent = bi as u32 - 1;
             }
         }
-        // A capture pointed at the block just before its own (rule 2 may fail).
+        // Point an operand in a non-entry block to a value in block `bi - 1` (rule 2 may fail).
         8 => {
-            if let Some(&(fi, bi, j)) = captures(m).last() {
-                m.funcs[fi].blocks[bi].captures[j].0 = bi as u32 - 1;
+            if let Some(&(fi, bi)) = blocks(m).last() {
+                let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+                let starts = m.funcs[fi].block_val_starts(&fn_results, &m.imports, &m.types);
+                let prev_v = starts[bi - 1];
+                let b = &mut m.funcs[fi].blocks[bi];
+                let mut done = false;
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = prev_v;
+                            done = true;
+                        }
+                    });
+                }
+                if !done {
+                    b.term.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = prev_v;
+                            done = true;
+                        }
+                    });
+                }
             }
         }
-        // A capture's value moved one up (out of range, or another value's type).
+        // Increment the first operand in a non-entry block (out of range or wrong type/dom).
         9 => {
-            if let Some(&(fi, bi, j)) = captures(m).first() {
-                m.funcs[fi].blocks[bi].captures[j].1 += 1;
+            if let Some(&(fi, bi)) = blocks(m).first() {
+                let b = &mut m.funcs[fi].blocks[bi];
+                let mut done = false;
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = v.saturating_add(1);
+                            done = true;
+                        }
+                    });
+                }
+                if !done {
+                    b.term.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = v.saturating_add(1);
+                            done = true;
+                        }
+                    });
+                }
             }
         }
-        // A capture on the entry block, which has no ancestor.
+        // Entry block parent set non-zero.
         10 => {
             if let Some(f) = m.funcs.first_mut() {
-                f.blocks[0].captures.push((0, 0));
+                f.blocks[0].parent = 1;
             }
         }
-        // A capture of the capturing block's own first value.
+        // Point an operand in a non-entry block past the end of the function (out of range).
         11 => {
-            if let Some(&(fi, bi, j)) = captures(m).first() {
-                m.funcs[fi].blocks[bi].captures[j] = (bi as u32, 0);
+            if let Some(&(fi, bi)) = blocks(m).first() {
+                let b = &mut m.funcs[fi].blocks[bi];
+                let mut done = false;
+                for inst in &mut b.insts {
+                    inst.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = 9999;
+                            done = true;
+                        }
+                    });
+                }
+                if !done {
+                    b.term.for_each_operand_mut(&mut |v| {
+                        if !done {
+                            *v = 9999;
+                            done = true;
+                        }
+                    });
+                }
             }
         }
         _ => unreachable!(),
@@ -399,12 +442,10 @@ pub fn verify_one(data: &[u8]) {
     let mut g = Gen::from_bytes(data);
     let mut m = irgen::gen_module(&mut g);
     // Half the inputs are raised into dominance form (#2454), so the mutations reach parents and
-    // captures.
+    // cross-block SSA uses.
     let mut r = Reader::new(data);
     if r.u64() % 2 == 1 {
-        for f in &mut m.funcs {
-            f.raise();
-        }
+        m.raise();
     }
 
     // The generator's output is valid by construction: both verifiers must accept it.

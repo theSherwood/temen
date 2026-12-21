@@ -277,7 +277,6 @@ fn trampoline(target: u32, sig: &FuncType, storage: &FuncType, serve_sp: u64) ->
         results: sig.results.clone(),
         blocks: vec![Block {
             parent: 0,
-            captures: vec![],
             params: sig.params.clone(),
             insts: b.insts,
             term: Terminator::Return(results),

@@ -717,12 +717,12 @@ pub struct CompiledFunc {
     /// 1:1 with `ops`: `(block, inst)` IR location for every bytecode PC (`inst == block.insts.len()`
     /// for terminators), used by the debugger and trap backtraces (`#3203`).
     pub pc_to_ir: Vec<(u32, u32)>,
-    /// Flat per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`,
-    /// `WindowVia`), sliced per block by [`Code::block_val_spans`] (`#3473`).
-    pub val_regs: Vec<u32>,
-    /// Flat per-block SSA `ValIdx -> defining inst + 1` (`0` for block params and captures,
-    /// `ii + 1` for results of instruction `ii`) so debugger reads return `None` before the
-    /// defining instruction has executed.
+    /// Flat per-function SSA `ValIdx -> defining block` map retained for `debug.var` (`Ssa`,
+    /// `SsaList`, `WindowVia`). Under flat SSA (`#3496`), `ValIdx == reg` directly (`0..num_regs`).
+    pub val_def_blk: Vec<u32>,
+    /// Flat per-function SSA `ValIdx -> defining inst + 1` (`0` for block params, `ii + 1` for
+    /// results of instruction `ii`) so debugger reads return `None` before the defining
+    /// instruction has executed.
     pub val_def_inst: Vec<u32>,
 }
 
@@ -790,39 +790,31 @@ pub struct Code {
     /// Cold per-function block span `(start, end)` into [`Self::block_val_spans`], stored
     /// out-of-line from [`CompiledFunc`] so hot dispatch stride stays 256 bytes (`#3473`).
     pub func_block_spans: Vec<(u32, u32)>,
-    /// Flat per-block `(start, end)` spans into each function's `val_regs` / `val_def_inst`.
+    /// Flat per-block `(start, end)` spans into each function's flat value space.
     pub block_val_spans: Vec<(u32, u32)>,
 }
 
 impl Code {
-    /// Register assigned to SSA `(block, val_idx)` in `func`.
+    /// Register assigned to flat SSA `val_idx` in `func` (`ValIdx == reg` directly under `#3496`).
     #[inline]
-    pub fn val_reg(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
+    pub fn val_reg(&self, func: u32, _block: u32, val_idx: u32) -> Option<u32> {
         let cf = self.funcs.get(func as usize)?;
-        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
-        let &(lo, hi) = self
-            .block_val_spans
-            .get(flo as usize..fhi as usize)?
-            .get(block as usize)?;
-        cf.val_regs
-            .get(lo as usize..hi as usize)?
-            .get(val_idx as usize)
-            .copied()
+        (val_idx < cf.num_regs).then_some(val_idx)
     }
 
-    /// Defining `inst + 1` (`0` for block params/captures) for SSA `(block, val_idx)` in `func`.
+    /// Defining `inst + 1` (`0` for block params or values defined in an earlier dominating block)
+    /// for flat SSA `val_idx` when stopped inside `block` of `func`.
     #[inline]
     pub fn val_def(&self, func: u32, block: u32, val_idx: u32) -> Option<u32> {
         let cf = self.funcs.get(func as usize)?;
-        let &(flo, fhi) = self.func_block_spans.get(func as usize)?;
-        let &(lo, hi) = self
-            .block_val_spans
-            .get(flo as usize..fhi as usize)?
-            .get(block as usize)?;
-        cf.val_def_inst
-            .get(lo as usize..hi as usize)?
-            .get(val_idx as usize)
-            .copied()
+        let &def_blk = cf.val_def_blk.get(val_idx as usize)?;
+        if def_blk == block {
+            cf.val_def_inst.get(val_idx as usize).copied()
+        } else if def_blk < block {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     /// Look up an exported function index by name.
@@ -1050,10 +1042,9 @@ fn compile_func(
     // register index and verified `ValType`.
     let layout = temen_ir::frame_layout::compute_func_regs(m, f)
         .ok_or(CompileError::TooManyRegs(func_idx))?;
-    let val_regs = layout.val_regs;
+    let val_def_blk = layout.val_def_blk;
     let val_def_inst = layout.val_def_inst;
     let block_val_spans = layout.block_val_spans;
-    let param_bases = layout.param_bases;
     let reg_types = layout.reg_types;
     let next_reg = layout.num_regs;
 
@@ -1074,11 +1065,9 @@ fn compile_func(
     let block_pcs = &mut scratch.block_pcs;
     let edge_targets = &mut scratch.edge_targets;
 
-    let push_args = |arg_regs: &mut Vec<u32>, map: &[u32], args: &[ValIdx]| -> (u32, u16) {
+    let push_args = |arg_regs: &mut Vec<u32>, args: &[ValIdx]| -> (u32, u16) {
         let start = arg_regs.len() as u32;
-        for &v in args {
-            arg_regs.push(map[v as usize]);
-        }
+        arg_regs.extend_from_slice(args);
         (start, args.len() as u16)
     };
 
@@ -1086,15 +1075,13 @@ fn compile_func(
                      edge_targets: &mut Vec<u32>,
                      moves: &mut Vec<RegMove>,
                      cur_blk: u32,
-                     cur_map: &[u32],
                      target_blk: u32,
                      args: &[ValIdx]|
      -> u32 {
         let moves_start = moves.len() as u32;
-        let dst_base = param_bases[target_blk as usize];
-        for (i, &v) in args.iter().enumerate() {
+        let dst_base = block_val_spans[target_blk as usize].0;
+        for (i, &src) in args.iter().enumerate() {
             let dst = dst_base + i as u32;
-            let src = cur_map[v as usize];
             if dst != src {
                 moves.push(RegMove { dst, src });
             }
@@ -1131,9 +1118,8 @@ fn compile_func(
     for (bi, b) in f.blocks.iter().enumerate() {
         block_pcs.push(ops.len() as u32);
         let (vlo, vhi) = block_val_spans[bi];
-        let map = &val_regs[vlo as usize..vhi as usize];
-        let mut cursor = b.params.len() + b.captures.len();
-        let r = |v: ValIdx| map[v as usize];
+        let mut cursor = b.params.len();
+        let r = |v: ValIdx| v;
 
         let defs = &val_def_inst[vlo as usize..vhi as usize];
         for (ii, inst) in b.insts.iter().enumerate() {
@@ -1142,7 +1128,7 @@ fn compile_func(
             while defs.get(cursor + nres as usize) == Some(&target_def) {
                 nres += 1;
             }
-            let dst = if nres > 0 { map[cursor] } else { 0 };
+            let dst = if nres > 0 { vlo + cursor as u32 } else { 0 };
             cursor += nres as usize;
 
             let bc = match inst {
@@ -1631,7 +1617,7 @@ fn compile_func(
                 Inst::SetJmp { buf } => BcOp::SetJmp { dst, buf: r(*buf) },
 
                 Inst::Call { func, args } => {
-                    let (args_start, args_len) = push_args(&mut arg_regs, map, args);
+                    let (args_start, args_len) = push_args(&mut arg_regs, args);
                     BcOp::Call {
                         dst,
                         nresults: nres as u8,
@@ -1642,7 +1628,7 @@ fn compile_func(
                 }
                 Inst::CallIndirect(c) => {
                     let ft = func_sig(m, c.ty)?;
-                    let (args_start, args_len) = push_args(&mut arg_regs, map, &c.args);
+                    let (args_start, args_len) = push_args(&mut arg_regs, &c.args);
                     BcOp::CallIndirect {
                         dst,
                         nresults: ft.results.len() as u8,
@@ -1654,7 +1640,7 @@ fn compile_func(
                 }
                 Inst::CapCall(c) => {
                     let ft = func_sig(m, c.sig)?;
-                    let (args_start, args_len) = push_args(&mut arg_regs, map, &c.args);
+                    let (args_start, args_len) = push_args(&mut arg_regs, &c.args);
                     BcOp::CapCall {
                         dst,
                         nresults: ft.results.len() as u8,
@@ -2036,7 +2022,6 @@ fn compile_func(
                     edge_targets,
                     &mut moves,
                     bi as u32,
-                    map,
                     *target,
                     args,
                 );
@@ -2054,7 +2039,6 @@ fn compile_func(
                     edge_targets,
                     &mut moves,
                     bi as u32,
-                    map,
                     *then_blk,
                     then_args,
                 );
@@ -2063,7 +2047,6 @@ fn compile_func(
                     edge_targets,
                     &mut moves,
                     bi as u32,
-                    map,
                     *else_blk,
                     else_args,
                 );
@@ -2085,7 +2068,6 @@ fn compile_func(
                         edge_targets,
                         &mut moves,
                         bi as u32,
-                        map,
                         *t_blk,
                         t_args,
                     );
@@ -2095,7 +2077,6 @@ fn compile_func(
                     edge_targets,
                     &mut moves,
                     bi as u32,
-                    map,
                     default.0,
                     &default.1,
                 );
@@ -2107,14 +2088,14 @@ fn compile_func(
                 }
             }
             Terminator::Return(vals) => {
-                let (vals_start, vals_len) = push_args(&mut arg_regs, map, vals);
+                let (vals_start, vals_len) = push_args(&mut arg_regs, vals);
                 BcOp::Return {
                     vals_start,
                     vals_len,
                 }
             }
             Terminator::ReturnCall { func, args } => {
-                let (args_start, args_len) = push_args(&mut arg_regs, map, args);
+                let (args_start, args_len) = push_args(&mut arg_regs, args);
                 BcOp::ReturnCall {
                     func: *func,
                     args_start,
@@ -2123,7 +2104,7 @@ fn compile_func(
             }
             Terminator::ReturnCallIndirect { ty, idx, args } => {
                 let ft = func_sig(m, *ty)?;
-                let (args_start, args_len) = push_args(&mut arg_regs, map, args);
+                let (args_start, args_len) = push_args(&mut arg_regs, args);
                 BcOp::ReturnCallIndirect {
                     expected_type: TypeId::of_func_type(ft),
                     idx: r(*idx),
@@ -2161,7 +2142,7 @@ fn compile_func(
             v128_pool,
             cmpxchg_ops,
             pc_to_ir,
-            val_regs,
+            val_def_blk,
             val_def_inst,
         },
         reg_types,

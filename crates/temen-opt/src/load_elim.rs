@@ -27,7 +27,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
-use temen_ir::{Block, Func, Inst, LoadOp, ValType};
+use temen_ir::{Func, Inst, LoadOp};
 use temen_verify::func_value_types;
 
 use crate::cfg::Cfg;
@@ -167,58 +167,6 @@ fn clobber_free(
     true
 }
 
-/// Remove the instructions at `rem` (all single-result loads whose results are already unused — their
-/// uses were forwarded) from a block, renumbering its block-local values, exactly as `dce_block` packs
-/// down survivors. No surviving operand references a removed load's result, so its dropped local index
-/// is never looked up.
-fn remove_insts(
-    b: &Block,
-    rem: &BTreeSet<u32>,
-    fn_results: &[usize],
-    imports: &[temen_ir::Import],
-    types: &[temen_ir::TypeEntry],
-) -> Block {
-    let nparams = b.params.len() as u32;
-    let mut result_start = Vec::with_capacity(b.insts.len());
-    let mut total = nparams;
-    for inst in &b.insts {
-        result_start.push(total);
-        total += inst.result_count(fn_results, imports, types) as u32;
-    }
-    let mut map: Vec<Option<u32>> = vec![None; total as usize];
-    for p in 0..nparams {
-        map[p as usize] = Some(p);
-    }
-    let mut insts = Vec::with_capacity(b.insts.len());
-    let mut next = nparams;
-    for (i, inst) in b.insts.iter().enumerate() {
-        if rem.contains(&(i as u32)) {
-            continue; // dropped load: results left unmapped (provably unused)
-        }
-        let mut ni = inst.clone();
-        map_operands(&mut ni, &mut |o| {
-            map[o as usize].expect("operand defined before use")
-        });
-        let rc = inst.result_count(fn_results, imports, types) as u32;
-        for r in 0..rc {
-            map[(result_start[i] + r) as usize] = Some(next);
-            next += 1;
-        }
-        insts.push(ni);
-    }
-    let mut term = b.term.clone();
-    map_term_operands(&mut term, &mut |o| {
-        map[o as usize].expect("terminator operand defined")
-    });
-    Block {
-        parent: 0,
-        captures: vec![],
-        params: b.params.clone(),
-        insts,
-        term,
-    }
-}
-
 /// Run cross-block redundant-load elimination. `funcs` / `imports` are only for `func_value_types`
 /// (typing the threaded parameters). Semantics-preserving; the surrounding cleanup drops any parameter
 /// this pass threads through but leaves unused.
@@ -351,13 +299,7 @@ pub fn load_elim(
     }
 
     // Thread each source value into the load's block and forward the load's uses to it.
-    let types_local = func_value_types(f, funcs, imports, types);
-    let mut gtype = vec![ValType::I32; nvals];
-    for (vals, tys) in s.values.iter().zip(types_local.iter()) {
-        for (&g, &ty) in vals.iter().zip(tys.iter()) {
-            gtype[g as usize] = ty;
-        }
-    }
+    let gtype = func_value_types(f, funcs, imports, types);
     let mut s = s;
     let mut replaced: BTreeMap<Value, Value> = BTreeMap::new();
     {
@@ -380,20 +322,30 @@ pub fn load_elim(
         map_term_operands(&mut blk.term, &mut |o| find(o));
     }
 
-    // Lower back, then remove the now-unused redundant loads (block+inst indices are stable across the
-    // SSA round-trip and threading, which only add parameters).
-    let f2 = from_ssa(&s);
+    // Remove the now-unused redundant loads directly in SsaFunc (dropping their insts and
+    // corresponding `s.values[b]` slots), then compact to flat SSA in one `from_ssa` pass.
     let mut by_block: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for &(_tv, tb, ti, _sv) in &redundant {
         by_block.entry(tb).or_default().insert(ti);
     }
-    let mut blocks = f2.blocks;
     for (b, rem) in by_block {
-        blocks[b as usize] = remove_insts(&blocks[b as usize], &rem, &fn_results, imports, types);
+        let blk = &mut s.blocks[b as usize];
+        let old_vals = core::mem::take(&mut s.values[b as usize]);
+        let nparams = blk.params.len();
+        let mut new_vals = Vec::with_capacity(old_vals.len());
+        new_vals.extend_from_slice(&old_vals[..nparams]);
+        let mut new_insts = Vec::with_capacity(blk.insts.len());
+        let mut slot = nparams;
+        for (ii, inst) in blk.insts.drain(..).enumerate() {
+            let rc = inst.result_count(&fn_results, imports, types);
+            if !rem.contains(&(ii as u32)) {
+                new_vals.extend_from_slice(&old_vals[slot..slot + rc]);
+                new_insts.push(inst);
+            }
+            slot += rc;
+        }
+        blk.insts = new_insts;
+        s.values[b as usize] = new_vals;
     }
-    Func {
-        params: f2.params,
-        results: f2.results,
-        blocks,
-    }
+    from_ssa(&s)
 }

@@ -1317,7 +1317,6 @@ pub fn module_for(row: &OpRow, vector: &[SpecVal]) -> Module {
             results: vec![row.result],
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params,
                 insts: vec![inst],
                 term: Terminator::Return(vec![ridx]),
@@ -1685,7 +1684,6 @@ pub fn module_for_mem(row: &MemRow, offset: u64) -> Module {
             results: row.result.into_iter().collect(),
             blocks: vec![Block {
                 parent: 0,
-                captures: vec![],
                 params,
                 insts: vec![inst],
                 term,

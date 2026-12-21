@@ -78,14 +78,12 @@ fn raised_modules_reach_the_wasm_tier_with_captures() {
     let mut emitted = 0u64;
     for seed in 0..iters {
         let mut m = wasmdiff::gen_module(&mut seed_gen(seed));
-        for f in &mut m.funcs {
-            f.raise();
-        }
+        m.raise();
+        let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
         let captures = m
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .any(|b| !b.captures.is_empty());
+            .any(|f| !f.captured(&fn_results, &m.imports, &m.types).def.is_empty());
         if captures && temen_wasm_jit::compile_module(&m).is_ok() {
             emitted += 1;
         }

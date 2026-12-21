@@ -21,9 +21,9 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 
 use temen_ir::{
-    default_reserved_log2, AtomicRmwOp, BlockIdx, ConvOp, Data, FloatTy, Func, FuncIdx, FuncType,
-    Inst, IntTy, LoadOp, Module, StoreOp, Terminator, TypeEntry, TypeId, VBinOp, VReduceOp,
-    VTernaryOp, VUnOp, ValIdx, ValType,
+    default_reserved_log2, AtomicRmwOp, ConvOp, Data, FloatTy, Func, FuncIdx, FuncType, Inst,
+    IntTy, LoadOp, Module, StoreOp, Terminator, TypeEntry, TypeId, VBinOp, VReduceOp, VTernaryOp,
+    VUnOp, ValIdx, ValType,
 };
 use temen_mask::Window;
 
@@ -608,93 +608,50 @@ impl OracleMem {
     }
 }
 
-/// SSA value storage for one active frame, preserving dominator ancestor values for block captures.
+/// Function-flat SSA value storage for one active frame (#3496).
+/// Every block's params and instruction results occupy a fixed disjoint slice of `slots` starting at
+/// `block_val_starts[bi]`, so dominating ancestor values stay directly readable across branches
+/// with zero capture copying.
 #[derive(Clone, Default)]
 struct Vals {
-    cur: Vec<Reg>,
-    above: Vec<Reg>,
-    chain: Vec<(usize, usize)>,
+    slots: Vec<Reg>,
 }
 
 impl Vals {
     #[inline]
     fn push(&mut self, r: Reg) {
-        self.cur.push(r);
+        self.slots.push(r);
     }
 
     #[inline]
     fn extend_from_slice(&mut self, rs: &[Reg]) {
-        self.cur.extend_from_slice(rs);
+        self.slots.extend_from_slice(rs);
     }
 
     fn clear_for_reuse(&mut self) {
-        self.cur.clear();
-        self.above.clear();
-        self.chain.clear();
+        self.slots.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_cold(&mut self, start: usize, args: &[Reg]) {
+        if start > self.slots.len() {
+            self.slots.resize(start, Reg::default());
+        } else {
+            self.slots.truncate(start);
+        }
+        self.slots.extend_from_slice(args);
     }
 
     #[inline]
-    fn enter(
-        &mut self,
-        from: usize,
-        target: usize,
-        to: &temen_ir::Block,
-        args: &mut Vec<Reg>,
-    ) -> Result<(), Trap> {
-        let parent = to.parent as usize;
-        if target == 0 || parent == from || !self.chain.is_empty() {
-            self.climb(from, target, parent);
-        }
-        std::mem::swap(&mut self.cur, args);
-        if to.captures.is_empty() {
-            Ok(())
+    fn enter(&mut self, start: usize, args: &[Reg]) {
+        let end = start + args.len();
+        if let Some(dst) = self.slots.get_mut(start..end) {
+            dst.copy_from_slice(args);
+            self.slots.truncate(end);
         } else {
-            self.capture(&to.captures)
+            self.enter_cold(start, args);
         }
-    }
-
-    #[inline(never)]
-    fn climb(&mut self, from: usize, target: usize, parent: usize) {
-        if target == 0 {
-            self.above.clear();
-            self.chain.clear();
-        } else if parent == from {
-            if from != 0 {
-                self.chain.push((from, self.above.len()));
-            }
-            self.above.extend_from_slice(&self.cur);
-        } else {
-            while let Some(&(_, start)) = self.chain.last().filter(|&&(b, _)| b > parent) {
-                self.above.truncate(start);
-                self.chain.pop();
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn capture(&mut self, captures: &[(BlockIdx, ValIdx)]) -> Result<(), Trap> {
-        for &(a, v) in captures {
-            let x = self.ancestor(a as usize, v)?;
-            self.cur.push(x);
-        }
-        Ok(())
-    }
-
-    fn ancestor(&self, a: usize, v: ValIdx) -> Result<Reg, Trap> {
-        let at = match a {
-            0 => None,
-            _ => Some(
-                self.chain
-                    .binary_search_by_key(&a, |&(b, _)| b)
-                    .map_err(|_| Trap::Malformed)?,
-            ),
-        };
-        let start = at.map_or(0, |i| self.chain[i].1);
-        let end = self
-            .chain
-            .get(at.map_or(0, |i| i + 1))
-            .map_or(self.above.len(), |&(_, s)| s);
-        get(self.above.get(start..end).ok_or(Trap::Malformed)?, v)
     }
 }
 
@@ -702,24 +659,20 @@ impl std::ops::Deref for Vals {
     type Target = [Reg];
     #[inline]
     fn deref(&self) -> &[Reg] {
-        &self.cur
+        &self.slots
     }
 }
 
 impl std::ops::DerefMut for Vals {
     #[inline]
     fn deref_mut(&mut self) -> &mut [Reg] {
-        &mut self.cur
+        &mut self.slots
     }
 }
 
 impl From<Vec<Reg>> for Vals {
-    fn from(cur: Vec<Reg>) -> Vals {
-        Vals {
-            cur,
-            above: Vec::new(),
-            chain: Vec::new(),
-        }
+    fn from(slots: Vec<Reg>) -> Vals {
+        Vals { slots }
     }
 }
 
@@ -795,16 +748,62 @@ fn collect_into(out: &mut Vec<Reg>, vals: &[Reg], idxs: &[ValIdx]) -> Result<(),
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn compute_block_starts(func: &Func, fn_results: &[usize], m: &Module) -> Vec<ValIdx> {
+    func.block_val_starts(fn_results, &m.imports, &m.types)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 fn branch(
     f: &mut Frame,
-    blocks: &[temen_ir::Block],
+    func: &Func,
+    starts_cache: &mut [Vec<ValIdx>],
+    fn_results: &[usize],
+    m: &Module,
     target: usize,
     args: &[ValIdx],
     buf: &mut Vec<Reg>,
 ) -> Result<(), Trap> {
-    collect_into(buf, &f.vals, args)?;
-    let to = blocks.get(target).ok_or(Trap::Malformed)?;
-    f.vals.enter(f.block, target, to, buf)?;
+    let starts = &mut starts_cache[f.func as usize];
+    if starts.is_empty() {
+        *starts = compute_block_starts(func, fn_results, m);
+    }
+    let start = *starts.get(target).ok_or(Trap::Malformed)? as usize;
+    match args {
+        [] => {
+            if start <= f.vals.slots.len() {
+                f.vals.slots.truncate(start);
+            } else {
+                f.vals.enter_cold(start, &[]);
+            }
+        }
+        &[a] => {
+            let v0 = get(&f.vals, a)?;
+            if let Some(dst) = f.vals.slots.get_mut(start) {
+                *dst = v0;
+                f.vals.slots.truncate(start + 1);
+            } else {
+                f.vals.enter_cold(start, &[v0]);
+            }
+        }
+        &[a, b] => {
+            let v0 = get(&f.vals, a)?;
+            let v1 = get(&f.vals, b)?;
+            if let Some(dst) = f.vals.slots.get_mut(start..start + 2) {
+                dst[0] = v0;
+                dst[1] = v1;
+                f.vals.slots.truncate(start + 2);
+            } else {
+                f.vals.enter_cold(start, &[v0, v1]);
+            }
+        }
+        _ => {
+            collect_into(buf, &f.vals, args)?;
+            f.vals.enter(start, buf);
+        }
+    }
     f.block = target;
     f.inst = 0;
     Ok(())
@@ -813,7 +812,7 @@ fn branch(
 fn callee_vals(spare: &mut Vec<Vals>, vals: &[Reg], args: &[ValIdx]) -> Result<Vals, Trap> {
     let mut callee = spare.pop().unwrap_or_default();
     callee.clear_for_reuse();
-    collect_into(&mut callee.cur, vals, args)?;
+    collect_into(&mut callee.slots, vals, args)?;
     Ok(callee)
 }
 
@@ -857,6 +856,8 @@ fn eval_module(
     let funcs = &m.funcs;
     let types = &m.types;
     let table_mask = funcs.len().max(1).next_power_of_two() - 1;
+    let fn_results: Vec<usize> = funcs.iter().map(|f| f.results.len()).collect();
+    let mut starts_cache: Vec<Vec<ValIdx>> = vec![Vec::new(); funcs.len()];
 
     let entry_vals: Vec<Reg> = args.iter().copied().map(Reg::from_value).collect();
     let mut frames: Vec<Frame> = vec![Frame::new(entry, entry_vals.into())];
@@ -969,7 +970,10 @@ fn eval_module(
                 }
                 branch(
                     &mut frames[top],
-                    &func.blocks,
+                    func,
+                    &mut starts_cache,
+                    &fn_results,
+                    m,
                     *target as usize,
                     args,
                     &mut edge_buf,
@@ -992,7 +996,10 @@ fn eval_module(
                 }
                 branch(
                     &mut frames[top],
-                    &func.blocks,
+                    func,
+                    &mut starts_cache,
+                    &fn_results,
+                    m,
                     target as usize,
                     edge_args,
                     &mut edge_buf,
@@ -1010,7 +1017,10 @@ fn eval_module(
                 }
                 branch(
                     &mut frames[top],
-                    &func.blocks,
+                    func,
+                    &mut starts_cache,
+                    &fn_results,
+                    m,
                     *target as usize,
                     edge_args,
                     &mut edge_buf,
@@ -1095,7 +1105,7 @@ fn eval_longjmp(
     f.block = point.block;
     f.inst = point.inst;
     f.vals = point.vals;
-    f.vals[point.result_idx] = Reg::from_i32(resume);
+    f.vals.slots[point.result_idx] = Reg::from_i32(resume);
     Ok(())
 }
 
@@ -1113,17 +1123,15 @@ fn eval_setjmp(
     mem.ok_or(Trap::Malformed)?
         .store(buf_addr, 0, StoreOp::I64, Value::I64(token as i64))?;
     let result_idx = frame.vals.len();
-    let mut snap = frame.vals.clone();
-    snap.push(Reg::from_i32(0));
+    frame.vals.push(Reg::from_i32(0));
     let point = SetJmpPoint {
         token,
         block: frame.block,
         inst: frame.inst,
-        vals: snap,
+        vals: frame.vals.clone(),
         result_idx,
     };
     frame.setjmps.push(point);
-    frame.vals.push(Reg::from_i32(0));
     Ok(())
 }
 
