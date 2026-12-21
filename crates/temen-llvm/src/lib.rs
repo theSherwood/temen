@@ -183,6 +183,9 @@ use temen_ir::{
     Ordering, SsaLoc, StoreOp, Terminator, TypeDef, ValIdx, ValType, VarInfo, VarLoc,
 };
 
+type BlockCaptures = Vec<(BlockIdx, ValIdx)>;
+type FuncCaptures = Vec<BlockCaptures>;
+
 /// The §6 debug-info + computed-`goto` data models (built by the [`ll`] reader, consumed by the
 /// translator). The `llvm-sys` readers they once held are gone — [`ll`] recovers the structure from
 /// textual `.ll`, so no libLLVM is linked.
@@ -1047,7 +1050,7 @@ fn translate_impl(
     if let Some(di) = di {
         dbg.types = di.types.clone();
     }
-    let mut func_captures: HashMap<usize, Vec<Vec<(BlockIdx, ValIdx)>>> = HashMap::new();
+    let mut func_captures: HashMap<usize, FuncCaptures> = HashMap::new();
     for (i, f) in defined.iter().enumerate() {
         let (func, frame_size, fc) = translate_func(
             f,
@@ -3270,7 +3273,7 @@ fn translate_func(
     taken: &RefCell<HashSet<u32>>,
     sig_types: &RefCell<Vec<temen_ir::TypeEntry>>,
     link: Option<&LinkCtx>,
-) -> Result<(Func, u64, Vec<Vec<(BlockIdx, ValIdx)>>), Error> {
+) -> Result<(Func, u64, FuncCaptures), Error> {
     // A `(...)`-defined function (`f.is_var_arg`) lowers like any other: its IR signature is
     // `(sp, fixed-params…)` — the variadic arguments are not IR parameters but are read by `va_start`
     // from the caller-deposited overflow area (§varargs). `frame_layout` reserves the incoming-pointer
@@ -19336,7 +19339,7 @@ fn translate_block(
     taken: &RefCell<HashSet<u32>>,
     sig_types: &RefCell<Vec<temen_ir::TypeEntry>>,
     link: Option<&LinkCtx>,
-) -> Result<(Block, Vec<(BlockIdx, ValIdx)>, Vec<ValueId>), Error> {
+) -> Result<(Block, BlockCaptures, Vec<ValueId>), Error> {
     let param_ids = &block_params[bi];
     // Materialize the block parameters. A scalar value (incl. the data-SP, which types as `i64`) is
     // one slot; a **wide-vector** value fans out into `K = full_chunks + tail_lanes` consecutive
