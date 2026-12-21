@@ -41,8 +41,19 @@ fn structural_rows_verify_roundtrip_and_pin_encoding() {
             }
         };
         // (1) Typing witness: accepted by both verifiers (skip the un-verifiable
-        // pre-resolution import form).
-        if row.verifies {
+        // pre-resolution import form). Object-dialect link forms (`data.self`/`data.sym`/
+        // `data.top`/`ref.sym`) must be rejected by runnable-module verifiers (`#3488`) and
+        // accepted by the link-unit verifier.
+        if object {
+            assert!(
+                verify_module(&row.module).is_err()
+                    && temen_spec::verify::verify(&row.module).is_err(),
+                "[{}] expected runnable verifiers to reject object-only link form",
+                row.id
+            );
+            temen::verify::verify_link_unit_module(&row.module)
+                .unwrap_or_else(|e| panic!("[{}] link-unit verifier rejected: {e:?}", row.id));
+        } else if row.verifies {
             verify_module(&row.module)
                 .unwrap_or_else(|e| panic!("[{}] production verifier rejected: {e:?}", row.id));
             temen_spec::verify::verify(&row.module)
