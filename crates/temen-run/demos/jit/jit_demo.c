@@ -146,7 +146,7 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
+  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   // Memory descriptor: present, size_log2 17. The validator's memory-match precondition
   // requires the blob to declare the SAME window as this module — chibicc keeps a small
@@ -161,20 +161,19 @@ static long emit_unit(Ins *prog, char *buf, int abi_sp) {
   eb(buf, 0); // no exports — invoked by handle, not by name (v3 export section)
   eb(buf, 0); // no interfaces (v6 interface section)
   eb(buf, 0); // no impl exports (v5 impl-export section)
-  eb(buf, 1); // one function
-  long body = body_begin(buf);
-  // params (nparams × i64), results (i64) — type tag 1 = i64.
+  // v21 (#3493): module-level function signature pool (1 entry) + per-function sig indices.
+  eb(buf, 1); // 1 pooled signature: params (nparams × i64), results (i64) — type tag 1 = i64.
   eb(buf, nparams);
   for (int k = 0; k < nparams; k++)
     eb(buf, 1);
   eb(buf, 1);
   eb(buf, 1);
-  // One block whose params mirror the function's.
+  eb(buf, 1); // one function
+  eb(buf, 0); // func 0 -> sig 0
+  long body = body_begin(buf);
+  // One block (v21: entry block 0 omits its params; decoder seeds them from func sig).
   eb(buf, 1);
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, nparams);
-  for (int k = 0; k < nparams; k++)
-    eb(buf, 1);
   eb(buf, 0); // no captures (v14)
   // Instruction count: one per op (ADDK/MULK carry their constant as an immediate).
   long ni = 0;

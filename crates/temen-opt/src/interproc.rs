@@ -271,6 +271,7 @@ fn inline_single_block_call(
     call_idx: usize,
     callee: &Block,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Block {
     let p = caller.params.len() as u32;
@@ -280,10 +281,10 @@ fn inline_single_block_call(
     let mut n = p;
     for inst in &caller.insts {
         result_start.push(n);
-        n += inst.result_count(fn_results, types) as u32;
+        n += inst.result_count(fn_results, imports, types) as u32;
     }
     let base_c = result_start[call_idx];
-    let rc = caller.insts[call_idx].result_count(fn_results, types) as u32;
+    let rc = caller.insts[call_idx].result_count(fn_results, imports, types) as u32;
     let args: Vec<u32> = match &caller.insts[call_idx] {
         Inst::Call { args, .. } => args.to_vec(),
         _ => unreachable!("call site must be a direct call"),
@@ -304,7 +305,7 @@ fn inline_single_block_call(
         map_operands(&mut inst, &mut |o| {
             map[o as usize].expect("operand defined before use")
         });
-        let rcount = caller.insts[i].result_count(fn_results, types) as u32;
+        let rcount = caller.insts[i].result_count(fn_results, imports, types) as u32;
         for r in 0..rcount {
             map[(result_start[i] + r) as usize] = Some(*next);
             *next += 1;
@@ -321,7 +322,7 @@ fn inline_single_block_call(
     let mut cn = cp as u32;
     for inst in &callee.insts {
         c_result_start.push(cn);
-        cn += inst.result_count(fn_results, types) as u32;
+        cn += inst.result_count(fn_results, imports, types) as u32;
     }
     let mut cmap: Vec<u32> = vec![0; cn as usize];
     for (j, cslot) in cmap.iter_mut().enumerate().take(cp) {
@@ -330,7 +331,7 @@ fn inline_single_block_call(
     for (ci, inst) in callee.insts.iter().enumerate() {
         let mut inst = inst.clone();
         map_operands(&mut inst, &mut |o| cmap[o as usize]);
-        let rcount = callee.insts[ci].result_count(fn_results, types) as u32;
+        let rcount = callee.insts[ci].result_count(fn_results, imports, types) as u32;
         for r in 0..rcount {
             cmap[(c_result_start[ci] + r) as usize] = next;
             next += 1;
@@ -375,7 +376,7 @@ fn callee_total_insts(callee: &Func) -> usize {
 
 /// Whether `callee` is an inlining candidate for a direct call: no larger than `max_callee`
 /// instructions total, every block exits only by an internal branch (`br`/`br_if`/`br_table` — targets
-/// stay inside the callee), a value `return`, or `unreachable`, and at least one block actually
+/// stay inside the callee), a value `return`, `longjmp`, or `unreachable`, and at least one block actually
 /// `return`s (so the spliced-in continuation has a predecessor). Tail-call exits
 /// (`return_call`/`return_call.dyn`) are excluded — turning a callee tail call into a caller
 /// non-tail call is a separate transform. A callee that takes `setjmp` checkpoints is never inlined
@@ -399,6 +400,7 @@ fn is_inlinable(callee: &Func, max_callee: usize) -> bool {
                 | Terminator::BrIf { .. }
                 | Terminator::BrTable { .. }
                 | Terminator::Return(_)
+                | Terminator::LongJmp { .. }
                 | Terminator::Unreachable
         )
     });
@@ -469,6 +471,10 @@ fn transform_callee_term(
             target: cont,
             args: ext(rvals),
         },
+        Terminator::LongJmp { buf, val } => Terminator::LongJmp {
+            buf: shift(*buf),
+            val: shift(*val),
+        },
         Terminator::Unreachable => Terminator::Unreachable,
         Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. } => {
             unreachable!("tail-call callee exits are excluded by is_inlinable")
@@ -494,12 +500,14 @@ fn transform_callee_term(
 /// return values flow to where the call's results were used, and each captured value reaches the
 /// continuation unchanged (one definition, threaded verbatim along every path). Edits the caller's
 /// `blocks` in place: block `bi` is split, and the callee's blocks and the continuation are appended.
+#[allow(clippy::too_many_arguments)]
 fn inline_multi_block_call(
     blocks: &mut Vec<Block>,
     bi: usize,
     call_idx: usize,
     callee: &Func,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
     caller_block_types: &[ValType],
 ) {
@@ -518,10 +526,10 @@ fn inline_multi_block_call(
     let mut n = p;
     for inst in &b.insts {
         result_start.push(n);
-        n += inst.result_count(fn_results, types) as u32;
+        n += inst.result_count(fn_results, imports, types) as u32;
     }
     let base_c = result_start[call_idx];
-    let rc = b.insts[call_idx].result_count(fn_results, types) as u32;
+    let rc = b.insts[call_idx].result_count(fn_results, imports, types) as u32;
     let call_args: Vec<u32> = match &b.insts[call_idx] {
         Inst::Call { args, .. } => args.to_vec(),
         _ => unreachable!("call site must be a direct call"),
@@ -607,7 +615,7 @@ fn inline_multi_block_call(
     let mut next_cont = rc + capc;
     let mut cont_insts: Vec<Inst> = Vec::with_capacity(post_insts.len());
     for (j, mut inst) in post_insts.into_iter().enumerate() {
-        let rcount = inst.result_count(fn_results, types) as u32;
+        let rcount = inst.result_count(fn_results, imports, types) as u32;
         map_operands(&mut inst, &mut |o| map[o as usize]);
         for r in 0..rcount {
             map[(result_start[call_idx + 1 + j] + r) as usize] = next_cont;
@@ -654,8 +662,8 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
     let local = crate::block_local(m);
     let m: &Module = &local;
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+    let imports = &m.imports;
     let types = &m.types;
-    let has_memory = m.memory.is_some();
     let mut funcs = m.funcs.clone();
     let mut budget = limits.budget;
     let mut touched = vec![false; funcs.len()];
@@ -704,13 +712,14 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
                         ii,
                         &callee_block,
                         &fn_results,
+                        imports,
                         types,
                     );
                 } else {
                     // Callee has internal control flow: splice its CFG in, threading captured values
                     // through. The block now ends at the call; the rest of it moved to the appended
                     // continuation.
-                    let block_types = block_value_types(&funcs[ci], bi, &funcs, types, has_memory);
+                    let block_types = block_value_types(&funcs[ci], bi, &funcs, imports, types);
                     let callee_fn = funcs[callee].clone();
                     inline_multi_block_call(
                         &mut funcs[ci].blocks,
@@ -718,6 +727,7 @@ pub fn inline_calls_with(m: &Module, limits: InlineLimits) -> Module {
                         ii,
                         &callee_fn,
                         &fn_results,
+                        imports,
                         types,
                         &block_types,
                     );
@@ -825,11 +835,12 @@ impl Cp {
 fn block_knowns(
     b: &Block,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<Option<Known>> {
     let mut k = vec![None; b.params.len()];
     for inst in &b.insts {
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             k.push(match inst {
                 Inst::RefFunc { func } => Some(Known::I32(*func as i32)),
@@ -878,6 +889,7 @@ pub fn const_prop(m: &Module) -> Module {
         return m.clone();
     }
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+    let imports = &m.imports;
     let types = &m.types;
 
     // Parameters we cannot fully see are seeded `Top`.
@@ -952,7 +964,7 @@ pub fn const_prop(m: &Module) -> Module {
             let np = caller.params.len();
             for (bi, b) in caller.blocks.iter().enumerate() {
                 let fp = if bi == 0 { np } else { 0 };
-                let knowns = block_knowns(b, &fn_results, types);
+                let knowns = block_knowns(b, &fn_results, imports, types);
                 // Collect (callee, arg-lattice-values) for every call this block makes, reading `val`.
                 let mut feeds: Vec<(usize, Vec<Cp>)> = Vec::new();
                 let mut push = |callee: usize, args: &[u32], val: &[Vec<Cp>]| {
@@ -1013,7 +1025,7 @@ pub fn const_prop(m: &Module) -> Module {
         let np = caller.params.len();
         for (bi, b) in caller.blocks.iter().enumerate() {
             let fp = if bi == 0 { np } else { 0 };
-            let knowns = block_knowns(b, &fn_results, types);
+            let knowns = block_knowns(b, &fn_results, imports, types);
             let idx_top = |idx: u32| eval(&val, ci, fp, &knowns, idx) == Cp::Top;
             for inst in &b.insts {
                 if let Inst::CallIndirect(c) = inst {
@@ -1082,12 +1094,13 @@ pub fn const_prop(m: &Module) -> Module {
 fn block_funcrefs(
     b: &Block,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
     num_funcs: usize,
 ) -> Vec<Option<u32>> {
     let mut known: Vec<Option<u32>> = vec![None; b.params.len()];
     for inst in &b.insts {
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             known.push(match *inst {
                 Inst::RefFunc { func } => Some(func),
@@ -1140,6 +1153,7 @@ pub fn devirtualize(m: &Module) -> Module {
     let local = crate::block_local(m);
     let m: &Module = &local;
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+    let imports = &m.imports;
     let types = &m.types;
     let num_funcs = m.funcs.len();
     let mut funcs = m.funcs.clone();
@@ -1147,7 +1161,7 @@ pub fn devirtualize(m: &Module) -> Module {
 
     for f in &mut funcs {
         for b in &mut f.blocks {
-            let known = block_funcrefs(b, &fn_results, types, num_funcs);
+            let known = block_funcrefs(b, &fn_results, imports, types, num_funcs);
             for inst in &mut b.insts {
                 let repl = if let Inst::CallIndirect(c) = inst {
                     resolve_devirt(&known, c.idx, c.ty, types, &m.funcs).map(|k| Inst::Call {

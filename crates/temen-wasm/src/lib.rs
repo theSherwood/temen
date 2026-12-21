@@ -50,9 +50,9 @@ use std::collections::BTreeMap;
 use temen_ir::{
     AtomicRmwOp, BinOp, Block, CastOp, CmpOp, ConvOp, DebugInfo, Edge, FBinOp, FCmpOp, FToI, FUnOp,
     Field, FloatTy, Func, FuncName, FuncType, IToF, Inst, IntTy, IntUnOp, LoadOp, Loc, Module,
-    Ordering, SsaLoc, StoreOp, Terminator, TypeDef, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp,
-    VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
-    VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
+    Ordering, SsaLoc, StoreOp, Terminator, TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
+    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
+    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
 };
 use wasmparser::{BlockType, MemArg, Operator, Parser, Payload, ValType as W};
 
@@ -1917,21 +1917,33 @@ fn v_replace(lo: &mut Lower, shape: VShape, lane: u8) -> Result<(), Error> {
 fn v_intbin(lo: &mut Lower, shape: VShape, op: VIntBinOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VIntBin { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Int(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_icmp(lo: &mut Lower, shape: VShape, op: VICmpOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VIntCmp { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::IntCmp(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_fcmp(lo: &mut Lower, shape: VShape, op: VFCmpOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VFloatCmp { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::FloatCmp(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
@@ -1945,36 +1957,55 @@ fn v_shift(lo: &mut Lower, shape: VShape, op: VShiftOp) -> Result<(), Error> {
 }
 fn v_intun(lo: &mut Lower, shape: VShape, op: VIntUnOp) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VIntUn { shape, op, a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Int(shape, op),
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_satbin(lo: &mut Lower, shape: VShape, op: VSatBinOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VSatBin { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Sat(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_avgr(lo: &mut Lower, shape: VShape) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VAvgr { shape, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Avgr(shape),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_dot(lo: &mut Lower) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VDot { a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Dot,
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
-/// `i16x8.relaxed_dot_i8x16_i7x16_s` — the deterministic signed-i8 dot (`Inst::VDotI8`).
+/// `i16x8.relaxed_dot_i8x16_i7x16_s` — the deterministic signed-i8 dot (`VBinOp::DotI8`).
 fn v_dot_i8(lo: &mut Lower) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VDotI8 { a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::DotI8,
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
@@ -1984,15 +2015,20 @@ fn v_dot_i8_add(lo: &mut Lower) -> Result<(), Error> {
     let (c, _) = lo.pop()?;
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let dot = lo.emit(Inst::VDotI8 { a, b });
-    let wide = lo.emit(Inst::VExtAddPairwise {
-        shape: VShape::I32x4,
-        signed: true,
+    let dot = lo.emit(Inst::VBin {
+        op: VBinOp::DotI8,
+        a,
+        b,
+    });
+    let wide = lo.emit(Inst::VUn {
+        op: VUnOp::ExtAddPairwise {
+            shape: VShape::I32x4,
+            signed: true,
+        },
         a: dot,
     });
-    let v = lo.emit(Inst::VIntBin {
-        shape: VShape::I32x4,
-        op: VIntBinOp::Add,
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Int(VShape::I32x4, VIntBinOp::Add),
         a: wide,
         b: c,
     });
@@ -2002,20 +2038,31 @@ fn v_dot_i8_add(lo: &mut Lower) -> Result<(), Error> {
 fn v_extmul(lo: &mut Lower, shape: VShape, op: VWidenOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VExtMul { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::ExtMul(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_extadd(lo: &mut Lower, shape: VShape, signed: bool) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VExtAddPairwise { shape, signed, a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::ExtAddPairwise { shape, signed },
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_q15mulr(lo: &mut Lower) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VQ15MulrSat { a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Q15MulrSat,
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
@@ -2024,9 +2071,8 @@ fn v_fma(lo: &mut Lower, shape: VShape, neg: bool) -> Result<(), Error> {
     let (c, _) = lo.pop()?;
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VFma {
-        shape,
-        neg,
+    let v = lo.emit(Inst::VTernary {
+        op: VTernaryOp::Fma { shape, neg },
         a,
         b,
         c,
@@ -2036,77 +2082,115 @@ fn v_fma(lo: &mut Lower, shape: VShape, neg: bool) -> Result<(), Error> {
 }
 fn v_widen(lo: &mut Lower, shape: VShape, op: VWidenOp) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VWiden { shape, op, a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Widen(shape, op),
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_narrow(lo: &mut Lower, shape: VShape, op: VNarrowOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VNarrow { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Narrow(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_convert(lo: &mut Lower, op: VCvtOp) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VConvert { op, a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Convert(op),
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_anytrue(lo: &mut Lower) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VAnyTrue { a });
+    let v = lo.emit(Inst::VReduce {
+        op: VReduceOp::AnyTrue,
+        a,
+    });
     lo.push(v, ValType::I32);
     Ok(())
 }
 fn v_popcnt(lo: &mut Lower) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VPopcnt { a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Popcnt,
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_alltrue(lo: &mut Lower, shape: VShape) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VAllTrue { shape, a });
+    let v = lo.emit(Inst::VReduce {
+        op: VReduceOp::AllTrue(shape),
+        a,
+    });
     lo.push(v, ValType::I32);
     Ok(())
 }
 fn v_bitmask(lo: &mut Lower, shape: VShape) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VBitmask { shape, a });
+    let v = lo.emit(Inst::VReduce {
+        op: VReduceOp::Bitmask(shape),
+        a,
+    });
     lo.push(v, ValType::I32);
     Ok(())
 }
 fn v_fbin(lo: &mut Lower, shape: VShape, op: VFloatBinOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VFloatBin { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Float(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_pminmax(lo: &mut Lower, shape: VShape, op: VPMinMaxOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VPMinMax { shape, op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::PMinMax(shape, op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_fun(lo: &mut Lower, shape: VShape, op: VFloatUnOp) -> Result<(), Error> {
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VFloatUn { shape, op, a });
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Float(shape, op),
+        a,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v_bitbin(lo: &mut Lower, op: VBitBinOp) -> Result<(), Error> {
     let (b, _) = lo.pop()?;
     let (a, _) = lo.pop()?;
-    let v = lo.emit(Inst::VBitBin { op, a, b });
+    let v = lo.emit(Inst::VBin {
+        op: VBinOp::Bit(op),
+        a,
+        b,
+    });
     lo.push(v, ValType::V128);
     Ok(())
 }
 fn v128_load(lo: &mut Lower, m: MemArg) -> Result<(), Error> {
     let addr = pop_addr(lo)?;
-    let v = lo.emit(Inst::V128Load {
+    let v = lo.emit(Inst::Load {
+        op: LoadOp::V128,
         addr,
         offset: m.offset,
     });
@@ -2116,7 +2200,8 @@ fn v128_load(lo: &mut Lower, m: MemArg) -> Result<(), Error> {
 fn v128_store(lo: &mut Lower, m: MemArg) -> Result<(), Error> {
     let (value, _) = lo.pop()?;
     let addr = pop_addr(lo)?;
-    lo.emit_void(Inst::V128Store {
+    lo.emit_void(Inst::Store {
+        op: StoreOp::V128,
         addr,
         value,
         offset: m.offset,
@@ -2126,7 +2211,7 @@ fn v128_store(lo: &mut Lower, m: MemArg) -> Result<(), Error> {
 
 // ---- SIMD memory variants (splat-load / load-extend / load-zero / load+store-lane) ----
 // None need new IR: each composes a scalar `Load`/`Store` with `Splat`/`ReplaceLane`/`ExtractLane`/
-// `VWiden` (the lane immediates are wasm-validated `< lanes`). The wasm memarg's alignment hint is
+// `VUnOp::Widen` (the lane immediates are wasm-validated `< lanes`). The wasm memarg's alignment hint is
 // dropped: Temen does not trap on misalignment for non-atomic accesses, and the hint left the wire.
 
 /// `v128.loadN_splat`: load a scalar of width N and broadcast it across every lane of `shape`.
@@ -2177,9 +2262,8 @@ fn v_load_extend(lo: &mut Lower, shape: VShape, op: VWidenOp, m: MemArg) -> Resu
         a: zero,
         b: bytes,
     });
-    let v = lo.emit(Inst::VWiden {
-        shape,
-        op,
+    let v = lo.emit(Inst::VUn {
+        op: VUnOp::Widen(shape, op),
         a: packed,
     });
     lo.push(v, ValType::V128);
@@ -2303,11 +2387,9 @@ fn call_op(lo: &mut Lower, func: u32) -> Result<(), Error> {
         }
         args.reverse(); // stack top is the last argument
         let results = sig.results.clone();
-        let sig_idx = func_type_index(lo.type_section, &sig); // #922: interned type index
         let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
             import: slot,
             op: 0,
-            sig: sig_idx,
             args: args.into(),
         }));
         let res = lo.emit_call(inst, results.len());
@@ -2355,6 +2437,7 @@ fn spawn_op(lo: &mut Lower) -> Result<(), Error> {
     let old = lo.emit(Inst::AtomicRmw {
         ty: IntTy::I32,
         op: AtomicRmwOp::Add,
+        order: Ordering::SeqCst,
         addr: slot,
         value: one,
         offset: 0,
@@ -2580,6 +2663,7 @@ fn atomic_load(lo: &mut Lower, ty: IntTy, m: MemArg) -> Result<(), Error> {
     let addr = pop_addr(lo)?;
     let v = lo.emit(Inst::AtomicLoad {
         ty,
+        order: Ordering::SeqCst,
         addr,
         offset: m.offset,
     });
@@ -2592,6 +2676,7 @@ fn atomic_store(lo: &mut Lower, ty: IntTy, m: MemArg) -> Result<(), Error> {
     let addr = pop_addr(lo)?;
     lo.emit_void(Inst::AtomicStore {
         ty,
+        order: Ordering::SeqCst,
         addr,
         value,
         offset: m.offset,
@@ -2605,6 +2690,7 @@ fn atomic_rmw(lo: &mut Lower, ty: IntTy, op: AtomicRmwOp, m: MemArg) -> Result<(
     let v = lo.emit(Inst::AtomicRmw {
         ty,
         op,
+        order: Ordering::SeqCst,
         addr,
         value,
         offset: m.offset,
@@ -2619,6 +2705,7 @@ fn atomic_cmpxchg(lo: &mut Lower, ty: IntTy, m: MemArg) -> Result<(), Error> {
     let addr = pop_addr(lo)?;
     let v = lo.emit(Inst::AtomicCmpxchg {
         ty,
+        order: Ordering::SeqCst,
         addr,
         expected,
         replacement,
@@ -2736,6 +2823,7 @@ fn narrow_atomic_load(lo: &mut Lower, dst: IntTy, w: u32, m: MemArg) -> Result<(
         let addr = pop_addr(lo)?;
         let word = lo.emit(Inst::AtomicLoad {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr,
             offset: m.offset,
         });
@@ -2746,6 +2834,7 @@ fn narrow_atomic_load(lo: &mut Lower, dst: IntTy, w: u32, m: MemArg) -> Result<(
     let (word_addr, shift) = narrow_word(lo, m.offset)?;
     let word = lo.emit(Inst::AtomicLoad {
         ty: IntTy::I32,
+        order: Ordering::SeqCst,
         addr: word_addr,
         offset: 0,
     });
@@ -2800,6 +2889,7 @@ fn narrow_sub_word(
     let (word_addr, shift) = narrow_word(lo, m.offset)?;
     let old0 = lo.emit(Inst::AtomicLoad {
         ty: IntTy::I32,
+        order: Ordering::SeqCst,
         addr: word_addr,
         offset: 0,
     });
@@ -2918,6 +3008,7 @@ fn narrow_sub_word(
     });
     let prev = lo.emit(Inst::AtomicCmpxchg {
         ty: IntTy::I32,
+        order: Ordering::SeqCst,
         addr: wa,
         expected: old_word,
         replacement: new_word,
@@ -2964,6 +3055,7 @@ fn narrow_atomic_store(lo: &mut Lower, dst: IntTy, w: u32, m: MemArg) -> Result<
         let addr = pop_addr(lo)?;
         lo.emit_void(Inst::AtomicStore {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr,
             value,
             offset: m.offset,
@@ -2989,6 +3081,7 @@ fn narrow_atomic_rmw(
         let old = lo.emit(Inst::AtomicRmw {
             ty: IntTy::I32,
             op,
+            order: Ordering::SeqCst,
             addr,
             value,
             offset: m.offset,
@@ -3011,6 +3104,7 @@ fn narrow_atomic_cmpxchg(lo: &mut Lower, dst: IntTy, w: u32, m: MemArg) -> Resul
         let addr = pop_addr(lo)?;
         let old = lo.emit(Inst::AtomicCmpxchg {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr,
             expected,
             replacement,
@@ -3275,7 +3369,7 @@ fn mem_copy_op(lo: &mut Lower) -> Result<(), Error> {
     let src = pop_addr(lo)?;
     let dest = pop_addr(lo)?;
     let len = widen_to_i64(lo, len_v);
-    lo.emit_void(Inst::MemMove {
+    lo.emit_void(Inst::MemCopy {
         dst: dest,
         src,
         len,
@@ -3494,7 +3588,7 @@ fn table_copy_op(lo: &mut Lower) -> Result<(), Error> {
         a: count64,
         b: four,
     });
-    lo.emit_void(Inst::MemMove {
+    lo.emit_void(Inst::MemCopy {
         dst: dest,
         src,
         len: byte_len,
@@ -3750,12 +3844,22 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
         // ---- comparisons ----
         O::I32Eqz => {
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Eqz { ty: IntTy::I32, a });
+            let v = lo.emit(Inst::IntCmpImm {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a,
+                imm: 0,
+            });
             lo.push(v, ValType::I32);
         }
         O::I64Eqz => {
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Eqz { ty: IntTy::I64, a });
+            let v = lo.emit(Inst::IntCmpImm {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a,
+                imm: 0,
+            });
             lo.push(v, ValType::I32);
         }
         O::I32Eq => int_cmp(lo, IntTy::I32, CmpOp::Eq)?,
@@ -4503,7 +4607,7 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
         O::V128AndNot => v_bitbin(lo, VBitBinOp::AndNot)?,
         O::V128Not => {
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::VNot { a });
+            let v = lo.emit(Inst::VUn { op: VUnOp::Not, a });
             lo.push(v, ValType::V128);
         }
         O::V128Bitselect => {
@@ -4512,7 +4616,12 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
             let (mask, _) = lo.pop()?;
             let (b, _) = lo.pop()?;
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Bitselect { a, b, mask });
+            let v = lo.emit(Inst::VTernary {
+                op: VTernaryOp::Bitselect,
+                a,
+                b,
+                c: mask,
+            });
             lo.push(v, ValType::V128);
         }
         O::I8x16Shuffle { lanes } => {
@@ -4528,7 +4637,11 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
         O::I8x16Swizzle => {
             let (b, _) = lo.pop()?;
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Swizzle { a, b });
+            let v = lo.emit(Inst::VBin {
+                op: VBinOp::Swizzle,
+                a,
+                b,
+            });
             lo.push(v, ValType::V128);
         }
 
@@ -4558,13 +4671,22 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
             let (mask, _) = lo.pop()?;
             let (b, _) = lo.pop()?;
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Bitselect { a, b, mask });
+            let v = lo.emit(Inst::VTernary {
+                op: VTernaryOp::Bitselect,
+                a,
+                b,
+                c: mask,
+            });
             lo.push(v, ValType::V128);
         }
         O::I8x16RelaxedSwizzle => {
             let (b, _) = lo.pop()?;
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Swizzle { a, b });
+            let v = lo.emit(Inst::VBin {
+                op: VBinOp::Swizzle,
+                a,
+                b,
+            });
             lo.push(v, ValType::V128);
         }
         O::I16x8RelaxedDotI8x16I7x16S => v_dot_i8(lo)?,

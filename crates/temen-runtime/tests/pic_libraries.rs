@@ -821,7 +821,6 @@ export 0 func "do_throw" 0
 func (i64, i32) -> (i64) {
 block 0 (v0: i64, v1: i32) {
   longjmp v0 v1
-  unreachable
 }
 }
 "#,

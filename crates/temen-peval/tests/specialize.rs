@@ -9,9 +9,9 @@
 use temen_interp::{Trap, Value};
 use temen_ir::{
     BinOp, Block, CastOp, CmpOp, ConvOp, Data, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func,
-    FuncType, IToF, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, TypeEntry, VBitBinOp,
-    VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
-    VSatBinOp, VShape, VShiftOp, VWidenOp, ValType,
+    FuncType, IToF, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, TypeEntry, VBinOp,
+    VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp,
+    VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValType,
 };
 use temen_peval::{
     optimize_module, specialize, specialize_with, specialize_with_config, SpecArg, SpecConfig,
@@ -1906,9 +1906,11 @@ fn dynamic_loop_in_callee_survives_inlined() {
                         params: vec![ValType::I64, ValType::I64], // 0: n, 1: acc
                         insts: vec![
                             Inst::ConstI64(0), // 2
-                            Inst::Eqz {
+                            Inst::IntCmpImm {
                                 ty: IntTy::I64,
+                                op: CmpOp::Eq,
                                 a: 0,
+                                imm: 0,
                             }, // 3: n == 0
                         ],
                         term: Terminator::BrIf {
@@ -3544,38 +3546,46 @@ fn folds_v128_bitwise_shuffle_and_movement() {
         }, // 3
         Inst::ConstV128(VA),         // 4
         Inst::ConstV128(VB),         // 5
-        Inst::VBitBin {
-            op: VBitBinOp::And,
+        Inst::VBin {
+            op: VBinOp::Bit(VBitBinOp::And),
             a: 3,
             b: 4,
         }, // 6
-        Inst::VBitBin {
-            op: VBitBinOp::Or,
+        Inst::VBin {
+            op: VBinOp::Bit(VBitBinOp::Or),
             a: 5,
             b: 6,
         }, // 7
-        Inst::VBitBin {
-            op: VBitBinOp::Xor,
+        Inst::VBin {
+            op: VBinOp::Bit(VBitBinOp::Xor),
             a: 6,
             b: 7,
         }, // 8
-        Inst::VBitBin {
-            op: VBitBinOp::AndNot,
+        Inst::VBin {
+            op: VBinOp::Bit(VBitBinOp::AndNot),
             a: 8,
             b: 4,
         }, // 9
-        Inst::VNot { a: 9 },         // 10
-        Inst::Bitselect {
+        Inst::VUn {
+            op: VUnOp::Not,
+            a: 9,
+        }, // 10
+        Inst::VTernary {
+            op: VTernaryOp::Bitselect,
             a: 4,
             b: 5,
-            mask: 10,
+            c: 10,
         }, // 11
         Inst::Shuffle {
             lanes: Box::new([0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30]),
             a: 11,
             b: 4,
         }, // 12
-        Inst::Swizzle { a: 12, b: 5 }, // 13
+        Inst::VBin {
+            op: VBinOp::Swizzle,
+            a: 12,
+            b: 5,
+        }, // 13
     ];
     check_v128_fold(&ret(vec![ValType::V128], insts, 13));
 }
@@ -3589,21 +3599,18 @@ fn folds_v128_integer_lanes() {
             a: 0,
         }, // 1
         Inst::ConstV128(VA), // 2
-        Inst::VIntBin {
-            shape: VShape::I16x8,
-            op: VIntBinOp::Add,
+        Inst::VBin {
+            op: VBinOp::Int(VShape::I16x8, VIntBinOp::Add),
             a: 1,
             b: 2,
         }, // 3
-        Inst::VIntBin {
-            shape: VShape::I16x8,
-            op: VIntBinOp::MaxS,
+        Inst::VBin {
+            op: VBinOp::Int(VShape::I16x8, VIntBinOp::MaxS),
             a: 3,
             b: 2,
         }, // 4
-        Inst::VIntBin {
-            shape: VShape::I8x16,
-            op: VIntBinOp::Mul,
+        Inst::VBin {
+            op: VBinOp::Int(VShape::I8x16, VIntBinOp::Mul),
             a: 4,
             b: 2,
         }, // 5
@@ -3614,14 +3621,12 @@ fn folds_v128_integer_lanes() {
             a: 5,
             amt: 6,
         }, // 7
-        Inst::VIntUn {
-            shape: VShape::I32x4,
-            op: VIntUnOp::Neg,
+        Inst::VUn {
+            op: VUnOp::Int(VShape::I32x4, VIntUnOp::Neg),
             a: 7,
         }, // 8
-        Inst::VIntCmp {
-            shape: VShape::I8x16,
-            op: VICmpOp::GtS,
+        Inst::VBin {
+            op: VBinOp::IntCmp(VShape::I8x16, VICmpOp::GtS),
             a: 8,
             b: 2,
         }, // 9
@@ -3650,33 +3655,31 @@ fn folds_v128_float_lanes_including_nan() {
             shape: VShape::F32x4,
             a: 4,
         }, // 5: [2; 4]
-        Inst::VFloatBin {
-            shape: VShape::F32x4,
-            op: VFloatBinOp::Mul,
+        Inst::VBin {
+            op: VBinOp::Float(VShape::F32x4, VFloatBinOp::Mul),
             a: 3,
             b: 5,
         }, // 6
-        Inst::VFloatUn {
-            shape: VShape::F32x4,
-            op: VFloatUnOp::Sqrt,
+        Inst::VUn {
+            op: VUnOp::Float(VShape::F32x4, VFloatUnOp::Sqrt),
             a: 6,
         }, // 7
-        Inst::VFloatBin {
-            shape: VShape::F32x4,
-            op: VFloatBinOp::Min,
+        Inst::VBin {
+            op: VBinOp::Float(VShape::F32x4, VFloatBinOp::Min),
             a: 7,
             b: 5,
         }, // 8: Min with NaN propagation
-        Inst::VFma {
-            shape: VShape::F32x4,
-            neg: false,
+        Inst::VTernary {
+            op: VTernaryOp::Fma {
+                shape: VShape::F32x4,
+                neg: false,
+            },
             a: 8,
             b: 5,
             c: 1,
         }, // 9
-        Inst::VFloatCmp {
-            shape: VShape::F32x4,
-            op: VFCmpOp::Eq,
+        Inst::VBin {
+            op: VBinOp::FloatCmp(VShape::F32x4, VFCmpOp::Eq),
             a: 9,
             b: 9,
         }, // 10: NaN lane -> false mask
@@ -3698,20 +3701,17 @@ fn folds_v128_float_lanes_including_nan() {
             a: 1,
             b: 2,
         }, // 3: [inf, -3.25]
-        Inst::VFloatUn {
-            shape: VShape::F64x2,
-            op: VFloatUnOp::Neg,
+        Inst::VUn {
+            op: VUnOp::Float(VShape::F64x2, VFloatUnOp::Neg),
             a: 3,
         }, // 4
-        Inst::VFloatBin {
-            shape: VShape::F64x2,
-            op: VFloatBinOp::Div,
+        Inst::VBin {
+            op: VBinOp::Float(VShape::F64x2, VFloatBinOp::Div),
             a: 3,
             b: 4,
         }, // 5
-        Inst::VFloatCmp {
-            shape: VShape::F64x2,
-            op: VFCmpOp::Le,
+        Inst::VBin {
+            op: VBinOp::FloatCmp(VShape::F64x2, VFCmpOp::Le),
             a: 5,
             b: 3,
         }, // 6
@@ -3778,9 +3778,8 @@ fn dynamic_operand_v128_op_passes_through() {
                 params: vec![ValType::V128], // 0: x (dynamic)
                 insts: vec![
                     Inst::ConstV128(VB), // 1
-                    Inst::VSatBin {
-                        shape: VShape::I8x16,
-                        op: VSatBinOp::AddS,
+                    Inst::VBin {
+                        op: VBinOp::Sat(VShape::I8x16, VSatBinOp::AddS),
                         a: 0,
                         b: 1,
                     }, // 2
@@ -3797,7 +3796,13 @@ fn dynamic_operand_v128_op_passes_through() {
         r.funcs[0]
             .blocks
             .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::VSatBin { .. }))),
+            .any(|b| b.insts.iter().any(|i| matches!(
+                i,
+                Inst::VBin {
+                    op: VBinOp::Sat(..),
+                    ..
+                }
+            ))),
         "a dynamic-operand v128 op should pass through unfolded"
     );
     for x in [VA, VB, [0u8; 16]] {
@@ -3829,9 +3834,8 @@ fn folds_v128_exotic_lane_ops() {
     ] {
         check_v128_fold(&bin(
             v,
-            Inst::VSatBin {
-                shape,
-                op,
+            Inst::VBin {
+                op: VBinOp::Sat(shape, op),
                 a: 0,
                 b: 1,
             },
@@ -3843,12 +3847,17 @@ fn folds_v128_exotic_lane_ops() {
         (I32x4, VWidenOp::LowU),
         (I64x2, VWidenOp::HighS),
     ] {
-        check_v128_fold(&un(v, Inst::VWiden { shape, op, a: 0 }));
+        check_v128_fold(&un(
+            v,
+            Inst::VUn {
+                op: VUnOp::Widen(shape, op),
+                a: 0,
+            },
+        ));
         check_v128_fold(&bin(
             v,
-            Inst::VExtMul {
-                shape,
-                op,
+            Inst::VBin {
+                op: VBinOp::ExtMul(shape, op),
                 a: 0,
                 b: 1,
             },
@@ -3857,9 +3866,8 @@ fn folds_v128_exotic_lane_ops() {
     for (shape, op) in [(I8x16, VNarrowOp::S), (I16x8, VNarrowOp::U)] {
         check_v128_fold(&bin(
             v,
-            Inst::VNarrow {
-                shape,
-                op,
+            Inst::VBin {
+                op: VBinOp::Narrow(shape, op),
                 a: 0,
                 b: 1,
             },
@@ -3877,7 +3885,13 @@ fn folds_v128_exotic_lane_ops() {
         VCvtOp::I32x4TruncSatF64x2SZero,
         VCvtOp::I32x4TruncSatF64x2UZero,
     ] {
-        check_v128_fold(&un(v, Inst::VConvert { op, a: 0 }));
+        check_v128_fold(&un(
+            v,
+            Inst::VUn {
+                op: VUnOp::Convert(op),
+                a: 0,
+            },
+        ));
     }
     for (shape, op) in [
         (F32x4, VPMinMaxOp::Pmin),
@@ -3887,55 +3901,109 @@ fn folds_v128_exotic_lane_ops() {
     ] {
         check_v128_fold(&bin(
             v,
-            Inst::VPMinMax {
-                shape,
-                op,
+            Inst::VBin {
+                op: VBinOp::PMinMax(shape, op),
                 a: 0,
                 b: 1,
             },
         ));
     }
-    check_v128_fold(&un(v, Inst::VPopcnt { a: 0 }));
+    check_v128_fold(&un(
+        v,
+        Inst::VUn {
+            op: VUnOp::Popcnt,
+            a: 0,
+        },
+    ));
     check_v128_fold(&bin(
         v,
-        Inst::VAvgr {
-            shape: I8x16,
+        Inst::VBin {
+            op: VBinOp::Avgr(I8x16),
             a: 0,
             b: 1,
         },
     ));
     check_v128_fold(&bin(
         v,
-        Inst::VAvgr {
-            shape: I16x8,
+        Inst::VBin {
+            op: VBinOp::Avgr(I16x8),
             a: 0,
             b: 1,
         },
     ));
-    check_v128_fold(&bin(v, Inst::VDot { a: 0, b: 1 }));
-    check_v128_fold(&bin(v, Inst::VDotI8 { a: 0, b: 1 }));
-    check_v128_fold(&bin(v, Inst::VQ15MulrSat { a: 0, b: 1 }));
+    check_v128_fold(&bin(
+        v,
+        Inst::VBin {
+            op: VBinOp::Dot,
+            a: 0,
+            b: 1,
+        },
+    ));
+    check_v128_fold(&bin(
+        v,
+        Inst::VBin {
+            op: VBinOp::DotI8,
+            a: 0,
+            b: 1,
+        },
+    ));
+    check_v128_fold(&bin(
+        v,
+        Inst::VBin {
+            op: VBinOp::Q15MulrSat,
+            a: 0,
+            b: 1,
+        },
+    ));
     check_v128_fold(&un(
         v,
-        Inst::VExtAddPairwise {
-            shape: I16x8,
-            signed: true,
+        Inst::VUn {
+            op: VUnOp::ExtAddPairwise {
+                shape: I16x8,
+                signed: true,
+            },
             a: 0,
         },
     ));
     check_v128_fold(&un(
         v,
-        Inst::VExtAddPairwise {
-            shape: I32x4,
-            signed: false,
+        Inst::VUn {
+            op: VUnOp::ExtAddPairwise {
+                shape: I32x4,
+                signed: false,
+            },
             a: 0,
         },
     ));
     // Boolean reductions fold to an i32 scalar.
-    check_v128_fold(&un(i, Inst::VAnyTrue { a: 0 }));
-    check_v128_fold(&un(i, Inst::VAllTrue { shape: I8x16, a: 0 }));
-    check_v128_fold(&un(i, Inst::VAllTrue { shape: I32x4, a: 0 }));
+    check_v128_fold(&un(
+        i,
+        Inst::VReduce {
+            op: VReduceOp::AnyTrue,
+            a: 0,
+        },
+    ));
+    check_v128_fold(&un(
+        i,
+        Inst::VReduce {
+            op: VReduceOp::AllTrue(I8x16),
+            a: 0,
+        },
+    ));
+    check_v128_fold(&un(
+        i,
+        Inst::VReduce {
+            op: VReduceOp::AllTrue(I32x4),
+            a: 0,
+        },
+    ));
     for shape in [I8x16, I16x8, I32x4, I64x2] {
-        check_v128_fold(&un(i, Inst::VBitmask { shape, a: 0 }));
+        check_v128_fold(&un(
+            i,
+            Inst::VReduce {
+                op: VReduceOp::Bitmask(shape),
+                a: 0,
+            },
+        ));
     }
 }

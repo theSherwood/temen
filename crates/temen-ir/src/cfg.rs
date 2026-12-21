@@ -45,6 +45,7 @@ pub fn successors(term: &Terminator) -> Vec<u32> {
         Terminator::Return(_)
         | Terminator::ReturnCall { .. }
         | Terminator::ReturnCallIndirect { .. }
+        | Terminator::LongJmp { .. }
         | Terminator::Unreachable => {}
     }
     out

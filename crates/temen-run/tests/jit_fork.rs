@@ -787,7 +787,6 @@ block 3 () {
   cb = i64.const 40000
   c7 = i32.const 7
   longjmp cb c7
-  unreachable
   }
 block 4 (pp: i64, pneg: i32) {
   br_if pneg 5(pp) 6()

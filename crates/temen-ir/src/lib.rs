@@ -450,7 +450,7 @@ pub mod trap_code {
 /// SSA value types. `i8`/`i16` are memory access *widths*, not value types (§3a).
 /// `v128` is the fixed-128 SIMD vector (§17/D58): a first-class value carrying 16
 /// raw bytes whose lane interpretation is per-op, never per-value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum ValType {
     I32,
     I64,
@@ -1166,6 +1166,130 @@ impl VBitBinOp {
     }
 }
 
+/// Consolidated unary `v128 -> v128` SIMD op (`#3491`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VUnOp {
+    /// Lane-wise integer unary op (`abs`, `neg`). Integer shapes only.
+    Int(VShape, VIntUnOp),
+    /// Lane-wise float unary op (`abs`, `neg`, `sqrt`, `ceil`, `floor`, `trunc`, `nearest`). Float shapes only.
+    Float(VShape, VFloatUnOp),
+    /// Lane widening (`extend_low/high_s/u`). `shape` is the wide result (`i16x8`/`i32x4`/`i64x2`).
+    Widen(VShape, VWidenOp),
+    /// Lane int↔float / float↔float conversion (`VCvtOp`).
+    Convert(VCvtOp),
+    /// `i8x16.popcnt`.
+    Popcnt,
+    /// Extended pairwise add (`shape` is `i16x8` or `i32x4`).
+    ExtAddPairwise { shape: VShape, signed: bool },
+    /// `v128.not`: bitwise complement of all 128 bits.
+    Not,
+}
+
+impl VUnOp {
+    /// Whether this op's lane shape is valid (the verifier's single source of truth).
+    pub fn shape_ok(self) -> bool {
+        match self {
+            VUnOp::Int(s, _) => !s.is_float(),
+            VUnOp::Float(s, _) => s.is_float(),
+            VUnOp::Widen(s, _) => s.narrower().is_some(),
+            VUnOp::Convert(_) | VUnOp::Popcnt | VUnOp::Not => true,
+            VUnOp::ExtAddPairwise { shape, .. } => {
+                matches!(shape, VShape::I16x8 | VShape::I32x4)
+            }
+        }
+    }
+}
+
+/// Consolidated binary `(v128, v128) -> v128` SIMD op (`#3491`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VBinOp {
+    /// Lane-wise wrapping binary integer op. Integer shapes only.
+    Int(VShape, VIntBinOp),
+    /// Lane-wise integer comparison (all-ones/all-zeros mask). Integer shapes only.
+    IntCmp(VShape, VICmpOp),
+    /// Lane-wise binary float op (IEEE 754). Float shapes only.
+    Float(VShape, VFloatBinOp),
+    /// Lane-wise float comparison (all-ones/all-zeros mask). Float shapes only.
+    FloatCmp(VShape, VFCmpOp),
+    /// Lane-wise saturating add/sub. `i8x16`/`i16x8` only.
+    Sat(VShape, VSatBinOp),
+    /// Lane narrowing (`i8x16`/`i16x8` result only).
+    Narrow(VShape, VNarrowOp),
+    /// Lane-wise float pseudo-min/max (`pmin`/`pmax`). Float shapes only.
+    PMinMax(VShape, VPMinMaxOp),
+    /// Lane-wise unsigned rounding average `avgr_u`. `i8x16`/`i16x8` only.
+    Avgr(VShape),
+    /// `i32x4.dot_i16x8_s`.
+    Dot,
+    /// `i16x8.dot_i8x16_s` (deterministic signed×signed).
+    DotI8,
+    /// Extended (widening) multiply (`shape` is the wide result: `i16x8`/`i32x4`/`i64x2`).
+    ExtMul(VShape, VWidenOp),
+    /// `i16x8.q15mulr_sat_s`.
+    Q15MulrSat,
+    /// Whole-vector bitwise binary op (`and`/`or`/`xor`/`andnot`).
+    Bit(VBitBinOp),
+    /// `i8x16.swizzle`: dynamic byte select.
+    Swizzle,
+}
+
+impl VBinOp {
+    /// Whether this op's lane shape is valid (the verifier's single source of truth).
+    pub fn shape_ok(self) -> bool {
+        match self {
+            VBinOp::Int(s, _) | VBinOp::IntCmp(s, _) => !s.is_float(),
+            VBinOp::Float(s, _) | VBinOp::FloatCmp(s, _) | VBinOp::PMinMax(s, _) => s.is_float(),
+            VBinOp::Sat(s, _) | VBinOp::Narrow(s, _) | VBinOp::Avgr(s) => {
+                matches!(s, VShape::I8x16 | VShape::I16x8)
+            }
+            VBinOp::ExtMul(s, _) => s.narrower().is_some(),
+            VBinOp::Dot | VBinOp::DotI8 | VBinOp::Q15MulrSat | VBinOp::Bit(_) | VBinOp::Swizzle => {
+                true
+            }
+        }
+    }
+}
+
+/// Consolidated ternary `(v128, v128, v128) -> v128` SIMD op (`#3491`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VTernaryOp {
+    /// `v128.bitselect`: per-bit `(a & c) | (b & !c)`.
+    Bitselect,
+    /// Lane-wise IEEE-754 fused multiply-add: `a·b + c` (`neg == false`) or `-a·b + c` (`neg == true`). Float shapes only.
+    Fma { shape: VShape, neg: bool },
+}
+
+impl VTernaryOp {
+    /// Whether this op's lane shape is valid (the verifier's single source of truth).
+    pub fn shape_ok(self) -> bool {
+        match self {
+            VTernaryOp::Bitselect => true,
+            VTernaryOp::Fma { shape, .. } => shape.is_float(),
+        }
+    }
+}
+
+/// Consolidated SIMD-to-scalar `v128 -> i32` reduction op (`#3491`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VReduceOp {
+    /// `v128.any_true`: `1` if any bit is set, else `0`.
+    AnyTrue,
+    /// `<shape>.all_true`: `1` if every integer lane is non-zero, else `0`. Integer shapes only.
+    AllTrue(VShape),
+    /// `<shape>.bitmask`: gather high (sign) bit of each integer lane into `i32`. Integer shapes only.
+    Bitmask(VShape),
+}
+
+impl VReduceOp {
+    /// Whether this op's lane shape is valid (the verifier's single source of truth).
+    pub fn shape_ok(self) -> bool {
+        match self {
+            VReduceOp::AnyTrue => true,
+            VReduceOp::AllTrue(s) | VReduceOp::Bitmask(s) => !s.is_float(),
+        }
+    }
+}
+
 /// The integer width an op operates at. Maps to the `i32`/`i64` text prefix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IntTy {
@@ -1756,10 +1880,12 @@ pub enum LoadOp {
     I64_16U,
     I64_32S,
     I64_32U,
+    /// `v128.load`: 16 little-endian bytes into a `v128` (`#3491`).
+    V128,
 }
 
 impl LoadOp {
-    pub const ALL: [LoadOp; 14] = [
+    pub const ALL: [LoadOp; 15] = [
         LoadOp::I32,
         LoadOp::I64,
         LoadOp::F32,
@@ -1774,6 +1900,7 @@ impl LoadOp {
         LoadOp::I64_16U,
         LoadOp::I64_32S,
         LoadOp::I64_32U,
+        LoadOp::V128,
     ];
     /// `(text name, result type, access width in bytes, sign-extended)`.
     pub fn info(self) -> (&'static str, ValType, u32, bool) {
@@ -1792,6 +1919,7 @@ impl LoadOp {
             LoadOp::I64_16U => ("i64.load16_u", ValType::I64, 2, false),
             LoadOp::I64_32S => ("i64.load32_s", ValType::I64, 4, true),
             LoadOp::I64_32U => ("i64.load32_u", ValType::I64, 4, false),
+            LoadOp::V128 => ("v128.load", ValType::V128, 16, false),
         }
     }
     pub fn index(self) -> u8 {
@@ -1817,10 +1945,12 @@ pub enum StoreOp {
     I64_8,
     I64_16,
     I64_32,
+    /// `v128.store`: write 16 little-endian bytes from a `v128` (`#3491`).
+    V128,
 }
 
 impl StoreOp {
-    pub const ALL: [StoreOp; 9] = [
+    pub const ALL: [StoreOp; 10] = [
         StoreOp::I32,
         StoreOp::I64,
         StoreOp::F32,
@@ -1830,6 +1960,7 @@ impl StoreOp {
         StoreOp::I64_8,
         StoreOp::I64_16,
         StoreOp::I64_32,
+        StoreOp::V128,
     ];
     /// `(text name, value type, access width in bytes)`.
     pub fn info(self) -> (&'static str, ValType, u32) {
@@ -1843,6 +1974,7 @@ impl StoreOp {
             StoreOp::I64_8 => ("i64.store8", ValType::I64, 1),
             StoreOp::I64_16 => ("i64.store16", ValType::I64, 2),
             StoreOp::I64_32 => ("i64.store32", ValType::I64, 4),
+            StoreOp::V128 => ("v128.store", ValType::V128, 16),
         }
     }
     pub fn index(self) -> u8 {
@@ -1932,6 +2064,22 @@ impl Ordering {
             Ordering::SeqCst => "seqcst",
         }
     }
+    /// Whether this ordering is legal on an [`Inst::AtomicLoad`] (C11: relaxed, acquire, seqcst).
+    #[inline]
+    pub const fn valid_for_load(self) -> bool {
+        matches!(
+            self,
+            Ordering::Relaxed | Ordering::Acquire | Ordering::SeqCst
+        )
+    }
+    /// Whether this ordering is legal on an [`Inst::AtomicStore`] (C11: relaxed, release, seqcst).
+    #[inline]
+    pub const fn valid_for_store(self) -> bool {
+        matches!(
+            self,
+            Ordering::Relaxed | Ordering::Release | Ordering::SeqCst
+        )
+    }
     pub fn index(self) -> u8 {
         Self::ALL.iter().position(|&o| o == self).unwrap() as u8
     }
@@ -1985,11 +2133,6 @@ pub enum Inst {
         op: IntUnOp,
         a: ValIdx,
     },
-    /// `T.eqz`: 1 if the operand is zero else 0; result `i32`.
-    Eqz {
-        ty: IntTy,
-        a: ValIdx,
-    },
     /// Width conversion (see `ConvOp`).
     Convert {
         op: ConvOp,
@@ -2018,9 +2161,9 @@ pub enum Inst {
         a: ValIdx,
     },
     /// Scalar **fused multiply-add** `a·b + c` with a single rounding (IEEE-754 FMA) — the scalar
-    /// sibling of [`Inst::VFma`], emitted for `llvm.fma`/`fmuladd`. Cranelift `fma` and the `libm`
-    /// crate's, which the interpreters compute with (#2519), are both correctly-rounded, so interp
-    /// and JIT agree. Operands/result are `ty`.
+    /// sibling of [`VTernaryOp::Fma`], emitted for `llvm.fma`/`fmuladd`. Cranelift `fma` and the
+    /// `libm` crate's, which the interpreters compute with (#2519), are both correctly-rounded, so
+    /// interp and JIT agree. Operands/result are `ty`.
     Fma {
         ty: FloatTy,
         a: ValIdx,
@@ -2070,21 +2213,12 @@ pub enum Inst {
         value: ValIdx,
         offset: u64,
     },
-    /// Bulk copy `len` bytes from the confined span `[src, src+len)` to `[dst, dst+len)`
-    /// (**non-overlapping**; lowered from `llvm.memcpy`). Both spans are confined **as a whole**
-    /// to `[0, reserved)` — a *single* range check instead of one per byte — then a bulk copy
-    /// (JIT: the platform `memcpy` libcall; interp: a checked span copy). The security hinge for
-    /// memory-copy-dense kernels (D62): identical confinement to per-byte `Store` (the whole span
-    /// is proven in-bounds before any access), checked once. All operands `i64`; no SSA result.
+    /// Overlap-safe bulk copy of `len` bytes from the confined span `[src, src+len)` to
+    /// `[dst, dst+len)` (lowered from both `llvm.memcpy` and `llvm.memmove`; `#3491` unified the
+    /// retired `MemMove` into `MemCopy`). Both spans are confined **as a whole** to `[0, reserved)`
+    /// — a *single* range check instead of one per byte — then an overlap-safe bulk copy. All
+    /// operands `i64`; no SSA result.
     MemCopy {
-        dst: ValIdx,
-        src: ValIdx,
-        len: ValIdx,
-    },
-    /// Overlap-safe bulk copy (lowered from `llvm.memmove`): the source span is fully read before
-    /// the destination is written, so overlapping `[src, src+len)`/`[dst, dst+len)` are correct.
-    /// Same whole-span confinement as [`Inst::MemCopy`]. All operands `i64`; no SSA result.
-    MemMove {
         dst: ValIdx,
         src: ValIdx,
         len: ValIdx,
@@ -2098,35 +2232,41 @@ pub enum Inst {
         len: ValIdx,
     },
     /// §12 atomic load — a naturally-aligned read of `ty` from the confined effective address
-    /// `addr + offset`; a misaligned effective address **traps**. Single-threaded value semantics
-    /// equal a plain [`Inst::Load`]; the distinct op makes the JIT emit a hardware atomic
-    /// (sequentially consistent), so it stays correct once threads exist (§12).
+    /// `addr + offset` with memory ordering `order` (`Relaxed`/`Acquire`/`SeqCst`, `#3494`); a
+    /// misaligned effective address **traps**.
     AtomicLoad {
         ty: IntTy,
+        order: Ordering,
         addr: ValIdx,
         offset: u64,
     },
-    /// §12 atomic store — a naturally-aligned write of `value` (`ty`) to `addr + offset`; a
-    /// misaligned effective address **traps**. Produces no SSA result (like [`Inst::Store`]).
+    /// §12 atomic store — a naturally-aligned write of `value` (`ty`) to `addr + offset` with
+    /// memory ordering `order` (`Relaxed`/`Release`/`SeqCst`, `#3494`); a misaligned effective
+    /// address **traps**. Produces no SSA result (like [`Inst::Store`]).
     AtomicStore {
         ty: IntTy,
+        order: Ordering,
         addr: ValIdx,
         value: ValIdx,
         offset: u64,
     },
     /// §12 atomic read-modify-write: atomically apply `op` with `value` to `*(addr+offset)`
-    /// (`ty`-wide, naturally aligned ⇒ else **traps**) and yield the **old** value.
+    /// (`ty`-wide, naturally aligned ⇒ else **traps**) with memory ordering `order` (`#3494`) and
+    /// yield the **old** value.
     AtomicRmw {
         ty: IntTy,
         op: AtomicRmwOp,
+        order: Ordering,
         addr: ValIdx,
         value: ValIdx,
         offset: u64,
     },
-    /// §12 atomic compare-exchange: if `*(addr+offset) == expected`, store `replacement`; always
-    /// yield the **old** value (`ty`-wide, naturally aligned ⇒ else **traps**).
+    /// §12 atomic compare-exchange: if `*(addr+offset) == expected`, store `replacement` with
+    /// memory ordering `order` (`#3494`); always yield the **old** value (`ty`-wide, naturally
+    /// aligned ⇒ else **traps**).
     AtomicCmpxchg {
         ty: IntTy,
+        order: Ordering,
         addr: ValIdx,
         expected: ValIdx,
         replacement: ValIdx,
@@ -2366,26 +2506,14 @@ pub enum Inst {
     /// — a checkpoint of (this call-stack depth, the data-stack pointer, this frame's continuation just
     /// after the `setjmp`) — into a runtime-owned checkpoint table, writing an opaque token into the
     /// guest `jmp_buf` at byte offset `buf` (`i64`). Evaluates to `i32` **0** on the direct call; a
-    /// later [`Inst::LongJmp`] re-enters the frame *here* (returns "twice") with the long-jump value.
-    /// Like `cont.*` it is a **call-clobbering** control op (the live state is captured), but it does
-    /// not switch stacks and falls through normally on the direct call. The `jmp_buf` token is
-    /// **backend-internal** (the interpreter stores a checkpoint index) and opaque to the guest, so
-    /// observable behavior matches across engines though the bytes differ; it is transient (not
+    /// later [`Terminator::LongJmp`] re-enters the frame *here* (returns "twice") with the long-jump
+    /// value. Like `cont.*` it is a **call-clobbering** control op (the live state is captured), but
+    /// it does not switch stacks and falls through normally on the direct call. The `jmp_buf` token
+    /// is **backend-internal** (the interpreter stores a checkpoint index) and opaque to the guest,
+    /// so observable behavior matches across engines though the bytes differ; it is transient (not
     /// snapshot-portable). Lowers from the recognized external `setjmp`/`_setjmp`/`sigsetjmp` call.
     SetJmp {
         buf: ValIdx,
-    },
-    /// `longjmp` (the `<setjmp.h>` non-local jump). Reads the checkpoint token from the guest `jmp_buf`
-    /// at byte offset `buf` (`i64`), **unwinds** the call stack back to the captured [`Inst::SetJmp`]
-    /// frame (the intervening frames discarded with no per-frame work — C has no cleanups), restores the
-    /// data-stack pointer, and re-enters at the `setjmp` continuation, making *that* `setjmp` evaluate
-    /// to `val` (`i32`; a `0` `val` becomes `1`, per C). **Never returns** to the next instruction (a
-    /// `noreturn` control op; the trailing `unreachable` is dead). A stale/forged token, or a checkpoint
-    /// whose frame has already returned, **traps** (in-sandbox; §3b totality). Lowers from the
-    /// recognized external `longjmp`/`siglongjmp` call.
-    LongJmp {
-        buf: ValIdx,
-        val: ValIdx,
     },
     /// §12 thread spawn (`thread.spawn`): start a new vCPU — **one real OS thread** (1:1; the VM
     /// provides the thread + futex as *primitives*, not a scheduler — any M:N model is built by the
@@ -2439,24 +2567,9 @@ pub enum Inst {
         order: Ordering,
     },
 
-    // ----- §17 SIMD: fixed-128 `v128` (D58) -----
+    // ----- §17 SIMD: fixed-128 `v128` (D58, consolidated `#3491`) -----
     /// `v128.const`: materialize a 16-byte vector constant (little-endian byte order).
     ConstV128([u8; 16]),
-    /// `v128.load`: read 16 little-endian bytes from the confined effective address
-    /// `addr + offset` into a `v128`. The single widened (16-byte) masked access — the
-    /// only escape-TCB delta SIMD adds (§17/D58); confinement masking is implicit, as for
-    /// [`Inst::Load`].
-    V128Load {
-        addr: ValIdx,
-        offset: u64,
-    },
-    /// `v128.store`: write the 16 little-endian bytes of `value` at the confined effective
-    /// address. Produces no SSA result (like [`Inst::Store`]).
-    V128Store {
-        addr: ValIdx,
-        value: ValIdx,
-        offset: u64,
-    },
     /// `<shape>.splat`: broadcast a scalar (the shape's [`VShape::lane_val`] type) into
     /// every lane, producing a `v128`.
     Splat {
@@ -2480,29 +2593,6 @@ pub enum Inst {
         a: ValIdx,
         b: ValIdx,
     },
-    /// Lane-wise binary integer op (see [`VIntBinOp`]); `a`/`b`/result are `v128`.
-    VIntBin {
-        shape: VShape,
-        op: VIntBinOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane-wise integer comparison (see [`VICmpOp`]); `a`/`b`/result are `v128` (per-lane all-ones
-    /// or all-zeros mask of the lane width).
-    VIntCmp {
-        shape: VShape,
-        op: VICmpOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane-wise float comparison (see [`VFCmpOp`]); `a`/`b`/result are `v128` (per-lane all-ones or
-    /// all-zeros mask of the lane width).
-    VFloatCmp {
-        shape: VShape,
-        op: VFCmpOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
     /// Lane-wise integer shift by a scalar amount (see [`VShiftOp`]): `a`/result are `v128`, `amt`
     /// is an `i32` (taken modulo the lane bit-width).
     VShift {
@@ -2510,158 +2600,6 @@ pub enum Inst {
         op: VShiftOp,
         a: ValIdx,
         amt: ValIdx,
-    },
-    /// Lane-wise unary integer op (see [`VIntUnOp`]); `a`/result are `v128`.
-    VIntUn {
-        shape: VShape,
-        op: VIntUnOp,
-        a: ValIdx,
-    },
-    /// Lane-wise saturating add/sub (see [`VSatBinOp`]); `a`/`b`/result are `v128`. `i8x16`/`i16x8`
-    /// only (verifier-enforced).
-    VSatBin {
-        shape: VShape,
-        op: VSatBinOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane **widen** (`extend`, see [`VWidenOp`]); `shape` is the **result** (wider) shape, the
-    /// source is its [`VShape::narrower`]. `a`/result are `v128`.
-    VWiden {
-        shape: VShape,
-        op: VWidenOp,
-        a: ValIdx,
-    },
-    /// Lane **narrow** (see [`VNarrowOp`]); `shape` is the **result** (narrow) shape, the source is
-    /// its [`VShape::wider`]. `a`/`b`/result are `v128`. `i8x16`/`i16x8` only (verifier-enforced).
-    VNarrow {
-        shape: VShape,
-        op: VNarrowOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane int↔float / float↔float conversion (see [`VCvtOp`]); `a`/result are `v128`.
-    VConvert {
-        op: VCvtOp,
-        a: ValIdx,
-    },
-    /// Lane-wise float pseudo-min/max (see [`VPMinMaxOp`]); `a`/`b`/result are `v128`. Float shapes.
-    VPMinMax {
-        shape: VShape,
-        op: VPMinMaxOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// `i8x16.popcnt`: per-byte population count. `a`/result are `v128`. Shape is always `i8x16`
-    /// (the only shape wasm defines), so no shape field — the verifier needs no lane rule.
-    VPopcnt {
-        a: ValIdx,
-    },
-    /// Lane-wise unsigned rounding average `(a + b + 1) >> 1` (computed wide, no overflow).
-    /// `a`/`b`/result are `v128`. `i8x16`/`i16x8` only (verifier-enforced — the only shapes wasm
-    /// defines `avgr_u` for), so like [`Inst::VSatBin`] there is no JIT bail list.
-    VAvgr {
-        shape: VShape,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// `i32x4.dot_i16x8_s`: signed dot product of adjacent `i16` pairs into `i32` lanes —
-    /// `result[i] = a[2i]·b[2i] + a[2i+1]·b[2i+1]`. Source `i16x8`, result `i32x4` (the only dot
-    /// wasm defines), so no shape field. `a`/`b`/result are `v128`.
-    VDot {
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Signed `i8` dot product of adjacent pairs into `i16` lanes — `result[j] = a[2j]·b[2j] +
-    /// a[2j+1]·b[2j+1]` (wrapping at `i16`), both operands read as signed `i8`. Source `i8x16`,
-    /// result `i16x8`. The **deterministic** lowering of the relaxed `relaxed_dot_i8x16_i7x16_s`
-    /// (the spec-allowed signed-×-signed behavior, not the x86 `pmaddubsw` unsigned-×-signed one).
-    VDotI8 {
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Extended (widening) multiply: widen the low/high half of both `i8x16`/`i16x8`/`i32x4`
-    /// operands (sign- or zero-, per [`VWidenOp`]) to the next wider shape, then multiply lane-wise.
-    /// `shape` is the **wide result** (`i16x8`/`i32x4`/`i64x2`); `a`/`b`/result are `v128`.
-    VExtMul {
-        shape: VShape,
-        op: VWidenOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Extended pairwise add: widen every lane of an `i8x16`/`i16x8` source (sign- or zero-, per
-    /// `signed`) and sum adjacent pairs into the next wider shape — `out[i] = w(a[2i]) + w(a[2i+1])`.
-    /// `shape` is the **wide result** (`i16x8`/`i32x4`); `a`/result are `v128`.
-    VExtAddPairwise {
-        shape: VShape,
-        signed: bool,
-        a: ValIdx,
-    },
-    /// `i16x8.q15mulr_sat_s`: signed Q15 fixed-point multiply with rounding and saturation —
-    /// `out[i] = sat_i16((a[i]·b[i] + 0x4000) >> 15)`. Fixed `i16x8` (the only shape wasm defines),
-    /// so no shape field. `a`/`b`/result are `v128`.
-    VQ15MulrSat {
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane-wise **fused multiply-add** (the relaxed-SIMD `relaxed_madd`/`relaxed_nmadd`): each lane
-    /// is `a·b + c` (`neg == false`) or `−a·b + c` (`neg == true`), computed with a **single rounding**
-    /// (IEEE-754 FMA). Float shapes (`f32x4`/`f64x2`); `a`/`b`/`c`/result are `v128`. Temen picks the
-    /// fused behavior (one of the two the relaxed proposal permits) consistently in both backends —
-    /// Cranelift `fma` and the interpreters' `libm` `fma` are both correctly-rounded, so the
-    /// differential holds.
-    VFma {
-        shape: VShape,
-        neg: bool,
-        a: ValIdx,
-        b: ValIdx,
-        c: ValIdx,
-    },
-    /// `v128.any_true`: `i32` `1` if **any** bit of the 128-bit vector is set, else `0`
-    /// (shape-agnostic). `a` is `v128`, result `i32`.
-    VAnyTrue {
-        a: ValIdx,
-    },
-    /// `<shape>.all_true`: `i32` `1` if **every** lane (of `shape`) is non-zero, else `0`. `a` is
-    /// `v128`, result `i32`.
-    VAllTrue {
-        shape: VShape,
-        a: ValIdx,
-    },
-    /// `<shape>.bitmask`: gather the **high (sign) bit** of each lane into the low bits of an `i32`
-    /// (lane `i` → bit `i`). `a` is `v128`, result `i32`.
-    VBitmask {
-        shape: VShape,
-        a: ValIdx,
-    },
-    /// Lane-wise binary float op (see [`VFloatBinOp`]); `a`/`b`/result are `v128`.
-    VFloatBin {
-        shape: VShape,
-        op: VFloatBinOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// Lane-wise unary float op (see [`VFloatUnOp`]); `a`/result are `v128`.
-    VFloatUn {
-        shape: VShape,
-        op: VFloatUnOp,
-        a: ValIdx,
-    },
-    /// Whole-vector bitwise binary op (see [`VBitBinOp`]); `a`/`b`/result are `v128`.
-    VBitBin {
-        op: VBitBinOp,
-        a: ValIdx,
-        b: ValIdx,
-    },
-    /// `v128.not`: bitwise complement of all 128 bits.
-    VNot {
-        a: ValIdx,
-    },
-    /// `v128.bitselect`: per-bit `(a & mask) | (b & !mask)`. All three operands `v128`.
-    Bitselect {
-        a: ValIdx,
-        b: ValIdx,
-        mask: ValIdx,
     },
     /// `i8x16.shuffle`: a constant byte shuffle. Each `lanes[i]` (0..32) selects byte `i`
     /// of the result from the 32-byte concatenation `a ++ b` (indices 0..16 = `a`, 16..32
@@ -2672,11 +2610,28 @@ pub enum Inst {
         a: ValIdx,
         b: ValIdx,
     },
-    /// `i8x16.swizzle`: dynamic byte select — result byte `i` is `a[b[i]]` when `b[i] < 16`,
-    /// else `0`. Both operands and result `v128`.
-    Swizzle {
+    /// Consolidated unary `v128 -> v128` SIMD op (see [`VUnOp`], `#3491`).
+    VUn {
+        op: VUnOp,
+        a: ValIdx,
+    },
+    /// Consolidated binary `(v128, v128) -> v128` SIMD op (see [`VBinOp`], `#3491`).
+    VBin {
+        op: VBinOp,
         a: ValIdx,
         b: ValIdx,
+    },
+    /// Consolidated ternary `(v128, v128, v128) -> v128` SIMD op (see [`VTernaryOp`], `#3491`).
+    VTernary {
+        op: VTernaryOp,
+        a: ValIdx,
+        b: ValIdx,
+        c: ValIdx,
+    },
+    /// Consolidated `v128 -> i32` SIMD reduction op (see [`VReduceOp`], `#3491`).
+    VReduce {
+        op: VReduceOp,
+        a: ValIdx,
     },
 }
 
@@ -2710,25 +2665,21 @@ pub struct CapCall {
     pub args: Box<[ValIdx]>,
 }
 
-/// [`Inst::CallImport`]'s fields.
+/// [`Inst::CallImport`]'s fields. Its signature is derived canonically from
+/// `imports[import]` / `op` via [`import_op_sig_idx`] (`#3492`).
 #[derive(Clone, PartialEq, Debug)]
 pub struct CallImport {
     pub import: u32,
     pub op: u32,
-    /// Index into [`Module::types`] naming the op's [`TypeEntry::Func`] signature (FuncType
-    /// interning, #922). The verifier resolves the op's signature through the import's declared
-    /// interface and checks `types[sig]` equals it.
-    pub sig: u32,
     pub args: Box<[ValIdx]>,
 }
 
-/// [`Inst::CallSym`]'s fields.
+/// [`Inst::CallSym`]'s fields. Its signature is derived canonically from `imports[import]`
+/// (op `0`) via [`import_op_sig_idx`] (`#3492`). `handle` is kept for `Resolved::Cap`
+/// per-call-site runtime capability handles and `Resolved::Slot` 1:1 placeholder patching.
 #[derive(Clone, PartialEq, Debug)]
 pub struct CallSym {
     pub import: u32,
-    /// Index into [`Module::types`] naming the call's [`TypeEntry::Func`] signature (FuncType
-    /// interning, #922).
-    pub sig: u32,
     pub handle: ValIdx,
     pub args: Box<[ValIdx]>,
 }
@@ -2745,15 +2696,12 @@ pub struct DataSym {
     pub tls: bool,
 }
 
-/// [`Inst::CallImportDyn`]'s fields.
+/// [`Inst::CallImportDyn`]'s fields. Its signature is derived canonically from `types[ty]` /
+/// `op` via [`iface_op_sig_idx`] (`#3492`).
 #[derive(Clone, PartialEq, Debug)]
 pub struct CallImportDyn {
     pub ty: u32,
     pub op: u32,
-    /// Index into [`Module::types`] naming the op's [`TypeEntry::Func`] signature (FuncType
-    /// interning, #922); the verifier checks `types[sig]` equals the op-`op` signature of the
-    /// interface `types[ty]`.
-    pub sig: u32,
     pub handle: ValIdx,
     pub args: Box<[ValIdx]>,
 }
@@ -2803,6 +2751,45 @@ impl Effects {
     }
 }
 
+/// Resolve `types[ty]` as a [`TypeEntry::Func`] signature (`#3492`).
+#[inline]
+pub fn func_sig(types: &[TypeEntry], ty: u32) -> Option<&FuncType> {
+    match types.get(ty as usize)? {
+        TypeEntry::Func(ft) => Some(ft),
+        TypeEntry::Interface(_) => None,
+    }
+}
+
+/// Resolve op `op` of interface `types[ty]` to `(sig_type_idx, &FuncType)` (`#3492`).
+#[inline]
+pub fn iface_op_sig_idx(types: &[TypeEntry], ty: u32, op: u32) -> Option<(u32, &FuncType)> {
+    match types.get(ty as usize)? {
+        TypeEntry::Interface(elems) => {
+            let elem = elems.get(op as usize)?;
+            let ft = func_sig(types, elem.ty)?;
+            Some((elem.ty, ft))
+        }
+        TypeEntry::Func(_) => None,
+    }
+}
+
+/// Resolve op `op` of `imports[import]` through `types` to `(sig_type_idx, &FuncType)` (`#3492`).
+/// A [`ImportShape::Func`] import has exactly op `0`; a [`ImportShape::Interface`] import resolves
+/// element `op`.
+#[inline]
+pub fn import_op_sig_idx<'a>(
+    imports: &[Import],
+    types: &'a [TypeEntry],
+    import: u32,
+    op: u32,
+) -> Option<(u32, &'a FuncType)> {
+    match imports.get(import as usize)?.shape {
+        ImportShape::Func(t) if op == 0 => Some((t, func_sig(types, t)?)),
+        ImportShape::Func(_) => None,
+        ImportShape::Interface(t) => iface_op_sig_idx(types, t, op),
+    }
+}
+
 /// The operands of an instruction, visited by `$f` (a `&mut ValIdx` or `&ValIdx` sink, as `$inst` is
 /// `&mut Inst` or `&Inst`): the one exhaustive match behind [`Inst::for_each_operand_mut`] and
 /// [`Inst::for_each_operand`], whose bindings take the instruction's mutability.
@@ -2830,7 +2817,6 @@ macro_rules! inst_operands {
 
             // Exactly one operand, named `a`.
             Inst::IntUn { a, .. }
-            | Inst::Eqz { a, .. }
             | Inst::Convert { a, .. }
             | Inst::FUn { a, .. }
             | Inst::FToISat { a, .. }
@@ -2839,23 +2825,14 @@ macro_rules! inst_operands {
             | Inst::Cast { a, .. }
             | Inst::Load { addr: a, .. }
             | Inst::AtomicLoad { addr: a, .. }
-            | Inst::V128Load { addr: a, .. }
             | Inst::VcpuTlsSet { val: a }
             | Inst::Suspend { value: a }
             | Inst::SetJmp { buf: a }
             | Inst::ThreadJoin { handle: a }
             | Inst::Splat { a, .. }
             | Inst::ExtractLane { a, .. }
-            | Inst::VIntUn { a, .. }
-            | Inst::VWiden { a, .. }
-            | Inst::VConvert { a, .. }
-            | Inst::VPopcnt { a, .. }
-            | Inst::VExtAddPairwise { a, .. }
-            | Inst::VAnyTrue { a, .. }
-            | Inst::VAllTrue { a, .. }
-            | Inst::VBitmask { a, .. }
-            | Inst::VFloatUn { a, .. }
-            | Inst::VNot { a, .. }
+            | Inst::VUn { a, .. }
+            | Inst::VReduce { a, .. }
             | Inst::IntBinImm { a, .. }
             | Inst::IntCmpImm { a, .. } => {
                 $f(a);
@@ -2872,9 +2849,6 @@ macro_rules! inst_operands {
             | Inst::AtomicStore {
                 addr: a, value: b, ..
             }
-            | Inst::V128Store {
-                addr: a, value: b, ..
-            }
             | Inst::AtomicRmw {
                 addr: a, value: b, ..
             }
@@ -2883,27 +2857,13 @@ macro_rules! inst_operands {
             }
             | Inst::ContNew { func: a, arg0: b }
             | Inst::ContResume { k: a, arg: b, .. }
-            | Inst::LongJmp { buf: a, val: b }
             | Inst::ThreadSpawn {
                 arg0: a, arg1: b, ..
             }
             | Inst::ReplaceLane { a, b, .. }
-            | Inst::VIntBin { a, b, .. }
-            | Inst::VIntCmp { a, b, .. }
-            | Inst::VFloatCmp { a, b, .. }
             | Inst::VShift { a, amt: b, .. }
-            | Inst::VSatBin { a, b, .. }
-            | Inst::VNarrow { a, b, .. }
-            | Inst::VPMinMax { a, b, .. }
-            | Inst::VAvgr { a, b, .. }
-            | Inst::VDot { a, b }
-            | Inst::VDotI8 { a, b }
-            | Inst::VExtMul { a, b, .. }
-            | Inst::VQ15MulrSat { a, b }
-            | Inst::VFloatBin { a, b, .. }
-            | Inst::VBitBin { a, b, .. }
             | Inst::Shuffle { a, b, .. }
-            | Inst::Swizzle { a, b } => {
+            | Inst::VBin { a, b, .. } => {
                 $f(a);
                 $f(b);
             }
@@ -2915,7 +2875,7 @@ macro_rules! inst_operands {
                 $f(b);
             }
             // Bulk-memory ops (D62): dst, src/val, len — all value operands.
-            Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
+            Inst::MemCopy { dst, src, len } => {
                 $f(dst);
                 $f(src);
                 $f(len);
@@ -2925,13 +2885,8 @@ macro_rules! inst_operands {
                 $f(val);
                 $f(len);
             }
-            Inst::Bitselect { a, b, mask } => {
-                $f(a);
-                $f(b);
-                $f(mask);
-            }
-            // Scalar / vector fused multiply-add: `a·b + c`.
-            Inst::Fma { a, b, c, .. } | Inst::VFma { a, b, c, .. } => {
+            // Scalar FMA and consolidated ternary SIMD ops (`bitselect` / vector FMA).
+            Inst::Fma { a, b, c, .. } | Inst::VTernary { a, b, c, .. } => {
                 $f(a);
                 $f(b);
                 $f(c);
@@ -3059,6 +3014,10 @@ macro_rules! term_operands {
                     $f(v);
                 }
             }
+            Terminator::LongJmp { buf, val } => {
+                $f(buf);
+                $f(val);
+            }
             Terminator::Unreachable => {}
         }
     };
@@ -3081,15 +3040,18 @@ impl Inst {
         }
     }
 
-    /// The signature (an index into [`Module::types`]) and arguments of each call
-    /// [`Inst::host_dispatch`] names: `call.cap`, `call.import`, `call.sym` and `call.import.dyn`.
-    /// `None` for every other instruction.
-    pub fn host_call(&self) -> Option<(u32, &[ValIdx])> {
+    /// The resolved signature index (into `types`) and arguments of each call [`Inst::host_dispatch`]
+    /// names: `call.cap`, `call.import`, `call.sym`, and `call.import.dyn` (`#3492`).
+    /// `None` for every other instruction or a malformed import/interface reference.
+    pub fn host_call(&self, imports: &[Import], types: &[TypeEntry]) -> Option<(u32, &[ValIdx])> {
         match self {
             Inst::CapCall(c) => Some((c.sig, &c.args)),
-            Inst::CallImport(c) => Some((c.sig, &c.args)),
-            Inst::CallSym(c) => Some((c.sig, &c.args)),
-            Inst::CallImportDyn(c) => Some((c.sig, &c.args)),
+            Inst::CallImport(c) => Some((
+                import_op_sig_idx(imports, types, c.import, c.op)?.0,
+                &c.args,
+            )),
+            Inst::CallSym(c) => Some((import_op_sig_idx(imports, types, c.import, 0)?.0, &c.args)),
+            Inst::CallImportDyn(c) => Some((iface_op_sig_idx(types, c.ty, c.op)?.0, &c.args)),
             _ => None,
         }
     }
@@ -3126,7 +3088,6 @@ impl Inst {
             | Inst::IntCmp { .. }
             | Inst::IntCmpImm { .. }
             | Inst::IntUn { .. }
-            | Inst::Eqz { .. }
             | Inst::Convert { .. }
             | Inst::Select { .. }
             | Inst::FBin { .. }
@@ -3149,34 +3110,12 @@ impl Inst {
             | Inst::Splat { .. }
             | Inst::ExtractLane { .. }
             | Inst::ReplaceLane { .. }
-            | Inst::VIntBin { .. }
-            | Inst::VIntCmp { .. }
-            | Inst::VFloatCmp { .. }
             | Inst::VShift { .. }
-            | Inst::VIntUn { .. }
-            | Inst::VSatBin { .. }
-            | Inst::VWiden { .. }
-            | Inst::VNarrow { .. }
-            | Inst::VConvert { .. }
-            | Inst::VPMinMax { .. }
-            | Inst::VPopcnt { .. }
-            | Inst::VAvgr { .. }
-            | Inst::VDot { .. }
-            | Inst::VDotI8 { .. }
-            | Inst::VFma { .. }
-            | Inst::VExtMul { .. }
-            | Inst::VExtAddPairwise { .. }
-            | Inst::VQ15MulrSat { .. }
-            | Inst::VAnyTrue { .. }
-            | Inst::VAllTrue { .. }
-            | Inst::VBitmask { .. }
-            | Inst::VFloatBin { .. }
-            | Inst::VFloatUn { .. }
-            | Inst::VBitBin { .. }
-            | Inst::VNot { .. }
-            | Inst::Bitselect { .. }
             | Inst::Shuffle { .. }
-            | Inst::Swizzle { .. } => Effects::default(),
+            | Inst::VUn { .. }
+            | Inst::VBin { .. }
+            | Inst::VTernary { .. }
+            | Inst::VReduce { .. } => Effects::default(),
 
             // `div`/`rem` trap on a zero (or signed-overflow) divisor; the rest of `IntBin` is pure.
             Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => fx(
@@ -3189,11 +3128,9 @@ impl Inst {
             Inst::FToITrap { .. } => fx(true, false, false, false),
 
             // ---- Guest linear-memory access. Every one can trap (out-of-window / misaligned). ----
-            Inst::Load { .. } | Inst::V128Load { .. } => fx(true, true, false, false),
-            Inst::Store { .. } | Inst::V128Store { .. } | Inst::MemFill { .. } => {
-                fx(true, false, true, false)
-            }
-            Inst::MemCopy { .. } | Inst::MemMove { .. } => fx(true, true, true, false),
+            Inst::Load { .. } => fx(true, true, false, false),
+            Inst::Store { .. } | Inst::MemFill { .. } => fx(true, false, true, false),
+            Inst::MemCopy { .. } => fx(true, true, true, false),
 
             // ---- Atomics: memory access **plus** a synchronization barrier (`side_effect`), so they
             // are never removed, duplicated, or reordered across. ----
@@ -3226,7 +3163,6 @@ impl Inst {
                 fx(true, true, true, true) // stack switch → clobber
             }
             Inst::SetJmp { .. } => fx(true, false, true, true), // writes an opaque token into the guest jmp_buf
-            Inst::LongJmp { .. } => fx(true, true, false, true), // reads the jmp_buf; noreturn unwind
             Inst::ThreadSpawn { .. } => fx(false, true, true, true), // shares memory with the new vCPU
             Inst::ThreadJoin { .. } => fx(true, true, true, true), // blocks; joined writes + trap propagate
 
@@ -3264,32 +3200,26 @@ impl Inst {
     /// by [`frame_layout::compute_func_regs_into`], [`Inst::result_count`], `temen-verify`, and
     /// `temen-wasm-jit` (`#3489`, Invariant #15).
     ///
-    /// Returns `None` only when a dynamic lookup (`func_results`, `types`, or `select_ty`) fails to
-    /// resolve.
+    /// Returns `None` only when a dynamic lookup (`func_results`, `imports`, `types`, or
+    /// `select_ty`) fails to resolve.
     pub fn result_types<'a>(
         &self,
         func_results: impl FnOnce(FuncIdx) -> Option<&'a [ValType]>,
+        imports: &'a [Import],
         types: &'a [TypeEntry],
         select_ty: impl FnOnce(ValIdx) -> Option<ValType>,
     ) -> Option<InstResultTypes<'a>> {
-        let sig_results = |t: u32| match types.get(t as usize) {
-            Some(TypeEntry::Func(ft)) => Some(InstResultTypes::Row(&ft.results)),
-            _ => None,
-        };
+        let sig_results = |t: u32| Some(InstResultTypes::Row(&func_sig(types, t)?.results));
         Some(match self {
             Inst::Store { .. }
             | Inst::MemCopy { .. }
-            | Inst::MemMove { .. }
             | Inst::MemFill { .. }
             | Inst::AtomicStore { .. }
             | Inst::AtomicFence { .. }
-            | Inst::VcpuTlsSet { .. }
-            | Inst::LongJmp { .. }
-            | Inst::V128Store { .. } => InstResultTypes::None,
+            | Inst::VcpuTlsSet { .. } => InstResultTypes::None,
             Inst::ConstI32(_)
             | Inst::IntCmp { .. }
             | Inst::IntCmpImm { .. }
-            | Inst::Eqz { .. }
             | Inst::FCmp { .. }
             | Inst::RefFunc { .. }
             | Inst::RefSym { .. }
@@ -3301,9 +3231,7 @@ impl Inst {
             | Inst::ThreadSpawn { .. }
             | Inst::MemoryWait { .. }
             | Inst::MemoryNotify { .. }
-            | Inst::VAnyTrue { .. }
-            | Inst::VAllTrue { .. }
-            | Inst::VBitmask { .. } => InstResultTypes::One(ValType::I32),
+            | Inst::VReduce { .. } => InstResultTypes::One(ValType::I32),
             Inst::ConstI64(_)
             | Inst::DataSym(_)
             | Inst::DataSelf { .. }
@@ -3332,40 +3260,25 @@ impl Inst {
             Inst::Select { a, .. } => InstResultTypes::One(select_ty(*a)?),
             Inst::ExtractLane { shape, .. } => InstResultTypes::One(shape.lane_val()),
             Inst::ConstV128(_)
-            | Inst::V128Load { .. }
             | Inst::Splat { .. }
             | Inst::ReplaceLane { .. }
-            | Inst::VIntBin { .. }
-            | Inst::VIntCmp { .. }
-            | Inst::VFloatCmp { .. }
             | Inst::VShift { .. }
-            | Inst::VIntUn { .. }
-            | Inst::VSatBin { .. }
-            | Inst::VWiden { .. }
-            | Inst::VNarrow { .. }
-            | Inst::VConvert { .. }
-            | Inst::VPMinMax { .. }
-            | Inst::VPopcnt { .. }
-            | Inst::VAvgr { .. }
-            | Inst::VDot { .. }
-            | Inst::VDotI8 { .. }
-            | Inst::VExtMul { .. }
-            | Inst::VExtAddPairwise { .. }
-            | Inst::VQ15MulrSat { .. }
-            | Inst::VFma { .. }
-            | Inst::VFloatBin { .. }
-            | Inst::VFloatUn { .. }
-            | Inst::VBitBin { .. }
-            | Inst::VNot { .. }
-            | Inst::Bitselect { .. }
             | Inst::Shuffle { .. }
-            | Inst::Swizzle { .. } => InstResultTypes::One(ValType::V128),
+            | Inst::VUn { .. }
+            | Inst::VBin { .. }
+            | Inst::VTernary { .. } => InstResultTypes::One(ValType::V128),
             Inst::Call { func, .. } => InstResultTypes::Row(func_results(*func)?),
             Inst::CallIndirect(c) => sig_results(c.ty)?,
             Inst::CapCall(c) => sig_results(c.sig)?,
-            Inst::CallImport(c) => sig_results(c.sig)?,
-            Inst::CallSym(c) => sig_results(c.sig)?,
-            Inst::CallImportDyn(c) => sig_results(c.sig)?,
+            Inst::CallImport(c) => {
+                InstResultTypes::Row(&import_op_sig_idx(imports, types, c.import, c.op)?.1.results)
+            }
+            Inst::CallSym(c) => {
+                InstResultTypes::Row(&import_op_sig_idx(imports, types, c.import, 0)?.1.results)
+            }
+            Inst::CallImportDyn(c) => {
+                InstResultTypes::Row(&iface_op_sig_idx(types, c.ty, c.op)?.1.results)
+            }
             Inst::ContResume { .. } => InstResultTypes::Two(ValType::I32, ValType::I64),
             Inst::ThreadJoin { .. } => InstResultTypes::Two(ValType::I64, ValType::I64),
         })
@@ -3374,11 +3287,16 @@ impl Inst {
     /// How many values this instruction appends at the next block-local indices.
     ///
     /// Derived from [`Inst::result_types`] (Invariant #15); malformed indices report `0`.
-    pub fn result_count(&self, fn_results: &[usize], types: &[TypeEntry]) -> usize {
+    pub fn result_count(
+        &self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> usize {
         if let Inst::Call { func, .. } = self {
             return fn_results.get(*func as usize).copied().unwrap_or(0);
         }
-        self.result_types(|_| Some(&[]), types, |_| Some(ValType::I32))
+        self.result_types(|_| Some(&[]), imports, types, |_| Some(ValType::I32))
             .map_or(0, |r| r.len())
     }
 }
@@ -3475,6 +3393,13 @@ pub enum Terminator {
         idx: ValIdx,
         args: Vec<ValIdx>,
     },
+    /// `longjmp` (the `<setjmp.h>` non-local jump, `#3494`). Reads the checkpoint token from the
+    /// guest `jmp_buf` at byte offset `buf` (`i64`), **unwinds** the call stack back to the
+    /// captured [`Inst::SetJmp`] frame, restores the data-stack pointer, and re-enters at the
+    /// `setjmp` continuation, making *that* `setjmp` evaluate to `val` (`i32`; a `0` `val` becomes
+    /// `1`, per C). Never falls through, so it is a block terminator. A stale/forged token, or a
+    /// checkpoint whose frame has already returned, **traps** (in-sandbox; §3b totality).
+    LongJmp { buf: ValIdx, val: ValIdx },
     /// Abort: control must not reach here. Delivers a trap to the host (§3b/§5).
     /// Covers both `unreachable` and language-level `trap`/`assert` failure.
     Unreachable,
@@ -3544,6 +3469,7 @@ impl Terminator {
             Terminator::Return(_)
             | Terminator::ReturnCall { .. }
             | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
             | Terminator::Unreachable => {}
         }
     }
@@ -3585,6 +3511,7 @@ impl Terminator {
             Terminator::Return(_)
             | Terminator::ReturnCall { .. }
             | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
             | Terminator::Unreachable => {}
         }
     }
@@ -3774,14 +3701,13 @@ impl Func {
             .any(|b| b.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. })))
     }
 
-    /// Whether this function contains any `setjmp`/`longjmp` op ([`Inst::SetJmp`]/[`Inst::LongJmp`]).
+    /// Whether this function contains any `setjmp`/`longjmp` op ([`Inst::SetJmp`]/[`Terminator::LongJmp`]).
     /// Used to reject a §14 JIT child that uses `setjmp` (no per-child `setjmp` runtime yet — like
     /// `uses_concurrency` for fibers/threads).
     pub fn uses_setjmp(&self) -> bool {
         self.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::SetJmp { .. } | Inst::LongJmp { .. }))
+            matches!(b.term, Terminator::LongJmp { .. })
+                || b.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. }))
         })
     }
 }
@@ -4995,6 +4921,7 @@ mod effects_tests {
     fn atomics_are_barriers() {
         let al = Inst::AtomicLoad {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr: 0,
             offset: 0,
         }
@@ -5003,6 +4930,7 @@ mod effects_tests {
         let rmw = Inst::AtomicRmw {
             ty: IntTy::I32,
             op: AtomicRmwOp::Add,
+            order: Ordering::SeqCst,
             addr: 0,
             value: 1,
             offset: 0,
@@ -5073,7 +5001,10 @@ mod effects_tests {
                 op: CastOp::ReinterpF64I64,
                 a: 0,
             },
-            Inst::VNot { a: 0 },
+            Inst::VUn {
+                op: VUnOp::Not,
+                a: 0,
+            },
         ] {
             let e = inst.effects();
             assert_eq!(

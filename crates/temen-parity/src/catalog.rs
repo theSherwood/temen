@@ -235,14 +235,6 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 unit(&[t], i, &[t], false),
             );
         }
-        let eqz = Inst::Eqz { ty, a: 0 };
-        push(
-            ops,
-            format!("{}.eqz", ty.prefix()),
-            FAM,
-            eqz.clone(),
-            unit(&[t], eqz, &[ValType::I32], false),
-        );
     }
     // Select is type-generic; enumerate the representative i32 form (support is shape-agnostic).
     let sel = Inst::Select {
@@ -393,6 +385,9 @@ fn conversions(ops: &mut Vec<Op>) {
 fn memory(ops: &mut Vec<Op>) {
     const FAM: &str = "memory";
     for op in LoadOp::ALL {
+        if matches!(op, LoadOp::V128) {
+            continue;
+        }
         let (name, res, _, _) = op.info();
         let i = Inst::Load {
             op,
@@ -408,6 +403,9 @@ fn memory(ops: &mut Vec<Op>) {
         );
     }
     for op in StoreOp::ALL {
+        if matches!(op, StoreOp::V128) {
+            continue;
+        }
         let (name, val, _) = op.info();
         let i = Inst::Store {
             op,
@@ -424,32 +422,18 @@ fn memory(ops: &mut Vec<Op>) {
         );
     }
     let i64 = ValType::I64;
-    for (name, i) in [
-        (
-            "mem.copy",
-            Inst::MemCopy {
-                dst: 0,
-                src: 1,
-                len: 2,
-            },
-        ),
-        (
-            "mem.move",
-            Inst::MemMove {
-                dst: 0,
-                src: 1,
-                len: 2,
-            },
-        ),
-    ] {
-        push(
-            ops,
-            name.into(),
-            FAM,
-            i.clone(),
-            unit(&[i64, i64, i64], i, &[], true),
-        );
-    }
+    let copy = Inst::MemCopy {
+        dst: 0,
+        src: 1,
+        len: 2,
+    };
+    push(
+        ops,
+        "mem.copy".into(),
+        FAM,
+        copy.clone(),
+        unit(&[i64, i64, i64], copy, &[], true),
+    );
     // `mem.fill`'s fill byte (`val`) is an i32, not i64.
     let fill = Inst::MemFill {
         dst: 0,
@@ -471,6 +455,7 @@ fn atomics(ops: &mut Vec<Op>) {
         let t = ty.val();
         let load = Inst::AtomicLoad {
             ty,
+            order: Ordering::SeqCst,
             addr: 0,
             offset: 0,
         };
@@ -483,6 +468,7 @@ fn atomics(ops: &mut Vec<Op>) {
         );
         let store = Inst::AtomicStore {
             ty,
+            order: Ordering::SeqCst,
             addr: 0,
             value: 1,
             offset: 0,
@@ -498,6 +484,7 @@ fn atomics(ops: &mut Vec<Op>) {
             let i = Inst::AtomicRmw {
                 ty,
                 op,
+                order: Ordering::SeqCst,
                 addr: 0,
                 value: 1,
                 offset: 0,
@@ -512,6 +499,7 @@ fn atomics(ops: &mut Vec<Op>) {
         }
         let cx = Inst::AtomicCmpxchg {
             ty,
+            order: Ordering::SeqCst,
             addr: 0,
             expected: 1,
             replacement: 2,
@@ -579,7 +567,11 @@ fn simd(ops: &mut Vec<Op>) {
         Inst::ConstV128([0; 16]),
         unit(&[], Inst::ConstV128([0; 16]), &[v], false),
     );
-    let ld = Inst::V128Load { addr: 0, offset: 0 };
+    let ld = Inst::Load {
+        op: LoadOp::V128,
+        addr: 0,
+        offset: 0,
+    };
     push(
         ops,
         "v128.load".into(),
@@ -587,7 +579,8 @@ fn simd(ops: &mut Vec<Op>) {
         ld.clone(),
         unit(&[ValType::I64], ld, &[v], true),
     );
-    let st = Inst::V128Store {
+    let st = Inst::Store {
+        op: StoreOp::V128,
         addr: 0,
         value: 1,
         offset: 0,
@@ -640,9 +633,8 @@ fn simd(ops: &mut Vec<Op>) {
     }
     for shape in ints {
         for op in VIntBinOp::ALL {
-            let i = Inst::VIntBin {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::Int(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -655,9 +647,8 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for op in VICmpOp::ALL {
-            let i = Inst::VIntCmp {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::IntCmp(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -686,7 +677,10 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for op in VIntUnOp::ALL {
-            let i = Inst::VIntUn { shape, op, a: 0 };
+            let i = Inst::VUn {
+                op: VUnOp::Int(shape, op),
+                a: 0,
+            };
             push(
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
@@ -695,7 +689,10 @@ fn simd(ops: &mut Vec<Op>) {
                 unit(&[v], i, &[v], false),
             );
         }
-        let at = Inst::VAllTrue { shape, a: 0 };
+        let at = Inst::VReduce {
+            op: VReduceOp::AllTrue(shape),
+            a: 0,
+        };
         push(
             ops,
             format!("{}.all_true", shape.name()),
@@ -703,7 +700,10 @@ fn simd(ops: &mut Vec<Op>) {
             at.clone(),
             unit(&[v], at, &[ValType::I32], false),
         );
-        let bm = Inst::VBitmask { shape, a: 0 };
+        let bm = Inst::VReduce {
+            op: VReduceOp::Bitmask(shape),
+            a: 0,
+        };
         push(
             ops,
             format!("{}.bitmask", shape.name()),
@@ -715,9 +715,8 @@ fn simd(ops: &mut Vec<Op>) {
     // Saturating add/sub: i8x16/i16x8 only.
     for shape in [VShape::I8x16, VShape::I16x8] {
         for op in VSatBinOp::ALL {
-            let i = Inst::VSatBin {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::Sat(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -729,7 +728,11 @@ fn simd(ops: &mut Vec<Op>) {
                 unit(&[v, v], i, &[v], false),
             );
         }
-        let avgr = Inst::VAvgr { shape, a: 0, b: 1 };
+        let avgr = Inst::VBin {
+            op: VBinOp::Avgr(shape),
+            a: 0,
+            b: 1,
+        };
         push(
             ops,
             format!("{}.avgr_u", shape.name()),
@@ -741,7 +744,10 @@ fn simd(ops: &mut Vec<Op>) {
     // Widen: result shapes i16x8/i32x4/i64x2.
     for shape in [VShape::I16x8, VShape::I32x4, VShape::I64x2] {
         for op in VWidenOp::ALL {
-            let i = Inst::VWiden { shape, op, a: 0 };
+            let i = Inst::VUn {
+                op: VUnOp::Widen(shape, op),
+                a: 0,
+            };
             push(
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
@@ -749,9 +755,8 @@ fn simd(ops: &mut Vec<Op>) {
                 i.clone(),
                 unit(&[v], i, &[v], false),
             );
-            let em = Inst::VExtMul {
-                shape,
-                op,
+            let em = Inst::VBin {
+                op: VBinOp::ExtMul(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -767,9 +772,8 @@ fn simd(ops: &mut Vec<Op>) {
     // Narrow: result shapes i8x16/i16x8.
     for shape in [VShape::I8x16, VShape::I16x8] {
         for op in VNarrowOp::ALL {
-            let i = Inst::VNarrow {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::Narrow(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -785,9 +789,8 @@ fn simd(ops: &mut Vec<Op>) {
     // Ext-add-pairwise: result shapes i16x8/i32x4.
     for shape in [VShape::I16x8, VShape::I32x4] {
         for signed in [true, false] {
-            let i = Inst::VExtAddPairwise {
-                shape,
-                signed,
+            let i = Inst::VUn {
+                op: VUnOp::ExtAddPairwise { shape, signed },
                 a: 0,
             };
             push(
@@ -804,7 +807,10 @@ fn simd(ops: &mut Vec<Op>) {
         }
     }
     for op in VCvtOp::ALL {
-        let i = Inst::VConvert { op, a: 0 };
+        let i = Inst::VUn {
+            op: VUnOp::Convert(op),
+            a: 0,
+        };
         push(
             ops,
             op.name().into(),
@@ -815,9 +821,8 @@ fn simd(ops: &mut Vec<Op>) {
     }
     for shape in floats {
         for op in VFloatBinOp::ALL {
-            let i = Inst::VFloatBin {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::Float(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -830,7 +835,10 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for op in VFloatUnOp::ALL {
-            let i = Inst::VFloatUn { shape, op, a: 0 };
+            let i = Inst::VUn {
+                op: VUnOp::Float(shape, op),
+                a: 0,
+            };
             push(
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
@@ -840,9 +848,8 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for op in VFCmpOp::ALL {
-            let i = Inst::VFloatCmp {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::FloatCmp(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -855,9 +862,8 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for op in VPMinMaxOp::ALL {
-            let i = Inst::VPMinMax {
-                shape,
-                op,
+            let i = Inst::VBin {
+                op: VBinOp::PMinMax(shape, op),
                 a: 0,
                 b: 1,
             };
@@ -870,9 +876,8 @@ fn simd(ops: &mut Vec<Op>) {
             );
         }
         for neg in [false, true] {
-            let i = Inst::VFma {
-                shape,
-                neg,
+            let i = Inst::VTernary {
+                op: VTernaryOp::Fma { shape, neg },
                 a: 0,
                 b: 1,
                 c: 2,
@@ -891,7 +896,11 @@ fn simd(ops: &mut Vec<Op>) {
         }
     }
     for op in VBitBinOp::ALL {
-        let i = Inst::VBitBin { op, a: 0, b: 1 };
+        let i = Inst::VBin {
+            op: VBinOp::Bit(op),
+            a: 0,
+            b: 1,
+        };
         push(
             ops,
             format!("v128.{}", op.name()),
@@ -901,9 +910,27 @@ fn simd(ops: &mut Vec<Op>) {
         );
     }
     for (name, i) in [
-        ("v128.not", Inst::VNot { a: 0 }),
-        ("v128.any_true", Inst::VAnyTrue { a: 0 }),
-        ("i8x16.popcnt", Inst::VPopcnt { a: 0 }),
+        (
+            "v128.not",
+            Inst::VUn {
+                op: VUnOp::Not,
+                a: 0,
+            },
+        ),
+        (
+            "v128.any_true",
+            Inst::VReduce {
+                op: VReduceOp::AnyTrue,
+                a: 0,
+            },
+        ),
+        (
+            "i8x16.popcnt",
+            Inst::VUn {
+                op: VUnOp::Popcnt,
+                a: 0,
+            },
+        ),
     ] {
         let res = if name == "v128.any_true" {
             ValType::I32
@@ -918,10 +945,11 @@ fn simd(ops: &mut Vec<Op>) {
             unit(&[v], i, &[res], false),
         );
     }
-    let bs = Inst::Bitselect {
+    let bs = Inst::VTernary {
+        op: VTernaryOp::Bitselect,
         a: 0,
         b: 1,
-        mask: 2,
+        c: 2,
     };
     push(
         ops,
@@ -930,7 +958,11 @@ fn simd(ops: &mut Vec<Op>) {
         bs.clone(),
         unit(&[v, v, v], bs, &[v], false),
     );
-    let dot = Inst::VDot { a: 0, b: 1 };
+    let dot = Inst::VBin {
+        op: VBinOp::Dot,
+        a: 0,
+        b: 1,
+    };
     push(
         ops,
         "i32x4.dot_i16x8_s".into(),
@@ -938,7 +970,11 @@ fn simd(ops: &mut Vec<Op>) {
         dot.clone(),
         unit(&[v, v], dot, &[v], false),
     );
-    let dot8 = Inst::VDotI8 { a: 0, b: 1 };
+    let dot8 = Inst::VBin {
+        op: VBinOp::DotI8,
+        a: 0,
+        b: 1,
+    };
     push(
         ops,
         "i16x8.dot_i8x16_s".into(),
@@ -946,7 +982,11 @@ fn simd(ops: &mut Vec<Op>) {
         dot8.clone(),
         unit(&[v, v], dot8, &[v], false),
     );
-    let q15 = Inst::VQ15MulrSat { a: 0, b: 1 };
+    let q15 = Inst::VBin {
+        op: VBinOp::Q15MulrSat,
+        a: 0,
+        b: 1,
+    };
     push(
         ops,
         "i16x8.q15mulr_sat_s".into(),
@@ -966,7 +1006,11 @@ fn simd(ops: &mut Vec<Op>) {
         shuf.clone(),
         unit(&[v, v], shuf, &[v], false),
     );
-    let swz = Inst::Swizzle { a: 0, b: 1 };
+    let swz = Inst::VBin {
+        op: VBinOp::Swizzle,
+        a: 0,
+        b: 1,
+    };
     push(
         ops,
         "i8x16.swizzle".into(),
@@ -1105,7 +1149,6 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
             Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: 0,
                 op: 0,
-                sig: 0, /* #922: interned type index */
                 args: vec![].into(),
             })),
         ),
@@ -1114,7 +1157,6 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
             Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
                 ty: 0,
                 op: 0,
-                sig: 0, /* #922: interned type index */
                 handle: 0,
                 args: vec![].into(),
             })),
@@ -1123,7 +1165,6 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
             "call.sym",
             Inst::CallSym(Box::new(temen_ir::CallSym {
                 import: 0,
-                sig: 0, /* #922: interned type index */
                 handle: 0,
                 args: vec![].into(),
             })),
@@ -1218,10 +1259,17 @@ fn fibers_threads(ops: &mut Vec<Op>) {
         ),
         ("thread.join", Inst::ThreadJoin { handle: 0 }),
         ("setjmp", Inst::SetJmp { buf: 0 }),
-        ("longjmp", Inst::LongJmp { buf: 0, val: 1 }),
     ] {
         push_skip(ops, name.into(), FAM, inst, Module::default(), skip);
     }
+    ops.push(Op {
+        mnemonic: "longjmp".into(),
+        family: FAM,
+        focus: Focus::Term(Terminator::LongJmp { buf: 0, val: 1 }),
+        module: Module::default(),
+        entry: 0,
+        conf_skip: Some(skip),
+    });
 }
 
 fn terminators(ops: &mut Vec<Op>) {

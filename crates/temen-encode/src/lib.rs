@@ -37,9 +37,9 @@ use temen_ir::{
     AtomicRmwOp, BinOp, Block, BlockIdx, CastOp, CmpOp, ConvOp, Data, DataExport, DataPtr,
     DataPtrTarget, DebugInfo, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field, FloatTy, Func,
     FuncIdx, FuncName, IToF, Import, Inst, IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering,
-    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp,
-    VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
-    VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
+    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
+    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
+    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
 };
 
 /// Decode the atomic/fence memory-ordering byte (its [`Ordering::index`]).
@@ -72,7 +72,7 @@ mod op {
     pub const T_F64: u8 = 3;
     pub const T_V128: u8 = 4;
     pub const T_REF: u8 = 5; // opaque 64-bit reference (GC forward-compat reservation)
-    pub const T_CAP: u8 = 6; // capability-handle marker (§3.5, i32-width; translation deferred)
+    pub const T_CAP: u8 = 6; // capability-handle marker (§3.5, i32-width; Invariant #8 boundary translation)
 
     // Constants.
     pub const CONST_I32: u8 = 0x10;
@@ -94,14 +94,14 @@ mod op {
     pub const I32_BIN_IMM: u8 = 0x20; // + BinOp index (0..=14)
     pub const I32_BIN_IMM_END: u8 = 0x2E;
     pub const I32_BIN: u8 = 0x2F;
-    pub const I32_EQZ: u8 = 0x30;
+    // 0x30 (was I32_EQZ): retired in v21 (#3491) — subsumed by `i32.eq v 0` (`I32_CMP_IMM`).
     pub const I32_CMP_IMM: u8 = 0x31; // + CmpOp index (0..=9)
     pub const I32_CMP_IMM_END: u8 = 0x3A;
     pub const I32_CMP: u8 = 0x3B;
     pub const I64_BIN_IMM: u8 = 0x40;
     pub const I64_BIN_IMM_END: u8 = 0x4E;
     pub const I64_BIN: u8 = 0x4F;
-    pub const I64_EQZ: u8 = 0x50;
+    // 0x50 (was I64_EQZ): retired in v21 (#3491) — subsumed by `i64.eq v 0` (`I64_CMP_IMM`).
     pub const I64_CMP_IMM: u8 = 0x51;
     pub const I64_CMP_IMM_END: u8 = 0x5A;
     pub const I64_CMP: u8 = 0x5B;
@@ -121,13 +121,13 @@ mod op {
     pub const CALL: u8 = 0x73; // direct call: uleb funcidx, then arg idx-list
     pub const CALL_INDIRECT: u8 = 0x74; // sig type-idx (interned), idx, arg idx-list
     pub const REF_FUNC: u8 = 0x75; // uleb funcidx -> i32 funcref
-    pub const CALL_IMPORT_DYN: u8 = 0x76; // v7 §3.5: iface type idx, op, sig type-idx, handle operand, arg idx-list
+    pub const CALL_IMPORT_DYN: u8 = 0x76; // v21 (#3492): iface type idx, op, handle operand, arg idx-list
     pub const EXPORT_HANDLE: u8 = 0x77; // v7 §3.5: impl-export idx -> i32 handle
     pub const CAP_SELF_TYPE_ID: u8 = 0x78; // v7 §3.5: type idx -> i32 runtime type_id
     pub const CAP_CALL: u8 = 0x79; // type_id, op, sig type-idx, handle, arg idx-list
     pub const CAP_SELF_COVERS: u8 = 0x7A; // v7 §3.5: handle operand, type idx -> i32 covers
-    pub const CALL_SYM: u8 = 0x7B; // v8 §7/§22 link-form symbolic call: import idx, sig type-idx, handle, arg idx-list
-    pub const CALL_IMPORT: u8 = 0x7C; // manifest capability call (v8): import idx, op, sig type-idx, arg idx-list
+    pub const CALL_SYM: u8 = 0x7B; // v21 (#3492): import idx, handle, arg idx-list
+    pub const CALL_IMPORT: u8 = 0x7C; // v21 (#3492): import idx, op, arg idx-list
     pub const FMA: u8 = 0x7D; // scalar fused multiply-add: ty byte (0=f32,1=f64), a, b, c
     pub const IMPORT_ATTACH: u8 = 0x7E; // v4: import idx, handle operand idx -> i32 status
                                         // 0x7F (was CAP_SELF_LABEL), 0xBE (was CAP_SELF_ATTEST): retired in the wire rev
@@ -137,11 +137,11 @@ mod op {
     // v9 link-form data addresses (D-LINK), decodable **only in the object dialect** (header
     // flag bit 0): a runnable module never carries them — `link` rewrites each to `ConstI64`.
     pub const DATA_SELF: u8 = 0x07; // uleb offset -> i64 (own-data address)
-    pub const DATA_SYM: u8 = 0x08; // length-prefixed name bytes, sleb addend -> i64 (cross-unit)
+    pub const DATA_SYM: u8 = 0x08; // SymId, sleb addend, tls flag -> i64 (cross-unit)
     pub const DATA_TOP: u8 = 0x09; // (no payload) -> i64 (post-link top-of-data)
                                    // The link-form function reference (#2203), object dialect only like the three above: `link`
                                    // rewrites it to `ref.func`.
-    pub const REF_SYM: u8 = 0x0A; // length-prefixed name bytes -> i32 funcref (cross-unit)
+    pub const REF_SYM: u8 = 0x0A; // SymId -> i32 funcref (cross-unit)
 
     // Memory ops. Each carries: address operand, [value operand for stores], and an
     // immediate uleb offset. (The wire-rev cut dropped the write-only alignment-hint byte;
@@ -149,8 +149,8 @@ mod op {
     pub const STORE: u8 = 0x84; // + StoreOp index (0..=8) -> 0x84..=0x8C
     pub const STORE_END: u8 = 0x8C;
     // Bulk-memory ops (D62): dst, src/val, len operand idxs (uleb). No sub-index.
-    pub const MEM_COPY: u8 = 0x8D; // dst, src, len
-    pub const MEM_MOVE: u8 = 0x8E; // dst, src, len
+    pub const MEM_COPY: u8 = 0x8D; // dst, src, len (overlap-safe in v21, #3491)
+                                   // 0x8E (was MEM_MOVE): retired in v21 (#3491) — unified into overlap-safe `MEM_COPY`.
     pub const MEM_FILL: u8 = 0x8F; // dst, val, len
     pub const LOAD: u8 = 0xF0; // + LoadOp index (0..=13) -> 0xF0..=0xFD
     pub const LOAD_END: u8 = 0xFD;
@@ -170,11 +170,12 @@ mod op {
     pub const F64_CMP_END: u8 = 0xBD;
     pub const CAST: u8 = 0xC0; // + CastOp index (0..=5)
     pub const CAST_END: u8 = 0xC5;
-    // §12 atomics. Each is followed by a `ty` byte (0 = i32, 1 = i64), then operand idxs + offset.
-    pub const ATOMIC_LOAD: u8 = 0xC6; // ty, addr, offset
-    pub const ATOMIC_STORE: u8 = 0xC7; // ty, addr, value, offset
-    pub const ATOMIC_RMW: u8 = 0xC8; // ty, AtomicRmwOp index, addr, value, offset
-    pub const ATOMIC_CMPXCHG: u8 = 0xC9; // ty, addr, expected, replacement, offset
+    // §12 atomics. Each carries `ty` byte (0 = i32, 1 = i64), [rmw op], `order` byte (v21, #3494),
+    // then operand idxs + offset.
+    pub const ATOMIC_LOAD: u8 = 0xC6; // ty, order, addr, offset
+    pub const ATOMIC_STORE: u8 = 0xC7; // ty, order, addr, value, offset
+    pub const ATOMIC_RMW: u8 = 0xC8; // ty, AtomicRmwOp index, order, addr, value, offset
+    pub const ATOMIC_CMPXCHG: u8 = 0xC9; // ty, order, addr, expected, replacement, offset
 
     // §12 fibers (stack switching).
     // 0xBF is a retired opcode gap: it was CONT_RESUME_BLOCK (I48 blocking variant), now folded
@@ -199,15 +200,15 @@ mod op {
     pub const VCPU_TLS_SET: u8 = 0xEC; // §12 per-vCPU TLS register: val -> ()
                                        // 0xED reserved: retired `durable.shadow_base` (#3319); decodes as `BadOpcode`.
     pub const SETJMP: u8 = 0xEE; // <setjmp.h>: buf -> i32 (0, or the longjmp value on re-entry)
-    pub const LONGJMP: u8 = 0xEF; // <setjmp.h>: buf, val -> () (noreturn)
+                                 // 0xEF (was instruction LONGJMP): retired in v21 (#3494) — moved to terminator `TERM_LONGJMP` (0x87).
 
     // §17 SIMD (D58). One prefix byte, then a sub-opcode (à la wasm's 0xFD) — keeps the
     // crowded primary opcode space free. Each `simd::*` sub-op's payload is documented inline.
     pub const SIMD: u8 = 0xFE;
     pub mod simd {
         pub const CONST: u8 = 0x00; // + 16 raw value bytes (LE)
-        pub const LOAD: u8 = 0x01; // addr, offset (uleb)
-        pub const STORE: u8 = 0x02; // addr, value, offset
+        pub const LOAD: u8 = 0x01; // addr, offset (uleb) — `LoadOp::V128`
+        pub const STORE: u8 = 0x02; // addr, value, offset — `StoreOp::V128`
         pub const SPLAT: u8 = 0x03; // shape, a
         pub const EXTRACT_LANE: u8 = 0x04; // shape, lane (byte), signed (byte), a
         pub const REPLACE_LANE: u8 = 0x05; // shape, lane (byte), a, b
@@ -245,10 +246,11 @@ mod op {
     // Terminators (decoded in a separate context from instruction opcodes).
     pub const BR: u8 = 0x80;
     pub const BR_IF: u8 = 0x81;
-    pub const BR_TABLE: u8 = 0x82;
+    pub const BR_TABLE: u8 = 0x82; // v21 (#3493): idx, default, table_len, nruns, runs...
     pub const RETURN: u8 = 0x83;
     pub const RETURN_CALL: u8 = 0x85; // uleb funcidx, arg idx-list
     pub const RETURN_CALL_INDIRECT: u8 = 0x86; // sig type-idx (interned), idx, arg idx-list
+    pub const TERM_LONGJMP: u8 = 0x87; // v21 (#3494): buf (i64), val (i32) -> !
     pub const UNREACHABLE: u8 = 0x8F;
 }
 
@@ -412,7 +414,19 @@ pub mod wire {
 // (`SymId(u32)` handles referenced by header sections and object-dialect `DATA_SYM`/`REF_SYM`) and
 // emits verified object-only `HeaderPicFacts` before function bodies so PIC layout & dependency
 // closure run in O(header) without scanning function bodies.
-const VERSION: u16 = 20;
+// v21 (#3491, #3492, #3493, #3494) retires `I32_EQZ`/`I64_EQZ`/`MEM_MOVE`/inst-`LONGJMP`, adds
+// `TERM_LONGJMP` (0x87), adds an `Ordering` byte to the 4 atomic memory ops, drops the redundant
+// `.sig` index from `CALL_IMPORT`/`CALL_SYM`/`CALL_IMPORT_DYN`, interns function signatures in a
+// module-level pool (`func_sig_pool` + `func_sigs`) while omitting duplicate `blocks[0].params`,
+// and run-length-encodes `br_table` target lists.
+const VERSION: u16 = 21;
+
+/// Anti-OOM cap on the logical entry count of a single `br_table` (`#3493`).
+pub const MAX_BR_TABLE_LEN: usize = 1 << 16;
+
+/// Maximum length of a single RLE `br_table` run (`1..=127`, 1-byte ULEB128; bounds worst-case
+/// wire-to-AST amplification to <= 64 entries/byte so untrusted fuzz inputs cannot OOM).
+pub const MAX_BR_TABLE_RUN: u32 = 127;
 
 // The object dialect is its own header `kind` (`wire::KIND_OBJECT`), not a flag bit.
 
@@ -611,6 +625,10 @@ pub enum DecodeError {
     BadVarLoc(u8),
     /// A debug-info optional-field flag byte was neither 0 (none) nor 1 (some).
     BadOptionFlag(u8),
+    /// A function's signature pool index was out of range (v21, `#3493`).
+    BadFuncSig(u32),
+    /// A v21 run-length-encoded `br_table` had an invalid run length, tag, or total length.
+    BadBrTable,
 }
 
 // ----------------------------------------------------------------------------
@@ -953,7 +971,7 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
                         Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
                             flags |= temen_ir::pic_flag::USES_FIBERS;
                         }
-                        Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                        Inst::SetJmp { .. } => {
                             flags |= temen_ir::pic_flag::USES_SETJMP;
                         }
                         Inst::DataSelf { tls: true, .. } => {
@@ -965,6 +983,9 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
                         }
                         _ => {}
                     }
+                }
+                if matches!(b.term, Terminator::LongJmp { .. }) {
+                    flags |= temen_ir::pic_flag::USES_SETJMP;
                 }
             }
         }
@@ -1176,8 +1197,32 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
             write_uleb(&mut out, imp as u64);
         }
     }
+    // v21 (#3493): module-level interned function signature pool + per-function signature index
+    // table. Keeps `m.types` untouched for lossless round-trip while eliminating repeated
+    // `(params, results)` headers across function bodies and making `ScannedModule` O(pool) to scan.
+    let mut sig_pool: Vec<(&[ValType], &[ValType])> = Vec::new();
+    let mut sig_map: alloc::collections::BTreeMap<(&[ValType], &[ValType]), u32> =
+        alloc::collections::BTreeMap::new();
+    let mut func_sigs: Vec<u32> = Vec::with_capacity(m.funcs.len());
+    for f in &m.funcs {
+        let key = (f.params.as_slice(), f.results.as_slice());
+        let idx = *sig_map.entry(key).or_insert_with(|| {
+            let id = u32::try_from(sig_pool.len()).expect("func sig pool exceeded u32::MAX");
+            sig_pool.push(key);
+            id
+        });
+        func_sigs.push(idx);
+    }
+    write_uleb(&mut out, sig_pool.len() as u64);
+    for &(params, results) in &sig_pool {
+        write_types(&mut out, params);
+        write_types(&mut out, results);
+    }
     write_uleb(&mut out, m.funcs.len() as u64);
-    // v17 (#2596): each body after its length.
+    for &sig_idx in &func_sigs {
+        write_uleb(&mut out, sig_idx as u64);
+    }
+    // v17 (#2596): each body after its length (v21: body starts directly at `nblocks`).
     let mut body = Vec::new();
     for f in &m.funcs {
         body.clear();
@@ -1354,15 +1399,17 @@ fn encode_debug_info(out: &mut Vec<u8>, di: &DebugInfo) {
 }
 
 fn encode_func(out: &mut Vec<u8>, f: &Func, object: bool, syms: &SymInterner<'_>) {
-    write_types(out, &f.params);
-    write_types(out, &f.results);
     write_uleb(out, f.blocks.len() as u64);
     for (bi, b) in f.blocks.iter().enumerate() {
         // v14 (#2454): a block header names its parent and each capture's block as a distance back
         // from the block, so a near one takes one byte. The entry's parent is itself: 0.
         let back = |of: u32| (bi as u32).wrapping_sub(of) as u64;
         write_uleb(out, back(b.parent));
-        write_types(out, &b.params);
+        // v21 (#3493): `blocks[0].params` always equals `f.params` (checked by the verifier) so
+        // omit it on the wire; the decoder seeds `blocks[0].params = f.params`.
+        if bi > 0 {
+            write_types(out, &b.params);
+        }
         write_uleb(out, b.captures.len() as u64);
         for &(blk, v) in &b.captures {
             write_uleb(out, back(blk));
@@ -1380,30 +1427,20 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
     match inst {
         // Manifest capability call, mirroring `call.cap` but carrying an import *index* (into
         // the module's import section) instead of a bound `(type_id, op)`: dispatch goes through
-        // the instance's slot binding — the bytes are never rewritten.
+        // the instance's slot binding — the bytes are never rewritten. v21 (#3492): `.sig` dropped.
         Inst::CallImport(c) => {
             out.push(self::op::CALL_IMPORT);
             write_uleb(out, c.import as u64);
-            // The consumer-local op immediate (0 for flat imports). No handle operand (v8):
-            // the slot binding identifies the capability.
             write_uleb(out, c.op as u64);
-            // Interned signature: a single `types` index (FuncType interning, #922).
-            write_uleb(out, c.sig as u64);
             write_idxs(out, &c.args);
         }
-        // v8 §7/§22 link-form symbolic call: the loader-ABI placeholder (never verifies;
-        // `resolve_imports_with` rewrites it before the gate).
+        // v8 §7/§22 link-form symbolic call (v21 #3492: `.sig` dropped).
         Inst::CallSym(c) => {
             out.push(self::op::CALL_SYM);
             write_uleb(out, c.import as u64);
-            write_uleb(out, c.sig as u64);
             write_uleb(out, c.handle as u64);
             write_idxs(out, &c.args);
         }
-        // Link-form data addresses (v9): object-dialect only. In the runnable dialect they remain
-        // a producer bug (link scaffolding that `link` rewrites to `ConstI64` before a module is
-        // finalized) — the panic keeps the old `unreachable!` contract; the "never panic"
-        // discipline governs *decode*.
         Inst::DataSelf { offset, tls } => {
             assert!(
                 object,
@@ -1438,13 +1475,11 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(self::op::REF_SYM);
             write_uleb(out, syms.get(name).0 as u64);
         }
-        // v7 dynamic-mode dispatch by type-section reference (§3.5): interface index, op,
-        // self-describing sig, runtime handle operand, args.
+        // v7 dynamic-mode dispatch by type-section reference (§3.5; v21 #3492: `.sig` dropped).
         Inst::CallImportDyn(c) => {
             out.push(self::op::CALL_IMPORT_DYN);
             write_uleb(out, c.ty as u64);
             write_uleb(out, c.op as u64);
-            write_uleb(out, c.sig as u64);
             write_uleb(out, c.handle as u64);
             write_idxs(out, &c.args);
         }
@@ -1460,9 +1495,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *import as u64);
             write_uleb(out, *handle as u64);
         }
-        // §7 capability reflection: `self.count`/`get`/`resolve`/`label`/`attest` are no longer
-        // distinct wire ops — they encode as their `call.cap CAP_SELF op N` form (the generic
-        // `Inst::CapCall` arm above).
         // v7 §3.5 reflection: intern own type entry / probe coverage of a held handle.
         Inst::CapSelfTypeId { ty } => {
             out.push(op::CAP_SELF_TYPE_ID);
@@ -1516,13 +1548,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         }
         Inst::IntUn { ty, op: o, a } => {
             out.push(un_base(*ty) + o.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::Eqz { ty, a } => {
-            out.push(match ty {
-                IntTy::I32 => op::I32_EQZ,
-                IntTy::I64 => op::I64_EQZ,
-            });
             write_uleb(out, *a as u64);
         }
         Inst::Convert { op: o, a } => {
@@ -1584,12 +1609,34 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *a as u64);
         }
         Inst::Load {
+            op: LoadOp::V128,
+            addr,
+            offset,
+        } => {
+            out.push(op::SIMD);
+            out.push(op::simd::LOAD);
+            write_uleb(out, *addr as u64);
+            write_uleb(out, *offset);
+        }
+        Inst::Load {
             op: o,
             addr,
             offset,
         } => {
             out.push(op::LOAD + o.index());
             write_uleb(out, *addr as u64);
+            write_uleb(out, *offset);
+        }
+        Inst::Store {
+            op: StoreOp::V128,
+            addr,
+            value,
+            offset,
+        } => {
+            out.push(op::SIMD);
+            out.push(op::simd::STORE);
+            write_uleb(out, *addr as u64);
+            write_uleb(out, *value as u64);
             write_uleb(out, *offset);
         }
         Inst::Store {
@@ -1609,32 +1656,34 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *src as u64);
             write_uleb(out, *len as u64);
         }
-        Inst::MemMove { dst, src, len } => {
-            out.push(op::MEM_MOVE);
-            write_uleb(out, *dst as u64);
-            write_uleb(out, *src as u64);
-            write_uleb(out, *len as u64);
-        }
         Inst::MemFill { dst, val, len } => {
             out.push(op::MEM_FILL);
             write_uleb(out, *dst as u64);
             write_uleb(out, *val as u64);
             write_uleb(out, *len as u64);
         }
-        Inst::AtomicLoad { ty, addr, offset } => {
+        Inst::AtomicLoad {
+            ty,
+            order,
+            addr,
+            offset,
+        } => {
             out.push(op::ATOMIC_LOAD);
             out.push(int_ty_byte(*ty));
+            out.push(order.index());
             write_uleb(out, *addr as u64);
             write_uleb(out, *offset);
         }
         Inst::AtomicStore {
             ty,
+            order,
             addr,
             value,
             offset,
         } => {
             out.push(op::ATOMIC_STORE);
             out.push(int_ty_byte(*ty));
+            out.push(order.index());
             write_uleb(out, *addr as u64);
             write_uleb(out, *value as u64);
             write_uleb(out, *offset);
@@ -1642,6 +1691,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         Inst::AtomicRmw {
             ty,
             op: rmw,
+            order,
             addr,
             value,
             offset,
@@ -1649,12 +1699,14 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::ATOMIC_RMW);
             out.push(int_ty_byte(*ty));
             out.push(rmw.index());
+            out.push(order.index());
             write_uleb(out, *addr as u64);
             write_uleb(out, *value as u64);
             write_uleb(out, *offset);
         }
         Inst::AtomicCmpxchg {
             ty,
+            order,
             addr,
             expected,
             replacement,
@@ -1662,6 +1714,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         } => {
             out.push(op::ATOMIC_CMPXCHG);
             out.push(int_ty_byte(*ty));
+            out.push(order.index());
             write_uleb(out, *addr as u64);
             write_uleb(out, *expected as u64);
             write_uleb(out, *replacement as u64);
@@ -1705,7 +1758,7 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(op::CONT_RESUME);
             write_uleb(out, *k as u64);
             write_uleb(out, *arg as u64);
-            out.push(*block as u8);
+            out.push(u8::from(*block));
         }
         Inst::Suspend { value } => {
             out.push(op::SUSPEND);
@@ -1714,11 +1767,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
         Inst::SetJmp { buf } => {
             out.push(op::SETJMP);
             write_uleb(out, *buf as u64);
-        }
-        Inst::LongJmp { buf, val } => {
-            out.push(op::LONGJMP);
-            write_uleb(out, *buf as u64);
-            write_uleb(out, *val as u64);
         }
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             out.push(op::THREAD_SPAWN);
@@ -1752,28 +1800,11 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             out.push(order.index());
         }
 
-        // ----- §17 SIMD (D58): prefix byte + sub-opcode -----
+        // ----- §17 SIMD (D58, consolidated #3491): prefix byte + sub-opcode -----
         Inst::ConstV128(bytes) => {
             out.push(op::SIMD);
             out.push(op::simd::CONST);
             out.extend_from_slice(bytes);
-        }
-        Inst::V128Load { addr, offset } => {
-            out.push(op::SIMD);
-            out.push(op::simd::LOAD);
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *offset);
-        }
-        Inst::V128Store {
-            addr,
-            value,
-            offset,
-        } => {
-            out.push(op::SIMD);
-            out.push(op::simd::STORE);
-            write_uleb(out, *addr as u64);
-            write_uleb(out, *value as u64);
-            write_uleb(out, *offset);
         }
         Inst::Splat { shape, a } => {
             out.push(op::SIMD);
@@ -1802,30 +1833,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *a as u64);
             write_uleb(out, *b as u64);
         }
-        Inst::VIntBin { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VINT_BIN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VIntCmp { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VINT_CMP);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VFloatCmp { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VFLOAT_CMP);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
         Inst::VShift {
             shape,
             op: o,
@@ -1839,161 +1846,6 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *a as u64);
             write_uleb(out, *amt as u64);
         }
-        Inst::VFloatBin { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VFLOAT_BIN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VFloatUn { shape, op: o, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VFLOAT_UN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VIntUn { shape, op: o, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VINT_UN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VSatBin { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VSAT_BIN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VWiden { shape, op: o, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VWIDEN);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VNarrow { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VNARROW);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VConvert { op: o, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VCONVERT);
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VPMinMax { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VPMINMAX);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VPopcnt { a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VPOPCNT);
-            write_uleb(out, *a as u64);
-        }
-        Inst::VAvgr { shape, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VAVGR);
-            out.push(shape.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VDot { a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VDOT);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VDotI8 { a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VDOT_I8);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VExtMul { shape, op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VEXTMUL);
-            out.push(shape.index());
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VExtAddPairwise { shape, signed, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VEXTADD);
-            out.push(shape.index());
-            out.push(*signed as u8);
-            write_uleb(out, *a as u64);
-        }
-        Inst::VQ15MulrSat { a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VQ15MULR);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VFma {
-            shape,
-            neg,
-            a,
-            b,
-            c,
-        } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VFMA);
-            out.push(shape.index());
-            out.push(*neg as u8);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-            write_uleb(out, *c as u64);
-        }
-        Inst::VAnyTrue { a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VANY_TRUE);
-            write_uleb(out, *a as u64);
-        }
-        Inst::VAllTrue { shape, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VALL_TRUE);
-            out.push(shape.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VBitmask { shape, a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VBITMASK);
-            out.push(shape.index());
-            write_uleb(out, *a as u64);
-        }
-        Inst::VBitBin { op: o, a, b } => {
-            out.push(op::SIMD);
-            out.push(op::simd::VBIT_BIN);
-            out.push(o.index());
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-        }
-        Inst::VNot { a } => {
-            out.push(op::SIMD);
-            out.push(op::simd::NOT);
-            write_uleb(out, *a as u64);
-        }
-        Inst::Bitselect { a, b, mask } => {
-            out.push(op::SIMD);
-            out.push(op::simd::BITSELECT);
-            write_uleb(out, *a as u64);
-            write_uleb(out, *b as u64);
-            write_uleb(out, *mask as u64);
-        }
         Inst::Shuffle { lanes, a, b } => {
             out.push(op::SIMD);
             out.push(op::simd::SHUFFLE);
@@ -2001,11 +1853,125 @@ fn encode_inst(out: &mut Vec<u8>, inst: &Inst, object: bool, syms: &SymInterner<
             write_uleb(out, *a as u64);
             write_uleb(out, *b as u64);
         }
-        Inst::Swizzle { a, b } => {
+        Inst::VUn { op: u, a } => {
             out.push(op::SIMD);
-            out.push(op::simd::SWIZZLE);
+            match *u {
+                VUnOp::Int(shape, o) => {
+                    out.push(op::simd::VINT_UN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VUnOp::Float(shape, o) => {
+                    out.push(op::simd::VFLOAT_UN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VUnOp::Widen(shape, o) => {
+                    out.push(op::simd::VWIDEN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VUnOp::Convert(o) => {
+                    out.push(op::simd::VCONVERT);
+                    out.push(o.index());
+                }
+                VUnOp::Popcnt => out.push(op::simd::VPOPCNT),
+                VUnOp::ExtAddPairwise { shape, signed } => {
+                    out.push(op::simd::VEXTADD);
+                    out.push(shape.index());
+                    out.push(signed as u8);
+                }
+                VUnOp::Not => out.push(op::simd::NOT),
+            }
+            write_uleb(out, *a as u64);
+        }
+        Inst::VBin { op: b, a, b: rhs } => {
+            out.push(op::SIMD);
+            match *b {
+                VBinOp::Int(shape, o) => {
+                    out.push(op::simd::VINT_BIN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::IntCmp(shape, o) => {
+                    out.push(op::simd::VINT_CMP);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::Float(shape, o) => {
+                    out.push(op::simd::VFLOAT_BIN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::FloatCmp(shape, o) => {
+                    out.push(op::simd::VFLOAT_CMP);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::Sat(shape, o) => {
+                    out.push(op::simd::VSAT_BIN);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::Narrow(shape, o) => {
+                    out.push(op::simd::VNARROW);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::PMinMax(shape, o) => {
+                    out.push(op::simd::VPMINMAX);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::Avgr(shape) => {
+                    out.push(op::simd::VAVGR);
+                    out.push(shape.index());
+                }
+                VBinOp::Dot => out.push(op::simd::VDOT),
+                VBinOp::DotI8 => out.push(op::simd::VDOT_I8),
+                VBinOp::ExtMul(shape, o) => {
+                    out.push(op::simd::VEXTMUL);
+                    out.push(shape.index());
+                    out.push(o.index());
+                }
+                VBinOp::Q15MulrSat => out.push(op::simd::VQ15MULR),
+                VBinOp::Bit(o) => {
+                    out.push(op::simd::VBIT_BIN);
+                    out.push(o.index());
+                }
+                VBinOp::Swizzle => out.push(op::simd::SWIZZLE),
+            }
+            write_uleb(out, *a as u64);
+            write_uleb(out, *rhs as u64);
+        }
+        Inst::VTernary { op: t, a, b, c } => {
+            out.push(op::SIMD);
+            match *t {
+                VTernaryOp::Bitselect => out.push(op::simd::BITSELECT),
+                VTernaryOp::Fma { shape, neg } => {
+                    out.push(op::simd::VFMA);
+                    out.push(shape.index());
+                    out.push(neg as u8);
+                }
+            }
             write_uleb(out, *a as u64);
             write_uleb(out, *b as u64);
+            write_uleb(out, *c as u64);
+        }
+        Inst::VReduce { op: r, a } => {
+            out.push(op::SIMD);
+            match *r {
+                VReduceOp::AnyTrue => out.push(op::simd::VANY_TRUE),
+                VReduceOp::AllTrue(shape) => {
+                    out.push(op::simd::VALL_TRUE);
+                    out.push(shape.index());
+                }
+                VReduceOp::Bitmask(shape) => {
+                    out.push(op::simd::VBITMASK);
+                    out.push(shape.index());
+                }
+            }
+            write_uleb(out, *a as u64);
         }
     }
 }
@@ -2036,11 +2002,13 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
     }
     Ok(StreamInst::Plain(match sub {
         op::simd::CONST => Inst::ConstV128(dec_byte16(c)?),
-        op::simd::LOAD => Inst::V128Load {
+        op::simd::LOAD => Inst::Load {
+            op: LoadOp::V128,
             addr: c.idx()?,
             offset: c.uleb()?,
         },
-        op::simd::STORE => Inst::V128Store {
+        op::simd::STORE => Inst::Store {
+            op: StoreOp::V128,
             addr: c.idx()?,
             value: c.idx()?,
             offset: c.uleb()?,
@@ -2061,36 +2029,6 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             a: c.idx()?,
             b: c.idx()?,
         },
-        op::simd::VINT_BIN => {
-            let shape = dec_shape(c)?;
-            let ob = c.byte()?;
-            Inst::VIntBin {
-                shape,
-                op: VIntBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
-                a: c.idx()?,
-                b: c.idx()?,
-            }
-        }
-        op::simd::VINT_CMP => {
-            let shape = dec_shape(c)?;
-            let ob = c.byte()?;
-            Inst::VIntCmp {
-                shape,
-                op: VICmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
-                a: c.idx()?,
-                b: c.idx()?,
-            }
-        }
-        op::simd::VFLOAT_CMP => {
-            let shape = dec_shape(c)?;
-            let ob = c.byte()?;
-            Inst::VFloatCmp {
-                shape,
-                op: VFCmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
-                a: c.idx()?,
-                b: c.idx()?,
-            }
-        }
         op::simd::VSHIFT => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
@@ -2101,12 +2039,42 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
                 amt: c.idx()?,
             }
         }
+        op::simd::VINT_BIN => {
+            let shape = dec_shape(c)?;
+            let ob = c.byte()?;
+            let op = VIntBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::Int(shape, op),
+                a: c.idx()?,
+                b: c.idx()?,
+            }
+        }
+        op::simd::VINT_CMP => {
+            let shape = dec_shape(c)?;
+            let ob = c.byte()?;
+            let op = VICmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::IntCmp(shape, op),
+                a: c.idx()?,
+                b: c.idx()?,
+            }
+        }
+        op::simd::VFLOAT_CMP => {
+            let shape = dec_shape(c)?;
+            let ob = c.byte()?;
+            let op = VFCmpOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::FloatCmp(shape, op),
+                a: c.idx()?,
+                b: c.idx()?,
+            }
+        }
         op::simd::VFLOAT_BIN => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VFloatBin {
-                shape,
-                op: VFloatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VFloatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::Float(shape, op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
@@ -2114,27 +2082,27 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
         op::simd::VFLOAT_UN => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VFloatUn {
-                shape,
-                op: VFloatUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VFloatUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VUn {
+                op: VUnOp::Float(shape, op),
                 a: c.idx()?,
             }
         }
         op::simd::VINT_UN => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VIntUn {
-                shape,
-                op: VIntUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VIntUnOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VUn {
+                op: VUnOp::Int(shape, op),
                 a: c.idx()?,
             }
         }
         op::simd::VSAT_BIN => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VSatBin {
-                shape,
-                op: VSatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VSatBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::Sat(shape, op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
@@ -2142,59 +2110,65 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
         op::simd::VWIDEN => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VWiden {
-                shape,
-                op: VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VUn {
+                op: VUnOp::Widen(shape, op),
                 a: c.idx()?,
             }
         }
         op::simd::VNARROW => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VNarrow {
-                shape,
-                op: VNarrowOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VNarrowOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::Narrow(shape, op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
         }
         op::simd::VCONVERT => {
             let ob = c.byte()?;
-            Inst::VConvert {
-                op: VCvtOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VCvtOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VUn {
+                op: VUnOp::Convert(op),
                 a: c.idx()?,
             }
         }
         op::simd::VPMINMAX => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VPMinMax {
-                shape,
-                op: VPMinMaxOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VPMinMaxOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::PMinMax(shape, op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
         }
-        op::simd::VPOPCNT => Inst::VPopcnt { a: c.idx()? },
-        op::simd::VAVGR => Inst::VAvgr {
-            shape: dec_shape(c)?,
+        op::simd::VPOPCNT => Inst::VUn {
+            op: VUnOp::Popcnt,
+            a: c.idx()?,
+        },
+        op::simd::VAVGR => Inst::VBin {
+            op: VBinOp::Avgr(dec_shape(c)?),
             a: c.idx()?,
             b: c.idx()?,
         },
-        op::simd::VDOT => Inst::VDot {
+        op::simd::VDOT => Inst::VBin {
+            op: VBinOp::Dot,
             a: c.idx()?,
             b: c.idx()?,
         },
-        op::simd::VDOT_I8 => Inst::VDotI8 {
+        op::simd::VDOT_I8 => Inst::VBin {
+            op: VBinOp::DotI8,
             a: c.idx()?,
             b: c.idx()?,
         },
         op::simd::VEXTMUL => {
             let shape = dec_shape(c)?;
             let ob = c.byte()?;
-            Inst::VExtMul {
-                shape,
-                op: VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VWidenOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::ExtMul(shape, op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
@@ -2202,51 +2176,59 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
         op::simd::VEXTADD => {
             let shape = dec_shape(c)?;
             let signed = c.byte()? != 0;
-            Inst::VExtAddPairwise {
-                shape,
-                signed,
+            Inst::VUn {
+                op: VUnOp::ExtAddPairwise { shape, signed },
                 a: c.idx()?,
             }
         }
-        op::simd::VQ15MULR => Inst::VQ15MulrSat {
+        op::simd::VQ15MULR => Inst::VBin {
+            op: VBinOp::Q15MulrSat,
             a: c.idx()?,
             b: c.idx()?,
         },
         op::simd::VFMA => {
             let shape = dec_shape(c)?;
             let neg = c.byte()? != 0;
-            Inst::VFma {
-                shape,
-                neg,
+            Inst::VTernary {
+                op: VTernaryOp::Fma { shape, neg },
                 a: c.idx()?,
                 b: c.idx()?,
                 c: c.idx()?,
             }
         }
-        op::simd::VANY_TRUE => Inst::VAnyTrue { a: c.idx()? },
-        op::simd::VALL_TRUE => Inst::VAllTrue {
-            shape: dec_shape(c)?,
+        op::simd::VANY_TRUE => Inst::VReduce {
+            op: VReduceOp::AnyTrue,
             a: c.idx()?,
         },
-        op::simd::VBITMASK => Inst::VBitmask {
-            shape: dec_shape(c)?,
+        op::simd::VALL_TRUE => Inst::VReduce {
+            op: VReduceOp::AllTrue(dec_shape(c)?),
+            a: c.idx()?,
+        },
+        op::simd::VBITMASK => Inst::VReduce {
+            op: VReduceOp::Bitmask(dec_shape(c)?),
             a: c.idx()?,
         },
         op::simd::VBIT_BIN => {
             let ob = c.byte()?;
-            Inst::VBitBin {
-                op: VBitBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?,
+            let op = VBitBinOp::from_index(ob).ok_or(DecodeError::BadOpcode(ob))?;
+            Inst::VBin {
+                op: VBinOp::Bit(op),
                 a: c.idx()?,
                 b: c.idx()?,
             }
         }
-        op::simd::NOT => Inst::VNot { a: c.idx()? },
-        op::simd::BITSELECT => Inst::Bitselect {
+        op::simd::NOT => Inst::VUn {
+            op: VUnOp::Not,
+            a: c.idx()?,
+        },
+        op::simd::BITSELECT => Inst::VTernary {
+            op: VTernaryOp::Bitselect,
             a: c.idx()?,
             b: c.idx()?,
-            mask: c.idx()?,
+            c: c.idx()?,
         },
-        op::simd::SWIZZLE => Inst::Swizzle {
+        op::simd::SWIZZLE => Inst::VBin {
+            op: VBinOp::Swizzle,
             a: c.idx()?,
             b: c.idx()?,
         },
@@ -2296,13 +2278,43 @@ fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
             targets,
             default,
         } => {
+            // v21 (#3493): run-length-encoded `br_table`: `idx`, `default`, `table_len`, `nruns`,
+            // then `nruns` × `(run_len, is_default ? 1 : (0, edge))`. Compresses sparse C switches
+            // dramatically while letting streaming verifiers check each unique run once.
             out.push(op::BR_TABLE);
             write_uleb(out, *idx as u64);
-            write_uleb(out, targets.len() as u64);
-            for (t, args) in targets {
-                write_edge(out, *t, args);
-            }
             write_edge(out, default.0, &default.1);
+            write_uleb(out, targets.len() as u64);
+            let mut runs: Vec<(u64, Option<&temen_ir::Edge>)> = Vec::new();
+            let mut i = 0;
+            while i < targets.len() {
+                let start = i;
+                let cur = &targets[start];
+                i += 1;
+                while i < targets.len()
+                    && (i - start) < MAX_BR_TABLE_RUN as usize
+                    && &targets[i] == cur
+                {
+                    i += 1;
+                }
+                let run_len = (i - start) as u64;
+                if cur == default {
+                    runs.push((run_len, None));
+                } else {
+                    runs.push((run_len, Some(cur)));
+                }
+            }
+            write_uleb(out, runs.len() as u64);
+            for (run_len, edge) in runs {
+                write_uleb(out, run_len);
+                match edge {
+                    Some((target, args)) => {
+                        out.push(0);
+                        write_edge(out, *target, args);
+                    }
+                    None => out.push(1),
+                }
+            }
         }
         Terminator::Return(vals) => {
             out.push(op::RETURN);
@@ -2319,6 +2331,11 @@ fn encode_term(out: &mut Vec<u8>, t: &Terminator) {
             write_uleb(out, *ty as u64);
             write_uleb(out, *idx as u64);
             write_idxs(out, args);
+        }
+        Terminator::LongJmp { buf, val } => {
+            out.push(op::TERM_LONGJMP);
+            write_uleb(out, *buf as u64);
+            write_uleb(out, *val as u64);
         }
         Terminator::Unreachable => out.push(op::UNREACHABLE),
     }
@@ -2536,9 +2553,17 @@ impl ValSpan {
 /// One branch edge in a [`StreamTerm`]: target block plus argument span into [`FuncStream::vals`].
 pub type StreamEdge = (BlockIdx, ValSpan);
 
+/// One run in a run-length-encoded `br_table` (`#3493`): repeats `edge` (`None` = the `default`
+/// edge) `run_len` consecutive times (`run_len >= 1`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StreamBrTableRun {
+    pub run_len: u32,
+    pub edge: Option<StreamEdge>,
+}
+
 /// Zero-allocation streamed IR instruction (`#3473`).
 ///
-/// The ~70 fixed-size non-allocating opcodes travel inline as [`StreamInst::Plain`] (identical to
+/// Fixed-size non-allocating opcodes travel inline as [`StreamInst::Plain`] (identical to
 /// [`Inst`], zero heap allocations), while the 9 variable-length / boxed opcodes reference their
 /// arguments via [`ValSpan`] into [`FuncStream`]'s reusable scratch buffer and borrow symbol byte
 /// slices directly from the wire input `&'a [u8]`.
@@ -2567,12 +2592,10 @@ pub enum StreamInst<'a> {
     CallImport {
         import: u32,
         op: u32,
-        sig: u32,
         args: ValSpan,
     },
     CallSym {
         import: u32,
-        sig: u32,
         handle: ValIdx,
         args: ValSpan,
     },
@@ -2585,7 +2608,6 @@ pub enum StreamInst<'a> {
     CallImportDyn {
         ty: u32,
         op: u32,
-        sig: u32,
         handle: ValIdx,
         args: ValSpan,
     },
@@ -2626,25 +2648,19 @@ impl StreamInst<'_> {
                 handle,
                 args: args.slice(vals).into(),
             })),
-            StreamInst::CallImport {
-                import,
-                op,
-                sig,
-                args,
-            } => Inst::CallImport(Box::new(temen_ir::CallImport {
-                import,
-                op,
-                sig,
-                args: args.slice(vals).into(),
-            })),
+            StreamInst::CallImport { import, op, args } => {
+                Inst::CallImport(Box::new(temen_ir::CallImport {
+                    import,
+                    op,
+                    args: args.slice(vals).into(),
+                }))
+            }
             StreamInst::CallSym {
                 import,
-                sig,
                 handle,
                 args,
             } => Inst::CallSym(Box::new(temen_ir::CallSym {
                 import,
-                sig,
                 handle,
                 args: args.slice(vals).into(),
             })),
@@ -2658,13 +2674,11 @@ impl StreamInst<'_> {
             StreamInst::CallImportDyn {
                 ty,
                 op,
-                sig,
                 handle,
                 args,
             } => Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
                 ty,
                 op,
-                sig,
                 handle,
                 args: args.slice(vals).into(),
             })),
@@ -2678,7 +2692,7 @@ impl StreamInst<'_> {
 }
 
 /// Zero-allocation streamed block terminator (`#3473`). Argument lists live in [`FuncStream::vals`]
-/// and `BrTable` targets live in [`FuncStream::edges`].
+/// and `BrTable` runs live in [`FuncStream::br_table_runs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StreamTerm {
     Br {
@@ -2694,7 +2708,8 @@ pub enum StreamTerm {
     },
     BrTable {
         idx: ValIdx,
-        targets_len: u32,
+        table_len: u32,
+        runs_len: u32,
         default: StreamEdge,
     },
     Return(ValSpan),
@@ -2707,12 +2722,16 @@ pub enum StreamTerm {
         idx: ValIdx,
         args: ValSpan,
     },
+    LongJmp {
+        buf: ValIdx,
+        val: ValIdx,
+    },
     Unreachable,
 }
 
 impl StreamTerm {
     /// Materialize an owned [`Terminator`] from this streamed terminator and its scratch buffers.
-    fn into_terminator(self, vals: &[ValIdx], edges: &[StreamEdge]) -> Terminator {
+    fn into_terminator(self, vals: &[ValIdx], runs: &[StreamBrTableRun]) -> Terminator {
         match self {
             StreamTerm::Br { target, args } => Terminator::Br {
                 target,
@@ -2733,16 +2752,33 @@ impl StreamTerm {
             },
             StreamTerm::BrTable {
                 idx,
-                targets_len,
+                table_len,
+                runs_len,
                 default,
-            } => Terminator::BrTable {
-                idx,
-                targets: edges[..targets_len as usize]
-                    .iter()
-                    .map(|&(t, a)| (t, a.slice(vals).to_vec()))
-                    .collect(),
-                default: (default.0, default.1.slice(vals).to_vec()),
-            },
+            } => {
+                let default_edge = (default.0, default.1.slice(vals).to_vec());
+                let mut targets = Vec::with_capacity(table_len as usize);
+                for run in &runs[..runs_len as usize] {
+                    match run.edge {
+                        Some((t, a)) => {
+                            let edge = (t, a.slice(vals).to_vec());
+                            for _ in 0..run.run_len {
+                                targets.push(edge.clone());
+                            }
+                        }
+                        None => {
+                            for _ in 0..run.run_len {
+                                targets.push(default_edge.clone());
+                            }
+                        }
+                    }
+                }
+                Terminator::BrTable {
+                    idx,
+                    targets,
+                    default: default_edge,
+                }
+            }
             StreamTerm::Return(args) => Terminator::Return(args.slice(vals).to_vec()),
             StreamTerm::ReturnCall { func, args } => Terminator::ReturnCall {
                 func,
@@ -2753,16 +2789,18 @@ impl StreamTerm {
                 idx,
                 args: args.slice(vals).to_vec(),
             },
+            StreamTerm::LongJmp { buf, val } => Terminator::LongJmp { buf, val },
             StreamTerm::Unreachable => Terminator::Unreachable,
         }
     }
 }
 
-/// Zero-AST scanned view of a wire-encoded module (`#3416`, flat signature pool `#3473`): all
-/// module-level sections are decoded, the optional trailing debug section is syntax-validated, and
-/// each v17 function body is kept as its raw `&'a [u8]` slice together with its `(params, results)`
-/// signature stored in one contiguous flat `sig_types` pool — avoiding upfront `Vec<Func>` /
-/// `Vec<Block>` / `Vec<Inst>` and per-function signature heap allocations.
+/// Zero-AST scanned view of a wire-encoded module (`#3416`, flat interned signature pool `#3493`):
+/// all module-level sections are decoded, the optional trailing debug section is syntax-validated,
+/// and each v21 function body is kept as its raw `&'a [u8]` slice (starting directly at `nblocks`)
+/// together with its interned `(params, results)` signature in one contiguous flat `sig_types`
+/// pool — avoiding upfront `Vec<Func>` / `Vec<Block>` / `Vec<Inst>` and per-function signature
+/// heap allocations.
 pub struct ScannedModule<'a> {
     pub object: bool,
     pub memory: Option<Memory>,
@@ -2784,15 +2822,15 @@ pub struct ScannedModule<'a> {
     /// v20 (#3472): object-dialect header PIC facts (present iff `object == true`), verified
     /// fail-closed against all function bodies by `temen_verify::verify_scanned_module`.
     pub header_pic_facts: Option<HeaderPicFacts>,
-    /// Flat contiguous pool of all function `(params, results)` types (`#3473`).
+    /// Flat contiguous pool of deduplicated function `(params, results)` types (`#3493`).
     sig_types: Vec<ValType>,
-    /// Per-function `(params_start, params_end, results_end)` offsets into `sig_types`.
+    /// Per unique signature `(params_start, params_end, results_end)` offsets into `sig_types`.
     sig_spans: Vec<(u32, u32, u32)>,
-    /// Raw v17 byte slice for each function body (`0..func_count()`).
+    /// Per function (`0..func_count()`) index into `sig_spans` (validated `< sig_spans.len()`).
+    func_sigs: Vec<u32>,
+    /// Raw v21 byte slice for each function body (`0..func_count()`), starting directly at
+    /// `nblocks`.
     pub bodies: Vec<&'a [u8]>,
-    /// Byte offset inside each `bodies[i]` immediately after `(params, results)` where `nblocks`
-    /// begins, so streaming verifiers skip re-decoding the signature header.
-    pub body_blocks_off: Vec<usize>,
     pub debug_info: Option<DebugInfo>,
 }
 
@@ -2800,13 +2838,14 @@ impl<'a> ScannedModule<'a> {
     /// Number of functions declared in this module/unit.
     #[inline]
     pub fn func_count(&self) -> usize {
-        self.sig_spans.len()
+        self.func_sigs.len()
     }
 
     /// Parameter and result type slices for function `idx`.
     #[inline]
     pub fn func_sig(&self, idx: usize) -> Option<(&[ValType], &[ValType])> {
-        let &(p_lo, p_hi, r_hi) = self.sig_spans.get(idx)?;
+        let &si = self.func_sigs.get(idx)?;
+        let &(p_lo, p_hi, r_hi) = self.sig_spans.get(si as usize)?;
         Some((
             &self.sig_types[p_lo as usize..p_hi as usize],
             &self.sig_types[p_hi as usize..r_hi as usize],
@@ -2816,25 +2855,28 @@ impl<'a> ScannedModule<'a> {
     /// Parameter type slice for function `idx`.
     #[inline]
     pub fn func_params(&self, idx: usize) -> &[ValType] {
-        let (p_lo, p_hi, _) = self.sig_spans[idx];
+        let (p_lo, p_hi, _) = self.sig_spans[self.func_sigs[idx] as usize];
         &self.sig_types[p_lo as usize..p_hi as usize]
     }
 
     /// Result type slice for function `idx`.
     #[inline]
     pub fn func_results(&self, idx: usize) -> &[ValType] {
-        let (_, p_hi, r_hi) = self.sig_spans[idx];
+        let (_, p_hi, r_hi) = self.sig_spans[self.func_sigs[idx] as usize];
         &self.sig_types[p_hi as usize..r_hi as usize]
     }
 
     /// Materialize empty-body signature-only [`Func`] stubs (for lazy wire-backed modules).
     pub fn stub_funcs(&self) -> Vec<Func> {
-        self.sig_spans
+        self.func_sigs
             .iter()
-            .map(|&(p_lo, p_hi, r_hi)| Func {
-                params: self.sig_types[p_lo as usize..p_hi as usize].to_vec(),
-                results: self.sig_types[p_hi as usize..r_hi as usize].to_vec(),
-                blocks: Vec::new(),
+            .map(|&si| {
+                let (p_lo, p_hi, r_hi) = self.sig_spans[si as usize];
+                Func {
+                    params: self.sig_types[p_lo as usize..p_hi as usize].to_vec(),
+                    results: self.sig_types[p_hi as usize..r_hi as usize].to_vec(),
+                    blocks: Vec::new(),
+                }
             })
             .collect()
     }
@@ -2848,13 +2890,14 @@ impl<'a> ScannedModule<'a> {
     /// compilation, `#3411` / `#3416`).
     pub fn decode_func(&self, idx: usize) -> Result<Func, DecodeError> {
         let body = *self.bodies.get(idx).ok_or(DecodeError::UnexpectedEof)?;
-        decode_func_body(body, self.object, self.syms.as_ref())
+        let (params, results) = self.func_sig(idx).ok_or(DecodeError::UnexpectedEof)?;
+        decode_func_body(body, params, results, self.object, self.syms.as_ref())
     }
 
     /// Return the canonical [`temen_ir::PicLayout`] and [`temen_ir::pic_unit_flags`] bitmask
     /// matching `PicLayout::from_module` + `pic_unit_flags`.
     ///
-    /// For v20 object units (`header_pic_facts.is_some()`), this runs in **O(header)** with zero
+    /// For v20+ object units (`header_pic_facts.is_some()`), this runs in **O(header)** with zero
     /// function-body scanning (`#3472`). For runnable modules scanned via `scan_unit`, falls back
     /// to streaming function bodies once via [`FuncStream`].
     pub fn scan_pic_facts(&self) -> Result<(temen_ir::PicLayout, u8), DecodeError> {
@@ -2904,7 +2947,7 @@ impl<'a> ScannedModule<'a> {
         let mut captures = Vec::new();
         let syms = self.syms.as_ref();
         for (fi, &body) in self.bodies.iter().enumerate() {
-            stream.open(body, self.body_blocks_off[fi], self.object, syms)?;
+            stream.open(body, self.func_params(fi), self.object, syms)?;
             while let Some((_bi, _parent, ninsts)) =
                 stream.next_block(&mut params, &mut captures)?
             {
@@ -2943,7 +2986,7 @@ impl<'a> ScannedModule<'a> {
                         ) => {
                             flags |= temen_ir::pic_flag::USES_FIBERS;
                         }
-                        StreamInst::Plain(Inst::SetJmp { .. } | Inst::LongJmp { .. }) => {
+                        StreamInst::Plain(Inst::SetJmp { .. }) => {
                             flags |= temen_ir::pic_flag::USES_SETJMP;
                         }
                         StreamInst::Plain(Inst::DataSelf { tls: true, .. }) => {
@@ -2956,7 +2999,9 @@ impl<'a> ScannedModule<'a> {
                         _ => {}
                     }
                 }
-                let _ = stream.read_term()?;
+                if matches!(stream.read_term()?, StreamTerm::LongJmp { .. }) {
+                    flags |= temen_ir::pic_flag::USES_SETJMP;
+                }
             }
             stream.finish()?;
         }
@@ -2972,7 +3017,7 @@ impl<'a> ScannedModule<'a> {
         ))
     }
 
-    /// O(header) deduplicated `(exported_symbols, needed_symbols)` summary for a v20 object unit
+    /// O(header) deduplicated `(exported_symbols, needed_symbols)` summary for a v20+ object unit
     /// (`#3472`), matching `CompiledLibrary::symbol_summary()` without compiling or scanning any
     /// function bodies. Returns `None` for non-object modules.
     pub fn unit_symbol_summary(
@@ -3025,6 +3070,9 @@ impl<'a> ScannedModule<'a> {
         let bytes = self.body_bytes();
         let funcs = decode_funcs(
             &self.bodies,
+            &self.sig_types,
+            &self.sig_spans,
+            &self.func_sigs,
             self.object,
             self.syms.as_ref(),
             temen_ir::par::threads(bytes >= 1 << 16),
@@ -3058,14 +3106,17 @@ pub fn scan_unit(bytes: &[u8]) -> Result<ScannedModule<'_>, DecodeError> {
     scan_impl(bytes, true)
 }
 
-/// Decode one standalone v20 function body slice into an owned [`Func`].
+/// Decode one standalone v21 function body slice (starting at `nblocks`) into an owned [`Func`],
+/// given its signature `(params, results)` from the module's interned signature pool (`#3493`).
 pub fn decode_func_body(
     body: &[u8],
+    params: &[ValType],
+    results: &[ValType],
     object: bool,
     syms: SymTableRef<'_>,
 ) -> Result<Func, DecodeError> {
     let mut c = Cursor::new(body);
-    let f = decode_func(&mut c, object, syms)?;
+    let f = decode_func(&mut c, params, results, object, syms)?;
     if c.at_end() {
         Ok(f)
     } else {
@@ -3073,17 +3124,18 @@ pub fn decode_func_body(
     }
 }
 
-/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`): walks a
-/// function body block by block and instruction by instruction using reusable scratch buffers with
-/// zero per-block, per-instruction, or per-terminator heap allocations.
+/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`, `#3493`):
+/// walks a function body block by block and instruction by instruction using reusable scratch
+/// buffers with zero per-block, per-instruction, or per-terminator heap allocations.
 pub struct FuncStream<'a> {
     c: Cursor<'a>,
+    func_params: &'a [ValType],
     object: bool,
     syms: SymTableRef<'a>,
     nblocks: usize,
     next_bi: u32,
     vals: Vec<ValIdx>,
-    edges: Vec<StreamEdge>,
+    br_runs: Vec<StreamBrTableRun>,
 }
 
 impl Default for FuncStream<'_> {
@@ -3097,26 +3149,28 @@ impl<'a> FuncStream<'a> {
     pub fn new() -> Self {
         Self {
             c: Cursor::new(&[]),
+            func_params: &[],
             object: false,
             syms: SymTableRef::empty(),
             nblocks: 0,
             next_bi: 0,
             vals: Vec::new(),
-            edges: Vec::new(),
+            br_runs: Vec::new(),
         }
     }
 
-    /// Position this stream at the block-count field of `body` (`blocks_off` from
-    /// [`ScannedModule::body_blocks_off`]) and return `nblocks`.
+    /// Position this stream at the start of v21 `body` (`nblocks`) with its module-level
+    /// `func_params` (used to seed `blocks[0].params` in v21, `#3493`), and return `nblocks`.
     pub fn open(
         &mut self,
         body: &'a [u8],
-        blocks_off: usize,
+        func_params: &'a [ValType],
         object: bool,
         syms: SymTableRef<'a>,
     ) -> Result<usize, DecodeError> {
         self.c.bytes = body;
-        self.c.pos = blocks_off;
+        self.c.pos = 0;
+        self.func_params = func_params;
         self.object = object;
         self.syms = syms;
         self.next_bi = 0;
@@ -3138,9 +3192,14 @@ impl<'a> FuncStream<'a> {
         self.next_bi += 1;
         let parent = self.c.block_back(bi)?;
         params_out.clear();
-        let nparams = self.c.count()?;
-        for _ in 0..nparams {
-            params_out.push(decode_type(&mut self.c)?);
+        if bi == 0 {
+            // v21 (#3493): entry block params are omitted on the wire and seeded from `f.params`.
+            params_out.extend_from_slice(self.func_params);
+        } else {
+            let nparams = self.c.count()?;
+            for _ in 0..nparams {
+                params_out.push(decode_type(&mut self.c)?);
+            }
         }
         captures_out.clear();
         let ncaptures = self.c.count()?;
@@ -3164,8 +3223,8 @@ impl<'a> FuncStream<'a> {
     #[inline]
     pub fn read_term(&mut self) -> Result<StreamTerm, DecodeError> {
         self.vals.clear();
-        self.edges.clear();
-        decode_term_stream(&mut self.c, &mut self.vals, &mut self.edges)
+        self.br_runs.clear();
+        decode_term_stream(&mut self.c, &mut self.vals, &mut self.br_runs)
     }
 
     /// Resolve a [`ValSpan`] returned by the most recent [`Self::next_inst`] or
@@ -3175,10 +3234,11 @@ impl<'a> FuncStream<'a> {
         span.slice(&self.vals)
     }
 
-    /// `BrTable` target edges decoded by the most recent [`Self::read_term`] call.
+    /// `BrTable` run-length-encoded runs decoded by the most recent [`Self::read_term`] call
+    /// (`#3493`).
     #[inline]
-    pub fn edges(&self) -> &[StreamEdge] {
-        &self.edges
+    pub fn br_table_runs(&self) -> &[StreamBrTableRun] {
+        &self.br_runs
     }
 
     /// Verify that the function body slice has zero trailing bytes.
@@ -3490,29 +3550,21 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
     } else {
         None
     };
-    // v17 (#2596): each body after its length. The lengths come first, so every body is found
-    // without decoding the ones before it; scan only each body's `(params, results)` header here.
-    let nfuncs = c.count()?;
-    let mut bodies: Vec<&[u8]> = Vec::new();
-    for _ in 0..nfuncs {
-        let n = c.count()?;
-        bodies.push(c.take(n)?);
-    }
+    // v21 (#3493): module-level interned function signature pool + per-function signature index
+    // table, followed by length-prefixed function bodies (starting directly at `nblocks`).
+    let nsigs = c.count()?;
     let mut sig_types = Vec::new();
-    let mut sig_spans = Vec::with_capacity(bodies.len());
-    let mut body_blocks_off = Vec::with_capacity(bodies.len());
-    let mut sig_cur = Cursor::new(&[]);
-    for &body in &bodies {
-        (sig_cur.bytes, sig_cur.pos) = (body, 0);
+    let mut sig_spans = Vec::with_capacity(nsigs);
+    for _ in 0..nsigs {
         let p_lo = sig_types.len();
-        let nparams = sig_cur.count()?;
+        let nparams = c.count()?;
         for _ in 0..nparams {
-            sig_types.push(decode_type(&mut sig_cur)?);
+            sig_types.push(decode_type(&mut c)?);
         }
         let p_hi = sig_types.len();
-        let nresults = sig_cur.count()?;
+        let nresults = c.count()?;
         for _ in 0..nresults {
-            sig_types.push(decode_type(&mut sig_cur)?);
+            sig_types.push(decode_type(&mut c)?);
         }
         let r_hi = sig_types.len();
         sig_spans.push((
@@ -3520,7 +3572,22 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
             u32::try_from(p_hi).map_err(|_| DecodeError::CountTooLarge)?,
             u32::try_from(r_hi).map_err(|_| DecodeError::CountTooLarge)?,
         ));
-        body_blocks_off.push(sig_cur.pos);
+    }
+    let nfuncs = c.count()?;
+    let mut func_sigs: Vec<u32> = Vec::with_capacity(nfuncs);
+    for _ in 0..nfuncs {
+        let si = c.idx()?;
+        if (si as usize) >= sig_spans.len() {
+            return Err(DecodeError::BadFuncSig(si));
+        }
+        func_sigs.push(si);
+    }
+    // v17 (#2596): each body after its length. The lengths come first, so every body is found
+    // without decoding the ones before it; in v21 bodies start directly at `nblocks`.
+    let mut bodies: Vec<&[u8]> = Vec::with_capacity(nfuncs);
+    for _ in 0..nfuncs {
+        let n = c.count()?;
+        bodies.push(c.take(n)?);
     }
     // Optional strippable debug section (mirrors the encoder): present iff bytes remain after the
     // funcs. Strippable and untrusted-for-escape (§2a) — the verifier ignores it.
@@ -3555,8 +3622,8 @@ fn scan_impl(bytes: &[u8], allow_object: bool) -> Result<ScannedModule<'_>, Deco
         header_pic_facts,
         sig_types,
         sig_spans,
+        func_sigs,
         bodies,
-        body_blocks_off,
         debug_info,
     })
 }
@@ -3744,13 +3811,19 @@ fn decode_debug_info(c: &mut Cursor) -> Result<DebugInfo, DecodeError> {
 /// body's, the one an in-order decode meets first ([`temen_ir::par::try_each`]).
 fn decode_funcs<'a>(
     bodies: &[&'a [u8]],
+    sig_types: &[ValType],
+    sig_spans: &[(u32, u32, u32)],
+    func_sigs: &[u32],
     object: bool,
     syms: SymTableRef<'a>,
     threads: usize,
 ) -> Result<Vec<Func>, DecodeError> {
     let each = |c: &mut Cursor<'a>, i: usize| {
         (c.bytes, c.pos) = (bodies[i], 0);
-        let f = decode_func(c, object, syms)?;
+        let (p_lo, p_hi, r_hi) = sig_spans[func_sigs[i] as usize];
+        let params = &sig_types[p_lo as usize..p_hi as usize];
+        let results = &sig_types[p_hi as usize..r_hi as usize];
+        let f = decode_func(c, params, results, object, syms)?;
         match c.at_end() {
             true => Ok(f),
             false => Err(DecodeError::TrailingBytes),
@@ -3761,11 +3834,11 @@ fn decode_funcs<'a>(
 
 fn decode_func<'a>(
     c: &mut Cursor<'a>,
+    params: &[ValType],
+    results: &[ValType],
     object: bool,
     syms: SymTableRef<'a>,
 ) -> Result<Func, DecodeError> {
-    let params = decode_types(c)?;
-    let results = decode_types(c)?;
     let nblocks = c.count()?;
     let mut bi = 0;
     let blocks = c.list(
@@ -3773,12 +3846,12 @@ fn decode_func<'a>(
         |s| &mut s.blocks,
         |c| {
             bi += 1;
-            decode_block(c, bi - 1, object, syms)
+            decode_block(c, bi - 1, params, object, syms)
         },
     )?;
     Ok(Func {
-        params,
-        results,
+        params: params.to_vec(),
+        results: results.to_vec(),
         blocks,
     })
 }
@@ -3786,11 +3859,17 @@ fn decode_func<'a>(
 fn decode_block<'a>(
     c: &mut Cursor<'a>,
     bi: u32,
+    func_params: &[ValType],
     object: bool,
     syms: SymTableRef<'a>,
 ) -> Result<Block, DecodeError> {
     let parent = c.block_back(bi)?;
-    let params = decode_types(c)?;
+    // v21 (#3493): entry block params are omitted on the wire and seeded from `f.params`.
+    let params = if bi == 0 {
+        func_params.to_vec()
+    } else {
+        decode_types(c)?
+    };
     let ncaptures = c.count()?;
     let captures = c.list(
         ncaptures,
@@ -3859,14 +3938,12 @@ fn decode_inst_stream<'a>(
             return Ok(StreamInst::CallImport {
                 import: c.idx()?,
                 op: c.idx()?,
-                sig: c.idx()?,
                 args: decode_idxs_into(c, vals)?,
             });
         }
         op::CALL_SYM => {
             return Ok(StreamInst::CallSym {
                 import: c.idx()?,
-                sig: c.idx()?,
                 handle: c.idx()?,
                 args: decode_idxs_into(c, vals)?,
             });
@@ -3893,7 +3970,6 @@ fn decode_inst_stream<'a>(
             return Ok(StreamInst::CallImportDyn {
                 ty: c.idx()?,
                 op: c.idx()?,
-                sig: c.idx()?,
                 handle: c.idx()?,
                 args: decode_idxs_into(c, vals)?,
             });
@@ -3912,15 +3988,7 @@ fn decode_inst_stream<'a>(
         op::I32_BIN => int_bin(IntTy::I32, c)?,
         op::I64_BIN => int_bin(IntTy::I64, c)?,
 
-        op::I32_EQZ => Inst::Eqz {
-            ty: IntTy::I32,
-            a: c.idx()?,
-        },
-        op::I64_EQZ => Inst::Eqz {
-            ty: IntTy::I64,
-            a: c.idx()?,
-        },
-
+        // v21 (#3491): 0x30 (I32_EQZ) and 0x50 (I64_EQZ) retired; use `i32.eq`/`i64.eq` imm 0.
         op::I32_CMP_IMM..=op::I32_CMP_IMM_END => int_cmp_imm(IntTy::I32, b - op::I32_CMP_IMM, c)?,
         op::I64_CMP_IMM..=op::I64_CMP_IMM_END => int_cmp_imm(IntTy::I64, b - op::I64_CMP_IMM, c)?,
         op::I32_CMP => int_cmp(IntTy::I32, c)?,
@@ -4018,12 +4086,8 @@ fn decode_inst_stream<'a>(
             value: c.idx()?,
             offset: c.uleb()?,
         },
+        // v21 (#3491): `MemCopy` is overlap-safe; 0x8E (`MEM_MOVE`) is retired.
         op::MEM_COPY => Inst::MemCopy {
-            dst: c.idx()?,
-            src: c.idx()?,
-            len: c.idx()?,
-        },
-        op::MEM_MOVE => Inst::MemMove {
             dst: c.idx()?,
             src: c.idx()?,
             len: c.idx()?,
@@ -4036,11 +4100,13 @@ fn decode_inst_stream<'a>(
 
         op::ATOMIC_LOAD => Inst::AtomicLoad {
             ty: int_ty_from(c.byte()?, b)?,
+            order: ord_from(c.byte()?, b)?,
             addr: c.idx()?,
             offset: c.uleb()?,
         },
         op::ATOMIC_STORE => Inst::AtomicStore {
             ty: int_ty_from(c.byte()?, b)?,
+            order: ord_from(c.byte()?, b)?,
             addr: c.idx()?,
             value: c.idx()?,
             offset: c.uleb()?,
@@ -4048,12 +4114,14 @@ fn decode_inst_stream<'a>(
         op::ATOMIC_RMW => Inst::AtomicRmw {
             ty: int_ty_from(c.byte()?, b)?,
             op: AtomicRmwOp::from_index(c.byte()?).ok_or(DecodeError::BadOpcode(b))?,
+            order: ord_from(c.byte()?, b)?,
             addr: c.idx()?,
             value: c.idx()?,
             offset: c.uleb()?,
         },
         op::ATOMIC_CMPXCHG => Inst::AtomicCmpxchg {
             ty: int_ty_from(c.byte()?, b)?,
+            order: ord_from(c.byte()?, b)?,
             addr: c.idx()?,
             expected: c.idx()?,
             replacement: c.idx()?,
@@ -4071,11 +4139,7 @@ fn decode_inst_stream<'a>(
         },
         op::SUSPEND => Inst::Suspend { value: c.idx()? },
         op::SETJMP => Inst::SetJmp { buf: c.idx()? },
-        op::LONGJMP => Inst::LongJmp {
-            buf: c.idx()?,
-            val: c.idx()?,
-        },
-
+        // v21 (#3491): 0xEF (inst `LONGJMP`) retired; `longjmp` is now terminator `0x87`.
         op::THREAD_SPAWN => Inst::ThreadSpawn {
             func: c.idx()?,
             arg0: c.idx()?,
@@ -4192,20 +4256,20 @@ fn int_un(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
 
 fn decode_term(c: &mut Cursor) -> Result<Terminator, DecodeError> {
     let mut vals = core::mem::take(&mut c.spare.idxs);
-    let mut edges = core::mem::take(&mut c.spare.stream_edges);
+    let mut runs = core::mem::take(&mut c.spare.stream_br_runs);
     vals.clear();
-    edges.clear();
+    runs.clear();
     let res =
-        decode_term_stream(c, &mut vals, &mut edges).map(|st| st.into_terminator(&vals, &edges));
+        decode_term_stream(c, &mut vals, &mut runs).map(|st| st.into_terminator(&vals, &runs));
     c.spare.idxs = vals;
-    c.spare.stream_edges = edges;
+    c.spare.stream_br_runs = runs;
     res
 }
 
 fn decode_term_stream(
     c: &mut Cursor,
     vals: &mut Vec<ValIdx>,
-    edges: &mut Vec<StreamEdge>,
+    runs: &mut Vec<StreamBrTableRun>,
 ) -> Result<StreamTerm, DecodeError> {
     let b = c.byte()?;
     Ok(match b {
@@ -4226,16 +4290,42 @@ fn decode_term_stream(
             }
         }
         op::BR_TABLE => {
+            // v21 (#3493): `idx`, `default`, `table_len`, `nruns`, then `nruns` × `(run_len, tag[, edge])`.
             let idx = c.idx()?;
-            let n = c.count()?;
-            for _ in 0..n {
-                edges.push(decode_edge_into(c, vals)?);
-            }
-            let targets_len = u32::try_from(edges.len()).map_err(|_| DecodeError::CountTooLarge)?;
             let default = decode_edge_into(c, vals)?;
+            let table_len_u64 = c.uleb()?;
+            if table_len_u64 > MAX_BR_TABLE_LEN as u64 {
+                return Err(DecodeError::CountTooLarge);
+            }
+            let table_len = table_len_u64 as u32;
+            let nruns = c.count()?;
+            let mut total: u64 = 0;
+            for _ in 0..nruns {
+                let run_len = c.idx()?;
+                if run_len == 0 || run_len > MAX_BR_TABLE_RUN {
+                    return Err(DecodeError::BadBrTable);
+                }
+                let edge = match c.byte()? {
+                    0 => Some(decode_edge_into(c, vals)?),
+                    1 => None,
+                    _ => return Err(DecodeError::BadBrTable),
+                };
+                total = total
+                    .checked_add(run_len as u64)
+                    .ok_or(DecodeError::BadBrTable)?;
+                if total > table_len_u64 {
+                    return Err(DecodeError::BadBrTable);
+                }
+                runs.push(StreamBrTableRun { run_len, edge });
+            }
+            if total != table_len_u64 {
+                return Err(DecodeError::BadBrTable);
+            }
+            let runs_len = u32::try_from(runs.len()).map_err(|_| DecodeError::CountTooLarge)?;
             StreamTerm::BrTable {
                 idx,
-                targets_len,
+                table_len,
+                runs_len,
                 default,
             }
         }
@@ -4249,6 +4339,10 @@ fn decode_term_stream(
             ty: c.idx()?,
             idx: c.idx()?,
             args: decode_idxs_into(c, vals)?,
+        },
+        op::TERM_LONGJMP => StreamTerm::LongJmp {
+            buf: c.idx()?,
+            val: c.idx()?,
         },
         op::UNREACHABLE => StreamTerm::Unreachable,
         other => return Err(DecodeError::BadOpcode(other)),
@@ -4305,7 +4399,7 @@ struct Spare {
     blocks: Vec<Block>,
     captures: Vec<(BlockIdx, ValIdx)>,
     insts: Vec<Inst>,
-    stream_edges: Vec<StreamEdge>,
+    stream_br_runs: Vec<StreamBrTableRun>,
     types: Vec<ValType>,
     idxs: Vec<ValIdx>,
 }
@@ -5564,16 +5658,42 @@ mod body_length_tests {
         let mut long = good.clone();
         long.push(0);
         let short = &good[..good.len() - 1];
+        let empty_spans = [(0u32, 0u32, 0u32)];
+        let sig0 = [0u32];
         for threads in [1, 4] {
-            let funcs =
-                decode_funcs(&[&good], false, SymTableRef::empty(), threads).expect("decodes");
+            let funcs = decode_funcs(
+                &[&good],
+                &[],
+                &empty_spans,
+                &sig0,
+                false,
+                SymTableRef::empty(),
+                threads,
+            )
+            .expect("decodes");
             assert_eq!(funcs, vec![consts(3)]);
             assert_eq!(
-                decode_funcs(&[&long], false, SymTableRef::empty(), threads),
+                decode_funcs(
+                    &[&long],
+                    &[],
+                    &empty_spans,
+                    &sig0,
+                    false,
+                    SymTableRef::empty(),
+                    threads,
+                ),
                 Err(DecodeError::TrailingBytes)
             );
             assert_eq!(
-                decode_funcs(&[short], false, SymTableRef::empty(), threads),
+                decode_funcs(
+                    &[short],
+                    &[],
+                    &empty_spans,
+                    &sig0,
+                    false,
+                    SymTableRef::empty(),
+                    threads,
+                ),
                 Err(DecodeError::UnexpectedEof)
             );
         }
@@ -5588,9 +5708,19 @@ mod body_length_tests {
         long.push(0);
         let short = &good[..good.len() - 1];
         let bodies: [&[u8]; 5] = [&good, &long, &good, short, &good];
+        let empty_spans = [(0u32, 0u32, 0u32)];
+        let sigs = [0u32; 5];
         for threads in [1, 2, 3, 4, 8] {
             assert_eq!(
-                decode_funcs(&bodies, false, SymTableRef::empty(), threads),
+                decode_funcs(
+                    &bodies,
+                    &[],
+                    &empty_spans,
+                    &sigs,
+                    false,
+                    SymTableRef::empty(),
+                    threads,
+                ),
                 Err(DecodeError::TrailingBytes),
                 "{threads} threads"
             );
@@ -5602,10 +5732,19 @@ mod body_length_tests {
     #[test]
     fn a_padded_body_length_decodes() {
         let m = module(vec![consts(1), consts(200), consts(0)]);
-        // The module up to its function section: the module with no functions, less its count.
+        // The module up to its signature pool + function section: pop trailing `nsigs=0, nfuncs=0`.
         let mut bytes = encode_module(&module(vec![]));
-        bytes.pop();
+        assert_eq!(bytes.pop(), Some(0)); // nfuncs = 0
+        assert_eq!(bytes.pop(), Some(0)); // nsigs = 0
+                                          // 1 interned sig: () -> ()
+        write_uleb(&mut bytes, 1);
+        write_uleb(&mut bytes, 0);
+        write_uleb(&mut bytes, 0);
+        // nfuncs + func_sigs
         write_uleb(&mut bytes, m.funcs.len() as u64);
+        for _ in &m.funcs {
+            write_uleb(&mut bytes, 0);
+        }
         for f in &m.funcs {
             let b = body(f);
             let n = b.len();
@@ -5631,17 +5770,92 @@ mod body_length_tests {
         assert_eq!(decode_module(&encode_module(&m)), Ok(m));
     }
 
-    /// #3188: opcode 0xEA (`gc.roots`) is retired and reserved so no other opcode shifts; any
-    /// legacy stream carrying it fails closed as `BadOpcode(0xEA)`.
+    /// #3188 / #3491: retired opcodes (`0xEA` gc.roots, `0x30` i32.eqz, `0x50` i64.eqz, `0x8E`
+    /// mem.move, `0xEF` inst longjmp) are reserved wire gaps and fail closed as `BadOpcode`.
     #[test]
-    fn retired_gc_roots_opcode_is_bad_opcode() {
-        let mut b = Vec::new();
-        // Function body: 0 params, 0 results, 1 block (parent 0, 0 captures, 0 params, 1 inst).
-        b.extend([0, 0, 1, 0, 0, 0, 1, 0xEA]);
+    fn retired_opcodes_are_bad_opcode() {
+        let empty_spans = [(0u32, 0u32, 0u32)];
+        let sig0 = [0u32];
+        for retired in [0xEAu8, 0x30, 0x50, 0x8E, 0xEF] {
+            // v21 function body: 1 block (parent 0, 0 captures, 1 inst, opcode).
+            let b = [1u8, 0, 0, 1, retired];
+            assert_eq!(
+                decode_funcs(
+                    &[&b[..]],
+                    &[],
+                    &empty_spans,
+                    &sig0,
+                    false,
+                    SymTableRef::empty(),
+                    1,
+                ),
+                Err(DecodeError::BadOpcode(retired)),
+                "retired opcode 0x{retired:02X}"
+            );
+        }
+    }
+
+    /// #3493 / #3491 / #3494: Wire v21 deduplicates function signatures into `func_sig_pool`,
+    /// omits `blocks[0].params`, run-length-encodes `br_table` (splitting runs > MAX_BR_TABLE_RUN),
+    /// and round-trips `Terminator::LongJmp`, atomic orderings, and consolidated SIMD ops.
+    #[test]
+    fn wire_v21_sig_pool_rle_br_table_and_longjmp() {
+        // 300-entry sparse switch: 250 default, 1 target(1), 49 default (spans > MAX_BR_TABLE_RUN).
+        let mut targets = vec![(0u32, vec![]); 300];
+        targets[250] = (1, vec![0]);
+        let f_switch = Func {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+            blocks: vec![
+                Block {
+                    parent: 0,
+                    params: vec![ValType::I32],
+                    captures: vec![],
+                    insts: vec![
+                        Inst::AtomicLoad {
+                            ty: IntTy::I32,
+                            order: temen_ir::Ordering::Acquire,
+                            addr: 0,
+                            offset: 4,
+                        },
+                        Inst::VBin {
+                            op: VBinOp::Int(temen_ir::VShape::I32x4, temen_ir::VIntBinOp::Add),
+                            a: 0,
+                            b: 0,
+                        },
+                    ],
+                    term: Terminator::BrTable {
+                        idx: 0,
+                        targets,
+                        default: (0, vec![]),
+                    },
+                },
+                Block {
+                    parent: 0,
+                    params: vec![ValType::I32],
+                    captures: vec![],
+                    insts: vec![],
+                    term: Terminator::LongJmp { buf: 0, val: 0 },
+                },
+            ],
+        };
+        // 50 identical-signature functions should produce sig_pool.len() == 1.
+        let m = module(vec![f_switch.clone(); 50]);
+        let wire = encode_module(&m);
+        let scanned = scan_module(&wire).expect("scan_module");
         assert_eq!(
-            decode_funcs(&[&b], false, SymTableRef::empty(), 1),
-            Err(DecodeError::BadOpcode(0xEA))
+            scanned.sig_spans.len(),
+            1,
+            "50 identical sigs interned to 1"
         );
+        assert_eq!(scanned.func_count(), 50);
+        // Single RLE switch of 300 entries compresses heavily (~20 bytes vs >600 bytes raw).
+        assert!(
+            scanned.bodies[0].len() < 48,
+            "expected compact RLE br_table body, got {} bytes",
+            scanned.bodies[0].len()
+        );
+        assert_eq!(decode_module(&wire), Ok(m));
     }
 
     /// #3470: `ScannedModule::scan_pic_facts` matches `PicLayout::from_module` + `pic_unit_flags`
@@ -5682,7 +5896,6 @@ mod body_length_tests {
                     Inst::RefFunc { func: 0 },
                     Inst::CallSym(Box::new(temen_ir::CallSym {
                         import: 0,
-                        sig: 0,
                         handle: 0,
                         args: Vec::new().into_boxed_slice(),
                     })),
@@ -5776,12 +5989,10 @@ mod body_length_tests {
                             Inst::CallImport(Box::new(temen_ir::CallImport {
                                 import: 0,
                                 op: 0,
-                                sig: 0,
                                 args: vec![0].into_boxed_slice(),
                             })),
                             Inst::CallSym(Box::new(temen_ir::CallSym {
                                 import: 0,
-                                sig: 0,
                                 handle: 0,
                                 args: vec![0].into_boxed_slice(),
                             })),
@@ -5796,7 +6007,6 @@ mod body_length_tests {
                             Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
                                 ty: 1,
                                 op: 0,
-                                sig: 0,
                                 handle: 0,
                                 args: vec![0].into_boxed_slice(),
                             })),
@@ -5888,7 +6098,7 @@ mod body_length_tests {
             let nblocks = stream
                 .open(
                     scanned.bodies[fi],
-                    scanned.body_blocks_off[fi],
+                    scanned.func_params(fi),
                     true,
                     scanned.syms.as_ref(),
                 )
@@ -5910,7 +6120,10 @@ mod body_length_tests {
                     assert_eq!(&si.into_inst(&stream.vals), want);
                 }
                 let st = stream.read_term().expect("term");
-                assert_eq!(st.into_terminator(&stream.vals, stream.edges()), blk.term);
+                assert_eq!(
+                    st.into_terminator(&stream.vals, stream.br_table_runs()),
+                    blk.term
+                );
                 bi_seen += 1;
             }
             stream.finish().expect("finish");

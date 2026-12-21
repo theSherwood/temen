@@ -1122,10 +1122,9 @@ static int gen_builtin_setjmp(Node *node) {
   return r;
 }
 
-// `longjmp`/`_longjmp`/`siglongjmp` — the non-local jump. Lowers to the runtime `longjmp` op, which
-// unwinds the call stack to the matching `setjmp` checkpoint (intervening frames discarded — C has no
-// cleanups) and re-enters it with `val` (a `0` becomes `1`, per C). Noreturn, like `exit`: emit
-// `unreachable` and terminate the block.
+// `longjmp`/`_longjmp`/`siglongjmp` — the non-local jump. Lowers to the `longjmp` block terminator,
+// which unwinds the call stack to the matching `setjmp` checkpoint (intervening frames discarded —
+// C has no cleanups) and re-enters it with `val` (a `0` becomes `1`, per C).
 static int gen_builtin_longjmp(Node *node) {
   Node *a = node->args;
   if (!a || !a->next)
@@ -1133,7 +1132,6 @@ static int gen_builtin_longjmp(Node *node) {
   int buf = widen_i64(gen_expr(a), a->ty); // jmp_buf window address (i64)
   int val = gen_expr(a->next);             // the int value the matching setjmp will return
   cg("  longjmp v%d v%d\n", buf, val);
-  cg("  unreachable\n");
   term = true;
   return 0;
 }

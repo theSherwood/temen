@@ -112,7 +112,7 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                     {
                         s.has_park_seam = true
                     }
-                    Inst::CallImport(_) | Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                    Inst::CallImport(_) | Inst::SetJmp { .. } => {
                         s.has_park_seam = true;
                     }
                     Inst::ContNew { .. }
@@ -130,6 +130,9 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                     Inst::CapCall(c) if !iface_never_parks(c.type_id) => s.has_opaque_call = true,
                     _ => {}
                 }
+            }
+            if matches!(b.term, crate::Terminator::LongJmp { .. }) {
+                s.has_park_seam = true;
             }
         }
     }

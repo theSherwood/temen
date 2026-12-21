@@ -728,23 +728,29 @@ block 0 () {
   cbp = i64.const 65600
   cb = i64.load cbp
   call 56 (cb)
+  ; v21 (#3493): entry block 0 omits its params (decoder seeds them from the func sig).
+  z = i64.const 0
+  is0 = i64.eq cb z
+  br_if is0 4(off) 1(off)
+  }
+block 1 (off: i64) {
   cpp = i64.const 65720
   np = i64.load cpp
   call 56 (np)
   z = i64.const 0
-  br 1(off, np, z)
-  }
-block 1 (off: i64, np: i64, i: i64) {
-  c = i64.ge_s i np
-  br_if c 3(off) 2(off, np, i)
+  br 2(off, np, z)
   }
 block 2 (off: i64, np: i64, i: i64) {
+  c = i64.ge_s i np
+  br_if c 4(off) 3(off, np, i)
+  }
+block 3 (off: i64, np: i64, i: i64) {
   one = i64.const 1
   call 55 (one)
   i1 = i64.add i one
-  br 1(off, np, i1)
+  br 2(off, np, i1)
   }
-block 3 (off: i64) {
+block 4 (off: i64) {
   ; no captures (wire v14)
   z = i64.const 0
   call 56 (z)
@@ -1165,7 +1171,7 @@ block 0 (ni: i64, no: i64) {
   blp = i64.const 65736
   z = i64.const 0
   i64.store blp z
-  ; "TEMEN\0\0\0" kind=0 version=20 flags=0
+  ; "TEMEN\0\0\0" kind=0 version=21 flags=0
   c84 = i64.const 84
   call 30 (c84)
   c69 = i64.const 69
@@ -1180,8 +1186,8 @@ block 0 (ni: i64, no: i64) {
   call 30 (z)
   call 30 (z)
   call 30 (z)
-  v20 = i64.const 20
-  call 30 (v20)
+  v21 = i64.const 21
+  call 30 (v21)
   call 30 (z)
   call 30 (z)
   call 30 (z)
@@ -1233,9 +1239,14 @@ block 3 (ni: i64, no: i64) {
   z = i64.const 0
   call 30 (z)
   one = i64.const 1
+  ; v21 (#3493): module-level func_sig_pool (1 entry: ni -> no) + func_sigs (1 func -> sig 0).
   call 30 (one)
-  ; v17: the body's length in bytes comes first. Keep four bytes at `s` for it, a padded uleb128
-  ; that block 6 fills in once the body is written.
+  call 32 (ni)
+  call 32 (no)
+  call 30 (one)
+  call 30 (z)
+  ; v17: the body's length in bytes comes first (v21: body starts at nblocks). Keep four bytes
+  ; at `s` for it, a padded uleb128 that block 6 fills in once the body is written.
   blp = i64.const 65736
   s = i64.load blp
   c80 = i64.const 128
@@ -1243,8 +1254,6 @@ block 3 (ni: i64, no: i64) {
   call 30 (c80)
   call 30 (c80)
   call 30 (z)
-  call 32 (ni)
-  call 32 (no)
   nbp = i64.const 65592
   nb = i64.load nbp
   call 31 (nb)
@@ -1884,6 +1893,8 @@ block 1 (pay: i64) {
   one = i64.const 1
   call 6 (one)
   call 6 (pay)
+  ord = i64.const 4
+  call 6 (ord)
   call 7 (addr)
   call 7 (n)
   z = i64.const 0
@@ -1906,6 +1917,8 @@ block 2 () {
   call 6 (op)
   one = i64.const 1
   call 6 (one)
+  ord = i64.const 4
+  call 6 (ord)
   call 7 (addr)
   call 7 (ex)
   call 7 (nw)
@@ -1925,6 +1938,8 @@ block 3 () {
   call 6 (op)
   one = i64.const 1
   call 6 (one)
+  ord = i64.const 4
+  call 6 (ord)
   call 7 (addr)
   z = i64.const 0
   call 7 (z)
@@ -1945,6 +1960,8 @@ block 4 () {
   call 6 (op)
   one = i64.const 1
   call 6 (one)
+  ord = i64.const 4
+  call 6 (ord)
   call 7 (addr)
   call 7 (x)
   z = i64.const 0
@@ -2002,8 +2019,9 @@ block 10 (pay: i64) {
   }
 block 11 () {
   a = call 12 ()
-  eqz = i64.const 80
-  c = call 27 (eqz, a)
+  ; v21 (#3491): i64.eqz (0x50) retired -> emit i64.eq imm 0 (0x51 <uleb a> <sleb 0 = 0x00>).
+  eq0 = i64.const 81
+  c = call 24 (eq0, a)
   ext = i64.const 97
   v = call 27 (ext, c)
   call 10 (v)

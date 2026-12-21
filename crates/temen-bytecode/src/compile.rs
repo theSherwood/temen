@@ -11,10 +11,10 @@
 use temen_ir::{
     AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func,
     FuncType, IToF, ImplExport, Import, Inst, IntTy, IntUnOp, LoadOp, Module,
-    Ordering as IrOrdering, StoreOp, Terminator, TypeEntry, VBitBinOp, VCvtOp, VFCmpOp,
-    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp,
-    VShape, VShiftOp, VWidenOp, ValIdx, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
-    CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
+    Ordering as IrOrdering, StoreOp, Terminator, TypeEntry, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
+    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
+    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, CAP_DYN_TYPE_ID,
+    CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::TypeId;
 
@@ -1312,8 +1312,6 @@ fn compile_func(
                     op: *op,
                     a: r(*a),
                 },
-                Inst::Eqz { ty: IntTy::I32, a } => BcOp::Eqz32 { dst, a: r(*a) },
-                Inst::Eqz { ty: IntTy::I64, a } => BcOp::Eqz64 { dst, a: r(*a) },
                 Inst::Convert { op, a } => BcOp::Convert {
                     dst,
                     op: *op,
@@ -1449,6 +1447,15 @@ fn compile_func(
                     addr: r(*addr),
                     offset: *offset,
                 },
+                Inst::Load {
+                    op: LoadOp::V128,
+                    addr,
+                    offset,
+                } => BcOp::V128Load {
+                    dst,
+                    addr: r(*addr),
+                    offset: *offset,
+                },
                 Inst::Load { op, addr, offset } => BcOp::Load {
                     dst,
                     op: *op,
@@ -1476,6 +1483,16 @@ fn compile_func(
                     offset: *offset,
                 },
                 Inst::Store {
+                    op: StoreOp::V128,
+                    addr,
+                    value,
+                    offset,
+                } => BcOp::V128Store {
+                    addr: r(*addr),
+                    val: r(*value),
+                    offset: *offset,
+                },
+                Inst::Store {
                     op,
                     addr,
                     value,
@@ -1491,18 +1508,18 @@ fn compile_func(
                     src_addr: r(*src),
                     len: r(*len),
                 },
-                Inst::MemMove { dst: d, src, len } => BcOp::MemMove {
-                    dst_addr: r(*d),
-                    src_addr: r(*src),
-                    len: r(*len),
-                },
                 Inst::MemFill { dst: d, val, len } => BcOp::MemFill {
                     dst_addr: r(*d),
                     val: r(*val),
                     len: r(*len),
                 },
 
-                Inst::AtomicLoad { ty, addr, offset } => BcOp::AtomicLoad {
+                Inst::AtomicLoad {
+                    ty,
+                    order: _,
+                    addr,
+                    offset,
+                } => BcOp::AtomicLoad {
                     dst,
                     ty: *ty,
                     addr: r(*addr),
@@ -1510,6 +1527,7 @@ fn compile_func(
                 },
                 Inst::AtomicStore {
                     ty,
+                    order: _,
                     addr,
                     value,
                     offset,
@@ -1522,6 +1540,7 @@ fn compile_func(
                 Inst::AtomicRmw {
                     ty,
                     op,
+                    order: _,
                     addr,
                     value,
                     offset,
@@ -1535,6 +1554,7 @@ fn compile_func(
                 },
                 Inst::AtomicCmpxchg {
                     ty,
+                    order: _,
                     addr,
                     expected,
                     replacement,
@@ -1609,10 +1629,6 @@ fn compile_func(
                     val: r(*value),
                 },
                 Inst::SetJmp { buf } => BcOp::SetJmp { dst, buf: r(*buf) },
-                Inst::LongJmp { buf, val } => BcOp::LongJmp {
-                    buf: r(*buf),
-                    val: r(*val),
-                },
 
                 Inst::Call { func, args } => {
                     let (args_start, args_len) = push_args(&mut arg_regs, map, args);
@@ -1651,20 +1667,6 @@ fn compile_func(
                 }
 
                 // Core SIMD
-                Inst::V128Load { addr, offset } => BcOp::V128Load {
-                    dst,
-                    addr: r(*addr),
-                    offset: *offset,
-                },
-                Inst::V128Store {
-                    addr,
-                    value,
-                    offset,
-                } => BcOp::V128Store {
-                    addr: r(*addr),
-                    val: r(*value),
-                    offset: *offset,
-                },
                 Inst::Splat { shape, a } => BcOp::Splat {
                     dst,
                     shape: *shape,
@@ -1689,32 +1691,12 @@ fn compile_func(
                     a: r(*a),
                     val: r(*b),
                 },
-                Inst::VIntBin { shape, op, a, b } => BcOp::VIntBin {
+                Inst::VShift { shape, op, a, amt } => BcOp::VShift {
                     dst,
                     shape: *shape,
                     op: *op,
                     a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VFloatBin { shape, op, a, b } => BcOp::VFloatBin {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VBitBin { op, a, b } => BcOp::VBitBin {
-                    dst,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VNot { a } => BcOp::VNot { dst, a: r(*a) },
-                Inst::Bitselect { a, b, mask } => BcOp::Bitselect {
-                    dst,
-                    a: r(*a),
-                    b: r(*b),
-                    mask: r(*mask),
+                    amt: r(*amt),
                 },
                 Inst::Shuffle { lanes, a, b } => {
                     let lanes_idx = v128_pool.len() as u32;
@@ -1726,136 +1708,157 @@ fn compile_func(
                         b: r(*b),
                     }
                 }
-                Inst::Swizzle { a, b } => BcOp::Swizzle {
-                    dst,
-                    a: r(*a),
-                    b: r(*b),
+                Inst::VUn { op, a } => match op {
+                    VUnOp::Int(shape, o) => BcOp::VIntUn {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                    },
+                    VUnOp::Float(shape, o) => BcOp::VFloatUn {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                    },
+                    VUnOp::Widen(shape, o) => BcOp::VWiden {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                    },
+                    VUnOp::Convert(o) => BcOp::VConvert {
+                        dst,
+                        op: *o,
+                        a: r(*a),
+                    },
+                    VUnOp::Not => BcOp::VNot { dst, a: r(*a) },
+                    VUnOp::Popcnt => BcOp::VPopcnt { dst, a: r(*a) },
+                    VUnOp::ExtAddPairwise { shape, signed } => BcOp::VExtAddPairwise {
+                        dst,
+                        shape: *shape,
+                        signed: *signed,
+                        a: r(*a),
+                    },
                 },
-                // Extended SIMD
-                Inst::VIntCmp { shape, op, a, b } => BcOp::VIntCmp {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
+                Inst::VBin { op, a, b } => match op {
+                    VBinOp::Int(shape, o) => BcOp::VIntBin {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::IntCmp(shape, o) => BcOp::VIntCmp {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Float(shape, o) => BcOp::VFloatBin {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::FloatCmp(shape, o) => BcOp::VFloatCmp {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Sat(shape, o) => BcOp::VSatBin {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Narrow(shape, o) => BcOp::VNarrow {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::PMinMax(shape, o) => BcOp::VPMinMax {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Bit(o) => BcOp::VBitBin {
+                        dst,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Swizzle => BcOp::Swizzle {
+                        dst,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Avgr(shape) => BcOp::VAvgr {
+                        dst,
+                        shape: *shape,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Dot => BcOp::VDot {
+                        dst,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::DotI8 => BcOp::VDotI8 {
+                        dst,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::ExtMul(shape, o) => BcOp::VExtMul {
+                        dst,
+                        shape: *shape,
+                        op: *o,
+                        a: r(*a),
+                        b: r(*b),
+                    },
+                    VBinOp::Q15MulrSat => BcOp::VQ15MulrSat {
+                        dst,
+                        a: r(*a),
+                        b: r(*b),
+                    },
                 },
-                Inst::VFloatCmp { shape, op, a, b } => BcOp::VFloatCmp {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
+                Inst::VTernary { op, a, b, c } => match op {
+                    VTernaryOp::Bitselect => BcOp::Bitselect {
+                        dst,
+                        a: r(*a),
+                        b: r(*b),
+                        mask: r(*c),
+                    },
+                    VTernaryOp::Fma { shape, neg } => BcOp::VFma {
+                        dst,
+                        shape: *shape,
+                        neg: *neg,
+                        a: r(*a),
+                        b: r(*b),
+                        c: r(*c),
+                    },
                 },
-                Inst::VShift { shape, op, a, amt } => BcOp::VShift {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    amt: r(*amt),
-                },
-                Inst::VIntUn { shape, op, a } => BcOp::VIntUn {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                },
-                Inst::VSatBin { shape, op, a, b } => BcOp::VSatBin {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VWiden { shape, op, a } => BcOp::VWiden {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                },
-                Inst::VNarrow { shape, op, a, b } => BcOp::VNarrow {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VConvert { op, a } => BcOp::VConvert {
-                    dst,
-                    op: *op,
-                    a: r(*a),
-                },
-                Inst::VPMinMax { shape, op, a, b } => BcOp::VPMinMax {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VPopcnt { a } => BcOp::VPopcnt { dst, a: r(*a) },
-                Inst::VAvgr { shape, a, b } => BcOp::VAvgr {
-                    dst,
-                    shape: *shape,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VDot { a, b } => BcOp::VDot {
-                    dst,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VDotI8 { a, b } => BcOp::VDotI8 {
-                    dst,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VExtMul { shape, op, a, b } => BcOp::VExtMul {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VExtAddPairwise { shape, signed, a } => BcOp::VExtAddPairwise {
-                    dst,
-                    shape: *shape,
-                    signed: *signed,
-                    a: r(*a),
-                },
-                Inst::VQ15MulrSat { a, b } => BcOp::VQ15MulrSat {
-                    dst,
-                    a: r(*a),
-                    b: r(*b),
-                },
-                Inst::VFma {
-                    shape,
-                    neg,
-                    a,
-                    b,
-                    c,
-                } => BcOp::VFma {
-                    dst,
-                    shape: *shape,
-                    neg: *neg,
-                    a: r(*a),
-                    b: r(*b),
-                    c: r(*c),
-                },
-                Inst::VAnyTrue { a } => BcOp::VAnyTrue { dst, a: r(*a) },
-                Inst::VAllTrue { shape, a } => BcOp::VAllTrue {
-                    dst,
-                    shape: *shape,
-                    a: r(*a),
-                },
-                Inst::VBitmask { shape, a } => BcOp::VBitmask {
-                    dst,
-                    shape: *shape,
-                    a: r(*a),
-                },
-                Inst::VFloatUn { shape, op, a } => BcOp::VFloatUn {
-                    dst,
-                    shape: *shape,
-                    op: *op,
-                    a: r(*a),
+                Inst::VReduce { op, a } => match op {
+                    VReduceOp::AnyTrue => BcOp::VAnyTrue { dst, a: r(*a) },
+                    VReduceOp::AllTrue(shape) => BcOp::VAllTrue {
+                        dst,
+                        shape: *shape,
+                        a: r(*a),
+                    },
+                    VReduceOp::Bitmask(shape) => BcOp::VBitmask {
+                        dst,
+                        shape: *shape,
+                        a: r(*a),
+                    },
                 },
 
                 // Import and reflection ops (Stage 2b, #3201) — lower directly to `BcOp::CapCall`
@@ -2128,6 +2131,10 @@ fn compile_func(
                     args_len,
                 }
             }
+            Terminator::LongJmp { buf, val } => BcOp::LongJmp {
+                buf: r(*buf),
+                val: r(*val),
+            },
             Terminator::Unreachable => BcOp::Unreachable,
         };
         ops.push(term);

@@ -221,7 +221,6 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         | Inst::IntCmp { .. }
         | Inst::IntBinImm { .. }
         | Inst::IntCmpImm { .. }
-        | Inst::Eqz { .. }
         | Inst::Convert { .. }
         | Inst::Select { .. }
         | Inst::FBin { .. }
@@ -253,11 +252,9 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         Inst::Fma { .. } => row(F, cell(Status::Declines, NO_WASM_OP)),
 
         // ---- Guest linear memory: both JITs emit confined accesses / bulk memory. ---------------
-        Inst::Load { .. }
-        | Inst::Store { .. }
-        | Inst::MemCopy { .. }
-        | Inst::MemMove { .. }
-        | Inst::MemFill { .. } => row(F, F),
+        Inst::Load { .. } | Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemFill { .. } => {
+            row(F, F)
+        }
 
         // ---- §12 atomics. Cranelift emits hardware atomics; so does the wasm-JIT over a shared
         // memory, and over an unshared one, where no other agent can touch the bytes, the plain
@@ -286,7 +283,7 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         Inst::CapCall(c) => {
             let temen_ir::CapCall { type_id, op, .. } = &**c;
             parity_capcall(*type_id, *op)
-        },
+        }
         // Other host-boundary calls / link forms: Cranelift emits a thunk (or `link` rewrites the
         // data-sym to an `i64.const` and the ref-sym to a `ref.func`); the wasm-JIT leaf-folds
         // every cap op underneath.
@@ -323,88 +320,72 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
             cell(Status::Conditional, FIBER_RT),
             cell(Status::Declines, LEAF),
         ),
-        // setjmp/longjmp: Cranelift on the setjmp_rt targets; the wasm-JIT leaf folds them.
-        Inst::SetJmp { .. } | Inst::LongJmp { .. } => row(
+        // setjmp: Cranelift on the setjmp_rt targets; the wasm-JIT leaf folds it.
+        Inst::SetJmp { .. } => row(
             cell(Status::Conditional, SETJMP_RT),
             cell(Status::Declines, LEAF),
         ),
 
         // ---- §17 SIMD (D58). The core lane ops lower on both JITs. -------------------------------
         Inst::ConstV128(_)
-        | Inst::V128Load { .. }
-        | Inst::V128Store { .. }
         | Inst::Splat { .. }
         | Inst::ExtractLane { .. }
         | Inst::ReplaceLane { .. }
-        | Inst::VFloatCmp { .. }
         | Inst::VShift { .. }
-        | Inst::VIntUn { .. }
-        | Inst::VSatBin { .. }
-        | Inst::VWiden { .. }
-        | Inst::VNarrow { .. }
-        | Inst::VConvert { .. }
-        | Inst::VPMinMax { .. }
-        | Inst::VPopcnt { .. }
-        | Inst::VAvgr { .. }
-        | Inst::VDot { .. }
-        | Inst::VExtMul { .. }
-        | Inst::VExtAddPairwise { .. }
-        | Inst::VQ15MulrSat { .. }
-        | Inst::VAnyTrue { .. }
-        | Inst::VAllTrue { .. }
-        | Inst::VBitmask { .. }
-        | Inst::VFloatBin { .. }
-        | Inst::VFloatUn { .. }
-        | Inst::VBitBin { .. }
-        | Inst::VNot { .. }
-        | Inst::Bitselect { .. }
-        | Inst::Shuffle { .. }
-        | Inst::Swizzle { .. } => row(F, F),
+        | Inst::VUn { .. }
+        | Inst::VReduce { .. }
+        | Inst::Shuffle { .. } => row(F, F),
 
         // `i64x2` min/max: Cranelift synthesizes it (per-lane compare + `bitselect`, since x86/aarch64
         // have no native `i64` vector min/max); wasm has no `i64x2` min/max opcode, so the wasm-JIT
         // folds it to the interp — the same treatment as `i8x16.mul`.
-        Inst::VIntBin { shape, op, .. }
-            if matches!(
-                (*shape, *op),
-                (
+        Inst::VBin {
+            op:
+                VBinOp::Int(
                     VShape::I64x2,
-                    VIntBinOp::MinS | VIntBinOp::MinU | VIntBinOp::MaxS | VIntBinOp::MaxU
-                )
-            ) =>
-        {
-            row(F, cell(Status::Declines, "no i64x2 min/max op in wasm"))
-        }
+                    VIntBinOp::MinS | VIntBinOp::MinU | VIntBinOp::MaxS | VIntBinOp::MaxU,
+                ),
+            ..
+        } => row(F, cell(Status::Declines, "no i64x2 min/max op in wasm")),
         // `i8x16.mul` has no wasm opcode (wasm omits byte-lane multiply); Cranelift synthesizes it
         // (widen → `i16x8` multiply → low-byte pack).
-        Inst::VIntBin {
-            shape: VShape::I8x16,
-            op: VIntBinOp::Mul,
+        Inst::VBin {
+            op: VBinOp::Int(VShape::I8x16, VIntBinOp::Mul),
             ..
         } => row(F, cell(Status::Declines, "no i8x16.mul opcode in wasm")),
-        Inst::VIntBin { .. } => row(F, F),
-
         // Lane integer compares. wasm omits the **unsigned `i64x2`** compares (`lt_u`/`gt_u`/`le_u`/
         // `ge_u`); Cranelift legalizes every shape.
-        Inst::VIntCmp {
-            shape: VShape::I64x2,
-            op: VICmpOp::LtU | VICmpOp::GtU | VICmpOp::LeU | VICmpOp::GeU,
+        Inst::VBin {
+            op:
+                VBinOp::IntCmp(
+                    VShape::I64x2,
+                    VICmpOp::LtU | VICmpOp::GtU | VICmpOp::LeU | VICmpOp::GeU,
+                ),
             ..
         } => row(
             F,
             cell(Status::Declines, "no unsigned i64x2 compare in wasm"),
         ),
-        Inst::VIntCmp { .. } => row(F, F),
+        // Relaxed-SIMD i8 dot: Cranelift lowers it; core wasm has no opcode.
+        Inst::VBin {
+            op: VBinOp::DotI8, ..
+        } => row(F, cell(Status::Declines, NO_WASM_OP)),
+        Inst::VBin { .. } => row(F, F),
 
-        // The two **relaxed-SIMD** ops (fused multiply-add, i8 dot): Cranelift picks the fused
-        // behavior; core wasm has no opcode for either.
-        Inst::VFma { .. } | Inst::VDotI8 { .. } => row(F, cell(Status::Declines, NO_WASM_OP)),
+        // Relaxed-SIMD fused multiply-add: Cranelift picks the fused behavior; core wasm has no opcode.
+        Inst::VTernary {
+            op: VTernaryOp::Fma { .. },
+            ..
+        } => row(F, cell(Status::Declines, NO_WASM_OP)),
+        Inst::VTernary {
+            op: VTernaryOp::Bitselect,
+            ..
+        } => row(F, F),
     }
 }
 
-/// Classify a [`Terminator`]. Every terminator lowers on all four backends today (irreducible
-/// control flow is native; tail calls are lowered on both JITs), but the match stays exhaustive so a
-/// new terminator forces a decision.
+/// Classify a [`Terminator`]. Every control terminator lowers on all four backends today;
+/// `longjmp` is target-conditional on Cranelift and leaf-folded on wasm-JIT.
 pub fn parity_term(term: &Terminator) -> [Cell; 4] {
     match term {
         Terminator::Br { .. }
@@ -414,6 +395,10 @@ pub fn parity_term(term: &Terminator) -> [Cell; 4] {
         | Terminator::ReturnCall { .. }
         | Terminator::ReturnCallIndirect { .. }
         | Terminator::Unreachable => row(F, F),
+        Terminator::LongJmp { .. } => row(
+            cell(Status::Conditional, SETJMP_RT),
+            cell(Status::Declines, LEAF),
+        ),
     }
 }
 

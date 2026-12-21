@@ -95,7 +95,7 @@ pub fn instrument_mem_hooks(m: &Module, spec: MemHookSpec) -> (Module, MemHookSt
     // #922); intern into a growing copy and write it back (appending never moves existing indices).
     let mut types = m.types.clone();
     for f in &mut out.funcs {
-        instrument_func(f, &fn_results, &mut types, spec, &mut stats);
+        instrument_func(f, &fn_results, &m.imports, &mut types, spec, &mut stats);
     }
     out.types = types;
     (out, stats)
@@ -164,18 +164,6 @@ fn mem_event_of(inst: &Inst) -> Option<Ev> {
             offset,
             width: op.info().2,
         },
-        Inst::V128Load { addr, offset, .. } => Ev::Access {
-            kind: k::LOAD,
-            addr,
-            offset,
-            width: 16,
-        },
-        Inst::V128Store { addr, offset, .. } => Ev::Access {
-            kind: k::STORE,
-            addr,
-            offset,
-            width: 16,
-        },
         Inst::AtomicLoad {
             ty, addr, offset, ..
         } => Ev::Access {
@@ -208,9 +196,7 @@ fn mem_event_of(inst: &Inst) -> Option<Ev> {
             offset,
             width: int_width(ty),
         },
-        Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
-            Ev::Copy { dst, src, len }
-        }
+        Inst::MemCopy { dst, src, len } => Ev::Copy { dst, src, len },
         Inst::MemFill { dst, len, .. } => Ev::Fill { dst, len },
         _ => return None,
     })
@@ -219,6 +205,7 @@ fn mem_event_of(inst: &Inst) -> Option<Ev> {
 fn instrument_func(
     f: &mut Func,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &mut Vec<temen_ir::TypeEntry>,
     spec: MemHookSpec,
     stats: &mut MemHookStats,
@@ -306,7 +293,7 @@ fn instrument_func(
                 stats.hooked_ops += 1;
                 stats.inserted_insts += insts.len() - before;
             }
-            let n = inst.result_count(fn_results, types);
+            let n = inst.result_count(fn_results, imports, types);
             let mut ni = inst;
             map_operands(&mut ni, &mut |v| remap[v as usize]);
             insts.push(ni);
@@ -515,7 +502,6 @@ mod tests {
                 Inst::MemoryWait { .. }
                     | Inst::MemoryNotify { .. }
                     | Inst::SetJmp { .. }
-                    | Inst::LongJmp { .. }
                     // Calls clobber conservatively; the callee's own ops carry the hooks.
                     // (`self.resolve`/`label` are now `call.cap CAP_SELF`, covered by `CapCall`.)
                     | Inst::Call { .. }
@@ -544,10 +530,15 @@ mod tests {
     /// One value of each `Inst` variant that reads or writes guest memory per [`Inst::effects`]
     /// (plus the excluded ones), so `classification_is_exhaustive` exercises the full set.
     fn representative_insts() -> Vec<Inst> {
-        use temen_ir::AtomicRmwOp;
+        use temen_ir::{AtomicRmwOp, Ordering};
         vec![
             Inst::Load {
                 op: LoadOp::I32,
+                addr: 0,
+                offset: 0,
+            },
+            Inst::Load {
+                op: LoadOp::V128,
                 addr: 0,
                 offset: 0,
             },
@@ -557,18 +548,13 @@ mod tests {
                 value: 1,
                 offset: 0,
             },
-            Inst::V128Load { addr: 0, offset: 0 },
-            Inst::V128Store {
+            Inst::Store {
+                op: StoreOp::V128,
                 addr: 0,
                 value: 1,
                 offset: 0,
             },
             Inst::MemCopy {
-                dst: 0,
-                src: 1,
-                len: 2,
-            },
-            Inst::MemMove {
                 dst: 0,
                 src: 1,
                 len: 2,
@@ -580,11 +566,13 @@ mod tests {
             },
             Inst::AtomicLoad {
                 ty: IntTy::I32,
+                order: Ordering::SeqCst,
                 addr: 0,
                 offset: 0,
             },
             Inst::AtomicStore {
                 ty: IntTy::I32,
+                order: Ordering::SeqCst,
                 addr: 0,
                 value: 1,
                 offset: 0,
@@ -592,12 +580,14 @@ mod tests {
             Inst::AtomicRmw {
                 ty: IntTy::I32,
                 op: AtomicRmwOp::Add,
+                order: Ordering::SeqCst,
                 addr: 0,
                 value: 1,
                 offset: 0,
             },
             Inst::AtomicCmpxchg {
                 ty: IntTy::I32,
+                order: Ordering::SeqCst,
                 addr: 0,
                 expected: 1,
                 replacement: 2,
@@ -611,7 +601,6 @@ mod tests {
             },
             Inst::MemoryNotify { addr: 0, count: 1 },
             Inst::SetJmp { buf: 0 },
-            Inst::LongJmp { buf: 0, val: 1 },
             // `self.resolve`/`label` (guest-memory-touching reflection) are now `call.cap
             // CAP_SELF` — represented by the generic `CapCall` in the excluded list.
             Inst::CapCall(Box::new(temen_ir::CapCall {

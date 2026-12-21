@@ -149,7 +149,6 @@ block 1 (h1: i32, tot1: i64) {
   vbuf = i64.const 20480
   v32 = i32.wrap_i64 vcap2
   longjmp vbuf v32
-  unreachable
 }
 block 2 (n2: i64, tot2: i64) {
   v1 = i64.const 1

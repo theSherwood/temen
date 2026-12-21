@@ -48,7 +48,6 @@ fn calls_imports(slots: &[u32]) -> Func {
                     Inst::CallImport(Box::new(temen_ir::CallImport {
                         import,
                         op: 0,
-                        sig: 0,
                         args: vec![].into(),
                     }))
                 })

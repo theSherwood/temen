@@ -136,6 +136,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         vec![i64t],
         Inst::AtomicLoad {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr: 0,
             offset: 0,
         },
@@ -147,6 +148,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         vec![i64t, i32t],
         Inst::AtomicStore {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr: 0,
             value: 1,
             offset: 0,
@@ -160,6 +162,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         Inst::AtomicRmw {
             ty: IntTy::I32,
             op: AtomicRmwOp::Add,
+            order: Ordering::SeqCst,
             addr: 0,
             value: 1,
             offset: 0,
@@ -172,6 +175,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         vec![i64t, i32t, i32t],
         Inst::AtomicCmpxchg {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr: 0,
             expected: 1,
             replacement: 2,
@@ -192,14 +196,19 @@ pub fn struct_rows() -> Vec<StructRow> {
         "v128.load",
         Enc::Prefixed(0xFE, 0x01),
         vec![i64t],
-        Inst::V128Load { addr: 0, offset: 0 },
+        Inst::Load {
+            op: LoadOp::V128,
+            addr: 0,
+            offset: 0,
+        },
         true,
     ));
     rows.push(inst_row(
         "v128.store",
         Enc::Prefixed(0xFE, 0x02),
         vec![i64t, v128t],
-        Inst::V128Store {
+        Inst::Store {
+            op: StoreOp::V128,
             addr: 0,
             value: 1,
             offset: 0,
@@ -291,7 +300,6 @@ pub fn struct_rows() -> Vec<StructRow> {
             Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: 0,
                 op: 0,
-                sig: 0, // #922: interned type index into the module type section
                 args: vec![].into(),
             })),
             false,
@@ -314,7 +322,6 @@ pub fn struct_rows() -> Vec<StructRow> {
             vec![i32t],
             Inst::CallSym(Box::new(temen_ir::CallSym {
                 import: 0,
-                sig: 0, // #922: interned type index into the module type section
                 handle: 0,
                 args: vec![].into(),
             })),
@@ -521,19 +528,12 @@ pub fn struct_rows() -> Vec<StructRow> {
         true,
     ));
 
-    // ----- misc control: setjmp/longjmp, gc.roots, TLS, durable-shadow -----
+    // ----- misc control: setjmp, TLS -----
     rows.push(inst_row(
         "setjmp",
         Enc::Byte(0xEE),
         vec![i64t],
         Inst::SetJmp { buf: 0 },
-        true,
-    ));
-    rows.push(inst_row(
-        "longjmp",
-        Enc::Byte(0xEF),
-        vec![i64t, i32t],
-        Inst::LongJmp { buf: 0, val: 1 },
         true,
     ));
     rows.push(inst_row(
@@ -660,6 +660,23 @@ pub fn struct_rows() -> Vec<StructRow> {
             module: m,
         }
     });
+    rows.push({
+        let mut m = term_module(
+            vec![i64t, i32t],
+            vec![],
+            Terminator::LongJmp { buf: 0, val: 1 },
+            vec![],
+            vec![],
+        );
+        m.memory = Some(Memory { size_log2: 16 });
+        StructRow {
+            id: "longjmp".into(),
+            encoding: Enc::Byte(0x87),
+            verifies: true,
+            is_term: true,
+            module: m,
+        }
+    });
     rows.push(StructRow {
         id: "unreachable".into(),
         encoding: Enc::Byte(0x8F),
@@ -700,7 +717,6 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::IntBinImm { .. }
         | Inst::IntCmpImm { .. }
         | Inst::IntUn { .. }
-        | Inst::Eqz { .. }
         | Inst::Convert { .. }
         | Inst::Select { .. }
         | Inst::FBin { .. }
@@ -712,46 +728,31 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::IToFConv { .. }
         | Inst::Cast { .. } => RowHome::Value,
 
+        // `v128.load`/`v128.store` cannot cross the scalar JIT trampoline ABI, so they
+        // keep their structural opcode-pin rows here (and their boundary lattice in `spec_simd`).
+        Inst::Load {
+            op: LoadOp::V128, ..
+        }
+        | Inst::Store {
+            op: StoreOp::V128, ..
+        } => RowHome::Structural,
+
         // Memory-window rows (slice 5).
-        Inst::Load { .. }
-        | Inst::Store { .. }
-        | Inst::MemCopy { .. }
-        | Inst::MemMove { .. }
-        | Inst::MemFill { .. } => RowHome::Memory,
+        Inst::Load { .. } | Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemFill { .. } => {
+            RowHome::Memory
+        }
 
         // SIMD lane rows (slice 6).
         Inst::ConstV128(_)
         | Inst::Splat { .. }
         | Inst::ExtractLane { .. }
         | Inst::ReplaceLane { .. }
-        | Inst::VIntBin { .. }
-        | Inst::VIntCmp { .. }
-        | Inst::VFloatCmp { .. }
         | Inst::VShift { .. }
-        | Inst::VIntUn { .. }
-        | Inst::VSatBin { .. }
-        | Inst::VWiden { .. }
-        | Inst::VNarrow { .. }
-        | Inst::VConvert { .. }
-        | Inst::VPMinMax { .. }
-        | Inst::VPopcnt { .. }
-        | Inst::VAvgr { .. }
-        | Inst::VDot { .. }
-        | Inst::VDotI8 { .. }
-        | Inst::VExtMul { .. }
-        | Inst::VExtAddPairwise { .. }
-        | Inst::VQ15MulrSat { .. }
-        | Inst::VFma { .. }
-        | Inst::VAnyTrue { .. }
-        | Inst::VAllTrue { .. }
-        | Inst::VBitmask { .. }
-        | Inst::VFloatBin { .. }
-        | Inst::VFloatUn { .. }
-        | Inst::VBitBin { .. }
-        | Inst::VNot { .. }
-        | Inst::Bitselect { .. }
-        | Inst::Shuffle { .. }
-        | Inst::Swizzle { .. } => RowHome::Simd,
+        | Inst::VUn { .. }
+        | Inst::VBin { .. }
+        | Inst::VTernary { .. }
+        | Inst::VReduce { .. }
+        | Inst::Shuffle { .. } => RowHome::Simd,
 
         // Structural rows (slice 7): atomics + v128 memory, calls, host, concurrency,
         // misc control.
@@ -760,8 +761,6 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::AtomicRmw { .. }
         | Inst::AtomicCmpxchg { .. }
         | Inst::AtomicFence { .. }
-        | Inst::V128Load { .. }
-        | Inst::V128Store { .. }
         | Inst::Call { .. }
         | Inst::CallIndirect(_)
         | Inst::RefFunc { .. }
@@ -785,7 +784,6 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::MemoryWait { .. }
         | Inst::MemoryNotify { .. }
         | Inst::SetJmp { .. }
-        | Inst::LongJmp { .. }
         | Inst::VcpuTlsGet
         | Inst::VcpuTlsSet { .. } => RowHome::Structural,
     }
@@ -808,7 +806,7 @@ mod tests {
         // manifest-bearing accept legs live in `spec_verify`) and `call_sym` (the v8
         // link-form placeholder, which *never* verifies by design).
         assert_eq!(rows.iter().filter(|r| !r.verifies).count(), 3);
-        assert_eq!(rows.iter().filter(|r| r.is_term).count(), 7, "terminators");
+        assert_eq!(rows.iter().filter(|r| r.is_term).count(), 8, "terminators");
     }
 
     /// Cross-check that `row_home` and `struct_rows` agree on the structural set: every

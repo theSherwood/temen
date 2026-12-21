@@ -6729,7 +6729,13 @@ fn vec_sub128_widen_and_vec2_narrow_native() {
     let mut shuffle_count = 0usize;
     for blk in &t.module.funcs[0].blocks {
         for inst in &blk.insts {
-            if matches!(inst, temen_ir::Inst::VWiden { .. }) {
+            if matches!(
+                inst,
+                temen_ir::Inst::VUn {
+                    op: temen_ir::VUnOp::Widen(..),
+                    ..
+                }
+            ) {
                 vwiden_count += 1;
             }
             if matches!(inst, temen_ir::Inst::Shuffle { .. }) {
@@ -6771,7 +6777,7 @@ fn vec_sub128_widen_and_vec2_narrow_native() {
 
 #[test]
 fn vec_fp_convert_native_vconvert() {
-    // Native `Inst::VConvert` (`VCvtOp`) lowering for int↔float and float↔double vector
+    // Native `Inst::VUn(VUnOp::Convert)` (`VCvtOp`) lowering for int↔float and float↔double vector
     // conversions across 128-bit, packed `<2 x {float,i32}>`, and 256-bit vectors (#3418 Slice 1).
     let ll = "define i64 @run(i32 %x) {\n\
         entry:\n  \
@@ -6816,7 +6822,13 @@ fn vec_fp_convert_native_vconvert() {
     let mut scalar_itof_count = 0usize;
     for blk in &t.module.funcs[0].blocks {
         for inst in &blk.insts {
-            if matches!(inst, temen_ir::Inst::VConvert { .. }) {
+            if matches!(
+                inst,
+                temen_ir::Inst::VUn {
+                    op: temen_ir::VUnOp::Convert(..),
+                    ..
+                }
+            ) {
                 vcvt_count += 1;
             }
             if matches!(inst, temen_ir::Inst::IToFConv { .. }) {
@@ -16648,14 +16660,18 @@ declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
         .module;
     let rt = &m_conv.funcs[0];
     assert!(
-        rt.blocks.iter().any(|b| b
+        rt.blocks.iter().any(|b| b.insts.iter().any(|i| {
+            matches!(
+                i,
+                temen_ir::Inst::VUn {
+                    op: temen_ir::VUnOp::Widen(..),
+                    ..
+                }
+            )
+        })) && rt.blocks.iter().any(|b| b
             .insts
             .iter()
-            .any(|i| matches!(i, temen_ir::Inst::VWiden { .. })))
-            && rt.blocks.iter().any(|b| b
-                .insts
-                .iter()
-                .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
+            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
         "4x widen+narrow must emit native VWiden + Shuffle"
     );
     assert!(

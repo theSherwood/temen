@@ -105,6 +105,7 @@ fn load_width(op: LoadOp) -> u64 {
         LoadOp::I32_16S | LoadOp::I32_16U | LoadOp::I64_16S | LoadOp::I64_16U => 2,
         LoadOp::I32 | LoadOp::I64_32S | LoadOp::I64_32U | LoadOp::F32 => 4,
         LoadOp::I64 | LoadOp::F64 => 8,
+        LoadOp::V128 => 16,
     }
 }
 
@@ -114,6 +115,7 @@ fn store_width(op: StoreOp) -> u64 {
         StoreOp::I32_16 | StoreOp::I64_16 => 2,
         StoreOp::I32 | StoreOp::I64_32 | StoreOp::F32 => 4,
         StoreOp::I64 | StoreOp::F64 => 8,
+        StoreOp::V128 => 16,
     }
 }
 

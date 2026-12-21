@@ -155,11 +155,6 @@ fn clobber_free(
                         return false;
                     }
                 }
-                Inst::V128Store { addr, offset, .. } => {
-                    if store_may_alias(*addr, *offset, 16) {
-                        return false;
-                    }
-                }
                 other => {
                     let e = other.effects();
                     if e.writes_mem || e.side_effect {
@@ -180,6 +175,7 @@ fn remove_insts(
     b: &Block,
     rem: &BTreeSet<u32>,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Block {
     let nparams = b.params.len() as u32;
@@ -187,7 +183,7 @@ fn remove_insts(
     let mut total = nparams;
     for inst in &b.insts {
         result_start.push(total);
-        total += inst.result_count(fn_results, types) as u32;
+        total += inst.result_count(fn_results, imports, types) as u32;
     }
     let mut map: Vec<Option<u32>> = vec![None; total as usize];
     for p in 0..nparams {
@@ -203,7 +199,7 @@ fn remove_insts(
         map_operands(&mut ni, &mut |o| {
             map[o as usize].expect("operand defined before use")
         });
-        let rc = inst.result_count(fn_results, types) as u32;
+        let rc = inst.result_count(fn_results, imports, types) as u32;
         for r in 0..rc {
             map[(result_start[i] + r) as usize] = Some(next);
             next += 1;
@@ -223,17 +219,17 @@ fn remove_insts(
     }
 }
 
-/// Run cross-block redundant-load elimination. `funcs` / `has_memory` are only for `func_value_types`
+/// Run cross-block redundant-load elimination. `funcs` / `imports` are only for `func_value_types`
 /// (typing the threaded parameters). Semantics-preserving; the surrounding cleanup drops any parameter
 /// this pass threads through but leaves unused.
 pub fn load_elim(
     f: &Func,
     funcs: &[Func],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
-    has_memory: bool,
 ) -> Func {
     let fn_results: Vec<usize> = funcs.iter().map(|fu| fu.results.len()).collect();
-    let s = to_ssa(f, &fn_results, types);
+    let s = to_ssa(f, &fn_results, imports, types);
     let nblocks = s.blocks.len();
     if nblocks == 0 {
         return from_ssa(&s);
@@ -241,7 +237,7 @@ pub fn load_elim(
     let cfg = Cfg::new(&f.blocks);
     let idom = cfg.dominators();
     let rpo = cfg.rpo();
-    let vn = crate::vn::value_numbers(&s, &cfg, &fn_results, types);
+    let vn = crate::vn::value_numbers(&s, &cfg, &fn_results, imports, types);
     let nvals = s.num_values as usize;
 
     let mut def_block = vec![0u32; nvals];
@@ -251,7 +247,7 @@ pub fn load_elim(
         };
     }
 
-    // Collect every memory access (scalar load / forwardable store) with its location key + value.
+    // Collect every memory access (load / forwardable store) with its location key + value.
     let mut accesses: Vec<Access> = Vec::new();
     for (b, blk) in s.blocks.iter().enumerate() {
         let mut slot = blk.params.len();
@@ -285,7 +281,7 @@ pub fn load_elim(
                 }
                 _ => {}
             }
-            slot += inst.result_count(&fn_results, types);
+            slot += inst.result_count(&fn_results, imports, types);
         }
     }
 
@@ -355,7 +351,7 @@ pub fn load_elim(
     }
 
     // Thread each source value into the load's block and forward the load's uses to it.
-    let types_local = func_value_types(f, funcs, types, has_memory);
+    let types_local = func_value_types(f, funcs, imports, types);
     let mut gtype = vec![ValType::I32; nvals];
     for (vals, tys) in s.values.iter().zip(types_local.iter()) {
         for (&g, &ty) in vals.iter().zip(tys.iter()) {
@@ -393,7 +389,7 @@ pub fn load_elim(
     }
     let mut blocks = f2.blocks;
     for (b, rem) in by_block {
-        blocks[b as usize] = remove_insts(&blocks[b as usize], &rem, &fn_results, types);
+        blocks[b as usize] = remove_insts(&blocks[b as usize], &rem, &fn_results, imports, types);
     }
     Func {
         params: f2.params,

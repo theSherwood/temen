@@ -146,6 +146,7 @@ fn push_inst_result_types(
 ) -> Option<u32> {
     let res = inst.result_types(
         |func| m.funcs.get(func as usize).map(|f| f.results.as_slice()),
+        &m.imports,
         &m.types,
         |a| {
             let reg = *cur_regs.get(a as usize)?;

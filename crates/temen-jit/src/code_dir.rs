@@ -1597,13 +1597,11 @@ mod tests {
                     Inst::ConstI32(0),
                     Inst::CallSym(Box::new(CallSym {
                         import: 0,
-                        sig: 0,
                         handle: 1,
                         args: vec![0].into_boxed_slice(),
                     })),
                     Inst::CallSym(Box::new(CallSym {
                         import: 1,
-                        sig: 0,
                         handle: 1,
                         args: vec![2].into_boxed_slice(),
                     })),

@@ -141,8 +141,14 @@ fn selector_edges(t: &Terminator, lat: &[Lat], n_edges: usize) -> Vec<usize> {
 /// Run SCCP on a function and return the rewritten function (constants materialized, constant
 /// branches resolved). Semantics-preserving; meant to be followed by the ordinary cleanup fixpoint.
 /// `floats` is [`crate::OptConfig::floats`]: without it no float or vector op folds.
-pub fn sccp(f: &Func, fn_results: &[usize], types: &[temen_ir::TypeEntry], floats: bool) -> Func {
-    let mut s = to_ssa(f, fn_results, types);
+pub fn sccp(
+    f: &Func,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+    floats: bool,
+) -> Func {
+    let mut s = to_ssa(f, fn_results, imports, types);
     let nblocks = s.blocks.len();
     if nblocks == 0 {
         return from_ssa(&s);
@@ -165,7 +171,7 @@ pub fn sccp(f: &Func, fn_results: &[usize], types: &[temen_ir::TypeEntry], float
         let mut per_inst = Vec::with_capacity(blk.insts.len());
         let mut slot = blk.params.len();
         for inst in &blk.insts {
-            let rc = inst.result_count(fn_results, types);
+            let rc = inst.result_count(fn_results, imports, types);
             per_inst.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
         }

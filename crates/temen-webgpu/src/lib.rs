@@ -33,9 +33,9 @@ use std::sync::{Arc, Mutex};
 
 use temen_gpu::command::*;
 use temen_gpu::enums::*;
+use temen_gpu::{errno, Backend, Fault, Id, Readback, SurfaceInfo};
 #[cfg(feature = "cap")]
 use temen_gpu::{op, tex_op};
-use temen_gpu::{errno, Backend, Fault, Id, Readback, SurfaceInfo};
 #[cfg(feature = "cap")]
 use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
 #[cfg(feature = "cap")]
@@ -436,10 +436,12 @@ impl CapHandler for WgpuCap {
             op::EXPORT_TEXTURE => {
                 let raw_id = a(0);
                 if !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_id) {
-                    return CapResult::ready1(gpu.record_error(
-                        errno::EINVAL,
-                        "export_texture: invalid texture id".into(),
-                    ));
+                    return CapResult::ready1(
+                        gpu.record_error(
+                            errno::EINVAL,
+                            "export_texture: invalid texture id".into(),
+                        ),
+                    );
                 }
                 let id = raw_id as Id;
                 if gpu.session.acquired().is_some_and(|(t, _)| t == id) {
@@ -510,10 +512,12 @@ impl CapHandler for WgpuCap {
             op::REVOKE_TEXTURE => {
                 let raw_id = a(0);
                 if !(1..temen_gpu::session::MAX_IDS as i64).contains(&raw_id) {
-                    return CapResult::ready1(gpu.record_error(
-                        errno::EINVAL,
-                        "revoke_texture: invalid texture id".into(),
-                    ));
+                    return CapResult::ready1(
+                        gpu.record_error(
+                            errno::EINVAL,
+                            "revoke_texture: invalid texture id".into(),
+                        ),
+                    );
                 }
                 match gpu.backend.revoke_texture(raw_id as Id) {
                     Ok(()) => CapResult::ready1(0),

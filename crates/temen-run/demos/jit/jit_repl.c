@@ -111,7 +111,7 @@ static long emit_unit(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
+  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   // Memory descriptor: present, size_log2 17 — must match this module's window (the validator's
   // memory-match precondition), which chibicc keeps at the 64 KiB default for a small program.
@@ -125,20 +125,19 @@ static long emit_unit(char *buf) {
   eb(buf, 0); // no exports — invoked by handle, not by name (v3 export section)
   eb(buf, 0); // no interfaces (v6 interface section)
   eb(buf, 0); // no impl exports (v5 impl-export section)
-  eb(buf, 1); // one function
-  long body = body_begin(buf);
-  // params (a, b) : i64, i64 ; results : i64 (type tag 1 = i64).
+  // v21 (#3493): func_sig_pool (1 entry: (i64, i64) -> (i64)) + func_sigs.
+  eb(buf, 1);
   eb(buf, 2);
   eb(buf, 1);
   eb(buf, 1);
   eb(buf, 1);
   eb(buf, 1);
-  // One block whose params mirror the function's.
+  eb(buf, 1); // one function
+  eb(buf, 0); // func 0 -> sig 0
+  long body = body_begin(buf);
+  // One block (v21: entry block 0 omits its params).
   eb(buf, 1);
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 2);
-  eb(buf, 1);
-  eb(buf, 1);
   eb(buf, 0); // no captures (v14)
   // 2 instructions: mul, add 10.
   uleb(buf, 2);

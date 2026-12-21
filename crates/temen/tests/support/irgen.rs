@@ -321,7 +321,15 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
             3 => {
                 let ty = bb.g.inttype();
                 let a = bb.want(ty.val());
-                bb.push(Inst::Eqz { ty, a }, ValType::I32);
+                bb.push(
+                    Inst::IntCmpImm {
+                        ty,
+                        op: CmpOp::Eq,
+                        a,
+                        imm: 0,
+                    },
+                    ValType::I32,
+                );
             }
             4 => {
                 let op = CONVS[bb.g.below(3) as usize];
@@ -558,20 +566,32 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
             }
             // §12 atomics — naturally-aligned (else they would just trap; aligning exercises the
             // real atomic path, and in the sparse pass an in-tail aligned address still trap-agrees).
-            // Both backends execute seq-cst, so the `order` is carried but doesn't change results.
             20 if has_mem => {
                 let ty = bb.g.inttype();
+                let order =
+                    bb.g.order_from(&[Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst]);
                 let addr = atomic_addr(bb, ty);
                 let offset = aligned_offset(bb, ty);
-                bb.push(Inst::AtomicLoad { ty, addr, offset }, ty.val());
+                bb.push(
+                    Inst::AtomicLoad {
+                        ty,
+                        order,
+                        addr,
+                        offset,
+                    },
+                    ty.val(),
+                );
             }
             21 if has_mem => {
                 let ty = bb.g.inttype();
+                let order =
+                    bb.g.order_from(&[Ordering::Relaxed, Ordering::Release, Ordering::SeqCst]);
                 let addr = atomic_addr(bb, ty);
                 let value = bb.want(ty.val());
                 let offset = aligned_offset(bb, ty);
                 bb.push0(Inst::AtomicStore {
                     ty,
+                    order,
                     addr,
                     value,
                     offset,
@@ -579,6 +599,7 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
             }
             22 if has_mem => {
                 let ty = bb.g.inttype();
+                let order = bb.g.order_from(&Ordering::ALL);
                 let addr = atomic_addr(bb, ty);
                 let offset = aligned_offset(bb, ty);
                 if bb.g.boolean() {
@@ -588,6 +609,7 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                         Inst::AtomicRmw {
                             ty,
                             op,
+                            order,
                             addr,
                             value,
                             offset,
@@ -600,6 +622,7 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                     bb.push(
                         Inst::AtomicCmpxchg {
                             ty,
+                            order,
                             addr,
                             expected,
                             replacement,
@@ -630,29 +653,14 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
             // bounds-checked access exercising `temen-mask`'s wider width under the oracle.
             25 => gen_simd(bb, has_mem),
             26 if has_mem => {
-                // Bulk memory (`memmove`/`memset`, D62): the whole span `[ptr, ptr+len)` is confined
-                // as a unit, then copied/filled. `dst`/`src` are arbitrary pool values (mostly
-                // out-of-window ⇒ both backends trap-agree, same masking lowering as `Store`); `len` is
-                // a small synthesized constant so an in-window span is a cheap bounded copy, never a
-                // multi-GB one. `val` (the `memset` byte) is an i32.
-                //
-                // We deliberately synthesize only the overlap-safe `MemMove`, never `MemCopy`. Both
-                // carry the same whole-span confinement lowering (they differ only in the final
-                // libcall), but `MemCopy` has the C `memcpy` contract — the source and destination
-                // spans must not overlap, exactly as `llvm.memcpy` (its only frontend source) requires.
-                // With `dst`/`src` drawn from arbitrary runtime pool values we cannot prove them
-                // disjoint, so a `MemCopy` here can name overlapping in-window spans: the interpreter
-                // oracle is overlap-safe (memmove semantics) while the JIT lowers to a raw `memcpy`
-                // libcall, so the two backends legitimately diverge (UB on the JIT side — ASan reports
-                // `memcpy-param-overlap`). That is an out-of-contract program, not a miscompile, so the
-                // differential generator must not emit it. `MemCopy`'s non-overlapping lowering is
-                // instead covered by the fixed-address differential unit tests in `temen/tests/bulk_mem.rs`.
+                // Bulk memory (`mem.copy`/`mem.fill`, D62/#3491): `mem.copy` is overlap-safe
+                // (`memmove` semantics), so arbitrary pool `dst`/`src` values are always valid.
                 let dst = bb.want(ValType::I64);
                 let n = bb.g.below(1024) as i64;
                 let len = bb.push(Inst::ConstI64(n), ValType::I64);
                 if bb.g.below(2) == 0 {
                     let src = bb.want(ValType::I64);
-                    bb.push0(Inst::MemMove { dst, src, len });
+                    bb.push0(Inst::MemCopy { dst, src, len });
                 } else {
                     let val = bb.want(ValType::I32);
                     bb.push0(Inst::MemFill { dst, val, len });
@@ -683,12 +691,13 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
 /// Append one random §17 SIMD instruction (D58). Operands are drawn from the pool via `want`,
 /// which materializes a `v128.const`/scalar const when none exists, so the result always verifies.
 ///
-/// **Deliberately excluded: the *computed*-float ops `VFloatBin`/`VFloatUn`.** They can synthesize a
-/// NaN whose payload isn't pinned across backends; read back through an integer `extract_lane` that
-/// payload would leak into an *exactly*-compared scalar result (the value oracle is NaN-insensitive
-/// only for float-typed results). Splat/extract/replace of an *input* float just move identical
-/// bits, so they stay. Float-lane arithmetic is differential-tested under NaN control in `simd.rs`,
-/// matching the §17/D58 "value differential is NaN-insensitive per lane" note.
+/// **Deliberately excluded: the *computed*-float ops `VBinOp::Float`/`VUnOp::Float`.** They can
+/// synthesize a NaN whose payload isn't pinned across backends; read back through an integer
+/// `extract_lane` that payload would leak into an *exactly*-compared scalar result (the value
+/// oracle is NaN-insensitive only for float-typed results). Splat/extract/replace of an *input*
+/// float just move identical bits, so they stay. Float-lane arithmetic is differential-tested under
+/// NaN control in `simd.rs`, matching the §17/D58 "value differential is NaN-insensitive per lane"
+/// note.
 fn gen_simd(bb: &mut BB, has_mem: bool) {
     match bb.g.below(14) {
         0 => {
@@ -730,23 +739,45 @@ fn gen_simd(bb: &mut BB, has_mem: bool) {
             let op = VIntBinOp::ALL[bb.g.below(7) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VIntBin { shape, op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Int(shape, op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         5 => {
             let op = VBitBinOp::ALL[bb.g.below(4) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VBitBin { op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Bit(op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         6 => {
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VNot { a }, ValType::V128);
+            bb.push(Inst::VUn { op: VUnOp::Not, a }, ValType::V128);
         }
         7 => {
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            let mask = bb.want(ValType::V128);
-            bb.push(Inst::Bitselect { a, b, mask }, ValType::V128);
+            let c = bb.want(ValType::V128);
+            bb.push(
+                Inst::VTernary {
+                    op: VTernaryOp::Bitselect,
+                    a,
+                    b,
+                    c,
+                },
+                ValType::V128,
+            );
         }
         8 => {
             let mut lanes = [0u8; 16];
@@ -767,19 +798,34 @@ fn gen_simd(bb: &mut BB, has_mem: bool) {
         9 => {
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::Swizzle { a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Swizzle,
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         10 if has_mem => {
             // The 16-byte masked load — exercises `temen-mask`'s wider width under the oracle.
             let addr = bb.want(ValType::I64);
             let offset = bb.g.below(256) as u64;
-            bb.push(Inst::V128Load { addr, offset }, ValType::V128);
+            bb.push(
+                Inst::Load {
+                    op: LoadOp::V128,
+                    addr,
+                    offset,
+                },
+                ValType::V128,
+            );
         }
         11 if has_mem => {
             let addr = bb.want(ValType::I64);
             let value = bb.want(ValType::V128);
             let offset = bb.g.below(256) as u64;
-            bb.push0(Inst::V128Store {
+            bb.push0(Inst::Store {
+                op: StoreOp::V128,
                 addr,
                 value,
                 offset,
@@ -812,7 +858,14 @@ fn gen_simd_int(bb: &mut BB) {
             let op = VICmpOp::ALL[bb.g.below(10) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VIntCmp { shape, op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::IntCmp(shape, op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         1 => {
             let shape = bb.g.vshape_int();
@@ -825,79 +878,170 @@ fn gen_simd_int(bb: &mut BB) {
             let shape = bb.g.vshape_int();
             let op = VIntUnOp::ALL[bb.g.below(2) as usize];
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VIntUn { shape, op, a }, ValType::V128);
+            bb.push(
+                Inst::VUn {
+                    op: VUnOp::Int(shape, op),
+                    a,
+                },
+                ValType::V128,
+            );
         }
         3 => {
             let shape = narrow2[bb.g.below(2) as usize];
             let op = VSatBinOp::ALL[bb.g.below(4) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VSatBin { shape, op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Sat(shape, op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         4 => {
             let shape = narrow2[bb.g.below(2) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VAvgr { shape, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Avgr(shape),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         5 => {
             let shape = wide3[bb.g.below(3) as usize];
             let op = VWidenOp::ALL[bb.g.below(4) as usize];
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VWiden { shape, op, a }, ValType::V128);
+            bb.push(
+                Inst::VUn {
+                    op: VUnOp::Widen(shape, op),
+                    a,
+                },
+                ValType::V128,
+            );
         }
         6 => {
             let shape = narrow2[bb.g.below(2) as usize];
             let op = VNarrowOp::ALL[bb.g.below(2) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VNarrow { shape, op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Narrow(shape, op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         7 => {
             let shape = wide3[bb.g.below(3) as usize];
             let op = VWidenOp::ALL[bb.g.below(4) as usize];
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VExtMul { shape, op, a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::ExtMul(shape, op),
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         8 => {
             let shape = wide2[bb.g.below(2) as usize];
             let signed = bb.g.boolean();
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VExtAddPairwise { shape, signed, a }, ValType::V128);
+            bb.push(
+                Inst::VUn {
+                    op: VUnOp::ExtAddPairwise { shape, signed },
+                    a,
+                },
+                ValType::V128,
+            );
         }
         9 => {
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VDot { a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Dot,
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         10 => {
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VDotI8 { a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::DotI8,
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         11 => {
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(Inst::VQ15MulrSat { a, b }, ValType::V128);
+            bb.push(
+                Inst::VBin {
+                    op: VBinOp::Q15MulrSat,
+                    a,
+                    b,
+                },
+                ValType::V128,
+            );
         }
         12 => {
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VPopcnt { a }, ValType::V128);
+            bb.push(
+                Inst::VUn {
+                    op: VUnOp::Popcnt,
+                    a,
+                },
+                ValType::V128,
+            );
         }
         13 => {
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VAnyTrue { a }, ValType::I32);
+            bb.push(
+                Inst::VReduce {
+                    op: VReduceOp::AnyTrue,
+                    a,
+                },
+                ValType::I32,
+            );
         }
         14 => {
             let shape = bb.g.vshape_int();
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VAllTrue { shape, a }, ValType::I32);
+            bb.push(
+                Inst::VReduce {
+                    op: VReduceOp::AllTrue(shape),
+                    a,
+                },
+                ValType::I32,
+            );
         }
         _ => {
             let shape = bb.g.vshape_int();
             let a = bb.want(ValType::V128);
-            bb.push(Inst::VBitmask { shape, a }, ValType::I32);
+            bb.push(
+                Inst::VReduce {
+                    op: VReduceOp::Bitmask(shape),
+                    a,
+                },
+                ValType::I32,
+            );
         }
     }
 }
@@ -1463,7 +1607,18 @@ pub fn has_float(m: &Module) -> bool {
                         // could diverge legitimately. Disqualify the memory byte-oracle (integer-lane
                         // v128 work stays byte-compared). Splat/extract/replace only move input bits,
                         // not compute NaNs, so they don't trip this.
-                        Inst::VFloatBin { .. } | Inst::VFloatUn { .. } => true,
+                        Inst::VBin {
+                            op: VBinOp::Float(..) | VBinOp::PMinMax(..),
+                            ..
+                        }
+                        | Inst::VUn {
+                            op: VUnOp::Float(..),
+                            ..
+                        }
+                        | Inst::VTernary {
+                            op: VTernaryOp::Fma { .. },
+                            ..
+                        } => true,
                         _ => false,
                     })
             })

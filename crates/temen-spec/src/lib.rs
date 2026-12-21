@@ -848,26 +848,6 @@ pub fn scalar_rows() -> Vec<OpRow> {
             });
         }
 
-        push(OpRow {
-            id: format!("{}.eqz", ty.prefix()),
-            operands: vec![vt],
-            result: ValType::I32,
-            class: Class::Pure,
-            shape: Shape::Operands,
-            encoding: Enc::Byte(match ty {
-                IntTy::I32 => 0x30,
-                IntTy::I64 => 0x50,
-            }),
-            build: Box::new(move |v, _| Inst::Eqz { ty, a: v[0] }),
-            eval: Box::new(move |x| {
-                let zero = match ty {
-                    IntTy::I32 => as_i32(x[0]) == 0,
-                    IntTy::I64 => as_i64(x[0]) == 0,
-                };
-                Ok(SpecVal::I32(zero as i32))
-            }),
-        });
-
         // `select` is polymorphic (the verifier's one polymorphic op); slice 1
         // instantiates the integer types.
         push(OpRow {
@@ -1421,6 +1401,11 @@ fn store_bits(v: SpecVal) -> u64 {
 fn load_eval(op: LoadOp, addr: u64, offset: u64, win: &[u8]) -> Result<SpecVal, SpecTrap> {
     let (_, _, width, _) = op.info();
     let ea = admit(addr, offset, width, win.len() as u64)?;
+    if matches!(op, LoadOp::V128) {
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&win[ea..ea + 16]);
+        return Ok(SpecVal::V128(raw));
+    }
     let mut raw = [0u8; 8];
     raw[..width as usize].copy_from_slice(&win[ea..ea + width as usize]);
     let u = u64::from_le_bytes(raw);
@@ -1439,6 +1424,7 @@ fn load_eval(op: LoadOp, addr: u64, offset: u64, win: &[u8]) -> Result<SpecVal, 
         LoadOp::I64_16U => SpecVal::I64(u as u16 as i64),
         LoadOp::I64_32S => SpecVal::I64(u as u32 as i32 as i64),
         LoadOp::I64_32U => SpecVal::I64(u as u32 as i64),
+        LoadOp::V128 => unreachable!(),
     })
 }
 
@@ -1451,6 +1437,13 @@ fn store_eval(
 ) -> Result<(), SpecTrap> {
     let (_, _, width) = op.info();
     let ea = admit(addr, offset, width, win.len() as u64)?;
+    if matches!(op, StoreOp::V128) {
+        let SpecVal::V128(bytes) = value else {
+            unreachable!("v128 store fed non-v128 value");
+        };
+        win[ea..ea + 16].copy_from_slice(&bytes);
+        return Ok(());
+    }
     let bytes = store_bits(value).to_le_bytes();
     win[ea..ea + width as usize].copy_from_slice(&bytes[..width as usize]);
     Ok(())
@@ -1544,11 +1537,16 @@ fn as_u64(v: SpecVal) -> u64 {
     as_i64(v) as u64
 }
 
-/// The slice-5 rows: the 14 loads, 9 stores, and the 3 bulk ops.
+/// The slice-5 rows: the 14 scalar loads, 9 scalar stores, and the 2 bulk ops (`mem.copy`,
+/// `mem.fill`). `LoadOp::V128`/`StoreOp::V128` cannot cross the scalar JIT trampoline ABI, so
+/// they live in `structural::struct_rows` (opcode pin) and `spec_simd` (boundary lattice).
 pub fn mem_rows() -> Vec<MemRow> {
     let mut rows: Vec<MemRow> = Vec::new();
 
     for (i, op) in LoadOp::ALL.into_iter().enumerate() {
+        if matches!(op, LoadOp::V128) {
+            continue;
+        }
         let (name, result, _, _) = op.info();
         rows.push(MemRow {
             id: name.into(),
@@ -1567,6 +1565,9 @@ pub fn mem_rows() -> Vec<MemRow> {
     }
 
     for (i, op) in StoreOp::ALL.into_iter().enumerate() {
+        if matches!(op, StoreOp::V128) {
+            continue;
+        }
         let (name, value_ty, _) = op.info();
         rows.push(MemRow {
             id: name.into(),
@@ -1587,9 +1588,8 @@ pub fn mem_rows() -> Vec<MemRow> {
         });
     }
 
-    // mem.copy — defined for **non-overlapping** spans (§3b/D62; the vector generator
-    // filters overlap out, see `mem_vectors_for`). Both spans admitted as a whole
-    // before any byte moves.
+    // mem.copy — overlap-safe (as-if through a snapshot, #3491; retired separate `mem.move`).
+    // Both spans admitted as a whole before any byte moves.
     rows.push(MemRow {
         id: "mem.copy".into(),
         operands: vec![ValType::I64; 3],
@@ -1598,31 +1598,6 @@ pub fn mem_rows() -> Vec<MemRow> {
         pools: vec![addr_pool(), addr_pool(), len_pool()],
         has_offset: false,
         build: Box::new(|v, _| Inst::MemCopy {
-            dst: v[0],
-            src: v[1],
-            len: v[2],
-        }),
-        eval: Box::new(|x, _, win| {
-            let (dst, src, len) = (as_u64(x[0]), as_u64(x[1]), as_u64(x[2]));
-            admit_span(dst, len, win.len() as u64)?;
-            admit_span(src, len, win.len() as u64)?;
-            if len == 0 {
-                return Ok(None); // a no-op even at a wild pointer (D62)
-            }
-            let snap = win[src as usize..(src + len) as usize].to_vec();
-            win[dst as usize..(dst + len) as usize].copy_from_slice(&snap);
-            Ok(None)
-        }),
-    });
-    // mem.move — overlap-safe (as-if through a snapshot).
-    rows.push(MemRow {
-        id: "mem.move".into(),
-        operands: vec![ValType::I64; 3],
-        result: None,
-        encoding: Enc::Byte(0x8E),
-        pools: vec![addr_pool(), addr_pool(), len_pool()],
-        has_offset: false,
-        build: Box::new(|v, _| Inst::MemMove {
             dst: v[0],
             src: v[1],
             len: v[2],
@@ -1674,9 +1649,7 @@ pub fn mem_rows() -> Vec<MemRow> {
 pub const MEM_OFFSETS: &[u64] = &[0, MEM_SIZE, u64::MAX];
 
 /// Deterministic strided cross product of the row's operand pools (shared shape with
-/// [`vectors_for`]). `mem.copy` vectors with genuinely-overlapping spans are filtered
-/// out — the IR defines `mem.copy` for non-overlapping spans only (its overlap
-/// behavior is deliberately unpinned; `mem.move` is the overlap-safe op).
+/// [`vectors_for`]). `mem.copy` is overlap-safe (#3491), so overlapping spans are kept.
 pub fn mem_vectors_for(row: &MemRow) -> Vec<Vec<SpecVal>> {
     let total: usize = row.pools.iter().map(|p| p.len()).product();
     let stride = total.div_ceil(VECTOR_CAP).max(1);
@@ -1692,18 +1665,6 @@ pub fn mem_vectors_for(row: &MemRow) -> Vec<Vec<SpecVal>> {
                     v
                 })
                 .collect::<Vec<_>>()
-        })
-        .filter(|v| {
-            if row.id != "mem.copy" {
-                return true;
-            }
-            // Keep only vectors where the admitted spans cannot overlap: either the
-            // copy faults (span check fails — still a valid vector) or dst/src are
-            // disjoint.
-            let (dst, src, len) = (as_u64(v[0]), as_u64(v[1]), as_u64(v[2]));
-            let faults =
-                admit_span(dst, len, MEM_SIZE).is_err() || admit_span(src, len, MEM_SIZE).is_err();
-            faults || len == 0 || dst + len <= src || src + len <= dst
         })
         .collect()
 }
@@ -1751,9 +1712,7 @@ pub fn coverage(inst: &Inst) -> Class {
             BinOp::DivS | BinOp::DivU | BinOp::RemS | BinOp::RemU => Class::Trapping,
             _ => Class::Pure,
         },
-        Inst::IntCmp { .. } | Inst::IntCmpImm { .. } | Inst::IntUn { .. } | Inst::Eqz { .. } => {
-            Class::Pure
-        }
+        Inst::IntCmp { .. } | Inst::IntCmpImm { .. } | Inst::IntUn { .. } => Class::Pure,
         Inst::Convert { .. } | Inst::Select { .. } => Class::Pure,
         Inst::Cast { .. } => Class::Pure,
 
@@ -1765,51 +1724,28 @@ pub fn coverage(inst: &Inst) -> Class {
 
         // Slice 5 — the memory window model.
         Inst::Load { .. } | Inst::Store { .. } => Class::Memory,
-        Inst::MemCopy { .. } | Inst::MemMove { .. } | Inst::MemFill { .. } => Class::Memory,
+        Inst::MemCopy { .. } | Inst::MemFill { .. } => Class::Memory,
         Inst::AtomicLoad { .. }
         | Inst::AtomicStore { .. }
         | Inst::AtomicRmw { .. }
         | Inst::AtomicCmpxchg { .. }
         | Inst::AtomicFence { .. } => Class::Memory,
-        Inst::V128Load { .. } | Inst::V128Store { .. } => Class::Memory,
 
         // Slice 6 — SIMD value ops.
         Inst::ConstV128(..)
         | Inst::Splat { .. }
         | Inst::ExtractLane { .. }
         | Inst::ReplaceLane { .. }
-        | Inst::VIntBin { .. }
-        | Inst::VIntCmp { .. }
-        | Inst::VFloatCmp { .. }
         | Inst::VShift { .. }
-        | Inst::VIntUn { .. }
-        | Inst::VSatBin { .. }
-        | Inst::VWiden { .. }
-        | Inst::VNarrow { .. }
-        | Inst::VConvert { .. }
-        | Inst::VPMinMax { .. }
-        | Inst::VPopcnt { .. }
-        | Inst::VAvgr { .. }
-        | Inst::VDot { .. }
-        | Inst::VDotI8 { .. }
-        | Inst::VExtMul { .. }
-        | Inst::VExtAddPairwise { .. }
-        | Inst::VQ15MulrSat { .. }
-        | Inst::VFma { .. }
-        | Inst::VAnyTrue { .. }
-        | Inst::VAllTrue { .. }
-        | Inst::VBitmask { .. }
-        | Inst::VFloatBin { .. }
-        | Inst::VFloatUn { .. }
-        | Inst::VBitBin { .. }
-        | Inst::VNot { .. }
-        | Inst::Bitselect { .. }
-        | Inst::Shuffle { .. }
-        | Inst::Swizzle { .. } => Class::Pure,
+        | Inst::VUn { .. }
+        | Inst::VBin { .. }
+        | Inst::VTernary { .. }
+        | Inst::VReduce { .. }
+        | Inst::Shuffle { .. } => Class::Pure,
 
         // Slice 7 — typing/encoding rows only (semantics out of scope, SPEC.md).
         Inst::Call { .. } | Inst::CallIndirect(_) | Inst::RefFunc { .. } => Class::Control,
-        Inst::SetJmp { .. } | Inst::LongJmp { .. } => Class::Control,
+        Inst::SetJmp { .. } => Class::Control,
         Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => Class::Control,
         Inst::CapCall(_)
         | Inst::CallImport(_)
@@ -1844,6 +1780,7 @@ pub fn coverage_term(term: &Terminator) -> Class {
         | Terminator::Return(..)
         | Terminator::ReturnCall { .. }
         | Terminator::ReturnCallIndirect { .. }
+        | Terminator::LongJmp { .. }
         | Terminator::Unreachable => Class::Control,
     }
 }
@@ -2072,7 +2009,7 @@ mod tests {
     /// expected shape.
     #[test]
     fn table_invariants() {
-        assert_eq!(scalar_rows().len(), 127, "slice-1 row count");
+        assert_eq!(scalar_rows().len(), 125, "slice-1 row count");
         assert_eq!(float_rows().len(), 70, "slice-2 row count");
         let rows = all_rows();
         let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();

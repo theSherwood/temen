@@ -168,7 +168,7 @@ fn v128_const_shuffle() {
 /// SIMD IR carrying those ops — the "auto-vectorized kernel transpiles" milestone (§17/D58).
 #[test]
 fn clang_saxpy_transpiles_to_verified_simd_ir() {
-    use temen_ir::{Inst, VFloatBinOp, VShape};
+    use temen_ir::{Inst, LoadOp, StoreOp, VFloatBinOp, VShape};
 
     let wasm = include_bytes!("fixtures/saxpy_clang.wasm");
     let t = temen_wasm::transpile(wasm).expect("transpile clang -msimd128 output");
@@ -184,16 +184,18 @@ fn clang_saxpy_transpiles_to_verified_simd_ir() {
                         shape: VShape::F32x4,
                         ..
                     } => splat += 1,
-                    Inst::V128Load { .. } => load += 1,
-                    Inst::V128Store { .. } => store += 1,
-                    Inst::VFloatBin {
-                        shape: VShape::F32x4,
-                        op: VFloatBinOp::Mul,
+                    Inst::Load {
+                        op: LoadOp::V128, ..
+                    } => load += 1,
+                    Inst::Store {
+                        op: StoreOp::V128, ..
+                    } => store += 1,
+                    Inst::VBin {
+                        op: temen_ir::VBinOp::Float(VShape::F32x4, VFloatBinOp::Mul),
                         ..
                     } => mul += 1,
-                    Inst::VFloatBin {
-                        shape: VShape::F32x4,
-                        op: VFloatBinOp::Add,
+                    Inst::VBin {
+                        op: temen_ir::VBinOp::Float(VShape::F32x4, VFloatBinOp::Add),
                         ..
                     } => add += 1,
                     _ => {}

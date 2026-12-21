@@ -114,8 +114,7 @@ fn stress(n: usize) -> String {
     s += &format!("  v{idx} = i64.const 40000\n");
     let buf2 = idx;
     idx += 1;
-    s += &format!("  longjmp v{buf2} v{one}\n");
-    s += "  unreachable\n  }\n";
+    s += &format!("  longjmp v{buf2} v{one}\n  }}\n");
 
     // block 2 (re-entry): params are the crossing values then the setjmp result.
     let mut params = String::new();
@@ -248,7 +247,7 @@ fn stress_forwarded(n: usize) -> String {
         acc = format!("a{k}");
     }
     s += &format!("  ao = i64.const 45000\n  i64.store ao {acc}\n");
-    s += "  one = i32.const 1\n  buf2 = i64.const 40000\n  longjmp buf2 one\n  unreachable\n  }\n";
+    s += "  one = i32.const 1\n  buf2 = i64.const 40000\n  longjmp buf2 one\n  }\n";
     // block 3: re-entry. Its params forward block 1's, which forward block 0's.
     let params: Vec<String> = (0..n).map(|k| format!("d{k}: i64")).collect();
     s += &format!("block 3 ({}, r: i32) {{\n", params.join(", "));
@@ -315,7 +314,7 @@ fn stress_context(n: usize, results: usize) -> String {
         s += &format!("  t{} = i64.add t{k} y{k}\n", k + 1);
     }
     s += &format!(
-        "  tc = i64.const 45000\n  i64.store tc t{n}\n  one = i32.const 1\n  buf2 = i64.const 40000\n  longjmp buf2 one\n  unreachable\n  }}\n"
+        "  tc = i64.const 45000\n  i64.store tc t{n}\n  one = i32.const 1\n  buf2 = i64.const 40000\n  longjmp buf2 one\n  }}\n"
     );
     // The re-entry: sum the crossing values, then dispatch through the function table.
     let params: Vec<String> = (0..n).map(|k| format!("d{k}: i64")).collect();
@@ -460,7 +459,6 @@ func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i32.const 7
   longjmp v0 v1
-  unreachable
   }
 }
 ";
@@ -525,7 +523,6 @@ block 1 (v4: i64) {
 block 2 (v7: i64) {
   v8 = i32.const 5
   longjmp v7 v8
-  unreachable
   }
 }
 ";
@@ -562,7 +559,6 @@ block 3 () {
   v11 = i64.const 48016
   v12 = i32.const 9
   longjmp v11 v12
-  unreachable
   }
 block 4 (v13: i32) {
   v14 = i64.extend_i32_u v13
@@ -574,7 +570,6 @@ block 0 (v0: i64, v1: i64) {
   v2 = setjmp v1
   v3 = i32.const 1
   longjmp v0 v3
-  unreachable
   }
 }
 ";
@@ -624,7 +619,6 @@ block 0 (v0: i64) {
 block 1 (v6: i64) {
   v7 = i32.const 1
   longjmp v6 v7
-  unreachable
   }
 block 2 (v8: i64) {
   v9 = i64.const 48016
@@ -632,7 +626,6 @@ block 2 (v8: i64) {
   i64.store v8 v10
   v11 = i32.const 3
   longjmp v8 v11
-  unreachable
   }
 }
 ";
@@ -688,7 +681,6 @@ block 1 (v4: i64) {{
 block 2 (v7: i64) {{
   v8 = i32.const 7
   longjmp v7 v8
-  unreachable
   }}
 }}
 "
@@ -786,7 +778,6 @@ func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i32.const 7
   longjmp v0 v1
-  unreachable
   }
 }
 ";
