@@ -1277,3 +1277,133 @@ fn unknown_named_import_fails_closed() {
         "error names the bad import: {err}"
     );
 }
+
+#[test]
+fn cli_engine_flag_and_posix_edge_2705() {
+    // #2705: `temen-run <prog.temen> [--engine jit|bytecode]` auto-detects POSIX-edge modules
+    // (those importing `__px_*` ops, e.g. nimony programs linked on the POSIX edge) and honours
+    // `--engine` on POSIX, powerbox, and bare-kernel modules.
+    let bin = env!("CARGO_BIN_EXE_temen-run");
+    let dir = std::env::temp_dir().join(format!("temen_run_2705_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. POSIX-edge module: writes "ok\n" to fd 1, "err\n" to fd 2, exits 7 via `__px_exit`.
+    let posix_mod = parse_module(
+        "memory 16\n\
+         import 0 \"__px_write\" (i64, i64, i64) -> (i64)\n\
+         import 1 \"__px_exit\" (i64) -> ()\n\
+         data 16400 \"ok\\n\"\n\
+         data 16416 \"err\\n\"\n\
+         export 0 func \"_start\" 0\n\
+         func () -> () {\n\
+         block 0 () {\n\
+         \x20 v0 = i64.const 1\n\
+         \x20 v1 = i64.const 16400\n\
+         \x20 v2 = i64.const 3\n\
+         \x20 v3 = call.import 0 (v0, v1, v2)\n\
+         \x20 v4 = i64.const 2\n\
+         \x20 v5 = i64.const 16416\n\
+         \x20 v6 = i64.const 4\n\
+         \x20 v7 = call.import 0 (v4, v5, v6)\n\
+         \x20 v8 = i64.const 7\n\
+         \x20 call.import 1 (v8)\n\
+         \x20 return\n\
+           }\n\
+         }\n",
+    )
+    .expect("parse posix module");
+    assert!(temen_run::is_posix_edge(&posix_mod));
+    let posix_path = dir.join("posix.temen");
+    std::fs::write(&posix_path, temen_encode::encode_module(&posix_mod)).unwrap();
+
+    for engine in ["jit", "bytecode"] {
+        let out = std::process::Command::new(bin)
+            .args([
+                "--engine",
+                engine,
+                posix_path.to_str().unwrap(),
+                "--",
+                "arg1",
+            ])
+            .output()
+            .expect("spawn temen-run");
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "posix {engine}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"ok\n", "posix {engine} stdout");
+        assert_eq!(out.stderr, b"err\n", "posix {engine} stderr");
+    }
+
+    // 2. Powerbox module on both `--engine jit` and `--engine bytecode`.
+    let pb_mod = parse_module(
+        "memory 16\n\
+         import 0 \"write\" (i64, i64) -> (i64)\n\
+         import 1 \"exit\" (i32) -> ()\n\
+         data 16400 \"pb\\n\"\n\
+         export 0 func \"_start\" 0\n\
+         func () -> (i32) {\n\
+         block 0 () {\n\
+         \x20 v0 = i64.const 16400\n\
+         \x20 v1 = i64.const 3\n\
+         \x20 v2 = call.import 0 (v0, v1)\n\
+         \x20 v3 = i32.const 3\n\
+         \x20 call.import 1 (v3)\n\
+         \x20 unreachable\n\
+           }\n\
+         }\n",
+    )
+    .expect("parse powerbox module");
+    let pb_path = dir.join("pb.temen");
+    std::fs::write(&pb_path, temen_encode::encode_module(&pb_mod)).unwrap();
+
+    for engine in ["jit", "bytecode"] {
+        let out = std::process::Command::new(bin)
+            .args([&format!("--engine={engine}"), pb_path.to_str().unwrap()])
+            .output()
+            .expect("spawn temen-run");
+        assert_eq!(out.status.code(), Some(3), "powerbox {engine}");
+        assert_eq!(out.stdout, b"pb\n", "powerbox {engine} stdout");
+    }
+
+    // 3. Bare kernel on `--engine bytecode`.
+    let kern_mod = parse_module(
+        "func () -> (i64) {\n\
+         block 0 () {\n\
+         \x20 v0 = i64.const 42\n\
+         \x20 return v0\n\
+           }\n\
+         }\n",
+    )
+    .expect("parse kernel");
+    let kern_path = dir.join("kern.temen");
+    std::fs::write(&kern_path, temen_encode::encode_module(&kern_mod)).unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["--engine", "bytecode", kern_path.to_str().unwrap()])
+        .output()
+        .expect("spawn temen-run");
+    assert!(out.status.success(), "kernel bytecode failed");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[I64(42)]");
+
+    // 4. Retired `--engine tree` and unknown engine names fail cleanly.
+    let tree_out = std::process::Command::new(bin)
+        .args(["--engine", "tree", kern_path.to_str().unwrap()])
+        .output()
+        .expect("spawn temen-run");
+    assert!(!tree_out.status.success());
+    let tree_err = String::from_utf8_lossy(&tree_out.stderr);
+    assert!(tree_err.contains("#3244"), "tree error: {tree_err}");
+
+    let bad_out = std::process::Command::new(bin)
+        .args(["--engine", "bogus", kern_path.to_str().unwrap()])
+        .output()
+        .expect("spawn temen-run");
+    assert!(!bad_out.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("unknown --engine"), "bad error: {bad_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

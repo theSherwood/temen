@@ -1060,15 +1060,6 @@ pub(crate) fn run_kernel_func_native(
     run_kernel_func_on_backend(Backend::Jit, module, fidx, args, limits)
 }
 
-/// Execute a bare (non-powerbox) kernel entry (func 0) on `temen-runtime` (`Engine::Cranelift`).
-pub(crate) fn run_kernel_native(
-    module: &Module,
-    args: &[i64],
-    limits: &Limits,
-) -> Result<Vec<Value>, String> {
-    run_kernel_func_native(module, 0, args, limits)
-}
-
 /// Build a forward-only [`temen_runtime::debug::DebugInspector`] over `inst`'s powerbox setup
 /// (`Backend::Bytecode` / `RuntimeDebugSession`), replacing legacy `temen_interp::Inspector`.
 pub(crate) fn build_debug_inspector(

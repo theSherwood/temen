@@ -1111,3 +1111,39 @@ fn a_global_initialized_with_a_siblings_globals_address() {
     let m = temen_leng::link_whole_units(&[a, b]).unwrap_or_else(|e| panic!("link: {e}"));
     assert_eq!(run(&m, func_named(&m, "bump.0.modb"), &[]), 42);
 }
+
+#[test]
+fn a_global_initialized_from_a_siblings_const_array_and_seq_2826() {
+    // #2826 cross-module: Unit A defines a `const` array and a `const` seq (with an internal
+    // relocation pointing to A's backing array); Unit B initializes module-level `gvar`s from A's
+    // consts by name, mutates its own array copy, and verifies A's const is unaffected.
+    let a = temen_leng::WholeModule {
+        stem: "moda",
+        src: "\
+(stmts
+ (type :Arr2.0. . (array (i +64) 2))
+ (type :SeqInt.0. . (object . (fld :len.0 . (i +64)) (fld :data.0 . (ptr (i +64)))))
+ (const :tbl.0. . Arr2.0. (aconstr Arr2.0. 95 7))
+ (const :seq.0. . SeqInt.0.
+  (oconstr SeqInt.0. (kv len.0 2) (kv data.0 (cast (ptr (i +64)) (addr tbl.0.)))))
+ (proc :getA0.0. . (i +64) .
+  (stmts . (ret (at tbl.0. 0)))))",
+    };
+    let b = temen_leng::WholeModule {
+        stem: "modb",
+        src: "\
+(stmts
+ (gvar :garr.0. . Arr2.0.moda tbl.0.moda)
+ (gvar :gseq.0. . SeqInt.0.moda seq.0.moda)
+ (proc :check.0. . (i +64) .
+  (stmts .
+   (asgn (at garr.0. 0) 100)
+   (var :p.0 . (ptr (i +64)) (dot gseq.0. data.0 0))
+   (ret (add (i +64)
+    (add (i +64) (at garr.0. 0) (at garr.0. 1))
+    (add (i +64) (call getA0.0.moda) (pat p.0 1)))))))",
+    };
+    let m = temen_leng::link_whole_units(&[a, b]).unwrap_or_else(|e| panic!("link: {e}"));
+    // garr[0]=100, garr[1]=7, A's tbl[0]=95, gseq.data[1]=7 -> 209.
+    assert_eq!(run(&m, func_named(&m, "check.0.modb"), &[]), 209);
+}

@@ -495,6 +495,13 @@ pub(crate) struct Translator {
     /// an unresolved `data.sym`. Pooled here, the reference inlines the same value the defining unit
     /// does, exactly as a same-module `const` reference does. Empty unless the linker pooled siblings.
     ext_consts: HashMap<String, i64>,
+    /// Materialized **aggregate `const`s** in this module (local name → bytes + relocs), so a
+    /// `gvar` or another `const` initialized from a `const` by name (`let g1 = a`) copies its exact
+    /// bytes and relocations instead of reserving zeros (`#2826`).
+    const_aggs: HashMap<String, ConstAggBlob>,
+    /// **External aggregate `const`s** pooled across linked units (stem-suffixed name → bytes +
+    /// globalized relocs; [`export_const_aggs`]), the cross-module twin of `const_aggs` (`#2826`).
+    ext_const_aggs: HashMap<String, ConstAggBlob>,
     /// Non-zero scalar global initializers → `(unit-local offset, little-endian bytes)`, folded into
     /// the globals `data` segment. Zero-init globals stay zero (the segment is zero-filled).
     data_inits: Vec<(u64, Vec<u8>)>,
@@ -677,6 +684,17 @@ pub(crate) struct Translator {
     varargs_imports: HashMap<String, usize>,
 }
 
+/// A materialized **aggregate `const`** — its little-endian window bytes, type descriptor, and any
+/// embedded data-pointer / funcref relocations — cached so a `gvar` or another `const` initialized
+/// from it by symbol name copies its exact bytes (`#2826`).
+#[derive(Clone, Debug)]
+pub struct ConstAggBlob {
+    pub bytes: Vec<u8>,
+    pub desc: TyDesc,
+    pub relocs: Vec<(u64, String)>,
+    pub funcrelocs: Vec<(u64, String)>,
+}
+
 impl Translator {
     pub fn new() -> Self {
         Translator {
@@ -699,6 +717,8 @@ impl Translator {
             unsigned_globals: HashSet::default(),
             consts: HashMap::default(),
             ext_consts: HashMap::default(),
+            const_aggs: HashMap::default(),
+            ext_const_aggs: HashMap::default(),
             imports: RefCell::new(ImportTable::default()),
             ext_globals: HashMap::default(),
             ext_c_globals: HashMap::default(),
@@ -944,179 +964,206 @@ impl Translator {
         // Globals start at the link-unit base (`POWERBOX_STACK_PAGE` for a powerbox program, so page
         // 0 stays reserved for the heap-brk words + args buffer; 16 for a runnable single module).
         let mut off = self.globals_base();
+        // Pass 1: materialize top-level `const` items first so any `gvar` whose initializer names a
+        // `const` by symbol (`let g1 = a`, `#2826`) sees its folded scalar or aggregate bytes.
         for item in root.args() {
-            match item.tag() {
-                // `gvar` (global) and `tvar` (Leng thread-var, nimony's `__thread`) lower the same
-                // unless the program can start a thread: one plain global at a fixed window offset.
-                // A program with one thread has one instance of each thread-local, so that global
-                // *is* it (NIM.md §3d).
-                Some(kind @ ("gvar" | "tvar")) => {
-                    let a = item.args();
-                    if a.len() < 3 {
-                        return Err(LengError::Malformed("gvar needs :name pragmas type".into()));
+            if item.tag() != Some("const") {
+                continue;
+            }
+            let a = item.args();
+            if a.len() >= 4 {
+                let name = sym_def(&a[0])?;
+                if let Some(v) = int_literal(&a[3]) {
+                    self.consts.insert(name, v);
+                } else if let Some((bytes, desc, relocs, frelocs)) =
+                    self.const_aggregate_bytes(&a[3])?
+                {
+                    // A constant aggregate with data (a `LongString` string-literal blob, a `const`
+                    // seq/array, or an `Rtti` **vtable** — its `mt` method table now materialized as
+                    // funcref relocs, #979): materialize its exact bytes into a data segment and
+                    // register it as an addressable global, so `(addr strlit…)`/`(addr Type.vt)`
+                    // resolve. A const-to-const pointer inside becomes a `data.ptr`; a funcref slot
+                    // (a vtable's `mt` entry) becomes a `data.funcref` the linker fills.
+                    let sz = bytes.len() as u64;
+                    self.const_aggs.insert(
+                        name.clone(),
+                        ConstAggBlob {
+                            bytes: bytes.clone(),
+                            desc: desc.clone(),
+                            relocs: relocs.clone(),
+                            funcrelocs: frelocs.clone(),
+                        },
+                    );
+                    self.data_inits.push((off, bytes));
+                    for (rel_at, rname) in relocs {
+                        self.data_ptrs.push((off + rel_at, pointee(rname)));
                     }
-                    let name = sym_def(&a[0])?;
-                    let desc = self.tydesc(&a[2])?;
-                    // In a program that can start a thread, a `tvar` takes the next slot of the
-                    // unit's thread-local template instead of the window. The template is zeros:
-                    // nimony rejects a `threadvar` with an initial value, so one here is malformed.
-                    if self.tls_mode && kind == "tvar" {
-                        if let Some(init) = a.get(3) {
-                            let nonzero = !init.is_empty_marker()
-                                && init.tag() != Some("nil")
-                                && int_literal(init) != Some(0);
-                            if nonzero {
-                                return Err(LengError::Unsupported(format!(
-                                    "thread-var `{name}` with an initial value"
-                                )));
-                            }
-                        }
-                        let off = self.tls_top;
-                        self.tls_top += global_slot(self.sizeof(&desc));
-                        if ty_is_unsigned(&a[2]) {
-                            self.unsigned_globals.insert(name.clone());
-                        }
-                        self.tls_vars.insert(name, (off, desc));
-                        continue;
-                    }
-                    // An `importc` gvar whose C name another unit **defines** (`exportc`) is not
-                    // this unit's object at all — it is that one. Bind it by C name instead of
-                    // giving it private storage the definition would never write (see
-                    // [`ext_c_globals`](Self::ext_c_globals)); it reserves no window slot.
-                    if let Some(cname) = importc_name(a.get(1)) {
-                        if self.c_global_defs.contains(&cname) {
-                            self.ext_c_globals.insert(name, (cname, desc));
-                            continue;
-                        }
-                    }
-                    // An `importc` gvar (`nimEnviron`) has no definition to link against — seed it
-                    // with the value the powerbox runtime stands behind it (see
-                    // [`importc_global_seed`]) rather than leaving the null the window is zeroed to.
-                    if let Some(bytes) = importc_name(a.get(1))
-                        .as_deref()
-                        .and_then(importc_global_seed)
-                    {
-                        self.data_inits.push((off, bytes.to_vec()));
-                    }
-                    // A non-zero scalar initializer becomes a `data` segment at the global's offset
-                    // (the window is otherwise zero).
-                    if let Some(init) = a.get(3) {
-                        if !init.is_empty_marker() && init.tag() != Some("nil") {
-                            if let Some(0) = int_literal(init) {
-                                // zero — the window is already zero-filled.
-                            } else if let (Some(v), Some(w)) =
-                                (const_scalar_int(init), int_store_width(&desc))
-                            {
-                                // A scalar/narrow **integer** global. Fold the constant — seeing
-                                // through a `(conv T int)` wrapper (nimony lowers a typed/distinct
-                                // int literal that way) — and seed the window with its `w`
-                                // little-endian bytes. Narrow (`u8`/`i8`/`u16`/`i16`) globals store
-                                // in their byte width; a float global is excluded here
-                                // (`int_store_width` → `None`) and handled just below.
-                                self.data_inits
-                                    .push((off, (v as u64).to_le_bytes()[..w].to_vec()));
-                            } else if let TyDesc::Scalar {
-                                ty: ValType::F32 | ValType::F64,
-                                ..
-                            } = &desc
-                            {
-                                // A **float scalar global** (`var pi = 3.14`, `let x = foo[float]()`
-                                // → `(conv (f 64) 123)`). Fold the constant to its little-endian
-                                // float bytes and seed the window, exactly as the int-scalar case
-                                // above does. Fails closed if unfoldable / `float` off.
-                                self.data_inits.push((off, const_float_bytes(init, &desc)?));
-                            } else if let (Some(sym), TyDesc::FnPtr(_)) = (init.as_atom(), &desc) {
-                                // A **funcref gvar** with a static proc initializer (`var oomHandler =
-                                // continueAfterOutOfMem`, `var gExitFlush = nimNoopFlush`). The func
-                                // index isn't known until the linker assigns func bases, so record a
-                                // `data.funcref` reloc: the linker writes `ref.func sym`'s value into
-                                // this slot. Without it the slot stays 0 and the first indirect call
-                                // through the gvar traps — the system `ini` does *not* write it (its
-                                // value *is* this initializer). The name is suffixed with the module
-                                // stem in `translate_object_module` (the linker resolves it there).
-                                self.funcref_inits.push((off, sym.to_string()));
-                            } else if let (Some("addr"), Some(target)) =
-                                (init.tag(), init.args().first().and_then(|n| n.as_atom()))
-                            {
-                                // A **data pointer** global: a module-level `let q = addr p` is
-                                // `(addr p.0.)`. Seed the slot, and point it at `p` once every
-                                // global is placed ([`Self::resolve_data_ptrs`]), as a string's
-                                // `more = (addr strlit…)` is.
-                                self.data_inits.push((off, vec![0; 8]));
-                                self.data_ptrs.push((off, pointee(target.to_string())));
-                            } else if init.as_atom().is_some() {
-                                // A **symbol** initializer that is *not* a funcref gvar — another
-                                // global's address (a data pointer). Its value is opaque in this model;
-                                // reserve the slot zero-initialized. (Relocating a data-pointer global
-                                // initializer to its target is a later refinement, the `data.ptr`
-                                // twin of the funcref case above.)
-                            } else if let Some((bytes, adesc, relocs, frelocs)) =
-                                self.const_aggregate_bytes(init)?
-                            {
-                                // An **aggregate `gvar` initializer** — an object/array/string constant
-                                // assigned to a *mutable* global (`var x = Obj(a: 1, b: 2)`, a `var`
-                                // string). Materialize its exact bytes into a data segment at the
-                                // global's offset, exactly as an aggregate `const` does; the global just
-                                // stays writable. A blob may exceed the fixed type size (a `string`/
-                                // `LongString` tail), so reserve the larger of the two. Any const-to-const
-                                // pointer inside (a string's `more = (addr strlit)`) becomes a `data.ptr`;
-                                // a funcref slot (a vtable's `mt`) becomes a `data.funcref`.
-                                let n = bytes.len() as u64;
-                                self.data_inits.push((off, bytes));
-                                for (rel_at, name) in relocs {
-                                    self.data_ptrs.push((off + rel_at, pointee(name)));
-                                }
-                                for (rel_at, sym) in frelocs {
-                                    self.funcref_inits.push((off + rel_at, sym));
-                                }
-                                self.globals.insert(name, (off, adesc));
-                                off += global_slot(n.max(self.sizeof(&desc)));
-                                continue;
-                            } else if self.scan_lenient
-                                && matches!(init.tag(), Some("oconstr") | Some("aconstr"))
-                            {
-                                // A cross-module **aggregate constructor** global we can't fold in a
-                                // pre-scan (its type lives in a sibling module, not pooled here; in a
-                                // fresh translator the type name isn't even known to be an aggregate,
-                                // so `desc` is a scalar fallback — key off the init node). Only the
-                                // funcref/frame pre-passes (`export_globals`) set
-                                // `scan_lenient`; they run `collect_globals` on a fresh, import-less
-                                // translator purely to enumerate funcref/tls globals, and erroring
-                                // here aborted the whole link for any program with a module-level
-                                // cross-module aggregate `var` (every `var s = "…"`). Fall through to
-                                // reserve a zeroed placeholder slot — the pre-scan's globals are
-                                // discarded anyway. The **real** translation pass (this flag off,
-                                // sibling types pooled) materializes the true bytes above.
-                            } else {
-                                return Err(LengError::Unsupported(format!(
-                                    "non-scalar-int global initializer for `{name}`"
-                                )));
-                            }
-                        }
-                    }
-                    let sz = self.sizeof(&desc);
-                    if ty_is_unsigned(&a[2]) {
-                        self.unsigned_globals.insert(name.clone());
+                    for (rel_at, sym) in frelocs {
+                        self.funcref_inits.push((off + rel_at, sym));
                     }
                     self.globals.insert(name, (off, desc));
                     off += global_slot(sz);
+                } else {
+                    // A non-scalar const we still can't materialize — reserve an addressable,
+                    // opaque placeholder global so `(addr name)` yields a valid window address.
+                    // (An `Rtti` vtable now materializes above; this remains for genuinely
+                    // opaque RTTI internals whose bytes no translatable code reads.)
+                    const VT_PLACEHOLDER: u64 = 64;
+                    self.globals.insert(
+                        name,
+                        (
+                            off,
+                            TyDesc::Scalar {
+                                ty: ValType::I64,
+                                unsigned: false,
+                            },
+                        ),
+                    );
+                    off += VT_PLACEHOLDER;
                 }
-                Some("const") => {
-                    let a = item.args();
-                    if a.len() >= 4 {
-                        let name = sym_def(&a[0])?;
-                        if let Some(v) = int_literal(&a[3]) {
-                            self.consts.insert(name, v);
-                        } else if let Some((bytes, desc, relocs, frelocs)) =
-                            self.const_aggregate_bytes(&a[3])?
+            }
+        }
+        // Pass 2: materialize top-level `gvar` and `tvar` items.
+        for item in root.args() {
+            // `gvar` (global) and `tvar` (Leng thread-var, nimony's `__thread`) lower the same
+            // unless the program can start a thread: one plain global at a fixed window offset.
+            // A program with one thread has one instance of each thread-local, so that global
+            // *is* it (NIM.md §3d).
+            if let Some(kind @ ("gvar" | "tvar")) = item.tag() {
+                let a = item.args();
+                if a.len() < 3 {
+                    return Err(LengError::Malformed("gvar needs :name pragmas type".into()));
+                }
+                let name = sym_def(&a[0])?;
+                let desc = self.tydesc(&a[2])?;
+                // In a program that can start a thread, a `tvar` takes the next slot of the
+                // unit's thread-local template instead of the window. The template is zeros:
+                // nimony rejects a `threadvar` with an initial value, so one here is malformed.
+                if self.tls_mode && kind == "tvar" {
+                    if let Some(init) = a.get(3) {
+                        let nonzero = !init.is_empty_marker()
+                            && init.tag() != Some("nil")
+                            && int_literal(init) != Some(0);
+                        if nonzero {
+                            return Err(LengError::Unsupported(format!(
+                                "thread-var `{name}` with an initial value"
+                            )));
+                        }
+                    }
+                    let off = self.tls_top;
+                    self.tls_top += global_slot(self.sizeof(&desc));
+                    if ty_is_unsigned(&a[2]) {
+                        self.unsigned_globals.insert(name.clone());
+                    }
+                    self.tls_vars.insert(name, (off, desc));
+                    continue;
+                }
+                // An `importc` gvar whose C name another unit **defines** (`exportc`) is not
+                // this unit's object at all — it is that one. Bind it by C name instead of
+                // giving it private storage the definition would never write (see
+                // [`ext_c_globals`](Self::ext_c_globals)); it reserves no window slot.
+                if let Some(cname) = importc_name(a.get(1)) {
+                    if self.c_global_defs.contains(&cname) {
+                        self.ext_c_globals.insert(name, (cname, desc));
+                        continue;
+                    }
+                }
+                // An `importc` gvar (`nimEnviron`) has no definition to link against — seed it
+                // with the value the powerbox runtime stands behind it (see
+                // [`importc_global_seed`]) rather than leaving the null the window is zeroed to.
+                if let Some(bytes) = importc_name(a.get(1))
+                    .as_deref()
+                    .and_then(importc_global_seed)
+                {
+                    self.data_inits.push((off, bytes.to_vec()));
+                }
+                // A non-zero scalar initializer becomes a `data` segment at the global's offset
+                // (the window is otherwise zero).
+                if let Some(init) = a.get(3) {
+                    if !init.is_empty_marker() && init.tag() != Some("nil") {
+                        if let Some(0) = int_literal(init) {
+                            // zero — the window is already zero-filled.
+                        } else if let (Some(v), Some(w)) =
+                            (const_scalar_int(init), int_store_width(&desc))
                         {
-                            // A constant aggregate with data (a `LongString` string-literal blob, or an
-                            // `Rtti` **vtable** — its `mt` method table now materialized as funcref
-                            // relocs, #979): materialize its exact bytes into a data segment and register
-                            // it as an addressable global, so `(addr strlit…)`/`(addr Type.vt)` resolve.
-                            // A const-to-const pointer inside becomes a `data.ptr`; a funcref slot (a
-                            // vtable's `mt` entry) becomes a `data.funcref` the linker fills.
-                            let sz = bytes.len() as u64;
+                            // A scalar/narrow **integer** global. Fold the constant — seeing
+                            // through a `(conv T int)` wrapper (nimony lowers a typed/distinct
+                            // int literal that way) — and seed the window with its `w`
+                            // little-endian bytes. Narrow (`u8`/`i8`/`u16`/`i16`) globals store
+                            // in their byte width; a float global is excluded here
+                            // (`int_store_width` → `None`) and handled just below.
+                            self.data_inits
+                                .push((off, (v as u64).to_le_bytes()[..w].to_vec()));
+                        } else if let TyDesc::Scalar {
+                            ty: ValType::F32 | ValType::F64,
+                            ..
+                        } = &desc
+                        {
+                            // A **float scalar global** (`var pi = 3.14`, `let x = foo[float]()`
+                            // → `(conv (f 64) 123)`). Fold the constant to its little-endian
+                            // float bytes and seed the window, exactly as the int-scalar case
+                            // above does. Fails closed if unfoldable / `float` off.
+                            self.data_inits.push((off, const_float_bytes(init, &desc)?));
+                        } else if let (Some(sym), TyDesc::FnPtr(_)) = (init.as_atom(), &desc) {
+                            // A **funcref gvar** with a static proc initializer (`var oomHandler =
+                            // continueAfterOutOfMem`, `var gExitFlush = nimNoopFlush`). The func
+                            // index isn't known until the linker assigns func bases, so record a
+                            // `data.funcref` reloc: the linker writes `ref.func sym`'s value into
+                            // this slot. Without it the slot stays 0 and the first indirect call
+                            // through the gvar traps — the system `ini` does *not* write it (its
+                            // value *is* this initializer). The name is suffixed with the module
+                            // stem in `translate_object_module` (the linker resolves it there).
+                            self.funcref_inits.push((off, sym.to_string()));
+                        } else if let (Some("addr"), Some(target)) =
+                            (init.tag(), init.args().first().and_then(|n| n.as_atom()))
+                        {
+                            // A **data pointer** global: a module-level `let q = addr p` is
+                            // `(addr p.0.)`. Seed the slot, and point it at `p` once every
+                            // global is placed ([`Self::resolve_data_ptrs`]), as a string's
+                            // `more = (addr strlit…)` is.
+                            self.data_inits.push((off, vec![0; 8]));
+                            self.data_ptrs.push((off, pointee(target.to_string())));
+                        } else if let Some(sym) = init.as_atom() {
+                            // A **symbol** initializer: if it names a known `const` (same-module
+                            // or cross-module pooled, `#2826`), copy its folded scalar bytes or
+                            // materialized aggregate bytes + relocs into this global's slot.
+                            // Otherwise it is another global's opaque address — reserve zeros.
+                            if let (Some(&v), Some(w)) = (
+                                self.consts.get(sym).or_else(|| self.ext_consts.get(sym)),
+                                int_store_width(&desc),
+                            ) {
+                                self.data_inits
+                                    .push((off, (v as u64).to_le_bytes()[..w].to_vec()));
+                            } else if let Some(blob) = self
+                                .const_aggs
+                                .get(sym)
+                                .or_else(|| self.ext_const_aggs.get(sym))
+                                .cloned()
+                            {
+                                let n = blob.bytes.len() as u64;
+                                self.data_inits.push((off, blob.bytes));
+                                for (rel_at, rname) in blob.relocs {
+                                    self.data_ptrs.push((off + rel_at, pointee(rname)));
+                                }
+                                for (rel_at, fsym) in blob.funcrelocs {
+                                    self.funcref_inits.push((off + rel_at, fsym));
+                                }
+                                self.globals.insert(name, (off, blob.desc));
+                                off += global_slot(n.max(self.sizeof(&desc)));
+                                continue;
+                            }
+                        } else if let Some((bytes, adesc, relocs, frelocs)) =
+                            self.const_aggregate_bytes(init)?
+                        {
+                            // An **aggregate `gvar` initializer** — an object/array/string constant
+                            // assigned to a *mutable* global (`var x = Obj(a: 1, b: 2)`, a `var`
+                            // string). Materialize its exact bytes into a data segment at the
+                            // global's offset, exactly as an aggregate `const` does; the global just
+                            // stays writable. A blob may exceed the fixed type size (a `string`/
+                            // `LongString` tail), so reserve the larger of the two. Any const-to-const
+                            // pointer inside (a string's `more = (addr strlit)`) becomes a `data.ptr`;
+                            // a funcref slot (a vtable's `mt`) becomes a `data.funcref`.
+                            let n = bytes.len() as u64;
                             self.data_inits.push((off, bytes));
                             for (rel_at, name) in relocs {
                                 self.data_ptrs.push((off + rel_at, pointee(name)));
@@ -1124,29 +1171,37 @@ impl Translator {
                             for (rel_at, sym) in frelocs {
                                 self.funcref_inits.push((off + rel_at, sym));
                             }
-                            self.globals.insert(name, (off, desc));
-                            off += global_slot(sz);
+                            self.globals.insert(name, (off, adesc));
+                            off += global_slot(n.max(self.sizeof(&desc)));
+                            continue;
+                        } else if self.scan_lenient
+                            && matches!(init.tag(), Some("oconstr") | Some("aconstr"))
+                        {
+                            // A cross-module **aggregate constructor** global we can't fold in a
+                            // pre-scan (its type lives in a sibling module, not pooled here; in a
+                            // fresh translator the type name isn't even known to be an aggregate,
+                            // so `desc` is a scalar fallback — key off the init node). Only the
+                            // funcref/frame pre-passes (`export_globals`) set
+                            // `scan_lenient`; they run `collect_globals` on a fresh, import-less
+                            // translator purely to enumerate funcref/tls globals, and erroring
+                            // here aborted the whole link for any program with a module-level
+                            // cross-module aggregate `var` (every `var s = "…"`). Fall through to
+                            // reserve a zeroed placeholder slot — the pre-scan's globals are
+                            // discarded anyway. The **real** translation pass (this flag off,
+                            // sibling types pooled) materializes the true bytes above.
                         } else {
-                            // A non-scalar const we still can't materialize — reserve an addressable,
-                            // opaque placeholder global so `(addr name)` yields a valid window address.
-                            // (An `Rtti` vtable now materializes above; this remains for genuinely
-                            // opaque RTTI internals whose bytes no translatable code reads.)
-                            const VT_PLACEHOLDER: u64 = 64;
-                            self.globals.insert(
-                                name,
-                                (
-                                    off,
-                                    TyDesc::Scalar {
-                                        ty: ValType::I64,
-                                        unsigned: false,
-                                    },
-                                ),
-                            );
-                            off += VT_PLACEHOLDER;
+                            return Err(LengError::Unsupported(format!(
+                                "non-scalar-int global initializer for `{name}`"
+                            )));
                         }
                     }
                 }
-                _ => {}
+                let sz = self.sizeof(&desc);
+                if ty_is_unsigned(&a[2]) {
+                    self.unsigned_globals.insert(name.clone());
+                }
+                self.globals.insert(name, (off, desc));
+                off += global_slot(sz);
             }
         }
         // **Local** consts inside proc bodies that are *aggregates* (a local `const` string/table)
@@ -1375,6 +1430,19 @@ impl Translator {
         // function index — an `Rtti` vtable's `mt` method-table entry (a `method` override). Zeroed
         // here; the linker writes `ref.func proc_sym`'s value (the funcref-gvar mechanism, #979).
         let mut funcrelocs: Vec<(u64, String)> = Vec::new();
+        // A bare symbol naming another materialized `const` aggregate (`#2826`, e.g. `const b = a`).
+        if let Some(blob) = val.as_atom().and_then(|s| {
+            self.const_aggs
+                .get(s)
+                .or_else(|| self.ext_const_aggs.get(s))
+        }) {
+            return Ok(Some((
+                blob.bytes.clone(),
+                blob.desc.clone(),
+                blob.relocs.clone(),
+                blob.funcrelocs.clone(),
+            )));
+        }
         // An **array constructor** `(aconstr ArrayType elem0 elem1 …)` — a `const` table (e.g.
         // `fsLookupTable`, 256 `i8`s; or a vtable's `mt` funcptr table). The type may be a **named**
         // array or an **inline** `(flexarray|uarray ElemT)` (the shape an `Rtti`'s `mt` uses). Each
@@ -1425,17 +1493,45 @@ impl Translator {
             };
             for (i, v) in a[1..].iter().enumerate() {
                 let off = i * elem_size;
+                let inner = peel_cast(v);
                 if let Some(n) = int_literal(v) {
                     if off + w <= bytes.len() {
                         bytes[off..off + w].copy_from_slice(&(n as u64).to_le_bytes()[..w]);
                     }
-                } else if let Some(sym) = peel_cast(v).as_atom().filter(|s| self.is_proc_sym(s)) {
+                } else if inner.tag() == Some("nil") {
+                    // Explicit null pointer element: bytes are already zeroed.
+                } else if let Some(sym) = inner.as_atom().filter(|s| self.is_proc_sym(s)) {
                     // A **funcref element** — a `(cast (ptr void) proc)` (or bare proc) in a vtable's
                     // `mt` table. Emit a funcref reloc at this slot; the linker writes its func index.
                     funcrelocs.push((off as u64, sym.to_string()));
+                } else if let (Some("addr"), Some(target)) =
+                    (inner.tag(), inner.args().first().and_then(|n| n.as_atom()))
+                {
+                    // A **pointer-to-const/global element**, bare or cast-wrapped (`#3147`).
+                    relocs.push((off as u64, target.to_string()));
                 } else if let Some(lit) = v.as_atom().filter(|a| is_string_atom(a)) {
                     // A **C string element** (`array[2, cstring]`): a pointer to the literal's bytes.
                     relocs.push((off as u64, lit.to_string()));
+                } else if let Some(blob) = inner.as_atom().and_then(|s| {
+                    self.const_aggs
+                        .get(s)
+                        .or_else(|| self.ext_const_aggs.get(s))
+                }) {
+                    // An aggregate `const` referenced by name as an array element (`#2826`).
+                    let end = (off + blob.bytes.len()).min(bytes.len());
+                    if off < end {
+                        bytes[off..end].copy_from_slice(&blob.bytes[..end - off]);
+                    }
+                    relocs.extend(
+                        blob.relocs
+                            .iter()
+                            .map(|(at, t)| (*at + off as u64, t.clone())),
+                    );
+                    funcrelocs.extend(
+                        blob.funcrelocs
+                            .iter()
+                            .map(|(at, s)| (*at + off as u64, s.clone())),
+                    );
                 } else if let Some((ebytes, _, erelocs, efrelocs)) =
                     self.const_aggregate_bytes(v)?
                 {
@@ -1490,6 +1586,7 @@ impl Translator {
                 LengError::Unsupported(format!("const field `{fname}` not in `{tyname}`"))
             })?;
             let off = *off as usize;
+            let inner = peel_cast(&ka[1]);
             if let Some(v) = int_literal(&ka[1]) {
                 let w = match fdesc {
                     TyDesc::Scalar {
@@ -1543,31 +1640,59 @@ impl Translator {
                 bytes[off..off + ebytes.len()].copy_from_slice(&ebytes);
                 relocs.extend(erelocs.into_iter().map(|(at, t)| (at + off as u64, t)));
                 funcrelocs.extend(efrelocs.into_iter().map(|(at, s)| (at + off as u64, s)));
-            } else if ka[1].tag() == Some("nil") {
+            } else if inner.tag() == Some("nil") {
                 // An explicit null pointer field — an SSO string's `more` when the text fits inline.
                 // The blob is already zeroed, so this is a no-op; it exists to stop `(nil)` falling
                 // through to the placeholder path and discarding the whole aggregate.
-            } else if matches!(peel_cast(&ka[1]).as_atom(), Some(s) if self.is_proc_sym(s)) {
+            } else if matches!(inner.as_atom(), Some(s) if self.is_proc_sym(s)) {
                 // A **funcref pointer field** — a bare/`cast`-wrapped proc symbol in a pointer slot.
-                let sym = peel_cast(&ka[1]).as_atom().unwrap();
+                let sym = inner.as_atom().unwrap();
                 funcrelocs.push((off as u64, sym.to_string()));
-            } else if ka[1].tag() == Some("addr")
-                || peel_cast(&ka[1])
+            } else if matches!(fdesc, TyDesc::Agg(_))
+                && inner.as_atom().is_some_and(|s| {
+                    self.const_aggs.contains_key(s) || self.ext_const_aggs.contains_key(s)
+                })
+            {
+                // A nested aggregate field initialized from another `const` by name (`#2826`).
+                let sym = inner.as_atom().unwrap();
+                let blob = self
+                    .const_aggs
+                    .get(sym)
+                    .or_else(|| self.ext_const_aggs.get(sym))
+                    .unwrap();
+                if bytes.len() < off + blob.bytes.len() {
+                    bytes.resize(off + blob.bytes.len(), 0);
+                }
+                bytes[off..off + blob.bytes.len()].copy_from_slice(&blob.bytes);
+                relocs.extend(
+                    blob.relocs
+                        .iter()
+                        .map(|(at, t)| (*at + off as u64, t.clone())),
+                );
+                funcrelocs.extend(
+                    blob.funcrelocs
+                        .iter()
+                        .map(|(at, s)| (*at + off as u64, s.clone())),
+                );
+            } else if inner.tag() == Some("addr")
+                || inner
                     .as_atom()
                     .is_some_and(|s| self.globals.contains_key(s))
             {
-                // A pointer to another const/global — `more = (addr strlit…)`, or a vtable's `dy`
-                // display-info pointer (`(cast (ptr u32) Type.dy)`) — by name, resolved once every
-                // global is placed ([`Self::resolve_data_ptrs`]): this unit's data, or a sibling's. A
-                // `(cast …)` wrapping the symbol is transparent here (peeled).
-                let inner = peel_cast(&ka[1]);
-                let target = if ka[1].tag() == Some("addr") {
-                    ka[1].args().first().and_then(|n| n.as_atom())
+                // A pointer to another const/global — `more = (addr strlit…)`, a `const` seq's
+                // `data = (cast (ptr T) (addr anonArr…))` (`#3147`), or a vtable's `dy` display-info
+                // pointer (`(cast (ptr u32) Type.dy)`) — by name, resolved once every global is
+                // placed ([`Self::resolve_data_ptrs`]): this unit's data, or a sibling's. Any
+                // `(cast …)` wrapping `(addr …)` or the symbol is transparent here (`inner`).
+                let target = if inner.tag() == Some("addr") {
+                    inner.args().first().and_then(|n| n.as_atom())
                 } else {
                     inner.as_atom()
                 };
                 if let Some(t) = target {
                     relocs.push((off as u64, t.to_string()));
+                } else {
+                    return Ok(None);
                 }
             } else if matches!(
                 fdesc,
@@ -1730,7 +1855,8 @@ impl Translator {
             }
             _ => {}
         }
-        // Reserve for an aggregate constructor **only** in a materializing position (#990).
+        // Reserve for an aggregate constructor **only** in a materializing position (#990), or when
+        // an assignment/return constructor may read memory aliasing its destination (#3009).
         if materializes && matches!(node.tag(), Some("oconstr") | Some("aconstr")) {
             if let Some(Ok(d @ TyDesc::Agg(_))) = node.args().first().map(|t| self.tydesc(t)) {
                 total += frame_slot(self.sizeof(&d));
@@ -1744,14 +1870,26 @@ impl Translator {
             let last = items.len().saturating_sub(1);
             for (i, c) in items.iter().enumerate() {
                 let build_in_place = match tag {
-                    Some("ret") => i == 1,               // (ret Value) — into $sret
-                    Some("asgn") => i == 2,              // (asgn Lvalue Rhs)
-                    Some("store" | "keepovf") => i == 1, // (store Expr Lvalue) / (keepovf Expr Dest)
+                    Some("ret") => {
+                        i == 1 && !(items.len() >= 2 && agg_ctor_needs_scratch(None, &items[1]))
+                    }
+                    Some("asgn") => {
+                        i == 2
+                            && !(items.len() == 3
+                                && agg_ctor_needs_scratch(Some(&items[1]), &items[2]))
+                    }
+                    Some("store") => {
+                        i == 1
+                            && !(items.len() == 3
+                                && agg_ctor_needs_scratch(Some(&items[2]), &items[1]))
+                    }
+                    Some("keepovf") => i == 1, // (keepovf Expr Dest)
                     // (var/const :n . type Init) — a `var` builds into its slot, a `const` into a data
                     // segment; either way the initializer constructor is *not* a frame temp.
                     Some("var" | "const") => i == last && i >= 4,
                     Some("kv") => i == 2, // (kv Field Value) — into the parent field
                     Some("aconstr") => i >= 2, // (aconstr Type Elem*) — into the array slot
+                    Some("conv") => i == 2 && !materializes,
                     _ => false,
                 };
                 total += self.agg_temp_bytes_at(c, !build_in_place);
@@ -2381,6 +2519,15 @@ impl Translator {
         }
     }
 
+    /// Pre-register **external aggregate `const`s** pooled across linked units
+    /// ([`export_const_aggs`]), so a `gvar` or `const` initialized by naming a sibling unit's
+    /// aggregate `const` copies its exact bytes and relocations (`#2826`).
+    pub fn import_const_aggs(&mut self, ext: &[(String, ConstAggBlob)]) {
+        for (name, blob) in ext {
+            self.ext_const_aggs.insert(name.clone(), blob.clone());
+        }
+    }
+
     /// Make this unit's `tvar`s **thread-locals** — the program can start a thread — and register the
     /// siblings' (from [`export_globals`](Self::export_globals)) under the stem-suffixed names this
     /// unit references them by. See [`tls_mode`](Self::tls_mode).
@@ -2485,6 +2632,67 @@ impl Translator {
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0)); // deterministic order
+        Ok(out)
+    }
+
+    /// A module's **top-level aggregate `const`s** — each materialized to its little-endian bytes,
+    /// stem-rewritten type descriptor, and globalized data/funcref relocations, under the
+    /// stem-suffixed name a sibling references it by (`#2826`). Lets a module-level `let`/`var`
+    /// initialized from a sibling's `const` array/object/seq copy its exact bytes instead of zeros.
+    pub fn export_const_aggs(
+        root: &Node,
+        stem: &str,
+        pooled: &TypePool,
+        pooled_proc_params: &[ProcParamSig],
+    ) -> Result<Vec<(String, ConstAggBlob)>, LengError> {
+        let mut t = Translator::new_for_link();
+        t.scan_lenient = true;
+        t.import_types(pooled);
+        t.import_proc_params(pooled_proc_params);
+        t.collect_types(root)?;
+        t.collect_globals(root)?;
+        let local_types: HashSet<&String> = t.types.keys().collect();
+        let mut out: Vec<(String, ConstAggBlob)> = t
+            .const_aggs
+            .iter()
+            .map(|(name, blob)| {
+                let relocs = blob
+                    .relocs
+                    .iter()
+                    .map(|(at, target)| {
+                        let global_target =
+                            if !is_string_atom(target) && t.globals.contains_key(target) {
+                                format!("{target}{stem}")
+                            } else {
+                                target.clone()
+                            };
+                        (*at, global_target)
+                    })
+                    .collect();
+                let funcrelocs = blob
+                    .funcrelocs
+                    .iter()
+                    .map(|(at, sym)| {
+                        let global_sym = if t.proc_names.contains(sym) {
+                            format!("{sym}{stem}")
+                        } else {
+                            sym.clone()
+                        };
+                        (*at, global_sym)
+                    })
+                    .collect();
+                (
+                    format!("{name}{stem}"),
+                    ConstAggBlob {
+                        bytes: blob.bytes.clone(),
+                        desc: rewrite_agg_names(&blob.desc, &local_types, stem),
+                        relocs,
+                        funcrelocs,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -4465,7 +4673,7 @@ impl<'a> FuncGen<'a> {
     fn assign(&mut self, lhs: &Node, rhs: &Node) -> Result<(), LengError> {
         if let Some(ddesc @ TyDesc::Agg(_)) = self.lvalue_type(lhs) {
             let (daddr, _) = self.lvalue_addr(lhs)?;
-            return self.assign_aggregate(daddr, &ddesc, rhs);
+            return self.assign_aggregate_maybe_scratch(daddr, &ddesc, rhs, Some(lhs));
         }
         if matches!(lhs.tag(), Some("deref" | "dot" | "at" | "pat")) {
             return self.store_lvalue(lhs, rhs);
@@ -4483,6 +4691,33 @@ impl<'a> FuncGen<'a> {
         }
         let v = self.expr(rhs)?;
         self.write_local(name, v)
+    }
+
+    /// Assign into an aggregate at `daddr`, constructing into a fresh scratch temporary first when
+    /// `rhs` is an aggregate constructor whose later elements may read memory aliasing `lhs`
+    /// (`#3009`, e.g. `x = T(a: x.b, b: x.a)`). Frame space for the temporary is reserved by the
+    /// matching `agg_ctor_needs_scratch` check in [`Translator::agg_temp_bytes_at`].
+    fn assign_aggregate_maybe_scratch(
+        &mut self,
+        daddr: u32,
+        ddesc: &TyDesc,
+        rhs: &Node,
+        lhs: Option<&Node>,
+    ) -> Result<(), LengError> {
+        if agg_ctor_needs_scratch(lhs, rhs) {
+            let size = self.t.sizeof(ddesc);
+            let tmp = self.alloc_temp(size);
+            let zero = self.emit_const(ValType::I32, 0);
+            let szc = self.emit_const(ValType::I64, size as i64);
+            self.used_memory = true;
+            self.cur_buf
+                .push_str(&format!("  mem.fill v{tmp} v{} v{}\n", zero.id, szc.id));
+            self.assign_aggregate(tmp, ddesc, rhs)?;
+            self.cur_buf
+                .push_str(&format!("  mem.copy v{daddr} v{tmp} v{}\n", szc.id));
+            return Ok(());
+        }
+        self.assign_aggregate(daddr, ddesc, rhs)
     }
 
     /// Assign into an aggregate at address `daddr`: an `oconstr`/`aconstr` constructs field-by-field
@@ -4675,7 +4910,7 @@ impl<'a> FuncGen<'a> {
                 if let Some((slot, desc)) = self.sret.clone() {
                     if !(a.is_empty() || a[0].is_empty_marker()) {
                         let dst = self.cur[slot];
-                        self.assign_aggregate(dst, &desc, &a[0])?;
+                        self.assign_aggregate_maybe_scratch(dst, &desc, &a[0], None)?;
                     }
                     self.finish_block("return".into(), self.next_block);
                     self.terminated = true;
@@ -6640,6 +6875,96 @@ fn peel_cast(n: &Node) -> &Node {
         }
     }
     cur
+}
+
+/// Peel `(conv T x)` wrappers around an expression, matching [`FuncGen::assign_aggregate`].
+fn peel_conv(mut n: &Node) -> &Node {
+    while n.tag() == Some("conv") {
+        match n.args().get(1) {
+            Some(inner) => n = inner,
+            None => break,
+        }
+    }
+    n
+}
+
+/// Extract the root symbol of an lvalue if it is a direct local/global access (`x`, `x.f`, `x[i]`,
+/// `(baseobj ... x)`). Returns `None` when the lvalue writes through a pointer (`deref`, `pat`) or
+/// an arbitrary expression — in which case any memory read in the RHS could alias it.
+fn lvalue_root_sym(mut n: &Node) -> Option<&str> {
+    loop {
+        if let Some(atom) = n.as_atom() {
+            return Some(atom);
+        }
+        match n.tag() {
+            Some("dot" | "at") => n = n.args().first()?,
+            Some("baseobj") => n = n.args().get(2)?,
+            _ => return None,
+        }
+    }
+}
+
+/// True if `expr` may read memory that aliases the destination lvalue (`lhs_root = Some(sym)` for a
+/// direct local/global lvalue, or `None` for a pointer dereference / `$sret`).
+fn expr_may_alias_dest(expr: &Node, lhs_root: Option<&str>) -> bool {
+    if let Some(atom) = expr.as_atom() {
+        return match lhs_root {
+            Some(root) => atom == root,
+            None => false,
+        };
+    }
+    match expr.tag() {
+        Some("deref" | "pat" | "call" | "instr" | "calli") => return true,
+        Some("dot" | "at") if lhs_root.is_none() => return true,
+        _ => {}
+    }
+    if let Node::List(items) = expr {
+        let tag = expr.tag();
+        for (i, c) in items.iter().enumerate().skip(1) {
+            if matches!(tag, Some("kv" | "oconstr" | "aconstr" | "conv" | "cast")) && i == 1 {
+                continue;
+            }
+            if tag == Some("dot") && i == 2 {
+                continue;
+            }
+            if expr_may_alias_dest(c, lhs_root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when assigning/returning aggregate constructor `rhs` into `lhs` (`None` for `$sret`) must
+/// construct into a scratch temporary and `mem.copy` over the destination so earlier field stores
+/// cannot clobber values read by later elements (`#3009`, e.g. `x = T(a: x.b, b: x.a)`).
+fn agg_ctor_needs_scratch(lhs: Option<&Node>, rhs: &Node) -> bool {
+    let ctor = peel_conv(rhs);
+    if !matches!(ctor.tag(), Some("oconstr") | Some("aconstr")) {
+        return false;
+    }
+    let lhs_root = lhs.and_then(lvalue_root_sym);
+    let elems = &ctor.args()[1..];
+    for (idx, elem) in elems.iter().enumerate() {
+        let val = if ctor.tag() == Some("oconstr") && elem.tag() == Some("kv") {
+            match elem.args().get(1) {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            elem
+        };
+        if idx > 0 {
+            if expr_may_alias_dest(val, lhs_root) {
+                return true;
+            }
+        } else if matches!(peel_conv(val).tag(), Some("oconstr" | "aconstr"))
+            && expr_may_alias_dest(val, lhs_root)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_funcref_targets(node: &Node, procs: &HashSet<String>, out: &mut HashSet<String>) {

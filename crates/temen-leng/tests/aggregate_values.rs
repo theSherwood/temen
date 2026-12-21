@@ -122,3 +122,97 @@ fn object_literal_field_read_without_a_local() {
     assert_eq!(run(&m, 0, &[sp, 42]), 42);
     assert_eq!(run(&m, 0, &[sp, -5]), -5);
 }
+
+#[test]
+fn object_constructor_assigned_to_self_swaps_fields_3009() {
+    // #3009: `x = Sel(anchor: x.cursor, cursor: x.anchor, target: -1)` must read `x`'s old fields
+    // before overwriting `x`, not see the already-stored `anchor`.
+    let leng = "\
+(stmts
+ (type :Sel.0. . (object . (fld :anchor.0 . (i +64)) (fld :cursor.0 . (i +64)) (fld :target.0 . (i +32))))
+ (proc :swapSel.0 (params (param :a.0 . (i +64)) (param :c.0 . (i +64))) (i +64) .
+  (stmts .
+   (var :x.0 . Sel.0. (oconstr Sel.0. (kv anchor.0 a.0) (kv cursor.0 c.0) (kv target.0 (suf 5 \"i32\"))))
+   (asgn x.0 (oconstr Sel.0.
+    (kv anchor.0 (dot x.0 cursor.0 0))
+    (kv cursor.0 (dot x.0 anchor.0 0))
+    (kv target.0 (suf -1 \"i32\"))))
+   (ret (add (i +64)
+    (mul (i +64) (dot x.0 anchor.0 0) 100)
+    (add (i +64) (dot x.0 cursor.0 0) (conv (i +64) (dot x.0 target.0 0))))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // Old (0, 3) -> new (3, 0, -1) -> 3*100 + 0 + (-1) = 299 (broken in-place gave 3*100 + 3 - 1 = 302).
+    assert_eq!(run(&m, 0, &[24576, 0, 3]), 299);
+    assert_eq!(run(&m, 0, &[24576, 7, 11]), 1106);
+}
+
+#[test]
+fn array_constructor_assigned_to_self_rotates_elements_3009() {
+    // #3009: `a = [a[2], a[0], a[1]]` must not overwrite `a[0]` before reading it for slot 1.
+    let leng = "\
+(stmts
+ (type :Arr3.0. . (array (i +64) 3))
+ (proc :rot.0 (params (param :x.0 . (i +64)) (param :y.0 . (i +64)) (param :z.0 . (i +64))) (i +64) .
+  (stmts .
+   (var :a.0 . Arr3.0. (aconstr Arr3.0. x.0 y.0 z.0))
+   (asgn a.0 (aconstr Arr3.0. (at a.0 2) (at a.0 0) (at a.0 1)))
+   (ret (add (i +64)
+    (mul (i +64) (at a.0 0) 100)
+    (add (i +64) (mul (i +64) (at a.0 1) 10) (at a.0 2)))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // [1, 2, 3] -> [3, 1, 2] -> 312.
+    assert_eq!(run(&m, 0, &[24576, 1, 2, 3]), 312);
+}
+
+#[test]
+fn var_param_and_sret_constructor_self_alias_3009() {
+    // #3009: swapping through a `var` parameter `(deref p)` AND returning a constructor into `$sret`
+    // that aliases a pointer parameter (`p = swapped(addr p)`).
+    let leng = "\
+(stmts
+ (type :Pt.0. . (object . (fld :x.0 . (i +64)) (fld :y.0 . (i +64))))
+ (proc :swapInPlace.0 (params (param :p.0 . (ptr Pt.0.))) (void) .
+  (stmts .
+   (asgn (deref p.0) (oconstr Pt.0.
+    (kv x.0 (dot (deref p.0) y.0 0))
+    (kv y.0 (dot (deref p.0) x.0 0))))))
+ (proc :swappedSret.0 (params (param :p.0 . (ptr Pt.0.))) Pt.0. .
+  (stmts .
+   (ret (oconstr Pt.0.
+    (kv x.0 (dot (deref p.0) y.0 0))
+    (kv y.0 (dot (deref p.0) x.0 0))))))
+ (proc :drive.0 (params (param :a.0 . (i +64)) (param :b.0 . (i +64))) (i +64) .
+  (stmts .
+   (var :pt.0 . Pt.0. (oconstr Pt.0. (kv x.0 a.0) (kv y.0 b.0)))
+   (call swapInPlace.0 (addr pt.0))
+   (asgn pt.0 (call swappedSret.0 (addr pt.0)))
+   (ret (add (i +64) (mul (i +64) (dot pt.0 x.0 0) 100) (dot pt.0 y.0 0))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // Two swaps restore (a, b): (4, 9) -> (9, 4) -> (4, 9) -> 409.
+    assert_eq!(run(&m, 2, &[24576, 4, 9]), 409);
+}
+
+#[test]
+fn nested_constructor_assigned_to_self_3009() {
+    // #3009: nested constructor in slot 0 reading from the destination (`w = Wrap(a: Pt(x: w.b.y, ...))`).
+    let leng = "\
+(stmts
+ (type :Pt.0. . (object . (fld :x.0 . (i +64)) (fld :y.0 . (i +64))))
+ (type :Wrap.0. . (object . (fld :a.0 . Pt.0.) (fld :b.0 . Pt.0.)))
+ (proc :twist.0 . (i +64) .
+  (stmts .
+   (var :w.0 . Wrap.0.
+    (oconstr Wrap.0.
+     (kv a.0 (oconstr Pt.0. (kv x.0 1) (kv y.0 2)))
+     (kv b.0 (oconstr Pt.0. (kv x.0 3) (kv y.0 4)))))
+   (asgn w.0
+    (oconstr Wrap.0.
+     (kv a.0 (oconstr Pt.0. (kv x.0 (dot (dot w.0 a.0 0) y.0 0)) (kv y.0 (dot (dot w.0 a.0 0) x.0 0))))
+     (kv b.0 (oconstr Pt.0. (kv x.0 (dot (dot w.0 b.0 0) y.0 0)) (kv y.0 (dot (dot w.0 a.0 0) x.0 0))))))
+   (ret (add (i +64)
+    (add (i +64) (mul (i +64) (dot (dot w.0 a.0 0) x.0 0) 1000) (mul (i +64) (dot (dot w.0 a.0 0) y.0 0) 100))
+    (add (i +64) (mul (i +64) (dot (dot w.0 b.0 0) x.0 0) 10) (dot (dot w.0 b.0 0) y.0 0)))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // a=(2,1), b=(4,1) -> 2141.
+    assert_eq!(run(&m, 0, &[24576]), 2141);
+}

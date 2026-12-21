@@ -32,8 +32,9 @@ use std::{env, fs, process};
 
 use temen_ir::Module;
 use temen_run::{
-    is_named_powerbox_entry, run_kernel, run_powerbox_cfg, run_powerbox_interactive,
-    specialize_module, Limits, Outcome, SpecArg, SpecializeOpts, Value,
+    instantiate, is_named_powerbox_entry, is_posix_edge, nim_noc_run, run_kernel_on,
+    run_powerbox_interactive, specialize_module, Backend, ExecGrants, Limits, Outcome, RunConfig,
+    SpecArg, SpecializeOpts, Value,
 };
 use temen_verify::verify_module;
 
@@ -46,6 +47,17 @@ fn main() {
     }
 }
 
+fn parse_engine(s: &str) -> Result<Backend, String> {
+    match s {
+        "jit" => Ok(Backend::Jit),
+        "bytecode" => Ok(Backend::Bytecode),
+        "tree" => Err("--engine tree was removed (#3244); use `jit` or `bytecode`".into()),
+        other => Err(format!(
+            "unknown --engine `{other}` — expected `jit` or `bytecode`"
+        )),
+    }
+}
+
 fn try_main() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -53,6 +65,7 @@ fn try_main() -> Result<(), String> {
         return Err("no input file".into());
     }
     let mut file: Option<String> = None;
+    let mut backend = Backend::Jit;
     // `--link` (D-LINK): statically link several units (`.temt`/`.temeno`/`.temen`) into one module.
     let mut link = false;
     // `--assemble`: text unit → binary object (`.temeno`), the tiny assembler for frontends that
@@ -85,6 +98,13 @@ fn try_main() -> Result<(), String> {
             "--" => {
                 guest_args.extend(it.by_ref().cloned());
                 break;
+            }
+            "--engine" => {
+                let name = it.next().ok_or("--engine needs `jit` or `bytecode`")?;
+                backend = parse_engine(name)?;
+            }
+            _ if a.starts_with("--engine=") => {
+                backend = parse_engine(&a["--engine=".len()..])?;
             }
             "--stdin" => {
                 stdin_path = Some(it.next().ok_or("--stdin needs a file argument")?.clone())
@@ -163,10 +183,12 @@ fn try_main() -> Result<(), String> {
     };
 
     let module = load_module(Path::new(&file))?;
+    let posix_edge = is_posix_edge(&module);
     // IMPORTS.md phase 4: the runtime never rewrites. A powerbox entry keeps its manifest —
     // `run_powerbox` binds each slot at instantiation and `call.import` dispatches through the
-    // bindings. A module that declares imports without the powerbox entry shape cannot run.
-    if !module.imports.is_empty() && !temen_run::is_named_powerbox_entry(&module) {
+    // bindings. A module that declares imports without the powerbox entry shape (and without
+    // POSIX personality imports, #2705) cannot run.
+    if !module.imports.is_empty() && !posix_edge && !temen_run::is_named_powerbox_entry(&module) {
         return Err(
             "module declares imports but has no powerbox entry (paramless exported `_start`) — \
              the runtime binds manifest slots, it does not rewrite (IMPORTS.md phase 4)"
@@ -178,6 +200,7 @@ fn try_main() -> Result<(), String> {
     if specialize {
         return run_specialize(
             &module,
+            backend,
             func,
             spec_args,
             const_regions,
@@ -190,6 +213,31 @@ fn try_main() -> Result<(), String> {
             emit_text,
             run_args,
         );
+    }
+
+    if posix_edge {
+        // #2705: modules importing POSIX personality ops (`__px_*`, e.g. nimony programs linked on
+        // the default POSIX edge) run under `temen_posix` via `nim_noc_run` on the chosen backend.
+        let posix = temen_posix::Posix::new_runtime(0, 0, stdin);
+        let argv: Vec<String> = std::iter::once(file).chain(guest_args).collect();
+        let outcome = nim_noc_run(
+            module,
+            &posix,
+            &argv,
+            &ExecGrants::default(),
+            backend,
+            None,
+            None,
+        );
+        // Flush stdout even on failure so any partial output reaches the caller.
+        let mut out = std::io::stdout().lock();
+        out.write_all(&posix.stdout()).ok();
+        out.flush().ok();
+        let outcome = outcome?;
+        let mut err = std::io::stderr().lock();
+        err.write_all(&posix.stderr()).ok();
+        err.flush().ok();
+        process::exit(exit_code(&outcome));
     }
 
     if is_named_powerbox_entry(&module) {
@@ -211,9 +259,15 @@ fn try_main() -> Result<(), String> {
         // to its stdout goes straight to the real stream (a tee, flushed per write) — the run
         // still captures stdout, so it is *not* echoed again below.
         let run = if interactive {
-            run_powerbox_interactive(&module, &argv, &[], limits)?
+            run_powerbox_interactive(backend, &module, &argv, &[], limits)?
         } else {
-            run_powerbox_cfg(&module, &stdin, &argv, &[], limits)?
+            let config = RunConfig {
+                limits,
+                stdin,
+                args: argv.iter().map(|s| s.to_vec()).collect(),
+                ..RunConfig::default()
+            };
+            instantiate(module)?.run_with_caps(backend, &config, &[])?
         };
         // Flush captured output to the real streams (process::exit skips destructors, so flush
         // explicitly), then terminate with the guest's exit code.
@@ -232,7 +286,7 @@ fn try_main() -> Result<(), String> {
     } else {
         // A bare kernel: run entry 0 with zero args and print its result values.
         let args = vec![0i64; module.funcs[0].params.len()];
-        let results = run_kernel(&module, &args, &cli_limits())?;
+        let results = run_kernel_on(backend, &module, &args, &cli_limits())?;
         println!("{results:?}");
         Ok(())
     }
@@ -264,6 +318,7 @@ fn cli_limits() -> Limits {
 #[allow(clippy::too_many_arguments)]
 fn run_specialize(
     module: &Module,
+    backend: Backend,
     func: u32,
     spec_args: Vec<SpecArg>,
     const_regions: Vec<(u64, u64)>,
@@ -313,7 +368,7 @@ fn run_specialize(
                 run_args.len()
             ));
         }
-        let results = run_kernel(&residual, &run_args, &cli_limits())?;
+        let results = run_kernel_on(backend, &residual, &run_args, &cli_limits())?;
         println!("{results:?}");
         Ok(())
     }
@@ -370,11 +425,14 @@ fn parse_arg(s: &str) -> Result<SpecArg, String> {
 
 fn print_usage() {
     eprintln!(
-        "usage: temen-run <file.temt|.temen|.c> [--stdin FILE | --interactive] [-- <guest args>]\n\
-         \n  Verify a module, then run it sandboxed on the JIT under the MVP powerbox\n\
+        "usage: temen-run <file.temt|.temen|.c> [--engine jit|bytecode] [--stdin FILE | --interactive] [-- <guest args>]\n\
+         \n  Verify a module, then run it sandboxed on the chosen engine (default: jit) under the\n\
+         \n  MVP powerbox — or under `temen-posix` (`nim_noc_run`) when the module imports POSIX\n\
+         \n  personality ops (`__px_*`, e.g. nimony programs linked on the POSIX edge).\n\
          \n  (stdout/stderr → real streams, exit code = the guest's). `.c` is compiled via\n\
          \n  the chibicc frontend ($TEMEN_CHIBICC or the in-repo build). Arguments after `--`\n\
          \n  are passed to the guest as argv[1..] (argv[0] = the file name; empty environment).\n\
+         \n  --engine E     execution engine: `jit` (default) or `bytecode`\n\
          \n  --stdin FILE   the guest's stdin (default: empty)\n\
          \n  --interactive  the guest reads the real stdin a line at a time and its stdout\n\
          \n                 streams live (a REPL guest is live); the default on a terminal\n\
