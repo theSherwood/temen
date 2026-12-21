@@ -388,6 +388,19 @@ pub extern "C" fn temen_par_alloc(len: usize) -> *mut u8 {
     }
 }
 
+/// Free a 16-aligned buffer returned by [`temen_par_alloc`] of the exact same `len` (`#3499`).
+/// Null or zero `len` is a no-op.
+#[no_mangle]
+pub extern "C" fn temen_par_dealloc(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, 16) {
+        // SAFETY: caller pairs every non-null `temen_par_alloc(len)` with `temen_par_dealloc(ptr, len)`.
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+
 /// Temen scalar `ValType` → the Worker's marshalling type code (`0` = i32, `1` = i64, `2` = f32, `3` =
 /// f64). `None` for `v128` (the Worker has no lane marshalling — such a unit stays on the interp).
 fn scalar_type_code(t: temen_ir::ValType) -> Option<u8> {
@@ -1586,6 +1599,20 @@ fn onramp_run(m: &temen_ir::Module, stdin: &[u8], env: &[Vec<u8>], nested: bool)
     let Ok(eng) = temen_runtime::compile_bytecode(m) else {
         return PbOutcome::refused(STATUS_UNSUPPORTED);
     };
+    onramp_run_with_engine(m, eng, stdin, env, nested)
+}
+
+fn onramp_run_with_engine(
+    m: &temen_ir::Module,
+    eng: temen_runtime::Engine,
+    stdin: &[u8],
+    env: &[Vec<u8>],
+    nested: bool,
+) -> PbOutcome {
+    set_last_notes(Vec::new());
+    if onramp_check(m).is_err() {
+        return PbOutcome::refused(STATUS_UNSUPPORTED);
+    }
     let staged = take_staged();
     let OnrampRuntime {
         mut cfg, pb, caps, ..
@@ -3622,11 +3649,14 @@ pub extern "C" fn temen_run_onramp(
     } else {
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }
     };
-    let m = match temen_encode::decode_module(bytes) {
-        Ok(m) => m,
-        Err(_) => return PbOutcome::refused(STATUS_DECODE_ERR).publish(),
+    let prog = match cached_program(bytes) {
+        Ok(p) => p,
+        Err(status) => return PbOutcome::refused(status).publish(),
     };
-    onramp_exec_with_env(&m, stdin, &run_env()).publish()
+    let Some(eng) = prog.engine() else {
+        return PbOutcome::refused(STATUS_UNSUPPORTED).publish();
+    };
+    onramp_run_with_engine(&prog.module, eng, stdin, &run_env(), true).publish()
 }
 
 // The **live host import** for streamed output: the embedder's `temen_host.stream_chunk` — called once
@@ -3752,7 +3782,7 @@ impl WarmSession {
 /// compiled `temen-runtime::Engine`, compiled once, so a per-eval [`temen_warm_coop_prepare`] is
 /// build-window + schedule, never a recompile.
 struct WarmCoop {
-    m: temen_ir::Module,
+    m: std::sync::Arc<temen_ir::Module>,
     engine: temen_runtime::Engine,
     shared: bool,
     mode: i32,
@@ -3991,9 +4021,8 @@ pub extern "C" fn temen_warm_coop_open(shared: i32, mode: i32) -> i32 {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     }
-    let mut m = s.module.clone();
-    temen_wasm_jit::outline_cap_calls(&mut m);
-    let Ok(engine) = temen_runtime::compile_bytecode(&m) else {
+    let m = s.prog.outlined();
+    let Some(engine) = s.prog.outlined_engine() else {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
@@ -4030,6 +4059,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             // SAFETY: the host guarantees `[stdin_ptr, stdin_len)` is a live `temen_alloc`ation it filled.
             unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }.to_vec()
         };
+        let digest = s.prog.outlined_digest();
         let wc = s.coop.as_deref_mut().expect("checked above");
         let args = [s.entry_sp as i64];
         let ret_ty =
@@ -4042,6 +4072,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                 m, eng, &stdin, None, None, &staged,
             ) {
                 Ok(mut rt) => {
+                    rt.cfg.module_digest = Some(digest);
                     warm_restore_run_config(&mut rt.cfg, s.back.clone(), s.warm.prots.clone());
                     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
                     {
@@ -4136,6 +4167,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             programs,
             shared: wc.shared,
             emitted_wasm: std::sync::Arc::clone(&r.wasm),
+            eligible: std::sync::Arc::clone(&r.eligible),
             sigs: wc
                 .m
                 .funcs
@@ -7515,8 +7547,10 @@ struct CoopTierupRun {
     /// True once `finish_owner` has finalized owner state (DONE/TRAP or abandonment).
     finalized: bool,
     emitted_wasm: std::sync::Arc<[u8]>,
+    eligible: std::sync::Arc<[bool]>,
     sigs: Vec<(Vec<temen_ir::ValType>, Vec<temen_ir::ValType>)>,
     shim_wasm: Vec<u8>,
+    shims_bundle: Vec<u8>,
     jit_wasm_by_handle: Option<std::sync::Arc<[u8]>>,
     pending_bounce_trap: Option<temen_kernel::Trap>,
     jit_fault: Option<u64>,
@@ -7524,7 +7558,8 @@ struct CoopTierupRun {
     value: i64,
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
     paged: bool,
-    pagestate: Vec<u32>,
+    pagestate_ptr: *const u8,
+    pagestate_len: usize,
     pagestate_version: u64,
     pagestate_env: u32,
     pagestate_cover: u64,
@@ -7686,8 +7721,10 @@ impl CoopTierupRun {
             shared: false,
             finalized: false,
             emitted_wasm: std::sync::Arc::from([]),
+            eligible: std::sync::Arc::from([]),
             sigs: Vec::new(),
             shim_wasm: Vec::new(),
+            shims_bundle: Vec::new(),
             jit_wasm_by_handle: None,
             pending_bounce_trap: None,
             jit_fault: None,
@@ -7695,7 +7732,8 @@ impl CoopTierupRun {
             value: 0,
             frame: std::sync::Arc::new(std::sync::Mutex::new(None)),
             paged: false,
-            pagestate: Vec::new(),
+            pagestate_ptr: core::ptr::null(),
+            pagestate_len: 0,
             pagestate_version: u64::MAX,
             pagestate_env: u32::MAX,
             pagestate_cover: 0,
@@ -7729,13 +7767,18 @@ impl CoopTierupRun {
         }
     }
 
-    /// #1009 / #3446: refresh the SoftMMU `u32` PTE table iff the pending window's page map changed.
+    /// #1009 / #3446 / #3499: refresh the SoftMMU `u32` PTE table iff the pending window's page map
+    /// changed, reading `BytecodeMem::live_pagestate()` directly (O(1) in-place table, zero rebuild).
     fn sync_pagestate(&mut self) {
         let env = self.run.active_domain_id();
         let ver = self.run.mem_map_version();
         if ver != self.pagestate_version || env != self.pagestate_env {
-            let (table, cover) = self.run.mem_build_pte_table(0).unwrap_or_default();
-            self.pagestate = table;
+            let (ptr, len, cover) = self
+                .run
+                .mem_live_pagestate()
+                .unwrap_or((core::ptr::null(), 0, 0));
+            self.pagestate_ptr = ptr;
+            self.pagestate_len = len;
             self.pagestate_cover = cover;
             self.pagestate_version = ver;
             self.pagestate_env = env;
@@ -8429,6 +8472,7 @@ pub extern "C" fn temen_coop_open(
         hub: Some(hub.clone()),
         shared: shared != 0,
         emitted_wasm: std::sync::Arc::clone(&e.wasm),
+        eligible: std::sync::Arc::clone(&e.eligible),
         sigs: e
             .m
             .funcs
@@ -9038,13 +9082,13 @@ pub extern "C" fn temen_coop_paged() -> i32 {
 #[no_mangle]
 pub extern "C" fn temen_coop_pagestate_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
-        .map_or(core::ptr::null(), |s| s.pagestate.as_ptr().cast::<u8>())
+        .map_or(core::ptr::null(), |s| s.pagestate_ptr)
 }
 
 /// #1009 / #3446: byte length of the pending TIERUP's SoftMMU `u32` PTE table (`0` on an unpaged run).
 #[no_mangle]
 pub extern "C" fn temen_coop_pagestate_len() -> usize {
-    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.pagestate.len() * 4)
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.pagestate_len)
 }
 
 /// #1414 5d: which page-state table [`temen_coop_pagestate_ptr`] holds. It changes whenever the
@@ -9534,6 +9578,48 @@ pub extern "C" fn temen_coop_shim_ptr() -> *const u8 {
         .map_or(core::ptr::null(), |s| s.shim_wasm.as_ptr())
 }
 
+/// #3499 — emit ONE wasm module bundling bounce shims for all unemitted program slots `0..nfuncs`
+/// (each exported as `"t{slot}"`) so the driver compiles and instantiates one module instead of
+/// hundreds of 1-function shim modules. Returns its byte length (`0` when none needed); read bytes
+/// via [`temen_coop_shims_bundle_ptr`].
+#[no_mangle]
+pub extern "C" fn temen_coop_shims_bundle() -> usize {
+    // SAFETY: single-threaded wasm; exclusive access to the session.
+    let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
+        return 0;
+    };
+    if !s.shims_bundle.is_empty() {
+        return s.shims_bundle.len();
+    }
+    let slots: Vec<(u32, &[temen_ir::ValType], &[temen_ir::ValType])> = s
+        .sigs
+        .iter()
+        .enumerate()
+        .filter(|(slot, _)| !s.eligible.get(*slot).copied().unwrap_or(false))
+        .map(|(slot, (p, r))| (slot as u32, p.as_slice(), r.as_slice()))
+        .collect();
+    if slots.is_empty() {
+        return 0;
+    }
+    match temen_wasm_jit::emit_slot_trampoline_bundle(&slots, s.shared) {
+        Ok(w) => {
+            s.shims_bundle = w;
+            s.shims_bundle.len()
+        }
+        Err(_) => {
+            s.shims_bundle.clear();
+            0
+        }
+    }
+}
+
+/// Pointer to the batched shim module [`temen_coop_shims_bundle`] generated.
+#[no_mangle]
+pub extern "C" fn temen_coop_shims_bundle_ptr() -> *const u8 {
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .map_or(core::ptr::null(), |s| s.shims_bundle.as_ptr())
+}
+
 /// Close the open cooperative run, freeing its window. Idempotent. `CoopPump` owns everything it
 /// borrows (no leaked program), so dropping the session frees it all (finalizing an abandoned
 /// reactor or warm session first; `#2910`).
@@ -9909,5 +9995,51 @@ block 2 (verr: i64) {
         let got = unsafe { core::slice::from_raw_parts(temen_coop_read_ptr(), 8) };
         assert_eq!(got, &want.to_le_bytes());
         temen_coop_close();
+    }
+
+    #[test]
+    fn par_alloc_dealloc_round_trip_and_onramp_caches_program() {
+        use std::sync::atomic::Ordering;
+        let _guard = FFI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. temen_par_alloc / temen_par_dealloc (16-aligned + null/zero safe)
+        temen_par_dealloc(core::ptr::null_mut(), 64);
+        assert!(temen_par_alloc(0).is_null());
+        let p = temen_par_alloc(128);
+        assert!(!p.is_null());
+        assert_eq!((p as usize) & 15, 0, "temen_par_alloc must be 16-aligned");
+        temen_par_dealloc(p, 128);
+
+        // 2. Repeat temen_run_onramp on the same bytes must reuse CachedProgram (0 new decodes/compiles).
+        let src = r#"
+memory 16
+export 0 func "_start" 0
+func () -> (i64) {
+  block 0 () {
+    v = i64.const 42
+    return v
+  }
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let bytes = temen_encode::encode_module(&m);
+        let r1 = temen_run_onramp(bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+        assert_eq!(temen_status(), STATUS_OK);
+        assert_eq!(r1, 42);
+        let d1 = PROGRAM_DECODES.load(Ordering::Relaxed);
+        let c1 = PROGRAM_COMPILES.load(Ordering::Relaxed);
+        let r2 = temen_run_onramp(bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
+        assert_eq!(temen_status(), STATUS_OK);
+        assert_eq!(r2, 42);
+        assert_eq!(
+            PROGRAM_DECODES.load(Ordering::Relaxed),
+            d1,
+            "repeat temen_run_onramp must not re-decode"
+        );
+        assert_eq!(
+            PROGRAM_COMPILES.load(Ordering::Relaxed),
+            c1,
+            "repeat temen_run_onramp must not re-compile"
+        );
     }
 }
