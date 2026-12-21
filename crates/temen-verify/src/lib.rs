@@ -22,7 +22,10 @@ extern crate alloc;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use temen_ir::{Block, BlockIdx, Func, Inst, Module, Terminator, VShape, ValIdx, ValType};
+use temen_ir::{
+    Block, BlockIdx, Func, Inst, InstResultTypes as InstResults, Module, Terminator, VShape,
+    ValIdx, ValType,
+};
 
 /// Why verification rejected a module. Carries enough location to debug, never
 /// enough to be load-bearing for safety (the boolean accept/reject is the contract).
@@ -199,6 +202,10 @@ pub enum VerifyError {
     /// An object-dialect unit's v20 `HeaderPicFacts` section disagreed with its metadata or
     /// function bodies (missing, extra, duplicate, out-of-order entry, or flag mismatch, `#3472`).
     HeaderPicFactsMismatch,
+    /// A link-only instruction (`data.sym`, `data.self`, `data.top`, `ref.sym`) survived into a
+    /// runnable module (`object_unit == false`, `#3488`). Fail-closed here rather than letting an
+    /// in-memory unlinked module pass verification.
+    UnlinkedInst { func: u32, block: u32 },
 }
 
 /// Error returned by zero-AST streaming wire verification ([`verify_encoded_module`] /
@@ -396,7 +403,7 @@ fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(
         m.funcs.len(),
         object_unit,
     )?;
-    verify_funcs(m, threads)?;
+    verify_funcs(m, threads, object_unit)?;
     verify_post_body_meta(&m.exports, &m.impl_exports, &m.types, m.funcs.as_slice())
 }
 
@@ -488,8 +495,9 @@ fn verify_pre_body_meta(
     //   - §3.5 shape: every import must reference a well-formed type-section entry of its declared
     //     kind — a `func` import a `Func` entry, an `interface` import an `Interface` entry whose
     //     elements all resolve to `Func` entries. Fail-closed before any binding act.
+    let mut import_names = BTreeSet::new();
     for (ii, imp) in imports.iter().enumerate() {
-        if imports[..ii].iter().any(|o| o.name == imp.name) {
+        if !import_names.insert(imp.name.as_str()) {
             return Err(VerifyError::DuplicateImport { import: ii as u32 });
         }
         let shape_ok = match imp.shape {
@@ -700,7 +708,7 @@ fn threads_for(m: &Module) -> usize {
 /// Every function body ([`verify_func`]), shared among up to `threads` threads (#2596). The error is
 /// the lowest-numbered failing function's, the one an in-order pass meets first
 /// ([`temen_ir::par::try_each`]).
-fn verify_funcs(m: &Module, threads: usize) -> Result<(), VerifyError> {
+fn verify_funcs(m: &Module, threads: usize, object_unit: bool) -> Result<(), VerifyError> {
     let has_memory = m.memory.is_some();
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
     let scratch = || Scratch {
@@ -716,6 +724,7 @@ fn verify_funcs(m: &Module, threads: usize) -> Result<(), VerifyError> {
             &m.types,
             m.impl_exports.len(),
             has_memory,
+            object_unit,
             scratch,
         )
     };
@@ -1169,6 +1178,7 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
                 &s.stream,
                 &s.types[lo..],
                 has_memory,
+                object,
                 funcs,
                 imports,
                 type_section,
@@ -1284,6 +1294,7 @@ fn verify_func(
     type_section: &[temen_ir::TypeEntry],
     n_impl_exports: usize,
     has_memory: bool,
+    object_unit: bool,
     s: &mut Scratch,
 ) -> Result<(), VerifyError> {
     // Per function: the entry block's parameters are the function's parameters.
@@ -1329,23 +1340,28 @@ fn verify_func(
         for inst in &b.insts {
             // The single per-instruction dispatch (#895): check operands + append result types.
             let before = s.types.len();
-            type_inst(
+            let res = type_inst(
                 fi,
                 bi,
                 inst,
                 &s.types[lo..],
                 has_memory,
+                object_unit,
                 funcs,
                 imports,
                 type_section,
                 n_impl_exports,
-                true,
-            )?
-            .append_to(&mut s.types);
-            // The appended arity is the value-numbering contract `const_i64_in_block` reads back
-            // through `result_count`; a drift would mis-trace the `gc.roots` constant mask. One
-            // dispatch now feeds both, so this asserts they agree (debug builds; the fuzz gates the
-            // release contract).
+            )?;
+            debug_assert_eq!(
+                Some(res),
+                inst.result_types(
+                    |callee| funcs.get(callee as usize).map(|cf| cf.results.as_slice()),
+                    type_section,
+                    |a| s.types[lo..].get(a as usize).copied(),
+                ),
+                "type_inst result types disagree with Inst::result_types"
+            );
+            res.append_to(&mut s.types);
             debug_assert_eq!(
                 s.types.len() - before,
                 inst.result_count(&s.fn_results, type_section),
@@ -1486,26 +1502,15 @@ pub fn block_value_types(
     type_insts(b, b.params.clone(), funcs, type_section, has_memory)
 }
 
-/// Number of SSA result values produced by `inst` in `m`, derived from the single [`type_inst`]
-/// dispatch (`check = false`, zero allocation).
+/// Number of SSA result values produced by `inst` in `m`, derived from the single
+/// [`Inst::result_types`] dispatch in `temen-ir` (`#3489`, zero allocation).
 pub fn inst_result_count(inst: &Inst, m: &Module) -> usize {
-    match type_inst(
-        0,
-        0,
-        inst,
-        &[],
-        m.memory.is_some(),
-        m.funcs.as_slice(),
-        &m.imports,
+    inst.result_types(
+        |callee| m.funcs.get(callee as usize).map(|f| f.results.as_slice()),
         &m.types,
-        m.impl_exports.len(),
-        false,
-    ) {
-        Ok(InstResults::None) | Err(_) => 0,
-        Ok(InstResults::One(_)) => 1,
-        Ok(InstResults::Two(_, _)) => 2,
-        Ok(InstResults::Row(row)) => row.len(),
-    }
+        |_| Some(ValType::I32),
+    )
+    .map_or(0, |r| r.len())
 }
 
 /// Extend a block's types (`types`: its params' and captures') with its instructions' results.
@@ -1514,24 +1519,15 @@ fn type_insts(
     mut types: Vec<ValType>,
     funcs: &[Func],
     type_section: &[temen_ir::TypeEntry],
-    has_memory: bool,
+    _has_memory: bool,
 ) -> Vec<ValType> {
     for inst in &b.insts {
-        // The typing-only walk shares the one [`type_inst`] dispatch with `check = false`: operand
-        // and structural checks short-circuit, so it derives result types from an unverified function
-        // without rejecting it (`imports`/`n_impl_exports` are only read on the checked paths, so the
-        // empties here are never consulted). An op whose type can't be derived contributes nothing.
-        if let Ok(res) = type_inst(
-            0,
-            0,
-            inst,
-            &types,
-            has_memory,
-            funcs,
-            &[],
+        // Derived from the single canonical [`Inst::result_types`] in `temen-ir` (#3489); an op
+        // whose type cannot be derived on an unverified function degrades gracefully.
+        if let Some(res) = inst.result_types(
+            |callee| funcs.get(callee as usize).map(|f| f.results.as_slice()),
             type_section,
-            0,
-            false,
+            |a| types.get(a as usize).copied(),
         ) {
             res.append_to(&mut types);
         }
@@ -1539,59 +1535,13 @@ fn type_insts(
     types
 }
 
-/// The result types one instruction appends to the running SSA type vector — the return of the
-/// single [`type_inst`] dispatch. Alloc-free for the common 0/1/2-result cases; a call's variable
-/// result row is a borrow of the callee/signature it resolved (`funcs`/`types` outlive the walk).
-enum InstResults<'a> {
-    /// No value (`store`, the bulk-memory ops, `longjmp`, `set`, a bare fence).
-    None,
-    /// One result — the vast majority of ops.
-    One(ValType),
-    /// A `(status, value)` pair: `cont.resume`'s `(i32, i64)`, `thread.join`'s `(i64, i64)`.
-    Two(ValType, ValType),
-    /// A call's result row (`callee.results` / `types[sig].results`).
-    Row(&'a [ValType]),
-}
-
-impl InstResults<'_> {
-    /// Append these results to the running type vector, in order.
-    fn append_to(&self, out: &mut Vec<ValType>) {
-        match self {
-            InstResults::None => {}
-            InstResults::One(t) => out.push(*t),
-            InstResults::Two(a, b) => {
-                out.push(*a);
-                out.push(*b);
-            }
-            InstResults::Row(r) => out.extend_from_slice(r),
-        }
-    }
-}
-
-/// A resolved signature's result row, or nothing when it didn't resolve — the typing-only
-/// (`check = false`) shape for the call-import ops: [`block_value_types`] derives result types from
-/// the interned `sig` when it resolves and simply omits the value otherwise (graceful degradation on
-/// an unverified function), never rejecting.
-fn row_or_none(ft: Option<&temen_ir::FuncType>) -> InstResults<'_> {
-    match ft {
-        Some(ft) => InstResults::Row(&ft.results),
-        None => InstResults::None,
-    }
-}
-
-/// Check one instruction's operands against the running type vector and return the
-/// result type to append (`None` for `Store`). Operands must reference
-/// strictly-earlier indices.
 /// The **one** per-instruction dispatch (#895): check an instruction's operands against the running
 /// SSA type vector and return the result types it appends. Every opcode lives in exactly one arm —
 /// the whole-module-dependent ops (`call`/`call.dyn`/`call.cap`/the import & iface calls,
 /// `ref.func`, `thread.spawn`, `cont.resume`, the reflection ops) fold in here rather than being
 /// checked in a parallel chain in [`verify_func`], so there is no ordering-sensitive `if let` cascade
-/// and no `unreachable!()` arm. `check` selects the two callers: `verify_func` runs `check = true`
-/// (operands + structural rules enforced); [`block_value_types`] runs `check = false`, where the
-/// checks short-circuit and the same dispatch derives result types from an unverified function
-/// (`Cx::check`). Operands must reference strictly-earlier indices. `Store` and the other no-result
-/// ops return [`InstResults::None`].
+/// and no `unreachable!()` arm. Operands must reference strictly-earlier indices. `Store` and the
+/// other no-result ops return [`InstResults::None`].
 #[allow(clippy::too_many_arguments)]
 fn type_inst<'a, F: FuncSigTable + ?Sized>(
     fi: u32,
@@ -1599,21 +1549,16 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
     inst: &Inst,
     types: &[ValType],
     has_memory: bool,
+    object_unit: bool,
     funcs: &'a F,
     imports: &[temen_ir::Import],
     type_section: &'a [temen_ir::TypeEntry],
     n_impl_exports: usize,
-    check: bool,
 ) -> Result<InstResults<'a>, VerifyError> {
-    let cx = Cx {
-        fi,
-        bi,
-        types,
-        check,
-    };
+    let cx = Cx { fi, bi, types };
     // #2534 — every host-dispatched call fits the JIT's argument buffer (`CAP_MAX_ARITY` words each
     // way). A signature index that names no function is the arm's own `CallSigInvalid` below.
-    if let (true, Some((sig, _))) = (check, inst.host_call()) {
+    if let Some((sig, _)) = inst.host_call() {
         check_host_call_arity(&cx, type_section, sig)?;
     }
     // `Store` is the only instruction that yields no value; handle it up front so the
@@ -1713,14 +1658,28 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
     let ty = match inst {
         Inst::ConstI32(_) => ValType::I32,
         Inst::ConstI64(_) => ValType::I64,
-        // Link-form data addresses (the `call.sym` analogue for data): type as the `i64` address
-        // they resolve to, so a pre-link *unit* type-checks. `link` rewrites them to `ConstI64`
-        // before anything runs; if one ever survives into an executed module the backends fail
-        // closed (they never reach a legitimate execution path).
-        Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop => ValType::I64,
-        // The link-form function reference (#2203) likewise types as the `i32` funcref `link`
+        // Link-form data addresses (the `call.sym` analogue for data): valid only in object units;
+        // `link` rewrites them to `ConstI64` before anything runs (`#3488`).
+        Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop => {
+            if !object_unit {
+                return Err(VerifyError::UnlinkedInst {
+                    func: fi,
+                    block: bi,
+                });
+            }
+            ValType::I64
+        }
+        // The link-form function reference (#2203) likewise lives only in object units; `link`
         // rewrites it to (`ref.func`).
-        Inst::RefSym { .. } => ValType::I32,
+        Inst::RefSym { .. } => {
+            if !object_unit {
+                return Err(VerifyError::UnlinkedInst {
+                    func: fi,
+                    block: bi,
+                });
+            }
+            ValType::I32
+        }
         // §7 executable named import (IMPORTS.md phase 1): the index must name a declared import
         // and the call's self-describing `sig` must equal the manifest's — the canonical-interface
         // check `call.cap` cannot have (its sig is self-asserted). No handle operand (v8): the slot
@@ -1753,28 +1712,26 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         // a `required` slot would break its immutability-per-instance); the handle is an ordinary
         // forgeable `i32` (validity is the runtime's §3c check at attach). Appends the `i32` status.
         Inst::ImportAttach { import, handle } => {
-            if check {
-                if imports.get(*import as usize).is_none() {
-                    return Err(VerifyError::UnresolvedImport {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                if imports[*import as usize].mode != temen_ir::ImportMode::Rebindable {
-                    return Err(VerifyError::AttachNotRebindable {
-                        func: fi,
-                        block: bi,
-                        import: *import,
-                    });
-                }
-                cx.expect(*handle, ValType::I32)?;
+            if imports.get(*import as usize).is_none() {
+                return Err(VerifyError::UnresolvedImport {
+                    func: fi,
+                    block: bi,
+                    import: *import,
+                });
             }
+            if imports[*import as usize].mode != temen_ir::ImportMode::Rebindable {
+                return Err(VerifyError::AttachNotRebindable {
+                    func: fi,
+                    block: bi,
+                    import: *import,
+                });
+            }
+            cx.expect(*handle, ValType::I32)?;
             return Ok(InstResults::One(ValType::I32));
         }
         // §3.5 `export.handle`: the index must name a declared impl export; appends the reified `i32`.
         Inst::ExportHandle { export } => {
-            if check && *export as usize >= n_impl_exports {
+            if *export as usize >= n_impl_exports {
                 return Err(VerifyError::ExportHandleOutOfRange {
                     func: fi,
                     block: bi,
@@ -1786,7 +1743,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         // §3.5 reflection: reference a well-formed interface entry of *this* module's type section;
         // `covers` also takes a forgeable `i32` handle. Each appends an `i32`.
         Inst::CapSelfTypeId { ty } => {
-            if check && !iface_well_formed(type_section, *ty) {
+            if !iface_well_formed(type_section, *ty) {
                 return Err(VerifyError::DynIfaceInvalid {
                     func: fi,
                     block: bi,
@@ -1796,7 +1753,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             return Ok(InstResults::One(ValType::I32));
         }
         Inst::CapSelfCovers { handle, ty } => {
-            if check && !iface_well_formed(type_section, *ty) {
+            if !iface_well_formed(type_section, *ty) {
                 return Err(VerifyError::DynIfaceInvalid {
                     func: fi,
                     block: bi,
@@ -2255,7 +2212,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         Inst::Call { func, args } => return check_direct_call(&cx, funcs, *func, args),
         // `ref.func` materializes a function reference (`i32`); the index must name a function.
         Inst::RefFunc { func } => {
-            if check && *func as usize >= funcs.len() {
+            if *func as usize >= funcs.len() {
                 return Err(VerifyError::CallFuncOutOfRange {
                     func: fi,
                     block: bi,
@@ -2289,25 +2246,23 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         // §12 `thread.spawn` resolves a static funcidx whose signature must be the fixed entry type
         // `(i64, i64) -> i64`; appends the spawned vCPU handle (`i32`).
         Inst::ThreadSpawn { func, arg0, arg1 } => {
-            if check {
-                let (params, results) =
-                    funcs
-                        .sig(*func as usize)
-                        .ok_or(VerifyError::CallFuncOutOfRange {
-                            func: fi,
-                            block: bi,
-                            callee: *func,
-                        })?;
-                if params != [ValType::I64, ValType::I64] || results != [ValType::I64] {
-                    return Err(VerifyError::ThreadEntrySignature {
+            let (params, results) =
+                funcs
+                    .sig(*func as usize)
+                    .ok_or(VerifyError::CallFuncOutOfRange {
                         func: fi,
                         block: bi,
                         callee: *func,
-                    });
-                }
-                cx.expect(*arg0, ValType::I64)?;
-                cx.expect(*arg1, ValType::I64)?;
+                    })?;
+            if params != [ValType::I64, ValType::I64] || results != [ValType::I64] {
+                return Err(VerifyError::ThreadEntrySignature {
+                    func: fi,
+                    block: bi,
+                    callee: *func,
+                });
             }
+            cx.expect(*arg0, ValType::I64)?;
+            cx.expect(*arg1, ValType::I64)?;
             return Ok(InstResults::One(ValType::I32));
         }
 
@@ -2366,20 +2321,13 @@ fn check_direct_call<'a, F: FuncSigTable + ?Sized>(
     func: u32,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    let (params, results) = match funcs.sig(func as usize) {
-        Some(s) => s,
-        None => {
-            return if cx.check {
-                Err(VerifyError::CallFuncOutOfRange {
-                    func: cx.fi,
-                    block: cx.bi,
-                    callee: func,
-                })
-            } else {
-                Ok(InstResults::None)
-            };
-        }
-    };
+    let (params, results) = funcs
+        .sig(func as usize)
+        .ok_or(VerifyError::CallFuncOutOfRange {
+            func: cx.fi,
+            block: cx.bi,
+            callee: func,
+        })?;
     cx.check_args(args, params)?;
     Ok(InstResults::Row(results))
 }
@@ -2391,19 +2339,16 @@ fn check_call_indirect<'a>(
     idx: ValIdx,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    if cx.check {
-        let Some(ft) = func_sig(type_section, ty) else {
-            return Err(VerifyError::CallSigInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                sig: ty,
-            });
-        };
-        cx.expect(idx, ValType::I32)?;
-        cx.check_args(args, &ft.params)?;
-        return Ok(InstResults::Row(&ft.results));
-    }
-    Ok(row_or_none(func_sig(type_section, ty)))
+    let Some(ft) = func_sig(type_section, ty) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig: ty,
+        });
+    };
+    cx.expect(idx, ValType::I32)?;
+    cx.check_args(args, &ft.params)?;
+    Ok(InstResults::Row(&ft.results))
 }
 
 fn check_cap_call<'a>(
@@ -2413,19 +2358,16 @@ fn check_cap_call<'a>(
     handle: ValIdx,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    if cx.check {
-        let Some(ft) = func_sig(type_section, sig) else {
-            return Err(VerifyError::CallSigInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                sig,
-            });
-        };
-        cx.expect(handle, ValType::I32)?;
-        cx.check_args(args, &ft.params)?;
-        return Ok(InstResults::Row(&ft.results));
-    }
-    Ok(row_or_none(func_sig(type_section, sig)))
+    let Some(ft) = func_sig(type_section, sig) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig,
+        });
+    };
+    cx.expect(handle, ValType::I32)?;
+    cx.check_args(args, &ft.params)?;
+    Ok(InstResults::Row(&ft.results))
 }
 
 fn check_call_import<'a>(
@@ -2437,40 +2379,37 @@ fn check_call_import<'a>(
     sig: u32,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    if cx.check {
-        if imports.get(import as usize).is_none() {
-            return Err(VerifyError::UnresolvedImport {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-            });
-        }
-        let Some(want) = import_op_sig(imports, type_section, import, op) else {
-            return Err(VerifyError::ImportOpOutOfRange {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-                op,
-            });
-        };
-        let Some(sig_ft) = func_sig(type_section, sig) else {
-            return Err(VerifyError::CallSigInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                sig,
-            });
-        };
-        if want != sig_ft {
-            return Err(VerifyError::ImportSigMismatch {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-            });
-        }
-        cx.check_args(args, &sig_ft.params)?;
-        return Ok(InstResults::Row(&sig_ft.results));
+    if imports.get(import as usize).is_none() {
+        return Err(VerifyError::UnresolvedImport {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+        });
     }
-    Ok(row_or_none(func_sig(type_section, sig)))
+    let Some(want) = import_op_sig(imports, type_section, import, op) else {
+        return Err(VerifyError::ImportOpOutOfRange {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+            op,
+        });
+    };
+    let Some(sig_ft) = func_sig(type_section, sig) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig,
+        });
+    };
+    if want != sig_ft {
+        return Err(VerifyError::ImportSigMismatch {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+        });
+    }
+    cx.check_args(args, &sig_ft.params)?;
+    Ok(InstResults::Row(&sig_ft.results))
 }
 
 fn check_call_sym<'a>(
@@ -2482,41 +2421,38 @@ fn check_call_sym<'a>(
     handle: ValIdx,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    if cx.check {
-        if imports.get(import as usize).is_none() {
-            return Err(VerifyError::UnresolvedImport {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-            });
-        }
-        let Some(want) = import_op_sig(imports, type_section, import, 0) else {
-            return Err(VerifyError::ImportOpOutOfRange {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-                op: 0,
-            });
-        };
-        let Some(sig_ft) = func_sig(type_section, sig) else {
-            return Err(VerifyError::CallSigInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                sig,
-            });
-        };
-        if want != sig_ft {
-            return Err(VerifyError::ImportSigMismatch {
-                func: cx.fi,
-                block: cx.bi,
-                import,
-            });
-        }
-        cx.expect(handle, ValType::I32)?;
-        cx.check_args(args, &sig_ft.params)?;
-        return Ok(InstResults::Row(&sig_ft.results));
+    if imports.get(import as usize).is_none() {
+        return Err(VerifyError::UnresolvedImport {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+        });
     }
-    Ok(row_or_none(func_sig(type_section, sig)))
+    let Some(want) = import_op_sig(imports, type_section, import, 0) else {
+        return Err(VerifyError::ImportOpOutOfRange {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+            op: 0,
+        });
+    };
+    let Some(sig_ft) = func_sig(type_section, sig) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig,
+        });
+    };
+    if want != sig_ft {
+        return Err(VerifyError::ImportSigMismatch {
+            func: cx.fi,
+            block: cx.bi,
+            import,
+        });
+    }
+    cx.expect(handle, ValType::I32)?;
+    cx.check_args(args, &sig_ft.params)?;
+    Ok(InstResults::Row(&sig_ft.results))
 }
 
 fn check_call_import_dyn<'a>(
@@ -2528,33 +2464,30 @@ fn check_call_import_dyn<'a>(
     handle: ValIdx,
     args: &[ValIdx],
 ) -> Result<InstResults<'a>, VerifyError> {
-    if cx.check {
-        let Some(want) = iface_op_sig(type_section, ty, op) else {
-            return Err(VerifyError::DynIfaceInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                ty,
-            });
-        };
-        let Some(sig_ft) = func_sig(type_section, sig) else {
-            return Err(VerifyError::CallSigInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                sig,
-            });
-        };
-        if want != sig_ft {
-            return Err(VerifyError::DynIfaceInvalid {
-                func: cx.fi,
-                block: cx.bi,
-                ty,
-            });
-        }
-        cx.expect(handle, ValType::I32)?;
-        cx.check_args(args, &sig_ft.params)?;
-        return Ok(InstResults::Row(&sig_ft.results));
+    let Some(want) = iface_op_sig(type_section, ty, op) else {
+        return Err(VerifyError::DynIfaceInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            ty,
+        });
+    };
+    let Some(sig_ft) = func_sig(type_section, sig) else {
+        return Err(VerifyError::CallSigInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            sig,
+        });
+    };
+    if want != sig_ft {
+        return Err(VerifyError::DynIfaceInvalid {
+            func: cx.fi,
+            block: cx.bi,
+            ty,
+        });
     }
-    Ok(row_or_none(func_sig(type_section, sig)))
+    cx.expect(handle, ValType::I32)?;
+    cx.check_args(args, &sig_ft.params)?;
+    Ok(InstResults::Row(&sig_ft.results))
 }
 
 /// Zero-allocation streaming instruction verifier (`#3473`): delegates the ~70 non-allocating
@@ -2568,18 +2501,14 @@ fn type_stream_inst<'a, F: FuncSigTable + ?Sized>(
     stream: &temen_encode::FuncStream<'_>,
     types: &[ValType],
     has_memory: bool,
+    object_unit: bool,
     funcs: &'a F,
     imports: &[temen_ir::Import],
     type_section: &'a [temen_ir::TypeEntry],
     n_impl_exports: usize,
 ) -> Result<InstResults<'a>, VerifyError> {
     use temen_encode::StreamInst;
-    let cx = Cx {
-        fi,
-        bi,
-        types,
-        check: true,
-    };
+    let cx = Cx { fi, bi, types };
     match inst {
         StreamInst::Plain(plain) => type_inst(
             fi,
@@ -2587,14 +2516,30 @@ fn type_stream_inst<'a, F: FuncSigTable + ?Sized>(
             plain,
             types,
             has_memory,
+            object_unit,
             funcs,
             imports,
             type_section,
             n_impl_exports,
-            true,
         ),
-        StreamInst::DataSym { .. } => Ok(InstResults::One(ValType::I64)),
-        StreamInst::RefSym { .. } => Ok(InstResults::One(ValType::I32)),
+        StreamInst::DataSym { .. } => {
+            if !object_unit {
+                return Err(VerifyError::UnlinkedInst {
+                    func: fi,
+                    block: bi,
+                });
+            }
+            Ok(InstResults::One(ValType::I64))
+        }
+        StreamInst::RefSym { .. } => {
+            if !object_unit {
+                return Err(VerifyError::UnlinkedInst {
+                    func: fi,
+                    block: bi,
+                });
+            }
+            Ok(InstResults::One(ValType::I32))
+        }
         StreamInst::Shuffle { lanes, a, b } => check_shuffle(&cx, lanes, *a, *b),
         StreamInst::Call { func, args } => check_direct_call(&cx, funcs, *func, stream.vals(*args)),
         StreamInst::CallIndirect { ty, idx, args } => {
@@ -2730,12 +2675,7 @@ fn check_stream_terminator<F: FuncSigTable + ?Sized>(
     mut on_edge: impl FnMut(&Cx, BlockIdx, &[ValIdx]) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
     use temen_encode::StreamTerm;
-    let cx = Cx {
-        fi,
-        bi,
-        types,
-        check: true,
-    };
+    let cx = Cx { fi, bi, types };
     match term {
         StreamTerm::Br { target, args } => on_edge(&cx, target, stream.vals(args))?,
         StreamTerm::BrIf {
@@ -2790,12 +2730,7 @@ fn check_terminator<F: FuncSigTable + ?Sized>(
     funcs: &F,
     mut on_edge: impl FnMut(&Cx, BlockIdx, &[ValIdx]) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
-    let cx = Cx {
-        fi,
-        bi,
-        types,
-        check: true,
-    };
+    let cx = Cx { fi, bi, types };
     match term {
         Terminator::Br { target, args } => on_edge(&cx, *target, args)?,
         Terminator::BrIf {
@@ -2896,18 +2831,11 @@ fn check_edge(
     Ok(())
 }
 
-/// Bundles the location + running type vector for concise operand checks. `check` distinguishes the
-/// two callers of [`type_inst`]: `verify_func` runs with `check = true` (operand checks enforced);
-/// the typing-only walk [`block_value_types`] runs with `check = false`, where `expect`/`check_args`
-/// short-circuit to `Ok` so the walk derives result types from the *same* dispatch without rejecting
-/// an unverified function — the leniency `func_value_types`' consumers (the debugger, `temen-opt`)
-/// rely on. Structural checks that aren't operand-typing (import range, sig/iface resolution, SIMD
-/// shape) are likewise gated on `check` at their sites.
+/// Bundles the location + running type vector for concise operand checks.
 struct Cx<'a> {
     fi: u32,
     bi: u32,
     types: &'a [ValType],
-    check: bool,
 }
 
 impl Cx<'_> {
@@ -2930,9 +2858,6 @@ impl Cx<'_> {
     /// `return_call` forms (via [`check_tail_call`]) — mirroring [`check_edge`] on the terminator
     /// side. (Handle/index operands, where present, are checked by the caller before this.)
     fn check_args(&self, args: &[ValIdx], params: &[ValType]) -> Result<(), VerifyError> {
-        if !self.check {
-            return Ok(());
-        }
         if args.len() != params.len() {
             return Err(VerifyError::CallArgCountMismatch {
                 func: self.fi,
@@ -2949,9 +2874,6 @@ impl Cx<'_> {
 
     /// An operand must be defined earlier in this block and have exactly `want`'s type.
     fn expect(&self, v: ValIdx, want: ValType) -> Result<(), VerifyError> {
-        if !self.check {
-            return Ok(());
-        }
         let found = self.type_of(v)?;
         // `cap` is `i32`-width data in guest code (IMPORTS.md §3.5): the two are value-compatible
         // everywhere operands flow — a `cap` is usable as a handle (`i32`), and an `i32` fills a
@@ -3417,5 +3339,89 @@ mod streaming_tests {
 
         // Sanity: unmodified scanned unit verifies on parallel path too.
         verify_scanned_module_on(&scanned, 2).expect("parallel verify");
+    }
+
+    #[test]
+    fn runnable_module_rejects_link_only_opcodes_3488() {
+        let cases: [(&str, Inst, ValType); 4] = [
+            (
+                "data.sym",
+                Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
+                    name: b"ext".to_vec().into_boxed_slice(),
+                    addend: 0,
+                    tls: false,
+                })),
+                ValType::I64,
+            ),
+            (
+                "data.self",
+                Inst::DataSelf {
+                    offset: 0,
+                    tls: false,
+                },
+                ValType::I64,
+            ),
+            ("data.top", Inst::DataTop, ValType::I64),
+            (
+                "ref.sym",
+                Inst::RefSym {
+                    name: b"fn_ext".to_vec().into_boxed_slice(),
+                },
+                ValType::I32,
+            ),
+        ];
+        for (label, inst, rty) in cases {
+            let m = Module {
+                funcs: alloc::vec![Func {
+                    params: alloc::vec![],
+                    results: alloc::vec![rty],
+                    blocks: alloc::vec![Block {
+                        parent: 0,
+                        params: alloc::vec![],
+                        captures: alloc::vec![],
+                        insts: alloc::vec![inst],
+                        term: Terminator::Return(alloc::vec![0]),
+                    }],
+                }],
+                ..Module::default()
+            };
+            assert_eq!(
+                verify_module(&m),
+                Err(VerifyError::UnlinkedInst { func: 0, block: 0 }),
+                "{label} must fail closed in runnable verify_module"
+            );
+            verify_link_unit_module(&m)
+                .unwrap_or_else(|e| panic!("{label} must verify in link unit: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn duplicate_import_check_is_linear_and_rejects_second_occurrence_3488() {
+        let mut imports = Vec::with_capacity(2001);
+        for i in 0..2000 {
+            imports.push(temen_ir::Import {
+                name: alloc::format!("imp_{i}"),
+                shape: temen_ir::ImportShape::Func(0),
+                mode: temen_ir::ImportMode::Required,
+            });
+        }
+        let mut m = Module {
+            types: alloc::vec![temen_ir::TypeEntry::Func(temen_ir::FuncType {
+                params: alloc::vec![],
+                results: alloc::vec![],
+            })],
+            imports,
+            ..Module::default()
+        };
+        verify_module(&m).expect("unique imports verify");
+        m.imports.push(temen_ir::Import {
+            name: alloc::string::String::from("imp_42"),
+            shape: temen_ir::ImportShape::Func(0),
+            mode: temen_ir::ImportMode::Required,
+        });
+        assert_eq!(
+            verify_module(&m),
+            Err(VerifyError::DuplicateImport { import: 2000 })
+        );
     }
 }

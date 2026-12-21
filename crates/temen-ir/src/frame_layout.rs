@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{Func, Inst, Module, TypeEntry, ValType};
+use crate::{Func, Inst, Module, ValType};
 
 /// Per-function canonical flat register layout matching `FrameSnap.values` (`#3473`: stored as
 /// contiguous flat pools indexed by `block_val_spans` to eliminate per-block heap allocations).
@@ -138,135 +138,23 @@ pub fn compute_func_regs_into(m: &Module, f: &Func, out: &mut FuncRegLayout) -> 
     Some(())
 }
 
-fn func_sig(m: &Module, ty: u32) -> Option<&crate::FuncType> {
-    match m.types.get(ty as usize) {
-        Some(TypeEntry::Func(ft)) => Some(ft),
-        _ => None,
-    }
-}
-
 fn push_inst_result_types(
     m: &Module,
     inst: &Inst,
     cur_regs: &[u32],
     reg_types: &mut Vec<ValType>,
 ) -> Option<u32> {
-    let before = reg_types.len();
-    match inst {
-        Inst::Store { .. }
-        | Inst::MemCopy { .. }
-        | Inst::MemMove { .. }
-        | Inst::MemFill { .. }
-        | Inst::AtomicStore { .. }
-        | Inst::AtomicFence { .. }
-        | Inst::VcpuTlsSet { .. }
-        | Inst::LongJmp { .. }
-        | Inst::V128Store { .. } => {}
-        Inst::ConstI32(_)
-        | Inst::IntCmp { .. }
-        | Inst::IntCmpImm { .. }
-        | Inst::Eqz { .. }
-        | Inst::FCmp { .. }
-        | Inst::RefFunc { .. }
-        | Inst::RefSym { .. }
-        | Inst::ExportHandle { .. }
-        | Inst::ImportAttach { .. }
-        | Inst::CapSelfTypeId { .. }
-        | Inst::CapSelfCovers { .. }
-        | Inst::SetJmp { .. }
-        | Inst::ThreadSpawn { .. }
-        | Inst::MemoryWait { .. }
-        | Inst::MemoryNotify { .. }
-        | Inst::VAnyTrue { .. }
-        | Inst::VAllTrue { .. }
-        | Inst::VBitmask { .. } => reg_types.push(ValType::I32),
-        Inst::ConstI64(_)
-        | Inst::DataSym(_)
-        | Inst::DataSelf { .. }
-        | Inst::DataTop
-        | Inst::VcpuTlsGet
-        | Inst::ContNew { .. }
-        | Inst::Suspend { .. } => reg_types.push(ValType::I64),
-        Inst::ConstF32(_) => reg_types.push(ValType::F32),
-        Inst::ConstF64(_) => reg_types.push(ValType::F64),
-        Inst::IntBin { ty, .. }
-        | Inst::IntBinImm { ty, .. }
-        | Inst::IntUn { ty, .. }
-        | Inst::AtomicLoad { ty, .. }
-        | Inst::AtomicRmw { ty, .. }
-        | Inst::AtomicCmpxchg { ty, .. } => reg_types.push(ty.val()),
-        Inst::FBin { ty, .. } | Inst::FUn { ty, .. } | Inst::Fma { ty, .. } => {
-            reg_types.push(ty.val());
-        }
-        Inst::Convert { op, .. } => reg_types.push(op.sig().2),
-        Inst::Cast { op, .. } => reg_types.push(op.sig().2),
-        Inst::FToISat { op, .. } | Inst::FToITrap { op, .. } => reg_types.push(op.parts().1.val()),
-        Inst::IToFConv { op, .. } => reg_types.push(op.parts().1.val()),
-        Inst::Load { op, .. } => reg_types.push(op.info().1),
-        Inst::Select { a, .. } => {
-            let reg = *cur_regs.get(*a as usize)?;
-            let ty = *reg_types.get(reg as usize)?;
-            reg_types.push(ty);
-        }
-        Inst::ExtractLane { shape, .. } => reg_types.push(shape.lane_val()),
-        Inst::ConstV128(_)
-        | Inst::V128Load { .. }
-        | Inst::Splat { .. }
-        | Inst::ReplaceLane { .. }
-        | Inst::VIntBin { .. }
-        | Inst::VIntCmp { .. }
-        | Inst::VFloatCmp { .. }
-        | Inst::VShift { .. }
-        | Inst::VIntUn { .. }
-        | Inst::VSatBin { .. }
-        | Inst::VWiden { .. }
-        | Inst::VNarrow { .. }
-        | Inst::VConvert { .. }
-        | Inst::VPMinMax { .. }
-        | Inst::VPopcnt { .. }
-        | Inst::VAvgr { .. }
-        | Inst::VDot { .. }
-        | Inst::VDotI8 { .. }
-        | Inst::VExtMul { .. }
-        | Inst::VExtAddPairwise { .. }
-        | Inst::VQ15MulrSat { .. }
-        | Inst::VFma { .. }
-        | Inst::VFloatBin { .. }
-        | Inst::VFloatUn { .. }
-        | Inst::VBitBin { .. }
-        | Inst::VNot { .. }
-        | Inst::Bitselect { .. }
-        | Inst::Shuffle { .. }
-        | Inst::Swizzle { .. } => reg_types.push(ValType::V128),
-        Inst::Call { func, .. } => {
-            if let Some(callee) = m.funcs.get(*func as usize) {
-                reg_types.extend_from_slice(&callee.results);
-            }
-        }
-        Inst::CallIndirect(c) => reg_types.extend_from_slice(&func_sig(m, c.ty)?.results),
-        Inst::CapCall(c) => reg_types.extend_from_slice(&func_sig(m, c.sig)?.results),
-        Inst::CallImport(c) => {
-            let sig = m.import_op_sig(c.import, c.op)?;
-            reg_types.extend_from_slice(&sig.results);
-        }
-        Inst::CallSym(c) => {
-            let sig = m.import_op_sig(c.import, 0)?;
-            reg_types.extend_from_slice(&sig.results);
-        }
-        Inst::CallImportDyn(c) => {
-            let sig = m.interface_ops(c.ty)?.get(c.op as usize).copied()?;
-            reg_types.extend_from_slice(&sig.results);
-        }
-        Inst::ContResume { .. } => {
-            reg_types.push(ValType::I32);
-            reg_types.push(ValType::I64);
-        }
-        Inst::ThreadJoin { .. } => {
-            reg_types.push(ValType::I64);
-            reg_types.push(ValType::I64);
-        }
-    }
-    Some((reg_types.len() - before) as u32)
+    let res = inst.result_types(
+        |func| m.funcs.get(func as usize).map(|f| f.results.as_slice()),
+        &m.types,
+        |a| {
+            let reg = *cur_regs.get(a as usize)?;
+            reg_types.get(reg as usize).copied()
+        },
+    )?;
+    let n = res.len() as u32;
+    res.append_to(reg_types);
+    Some(n)
 }
 
 #[cfg(test)]
