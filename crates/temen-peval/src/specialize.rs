@@ -646,6 +646,7 @@ pub fn specialize_with_config(
     // dispatch before specializing, so the engine folds through them (see `lower_indirect`). The
     // rewrite preserves function signatures/indices, so `func` and `args` still refer to the same
     // entry.
+    let orig_module = module;
     let lowered;
     let module = match config.indirect_targets_cap {
         Some(cap) => {
@@ -697,7 +698,7 @@ pub fn specialize_with_config(
         }
     }
 
-    let source = Source::new(module);
+    let source = Source::new(module, &orig_module.imports, &orig_module.types);
 
     // When outlining, the renamed region's live abstract cells are threaded across each residual call
     // boundary (passed in as extra arguments, returned as extra results); see `outline_call`. The
@@ -1189,6 +1190,8 @@ fn dyn_args(args_abs: &[Abs]) -> Vec<u32> {
 /// it reads, not for the module (#2672).
 struct Source<'a> {
     module: &'a Module,
+    imports: &'a [temen_ir::Import],
+    types: &'a [temen_ir::TypeEntry],
     /// Each function, once read.
     read: Vec<OnceCell<Read>>,
 }
@@ -1202,9 +1205,15 @@ struct Read {
 }
 
 impl<'a> Source<'a> {
-    fn new(module: &'a Module) -> Self {
+    fn new(
+        module: &'a Module,
+        imports: &'a [temen_ir::Import],
+        types: &'a [temen_ir::TypeEntry],
+    ) -> Self {
         Source {
             module,
+            imports,
+            types,
             read: module.funcs.iter().map(|_| OnceCell::new()).collect(),
         }
     }
@@ -1212,11 +1221,13 @@ impl<'a> Source<'a> {
     /// Function `f` in 0-based block-local form, and its values' types per block.
     fn func(&self, f: u32) -> Option<(&Func, &[Vec<ValType>])> {
         let m = self.module;
+        let imports = self.imports;
+        let type_entries = self.types;
         let src = m.funcs.get(f as usize)?;
         let read = self.read[f as usize].get_or_init(|| {
             let fn_results: Vec<usize> = m.funcs.iter().map(|g| g.results.len()).collect();
             let slice_types = |g: &Func, flat: &[ValType]| -> Vec<Vec<ValType>> {
-                let starts = g.block_val_starts(&fn_results, &m.imports, &m.types);
+                let starts = g.block_val_starts(&fn_results, imports, type_entries);
                 let mut out = Vec::with_capacity(g.blocks.len());
                 for bi in 0..g.blocks.len() {
                     let lo = starts[bi] as usize;
@@ -1228,8 +1239,8 @@ impl<'a> Source<'a> {
                 }
                 out
             };
-            let types = |g: &Func| func_value_types(g, &m.funcs, &m.imports, &m.types);
-            let needs_loc = src.has_cross_block_uses(&fn_results, &m.imports, &m.types);
+            let types = |g: &Func| func_value_types(g, &m.funcs, imports, type_entries);
+            let needs_loc = src.has_cross_block_uses(&fn_results, imports, type_entries);
             if !needs_loc && src.blocks.len() <= 1 {
                 let flat = types(src);
                 return Read {
@@ -1240,11 +1251,11 @@ impl<'a> Source<'a> {
             let mut local = src.clone();
             if needs_loc {
                 let flat_src = types(src);
-                local.localize(&flat_src, &fn_results, &m.imports, &m.types);
+                local.localize(&flat_src, &fn_results, imports, type_entries);
             }
             let flat_loc = types(&local);
             let per_block = slice_types(&local, &flat_loc);
-            local.shift_blocks_to_local(&fn_results, &m.imports, &m.types);
+            local.shift_blocks_to_local(&fn_results, imports, type_entries);
             Read {
                 types: per_block,
                 local: Some(local),

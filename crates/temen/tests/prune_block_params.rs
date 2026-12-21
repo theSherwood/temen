@@ -91,13 +91,18 @@ fn a_value_threaded_around_a_loop_and_never_read_is_pruned() {
     assert_eq!(again, pruned);
 }
 
-/// A debugger reads the same variable after pruning as before. The frontend named each slot by one
-/// index in every block (`VarLoc::Ssa`); after pruning a slot sits at a different index in different
-/// blocks, or nowhere, so it becomes a per-block list. A location on an instruction's result follows
-/// the result down past the dropped parameters.
+/// A debugger reads the same variable after pruning as before. Under function-flat SSA (#3496),
+/// `VarLoc::Ssa` names a single flat value, and a location list (`VarLoc::SsaList`) tracks each
+/// per-block holding value by its flat index; after pruning dead block params, kept entries shift
+/// down with their compacted flat indices and dropped params are removed from the list.
 #[test]
 fn value_keyed_debug_locations_follow_their_values() {
     let mut m = temen_text::parse_module(SUM).expect("parse");
+    let at = |block, value| SsaLoc {
+        block,
+        inst: 0,
+        value,
+    };
     let var = |name: &str, loc| VarInfo {
         func: 0,
         name: name.to_string(),
@@ -106,27 +111,34 @@ fn value_keyed_debug_locations_follow_their_values() {
         type_id: None,
         scope: None,
     };
+    // Flat indices before pruning:
+    //   block 0: 0=n, 1=0, 2=777
+    //   block 1: 3=n, 4=acc, 5=junk, 6=0, 7=eq
+    //   block 2: 8=n, 9=acc, 10=junk, 11=acc+n, 12=-1, 13=n-1
+    //   block 3: 14=n, 15=acc, 16=junk
     m.debug_info = Some(DebugInfo {
         vars: vec![
-            var("acc", VarLoc::Ssa { value: 1 }),
-            var("junk", VarLoc::Ssa { value: 2 }),
+            var("n0", VarLoc::Ssa { value: 0 }),
+            var(
+                "acc",
+                VarLoc::SsaList(vec![at(0, 1), at(1, 4), at(2, 9), at(3, 15)]),
+            ),
+            var(
+                "junk",
+                VarLoc::SsaList(vec![at(0, 2), at(1, 5), at(2, 10), at(3, 16)]),
+            ),
             var(
                 "next",
                 VarLoc::SsaList(vec![SsaLoc {
                     block: 2,
                     inst: 1,
-                    value: 3,
+                    value: 11,
                 }]),
             ),
         ],
         ..Default::default()
     });
     temen_ir::prune_block_params(&mut m);
-    let at = |block, value| SsaLoc {
-        block,
-        inst: 0,
-        value,
-    };
     let locs: Vec<VarLoc> = m
         .debug_info
         .unwrap()
@@ -134,18 +146,24 @@ fn value_keyed_debug_locations_follow_their_values() {
         .into_iter()
         .map(|v| v.loc)
         .collect();
+    // Flat indices after pruning (junk dropped in blocks 1..3; n dropped in block 3):
+    //   block 0: 0=n, 1=0, 2=777
+    //   block 1: 3=n, 4=acc, 5=0, 6=eq
+    //   block 2: 7=n, 8=acc, 9=acc+n, 10=-1, 11=n-1
+    //   block 3: 12=acc
     assert_eq!(
         locs,
         vec![
-            // `acc`: the entry's constant, slot 1 in the loop, slot 0 at the exit (`n` dropped there).
-            VarLoc::SsaList(vec![at(0, 1), at(1, 1), at(2, 1), at(3, 0)]),
-            // `junk`: only where it is the entry's constant; dead everywhere else.
+            VarLoc::Ssa { value: 0 },
+            // `acc` follows its compacted flat indices across every block.
+            VarLoc::SsaList(vec![at(0, 1), at(1, 4), at(2, 8), at(3, 12)]),
+            // `junk` survives only where it is the entry's constant; dead params are dropped.
             VarLoc::SsaList(vec![at(0, 2)]),
-            // `acc + n` in the body, one index down past the dropped `junk`.
+            // `acc + n` in block 2 shifts from 11 down to 9 past the two dropped `junk` params.
             VarLoc::SsaList(vec![SsaLoc {
                 block: 2,
                 inst: 1,
-                value: 2,
+                value: 9,
             }]),
         ]
     );
