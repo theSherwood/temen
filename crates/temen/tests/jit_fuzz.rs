@@ -33,13 +33,11 @@ use irgen::{fuzz_one, Gen};
 ///   target at those dates but no longer reproduce — the byte→module mapping drifts as the
 ///   generator evolves, so the original modules may be unconstructible from these bytes today.
 ///   Pinned anyway: they are free, and they cover whatever these bytes generate *now*.
-/// - `[0x17, 0xa4, 0x17, 0x1b]` (nightly `opt_ssa_roundtrip`/`diff` ASan, Aug 11): the generator
-///   synthesized an `Inst::MemCopy` whose `dst`/`src` named **overlapping** in-window spans. The
-///   interpreter oracle is overlap-safe (memmove semantics) but the JIT lowers `MemCopy` to a raw
-///   `memcpy` libcall — UB on overlap, which ASan reports as `memcpy-param-overlap`. `MemCopy` carries
-///   the C `memcpy` non-overlap contract (its only frontend source is `llvm.memcpy`), so an
-///   overlapping one is an out-of-contract program, not a miscompile. Fixed by having the differential
-///   generator emit only the overlap-safe `MemMove` for arbitrary-address bulk copies (irgen.rs §26).
+/// - `[0x17, 0xa4, 0x17, 0x1b]` (nightly `opt_ssa_roundtrip`/`diff` ASan, Aug 11): originally
+///   caught overlapping `Inst::MemCopy` when it lowered to C `memcpy`. Wire v21 (`#3491`) retired
+///   `MemMove` and unified bulk copies into overlap-safe `MemCopy` (`core::ptr::copy` / Wasm
+///   `memory.copy`), so arbitrary overlapping spans are now valid and deterministic across all
+///   engines.
 /// - `[0xc0, 0x8a, 0xbf, 0xcf]` (nightly `diff`, Sep 15): an `AddressSpace` `map(off=8192, len=4096)`
 ///   — inside the `[0, 16384)` NULL guard. The interpreter refuses it (`-EINVAL`, #964: the reserved
 ///   region takes no page op), but the JIT's window backend took its guard extent from
@@ -74,28 +72,28 @@ fn jit_matches_interp_on_pinned_regressions() {
 }
 
 #[test]
-fn differential_generator_never_emits_overlapping_memcopy() {
-    // `MemCopy` carries the C `memcpy` non-overlap contract, but the generator draws `dst`/`src` from
-    // arbitrary runtime pool values it cannot prove disjoint — so it must never synthesize a `MemCopy`
-    // at all (only the overlap-safe `MemMove`), or the differential trips on the interp-oracle
-    // (memmove-safe) vs JIT (raw `memcpy`, UB on overlap) divergence that ASan flags as
-    // `memcpy-param-overlap`. Pin that invariant here deterministically: it fails the instant the
-    // `MemCopy` arm is reintroduced, without needing ASan or the exact crashing seed to recur.
-    for seed in 0u32..4000 {
-        let mut g = Gen::from_bytes(&seed.to_le_bytes());
-        let m = irgen::gen_module(&mut g);
-        for (fi, f) in m.funcs.iter().enumerate() {
-            for (bi, blk) in f.blocks.iter().enumerate() {
-                for inst in &blk.insts {
-                    assert!(
-                        !matches!(inst, temen_ir::Inst::MemCopy { .. }),
-                        "seed {seed}: generator emitted a MemCopy (func {fi}, block {bi}) — its \
-                         non-overlap contract can't be guaranteed for arbitrary spans; emit MemMove"
-                    );
-                }
-            }
-        }
-    }
+fn overlapping_memcopy_matches_across_engines() {
+    // Wire v21 (#3491): `MemCopy` is overlap-safe across every backend (`memmove` semantics).
+    // Verify both overlap directions (`dst > src` and `dst < src`) agree between interp and JIT.
+    let src = r#"
+memory 16
+data 0 "\x01\x02\x03\x04\x05\x06\x07\x08"
+func () -> (i64) {
+block 0 () {
+  z = i64.const 0
+  two = i64.const 2
+  six = i64.const 6
+  mem.copy two z six
+  one = i64.const 1
+  mem.copy z one six
+  r = i64.load z
+  return r
+}
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse overlapping memcopy");
+    temen_verify::verify_module(&m).expect("verify overlapping memcopy");
+    irgen::run_differential(&m, &[]);
 }
 
 #[test]

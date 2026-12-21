@@ -914,27 +914,7 @@ fn eval_module(
                     tls = get_i64(&frames[top].vals, *val)?;
                 }
                 Inst::SetJmp { buf } => {
-                    let buf_addr = get_i64(&frames[top].vals, *buf)? as u64;
-                    let token = next_setjmp_token;
-                    next_setjmp_token = next_setjmp_token.wrapping_add(1);
-                    mem.as_mut().ok_or(Trap::Malformed)?.store(
-                        buf_addr,
-                        0,
-                        StoreOp::I64,
-                        Value::I64(token as i64),
-                    )?;
-                    let result_idx = frames[top].vals.len();
-                    let mut snap = frames[top].vals.clone();
-                    snap.push(Reg::from_i32(0));
-                    let point = SetJmpPoint {
-                        token,
-                        block: frames[top].block,
-                        inst: frames[top].inst,
-                        vals: snap,
-                        result_idx,
-                    };
-                    frames[top].setjmps.push(point);
-                    frames[top].vals.push(Reg::from_i32(0));
+                    eval_setjmp(&mut frames[top], mem.as_mut(), &mut next_setjmp_token, *buf)?;
                 }
                 Inst::MemoryNotify { addr, .. } => {
                     let a = get_i64(&frames[top].vals, *addr)? as u64;
@@ -1057,35 +1037,7 @@ fn eval_module(
                 }
             }
             Terminator::LongJmp { buf, val } => {
-                let buf_addr = get_i64(&frames[top].vals, *buf)? as u64;
-                let v = get_i32(&frames[top].vals, *val)?;
-                let resume = if v == 0 { 1 } else { v };
-                let token =
-                    match mem
-                        .as_ref()
-                        .ok_or(Trap::Malformed)?
-                        .load(buf_addr, 0, LoadOp::I64)?
-                    {
-                        Value::I64(t) => t as u64,
-                        _ => return Err(Trap::Malformed),
-                    };
-                let (at, point) = frames
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(k, f)| {
-                        f.setjmps
-                            .iter()
-                            .find(|p| p.token == token)
-                            .map(|p| (k, p.clone()))
-                    })
-                    .ok_or(Trap::Malformed)?;
-                frames.truncate(at + 1);
-                let f = &mut frames[at];
-                f.block = point.block;
-                f.inst = point.inst;
-                f.vals = point.vals;
-                f.vals[point.result_idx] = Reg::from_i32(resume);
+                eval_longjmp(&mut frames, top, mem.as_ref(), *buf, *val)?;
                 continue 'frames;
             }
             Terminator::Unreachable => return Err(Trap::Unreachable),
@@ -1109,6 +1061,70 @@ fn eval_module(
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_longjmp(
+    frames: &mut Vec<Frame>,
+    top: usize,
+    mem: Option<&OracleMem>,
+    buf: ValIdx,
+    val: ValIdx,
+) -> Result<(), Trap> {
+    let buf_addr = get_i64(&frames[top].vals, buf)? as u64;
+    let v = get_i32(&frames[top].vals, val)?;
+    let resume = if v == 0 { 1 } else { v };
+    let token = match mem.ok_or(Trap::Malformed)?.load(buf_addr, 0, LoadOp::I64)? {
+        Value::I64(t) => t as u64,
+        _ => return Err(Trap::Malformed),
+    };
+    let (at, point) = frames
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(k, f)| {
+            f.setjmps
+                .iter()
+                .find(|p| p.token == token)
+                .map(|p| (k, p.clone()))
+        })
+        .ok_or(Trap::Malformed)?;
+    frames.truncate(at + 1);
+    let f = &mut frames[at];
+    f.block = point.block;
+    f.inst = point.inst;
+    f.vals = point.vals;
+    f.vals[point.result_idx] = Reg::from_i32(resume);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn eval_setjmp(
+    frame: &mut Frame,
+    mem: Option<&mut OracleMem>,
+    next_setjmp_token: &mut u64,
+    buf: ValIdx,
+) -> Result<(), Trap> {
+    let buf_addr = get_i64(&frame.vals, buf)? as u64;
+    let token = *next_setjmp_token;
+    *next_setjmp_token = token.wrapping_add(1);
+    mem.ok_or(Trap::Malformed)?
+        .store(buf_addr, 0, StoreOp::I64, Value::I64(token as i64))?;
+    let result_idx = frame.vals.len();
+    let mut snap = frame.vals.clone();
+    snap.push(Reg::from_i32(0));
+    let point = SetJmpPoint {
+        token,
+        block: frame.block,
+        inst: frame.inst,
+        vals: snap,
+        result_idx,
+    };
+    frame.setjmps.push(point);
+    frame.vals.push(Reg::from_i32(0));
+    Ok(())
 }
 
 fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<Option<Reg>, Trap> {
@@ -1318,71 +1334,17 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
             get(vals, *a)?.v128(),
             get_i32(vals, *amt)? as u32,
         )),
-        Inst::VUn { op, a } => {
-            let x = get(vals, *a)?.v128();
-            let out = match op {
-                VUnOp::Int(shape, o) => simd_vint_un(*shape, *o, x),
-                VUnOp::Float(shape, o) => simd_vfloat_un(*shape, *o, x),
-                VUnOp::Widen(shape, o) => simd_widen(*shape, *o, x),
-                VUnOp::Convert(o) => simd_convert(*o, x),
-                VUnOp::Not => {
-                    let mut o = [0u8; 16];
-                    for i in 0..16 {
-                        o[i] = !x[i];
-                    }
-                    o
-                }
-                VUnOp::Popcnt => {
-                    let mut o = [0u8; 16];
-                    for i in 0..16 {
-                        o[i] = x[i].count_ones() as u8;
-                    }
-                    o
-                }
-                VUnOp::ExtAddPairwise { shape, signed } => simd_extadd_pairwise(*shape, *signed, x),
-            };
-            Reg::from_v128(out)
-        }
+        Inst::VUn { op, a } => Reg::from_v128(eval_vun(*op, get(vals, *a)?.v128())),
         Inst::VBin { op, a, b } => {
-            let x = get(vals, *a)?.v128();
-            let y = get(vals, *b)?.v128();
-            let out = match op {
-                VBinOp::Int(shape, o) => simd_vint_bin(*shape, *o, x, y),
-                VBinOp::IntCmp(shape, o) => simd_vint_cmp(*shape, *o, x, y),
-                VBinOp::Float(shape, o) => simd_vfloat_bin(*shape, *o, x, y),
-                VBinOp::FloatCmp(shape, o) => simd_vfloat_cmp(*shape, *o, x, y),
-                VBinOp::Sat(shape, o) => simd_vsat_bin(*shape, *o, x, y),
-                VBinOp::Narrow(shape, o) => simd_narrow(*shape, *o, x, y),
-                VBinOp::PMinMax(shape, o) => simd_pminmax(*shape, *o, x, y),
-                VBinOp::Bit(o) => simd_vbit_bin(*o, x, y),
-                VBinOp::Swizzle => simd_swizzle(x, y),
-                VBinOp::Avgr(shape) => simd_avgr(*shape, x, y),
-                VBinOp::Dot => simd_dot(x, y),
-                VBinOp::DotI8 => simd_dot_i8(x, y),
-                VBinOp::ExtMul(shape, o) => simd_extmul(*shape, *o, x, y),
-                VBinOp::Q15MulrSat => simd_q15mulr(x, y),
-            };
-            Reg::from_v128(out)
+            Reg::from_v128(eval_vbin(*op, get(vals, *a)?.v128(), get(vals, *b)?.v128()))
         }
-        Inst::VTernary { op, a, b, c } => {
-            let x = get(vals, *a)?.v128();
-            let y = get(vals, *b)?.v128();
-            let z = get(vals, *c)?.v128();
-            let out = match op {
-                VTernaryOp::Bitselect => simd_bitselect(x, y, z),
-                VTernaryOp::Fma { shape, neg } => simd_fma(*shape, *neg, x, y, z),
-            };
-            Reg::from_v128(out)
-        }
-        Inst::VReduce { op, a } => {
-            let x = get(vals, *a)?.v128();
-            let r = match op {
-                VReduceOp::AnyTrue => x.iter().any(|&b| b != 0) as i32,
-                VReduceOp::AllTrue(shape) => simd_all_true(*shape, x),
-                VReduceOp::Bitmask(shape) => simd_bitmask(*shape, x),
-            };
-            Reg::from_i32(r)
-        }
+        Inst::VTernary { op, a, b, c } => Reg::from_v128(eval_vternary(
+            *op,
+            get(vals, *a)?.v128(),
+            get(vals, *b)?.v128(),
+            get(vals, *c)?.v128(),
+        )),
+        Inst::VReduce { op, a } => Reg::from_i32(eval_vreduce(*op, get(vals, *a)?.v128())),
         Inst::Shuffle { lanes, a, b } => Reg::from_v128(simd_shuffle(
             lanes,
             get(vals, *a)?.v128(),
@@ -1401,6 +1363,68 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
         | Inst::MemoryNotify { .. } => return Ok(None),
     };
     Ok(Some(v))
+}
+
+#[inline(never)]
+fn eval_vun(op: VUnOp, x: [u8; 16]) -> [u8; 16] {
+    match op {
+        VUnOp::Int(shape, o) => simd_vint_un(shape, o, x),
+        VUnOp::Float(shape, o) => simd_vfloat_un(shape, o, x),
+        VUnOp::Widen(shape, o) => simd_widen(shape, o, x),
+        VUnOp::Convert(o) => simd_convert(o, x),
+        VUnOp::Not => {
+            let mut o = [0u8; 16];
+            for i in 0..16 {
+                o[i] = !x[i];
+            }
+            o
+        }
+        VUnOp::Popcnt => {
+            let mut o = [0u8; 16];
+            for i in 0..16 {
+                o[i] = x[i].count_ones() as u8;
+            }
+            o
+        }
+        VUnOp::ExtAddPairwise { shape, signed } => simd_extadd_pairwise(shape, signed, x),
+    }
+}
+
+#[inline(never)]
+fn eval_vbin(op: VBinOp, x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
+    match op {
+        VBinOp::Int(shape, o) => simd_vint_bin(shape, o, x, y),
+        VBinOp::IntCmp(shape, o) => simd_vint_cmp(shape, o, x, y),
+        VBinOp::Float(shape, o) => simd_vfloat_bin(shape, o, x, y),
+        VBinOp::FloatCmp(shape, o) => simd_vfloat_cmp(shape, o, x, y),
+        VBinOp::Sat(shape, o) => simd_vsat_bin(shape, o, x, y),
+        VBinOp::Narrow(shape, o) => simd_narrow(shape, o, x, y),
+        VBinOp::PMinMax(shape, o) => simd_pminmax(shape, o, x, y),
+        VBinOp::Bit(o) => simd_vbit_bin(o, x, y),
+        VBinOp::Swizzle => simd_swizzle(x, y),
+        VBinOp::Avgr(shape) => simd_avgr(shape, x, y),
+        VBinOp::Dot => simd_dot(x, y),
+        VBinOp::DotI8 => simd_dot_i8(x, y),
+        VBinOp::ExtMul(shape, o) => simd_extmul(shape, o, x, y),
+        VBinOp::Q15MulrSat => simd_q15mulr(x, y),
+    }
+}
+
+#[inline(never)]
+fn eval_vternary(op: VTernaryOp, x: [u8; 16], y: [u8; 16], z: [u8; 16]) -> [u8; 16] {
+    match op {
+        VTernaryOp::Bitselect => simd_bitselect(x, y, z),
+        VTernaryOp::Fma { shape, neg } => simd_fma(shape, neg, x, y, z),
+    }
+}
+
+#[inline(never)]
+fn eval_vreduce(op: VReduceOp, x: [u8; 16]) -> i32 {
+    match op {
+        VReduceOp::AnyTrue => x.iter().any(|&b| b != 0) as i32,
+        VReduceOp::AllTrue(shape) => simd_all_true(shape, x),
+        VReduceOp::Bitmask(shape) => simd_bitmask(shape, x),
+    }
 }
 
 #[cfg(test)]
