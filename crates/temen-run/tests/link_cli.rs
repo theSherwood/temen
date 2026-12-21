@@ -216,8 +216,7 @@ fn speed_link_micropython_validates_under_red_zone_3400() {
             .blocks
             .iter()
             .any(|b| matches!(b.term, temen_ir::Terminator::LongJmp { .. }))
-            || f.insts
-                .iter()
+            || f.iter_insts()
                 .any(|i| matches!(i, temen_ir::Inst::SetJmp { .. }));
         if uses_setjmp {
             let mut stub = temen_ir::Func::new(f.params.clone(), f.results.clone());

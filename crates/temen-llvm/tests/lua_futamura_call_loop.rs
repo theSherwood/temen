@@ -347,8 +347,7 @@ fn a_call_bearing_loop_rolls() {
         .filter(|b| matches!(b.term, Terminator::BrTable { .. }))
         .count();
     let calls: usize = f
-        .insts
-        .iter()
+        .iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count();
     let has_backedge = f.blocks.iter().enumerate().any(|(bi, b)| match &b.term {

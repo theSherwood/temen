@@ -28,7 +28,7 @@ fn main() {
         let mut ops = std::collections::BTreeSet::new();
         let mut ifaces = std::collections::BTreeMap::new();
         for f in &m.funcs {
-            for i in &f.insts {
+            for i in f.iter_insts() {
                 if let temen_ir::Inst::CapCall { idx, .. } = i {
                     let c = f.cap_call(*idx);
                     if c.type_id == 6 {

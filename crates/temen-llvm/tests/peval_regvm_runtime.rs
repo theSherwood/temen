@@ -108,8 +108,7 @@ fn jit(m: &Module, e: u32, args: &[i64]) -> i64 {
 }
 
 fn n_calls(f: &temen_ir::Func) -> usize {
-    f.insts
-        .iter()
+    f.iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }

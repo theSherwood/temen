@@ -26,7 +26,7 @@ fn the_record_spawn_lowers_to_instantiator_op_0() {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(idx);
                     Some((c.type_id, c.op, c.args.len()))
@@ -75,7 +75,7 @@ fn budget_split_read_and_join_lower_to_their_ops() {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { sig, idx } => {
                     let c = f.cap_call(idx);
                     let temen_ir::TypeEntry::Func(ft) = &types[sig as usize] else {
@@ -125,7 +125,7 @@ fn poll_kill_and_detach_lower_to_their_ops() {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(idx);
                     Some((c.type_id, c.op, c.args.len()))
@@ -163,7 +163,7 @@ fn grant_lowers_to_op_6_with_the_child_then_the_handle() {
         .iter()
         .flat_map(|f| {
             let n = f.blocks[0].params.len;
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(idx);
                     Some((c.type_id, c.op, c.handle, f.vals(c.args).to_vec(), n))
@@ -207,7 +207,7 @@ fn module_window_and_unbound_lower_to_their_ops() {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(idx);
                     Some((c.type_id, c.op, c.args.len()))

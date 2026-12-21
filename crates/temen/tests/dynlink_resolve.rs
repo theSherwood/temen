@@ -104,7 +104,7 @@ fn symbol_table_resolves_a_capability_import_by_name() {
         .expect("the capability import resolves by name and re-verifies");
 
     let f = &unit.funcs[0];
-    let lowered_to_cap_call = f.insts.iter().any(|i| {
+    let lowered_to_cap_call = f.iter_insts().any(|i| {
         matches!(
             i,
             Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == 5 && f.cap_call(*idx).op == 1

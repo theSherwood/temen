@@ -1266,7 +1266,7 @@ fn func_in_subset(m: &Module, f: &Func) -> bool {
 /// one of these: linking rewrites the `call.sym` to this `call.cap`.
 pub fn module_uses_addr_space_page_ops(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
-        f.insts.iter().any(|i| {
+        f.iter_insts().any(|i| {
             matches!(i, Inst::CapCall { idx, .. } if {
                 let c = f.cap_call(*idx);
                 matches!((c.type_id, c.op), (cap_id::ADDRESS_SPACE, 0..=2 | 5))
@@ -1394,8 +1394,7 @@ fn func_callees(f: &Func) -> Vec<u32> {
 /// Whether `f` makes an indirect call (`call.dyn`), which can dispatch to **any** function
 /// through the identity funcref table — an edge direct-call reachability can't see.
 fn func_uses_indirect(f: &Func) -> bool {
-    f.insts
-        .iter()
+    f.iter_insts()
         .any(|i| matches!(i, Inst::CallIndirect { .. }))
         || f.blocks
             .iter()
@@ -1519,7 +1518,7 @@ fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
     if f.uses_setjmp() {
         return true;
     }
-    f.insts.iter().any(|i| match i {
+    f.iter_insts().any(|i| match i {
         Inst::CapCall { idx, .. } => {
             let c = f.cap_call(*idx);
             c.type_id == temen_ir::CAP_SELF_TYPE_ID
@@ -1543,22 +1542,20 @@ fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
 /// Whether `f` resumes a fiber (`cont.resume` or `cont.resume.block`), running code the call graph
 /// does not name.
 fn resumes_a_fiber(f: &Func) -> bool {
-    f.insts.iter().any(|i| matches!(i, Inst::ContResume { .. }))
+    f.iter_insts().any(|i| matches!(i, Inst::ContResume { .. }))
 }
 
 /// Whether `f` performs a blocking fiber resume (`cont.resume.block`), which can park the calling
 /// task if the resumed fiber parks.
 fn resumes_blocking(f: &Func) -> bool {
-    f.insts
-        .iter()
+    f.iter_insts()
         .any(|i| matches!(i, Inst::ContResume { block: true, .. }))
 }
 
 /// #744 — whether `f` makes an `Instantiator` call: it starts a child, or joins, polls, detaches or
 /// kills one, which only its task's scheduler can serve.
 fn starts_or_joins(f: &Func) -> bool {
-    f.insts
-        .iter()
+    f.iter_insts()
         .any(|i| matches!(i, Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == cap_id::INSTANTIATOR))
 }
 
@@ -1566,7 +1563,7 @@ fn starts_or_joins(f: &Func) -> bool {
 /// client calls, and a call through a non-builtin interface (`>= cap_id::GUEST_IMPL_BASE`) may
 /// reach a live offer and park its task unless `include_ifaces` is false (`sync_only_ifaces`).
 fn serves_or_calls_a_server(f: &Func, include_ifaces: bool) -> bool {
-    f.insts.iter().any(|i| match i {
+    f.iter_insts().any(|i| match i {
         Inst::CapCall { idx, .. } => {
             let c = f.cap_call(*idx);
             (c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == temen_ir::self_op::SVC_WAIT)
@@ -1616,7 +1613,7 @@ fn interp_leaf(f: &Func) -> bool {
             b.term,
             Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. }
         )
-    }) && f.insts.iter().all(|i| {
+    }) && f.iter_insts().all(|i| {
         !matches!(
             i,
             // memory ops (a leaf's fresh window would diverge from the shared one),
@@ -3002,7 +2999,7 @@ fn emit_module_inner(
     // must not happen is an import op surviving in a function this emitter actually lowers — the
     // tierability classifier excludes them, so this is a belt-and-braces check, not a filter.
     for &i in emitted {
-        for inst in &m.funcs[i].insts {
+        for inst in m.funcs[i].iter_insts() {
             if matches!(inst, Inst::CallImport { .. } | Inst::ImportAttach { .. }) {
                 return Err(Error::Unsupported("import op in an emitted function"));
             }
@@ -4653,7 +4650,7 @@ pub fn compile_split_fn(
     // Restrict to direct-call compute: no indirect/import/cap/tail calls (no table / cross-tier here),
     // no page ops. Plain `Call`, memory, and all control flow are fine — in every function.
     for func in &m.funcs {
-        for inst in &func.insts {
+        for inst in func.iter_insts() {
             if matches!(
                 inst,
                 Inst::CallIndirect { .. }
@@ -4980,7 +4977,7 @@ fn emit_mem_state_load(cx: &FnCtx, code: &mut Vec<u8>) {
 /// a lowering that confines an instruction kind missing here fails in tests rather than reading an
 /// unloaded local (which would trap every access: `mapped_l` reads 0).
 fn touches_memory(f: &Func) -> bool {
-    f.insts.iter().any(|i| {
+    f.iter_insts().any(|i| {
         matches!(
             i,
             Inst::Load { .. }
@@ -5035,7 +5032,7 @@ fn touches_memory_in(m: &Module, f: &Func, shared: bool) -> bool {
     if !shared {
         return false;
     }
-    f.insts.iter().any(|i| {
+    f.iter_insts().any(|i| {
         matches!(
             i,
             Inst::Call { func, .. }

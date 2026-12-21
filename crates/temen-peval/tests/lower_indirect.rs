@@ -95,8 +95,7 @@ fn lowering_verifies_and_matches_on_valid_indices() {
 
     // No `call.dyn` survives; the candidate calls are now direct.
     let any_indirect = low.funcs.iter().any(|f| {
-        f.insts
-            .iter()
+        f.iter_insts()
             .any(|i| matches!(i, Inst::CallIndirect { .. }))
             || f.blocks
                 .iter()

@@ -3616,7 +3616,7 @@ fn plan_cut_carry(
 /// which carried functions to replace with a trap stub (an unresolved import fails verification, and
 /// these are the guest's I/O layer — off the allocator/GC path the cut closure actually runs).
 fn imports_a_boundary(f: &Func) -> bool {
-    f.insts.iter().any(|i| {
+    f.iter_insts().any(|i| {
         matches!(
             i,
             Inst::CallImport { .. }
@@ -3667,12 +3667,12 @@ fn carry_func(f: &Func, cut: &BTreeMap<u32, u32>) -> Result<Func, SpecError> {
         cut.get(&func).copied().ok_or(SpecError::Unsupported)
     };
     let mut out = f.clone();
-    for inst in &mut out.insts {
-        if let Inst::Call { func, .. } = inst {
-            *func = remap(*func)?;
-        }
-    }
     for b in &mut out.blocks {
+        for inst in b.insts.slice_mut(&mut out.insts) {
+            if let Inst::Call { func, .. } = inst {
+                *func = remap(*func)?;
+            }
+        }
         if let Terminator::ReturnCall { func, .. } = &mut b.term {
             *func = remap(*func)?;
         }

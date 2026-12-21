@@ -207,8 +207,7 @@ fn vm_state_rename_clears_the_vararg_wall() {
             // spills the final folded VM state. Collect the constant store values; x = 0 + 3*50 = 150
             // must be among them (the accumulator the residual computed at spec time).
             let consts: Vec<i64> = f
-                .insts
-                .iter()
+                .iter_insts()
                 .filter_map(|i| match i {
                     Inst::ConstI64(v) => Some(*v),
                     _ => None,

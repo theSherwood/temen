@@ -147,7 +147,7 @@ fn cold_path_indirects_are_where_we_expect() {
     // Which functions in the closure carry a call.dyn.
     let mut carriers: BTreeMap<u32, usize> = BTreeMap::new();
     for &f in &closure {
-        for inst in &m.funcs[f as usize].insts {
+        for inst in m.funcs[f as usize].iter_insts() {
             if let Inst::CallIndirect { .. } = inst {
                 *carriers.entry(f).or_insert(0) += 1;
             }
@@ -190,7 +190,7 @@ fn reach_with_pred(m: &Module, f: u32) -> BTreeMap<u32, u32> {
     let mut q = VecDeque::from([f]);
     let mut seen = BTreeSet::from([f]);
     while let Some(cur) = q.pop_front() {
-        for inst in &m.funcs[cur as usize].insts {
+        for inst in m.funcs[cur as usize].iter_insts() {
             if let Inst::Call { func, .. } = inst {
                 if seen.insert(*func) {
                     pred.insert(*func, cur);
@@ -230,8 +230,7 @@ fn vararg_prologue_reaches_setjmp_on_the_hot_path() {
     };
     let has_setjmp = |f: u32| {
         m.funcs[f as usize]
-            .insts
-            .iter()
+            .iter_insts()
             .any(|i| matches!(i, Inst::SetJmp { .. }))
     };
 

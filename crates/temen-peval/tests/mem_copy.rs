@@ -96,7 +96,7 @@ fn memcopy_in_rename_region_folds_and_matches() {
     let has_bulk = residual
         .funcs
         .iter()
-        .flat_map(|f| &f.insts)
+        .flat_map(|f| f.iter_insts())
         .any(|i| matches!(i, Inst::MemCopy { .. } | Inst::MemFill { .. }));
     assert!(
         !has_bulk,
@@ -127,7 +127,7 @@ fn memcopy_without_rename_stays_residual_and_matches() {
         residual
             .funcs
             .iter()
-            .flat_map(|f| &f.insts)
+            .flat_map(|f| f.iter_insts())
             .any(|i| matches!(i, Inst::MemCopy { .. })),
         "a residual MemCopy should survive when the region is not renamed"
     );

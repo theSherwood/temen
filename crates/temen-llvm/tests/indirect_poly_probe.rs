@@ -131,7 +131,7 @@ fn candidate_spans(m: &Module, cap: usize) -> Vec<usize> {
     }
     let mut spans = Vec::new();
     for f in &m.funcs {
-        for inst in &f.insts {
+        for inst in f.iter_insts() {
             if let Inst::CallIndirect { ty, .. } = inst {
                 let key = site_sig_key(m, *ty);
                 if let Some(idxs) = by_sig.get(&key) {
@@ -153,7 +153,7 @@ fn functions_with_eligible_site(m: &Module, cap: usize) -> (usize, usize) {
     let mut sites_hit = 0usize;
     for f in &m.funcs {
         let mut hit = false;
-        for inst in &f.insts {
+        for inst in f.iter_insts() {
             if let Inst::CallIndirect { ty, .. } = inst {
                 let n = pop.get(&site_sig_key(m, *ty)).copied().unwrap_or(0);
                 if (1..=cap).contains(&n) {

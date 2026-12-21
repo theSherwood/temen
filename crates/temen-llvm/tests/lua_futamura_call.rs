@@ -438,8 +438,7 @@ fn project_through_a_lua_call() {
     let entry = (residual.funcs.len() - 1) as u32;
     let f = &residual.funcs[entry as usize];
     let calls_precall = f
-        .insts
-        .iter()
+        .iter_insts()
         .any(|i| matches!(i, Inst::Call { func, .. } if *func == c.precall));
     println!(
         "SLICE 1 PROJECTED: entry {} blocks, br_table={}",

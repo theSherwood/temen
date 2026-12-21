@@ -25,7 +25,7 @@ fn run(m: &Module, a: Value) -> Result<Vec<Value>, Trap> {
     temen_interp::run(m, 0, &[a], &mut fuel)
 }
 fn no_mem_ops(m: &Module) -> bool {
-    !m.funcs.iter().flat_map(|f| &f.insts).any(|i| {
+    !m.funcs.iter().flat_map(|f| f.iter_insts()).any(|i| {
         matches!(
             i,
             temen_ir::Inst::Load { .. } | temen_ir::Inst::Store { .. }

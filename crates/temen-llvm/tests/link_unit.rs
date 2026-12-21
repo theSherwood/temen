@@ -349,8 +349,7 @@ entry:
 fn a_link_unit_takes_the_address_of_another_units_function() {
     let taker = link_unit(TAKER);
     let in_code = taker.funcs.iter().any(|f| {
-        f.insts
-            .iter()
+        f.iter_insts()
             .any(|i| matches!(*i, temen_ir::Inst::RefSym { name } if f.sym(name) == b"lib_add"))
     });
     assert!(in_code, "the argument is a `ref.sym`");

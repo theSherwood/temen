@@ -570,7 +570,7 @@ fn another_units_function_as_a_value_in_code_links_and_runs() {
             .funcs
             .iter()
             .flat_map(|f| {
-                f.insts.iter().filter_map(move |i| match i {
+                f.iter_insts().filter_map(move |i| match i {
                     temen_ir::Inst::RefSym { name } => {
                         Some(String::from_utf8_lossy(f.sym(*name)).into())
                     }

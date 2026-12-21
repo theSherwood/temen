@@ -236,7 +236,7 @@ fn a_program_unit_passes_a_libc_function_as_a_pointer() {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match i {
+            f.iter_insts().filter_map(move |i| match i {
                 temen_ir::Inst::RefSym { name } => Some(f.sym(*name)),
                 _ => None,
             })

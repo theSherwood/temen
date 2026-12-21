@@ -12,7 +12,7 @@ fn lowered(ll: &str) -> Vec<(u32, u32, usize)> {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match *i {
+            f.iter_insts().filter_map(move |i| match *i {
                 Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(idx);
                     Some((c.type_id, c.op, c.args.len()))

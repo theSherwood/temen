@@ -172,7 +172,7 @@ int main(void) {
         .funcs
         .iter()
         .flat_map(|f| {
-            f.insts.iter().filter_map(move |i| match i {
+            f.iter_insts().filter_map(move |i| match i {
                 temen_ir::Inst::CapCall { idx, .. } => {
                     let c = f.cap_call(*idx);
                     (c.type_id == code).then_some((c.op, c.args.len as usize))
@@ -2478,8 +2478,7 @@ fn c_without_thread_locals_emits_no_block() {
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            f.insts
-                .iter()
+            f.iter_insts()
                 .any(|i| matches!(i, temen_ir::Inst::VcpuTlsSet { .. }))
         })
         .map(|(i, _)| i)
@@ -2492,7 +2491,7 @@ fn c_without_thread_locals_emits_no_block() {
     let spawned: Vec<u32> = m
         .funcs
         .iter()
-        .flat_map(|f| &f.insts)
+        .flat_map(|f| f.iter_insts())
         .filter_map(|i| match i {
             temen_ir::Inst::ThreadSpawn { func, .. } => Some(*func),
             _ => None,

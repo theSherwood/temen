@@ -382,7 +382,7 @@ fn cross_unit_data_symbol_resolves() {
         !linked
             .funcs
             .iter()
-            .flat_map(|f| &f.insts)
+            .flat_map(|f| f.iter_insts())
             .any(|i| matches!(i, temen_ir::Inst::DataSym { .. })),
         "every data.sym is rewritten to a const at link"
     );

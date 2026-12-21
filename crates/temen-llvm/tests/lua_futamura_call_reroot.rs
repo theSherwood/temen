@@ -389,8 +389,7 @@ fn reroot_at_outer_folds_the_nested_call() {
     let count_calls = |targets: &[Option<u32>]| {
         let set: Vec<u32> = targets.iter().filter_map(|t| *t).collect();
         entry
-            .insts
-            .iter()
+            .iter_insts()
             .filter(|i| matches!(i, Inst::Call { func, .. } if set.contains(func)))
             .count()
     };
@@ -408,8 +407,7 @@ fn reroot_at_outer_folds_the_nested_call() {
         entry.blocks.len()
     );
     let n_c22 = entry
-        .insts
-        .iter()
+        .iter_insts()
         .filter(|i| matches!(i, Inst::ConstI64(22)))
         .count();
     println!("folded ConstI64(22) occurrences: {n_c22}");

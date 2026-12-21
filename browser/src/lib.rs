@@ -5542,7 +5542,7 @@ fn base_live(
 ) -> Vec<bool> {
     let export = |name: &str| exports.iter().find(|(n, _)| n == name).map(|&(_, f)| f);
     let ref_syms = program.funcs.iter().flat_map(|f| {
-        f.insts.iter().filter_map(move |i| match i {
+        f.iter_insts().filter_map(move |i| match i {
             temen_ir::Inst::RefSym { name } => core::str::from_utf8(f.sym(*name)).ok(),
             _ => None,
         })
@@ -8084,7 +8084,7 @@ fn emit_regions(
     let paged = true;
     let spill = false;
     let uses_instantiator = m.funcs.iter().any(|f| {
-        f.insts.iter().any(|i| {
+        f.iter_insts().any(|i| {
             matches!(
                 i,
                 temen_ir::Inst::CapCall { idx, .. }

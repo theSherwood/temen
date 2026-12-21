@@ -150,7 +150,7 @@ fn a_capability_reached_through_a_library_survives_and_still_dispatches() {
     // And the surviving `call.import` names it through the *renumbered* table.
     let mut reached = Vec::new();
     for f in &linked.funcs {
-        for inst in &f.insts {
+        for inst in f.iter_insts() {
             if let Inst::CallImport { import, .. } = inst {
                 reached.push(linked.imports[*import as usize].name.clone());
             }

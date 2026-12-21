@@ -418,8 +418,7 @@ fn constant_address_offsets_fold_into_loads_and_stores() {
     use temen_ir::{BinOp, Func, Inst, IntTy};
     let offsets = |f: &Func| {
         let mut v: Vec<u64> = f
-            .insts
-            .iter()
+            .iter_insts()
             .filter_map(|i| match i {
                 Inst::Load { offset, .. } | Inst::Store { offset, .. } => Some(*offset),
                 _ => None,
@@ -430,8 +429,7 @@ fn constant_address_offsets_fold_into_loads_and_stores() {
     };
     // An add of a constant is an immediate form once the output is folded (#2585).
     let adds = |f: &Func| {
-        f.insts
-            .iter()
+        f.iter_insts()
             .filter(|i| {
                 matches!(
                     i,
@@ -5991,8 +5989,7 @@ fn atomics_narrow_lowers_and_runs() {
         .funcs
         .iter()
         .filter(|f| {
-            f.insts
-                .iter()
+            f.iter_insts()
                 .any(|i| matches!(i, temen_ir::Inst::AtomicCmpxchg { .. }))
         })
         .count();
@@ -6039,7 +6036,7 @@ fn atomics_wide_lowers_and_runs() {
     };
     let t = temen_llvm::translate_ll_path(&bc).expect("translate bitcode");
     let has_atomic = t.module.funcs.iter().any(|f| {
-        f.insts.iter().any(|i| {
+        f.iter_insts().any(|i| {
             matches!(
                 i,
                 temen_ir::Inst::AtomicRmw { .. }
@@ -6723,7 +6720,7 @@ fn vec_sub128_widen_and_vec2_narrow_native() {
 
     let mut vwiden_count = 0usize;
     let mut shuffle_count = 0usize;
-    for inst in &t.module.funcs[0].insts {
+    for inst in t.module.funcs[0].iter_insts() {
         if matches!(
             inst,
             temen_ir::Inst::VUn {
@@ -6814,7 +6811,7 @@ fn vec_fp_convert_native_vconvert() {
 
     let mut vcvt_count = 0usize;
     let mut scalar_itof_count = 0usize;
-    for inst in &t.module.funcs[0].insts {
+    for inst in t.module.funcs[0].iter_insts() {
         if matches!(
             inst,
             temen_ir::Inst::VUn {
@@ -8084,7 +8081,7 @@ fn run_interp(name: &str, src: &str, args: &[Value]) -> Option<Vec<Value>> {
 
 /// Does any function's body contain an instruction matching `pred`? (Structural lowering check.)
 fn module_has_inst(m: &temen_ir::Module, pred: impl Fn(&temen_ir::Inst) -> bool) -> bool {
-    m.funcs.iter().flat_map(|f| f.insts.iter()).any(pred)
+    m.funcs.iter().flat_map(|f| f.iter_insts()).any(pred)
 }
 
 // ---- §3e/§4 Memory capability: `__vm_map` / `__vm_page_size` (end-to-end on the JIT) ----------
@@ -8918,7 +8915,7 @@ int f(void) {
     // Structural: the reflection ops are present, now as `call.cap CAP_SELF op 0/1`.
     let has_cap_self = |op: u32| {
         m.funcs.iter().any(|f| {
-            f.insts.iter().any(|i| {
+            f.iter_insts().any(|i| {
                 matches!(*i, temen_ir::Inst::CapCall { idx, .. } if {
                     let c = f.cap_call(idx);
                     c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == op
@@ -16615,15 +16612,13 @@ entry:
     let deint = &m_inter.funcs[0];
     assert!(
         deint
-            .insts
-            .iter()
+            .iter_insts()
             .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. })),
         "interleaved <8 x i64> → <2 x i64> must lower to native Shuffle"
     );
     assert!(
         !deint
-            .insts
-            .iter()
+            .iter_insts()
             .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. })),
         "interleaved <8 x i64> → <2 x i64> must not scalarize with ExtractLane"
     );
@@ -16664,7 +16659,7 @@ declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
         .module;
     let rt = &m_conv.funcs[0];
     assert!(
-        rt.insts.iter().any(|i| {
+        rt.iter_insts().any(|i| {
             matches!(
                 i,
                 temen_ir::Inst::VUn {
@@ -16673,14 +16668,12 @@ declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
                 }
             )
         }) && rt
-            .insts
-            .iter()
+            .iter_insts()
             .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. })),
         "4x widen+narrow must emit native VWiden + Shuffle"
     );
     assert!(
-        !rt.insts
-            .iter()
+        !rt.iter_insts()
             .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. })),
         "4x widen+narrow must not explode to ExtractLane"
     );

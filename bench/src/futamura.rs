@@ -233,8 +233,7 @@ pub fn auto_rolled(m: &Module, script: &str) -> AutoRolled {
     // mark them `deopt_targets`. A straight-line integer chunk enters none of them, so this is inert
     // there (the fast path below handles it with no carry at all).
     let callees = |f: &Func| -> Vec<u32> {
-        f.insts
-            .iter()
+        f.iter_insts()
             .filter_map(|i| match i {
                 Inst::Call { func, .. } => Some(*func),
                 _ => None,

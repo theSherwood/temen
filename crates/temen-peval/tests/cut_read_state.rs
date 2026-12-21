@@ -149,8 +149,7 @@ fn has_br_table(f: &temen_ir::Func) -> bool {
         .any(|b| matches!(b.term, Terminator::BrTable { .. }))
 }
 fn n_calls(f: &temen_ir::Func) -> usize {
-    f.insts
-        .iter()
+    f.iter_insts()
         .filter(|i| matches!(i, temen_ir::Inst::Call { .. }))
         .count()
 }

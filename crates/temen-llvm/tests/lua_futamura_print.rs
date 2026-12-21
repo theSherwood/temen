@@ -346,8 +346,7 @@ fn project_whole_print_chunk_from_entry() {
         .filter(|b| matches!(b.term, Terminator::BrTable { .. }))
         .count();
     let calls: usize = f
-        .insts
-        .iter()
+        .iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count();
     println!(
