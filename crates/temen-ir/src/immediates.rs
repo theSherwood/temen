@@ -10,7 +10,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    Block, BlockIdx, DebugInfo, Func, Inst, IntTy, Module, SsaLoc, TypeEntry, ValIdx, VarLoc,
+    Block, BlockIdx, DebugInfo, Func, Import, Inst, IntTy, Module, SsaLoc, TypeEntry, ValIdx,
+    VarLoc,
 };
 
 /// Where [`Func::fold_immediates`] or [`Func::unfold_immediates`] moved each block's values and
@@ -72,11 +73,12 @@ impl Func {
     /// ([`CmpOp::swapped`](crate::CmpOp::swapped)). A constant `keep` names stays (debug info's).
     ///
     /// Semantics-preserving: an immediate is the constant it replaces. The output verifies wherever
-    /// the input did. `fn_results` and `types` count each instruction's results, as
+    /// the input did. `fn_results`, `imports`, and `types` count each instruction's results, as
     /// [`Inst::result_count`] does.
     pub fn fold_immediates(
         &mut self,
         fn_results: &[usize],
+        imports: &[Import],
         types: &[TypeEntry],
         keep: impl Fn(BlockIdx, ValIdx) -> bool,
     ) -> Renumbered {
@@ -84,7 +86,7 @@ impl Func {
         let counts: Vec<Vec<u32>> = (self.blocks.iter())
             .map(|b| {
                 (b.insts.iter())
-                    .map(|i| i.result_count(fn_results, types) as u32)
+                    .map(|i| i.result_count(fn_results, imports, types) as u32)
                     .collect()
             })
             .collect();
@@ -199,7 +201,12 @@ impl Func {
 
     /// Undo [`Func::fold_immediates`]: each immediate op becomes the constant it carries, just
     /// before it, and the register form.
-    pub fn unfold_immediates(&mut self, fn_results: &[usize], types: &[TypeEntry]) -> Renumbered {
+    pub fn unfold_immediates(
+        &mut self,
+        fn_results: &[usize],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Renumbered {
         let mut moved = Vec::with_capacity(self.blocks.len());
         for b in &mut self.blocks {
             let inputs = (b.params.len() + b.captures.len()) as ValIdx;
@@ -211,7 +218,7 @@ impl Func {
             );
             let mut next = inputs;
             for mut inst in old.iter().cloned() {
-                let count = inst.result_count(fn_results, types);
+                let count = inst.result_count(fn_results, imports, types);
                 inst.for_each_operand_mut(&mut |v| {
                     if let Some(&Some(n)) = values.get(*v as usize) {
                         *v = n;
@@ -303,7 +310,11 @@ impl Module {
         let fn_results: Vec<usize> = self.funcs.iter().map(|f| f.results.len()).collect();
         let named = named_values(self.debug_info.as_ref(), self.funcs.len());
         let folded: Vec<Renumbered> = (self.funcs.iter_mut().zip(&named))
-            .map(|(f, named)| f.fold_immediates(&fn_results, &self.types, |b, v| named.holds(b, v)))
+            .map(|(f, named)| {
+                f.fold_immediates(&fn_results, &self.imports, &self.types, |b, v| {
+                    named.holds(b, v)
+                })
+            })
             .collect();
         if let Some(di) = &mut self.debug_info {
             remap_debug(di, &folded);
@@ -315,7 +326,7 @@ impl Module {
     pub fn unfold_immediates(&mut self) {
         let fn_results: Vec<usize> = self.funcs.iter().map(|f| f.results.len()).collect();
         let moved: Vec<Renumbered> = (self.funcs.iter_mut())
-            .map(|f| f.unfold_immediates(&fn_results, &self.types))
+            .map(|f| f.unfold_immediates(&fn_results, &self.imports, &self.types))
             .collect();
         if let Some(di) = &mut self.debug_info {
             remap_debug(di, &moved);
@@ -473,7 +484,7 @@ mod tests {
                 Terminator::Return(vec![8]),
             )],
         };
-        let folded = f.fold_immediates(&[], &[], |_, _| false);
+        let folded = f.fold_immediates(&[], &[], &[], |_, _| false);
         assert!(!folded.is_empty());
         let b = &f.blocks[0];
         assert_eq!(
@@ -535,7 +546,7 @@ mod tests {
                 ),
             ],
         };
-        f.fold_immediates(&[], &[], |_, _| false);
+        f.fold_immediates(&[], &[], &[], |_, _| false);
         assert_eq!(
             f.blocks[0].insts,
             vec![
@@ -592,7 +603,7 @@ mod tests {
                 block(vec![], vec![(0, 1)], vec![], Terminator::Return(vec![0])),
             ],
         };
-        let moved = f.unfold_immediates(&[], &[]);
+        let moved = f.unfold_immediates(&[], &[], &[]);
         assert!(!moved.is_empty());
         assert_eq!(
             f.blocks[0].insts,
@@ -610,7 +621,7 @@ mod tests {
         );
         assert_eq!(f.blocks[1].captures, vec![(0, 2)]);
         // And folding again gives the folded form back.
-        f.fold_immediates(&[], &[], |_, _| false);
+        f.fold_immediates(&[], &[], &[], |_, _| false);
         assert_eq!(
             f.blocks[0].insts[0],
             Inst::IntBinImm {

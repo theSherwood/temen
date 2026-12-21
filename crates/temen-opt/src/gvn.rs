@@ -31,13 +31,18 @@ use crate::ssa::{from_ssa, to_ssa, Def, Value};
 use crate::thread::{dominates, Threader};
 use crate::{map_operands, map_term_operands};
 
-/// Run global value numbering / CSE on a function. `funcs` is the whole module's function list and
-/// `has_memory` its memory presence — both only for `func_value_types` (call result types / memory
-/// op validity). Semantics-preserving; meant to be followed by the ordinary cleanup, which removes
-/// the dead duplicate definitions and any parameter this pass leaves unused.
-pub fn gvn(f: &Func, funcs: &[Func], types: &[temen_ir::TypeEntry], has_memory: bool) -> Func {
+/// Run global value numbering / CSE on a function. `funcs` and `imports` are only for
+/// `func_value_types` (call result types). Semantics-preserving; meant to be followed by the
+/// ordinary cleanup, which removes the dead duplicate definitions and any parameter this pass
+/// leaves unused.
+pub fn gvn(
+    f: &Func,
+    funcs: &[Func],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Func {
     let fn_results: Vec<usize> = funcs.iter().map(|fu| fu.results.len()).collect();
-    let mut s = to_ssa(f, &fn_results, types);
+    let mut s = to_ssa(f, &fn_results, imports, types);
     let nblocks = s.blocks.len();
     let nvals = s.num_values as usize;
     if nblocks == 0 || nvals == 0 {
@@ -45,7 +50,7 @@ pub fn gvn(f: &Func, funcs: &[Func], types: &[temen_ir::TypeEntry], has_memory: 
     }
 
     // Per-value types, in the same block-local order as `values`, from the verifier's own typing.
-    let types_local = func_value_types(f, funcs, types, has_memory);
+    let types_local = func_value_types(f, funcs, imports, types);
     let mut gtype = vec![ValType::I32; nvals];
     for (vals, tys) in s.values.iter().zip(types_local.iter()) {
         for (&g, &ty) in vals.iter().zip(tys.iter()) {
@@ -70,7 +75,7 @@ pub fn gvn(f: &Func, funcs: &[Func], types: &[temen_ir::TypeEntry], has_memory: 
         let mut per_inst = Vec::with_capacity(blk.insts.len());
         let mut slot = blk.params.len();
         for inst in &blk.insts {
-            let rc = inst.result_count(&fn_results, types);
+            let rc = inst.result_count(&fn_results, imports, types);
             per_inst.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
         }
@@ -79,14 +84,14 @@ pub fn gvn(f: &Func, funcs: &[Func], types: &[temen_ir::TypeEntry], has_memory: 
 
     // Value-number congruence (shared with LICM): congruent values share a number, which is what makes
     // a join recomputation match the original even though its operands are fresh block parameters.
-    let vn = crate::vn::value_numbers(&s, &cfg, &fn_results, types);
+    let vn = crate::vn::value_numbers(&s, &cfg, &fn_results, imports, types);
 
     // Values produced by a constant instruction — never threaded as CSE representatives (below).
     let mut const_valued = vec![false; nvals];
     for (b, blk) in s.blocks.iter().enumerate() {
         let mut slot = blk.params.len();
         for inst in &blk.insts {
-            let rc = inst.result_count(&fn_results, types);
+            let rc = inst.result_count(&fn_results, imports, types);
             if rc == 1 && crate::const_value(inst).is_some() {
                 const_valued[s.values[b][slot] as usize] = true;
             }

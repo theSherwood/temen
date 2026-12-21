@@ -1066,7 +1066,6 @@ block 0 (vbuf: i64, vval: i32) {
 func (i64, i32) -> () {
 block 0 (vbuf: i64, vval: i32) {
   longjmp vbuf vval
-  unreachable
 }
 }
 "#;
@@ -1139,7 +1138,6 @@ block 0 () {
   i64.store vbuf vbad
   vone = i32.const 1
   longjmp vbuf vone
-  unreachable
 }
 }
 "#;
@@ -1187,7 +1185,6 @@ block 2 in 0 (vrc = 0.vrc, va0 = 0.va0) {
 func (i64, i32) -> () {
 block 0 (vbuf: i64, vval: i32) {
   longjmp vbuf vval
-  unreachable
 }
 }
 "#,
@@ -3560,7 +3557,6 @@ block 1 () {
   vjb = i64.const 32800
   v99 = i32.const 99
   longjmp vjb v99
-  unreachable
 }
 block 2 (vsig: i32) {
   vp = i64.const 32768
@@ -3810,7 +3806,6 @@ block 1 () {
   vjb = i64.const 32800
   v77 = i32.const 77
   longjmp vjb v77
-  unreachable
 }
 block 2 (vsig: i32) {
   vp = i64.const 32768

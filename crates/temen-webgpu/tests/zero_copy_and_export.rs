@@ -1374,7 +1374,12 @@ block 0 () {{
             out.exit
         );
 
-        let out_forged = runtime_run(compile_engine(&forge_mod, jit), 0, &[], RunConfig::default());
+        let out_forged = runtime_run(
+            compile_engine(&forge_mod, jit),
+            0,
+            &[],
+            RunConfig::default(),
+        );
         assert_eq!(
             out_forged.exit,
             ContextExit::Trapped(Trap::CapFault),

@@ -1630,15 +1630,9 @@ pub fn unit_uses_fibers(funcs: &[Func]) -> bool {
     })
 }
 
-/// Whether any function in a §22 unit uses `Inst::SetJmp` or `Inst::LongJmp`.
+/// Whether any function in a §22 unit uses `Inst::SetJmp` or `Terminator::LongJmp`.
 pub fn unit_uses_setjmp(funcs: &[Func]) -> bool {
-    funcs.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::SetJmp { .. } | Inst::LongJmp { .. }))
-        })
-    })
+    funcs.iter().any(Func::uses_setjmp)
 }
 
 /// Write a placed §22 link unit's data image into guest linear memory via the checked [`GuestMem`]

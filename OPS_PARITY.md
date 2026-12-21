@@ -11,7 +11,7 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 - 🚧 **Not yet (parity not achieved)** — a real lowering gap tracked by a cited issue.
 - 🔶 **Conditional** — Full where a target/build cfg holds, Declines elsewhere (the note names the condition).
 
-**510 ops.** Across the two JIT columns: 961 ✅ Full · 48 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
+**507 ops.** Across the two JIT columns: 955 ✅ Full · 48 ⛔ Declines · 1 🚧 Not-yet · 10 🔶 Conditional.
 
 ## scalar integer
 
@@ -74,7 +74,6 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i32.extend8_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32.extend16_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i32.extend32_s` | ✅ | ✅ | ✅ | ⛔ | i32.extend32_s is the identity; no wasm opcode |
-| `i32.eqz` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.const` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.add` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.sub` | ✅ | ✅ | ✅ | ✅ |  |
@@ -132,7 +131,6 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i64.extend8_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.extend16_s` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.extend32_s` | ✅ | ✅ | ✅ | ✅ |  |
-| `i64.eqz` | ✅ | ✅ | ✅ | ✅ |  |
 | `select` | ✅ | ✅ | ✅ | ✅ |  |
 
 ## scalar float
@@ -250,7 +248,6 @@ Pure-ISA positions (DESIGN.md §3, INVARIANTS.md #9): **`temen-spec`** (`OpOracl
 | `i64.store16` | ✅ | ✅ | ✅ | ✅ |  |
 | `i64.store32` | ✅ | ✅ | ✅ | ✅ |  |
 | `mem.copy` | ✅ | ✅ | ✅ | ✅ |  |
-| `mem.move` | ✅ | ✅ | ✅ | ✅ |  |
 | `mem.fill` | ✅ | ✅ | ✅ | ✅ |  |
 
 ## atomics

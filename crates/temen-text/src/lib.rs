@@ -38,8 +38,9 @@ use temen_ir::{
     AtomicRmwOp, BinOp, Block, CastOp, CmpOp, ConvOp, Data, DebugInfo, Encoding, Export, FBinOp,
     FCmpOp, FToI, FUnOp, Field, FloatTy, Func, FuncName, FuncType, IToF, ImplExport, Import, Inst,
     IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering, ProducerBlob, StoreOp, Terminator,
-    TypeDef, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp,
-    VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp, VWidenOp, ValType, VarInfo, VarLoc,
+    TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp,
+    VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp,
+    VWidenOp, ValType, VarInfo, VarLoc,
 };
 
 /// Parse error with a human-readable message (dev tool; not safety-load-bearing).
@@ -469,7 +470,7 @@ fn print_func_at(
             if let Some(ref mut map) = lines {
                 map.push((bi as u32, ii as u32, line));
             }
-            let n = inst.result_count(fn_results, &m.types);
+            let n = inst.result_count(fn_results, &m.imports, &m.types);
             if n == 0 {
                 // No-result instruction (`store`, void `call`): no `vN =` binding.
                 let _ = writeln!(s, "    {}", print_inst(inst, m, prev_const0));
@@ -552,7 +553,6 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         // The immediate form spells its right operand as a number (#2585).
         Inst::IntBinImm { ty, op, a, imm } => format!("{}.{} v{a} {imm}", ty.prefix(), op.name()),
         Inst::IntCmpImm { ty, op, a, imm } => format!("{}.{} v{a} {imm}", ty.prefix(), op.name()),
-        Inst::Eqz { ty, a } => format!("{}.eqz v{a}", ty.prefix()),
         Inst::Convert { op, a } => format!("{} v{a}", op.sig().0),
         Inst::Select { cond, a, b } => format!("select v{cond} v{a} v{b}"),
         // `{:?}` gives the shortest round-tripping form with a decimal point
@@ -579,46 +579,58 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
             value,
             offset,
         } => format!("{} v{addr} v{value}{}", op.info().0, memarg(*offset)),
-        // Bulk-memory ops (D62).
+        // Bulk-memory ops (D62; `mem.copy` is overlap-safe as of v21 / #3491).
         Inst::MemCopy { dst, src, len } => format!("mem.copy v{dst} v{src} v{len}"),
-        Inst::MemMove { dst, src, len } => format!("mem.move v{dst} v{src} v{len}"),
         Inst::MemFill { dst, val, len } => format!("mem.fill v{dst} v{val} v{len}"),
-        // §12 atomics: `<ty>.atomic.<op>`, naturally aligned (no `align=`, only `offset=`).
-        // Execution is uniformly seq-cst; the ordering suffix left the wire at the wire rev.
-        Inst::AtomicLoad { ty, addr, offset } => {
-            format!("{}.atomic.load v{addr}{}", ty.prefix(), memarg(*offset))
-        }
+        // §12 atomics: `<ty>.atomic.<op>[.<order>]` (omitting default `.seqcst`, `#3494`).
+        Inst::AtomicLoad {
+            ty,
+            order,
+            addr,
+            offset,
+        } => format!(
+            "{}.atomic.load{} v{addr}{}",
+            ty.prefix(),
+            ord_suffix(*order),
+            memarg(*offset)
+        ),
         Inst::AtomicStore {
             ty,
+            order,
             addr,
             value,
             offset,
         } => format!(
-            "{}.atomic.store v{addr} v{value}{}",
+            "{}.atomic.store{} v{addr} v{value}{}",
             ty.prefix(),
+            ord_suffix(*order),
             memarg(*offset)
         ),
         Inst::AtomicRmw {
             ty,
             op,
+            order,
             addr,
             value,
             offset,
         } => format!(
-            "{}.atomic.rmw.{} v{addr} v{value}{}",
+            "{}.atomic.rmw.{}{} v{addr} v{value}{}",
             ty.prefix(),
             op.name(),
+            ord_suffix(*order),
             memarg(*offset)
         ),
         Inst::AtomicCmpxchg {
             ty,
+            order,
             addr,
             expected,
             replacement,
             offset,
         } => format!(
-            "{}.atomic.cmpxchg v{addr} v{expected} v{replacement}{}",
+            "{}.atomic.cmpxchg{} v{addr} v{expected} v{replacement}{}",
             ty.prefix(),
+            ord_suffix(*order),
             memarg(*offset)
         ),
         Inst::Call { func, args } => format!("call {func}{}", arglist(args)),
@@ -710,9 +722,7 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         // re-parse; the op prints by name when the grouped import's interface resolves,
         // numerically otherwise, and not at all for op 0 of a flat import.
         Inst::CallImport(c) => {
-            let temen_ir::CallImport {
-                import, op, args, ..
-            } = &**c;
+            let temen_ir::CallImport { import, op, args } = &**c;
             let opsel = if *op == 0
                 && matches!(
                     m.imports.get(*import as usize).map(|i| i.shape),
@@ -749,7 +759,6 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
                 op,
                 handle,
                 args,
-                ..
             } = &**c;
             let opsel = match m.types.get(*ty as usize) {
                 Some(temen_ir::TypeEntry::Interface(elems)) => match elems.get(*op as usize) {
@@ -781,7 +790,6 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         }
         Inst::Suspend { value } => format!("suspend v{value}"),
         Inst::SetJmp { buf } => format!("setjmp v{buf}"),
-        Inst::LongJmp { buf, val } => format!("longjmp v{buf} v{val}"),
         // §12 real threads (OS-thread vCPUs over shared memory).
         Inst::ThreadSpawn { func, arg0, arg1 } => format!("thread.spawn {func} v{arg0} v{arg1}"),
         Inst::ThreadJoin { handle } => format!("thread.join v{handle}"),
@@ -795,16 +803,8 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         Inst::MemoryNotify { addr, count } => format!("atomic.notify v{addr} v{count}"),
         Inst::AtomicFence { order } => format!("atomic.fence{}", ord_suffix(*order)),
 
-        // ----- §17 SIMD (D58) — lane shape carried by the op, bytes printed little-endian. -----
+        // ----- §17 SIMD (D58; consolidated in v21 / #3491) — bytes printed little-endian. -----
         Inst::ConstV128(bytes) => format!("v128.const{}", byte_list(bytes)),
-        Inst::V128Load { addr, offset } => {
-            format!("v128.load v{addr}{}", memarg(*offset))
-        }
-        Inst::V128Store {
-            addr,
-            value,
-            offset,
-        } => format!("v128.store v{addr} v{value}{}", memarg(*offset)),
         Inst::Splat { shape, a } => format!("{}.splat v{a}", shape.name()),
         Inst::ExtractLane {
             shape,
@@ -819,62 +819,64 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         Inst::ReplaceLane { shape, lane, a, b } => {
             format!("{}.replace_lane {lane} v{a} v{b}", shape.name())
         }
-        Inst::VIntBin { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VIntCmp { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
         Inst::VShift { shape, op, a, amt } => {
             format!("{}.{} v{a} v{amt}", shape.name(), op.name())
         }
-        Inst::VFloatCmp { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VPMinMax { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VFloatBin { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VFloatUn { shape, op, a } => format!("{}.{} v{a}", shape.name(), op.name()),
-        Inst::VIntUn { shape, op, a } => format!("{}.{} v{a}", shape.name(), op.name()),
-        Inst::VSatBin { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VWiden { shape, op, a } => format!("{}.{} v{a}", shape.name(), op.name()),
-        Inst::VNarrow { shape, op, a, b } => format!("{}.{} v{a} v{b}", shape.name(), op.name()),
-        Inst::VConvert { op, a } => format!("{} v{a}", op.name()),
-        Inst::VBitBin { op, a, b } => format!("v128.{} v{a} v{b}", op.name()),
-        Inst::VNot { a } => format!("v128.not v{a}"),
-        Inst::Bitselect { a, b, mask } => format!("v128.bitselect v{a} v{b} v{mask}"),
+        Inst::VUn { op, a } => match op {
+            VUnOp::Int(shape, o) => format!("{}.{} v{a}", shape.name(), o.name()),
+            VUnOp::Float(shape, o) => format!("{}.{} v{a}", shape.name(), o.name()),
+            VUnOp::Widen(shape, o) => format!("{}.{} v{a}", shape.name(), o.name()),
+            VUnOp::Convert(o) => format!("{} v{a}", o.name()),
+            VUnOp::Not => format!("v128.not v{a}"),
+            VUnOp::Popcnt => format!("i8x16.popcnt v{a}"),
+            VUnOp::ExtAddPairwise { shape, signed } => {
+                let src = shape.narrower().map(|s| s.name()).unwrap_or("?");
+                format!(
+                    "{}.extadd_pairwise_{src}_{} v{a}",
+                    shape.name(),
+                    if *signed { "s" } else { "u" },
+                )
+            }
+        },
+        Inst::VBin { op, a, b } => match op {
+            VBinOp::Int(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::IntCmp(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::Float(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::FloatCmp(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::Sat(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::Narrow(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::PMinMax(shape, o) => format!("{}.{} v{a} v{b}", shape.name(), o.name()),
+            VBinOp::Bit(o) => format!("v128.{} v{a} v{b}", o.name()),
+            VBinOp::Swizzle => format!("i8x16.swizzle v{a} v{b}"),
+            VBinOp::Avgr(shape) => format!("{}.avgr_u v{a} v{b}", shape.name()),
+            VBinOp::Dot => format!("i32x4.dot_i16x8_s v{a} v{b}"),
+            VBinOp::DotI8 => format!("i16x8.dot_i8x16_s v{a} v{b}"),
+            VBinOp::ExtMul(shape, o) => {
+                let (low, signed) = o.parts();
+                let src = shape.narrower().map(|s| s.name()).unwrap_or("?");
+                format!(
+                    "{}.extmul_{}_{src}_{} v{a} v{b}",
+                    shape.name(),
+                    if low { "low" } else { "high" },
+                    if signed { "s" } else { "u" },
+                )
+            }
+            VBinOp::Q15MulrSat => format!("i16x8.q15mulr_sat_s v{a} v{b}"),
+        },
+        Inst::VTernary { op, a, b, c } => match op {
+            VTernaryOp::Bitselect => format!("v128.bitselect v{a} v{b} v{c}"),
+            VTernaryOp::Fma { shape, neg } => format!(
+                "{}.{} v{a} v{b} v{c}",
+                shape.name(),
+                if *neg { "fnma" } else { "fma" }
+            ),
+        },
+        Inst::VReduce { op, a } => match op {
+            VReduceOp::AnyTrue => format!("v128.any_true v{a}"),
+            VReduceOp::AllTrue(shape) => format!("{}.all_true v{a}", shape.name()),
+            VReduceOp::Bitmask(shape) => format!("{}.bitmask v{a}", shape.name()),
+        },
         Inst::Shuffle { lanes, a, b } => format!("i8x16.shuffle{} v{a} v{b}", byte_list(lanes)),
-        Inst::Swizzle { a, b } => format!("i8x16.swizzle v{a} v{b}"),
-        Inst::VPopcnt { a } => format!("i8x16.popcnt v{a}"),
-        Inst::VAvgr { shape, a, b } => format!("{}.avgr_u v{a} v{b}", shape.name()),
-        Inst::VDot { a, b } => format!("i32x4.dot_i16x8_s v{a} v{b}"),
-        Inst::VDotI8 { a, b } => format!("i16x8.dot_i8x16_s v{a} v{b}"),
-        Inst::VExtMul { shape, op, a, b } => {
-            let (low, signed) = op.parts();
-            let src = shape.narrower().map(|s| s.name()).unwrap_or("?");
-            format!(
-                "{}.extmul_{}_{src}_{} v{a} v{b}",
-                shape.name(),
-                if low { "low" } else { "high" },
-                if signed { "s" } else { "u" },
-            )
-        }
-        Inst::VExtAddPairwise { shape, signed, a } => {
-            let src = shape.narrower().map(|s| s.name()).unwrap_or("?");
-            format!(
-                "{}.extadd_pairwise_{src}_{} v{a}",
-                shape.name(),
-                if *signed { "s" } else { "u" },
-            )
-        }
-        Inst::VQ15MulrSat { a, b } => format!("i16x8.q15mulr_sat_s v{a} v{b}"),
-        Inst::VFma {
-            shape,
-            neg,
-            a,
-            b,
-            c,
-        } => format!(
-            "{}.{} v{a} v{b} v{c}",
-            shape.name(),
-            if *neg { "fnma" } else { "fma" }
-        ),
-        Inst::VAnyTrue { a } => format!("v128.any_true v{a}"),
-        Inst::VAllTrue { shape, a } => format!("{}.all_true v{a}", shape.name()),
-        Inst::VBitmask { shape, a } => format!("{}.bitmask v{a}", shape.name()),
     }
 }
 
@@ -918,9 +920,6 @@ fn ord_suffix(order: Ordering) -> String {
 /// collide with op names, so this is unambiguous.)
 fn split_order(rest: &str) -> (&str, Ordering) {
     for o in Ordering::ALL {
-        if o == Ordering::SeqCst {
-            continue;
-        }
         if let Some(base) = rest.strip_suffix(o.name()) {
             if let Some(base) = base.strip_suffix('.') {
                 return (base, o);
@@ -988,6 +987,7 @@ fn print_term(t: &Terminator, m: &Module) -> String {
                 arglist(args)
             )
         }
+        Terminator::LongJmp { buf, val } => format!("longjmp v{buf} v{val}"),
         Terminator::Unreachable => "unreachable".to_string(),
     }
 }
@@ -2155,6 +2155,10 @@ enum PTerm {
         idx: u32,
         args: Vec<u32>,
     },
+    LongJmp {
+        buf: u32,
+        val: u32,
+    },
     Unreachable,
 }
 
@@ -2309,6 +2313,7 @@ impl<'a> Parser<'a> {
                     let ty = self.intern_func_type(ty);
                     Terminator::ReturnCallIndirect { ty, idx, args }
                 }
+                PTerm::LongJmp { buf, val } => Terminator::LongJmp { buf, val },
                 PTerm::Unreachable => Terminator::Unreachable,
             };
             blocks.push(Block {
@@ -2595,6 +2600,7 @@ impl<'a> Parser<'a> {
                     | "return"
                     | "return_call"
                     | "return_call.dyn"
+                    | "longjmp"
                     | "unreachable"
             ) {
                 let term = self.parse_term(&names)?;
@@ -2640,7 +2646,7 @@ impl<'a> Parser<'a> {
                     c.handle = handle_idx;
                 }
             }
-            let n = inst.result_count(&self.fn_results, &self.types);
+            let n = inst.result_count(&self.fn_results, &self.imports, &self.types);
             if self.auto_debug {
                 dbg.inst_lines.push(cur);
             }
@@ -2702,8 +2708,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a §12 atomic op given its `ty` and the mnemonic tail after `<ty>.atomic.`
-    /// (`load` / `store` / `cmpxchg` / `rmw.<op>`). Atomics carry an `offset=` memarg but no
-    /// `align` (the access is naturally aligned by definition).
+    /// (`load` / `store` / `cmpxchg` / `rmw.<op>` with optional `.<order>` suffix, `#3494`).
+    /// Atomics carry an `offset=` memarg but no `align` (the access is naturally aligned).
     fn parse_atomic(
         &mut self,
         ty: IntTy,
@@ -2722,22 +2728,17 @@ impl<'a> Parser<'a> {
                 timeout,
             });
         }
-        // Load/store/rmw/cmpxchg execute uniformly seq-cst and no longer carry an ordering on the
-        // wire. A `.<order>` suffix here is a **parse error** (fail-closed): the old surface silently
-        // strengthened weak orderings to seq-cst, which would now be a lie about what the wire means.
         let (base, order) = split_order(rest);
-        if order != Ordering::SeqCst {
-            return Err(ParseError(format!(
-                "atomic ordering suffix on `{}.atomic.{rest}` is no longer accepted \
-                 (atomic load/store/rmw/cmpxchg execute seq-cst; the wire carries no ordering)",
-                ty.prefix()
-            )));
-        }
         match base {
             "load" => {
                 let addr = self.value(names)?;
                 let offset = self.parse_memarg()?;
-                Ok(Inst::AtomicLoad { ty, addr, offset })
+                Ok(Inst::AtomicLoad {
+                    ty,
+                    order,
+                    addr,
+                    offset,
+                })
             }
             "store" => {
                 let addr = self.value(names)?;
@@ -2745,6 +2746,7 @@ impl<'a> Parser<'a> {
                 let offset = self.parse_memarg()?;
                 Ok(Inst::AtomicStore {
                     ty,
+                    order,
                     addr,
                     value,
                     offset,
@@ -2757,6 +2759,7 @@ impl<'a> Parser<'a> {
                 let offset = self.parse_memarg()?;
                 Ok(Inst::AtomicCmpxchg {
                     ty,
+                    order,
                     addr,
                     expected,
                     replacement,
@@ -2775,6 +2778,7 @@ impl<'a> Parser<'a> {
                 Ok(Inst::AtomicRmw {
                     ty,
                     op,
+                    order,
                     addr,
                     value,
                     offset,
@@ -2826,14 +2830,9 @@ impl<'a> Parser<'a> {
             });
         }
         // §7 capability / symbolic calls:
-        //   manifest:    `call.import <idx>[.<opname> | op <n>] (args)` — sig from the decl;
-        //                a legacy `v<handle>` operand before the args parses and is discarded
-        //                (the slot binding identifies the capability since v8)
+        //   manifest:    `call.import <idx>[.<opname> | op <n>] (args)` — sig derived from manifest
         //   symbolic:    `call.sym <idx> v<handle> (args)` — the §7/§22 symbolic call
-        //   name-inline: `call.sym "name" (params)->(results) v<h> (args)` — the *streaming*
-        //                form: interns the name as a flat func import and yields a `CallSym`
-        // The name-inline form lets a streaming frontend (chibicc) emit a symbolic call per site
-        // with no pre-collected import table; the parser interns the name into `imports`.
+        //   name-inline: `call.sym "name" (params)->(results) v<h> (args)` — streaming form
         if op == "call.import" || op == "call.sym" {
             if op == "call.sym" && matches!(self.peek(), Some(Tok::Str(_))) {
                 // Name-inline sugar: interns the signature as a type entry and the name as a
@@ -2845,7 +2844,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::Arrow)?;
                 let results = self.parse_type_list()?;
                 let sig = FuncType { params, results };
-                let t = self.intern_func_type(sig.clone());
+                let t = self.intern_func_type(sig);
                 // Intern: reuse an existing import of the same (name, shape), else append.
                 let idx = self
                     .imports
@@ -2863,20 +2862,17 @@ impl<'a> Parser<'a> {
                 let args = self.parse_value_list(names)?;
                 return Ok(Inst::CallSym(Box::new(temen_ir::CallSym {
                     import: idx as u32,
-                    sig: t, // interned index (FuncType interning, #922) — same as the import shape's
                     handle,
                     args: args.into(),
                 })));
             }
             if op == "call.sym" {
                 let import = self.parse_u32()?;
-                let sig = self.import_op_sig(import, 0)?;
-                let sig = self.intern_func_type(sig); // FuncType interning (#922)
+                let _ = self.import_op_sig(import, 0)?;
                 let handle = self.value(names)?;
                 let args = self.parse_value_list(names)?;
                 return Ok(Inst::CallSym(Box::new(temen_ir::CallSym {
                     import,
-                    sig,
                     handle,
                     args: args.into(),
                 })));
@@ -2894,13 +2890,11 @@ impl<'a> Parser<'a> {
             } else {
                 0
             };
-            let sig = self.import_op_sig(import, opidx)?;
-            let sig = self.intern_func_type(sig); // FuncType interning (#922)
+            let _ = self.import_op_sig(import, opidx)?;
             let args = self.parse_value_list(names)?;
             return Ok(Inst::CallImport(Box::new(temen_ir::CallImport {
                 import,
                 op: opidx,
-                sig,
                 args: args.into(),
             })));
         }
@@ -2918,14 +2912,12 @@ impl<'a> Parser<'a> {
             } else {
                 0
             };
-            let sig = self.iface_op_sig(ty, opidx)?;
-            let sig = self.intern_func_type(sig); // FuncType interning (#922)
+            let _ = self.iface_op_sig(ty, opidx)?;
             let handle = self.value(names)?;
             let args = self.parse_value_list(names)?;
             return Ok(Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
                 ty,
                 op: opidx,
-                sig,
                 handle,
                 args: args.into(),
             })));
@@ -3178,16 +3170,13 @@ impl<'a> Parser<'a> {
                 a: self.value(names)?,
             });
         }
-        // Bulk-memory ops (D62): `mem.copy`/`mem.move`/`mem.fill` v{dst} v{src|val} v{len}.
+        // Bulk-memory ops (D62; `mem.copy` is overlap-safe as of v21 / #3491; `mem.move` parses
+        // as sugar for `mem.copy`).
         if op == "mem.copy" || op == "mem.move" {
             let dst = self.value(names)?;
             let src = self.value(names)?;
             let len = self.value(names)?;
-            return Ok(if op == "mem.copy" {
-                Inst::MemCopy { dst, src, len }
-            } else {
-                Inst::MemMove { dst, src, len }
-            });
+            return Ok(Inst::MemCopy { dst, src, len });
         }
         if op == "mem.fill" {
             let dst = self.value(names)?;
@@ -3228,11 +3217,6 @@ impl<'a> Parser<'a> {
             return Ok(Inst::SetJmp {
                 buf: self.value(names)?,
             });
-        }
-        if op == "longjmp" {
-            let buf = self.value(names)?;
-            let val = self.value(names)?;
-            return Ok(Inst::LongJmp { buf, val });
         }
         // §12 real threads.
         if op == "thread.spawn" {
@@ -3294,7 +3278,7 @@ impl<'a> Parser<'a> {
                 offset,
             });
         }
-        // §12 atomics: `<ty>.atomic.<load|store|cmpxchg|rmw.<op>>`.
+        // §12 atomics: `<ty>.atomic.<load|store|cmpxchg|rmw.<op>>[.<order>]`.
         if let Some(rest) = op.strip_prefix("i32.atomic.") {
             return self.parse_atomic(IntTy::I32, rest, names);
         }
@@ -3302,74 +3286,83 @@ impl<'a> Parser<'a> {
             return self.parse_atomic(IntTy::I64, rest, names);
         }
 
-        // ----- §17 SIMD (D58) -----
+        // ----- §17 SIMD (D58; consolidated in v21 / #3491) -----
         if op == "v128.const" {
             let bytes = self.parse_byte16()?;
             return Ok(Inst::ConstV128(bytes));
         }
-        if op == "v128.load" {
-            let addr = self.value(names)?;
-            let offset = self.parse_memarg()?;
-            return Ok(Inst::V128Load { addr, offset });
-        }
-        if op == "v128.store" {
-            let addr = self.value(names)?;
-            let value = self.value(names)?;
-            let offset = self.parse_memarg()?;
-            return Ok(Inst::V128Store {
-                addr,
-                value,
-                offset,
-            });
-        }
         if op == "v128.not" {
-            return Ok(Inst::VNot {
+            return Ok(Inst::VUn {
+                op: VUnOp::Not,
                 a: self.value(names)?,
             });
         }
         if op == "v128.any_true" {
-            return Ok(Inst::VAnyTrue {
+            return Ok(Inst::VReduce {
+                op: VReduceOp::AnyTrue,
                 a: self.value(names)?,
             });
         }
         if op == "i8x16.popcnt" {
-            return Ok(Inst::VPopcnt {
+            return Ok(Inst::VUn {
+                op: VUnOp::Popcnt,
                 a: self.value(names)?,
             });
         }
         if op == "i32x4.dot_i16x8_s" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VDot { a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Dot,
+                a,
+                b,
+            });
         }
         if op == "i16x8.dot_i8x16_s" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VDotI8 { a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::DotI8,
+                a,
+                b,
+            });
         }
         if op == "i16x8.q15mulr_sat_s" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VQ15MulrSat { a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Q15MulrSat,
+                a,
+                b,
+            });
         }
         // Conversions are whole-instruction mnemonics (source/result shapes differ).
         if let Some(o) = VCvtOp::from_name(op.as_str()) {
-            return Ok(Inst::VConvert {
-                op: o,
+            return Ok(Inst::VUn {
+                op: VUnOp::Convert(o),
                 a: self.value(names)?,
             });
         }
         if op == "v128.bitselect" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            let mask = self.value(names)?;
-            return Ok(Inst::Bitselect { a, b, mask });
+            let c = self.value(names)?;
+            return Ok(Inst::VTernary {
+                op: VTernaryOp::Bitselect,
+                a,
+                b,
+                c,
+            });
         }
         if let Some(s) = op.strip_prefix("v128.") {
             if let Some(o) = VBitBinOp::from_name(s) {
                 let a = self.value(names)?;
                 let b = self.value(names)?;
-                return Ok(Inst::VBitBin { op: o, a, b });
+                return Ok(Inst::VBin {
+                    op: VBinOp::Bit(o),
+                    a,
+                    b,
+                });
             }
         }
         if op == "i8x16.shuffle" {
@@ -3385,7 +3378,11 @@ impl<'a> Parser<'a> {
         if op == "i8x16.swizzle" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::Swizzle { a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Swizzle,
+                a,
+                b,
+            });
         }
         if let Some((sh, suffix)) = op
             .split_once('.')
@@ -3423,14 +3420,14 @@ impl<'a> Parser<'a> {
             });
         }
         if suffix == "all_true" {
-            return Ok(Inst::VAllTrue {
-                shape,
+            return Ok(Inst::VReduce {
+                op: VReduceOp::AllTrue(shape),
                 a: self.value(names)?,
             });
         }
         if suffix == "bitmask" {
-            return Ok(Inst::VBitmask {
-                shape,
+            return Ok(Inst::VReduce {
+                op: VReduceOp::Bitmask(shape),
                 a: self.value(names)?,
             });
         }
@@ -3467,32 +3464,45 @@ impl<'a> Parser<'a> {
             if let Some(o) = VFloatBinOp::from_name(suffix) {
                 let a = self.value(names)?;
                 let b = self.value(names)?;
-                return Ok(Inst::VFloatBin { shape, op: o, a, b });
+                return Ok(Inst::VBin {
+                    op: VBinOp::Float(shape, o),
+                    a,
+                    b,
+                });
             }
             if let Some(o) = VFloatUnOp::from_name(suffix) {
-                return Ok(Inst::VFloatUn {
-                    shape,
-                    op: o,
+                return Ok(Inst::VUn {
+                    op: VUnOp::Float(shape, o),
                     a: self.value(names)?,
                 });
             }
             if let Some(o) = VFCmpOp::from_name(suffix) {
                 let a = self.value(names)?;
                 let b = self.value(names)?;
-                return Ok(Inst::VFloatCmp { shape, op: o, a, b });
+                return Ok(Inst::VBin {
+                    op: VBinOp::FloatCmp(shape, o),
+                    a,
+                    b,
+                });
             }
             if let Some(o) = VPMinMaxOp::from_name(suffix) {
                 let a = self.value(names)?;
                 let b = self.value(names)?;
-                return Ok(Inst::VPMinMax { shape, op: o, a, b });
+                return Ok(Inst::VBin {
+                    op: VBinOp::PMinMax(shape, o),
+                    a,
+                    b,
+                });
             }
             if suffix == "fma" || suffix == "fnma" {
                 let a = self.value(names)?;
                 let b = self.value(names)?;
                 let c = self.value(names)?;
-                return Ok(Inst::VFma {
-                    shape,
-                    neg: suffix == "fnma",
+                return Ok(Inst::VTernary {
+                    op: VTernaryOp::Fma {
+                        shape,
+                        neg: suffix == "fnma",
+                    },
                     a,
                     b,
                     c,
@@ -3501,11 +3511,19 @@ impl<'a> Parser<'a> {
         } else if let Some(o) = VIntBinOp::from_name(suffix) {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VIntBin { shape, op: o, a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Int(shape, o),
+                a,
+                b,
+            });
         } else if let Some(o) = VICmpOp::from_name(suffix) {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VIntCmp { shape, op: o, a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::IntCmp(shape, o),
+                a,
+                b,
+            });
         } else if let Some(o) = VShiftOp::from_name(suffix) {
             let a = self.value(names)?;
             let amt = self.value(names)?;
@@ -3516,29 +3534,39 @@ impl<'a> Parser<'a> {
                 amt,
             });
         } else if let Some(o) = VIntUnOp::from_name(suffix) {
-            return Ok(Inst::VIntUn {
-                shape,
-                op: o,
+            return Ok(Inst::VUn {
+                op: VUnOp::Int(shape, o),
                 a: self.value(names)?,
             });
         } else if let Some(o) = VSatBinOp::from_name(suffix) {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VSatBin { shape, op: o, a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Sat(shape, o),
+                a,
+                b,
+            });
         } else if let Some(o) = VWidenOp::from_name(suffix) {
-            return Ok(Inst::VWiden {
-                shape,
-                op: o,
+            return Ok(Inst::VUn {
+                op: VUnOp::Widen(shape, o),
                 a: self.value(names)?,
             });
         } else if let Some(o) = VNarrowOp::from_name(suffix) {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VNarrow { shape, op: o, a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Narrow(shape, o),
+                a,
+                b,
+            });
         } else if suffix == "avgr_u" {
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::VAvgr { shape, a, b });
+            return Ok(Inst::VBin {
+                op: VBinOp::Avgr(shape),
+                a,
+                b,
+            });
         } else if let Some(rest) = suffix.strip_prefix("extmul_") {
             // rest = "<low|high>_<src-shape>_<s|u>"; the src shape is redundant (= shape.narrower).
             let parts: Vec<&str> = rest.split('_').collect();
@@ -3553,9 +3581,8 @@ impl<'a> Parser<'a> {
                 if let Some(op_w) = widen {
                     let a = self.value(names)?;
                     let b = self.value(names)?;
-                    return Ok(Inst::VExtMul {
-                        shape,
-                        op: op_w,
+                    return Ok(Inst::VBin {
+                        op: VBinOp::ExtMul(shape, op_w),
                         a,
                         b,
                     });
@@ -3570,9 +3597,8 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 if let Some(signed) = signed {
-                    return Ok(Inst::VExtAddPairwise {
-                        shape,
-                        signed,
+                    return Ok(Inst::VUn {
+                        op: VUnOp::ExtAddPairwise { shape, signed },
                         a: self.value(names)?,
                     });
                 }
@@ -3626,10 +3652,14 @@ impl<'a> Parser<'a> {
                 IntTy::I64 => Inst::ConstI64(v),
             });
         }
+        // v21 (#3491): `i32.eqz`/`i64.eqz` retired from IR/wire; kept as text parse sugar for
+        // `i32.eq v 0` / `i64.eq v 0` (so existing text producers like `temen-leng` keep parsing).
         if suffix == "eqz" {
-            return Ok(Inst::Eqz {
+            return Ok(Inst::IntCmpImm {
                 ty,
+                op: CmpOp::Eq,
                 a: self.value(names)?,
+                imm: 0,
             });
         }
         if let Some(o) = IntUnOp::from_name(suffix) {
@@ -3740,6 +3770,11 @@ impl<'a> Parser<'a> {
                     targets,
                     default,
                 }
+            }
+            "longjmp" => {
+                let buf = self.value(names)?;
+                let val = self.value(names)?;
+                PTerm::LongJmp { buf, val }
             }
             "unreachable" => PTerm::Unreachable,
             "return_call" => {

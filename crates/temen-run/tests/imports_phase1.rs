@@ -142,8 +142,8 @@ fn sig_mismatch_fails_verification() {
         panic!("sig mismatch must fail verify");
     };
     assert!(
-        err.contains("ImportSigMismatch"),
-        "error is the verifier's manifest sig check: {err}"
+        err.contains("CallArgCountMismatch"),
+        "error is the verifier's call-arg check against the manifest sig: {err}"
     );
 }
 

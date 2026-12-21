@@ -4466,36 +4466,27 @@ const EH_EXNOBJ_SIZE: u64 = 64;
 const EH_REGION_SIZE: u64 = EH_EXNOBJ_O + EH_EXNOBJ_SIZE;
 
 /// A libc/POSIX function the on-ramp binds to a host capability: the import `name` the host resolves
-/// (via `default_cap_resolver`), the op `sig` (the **capability ABI**, not the C prototype), and how
-/// many leading C args to drop (the POSIX `fd`, which the import slot subsumes — the endpoint is
-/// selected by the binding, not the fd).
+/// (via `default_cap_resolver`), and how many leading C args to drop (the POSIX `fd`, which the
+/// import slot subsumes — the endpoint is selected by the binding, not the fd).
 struct CapSpec {
     name: &'static str,
-    sig: temen_ir::FuncType,
     drop_args: usize,
 }
 
 /// The reference powerbox binding for a libc/POSIX function name, or `None` if it is not a bound
-/// capability (so it stays an ordinary direct call / a fail-closed `Unsupported`). The op signatures
-/// match `temen-run`'s `default_cap_resolver`: `write`/`read` are `Stream` (`(i64 buf, i64 len) ->
-/// (i64)`, the `fd` dropped — the handle is the endpoint), `exit` is `Exit` (`(i32) -> ()`).
+/// capability (so it stays an ordinary direct call / a fail-closed `Unsupported`).
 fn cap_spec(name: &str) -> Option<CapSpec> {
-    use ValType::{I32, I64};
-    let ft = |params: Vec<ValType>, results: Vec<ValType>| temen_ir::FuncType { params, results };
     Some(match name {
         "write" => CapSpec {
             name: "write",
-            sig: ft(vec![I64, I64], vec![I64]),
             drop_args: 1,
         },
         "read" => CapSpec {
             name: "read",
-            sig: ft(vec![I64, I64], vec![I64]),
             drop_args: 1,
         },
         "exit" | "_exit" | "_Exit" => CapSpec {
             name: "exit",
-            sig: ft(vec![I32], vec![]),
             drop_args: 0,
         },
         // Direct guest access to the powerbox streams: `long __vm_stream_write(long buf, long len)` /
@@ -4506,12 +4497,10 @@ fn cap_spec(name: &str) -> Option<CapSpec> {
         // since a defined `write` shadows the recognizer.
         "__vm_stream_write" => CapSpec {
             name: "write",
-            sig: ft(vec![I64, I64], vec![I64]),
             drop_args: 0,
         },
         "__vm_stream_read" => CapSpec {
             name: "read",
-            sig: ft(vec![I64, I64], vec![I64]),
             drop_args: 0,
         },
         // `long __vm_write_stderr(long buf, long len)` — the powerbox stderr stream, a *second*
@@ -4519,7 +4508,6 @@ fn cap_spec(name: &str) -> Option<CapSpec> {
         // stderr handle). The temen `std` PAL routes `Stderr` here so `eprintln!` captures separately.
         "__vm_write_stderr" => CapSpec {
             name: "stderr",
-            sig: ft(vec![I64, I64], vec![I64]),
             drop_args: 0,
         },
         _ => return None,
@@ -6127,9 +6115,8 @@ fn synth_eh_unwind() -> Func {
                 b: 8,
             }, // v9 = buf = bufs_base + off
             Inst::ConstI32(1), // v10
-            Inst::LongJmp { buf: 9, val: 10 },
         ],
-        term: Terminator::Unreachable,
+        term: Terminator::LongJmp { buf: 9, val: 10 },
     };
     Func {
         params: vec![ValType::I64],
@@ -9108,6 +9095,7 @@ impl Bdr {
     fn atomic_load32(&mut self, addr: ValIdx) -> u32 {
         self.push(Inst::AtomicLoad {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr,
             offset: 0,
         })
@@ -9116,6 +9104,7 @@ impl Bdr {
     fn atomic_cas32(&mut self, addr: ValIdx, expected: ValIdx, replacement: ValIdx) -> u32 {
         self.push(Inst::AtomicCmpxchg {
             ty: IntTy::I32,
+            order: Ordering::SeqCst,
             addr,
             expected,
             replacement,
@@ -13093,11 +13082,9 @@ fn lower_vm_builtin(
             if name != "__vm_unmap" {
                 args.push(ctx.operand_i32(vm_arg(c, 2)?)?); // prot
             }
-            let sig = ctx.intern_sig(import_sig(import)); // #922
             let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: imp,
                 op: 0,
-                sig,
                 args: args.into(),
             })));
             ctx.bind_dest(&c.dest, r);
@@ -13105,11 +13092,9 @@ fn lower_vm_builtin(
         }
         "__vm_page_size" => {
             let imp = ctx.import_of("vm_page_size")?;
-            let sig = ctx.intern_sig(import_sig("vm_page_size")); // #922
             let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: imp,
                 op: 0,
-                sig,
                 args: vec![].into(),
             })));
             ctx.bind_dest(&c.dest, r);
@@ -13162,11 +13147,9 @@ fn lower_vm_builtin(
             for i in 0..argc {
                 args.push(ctx.operand_i64(vm_arg(c, i)?)?);
             }
-            let sig = ctx.intern_sig(import_sig(import)); // #922
             let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: imp,
                 op: 0,
-                sig,
                 args: args.into(),
             })));
             ctx.bind_dest(&c.dest, r);
@@ -13179,11 +13162,9 @@ fn lower_vm_builtin(
         "__vm_region_create" => {
             let imp = ctx.import_of("vm_region_create")?;
             let len = ctx.operand_i64(vm_arg(c, 0)?)?;
-            let sig = ctx.intern_sig(import_sig("vm_region_create")); // #922
             let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: imp,
                 op: 0,
-                sig,
                 args: vec![len].into(),
             })));
             ctx.bind_dest(&c.dest, r);
@@ -13447,6 +13428,7 @@ fn lower_vm_builtin(
             let r = ctx.push(Inst::AtomicRmw {
                 ty,
                 op: AtomicRmwOp::Add,
+                order: Ordering::SeqCst,
                 addr,
                 value,
                 offset: 0,
@@ -13463,6 +13445,7 @@ fn lower_vm_builtin(
             let addr = ctx.operand_i64(vm_arg(c, 0)?)?;
             let r = ctx.push(Inst::AtomicLoad {
                 ty,
+                order: Ordering::SeqCst,
                 addr,
                 offset: 0,
             });
@@ -13483,6 +13466,7 @@ fn lower_vm_builtin(
             };
             ctx.push_effect(Inst::AtomicStore {
                 ty,
+                order: Ordering::SeqCst,
                 addr,
                 value,
                 offset: 0,
@@ -13495,6 +13479,7 @@ fn lower_vm_builtin(
             let replacement = ctx.operand_i32(vm_arg(c, 2)?)?;
             let r = ctx.push(Inst::AtomicCmpxchg {
                 ty: IntTy::I32,
+                order: Ordering::SeqCst,
                 addr,
                 expected,
                 replacement,
@@ -14063,7 +14048,6 @@ fn lower_iface_call(
     let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
         import,
         op,
-        sig: ctx.intern_sig(sig.clone()),
         args: args.into(),
     }));
     if c.dest.is_none() || n == 0 {
@@ -14105,11 +14089,9 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             args.push(ctx.operand_i64(a)?);
         }
         let returns = !sig.results.is_empty();
-        let sig = ctx.intern_sig(sig);
         let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
             import,
             op: 0,
-            sig,
             args: args.into(),
         }));
         if returns {
@@ -14127,11 +14109,9 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
         for (a, _attrs) in c.arguments.iter().skip(spec.drop_args) {
             args.push(ctx.operand(a)?);
         }
-        let sig = ctx.intern_sig(spec.sig); // #922
         let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
             import,
             op: 0,
-            sig,
             args: args.into(),
         }));
         // A non-void result (write/read) is a value to bind; `exit` is void (`push_effect`).
@@ -15305,6 +15285,7 @@ fn lower_inline_asm(
                 addr,
                 value,
                 offset: 0,
+                order: Ordering::SeqCst,
             }),
             AtomWidth::Narrow(w) => {
                 let opcode = if is_add {
@@ -15336,6 +15317,7 @@ fn lower_inline_asm(
                     expected,
                     replacement,
                     offset: 0,
+                    order: Ordering::SeqCst,
                 });
                 (old, expected, ty)
             }
@@ -15861,7 +15843,7 @@ fn emit_v128_sat(
     a: ValIdx,
     b: ValIdx,
 ) -> Result<ValIdx, Error> {
-    use temen_ir::{VIntBinOp, VSatBinOp, VShape};
+    use temen_ir::{VBinOp, VIntBinOp, VSatBinOp, VShape, VUnOp};
     if matches!(shape, VShape::I8x16 | VShape::I16x8) {
         let op = match base {
             "llvm.sadd.sat" => VSatBinOp::AddS,
@@ -15869,34 +15851,37 @@ fn emit_v128_sat(
             "llvm.ssub.sat" => VSatBinOp::SubS,
             _ => VSatBinOp::SubU,
         };
-        return Ok(ctx.push(Inst::VSatBin { shape, op, a, b }));
+        return Ok(ctx.push(Inst::VBin {
+            op: VBinOp::Sat(shape, op),
+            a,
+            b,
+        }));
     }
     match base {
         "llvm.usub.sat" => {
-            let m = ctx.push(Inst::VIntBin {
-                shape,
-                op: VIntBinOp::MaxU,
+            let m = ctx.push(Inst::VBin {
+                op: VBinOp::Int(shape, VIntBinOp::MaxU),
                 a,
                 b,
             });
-            Ok(ctx.push(Inst::VIntBin {
-                shape,
-                op: VIntBinOp::Sub,
+            Ok(ctx.push(Inst::VBin {
+                op: VBinOp::Int(shape, VIntBinOp::Sub),
                 a: m,
                 b,
             }))
         }
         "llvm.uadd.sat" => {
-            let nb = ctx.push(Inst::VNot { a: b });
-            let m = ctx.push(Inst::VIntBin {
-                shape,
-                op: VIntBinOp::MinU,
+            let nb = ctx.push(Inst::VUn {
+                op: VUnOp::Not,
+                a: b,
+            });
+            let m = ctx.push(Inst::VBin {
+                op: VBinOp::Int(shape, VIntBinOp::MinU),
                 a,
                 b: nb,
             });
-            Ok(ctx.push(Inst::VIntBin {
-                shape,
-                op: VIntBinOp::Add,
+            Ok(ctx.push(Inst::VBin {
+                op: VBinOp::Int(shape, VIntBinOp::Add),
                 a: m,
                 b,
             }))
@@ -16005,7 +15990,7 @@ fn lower_vec_int_intrinsic(
     };
 
     // Funnel shift / rotate (`llvm.fshl`/`llvm.fshr`): uniform constant splat lowers to native
-    // `VShift` + `VBitBin::Or` per chunk (#2682); per-lane amounts scalarize across all shapes.
+    // `VShift` + `VBinOp::Bit(Or)` per chunk (#2682); per-lane amounts scalarize across all shapes.
     if matches!(base, "llvm.fshl" | "llvm.fshr") {
         let is_fshl = base == "llvm.fshl";
         if let Some(amt) = const_splat_int(args[2]) {
@@ -16037,8 +16022,8 @@ fn lower_vec_int_intrinsic(
                     a: b,
                     amt: rv,
                 });
-                out_c.push(ctx.push(Inst::VBitBin {
-                    op: temen_ir::VBitBinOp::Or,
+                out_c.push(ctx.push(Inst::VBin {
+                    op: temen_ir::VBinOp::Bit(temen_ir::VBitBinOp::Or),
                     a: hi,
                     b: lo,
                 }));
@@ -16153,9 +16138,8 @@ fn lower_vec_int_intrinsic(
                 .iter()
                 .zip(&cb)
                 .map(|(&a, &b)| {
-                    ctx.push(Inst::VIntBin {
-                        shape,
-                        op: vop,
+                    ctx.push(Inst::VBin {
+                        op: temen_ir::VBinOp::Int(shape, vop),
                         a,
                         b,
                     })
@@ -16207,9 +16191,8 @@ fn lower_vec_int_intrinsic(
             let out_c: Vec<ValIdx> = ca
                 .iter()
                 .map(|&a| {
-                    ctx.push(Inst::VIntUn {
-                        shape,
-                        op: temen_ir::VIntUnOp::Abs,
+                    ctx.push(Inst::VUn {
+                        op: temen_ir::VUnOp::Int(shape, temen_ir::VIntUnOp::Abs),
                         a,
                     })
                 })
@@ -16243,7 +16226,15 @@ fn lower_vec_int_intrinsic(
         }
         "llvm.ctpop" if shape == temen_ir::VShape::I8x16 => {
             let (_, ca, ta) = vec_chunk_parts(ctx, args[0], types)?;
-            let out_c: Vec<ValIdx> = ca.iter().map(|&a| ctx.push(Inst::VPopcnt { a })).collect();
+            let out_c: Vec<ValIdx> = ca
+                .iter()
+                .map(|&a| {
+                    ctx.push(Inst::VUn {
+                        op: temen_ir::VUnOp::Popcnt,
+                        a,
+                    })
+                })
+                .collect();
             let out_t: Vec<ValIdx> = ta
                 .iter()
                 .map(|&l| {
@@ -17020,18 +17011,14 @@ fn lower_mem_intrinsic(ctx: &mut BlockCtx, c: &crate::ll::ast::Call) -> Result<b
         ctx.push_effect(Inst::MemFill { dst, val, len });
     } else {
         let src = ctx.operand_i64(args[1])?;
-        // `llvm.memmove` may overlap → overlap-safe `MemMove`; `llvm.memcpy` is non-overlapping.
-        if name.starts_with("llvm.memmove") {
-            ctx.push_effect(Inst::MemMove { dst, src, len });
-        } else {
-            ctx.push_effect(Inst::MemCopy { dst, src, len });
-        }
+        // `MemCopy` is overlap-safe (covers both `llvm.memcpy` and `llvm.memmove`).
+        ctx.push_effect(Inst::MemCopy { dst, src, len });
     }
     Ok(true)
 }
 
 /// Lower a float math intrinsic call to inline float ops (scalars, `<2 x float>`, 128-bit `v128`,
-/// and wide float vectors). `llvm.fma` (IEEE-required fused) lowers to `Inst::Fma`/`VFma`;
+/// and wide float vectors). `llvm.fma` (IEEE-required fused) lowers to `Inst::Fma`/`VTernary(Fma)`;
 /// `llvm.fmuladd` (contractible) stays unfused `fmul`+`fadd`, bit-equal to baseline native.
 /// Returns `Ok(true)` if handled (binding `c.dest`).
 fn lower_float_intrinsic(
@@ -17139,7 +17126,12 @@ fn lower_float_intrinsic(
                 };
                 let oc = ca
                     .iter()
-                    .map(|&a| ctx.push(Inst::VFloatUn { shape, op: vop, a }))
+                    .map(|&a| {
+                        ctx.push(Inst::VUn {
+                            op: temen_ir::VUnOp::Float(shape, vop),
+                            a,
+                        })
+                    })
                     .collect();
                 let ot = ta
                     .iter()
@@ -17163,9 +17155,8 @@ fn lower_float_intrinsic(
                     .iter()
                     .zip(&cb)
                     .map(|(&a, &b)| {
-                        ctx.push(Inst::VFloatBin {
-                            shape,
-                            op: vop,
+                        ctx.push(Inst::VBin {
+                            op: temen_ir::VBinOp::Float(shape, vop),
                             a,
                             b,
                         })
@@ -17193,9 +17184,8 @@ fn lower_float_intrinsic(
                     .zip(&cb)
                     .zip(&cc)
                     .map(|((&a, &b), &c)| {
-                        ctx.push(Inst::VFma {
-                            shape,
-                            neg: false,
+                        ctx.push(Inst::VTernary {
+                            op: temen_ir::VTernaryOp::Fma { shape, neg: false },
                             a,
                             b,
                             c,
@@ -17225,15 +17215,13 @@ fn lower_float_intrinsic(
                     .zip(&cb)
                     .zip(&cc)
                     .map(|((&a, &b), &c)| {
-                        let prod = ctx.push(Inst::VFloatBin {
-                            shape,
-                            op: VB::Mul,
+                        let prod = ctx.push(Inst::VBin {
+                            op: temen_ir::VBinOp::Float(shape, VB::Mul),
                             a,
                             b,
                         });
-                        ctx.push(Inst::VFloatBin {
-                            shape,
-                            op: VB::Add,
+                        ctx.push(Inst::VBin {
+                            op: temen_ir::VBinOp::Float(shape, VB::Add),
                             a: prod,
                             b: c,
                         })
@@ -17914,7 +17902,7 @@ fn lower_setjmp_call(
         "longjmp" | "siglongjmp" => {
             let buf = arg(ctx, 0)?;
             let val = arg(ctx, 1)?;
-            ctx.push(Inst::LongJmp { buf, val });
+            ctx.pending_tail = Some(Terminator::LongJmp { buf, val });
             Ok(true)
         }
         _ => Ok(false),
@@ -18647,11 +18635,9 @@ impl<'a> BlockCtx<'a> {
             return Ok(new_off);
         }
         let import = self.import_of("write")?;
-        let sig = self.intern_sig(import_sig("write")); // #922
         Ok(self.push(Inst::CallImport(Box::new(temen_ir::CallImport {
             import,
             op: 0,
-            sig,
             args: vec![buf, len].into(),
         }))))
     }
@@ -18786,12 +18772,13 @@ impl<'a> BlockCtx<'a> {
         Ok(parts)
     }
 
-    /// Emit the loads for a wide vector at `addr`: `full_chunks` 16-byte `V128Load`s at offsets
+    /// Emit the loads for a wide vector at `addr`: `full_chunks` 16-byte `v128.load`s at offsets
     /// `0,16,…`, then `tail_lanes` width-tagged scalar loads of the leftover lanes.
     fn wide_load(&mut self, addr: ValIdx, layout: WideLayout) -> Vec<ValIdx> {
         let mut parts = Vec::with_capacity(layout.nparts());
         for ci in 0..layout.full_chunks {
-            parts.push(self.push(Inst::V128Load {
+            parts.push(self.push(Inst::Load {
+                op: temen_ir::LoadOp::V128,
                 addr,
                 offset: (ci * 16) as u64,
             }));
@@ -18808,11 +18795,12 @@ impl<'a> BlockCtx<'a> {
         parts
     }
 
-    /// Emit the stores of a wide vector's `parts` to `addr`: `full_chunks` `V128Store`s at offsets
+    /// Emit the stores of a wide vector's `parts` to `addr`: `full_chunks` `v128.store`s at offsets
     /// `0,16,…`, then `tail_lanes` width-tagged scalar stores of the leftover lanes.
     fn wide_store(&mut self, addr: ValIdx, parts: &[ValIdx], layout: WideLayout) {
         for (ci, &value) in parts[..layout.full_chunks].iter().enumerate() {
-            self.push_effect(Inst::V128Store {
+            self.push_effect(Inst::Store {
+                op: temen_ir::StoreOp::V128,
                 addr,
                 value,
                 offset: (ci * 16) as u64,
@@ -19630,8 +19618,11 @@ fn translate_block(
         if let Some(dl) = instr.get_debug_loc() {
             dbg.map_range(func_idx, bi as u32, start, ctx.insts.len(), dl);
         }
+        if ctx.pending_tail.is_some() {
+            break;
+        }
     }
-    // If the tail call produced a `return_call` terminator, use it; otherwise lower the real
+    // If the tail call or noreturn `longjmp` produced a terminator, use it; otherwise lower the real
     // terminator. (A `tail`-marked call that routes to an import/builtin leaves `pending_tail` unset
     // and falls through to the ordinary `ret` here.)
     let term = match ctx.pending_tail.take() {
@@ -19673,6 +19664,35 @@ fn translate_block(
         defs.insert(v, Parts::Many(parts.iter().map(|&i| place(i)).collect()));
     }
     Ok((block, capture_ids))
+}
+
+/// Map an LLVM memory ordering to the Temen IR [`Ordering`].
+fn map_llvm_ordering(mo: crate::ll::ast::MemoryOrdering) -> Ordering {
+    use crate::ll::ast::MemoryOrdering as MO;
+    match mo {
+        MO::Acquire => Ordering::Acquire,
+        MO::Release => Ordering::Release,
+        MO::AcquireRelease => Ordering::AcqRel,
+        MO::Unordered | MO::Monotonic => Ordering::Relaxed,
+        MO::SequentiallyConsistent | MO::NotAtomic => Ordering::SeqCst,
+    }
+}
+
+/// Least upper bound of two orderings (for `cmpxchg`'s success + failure orderings).
+fn join_orderings(a: Ordering, b: Ordering) -> Ordering {
+    if matches!(a, Ordering::SeqCst) || matches!(b, Ordering::SeqCst) {
+        return Ordering::SeqCst;
+    }
+    let acq = matches!(a, Ordering::Acquire | Ordering::AcqRel)
+        || matches!(b, Ordering::Acquire | Ordering::AcqRel);
+    let rel = matches!(a, Ordering::Release | Ordering::AcqRel)
+        || matches!(b, Ordering::Release | Ordering::AcqRel);
+    match (acq, rel) {
+        (false, false) => Ordering::Relaxed,
+        (true, false) => Ordering::Acquire,
+        (false, true) => Ordering::Release,
+        (true, true) => Ordering::AcqRel,
+    }
 }
 
 /// The width class of an atomic operation's value type. `i32`/`i64`/pointer map to a native
@@ -19783,6 +19803,7 @@ fn lower_narrow_atomic_load(ctx: &mut BlockCtx, addr: ValIdx, w: u8) -> Result<V
         ty: IntTy::I32,
         addr: word,
         offset: 0,
+        order: Ordering::SeqCst,
     });
     let w64 = ctx.push(Inst::Convert {
         op: ConvOp::ExtendI32U,
@@ -20721,32 +20742,30 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
 
     // No-result instructions (effects only): handle and return early.
     if let I::Fence(f) = instr {
-        // A standalone atomic `fence <order>` (e.g. `Arc`'s acquire fence on drop) → `Inst::AtomicFence`
-        // (interp-honored; the JIT treats it as a no-op, like the other §12 ops). A single-thread-scoped
-        // fence maps the same — it still orders the executing vCPU's own accesses.
-        use crate::ll::ast::MemoryOrdering as MO;
-        let order = match f.atomicity.mem_ordering {
-            MO::Acquire => Ordering::Acquire,
-            MO::Release => Ordering::Release,
-            MO::AcquireRelease => Ordering::AcqRel,
-            MO::Unordered | MO::Monotonic => Ordering::Relaxed,
-            MO::SequentiallyConsistent | MO::NotAtomic => Ordering::SeqCst,
-        };
+        // A standalone atomic `fence <order>` (e.g. `Arc`'s acquire fence on drop) → `Inst::AtomicFence`.
+        let order = map_llvm_ordering(f.atomicity.mem_ordering);
         ctx.push_effect(Inst::AtomicFence { order });
         return Ok(());
     }
     if let I::Store(st) = instr {
-        // A `store atomic` (seq-cst): a native `iN.atomic.store` for i32/i64, or the narrow path for
+        // A `store atomic`: a native `iN.atomic.store` for i32/i64, or the narrow path for
         // i8/i16 (an `xchg` CAS loop over the enclosing word, discarding the old value).
-        if st.atomicity.is_some() {
+        if let Some(atom) = &st.atomicity {
             let addr = ctx.operand(&st.address)?;
             let value = ctx.operand(&st.value)?;
+            let ord = map_llvm_ordering(atom.mem_ordering);
+            let order = if ord.valid_for_store() {
+                ord
+            } else {
+                Ordering::SeqCst
+            };
             match atom_width(st.value.get_type(types).as_ref())? {
                 AtomWidth::Wide(ty) => ctx.push_effect(Inst::AtomicStore {
                     ty,
                     addr,
                     value,
                     offset: 0,
+                    order,
                 }),
                 AtomWidth::Narrow(w) => {
                     lower_narrow_atomic_rmw(ctx, addr, value, w, NARROW_RMW_XCHG)?;
@@ -20843,7 +20862,8 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         let value = ctx.operand(&st.value)?;
         // A 128-bit vector store is a 16-byte `v128.store`; everything else is a width-tagged `store`.
         if vec128_shape(st.value.get_type(types).as_ref()).is_some() {
-            ctx.push_effect(Inst::V128Store {
+            ctx.push_effect(Inst::Store {
+                op: temen_ir::StoreOp::V128,
                 addr,
                 value,
                 offset,
@@ -20863,12 +20883,16 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         }
         return Ok(());
     }
-    // `cmpxchg` (seq-cst) yields a `{ iN old, i1 success }` pair (§3a multi-result). The CAS gives the
+    // `cmpxchg` yields a `{ iN old, i1 success }` pair (§3a multi-result). The CAS gives the
     // old value; success is `old == expected`. i32/i64 → `iN.atomic.cmpxchg`; i8/i16 → the narrow CAS.
     if let I::CmpXchg(cx) = instr {
         let addr = ctx.operand(&cx.address)?;
         let expected = ctx.operand(&cx.expected)?;
         let replacement = ctx.operand(&cx.replacement)?;
+        let order = join_orderings(
+            map_llvm_ordering(cx.atomicity.mem_ordering),
+            map_llvm_ordering(cx.failure_memory_ordering),
+        );
         let (old, exp_cmp, cmp_ty) = match atom_width(cx.expected.get_type(types).as_ref())? {
             AtomWidth::Wide(ty) => {
                 let old = ctx.push(Inst::AtomicCmpxchg {
@@ -20877,6 +20901,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                     expected,
                     replacement,
                     offset: 0,
+                    order,
                 });
                 (old, expected, ty)
             }
@@ -21185,7 +21210,6 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                         let handle = ctx.push(Inst::ConstI32(0));
                         Inst::CallSym(Box::new(temen_ir::CallSym {
                             import,
-                            sig,
                             handle,
                             args: args.into(),
                         }))
@@ -21473,12 +21497,23 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         }
         I::Load(l) => {
             let (addr, offset) = ctx.address(&l.address)?;
-            // A `load atomic` (seq-cst): a native `iN.atomic.load` for i32/i64; for i8/i16, an
+            // A `load atomic`: a native `iN.atomic.load` for i32/i64; for i8/i16, an
             // atomic load of the enclosing aligned 32-bit word then extract the field — atomic for
             // the narrow value (no CAS needed: a single aligned word read sees a consistent byte).
-            if l.atomicity.is_some() {
+            if let Some(atom) = &l.atomicity {
+                let ord = map_llvm_ordering(atom.mem_ordering);
+                let order = if ord.valid_for_load() {
+                    ord
+                } else {
+                    Ordering::SeqCst
+                };
                 let v = match atom_width(l.loaded_ty.as_ref())? {
-                    AtomWidth::Wide(ty) => ctx.push(Inst::AtomicLoad { ty, addr, offset }),
+                    AtomWidth::Wide(ty) => ctx.push(Inst::AtomicLoad {
+                        ty,
+                        addr,
+                        offset,
+                        order,
+                    }),
                     AtomWidth::Narrow(w) => {
                         let addr = ctx.at(addr, offset as i64);
                         lower_narrow_atomic_load(ctx, addr, w)?
@@ -21486,7 +21521,14 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                 };
                 (&l.dest, v)
             } else if vec128_shape(l.loaded_ty.as_ref()).is_some() {
-                (&l.dest, ctx.push(Inst::V128Load { addr, offset }))
+                (
+                    &l.dest,
+                    ctx.push(Inst::Load {
+                        op: temen_ir::LoadOp::V128,
+                        addr,
+                        offset,
+                    }),
+                )
             } else if let Some(bits) = nonstd_int_bits(l.loaded_ty.as_ref()) {
                 // Non-power-of-two integer load (17..=31 in `i32`, 33..=63 in `i64`, e.g. an `i24`
                 // C bitfield or `i56` Rust niche-discriminant field): read the enclosing container
@@ -21536,12 +21578,13 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                 (&l.dest, ctx.push(Inst::Load { op, addr, offset }))
             }
         }
-        // `atomicrmw <op>` (seq-cst), yielding the old value. i32/i64 with a natively-supported op
+        // `atomicrmw <op>`, yielding the old value. i32/i64 with a natively-supported op
         // → `iN.atomic.rmw`; i8/i16 (or any width via the op map) → the narrow CAS loop. Unsupported
         // ops (nand/min/max/float) fail-closed for now.
         I::AtomicRMW(rmw) => {
             let addr = ctx.operand(&rmw.address)?;
             let value = ctx.operand(&rmw.value)?;
+            let order = map_llvm_ordering(rmw.atomicity.mem_ordering);
             let v = match atom_width(rmw.value.get_type(types).as_ref())? {
                 AtomWidth::Wide(ty) => {
                     let op = rmw_op(rmw.operation).ok_or_else(|| {
@@ -21553,6 +21596,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                         addr,
                         value,
                         offset: 0,
+                        order,
                     })
                 }
                 AtomWidth::Narrow(w) => {
@@ -21841,9 +21885,8 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                 let oc = ca
                     .iter()
                     .map(|&a| {
-                        ctx.push(Inst::VFloatUn {
-                            shape,
-                            op: temen_ir::VFloatUnOp::Neg,
+                        ctx.push(Inst::VUn {
+                            op: temen_ir::VUnOp::Float(shape, temen_ir::VFloatUnOp::Neg),
                             a,
                         })
                     })
@@ -22255,14 +22298,13 @@ fn wide_int_binop(
     let mut out = Vec::with_capacity(layout.nparts());
     for i in 0..layout.full_chunks {
         out.push(ctx.push(match chunk {
-            WIntChunk::Arith(op) => Inst::VIntBin {
-                shape: layout.shape,
-                op,
+            WIntChunk::Arith(op) => Inst::VBin {
+                op: temen_ir::VBinOp::Int(layout.shape, op),
                 a: pa[i],
                 b: pb[i],
             },
-            WIntChunk::Bit(op) => Inst::VBitBin {
-                op,
+            WIntChunk::Bit(op) => Inst::VBin {
+                op: temen_ir::VBinOp::Bit(op),
                 a: pa[i],
                 b: pb[i],
             },
@@ -22406,9 +22448,8 @@ fn wide_float_binop(
     let tail_ty = float_ty(layout.shape.lane_val())?;
     let mut out = Vec::with_capacity(layout.nparts());
     for i in 0..layout.full_chunks {
-        out.push(ctx.push(Inst::VFloatBin {
-            shape: layout.shape,
-            op: vop,
+        out.push(ctx.push(Inst::VBin {
+            op: temen_ir::VBinOp::Float(layout.shape, vop),
             a: pa[i],
             b: pb[i],
         }));
@@ -23471,36 +23512,33 @@ fn bin<'d>(
         let av = ctx.operand(a)?;
         let bv = ctx.operand(b)?;
         let inst = match op {
-            BinOp::Add => Inst::VIntBin {
-                shape,
-                op: temen_ir::VIntBinOp::Add,
+            BinOp::Add => Inst::VBin {
+                op: temen_ir::VBinOp::Int(shape, temen_ir::VIntBinOp::Add),
                 a: av,
                 b: bv,
             },
-            BinOp::Sub => Inst::VIntBin {
-                shape,
-                op: temen_ir::VIntBinOp::Sub,
+            BinOp::Sub => Inst::VBin {
+                op: temen_ir::VBinOp::Int(shape, temen_ir::VIntBinOp::Sub),
                 a: av,
                 b: bv,
             },
-            BinOp::Mul => Inst::VIntBin {
-                shape,
-                op: temen_ir::VIntBinOp::Mul,
+            BinOp::Mul => Inst::VBin {
+                op: temen_ir::VBinOp::Int(shape, temen_ir::VIntBinOp::Mul),
                 a: av,
                 b: bv,
             },
-            BinOp::And => Inst::VBitBin {
-                op: temen_ir::VBitBinOp::And,
+            BinOp::And => Inst::VBin {
+                op: temen_ir::VBinOp::Bit(temen_ir::VBitBinOp::And),
                 a: av,
                 b: bv,
             },
-            BinOp::Or => Inst::VBitBin {
-                op: temen_ir::VBitBinOp::Or,
+            BinOp::Or => Inst::VBin {
+                op: temen_ir::VBinOp::Bit(temen_ir::VBitBinOp::Or),
                 a: av,
                 b: bv,
             },
-            BinOp::Xor => Inst::VBitBin {
-                op: temen_ir::VBitBinOp::Xor,
+            BinOp::Xor => Inst::VBin {
+                op: temen_ir::VBinOp::Bit(temen_ir::VBitBinOp::Xor),
                 a: av,
                 b: bv,
             },
@@ -23681,9 +23719,8 @@ fn fp_binop<'d>(
         let b = ctx.operand(o1)?;
         return Ok((
             dest,
-            ctx.push(Inst::VFloatBin {
-                shape,
-                op: vfbin_op(op)?,
+            ctx.push(Inst::VBin {
+                op: temen_ir::VBinOp::Float(shape, vfbin_op(op)?),
                 a,
                 b,
             }),
@@ -24512,9 +24549,8 @@ fn try_native_vwiden(
             a: zero,
             b: packed,
         });
-        let res = ctx.push(Inst::VWiden {
-            shape: temen_ir::VShape::I64x2,
-            op: lo,
+        let res = ctx.push(Inst::VUn {
+            op: temen_ir::VUnOp::Widen(temen_ir::VShape::I64x2, lo),
             a: v,
         });
         finish(ctx, dest, res)?;
@@ -24560,23 +24596,20 @@ fn try_native_vwiden(
         if active_bytes < 16 {
             // All live lanes sit in the low half of `parts[0]`, so a single low widen doubles
             // their width in place without splitting into two `v128` chunks yet.
-            parts[0] = ctx.push(Inst::VWiden {
-                shape: next_lane,
-                op: lo,
+            parts[0] = ctx.push(Inst::VUn {
+                op: temen_ir::VUnOp::Widen(next_lane, lo),
                 a: parts[0],
             });
             active_bytes *= 2;
         } else {
             let mut next = Vec::with_capacity(parts.len() * 2);
             for c in parts {
-                next.push(ctx.push(Inst::VWiden {
-                    shape: next_lane,
-                    op: lo,
+                next.push(ctx.push(Inst::VUn {
+                    op: temen_ir::VUnOp::Widen(next_lane, lo),
                     a: c,
                 }));
-                next.push(ctx.push(Inst::VWiden {
-                    shape: next_lane,
-                    op: hi,
+                next.push(ctx.push(Inst::VUn {
+                    op: temen_ir::VUnOp::Widen(next_lane, hi),
                     a: c,
                 }));
             }
@@ -24787,6 +24820,7 @@ fn try_native_vfp_convert(
         _ => None,
     };
     if let Some(op) = op_1to1 {
+        let vop = temen_ir::VUnOp::Convert(op);
         if is_vec2(from_ty) && is_vec2(to_type) {
             let packed = ctx.operand(operand)?;
             let zero = ctx.push(Inst::ConstV128([0u8; 16]));
@@ -24796,7 +24830,7 @@ fn try_native_vfp_convert(
                 a: zero,
                 b: packed,
             });
-            let conv = ctx.push(Inst::VConvert { op, a: v });
+            let conv = ctx.push(Inst::VUn { op: vop, a: v });
             let out = ctx.push(Inst::ExtractLane {
                 shape: VShape::I64x2,
                 lane: 0,
@@ -24808,7 +24842,7 @@ fn try_native_vfp_convert(
         }
         if vec128_shape(from_ty).is_some() {
             let v = ctx.operand(operand)?;
-            let r = ctx.push(Inst::VConvert { op, a: v });
+            let r = ctx.push(Inst::VUn { op: vop, a: v });
             finish(ctx, dest, r)?;
             return Ok(true);
         }
@@ -24817,7 +24851,7 @@ fn try_native_vfp_convert(
                 let parts = ctx.wide_operand(operand, layout)?;
                 let out: Vec<ValIdx> = parts
                     .into_iter()
-                    .map(|c| ctx.push(Inst::VConvert { op, a: c }))
+                    .map(|c| ctx.push(Inst::VUn { op: vop, a: c }))
                     .collect();
                 ctx.bind_wide(dest, out);
                 return Ok(true);
@@ -24835,6 +24869,7 @@ fn try_native_vfp_convert(
         _ => None,
     };
     if let Some(op) = op_widen {
+        let vop = temen_ir::VUnOp::Convert(op);
         if is_vec2(from_ty) && vec128_shape(to_type) == Some(VShape::F64x2) {
             let packed = ctx.operand(operand)?;
             let zero = ctx.push(Inst::ConstV128([0u8; 16]));
@@ -24844,7 +24879,7 @@ fn try_native_vfp_convert(
                 a: zero,
                 b: packed,
             });
-            let r = ctx.push(Inst::VConvert { op, a: v });
+            let r = ctx.push(Inst::VUn { op: vop, a: v });
             finish(ctx, dest, r)?;
             return Ok(true);
         }
@@ -24863,13 +24898,13 @@ fn try_native_vfp_convert(
             const HI_TO_LO: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15];
             let mut out = Vec::with_capacity(parts.len() * 2);
             for c in parts {
-                out.push(ctx.push(Inst::VConvert { op, a: c }));
+                out.push(ctx.push(Inst::VUn { op: vop, a: c }));
                 let hi = ctx.push(Inst::Shuffle {
                     lanes: Box::new(HI_TO_LO),
                     a: c,
                     b: c,
                 });
-                out.push(ctx.push(Inst::VConvert { op, a: hi }));
+                out.push(ctx.push(Inst::VUn { op: vop, a: hi }));
             }
             ctx.bind_wide(dest, out);
             return Ok(true);
@@ -24886,9 +24921,10 @@ fn try_native_vfp_convert(
         _ => None,
     };
     if let Some(op) = op_narrow {
+        let vop = temen_ir::VUnOp::Convert(op);
         if vec128_shape(from_ty) == Some(VShape::F64x2) && is_vec2(to_type) {
             let v = ctx.operand(operand)?;
-            let conv = ctx.push(Inst::VConvert { op, a: v });
+            let conv = ctx.push(Inst::VUn { op: vop, a: v });
             let packed = ctx.push(Inst::ExtractLane {
                 shape: VShape::I64x2,
                 lane: 0,
@@ -24907,8 +24943,14 @@ fn try_native_vfp_convert(
                 let parts = ctx.wide_operand(operand, layout)?;
                 let mut out = Vec::with_capacity(parts.len() / 2);
                 for pair in parts.chunks_exact(2) {
-                    let d0 = ctx.push(Inst::VConvert { op, a: pair[0] });
-                    let d1 = ctx.push(Inst::VConvert { op, a: pair[1] });
+                    let d0 = ctx.push(Inst::VUn {
+                        op: vop,
+                        a: pair[0],
+                    });
+                    let d1 = ctx.push(Inst::VUn {
+                        op: vop,
+                        a: pair[1],
+                    });
                     out.push(ctx.push(Inst::Shuffle {
                         lanes: Box::new(MERGE_LO),
                         a: d0,

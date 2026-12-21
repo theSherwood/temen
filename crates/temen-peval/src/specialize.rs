@@ -1203,7 +1203,7 @@ impl<'a> Source<'a> {
         let m = self.module;
         let src = m.funcs.get(f as usize)?;
         let read = self.read[f as usize].get_or_init(|| {
-            let types = |g: &Func| func_value_types(g, &m.funcs, &m.types, m.memory.is_some());
+            let types = |g: &Func| func_value_types(g, &m.funcs, &m.imports, &m.types);
             if src.blocks.iter().all(|b| b.captures.is_empty()) {
                 return Read {
                     local: None,
@@ -2252,6 +2252,7 @@ impl Spec<'_> {
                 // An `unreachable` callee path must become a real residual terminator — only the CFG
                 // path can emit one — so hand off.
                 Terminator::Unreachable => return Err(InlineErr::NeedsCfg),
+                Terminator::LongJmp { .. } => return Err(InlineErr::Spec(SpecError::Unsupported)),
                 // An indirect tail call whose index resolves to a constant callee is itself inlined.
                 Terminator::ReturnCallIndirect { ty, idx, args } => {
                     let callee = self
@@ -2366,21 +2367,6 @@ impl Spec<'_> {
                 }
                 let a = materialize(av, out, rnext);
                 out.push(Inst::IntUn { ty, op, a });
-                Abs::Dyn(bump(rnext))
-            }
-            Inst::Eqz { ty, a } => {
-                let av = env[a as usize];
-                if let Abs::Const(x) = av {
-                    let z = match ty {
-                        IntTy::I32 => x.as_i32().map(|v| v == 0),
-                        IntTy::I64 => x.as_i64().map(|v| v == 0),
-                    };
-                    if let Some(b) = z {
-                        return Ok(Some(Abs::Const(Known::I32(b as i32))));
-                    }
-                }
-                let a = materialize(av, out, rnext);
-                out.push(Inst::Eqz { ty, a });
                 Abs::Dyn(bump(rnext))
             }
             Inst::Convert { op, a } => {
@@ -2949,6 +2935,7 @@ impl Spec<'_> {
                 }
             },
             Terminator::Unreachable => Terminator::Unreachable,
+            Terminator::LongJmp { .. } => return Err(SpecError::Unsupported),
             // A direct tail call.
             Terminator::ReturnCall { func: callee, args } => {
                 let args_abs: Vec<Abs> = args.iter().map(|&a| env[a as usize]).collect();
@@ -3612,6 +3599,7 @@ fn store_width(op: StoreOp) -> u32 {
         StoreOp::I64 | StoreOp::F64 => 8,
         StoreOp::I32_8 | StoreOp::I64_8 => 1,
         StoreOp::I32_16 | StoreOp::I64_16 => 2,
+        StoreOp::V128 => 16,
     }
 }
 

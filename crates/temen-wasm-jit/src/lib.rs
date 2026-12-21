@@ -75,7 +75,7 @@
 use temen_ir::cap_id;
 use temen_ir::{
     AtomicRmwOp, BinOp, Block, Captured, CmpOp, ConvOp, Func, FuncType, Inst, IntTy, IntUnOp,
-    LoadOp, Module, StoreOp, Terminator, TypeEntry, ValType,
+    LoadOp, Module, StoreOp, Terminator, TypeEntry, VBinOp, VReduceOp, VTernaryOp, VUnOp, ValType,
 };
 
 /// Resolve an interned call type index (#922) to its [`FuncType`] — the index a call variant
@@ -458,6 +458,7 @@ fn load_op(op: LoadOp) -> Result<(u8, u64, ValType), Error> {
         LoadOp::I64_16U => (0x33, 2, ValType::I64),
         LoadOp::I64_32S => (0x34, 4, ValType::I64),
         LoadOp::I64_32U => (0x35, 4, ValType::I64),
+        LoadOp::V128 => return Err(Error::Unsupported("v128.load uses emit_softmmu_v128_load")),
     })
 }
 
@@ -526,6 +527,11 @@ fn store_op(op: StoreOp) -> Result<(u8, u64), Error> {
         StoreOp::I64_8 => (0x3c, 1),
         StoreOp::I64_16 => (0x3d, 2),
         StoreOp::I64_32 => (0x3e, 4),
+        StoreOp::V128 => {
+            return Err(Error::Unsupported(
+                "v128.store uses emit_softmmu_v128_store",
+            ))
+        }
     })
 }
 
@@ -903,7 +909,7 @@ fn block_value_types(
         // Gate instructions outside the v1 wasm-JIT subset (they stay on the interpreter tier).
         match inst {
             Inst::Fma { .. } => return Err(Error::Unsupported("scalar fma (no core-wasm op)")),
-            Inst::Load { op, .. } => {
+            Inst::Load { op, .. } if *op != LoadOp::V128 => {
                 let _ = load_op(*op)?;
             }
             Inst::CapCall(_)
@@ -926,9 +932,13 @@ fn block_value_types(
             | Inst::MemoryWait { .. }
             | Inst::MemoryNotify { .. }
             | Inst::SetJmp { .. }
-            | Inst::LongJmp { .. }
-            | Inst::VFma { .. }
-            | Inst::VDotI8 { .. } => {
+            | Inst::VTernary {
+                op: VTernaryOp::Fma { .. },
+                ..
+            }
+            | Inst::VBin {
+                op: VBinOp::DotI8, ..
+            } => {
                 return Err(Error::Unsupported("instruction outside the v1 subset"));
             }
             _ => {}
@@ -936,6 +946,7 @@ fn block_value_types(
         let res = inst
             .result_types(
                 |func| m.funcs.get(func as usize).map(|f| f.results.as_slice()),
+                &m.imports,
                 &m.types,
                 |a| tys.get(a as usize).copied(),
             )
@@ -1283,7 +1294,7 @@ pub fn est_emitted_size(f: &Func) -> usize {
                 .iter()
                 .map(|i| match i {
                     Inst::Load { .. } | Inst::Store { .. } => 128,
-                    Inst::MemCopy { .. } | Inst::MemMove { .. } | Inst::MemFill { .. } => 256,
+                    Inst::MemCopy { .. } | Inst::MemFill { .. } => 256,
                     _ => 24,
                 })
                 .sum();
@@ -1606,14 +1617,11 @@ fn interp_leaf(f: &Func) -> bool {
                 Inst::Load { .. }
                         | Inst::Store { .. }
                         | Inst::MemCopy { .. }
-                        | Inst::MemMove { .. }
                         | Inst::MemFill { .. }
                         | Inst::AtomicLoad { .. }
                         | Inst::AtomicStore { .. }
                         | Inst::AtomicRmw { .. }
                         | Inst::AtomicCmpxchg { .. }
-                        | Inst::V128Load { .. }
-                        | Inst::V128Store { .. }
                         // calls (a true leaf only — transitive tiers are a later refinement),
                         | Inst::Call { .. }
                         | Inst::CallIndirect(_)
@@ -2079,7 +2087,8 @@ pub fn compile_module_split(
 pub fn outline_cap_calls(m: &mut Module) {
     let base = m.funcs.len() as u32;
     let mut wrappers: Vec<Func> = Vec::new();
-    // #922: snapshot the type section so interned call sigs resolve while `m.funcs` is borrowed mut.
+    // #922: snapshot the type & import sections so call sigs resolve while `m.funcs` is borrowed mut.
+    let imports = m.imports.clone();
     let types = m.types.clone();
     for f in &mut m.funcs {
         for b in &mut f.blocks {
@@ -2131,16 +2140,13 @@ pub fn outline_cap_calls(m: &mut Module) {
                         args: call_args.into(),
                     };
                 } else if let Inst::CallImport(c) = inst {
-                    let temen_ir::CallImport {
-                        import,
-                        op,
-                        sig,
-                        args,
-                    } = &**c;
+                    let temen_ir::CallImport { import, op, args } = &**c;
                     let g = base + wrappers.len() as u32;
-                    let ft = sig_of(&types, *sig); // #922: resolve interned call type index
-                                                   // Wrapper shape (v8): (...sig.params) -> sig.results — no handle operand;
-                                                   // the import index is an immediate, so it stays baked into the wrapper body.
+                    let ft = temen_ir::import_op_sig_idx(&imports, &types, *import, *op)
+                        .map(|(_, ft)| ft)
+                        .unwrap_or_else(|| sig_of(&types, u32::MAX));
+                    // Wrapper shape (v8): (...sig.params) -> sig.results — no handle operand;
+                    // the import index is an immediate, so it stays baked into the wrapper body.
                     let params = ft.params.clone();
                     let nparams = params.len() as u32;
                     let wrapper_args: Vec<u32> = (0..nparams).collect();
@@ -2153,7 +2159,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                         insts: vec![Inst::CallImport(Box::new(temen_ir::CallImport {
                             import: *import,
                             op: *op,
-                            sig: *sig,
                             args: wrapper_args.into(),
                         }))],
                         term: Terminator::Return(ret),
@@ -2171,15 +2176,16 @@ pub fn outline_cap_calls(m: &mut Module) {
                 } else if let Inst::CallSym(c) = inst {
                     let temen_ir::CallSym {
                         import,
-                        sig,
                         handle,
                         args,
                     } = &**c;
                     let g = base + wrappers.len() as u32;
-                    let ft = sig_of(&types, *sig); // #922: resolve interned call type index
-                                                   // §7/§22 symbolic call: same shape as the old handle-carrying form —
-                                                   // (handle: i32, ...sig.params) -> sig.results; the dispatch ignores the
-                                                   // handle, but it is a live call-site register to thread through.
+                    let ft = temen_ir::import_op_sig_idx(&imports, &types, *import, 0)
+                        .map(|(_, ft)| ft)
+                        .unwrap_or_else(|| sig_of(&types, u32::MAX));
+                    // §7/§22 symbolic call: same shape as the old handle-carrying form —
+                    // (handle: i32, ...sig.params) -> sig.results; the dispatch ignores the
+                    // handle, but it is a live call-site register to thread through.
                     let mut params = Vec::with_capacity(1 + ft.params.len());
                     params.push(ValType::I32);
                     params.extend(ft.params.iter().copied());
@@ -2193,7 +2199,6 @@ pub fn outline_cap_calls(m: &mut Module) {
                         params: params.clone(),
                         insts: vec![Inst::CallSym(Box::new(temen_ir::CallSym {
                             import: *import,
-                            sig: *sig,
                             handle: 0,
                             args: wrapper_args.into(),
                         }))],
@@ -5032,10 +5037,7 @@ fn touches_memory(f: &Func) -> bool {
                     | Inst::AtomicRmw { .. }
                     | Inst::AtomicCmpxchg { .. }
                     | Inst::MemCopy { .. }
-                    | Inst::MemMove { .. }
                     | Inst::MemFill { .. }
-                    | Inst::V128Load { .. }
-                    | Inst::V128Store { .. }
             )
         })
     })
@@ -5594,21 +5596,20 @@ fn emit_block_body(
             }
             Inst::IntCmpImm { ty, op, a, imm } => {
                 get(code, cx, *a);
-                imm_const(code, *ty, *imm);
-                code.push(intcmp_opcode(*ty, *op));
+                if *op == CmpOp::Eq && *imm == 0 {
+                    code.push(match ty {
+                        IntTy::I32 => 0x45,
+                        IntTy::I64 => 0x50,
+                    });
+                } else {
+                    imm_const(code, *ty, *imm);
+                    code.push(intcmp_opcode(*ty, *op));
+                }
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::IntUn { ty, op, a } => {
                 get(code, cx, *a);
                 code.push(intun_opcode(*ty, *op)?);
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::Eqz { ty, a } => {
-                get(code, cx, *a);
-                code.push(match ty {
-                    IntTy::I32 => 0x45,
-                    IntTy::I64 => 0x50,
-                });
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::Convert { op, a } => {
@@ -5655,20 +5656,32 @@ fn emit_block_body(
             Inst::Load {
                 op, addr, offset, ..
             } => {
-                let (_, width, _) = load_op(*op)?;
                 let helpers = cx
                     .softmmu
                     .expect("SoftMMU helpers present whenever function touches memory");
-                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
-                softmmu::emit_softmmu_load(
-                    cx,
-                    code,
-                    *op,
-                    cx.local_of[k][*addr as usize],
-                    *offset,
-                    aligned,
-                    helpers,
-                )?;
+                if *op == LoadOp::V128 {
+                    let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
+                    softmmu::emit_softmmu_v128_load(
+                        cx,
+                        code,
+                        cx.local_of[k][*addr as usize],
+                        *offset,
+                        aligned,
+                        helpers,
+                    );
+                } else {
+                    let (_, width, _) = load_op(*op)?;
+                    let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
+                    softmmu::emit_softmmu_load(
+                        cx,
+                        code,
+                        *op,
+                        cx.local_of[k][*addr as usize],
+                        *offset,
+                        aligned,
+                        helpers,
+                    )?;
+                }
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::Store {
@@ -5678,21 +5691,34 @@ fn emit_block_body(
                 offset,
                 ..
             } => {
-                let (_, width) = store_op(*op)?;
                 let helpers = cx
                     .softmmu
                     .expect("SoftMMU helpers present whenever function touches memory");
-                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
-                softmmu::emit_softmmu_store(
-                    cx,
-                    code,
-                    *op,
-                    cx.local_of[k][*addr as usize],
-                    cx.local_of[k][*value as usize],
-                    *offset,
-                    aligned,
-                    helpers,
-                )?;
+                if *op == StoreOp::V128 {
+                    let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
+                    softmmu::emit_softmmu_v128_store(
+                        cx,
+                        code,
+                        cx.local_of[k][*addr as usize],
+                        cx.local_of[k][*value as usize],
+                        *offset,
+                        aligned,
+                        helpers,
+                    );
+                } else {
+                    let (_, width) = store_op(*op)?;
+                    let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, width);
+                    softmmu::emit_softmmu_store(
+                        cx,
+                        code,
+                        *op,
+                        cx.local_of[k][*addr as usize],
+                        cx.local_of[k][*value as usize],
+                        *offset,
+                        aligned,
+                        helpers,
+                    )?;
+                }
             }
             // ---- §12 atomics ----------------------------------------------------------------------
             // Each translates + natural-align-traps via SoftMMU, then runs the hardware atomic over
@@ -5846,7 +5872,7 @@ fn emit_block_body(
                 code.push(OP_CALL);
                 uleb(code, helpers.memfill as u64);
             }
-            Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
+            Inst::MemCopy { dst, src, len } => {
                 let helpers = cx
                     .softmmu
                     .expect("SoftMMU helpers present whenever function touches memory");
@@ -6125,41 +6151,6 @@ fn emit_block_body(
                 code.extend_from_slice(bytes);
                 set_result(cx, code, k, &mut next_val);
             }
-            Inst::V128Load { addr, offset, .. } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
-                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
-                softmmu::emit_softmmu_v128_load(
-                    cx,
-                    code,
-                    cx.local_of[k][*addr as usize],
-                    *offset,
-                    aligned,
-                    helpers,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::V128Store {
-                addr,
-                value,
-                offset,
-                ..
-            } => {
-                let helpers = cx
-                    .softmmu
-                    .expect("SoftMMU helpers present whenever function touches memory");
-                let aligned = softmmu::is_provably_aligned(&align_tz, *addr, *offset, 16);
-                softmmu::emit_softmmu_v128_store(
-                    cx,
-                    code,
-                    cx.local_of[k][*addr as usize],
-                    cx.local_of[k][*value as usize],
-                    *offset,
-                    aligned,
-                    helpers,
-                );
-            }
             Inst::Splat { shape, a } => {
                 get(code, cx, *a);
                 emit_simd(code, vsplat_sub(*shape));
@@ -6183,147 +6174,12 @@ fn emit_block_body(
                 code.push(*lane);
                 set_result(cx, code, k, &mut next_val);
             }
-            Inst::VIntBin { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vintbin_sub(*shape, *op).ok_or(Error::Unsupported("v128 int bin shape/op"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VIntCmp { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vintcmp_sub(*shape, *op).ok_or(Error::Unsupported("v128 int cmp shape/op"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VFloatCmp { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vfloatcmp_sub(*shape, *op).ok_or(Error::Unsupported("v128 float cmp shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
             Inst::VShift { shape, op, a, amt } => {
                 get(code, cx, *a);
                 get(code, cx, *amt);
                 emit_simd(
                     code,
                     vshift_sub(*shape, *op).ok_or(Error::Unsupported("v128 shift shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VIntUn { shape, op, a } => {
-                get(code, cx, *a);
-                emit_simd(
-                    code,
-                    vintun_sub(*shape, *op).ok_or(Error::Unsupported("v128 int un shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VSatBin { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vsatbin_sub(*shape, *op).ok_or(Error::Unsupported("v128 sat shape/op"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VAvgr { shape, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vavgr_sub(*shape).ok_or(Error::Unsupported("v128 avgr shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VPopcnt { a } => {
-                get(code, cx, *a);
-                emit_simd(code, 98); // i8x16.popcnt
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VConvert { op, a } => {
-                get(code, cx, *a);
-                emit_simd(code, vconvert_sub(*op));
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VPMinMax { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vpminmax_sub(*shape, *op).ok_or(Error::Unsupported("v128 pminmax shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VFloatBin { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vfloatbin_sub(*shape, *op).ok_or(Error::Unsupported("v128 float bin shape"))?,
-                );
-                if matches!(op, VFloatBinOp::Min | VFloatBinOp::Max) {
-                    let ty = match shape {
-                        VShape::F32x4 => temen_ir::FloatTy::F32,
-                        _ => temen_ir::FloatTy::F64, // `vfloatbin_sub` admits only F32x4/F64x2
-                    };
-                    emit_canonical_nan(code, cx.local_of[k][next_val], ty, true);
-                }
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VFloatUn { shape, op, a } => {
-                get(code, cx, *a);
-                emit_simd(
-                    code,
-                    vfloatun_sub(*shape, *op).ok_or(Error::Unsupported("v128 float un shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VBitBin { op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(code, vbitbin_sub(*op));
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VNot { a } => {
-                get(code, cx, *a);
-                emit_simd(code, 77); // v128.not
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::Bitselect { a, b, mask } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                get(code, cx, *mask);
-                emit_simd(code, 82); // v128.bitselect
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VAnyTrue { a } => {
-                get(code, cx, *a);
-                emit_simd(code, 83); // v128.any_true
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VAllTrue { shape, a } => {
-                get(code, cx, *a);
-                emit_simd(
-                    code,
-                    valltrue_sub(*shape).ok_or(Error::Unsupported("v128 all_true shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VBitmask { shape, a } => {
-                get(code, cx, *a);
-                emit_simd(
-                    code,
-                    vbitmask_sub(*shape).ok_or(Error::Unsupported("v128 bitmask shape"))?,
                 );
                 set_result(cx, code, k, &mut next_val);
             }
@@ -6334,57 +6190,102 @@ fn emit_block_body(
                 code.extend_from_slice(&lanes[..]); // 16 lane-index immediates
                 set_result(cx, code, k, &mut next_val);
             }
-            Inst::Swizzle { a, b } => {
+            Inst::VUn { op, a } => {
+                get(code, cx, *a);
+                let sub =
+                    match *op {
+                        VUnOp::Int(shape, op) => {
+                            vintun_sub(shape, op).ok_or(Error::Unsupported("v128 int un shape"))?
+                        }
+                        VUnOp::Float(shape, op) => vfloatun_sub(shape, op)
+                            .ok_or(Error::Unsupported("v128 float un shape"))?,
+                        VUnOp::Not => 77, // v128.not
+                        VUnOp::Widen(shape, op) => {
+                            vwiden_sub(shape, op).ok_or(Error::Unsupported("v128 widen shape"))?
+                        }
+                        VUnOp::Convert(op) => vconvert_sub(op),
+                        VUnOp::Popcnt => 98, // i8x16.popcnt
+                        VUnOp::ExtAddPairwise { shape, signed } => vextadd_sub(shape, signed)
+                            .ok_or(Error::Unsupported("v128 extadd shape"))?,
+                    };
+                emit_simd(code, sub);
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::VBin { op, a, b } => {
                 get(code, cx, *a);
                 get(code, cx, *b);
-                emit_simd(code, 14); // i8x16.swizzle
+                let mut nan_ty: Option<temen_ir::FloatTy> = None;
+                let sub =
+                    match *op {
+                        VBinOp::Int(shape, op) => vintbin_sub(shape, op)
+                            .ok_or(Error::Unsupported("v128 int bin shape/op"))?,
+                        VBinOp::IntCmp(shape, op) => vintcmp_sub(shape, op)
+                            .ok_or(Error::Unsupported("v128 int cmp shape/op"))?,
+                        VBinOp::Float(shape, op) => {
+                            let s = vfloatbin_sub(shape, op)
+                                .ok_or(Error::Unsupported("v128 float bin shape"))?;
+                            if matches!(op, VFloatBinOp::Min | VFloatBinOp::Max) {
+                                nan_ty = Some(match shape {
+                                    VShape::F32x4 => temen_ir::FloatTy::F32,
+                                    _ => temen_ir::FloatTy::F64,
+                                });
+                            }
+                            s
+                        }
+                        VBinOp::FloatCmp(shape, op) => vfloatcmp_sub(shape, op)
+                            .ok_or(Error::Unsupported("v128 float cmp shape"))?,
+                        VBinOp::Bit(op) => vbitbin_sub(op),
+                        VBinOp::Swizzle => 14, // i8x16.swizzle
+                        VBinOp::Sat(shape, op) => {
+                            vsatbin_sub(shape, op).ok_or(Error::Unsupported("v128 sat shape/op"))?
+                        }
+                        VBinOp::Narrow(shape, op) => {
+                            vnarrow_sub(shape, op).ok_or(Error::Unsupported("v128 narrow shape"))?
+                        }
+                        VBinOp::PMinMax(shape, op) => vpminmax_sub(shape, op)
+                            .ok_or(Error::Unsupported("v128 pminmax shape"))?,
+                        VBinOp::Avgr(shape) => {
+                            vavgr_sub(shape).ok_or(Error::Unsupported("v128 avgr shape"))?
+                        }
+                        VBinOp::Dot => 186, // i32x4.dot_i16x8_s
+                        VBinOp::DotI8 => {
+                            return Err(Error::Unsupported("instruction outside the v1 subset"))
+                        }
+                        VBinOp::ExtMul(shape, op) => {
+                            vextmul_sub(shape, op).ok_or(Error::Unsupported("v128 extmul shape"))?
+                        }
+                        VBinOp::Q15MulrSat => 130, // i16x8.q15mulr_sat_s
+                    };
+                emit_simd(code, sub);
+                if let Some(ty) = nan_ty {
+                    emit_canonical_nan(code, cx.local_of[k][next_val], ty, true);
+                }
                 set_result(cx, code, k, &mut next_val);
             }
-            // ---- simd2: the widening / reduction family ----
-            Inst::VWiden { shape, op, a } => {
+            Inst::VTernary { op, a, b, c } => match *op {
+                VTernaryOp::Bitselect => {
+                    get(code, cx, *a);
+                    get(code, cx, *b);
+                    get(code, cx, *c);
+                    emit_simd(code, 82); // v128.bitselect
+                    set_result(cx, code, k, &mut next_val);
+                }
+                VTernaryOp::Fma { .. } => {
+                    return Err(Error::Unsupported("instruction outside the v1 subset"))
+                }
+            },
+            Inst::VReduce { op, a } => {
                 get(code, cx, *a);
-                emit_simd(
-                    code,
-                    vwiden_sub(*shape, *op).ok_or(Error::Unsupported("v128 widen shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VNarrow { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vnarrow_sub(*shape, *op).ok_or(Error::Unsupported("v128 narrow shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VExtMul { shape, op, a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(
-                    code,
-                    vextmul_sub(*shape, *op).ok_or(Error::Unsupported("v128 extmul shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VExtAddPairwise { shape, signed, a } => {
-                get(code, cx, *a);
-                emit_simd(
-                    code,
-                    vextadd_sub(*shape, *signed).ok_or(Error::Unsupported("v128 extadd shape"))?,
-                );
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VDot { a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(code, 186); // i32x4.dot_i16x8_s
-                set_result(cx, code, k, &mut next_val);
-            }
-            Inst::VQ15MulrSat { a, b } => {
-                get(code, cx, *a);
-                get(code, cx, *b);
-                emit_simd(code, 130); // i16x8.q15mulr_sat_s
+                let sub = match *op {
+                    VReduceOp::AnyTrue => 83, // v128.any_true
+                    VReduceOp::AllTrue(shape) => {
+                        valltrue_sub(shape).ok_or(Error::Unsupported("v128 all_true shape"))?
+                    }
+                    VReduceOp::Bitmask(shape) => {
+                        vbitmask_sub(shape).ok_or(Error::Unsupported("v128 bitmask shape"))?
+                    }
+                };
+                emit_simd(code, sub);
                 set_result(cx, code, k, &mut next_val);
             }
             _ => return Err(Error::Unsupported("instruction outside the v1 subset")),
@@ -6475,6 +6376,9 @@ fn emit_block_body(
         }
         Terminator::Unreachable => {
             emit_trap(code, TRAP_UNREACHABLE);
+        }
+        Terminator::LongJmp { .. } => {
+            return Err(Error::Unsupported("longjmp outside the v1 subset"));
         }
         // Tail calls. A tail call's callee results equal the caller's results (the verifier guarantees
         // it), so the callee's return type matches this emitted function's — the exact condition

@@ -539,6 +539,7 @@ fn for_each_edge_mut(t: &mut Terminator, mut f: impl FnMut(&mut Vec<ValIdx>)) {
         Terminator::Return(_)
         | Terminator::ReturnCall { .. }
         | Terminator::ReturnCallIndirect { .. }
+        | Terminator::LongJmp { .. }
         | Terminator::Unreachable => {}
     }
 }

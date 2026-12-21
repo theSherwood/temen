@@ -172,7 +172,7 @@ fn verify_func(
         for inst in &b.insts {
             check_inst(inst, &mut types, funcs, imports, tsec, n_impl, has_memory)?;
         }
-        check_term(&b.term, &types, f, funcs, tsec, &|t| {
+        check_term(&b.term, &types, f, funcs, tsec, has_memory, &|t| {
             // Rule 1: a non-entry target's parent is this block or an ancestor of it.
             t == 0 || ancestor(f.blocks[t].parent as usize, bi)
         })?;
@@ -261,7 +261,7 @@ fn check_inst(
     let w = |v: ValIdx, t: V| want(types, v, t);
     // DESIGN.md §3c (#2534): a host-dispatched call passes at most `CAP_MAX_ARITY` arguments and
     // results, each way.
-    if let Some((sig, _)) = inst.host_call() {
+    if let Some((sig, _)) = inst.host_call(imports, tsec) {
         if let Some(ft) = func_sig(tsec, sig) {
             let max = temen_ir::CAP_MAX_ARITY;
             if ft.params.len() > max || ft.results.len() > max {
@@ -309,10 +309,6 @@ fn check_inst(
         Inst::IntUn { ty, a, .. } => {
             w(*a, ty.val())?;
             vec![ty.val()]
-        }
-        Inst::Eqz { ty, a } => {
-            w(*a, ty.val())?;
-            vec![V::I32]
         }
         Inst::Convert { op, a } => {
             let (_, src, dst) = op.sig();
@@ -378,7 +374,7 @@ fn check_inst(
             w(*value, op.info().1)?;
             vec![]
         }
-        Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
+        Inst::MemCopy { dst, src, len } => {
             need_memory(has_memory)?;
             w(*dst, V::I64)?;
             w(*src, V::I64)?;
@@ -393,17 +389,28 @@ fn check_inst(
             vec![]
         }
 
-        // ----- atomics (§12): load/store/rmw/cmpxchg execute seq-cst and carry no ordering; only
-        // the fence keeps one (and it accepts any) -----
-        Inst::AtomicLoad { ty, addr, .. } => {
+        // ----- atomics (§12, #3494): carry explicit memory ordering -----
+        Inst::AtomicLoad {
+            ty, order, addr, ..
+        } => {
             need_memory(has_memory)?;
+            if !order.valid_for_load() {
+                return Err(format!("invalid atomic load ordering {order:?}"));
+            }
             w(*addr, V::I64)?;
             vec![ty.val()]
         }
         Inst::AtomicStore {
-            ty, addr, value, ..
+            ty,
+            order,
+            addr,
+            value,
+            ..
         } => {
             need_memory(has_memory)?;
+            if !order.valid_for_store() {
+                return Err(format!("invalid atomic store ordering {order:?}"));
+            }
             w(*addr, V::I64)?;
             w(*value, ty.val())?;
             vec![]
@@ -481,14 +488,10 @@ fn check_inst(
             check_args(types, args, &sig.params)?;
             sig.results.clone()
         }
-        // §7/§22 symbolic call (v8): verifies exactly like a *flat* manifest import call
-        // (op 0) plus its legacy handle operand (i32; ignored by manifest dispatch, live to
-        // the linker). Executable when bound at instantiation; the linker's rewrite target
-        // when resolved first.
+        // §7/§22 symbolic call (v8, #3492): derives signature from the import manifest.
         Inst::CallSym(c) => {
             let temen_ir::CallSym {
                 import,
-                sig,
                 handle,
                 args,
             } = &**c;
@@ -497,84 +500,56 @@ fn check_inst(
                     "unresolved import {import} (out of manifest range)"
                 ));
             };
-            let want_sig = match decl.shape {
+            let sig = match decl.shape {
                 temen_ir::ImportShape::Func(t) => match tsec.get(t as usize) {
                     Some(temen_ir::TypeEntry::Func(ft)) => Some(ft),
                     _ => None,
                 },
                 temen_ir::ImportShape::Interface(t) => iface_op_sig(tsec, t, 0),
             };
-            let Some(want_sig) = want_sig else {
+            let Some(sig) = sig else {
                 return Err(format!("import {import} op 0 out of range for its shape"));
             };
-            let sig = func_sig(tsec, *sig)
-                .ok_or_else(|| format!("call.sym {import} type is not a func type"))?;
-            if want_sig != sig {
-                return Err(format!("import {import} signature mismatch with manifest"));
-            }
             w(*handle, V::I32)?;
             check_args(types, args, &sig.params)?;
             sig.results.clone()
         }
-        // §7 / IMPORTS.md phase 1: a `call.import` is executable when its index names a declared
-        // import and its self-describing sig equals the manifest's (the canonical interface);
-        // out-of-range (including the empty-manifest legacy shape) or a sig disagreement is
-        // fail-closed. Operand typing mirrors `cap.call` (args per sig; no handle since v8).
+        // §7 / IMPORTS.md phase 1 (#3492): derives signature from the import manifest.
         Inst::CallImport(c) => {
-            let temen_ir::CallImport {
-                import,
-                op,
-                sig,
-                args,
-            } = &**c;
+            let temen_ir::CallImport { import, op, args } = &**c;
             let Some(decl) = imports.get(*import as usize) else {
                 return Err(format!(
                     "unresolved import {import} (out of manifest range)"
                 ));
             };
-            // §3.5: resolve the consumer-local op through the declared shape and the type
-            // section — a flat `func` import has exactly op 0; a grouped import its
-            // interface's op list. The self-describing sig must equal the resolution.
-            let want_sig = match decl.shape {
+            let sig = match decl.shape {
                 temen_ir::ImportShape::Func(t) => match (op, tsec.get(t as usize)) {
                     (0, Some(temen_ir::TypeEntry::Func(ft))) => Some(ft),
                     _ => None,
                 },
                 temen_ir::ImportShape::Interface(t) => iface_op_sig(tsec, t, *op),
             };
-            let Some(want_sig) = want_sig else {
+            let Some(sig) = sig else {
                 return Err(format!(
                     "import {import} op {op} out of range for its shape"
                 ));
             };
-            let sig = func_sig(tsec, *sig)
-                .ok_or_else(|| format!("call.import {import} type is not a func type"))?;
-            if want_sig != sig {
-                return Err(format!("import {import} signature mismatch with manifest"));
-            }
             check_args(types, args, &sig.params)?;
             sig.results.clone()
         }
-        // §3.5 dynamic-mode dispatch by type-section reference: well-formed interface, op in
-        // range, sig equal to the resolution; handle is a forgeable i32 (runtime §3c check).
+        // §3.5 dynamic-mode dispatch by type-section reference (#3492): derives sig from (ty, op).
         Inst::CallImportDyn(c) => {
             let temen_ir::CallImportDyn {
                 ty,
                 op,
-                sig,
                 handle,
                 args,
             } = &**c;
-            let Some(want_sig) = iface_op_sig(tsec, *ty, *op) else {
+            let Some(sig) = iface_op_sig(tsec, *ty, *op) else {
                 return Err(format!(
                     "call.import.dyn type {ty} op {op} is not a well-formed interface op"
                 ));
             };
-            let sig = func_sig(tsec, *sig)
-                .ok_or_else(|| format!("call.import.dyn type {ty} sig is not a func type"))?;
-            if want_sig != sig {
-                return Err(format!("call.import.dyn type {ty} signature mismatch"));
-            }
             w(*handle, V::I32)?;
             check_args(types, args, &sig.params)?;
             sig.results.clone()
@@ -656,32 +631,15 @@ fn check_inst(
             vec![]
         }
 
-        // ----- setjmp/longjmp: touch the guest jmp_buf, so they need a window -----
+        // ----- setjmp: touches the guest jmp_buf, so it needs a window -----
         Inst::SetJmp { buf } => {
             need_memory(has_memory)?;
             w(*buf, V::I64)?;
             vec![V::I32]
         }
-        Inst::LongJmp { buf, val } => {
-            need_memory(has_memory)?;
-            w(*buf, V::I64)?;
-            w(*val, V::I32)?;
-            vec![]
-        }
 
         // ----- SIMD (§17/D58): total lane typing -----
         Inst::ConstV128(_) => vec![V::V128],
-        Inst::V128Load { addr, .. } => {
-            need_memory(has_memory)?;
-            w(*addr, V::I64)?;
-            vec![V::V128]
-        }
-        Inst::V128Store { addr, value, .. } => {
-            need_memory(has_memory)?;
-            w(*addr, V::I64)?;
-            w(*value, V::V128)?;
-            vec![]
-        }
         Inst::Splat { shape, a } => {
             w(*a, shape.lane_val())?;
             vec![V::V128]
@@ -703,14 +661,6 @@ fn check_inst(
             w(*b, shape.lane_val())?;
             vec![V::V128]
         }
-        Inst::VIntBin { shape, a, b, .. } | Inst::VIntCmp { shape, a, b, .. } => {
-            if shape.is_float() {
-                return Err("integer-lane op with a float shape".into());
-            }
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            vec![V::V128]
-        }
         Inst::VShift { shape, a, amt, .. } => {
             if shape.is_float() {
                 return Err("shift with a float shape".into());
@@ -719,109 +669,36 @@ fn check_inst(
             w(*amt, V::I32)?;
             vec![V::V128]
         }
-        Inst::VIntUn { shape, a, .. } => {
-            if shape.is_float() {
-                return Err("integer-lane op with a float shape".into());
+        Inst::VUn { op, a } => {
+            if !op.shape_ok() {
+                return Err(format!("invalid SIMD unary shape for {op:?}"));
             }
             w(*a, V::V128)?;
             vec![V::V128]
         }
-        Inst::VFloatBin { shape, a, b, .. }
-        | Inst::VFloatCmp { shape, a, b, .. }
-        | Inst::VPMinMax { shape, a, b, .. } => {
-            if !shape.is_float() {
-                return Err("float-lane op with an integer shape".into());
+        Inst::VBin { op, a, b } => {
+            if !op.shape_ok() {
+                return Err(format!("invalid SIMD binary shape for {op:?}"));
             }
             w(*a, V::V128)?;
             w(*b, V::V128)?;
             vec![V::V128]
         }
-        Inst::VFloatUn { shape, a, .. } => {
-            if !shape.is_float() {
-                return Err("float-lane op with an integer shape".into());
-            }
-            w(*a, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VFma { shape, a, b, c, .. } => {
-            if !shape.is_float() {
-                return Err("float-lane op with an integer shape".into());
+        Inst::VTernary { op, a, b, c } => {
+            if !op.shape_ok() {
+                return Err(format!("invalid SIMD ternary shape for {op:?}"));
             }
             w(*a, V::V128)?;
             w(*b, V::V128)?;
             w(*c, V::V128)?;
             vec![V::V128]
         }
-        // Saturating add/sub and rounding average exist for i8x16/i16x8 only.
-        Inst::VSatBin { shape, a, b, .. } | Inst::VAvgr { shape, a, b } => {
-            if !matches!(shape, VShape::I8x16 | VShape::I16x8) {
-                return Err("sat/avgr op with a shape other than i8x16/i16x8".into());
-            }
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            vec![V::V128]
-        }
-        // Fixed-shape binary vector ops: nothing beyond v128 operands to enforce.
-        Inst::VDot { a, b }
-        | Inst::VDotI8 { a, b }
-        | Inst::VQ15MulrSat { a, b }
-        | Inst::Swizzle { a, b }
-        | Inst::VBitBin { a, b, .. } => {
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            vec![V::V128]
-        }
-        // Widen/extmul: the result shape must have a half-width source.
-        Inst::VWiden { shape, a, .. } => {
-            if shape.narrower().is_none() {
-                return Err("widen to a shape with no half-width source".into());
-            }
-            w(*a, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VExtMul { shape, a, b, .. } => {
-            if shape.narrower().is_none() {
-                return Err("extmul to a shape with no half-width source".into());
-            }
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VExtAddPairwise { shape, a, .. } => {
-            if !matches!(shape, VShape::I16x8 | VShape::I32x4) {
-                return Err("extadd_pairwise shape must be i16x8/i32x4".into());
-            }
-            w(*a, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VNarrow { shape, a, b, .. } => {
-            if !matches!(shape, VShape::I8x16 | VShape::I16x8) {
-                return Err("narrow to a shape other than i8x16/i16x8".into());
-            }
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VConvert { a, .. } | Inst::VPopcnt { a } | Inst::VNot { a } => {
-            w(*a, V::V128)?;
-            vec![V::V128]
-        }
-        Inst::VAnyTrue { a } => {
-            w(*a, V::V128)?;
-            vec![V::I32]
-        }
-        Inst::VAllTrue { shape, a } | Inst::VBitmask { shape, a } => {
-            if shape.is_float() {
-                return Err("boolean reduction with a float shape".into());
+        Inst::VReduce { op, a } => {
+            if !op.shape_ok() {
+                return Err(format!("invalid SIMD reduction shape for {op:?}"));
             }
             w(*a, V::V128)?;
             vec![V::I32]
-        }
-        Inst::Bitselect { a, b, mask } => {
-            w(*a, V::V128)?;
-            w(*b, V::V128)?;
-            w(*mask, V::V128)?;
-            vec![V::V128]
         }
         Inst::Shuffle { lanes, a, b } => {
             if lanes.iter().any(|&l| l >= 32) {
@@ -851,13 +728,14 @@ fn check_args(types: &[ValType], args: &[ValIdx], params: &[ValType]) -> R {
 }
 
 /// §3b rule 4 + terminator typing: exactly-one-terminator is structural in `temen-ir`
-/// (`Block::term`), so what remains is edge/return/tail-call checking.
+/// (`Block::term`), so what remains is edge/return/tail-call/longjmp checking.
 fn check_term(
     term: &Terminator,
     types: &[ValType],
     f: &Func,
     funcs: &[Func],
     tsec: &[temen_ir::TypeEntry],
+    has_memory: bool,
     dominated: &dyn Fn(usize) -> bool,
 ) -> R {
     use ValType as V;
@@ -940,6 +818,12 @@ fn check_term(
             if sig.results != f.results {
                 return Err("tail-callee results != function results".into());
             }
+            Ok(())
+        }
+        Terminator::LongJmp { buf, val } => {
+            need_memory(has_memory)?;
+            want(types, *buf, V::I64)?;
+            want(types, *val, V::I32)?;
             Ok(())
         }
         Terminator::Unreachable => Ok(()),

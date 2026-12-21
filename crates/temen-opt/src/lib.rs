@@ -76,9 +76,9 @@ use alloc::vec::Vec;
 
 use temen_ir::{
     BinOp, Block, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func, IToF, Inst,
-    IntTy, IntUnOp, LoadOp, Module, StoreOp, Terminator, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp,
-    VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
-    VWidenOp, ValIdx,
+    IntTy, IntUnOp, LoadOp, Module, StoreOp, Terminator, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
+    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
+    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx,
 };
 
 /// The CFG utilities live in temen-ir, beside the passes that need dominators there (#2454).
@@ -102,11 +102,10 @@ pub fn block_local(m: &Module) -> alloc::borrow::Cow<'_, Module> {
         return alloc::borrow::Cow::Borrowed(m);
     }
     let mut out = m.clone();
-    let has_memory = out.memory.is_some();
     for i in 0..out.funcs.len() {
         let f = &out.funcs[i];
         let types = match f.blocks.iter().any(|b| !b.captures.is_empty()) {
-            true => temen_verify::func_value_types(f, &out.funcs, &out.types, has_memory),
+            true => temen_verify::func_value_types(f, &out.funcs, &out.imports, &out.types),
             false => Vec::new(),
         };
         let moves = out.funcs[i].localize(&types);
@@ -345,8 +344,8 @@ pub fn optimize_module_with(m: &Module, cfg: &OptConfig) -> Module {
     };
     let m = &inlined;
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
+    let imports = &m.imports;
     let types = &m.types;
-    let has_memory = m.memory.is_some();
     let optimized = Module {
         data_ptrs: m.data_ptrs.clone(),
         data_funcrefs: m.data_funcrefs.clone(),
@@ -361,14 +360,14 @@ pub fn optimize_module_with(m: &Module, cfg: &OptConfig) -> Module {
                 // through block params), then `optimize_func` (SCCP + fixpoint) DCEs the dead
                 // duplicates and drops any parameter left unused.
                 let g = if cfg.gvn {
-                    gvn::gvn(f, &m.funcs, &m.types, has_memory)
+                    gvn::gvn(f, &m.funcs, imports, &m.types)
                 } else {
                     f.clone()
                 };
                 // Loop-invariant code motion (OPT.md Phase 2): hoist pure, non-trapping invariants
                 // out of loops; the fixpoint below DCEs the emptied-out originals.
                 let g = if cfg.licm {
-                    licm::licm(&g, &m.funcs, &m.types, has_memory)
+                    licm::licm(&g, &m.funcs, imports, &m.types)
                 } else {
                     g
                 };
@@ -376,11 +375,11 @@ pub fn optimize_module_with(m: &Module, cfg: &OptConfig) -> Module {
                 // a dominating access already established with no write between, threading that value
                 // in — the memory analogue of GVN. Runs after GVN so addresses are already congruent.
                 let g = if cfg.load_elim {
-                    load_elim::load_elim(&g, &m.funcs, &m.types, has_memory)
+                    load_elim::load_elim(&g, &m.funcs, imports, &m.types)
                 } else {
                     g
                 };
-                optimize_func_with(&g, &fn_results, types, cfg)
+                optimize_func_with(&g, &fn_results, imports, types, cfg)
             })
             .collect(),
         memory: m.memory,
@@ -408,8 +407,13 @@ pub fn optimize_module_with(m: &Module, cfg: &OptConfig) -> Module {
 }
 
 /// Optimize a single function with the full pipeline (see [`optimize_func_with`]).
-pub fn optimize_func(f: &Func, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> Func {
-    optimize_func_with(f, fn_results, types, &OptConfig::all())
+pub fn optimize_func(
+    f: &Func,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Func {
+    optimize_func_with(f, fn_results, imports, types, &OptConfig::all())
 }
 
 /// Optimize a single function to a fixpoint, running only the passes enabled in `cfg`: fold + resolve
@@ -419,6 +423,7 @@ pub fn optimize_func(f: &Func, fn_results: &[usize], types: &[temen_ir::TypeEntr
 pub fn optimize_func_with(
     f: &Func,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
     cfg: &OptConfig,
 ) -> Func {
@@ -427,40 +432,40 @@ pub fn optimize_func_with(
     // below cannot see. It materializes constants and resolves constant branches; the fixpoint then
     // prunes the newly-unreachable blocks, DCEs the dead selector code, merges, and re-folds.
     let f = if cfg.sccp {
-        sccp::sccp(f, fn_results, types, cfg.floats)
+        sccp::sccp(f, fn_results, imports, types, cfg.floats)
     } else {
         f.clone()
     };
     // Constant reassociation (OPT.md Phase 2): fold `(x OP c1) OP c2` chains so the fixpoint below
     // then folds the combined constants and DCEs the dead inner ops.
     let f = if cfg.reassociate {
-        reassociate::reassociate(&f, fn_results, types)
+        reassociate::reassociate(&f, fn_results, imports, types)
     } else {
         f
     };
     let mut blocks: Vec<Block> = f
         .blocks
         .iter()
-        .map(|b| fold_block(b, fn_results, types, cfg.floats))
+        .map(|b| fold_block(b, fn_results, imports, types, cfg.floats))
         .collect();
     for _ in 0..1000 {
         let before = blocks.clone();
         blocks = prune_unreachable(blocks);
-        blocks = merge_blocks(blocks, fn_results, types);
+        blocks = merge_blocks(blocks, fn_results, imports, types);
         blocks = drop_dead_params(blocks);
         // Copy propagation + identity forwarding: rewrite uses of a value that is a copy of an
         // earlier one (a constant-condition `select`, or an algebraic identity like `x+0`/`x*1`)
         // to that earlier value, so the copy instruction becomes dead for the DCE pass below.
         blocks = blocks
             .iter()
-            .map(|b| copy_propagate(b, fn_results, types))
+            .map(|b| copy_propagate(b, fn_results, imports, types))
             .collect();
         // Common-subexpression elimination: dedup redundant *pure* computations within a block, so
         // the duplicates become dead for the DCE below.
         if cfg.local_cse {
             blocks = blocks
                 .iter()
-                .map(|b| local_cse(b, fn_results, types))
+                .map(|b| local_cse(b, fn_results, imports, types))
                 .collect();
         }
         // Memory forwarding (OPT.md Phase 4): within a block, drop a load made redundant by an earlier
@@ -469,24 +474,24 @@ pub fn optimize_func_with(
         if cfg.mem {
             blocks = blocks
                 .iter()
-                .map(|b| mem_forward(b, fn_results, types))
+                .map(|b| mem_forward(b, fn_results, imports, types))
                 .collect();
         }
         blocks = blocks
             .iter()
-            .map(|b| dce_block(b, fn_results, types))
+            .map(|b| dce_block(b, fn_results, imports, types))
             .collect();
         // Re-fold: merging brings a constant's definition into the same block as its use, and
         // dropping params can expose new constants — both newly foldable here.
         blocks = blocks
             .iter()
-            .map(|b| fold_block(b, fn_results, types, cfg.floats))
+            .map(|b| fold_block(b, fn_results, imports, types, cfg.floats))
             .collect();
         // Jump threading: redirect an edge that reaches an empty conditional forwarder with a
         // constant selector straight to the resolved target (correlated branches). The next
         // iteration's prune/merge cleans up any forwarder left with no predecessors.
         if cfg.jump_thread {
-            blocks = jump_thread(&blocks, fn_results, types);
+            blocks = jump_thread(&blocks, fn_results, imports, types);
         }
         if blocks == before {
             break;
@@ -504,6 +509,7 @@ pub fn optimize_func_with(
 fn fold_block(
     b: &Block,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
     floats: bool,
 ) -> Block {
@@ -513,7 +519,7 @@ fn fold_block(
     let mut insts = b.insts.clone();
 
     for inst in insts.iter_mut() {
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             if let Some(k) = try_fold(inst, &known, floats) {
                 *inst = k.to_const_inst();
@@ -566,7 +572,6 @@ pub(crate) fn try_fold(inst: &Inst, known: &[Option<Known>], floats: bool) -> Op
         Inst::IntBin { .. }
             | Inst::IntCmp { .. }
             | Inst::IntUn { .. }
-            | Inst::Eqz { .. }
             | Inst::Convert { .. }
             | Inst::Select { .. }
     );
@@ -600,13 +605,6 @@ pub(crate) fn try_fold(inst: &Inst, known: &[Option<Known>], floats: bool) -> Op
             fold_int_cmp(ty, op, get(known, a)?, get(known, b)?)
         }
         Inst::IntUn { ty, op, a } => fold_int_un(ty, op, get(known, a)?),
-        Inst::Eqz { ty, a } => {
-            let zero = match ty {
-                IntTy::I32 => get(known, a)?.as_i32()? == 0,
-                IntTy::I64 => get(known, a)?.as_i64()? == 0,
-            };
-            Some(Known::I32(zero as i32))
-        }
         Inst::Convert { op, a } => match op {
             ConvOp::ExtendI32S => Some(Known::I64(get(known, a)?.as_i32()? as i64)),
             ConvOp::ExtendI32U => Some(Known::I64(get(known, a)?.as_i32()? as u32 as i64)),
@@ -971,66 +969,66 @@ pub fn fold_simd(inst: &Inst, get: impl Fn(ValIdx) -> Option<Known>) -> Option<K
         Inst::ReplaceLane { shape, lane, a, b } => {
             Known::V128(simd_replace(shape, lane, v(a)?, get(b)?.lane_bits()))
         }
-        Inst::VIntBin { shape, op, a, b } => Known::V128(simd_vint_bin(shape, op, v(a)?, v(b)?)),
-        Inst::VIntCmp { shape, op, a, b } => Known::V128(simd_vint_cmp(shape, op, v(a)?, v(b)?)),
-        Inst::VIntUn { shape, op, a } => Known::V128(simd_vint_un(shape, op, v(a)?)),
         Inst::VShift { shape, op, a, amt } => {
             Known::V128(simd_vshift(shape, op, v(a)?, get(amt)?.as_i32()? as u32))
         }
-        Inst::VFloatBin { shape, op, a, b } => {
-            Known::V128(simd_vfloat_bin(shape, op, v(a)?, v(b)?))
-        }
-        // SIMD `sqrt`/`ceil`/`floor`/`trunc`/nearest per lane need libm (like the scalar path); fold
-        // only with `libm-floats`. `abs`/`neg` lanes are pure `core`, so they still fold.
-        Inst::VFloatUn { shape, op, a }
-            if cfg!(feature = "libm-floats") || !fun_needs_libm(vf_un(op)) =>
-        {
-            Known::V128(simd_vfloat_un(shape, op, v(a)?))
-        }
-        Inst::VFloatCmp { shape, op, a, b } => {
-            Known::V128(simd_vfloat_cmp(shape, op, v(a)?, v(b)?))
-        }
-        // SIMD FMA needs libm (i128/inline-asm); fold only with `libm-floats` (else this arm is
-        // removed and `VFma` falls through to `_ => return None`, i.e. passes through unfolded).
-        #[cfg(feature = "libm-floats")]
-        Inst::VFma {
-            shape,
-            neg,
-            a,
-            b,
-            c,
-        } => Known::V128(simd_fma(shape, neg, v(a)?, v(b)?, v(c)?)),
-        Inst::VBitBin { op, a, b } => Known::V128(simd_vbit_bin(op, v(a)?, v(b)?)),
-        Inst::VNot { a } => Known::V128(simd_vnot(v(a)?)),
-        Inst::Bitselect { a, b, mask } => Known::V128(simd_bitselect(v(a)?, v(b)?, v(mask)?)),
         Inst::Shuffle { ref lanes, a, b } => Known::V128(simd_shuffle(lanes, v(a)?, v(b)?)),
-        Inst::Swizzle { a, b } => Known::V128(simd_swizzle(v(a)?, v(b)?)),
-        // Exotic lane ops — each mirrors the matching `temen-interp` `simd_*` helper bit-for-bit (the
-        // differential oracle, `tests/specialize.rs::folds_v128_exotic_lane_ops`, cross-checks them).
-        Inst::VSatBin { shape, op, a, b } => Known::V128(simd_vsat_bin(shape, op, v(a)?, v(b)?)),
-        Inst::VWiden { shape, op, a } => Known::V128(simd_widen(shape, op, v(a)?)),
-        Inst::VNarrow { shape, op, a, b } => Known::V128(simd_narrow(shape, op, v(a)?, v(b)?)),
-        Inst::VConvert { op, a } => Known::V128(simd_convert(op, v(a)?)),
-        Inst::VPMinMax { shape, op, a, b } => Known::V128(simd_pminmax(shape, op, v(a)?, v(b)?)),
-        Inst::VPopcnt { a } => {
-            let x = v(a)?;
-            let mut o = [0u8; 16];
-            for i in 0..16 {
-                o[i] = x[i].count_ones() as u8;
+        Inst::VUn { op, a } => match op {
+            VUnOp::Int(shape, op) => Known::V128(simd_vint_un(shape, op, v(a)?)),
+            // SIMD `sqrt`/`ceil`/`floor`/`trunc`/nearest per lane need libm (like the scalar path);
+            // fold only with `libm-floats`. `abs`/`neg` lanes are pure `core`, so they still fold.
+            VUnOp::Float(shape, op)
+                if cfg!(feature = "libm-floats") || !fun_needs_libm(vf_un(op)) =>
+            {
+                Known::V128(simd_vfloat_un(shape, op, v(a)?))
             }
-            Known::V128(o)
-        }
-        Inst::VAvgr { shape, a, b } => Known::V128(simd_avgr(shape, v(a)?, v(b)?)),
-        Inst::VDot { a, b } => Known::V128(simd_dot(v(a)?, v(b)?)),
-        Inst::VDotI8 { a, b } => Known::V128(simd_dot_i8(v(a)?, v(b)?)),
-        Inst::VExtMul { shape, op, a, b } => Known::V128(simd_extmul(shape, op, v(a)?, v(b)?)),
-        Inst::VExtAddPairwise { shape, signed, a } => {
-            Known::V128(simd_extadd_pairwise(shape, signed, v(a)?))
-        }
-        Inst::VQ15MulrSat { a, b } => Known::V128(simd_q15mulr(v(a)?, v(b)?)),
-        Inst::VAnyTrue { a } => Known::I32(v(a)?.iter().any(|&b| b != 0) as i32),
-        Inst::VAllTrue { shape, a } => Known::I32(simd_all_true(shape, v(a)?)),
-        Inst::VBitmask { shape, a } => Known::I32(simd_bitmask(shape, v(a)?)),
+            VUnOp::Float(..) => return None,
+            VUnOp::Not => Known::V128(simd_vnot(v(a)?)),
+            VUnOp::Widen(shape, op) => Known::V128(simd_widen(shape, op, v(a)?)),
+            VUnOp::Convert(op) => Known::V128(simd_convert(op, v(a)?)),
+            VUnOp::Popcnt => {
+                let x = v(a)?;
+                let mut o = [0u8; 16];
+                for i in 0..16 {
+                    o[i] = x[i].count_ones() as u8;
+                }
+                Known::V128(o)
+            }
+            VUnOp::ExtAddPairwise { shape, signed } => {
+                Known::V128(simd_extadd_pairwise(shape, signed, v(a)?))
+            }
+        },
+        Inst::VBin { op, a, b } => Known::V128(match op {
+            VBinOp::Int(shape, op) => simd_vint_bin(shape, op, v(a)?, v(b)?),
+            VBinOp::IntCmp(shape, op) => simd_vint_cmp(shape, op, v(a)?, v(b)?),
+            VBinOp::Float(shape, op) => simd_vfloat_bin(shape, op, v(a)?, v(b)?),
+            VBinOp::FloatCmp(shape, op) => simd_vfloat_cmp(shape, op, v(a)?, v(b)?),
+            VBinOp::Bit(op) => simd_vbit_bin(op, v(a)?, v(b)?),
+            VBinOp::Swizzle => simd_swizzle(v(a)?, v(b)?),
+            VBinOp::Sat(shape, op) => simd_vsat_bin(shape, op, v(a)?, v(b)?),
+            VBinOp::Narrow(shape, op) => simd_narrow(shape, op, v(a)?, v(b)?),
+            VBinOp::PMinMax(shape, op) => simd_pminmax(shape, op, v(a)?, v(b)?),
+            VBinOp::Avgr(shape) => simd_avgr(shape, v(a)?, v(b)?),
+            VBinOp::Dot => simd_dot(v(a)?, v(b)?),
+            VBinOp::DotI8 => simd_dot_i8(v(a)?, v(b)?),
+            VBinOp::ExtMul(shape, op) => simd_extmul(shape, op, v(a)?, v(b)?),
+            VBinOp::Q15MulrSat => simd_q15mulr(v(a)?, v(b)?),
+        }),
+        Inst::VTernary { op, a, b, c } => match op {
+            VTernaryOp::Bitselect => Known::V128(simd_bitselect(v(a)?, v(b)?, v(c)?)),
+            // SIMD FMA needs libm (i128/inline-asm); fold only with `libm-floats`.
+            #[cfg(feature = "libm-floats")]
+            VTernaryOp::Fma { shape, neg } => {
+                Known::V128(simd_fma(shape, neg, v(a)?, v(b)?, v(c)?))
+            }
+            #[cfg(not(feature = "libm-floats"))]
+            VTernaryOp::Fma { .. } => return None,
+        },
+        Inst::VReduce { op, a } => Known::I32(match op {
+            VReduceOp::AnyTrue => v(a)?.iter().any(|&b| b != 0) as i32,
+            VReduceOp::AllTrue(shape) => simd_all_true(shape, v(a)?),
+            VReduceOp::Bitmask(shape) => simd_bitmask(shape, v(a)?),
+        }),
         _ => return None,
     })
 }
@@ -1871,7 +1869,12 @@ fn forward_to_operand(inst: &Inst, known: &[Option<Known>]) -> Option<ValIdx> {
 /// (see [`forward_to_operand`]) to that earlier value; the now-unused copy instruction is removed by
 /// the following DCE pass. Index-stable (no instruction is removed here). Sound because an operand
 /// only references an earlier value in the same block, which dominates the use.
-fn copy_propagate(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> Block {
+fn copy_propagate(
+    b: &Block,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Block {
     let mut known: Vec<Option<Known>> = vec![None; b.params.len()];
     // `repl[v]` is the value `v` forwards to (its root); params and non-copies map to themselves.
     let mut repl: Vec<ValIdx> = (0..b.params.len() as u32).collect();
@@ -1880,7 +1883,7 @@ fn copy_propagate(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]
     for inst in insts.iter_mut() {
         // Compose with prior forwarding first, so an operand always names its root.
         map_operands(inst, &mut |o| repl[o as usize]);
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             let root = match forward_to_operand(inst, &known) {
                 Some(src) => repl[src as usize],
@@ -1920,7 +1923,12 @@ fn copy_propagate(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]
 /// may change between them, they may trap or have effects) is never a CSE candidate — the effects
 /// table draws that line. Restricted to a single block, so the earlier definition trivially dominates
 /// the use and no block-parameter threading is needed (that is the job of the later global GVN).
-fn local_cse(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> Block {
+fn local_cse(
+    b: &Block,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Block {
     // `repl[v]` is the value `v` forwards to (its CSE root); params and non-redundant ops map to self.
     let mut repl: Vec<ValIdx> = (0..b.params.len() as u32).collect();
     let mut insts = b.insts.clone();
@@ -1930,7 +1938,7 @@ fn local_cse(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> 
     for inst in insts.iter_mut() {
         // Compose with prior forwarding first, so operands name their roots before we compare.
         map_operands(inst, &mut |o| repl[o as usize]);
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             let root = if inst.effects().is_pure() {
                 match seen.iter().find(|(prev, _)| *prev == *inst) {
@@ -1974,6 +1982,7 @@ pub(crate) fn store_forward_load_op(op: StoreOp) -> Option<LoadOp> {
         StoreOp::I64 => Some(LoadOp::I64),
         StoreOp::F32 => Some(LoadOp::F32),
         StoreOp::F64 => Some(LoadOp::F64),
+        StoreOp::V128 => Some(LoadOp::V128),
         _ => None,
     }
 }
@@ -1985,24 +1994,16 @@ pub(crate) fn store_width(op: StoreOp) -> u64 {
         StoreOp::I64 | StoreOp::F64 => 8,
         StoreOp::I32_8 | StoreOp::I64_8 => 1,
         StoreOp::I32_16 | StoreOp::I64_16 => 2,
+        StoreOp::V128 => 16,
     }
 }
 
-/// Availability-key discriminator for a `v128` access (its 16-byte load/store). Distinct from every
-/// [`LoadOp::index`] (which are `0..14`), so a `v128` cell never collides with a scalar one.
-const V128_KEY: u8 = u8::MAX;
-
-/// The access width in bytes of an availability-key op discriminator (a [`LoadOp::index`], or
-/// [`V128_KEY`] for a `v128`).
+/// The access width in bytes of an availability-key op discriminator ([`LoadOp::index`]).
 fn key_width(op_key: u8) -> u64 {
-    if op_key == V128_KEY {
-        16
-    } else {
-        LoadOp::from_index(op_key)
-            .expect("cached op index is valid")
-            .info()
-            .2 as u64
-    }
+    LoadOp::from_index(op_key)
+        .expect("cached op index is valid")
+        .info()
+        .2 as u64
 }
 
 /// Whether two byte ranges `[o1, o1+w1)` and `[o2, o2+w2)` are disjoint. Saturating arithmetic makes a
@@ -2033,13 +2034,18 @@ pub(crate) fn ranges_disjoint(o1: u64, w1: u64, o2: u64, w2: u64) -> bool {
 /// because the earlier same-address, same-width access already proved the address in-bounds (loads are
 /// confined/masked, so bounds is the only fault and `align` is a hint). The pass removes the load
 /// itself — general DCE keeps loads (possible traps), so this pass carries the safety argument.
-fn mem_forward(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> Block {
+fn mem_forward(
+    b: &Block,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Block {
     let nparams = b.params.len() as u32;
     let mut result_start = Vec::with_capacity(b.insts.len());
     let mut total = nparams;
     for inst in &b.insts {
         result_start.push(total);
-        total += inst.result_count(fn_results, types) as u32;
+        total += inst.result_count(fn_results, imports, types) as u32;
     }
 
     // old block-local value → new value (a removed load's result maps to the forwarded value).
@@ -2094,37 +2100,6 @@ fn mem_forward(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -
                     avail.insert((na, *offset, lop.index()), nv);
                 }
             }
-            // `v128` load/store mirror the scalar cases, keyed by [`V128_KEY`] (16-byte width). A
-            // `v128.store` reads back exactly as a `v128.load` (same type), so it always forwards.
-            Inst::V128Load { addr, offset, .. } => {
-                let key = (map[*addr as usize], *offset, V128_KEY);
-                if let Some(&v) = avail.get(&key) {
-                    map[result_start[i] as usize] = v;
-                } else {
-                    let mut ni = inst.clone();
-                    map_operands(&mut ni, &mut |o| map[o as usize]);
-                    insts.push(ni);
-                    map[result_start[i] as usize] = next;
-                    avail.insert(key, next);
-                    next += 1;
-                }
-            }
-            Inst::V128Store {
-                addr,
-                value,
-                offset,
-                ..
-            } => {
-                let na = map[*addr as usize];
-                let nv = map[*value as usize];
-                let mut ni = inst.clone();
-                map_operands(&mut ni, &mut |o| map[o as usize]);
-                insts.push(ni);
-                avail.retain(|&(base_c, offset_c, op_c), _| {
-                    base_c == na && ranges_disjoint(offset_c, key_width(op_c), *offset, 16)
-                });
-                avail.insert((na, *offset, V128_KEY), nv);
-            }
             other => {
                 let e = other.effects();
                 if e.writes_mem || e.side_effect {
@@ -2133,7 +2108,7 @@ fn mem_forward(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -
                 let mut ni = other.clone();
                 map_operands(&mut ni, &mut |o| map[o as usize]);
                 insts.push(ni);
-                let rc = other.result_count(fn_results, types) as u32;
+                let rc = other.result_count(fn_results, imports, types) as u32;
                 for r in 0..rc {
                     map[(result_start[i] + r) as usize] = next;
                     next += 1;
@@ -2241,6 +2216,7 @@ fn remap_targets(t: &mut Terminator, map: &[u32]) {
         Terminator::Return(_)
         | Terminator::ReturnCall { .. }
         | Terminator::ReturnCallIndirect { .. }
+        | Terminator::LongJmp { .. }
         | Terminator::Unreachable => {}
     }
 }
@@ -2305,7 +2281,7 @@ pub fn optimize_linked(m: &Module, opt: LinkOpt) -> Module {
     let fn_results: Vec<usize> = out.funcs.iter().map(|f| f.results.len()).collect();
     let mut changed = vec![false; out.funcs.len()];
     for (f, changed) in out.funcs.iter_mut().zip(&mut changed) {
-        let g = optimize_func_with(f, &fn_results, &out.types, &cfg);
+        let g = optimize_func_with(f, &fn_results, &out.imports, &out.types, &cfg);
         *changed = g != *f;
         *f = g;
     }
@@ -2475,7 +2451,12 @@ pub(crate) fn each_operand(inst: &Inst, mut visit: impl FnMut(ValIdx)) {
 /// Remove dead values from one block: a backward liveness sweep marks every value used by a
 /// kept instruction or the terminator, removable instructions whose results are all dead are
 /// dropped, and the survivors are renumbered with every operand rewritten through the new map.
-fn dce_block(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> Block {
+fn dce_block(
+    b: &Block,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> Block {
     let nparams = b.params.len() as u32;
 
     // The first result index of each instruction, and the total value count of the block.
@@ -2483,7 +2464,7 @@ fn dce_block(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> 
     let mut next = nparams;
     for inst in &b.insts {
         result_start.push(next);
-        next += inst.result_count(fn_results, types) as u32;
+        next += inst.result_count(fn_results, imports, types) as u32;
     }
     let total = next as usize;
 
@@ -2500,7 +2481,7 @@ fn dce_block(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> 
     let mut keep = vec![false; b.insts.len()];
     for i in (0..b.insts.len()).rev() {
         let inst = &b.insts[i];
-        let rc = inst.result_count(fn_results, types) as u32;
+        let rc = inst.result_count(fn_results, imports, types) as u32;
         let start = result_start[i];
         let any_live = (0..rc).any(|k| live[(start + k) as usize]);
         if any_live || !is_removable_if_dead(inst) {
@@ -2517,7 +2498,7 @@ fn dce_block(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> 
     }
     let mut new_next = nparams;
     for (i, &start) in result_start.iter().enumerate() {
-        let rc = b.insts[i].result_count(fn_results, types) as u32;
+        let rc = b.insts[i].result_count(fn_results, imports, types) as u32;
         if keep[i] {
             for k in 0..rc {
                 map[(start + k) as usize] = Some(new_next);
@@ -2553,10 +2534,15 @@ fn dce_block(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> 
 // ---------------------------------------------------------------------------------------
 
 /// Total number of SSA values a block defines: its parameters plus every instruction result.
-fn val_count(b: &Block, fn_results: &[usize], types: &[temen_ir::TypeEntry]) -> u32 {
+fn val_count(
+    b: &Block,
+    fn_results: &[usize],
+    imports: &[temen_ir::Import],
+    types: &[temen_ir::TypeEntry],
+) -> u32 {
     let mut n = b.params.len() as u32;
     for inst in &b.insts {
-        n += inst.result_count(fn_results, types) as u32;
+        n += inst.result_count(fn_results, imports, types) as u32;
     }
     n
 }
@@ -2580,6 +2566,7 @@ fn pred_counts(blocks: &[Block]) -> Vec<u32> {
 fn merge_blocks(
     mut blocks: Vec<Block>,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<Block> {
     loop {
@@ -2605,7 +2592,7 @@ fn merge_blocks(
             Terminator::Br { args, .. } => args.clone(),
             _ => unreachable!("selected block must end in `br`"),
         };
-        let base = val_count(&blocks[a], fn_results, types);
+        let base = val_count(&blocks[a], fn_results, imports, types);
         let nparams_b = blocks[b].params.len() as u32;
         let b_insts = blocks[b].insts.clone();
         let b_term = blocks[b].term.clone();
@@ -2664,11 +2651,12 @@ fn drop_dead_params(blocks: Vec<Block>) -> Vec<Block> {
 pub(crate) fn block_consts(
     b: &Block,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<Option<Known>> {
     let mut known: Vec<Option<Known>> = vec![None; b.params.len()];
     for inst in &b.insts {
-        let rc = inst.result_count(fn_results, types);
+        let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             known.push(const_value(inst));
         } else {
@@ -2804,11 +2792,12 @@ fn redirect_edges(term: &Terminator, blocks: &[Block], q_consts: &[Option<Known>
 fn jump_thread(
     blocks: &[Block],
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<Block> {
     let consts: Vec<Vec<Option<Known>>> = blocks
         .iter()
-        .map(|b| block_consts(b, fn_results, types))
+        .map(|b| block_consts(b, fn_results, imports, types))
         .collect();
     blocks
         .iter()

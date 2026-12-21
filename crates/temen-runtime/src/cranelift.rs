@@ -4975,7 +4975,6 @@ fn osr_inst_allowed(inst: &temen_ir::Inst) -> bool {
             | temen_ir::Inst::ContResume { .. }
             | temen_ir::Inst::Suspend { .. }
             | temen_ir::Inst::SetJmp { .. }
-            | temen_ir::Inst::LongJmp { .. }
             | temen_ir::Inst::ThreadSpawn { .. }
             | temen_ir::Inst::ThreadJoin { .. }
             | temen_ir::Inst::MemoryWait { .. }
@@ -5048,7 +5047,8 @@ fn build_and_compile_osr_entry(
             }
             temen_ir::Terminator::Return(_) | temen_ir::Terminator::Unreachable => {}
             temen_ir::Terminator::ReturnCall { .. }
-            | temen_ir::Terminator::ReturnCallIndirect { .. } => return None,
+            | temen_ir::Terminator::ReturnCallIndirect { .. }
+            | temen_ir::Terminator::LongJmp { .. } => return None,
         }
     }
 
@@ -5170,7 +5170,8 @@ fn build_and_compile_osr_entry(
             temen_ir::Terminator::Return(_)
             | temen_ir::Terminator::Unreachable
             | temen_ir::Terminator::ReturnCall { .. }
-            | temen_ir::Terminator::ReturnCallIndirect { .. } => {}
+            | temen_ir::Terminator::ReturnCallIndirect { .. }
+            | temen_ir::Terminator::LongJmp { .. } => {}
         }
         osr_blocks.push(temen_ir::Block {
             parent,

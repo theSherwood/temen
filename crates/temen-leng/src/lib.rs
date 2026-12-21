@@ -2130,7 +2130,6 @@ fn pic_import_stubs_unit(
                     temen_ir::Inst::ConstI32(0),
                     temen_ir::Inst::CallSym(Box::new(temen_ir::CallSym {
                         import: imp_idx,
-                        sig: imp_idx,
                         handle: dummy,
                         args,
                     })),

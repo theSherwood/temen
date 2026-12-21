@@ -208,8 +208,9 @@ pub fn resolve_imports_with(
         .collect::<Result<_, _>>()?;
     let mut out = module.clone();
     let fn_results: Vec<usize> = out.funcs.iter().map(|f| f.results.len()).collect();
-    // The call variants name their signature by a `types` index now (#922); snapshot the type
-    // section so `result_count` can resolve arities while `out.funcs` is mutably borrowed below.
+    // Snapshot imports and types so `result_count` and `CallSym` signature resolution can read
+    // them while `out.funcs` is mutably borrowed below.
+    let imports = out.imports.clone();
     let types = out.types.clone();
     for f in &mut out.funcs {
         for b in &mut f.blocks {
@@ -218,7 +219,7 @@ pub fn resolve_imports_with(
             // to reach a *different* instruction than the `CallSym` we're rewriting.
             let mut def_of: Vec<Option<usize>> = vec![None; b.inputs()];
             for (p, inst) in b.insts.iter().enumerate() {
-                for _ in 0..inst.result_count(&fn_results, &types) {
+                for _ in 0..inst.result_count(&fn_results, &imports, &types) {
                     def_of.push(Some(p));
                 }
             }
@@ -230,11 +231,14 @@ pub fn resolve_imports_with(
                 let bind = *bound
                     .get(import as usize)
                     .ok_or(ImportError::BadImportIndex(import))?;
-                // Pull the call's pieces out of the placeholder so we can rebuild it.
-                let (sig, args) = match &mut b.insts[i] {
-                    // `sig` is now an interned `types` index (Copy); the rewritten call reuses
-                    // the same index for `CapCall.sig` / `CallIndirect.ty` (FuncType interning, #922).
-                    Inst::CallSym(c) => (c.sig, core::mem::take(&mut c.args)),
+                // Derive the interned `types` signature index canonically from `imports[import]`
+                // (op 0) rather than carrying a redundant `.sig` copy on `CallSym` (`#3492`).
+                let sig = crate::import_op_sig_idx(&imports, &types, import, 0)
+                    .map(|(t, _)| t)
+                    .ok_or(ImportError::BadImportIndex(import))?;
+                // Pull the call's args out of the placeholder so we can rebuild it.
+                let args = match &mut b.insts[i] {
+                    Inst::CallSym(c) => core::mem::take(&mut c.args),
                     _ => unreachable!(),
                 };
                 b.insts[i] = match bind {
@@ -1797,7 +1801,7 @@ pub fn pic_unit_flags(m: &Module) -> u8 {
                     Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
                         flags |= pic_flag::USES_FIBERS;
                     }
-                    Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                    Inst::SetJmp { .. } => {
                         flags |= pic_flag::USES_SETJMP;
                     }
                     Inst::DataSelf { tls: true, .. } => {
@@ -1806,6 +1810,9 @@ pub fn pic_unit_flags(m: &Module) -> u8 {
                     Inst::DataSelf { tls: false, .. } => flags |= pic_flag::USES_DATA_SELF,
                     _ => {}
                 }
+            }
+            if matches!(b.term, Terminator::LongJmp { .. }) {
+                flags |= pic_flag::USES_SETJMP;
             }
         }
     }
@@ -1920,13 +1927,9 @@ fn offset_type_indices(m: &mut Module, offset: u32) {
                     // it alongside the interface refs so it resolves in the merged type section.
                     Inst::CallIndirect(c) => c.ty += offset,
                     Inst::CapCall(c) => c.sig += offset,
-                    Inst::CallImport(c) => c.sig += offset,
-                    Inst::CallSym(c) => c.sig += offset,
-                    // `call.import.dyn` carries both an interface ref (`ty`) and the interned sig.
-                    Inst::CallImportDyn(c) => {
-                        c.ty += offset;
-                        c.sig += offset;
-                    }
+                    // `call.import.dyn` carries an interface ref (`ty`); its op sig is derived
+                    // from `types[ty]` (`#3492`).
+                    Inst::CallImportDyn(c) => c.ty += offset,
                     _ => {}
                 }
             }
@@ -2024,7 +2027,6 @@ mod import_tests {
                 Inst::CallSym(Box::new(CallSym {
                     // v3 = write(handle=v0, v1, v2)
                     import: 0,
-                    sig: 0, // #922: sig_write, interned by add_func_import at type index 0
                     handle: 0,
                     args: vec![1, 2].into(),
                 })),
@@ -2032,7 +2034,6 @@ mod import_tests {
                 Inst::CallSym(Box::new(CallSym {
                     // exit(handle=v0, v4)
                     import: 1,
-                    sig: 1, // #922: sig_exit, interned by add_func_import at type index 1
                     handle: 0,
                     args: vec![4].into(),
                 })),

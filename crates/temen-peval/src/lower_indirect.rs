@@ -189,8 +189,7 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
     }
     let mask = table_mask(module.funcs.len());
     let fn_results: Vec<usize> = module.funcs.iter().map(|f| f.results.len()).collect();
-    let has_memory = module.memory.is_some();
-    let types = |f: &Func| func_value_types(f, &module.funcs, &module.types, has_memory);
+    let types = |f: &Func| func_value_types(f, &module.funcs, &module.imports, &module.types);
     let mut funcs = module.funcs.clone();
     for f in &mut funcs {
         if find_site(f, module, cap).is_none() {
@@ -202,7 +201,15 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
         // Rewrite one eligible site per pass, re-typing the (growing) function each time; a lowered
         // site becomes direct calls and is never re-found, so this drains in finitely many passes.
         while let Some(site) = find_site(f, module, cap) {
-            split_site(f, site, &types(f), &module.types, mask, &fn_results);
+            split_site(
+                f,
+                site,
+                &types(f),
+                &module.imports,
+                &module.types,
+                mask,
+                &fn_results,
+            );
         }
         f.raise();
     }
@@ -217,6 +224,7 @@ fn split_site(
     f: &mut Func,
     site: Site,
     types: &[Vec<ValType>],
+    imports: &[temen_ir::Import],
     type_section: &[temen_ir::TypeEntry],
     mask: i32,
     fn_results: &[usize],
@@ -249,7 +257,7 @@ fn split_site(
     // occupy [head_count, head_count + r), and the tail's own values follow.
     let mut head_count = b_params.len();
     for inst in &head_insts_src {
-        head_count += inst.result_count(fn_results, type_section);
+        head_count += inst.result_count(fn_results, imports, type_section);
     }
     let head_count = head_count as u32;
 

@@ -80,7 +80,7 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (20) & 0xff); eb(buf, (20) >> 8); // version (u16)
+  eb(buf, (21) & 0xff); eb(buf, (21) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);
   eb(buf, 17);
@@ -109,7 +109,7 @@ static void body_end(char *buf, long at) {
     buf[at + k] = (char)(((n >> (7 * k)) & 0x7f) | (k < 3 ? 0x80 : 0));
 }
 
-// `f(a, b) = a + k`, self-contained. Values: v0,v1 = params; v2 = k; v3 = a + k.
+// `f(a, b) = a + k`, self-contained. Values: v0,v1 = params; v2 = a + k.
 static long emit_adder(char *buf, long k) {
   emit_header(buf);
   eb(buf, 0); eb(buf, 0); // empty v20 symbol table (nsyms=0, total_bytes=0)
@@ -119,14 +119,13 @@ static long emit_adder(char *buf, long k) {
   eb(buf, 0); // 0 exports (v3 export section)
   eb(buf, 0); // 0 interfaces (v6 interface section)
   eb(buf, 0); // 0 impl exports (v5 impl-export section)
-  eb(buf, 1); // 1 function
-  long body = body_begin(buf);
+  eb(buf, 1); // 1 pooled func sig (v21)
   emit_i64_pair_sig(buf);
-  eb(buf, 1); // 1 block
+  eb(buf, 1); // 1 function
+  eb(buf, 0); // func 0 -> sig 0
+  long body = body_begin(buf);
+  eb(buf, 1); // 1 block (v21: entry block 0 omits its params)
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 2); // block params (i64, i64)
-  eb(buf, 1);
-  eb(buf, 1);
   eb(buf, 0); // no captures (v14)
   eb(buf, 1);    // 1 instruction
   eb(buf, 0x40); // v2 = i64.add v0 k (an immediate: uleb operand index, sleb immediate)
@@ -156,21 +155,19 @@ static long emit_caller(char *buf) {
   eb(buf, 0); //   tag: Func
   emit_i64_pair_sig(buf);
   eb(buf, 0); // 0 impl exports (v5 impl-export section)
-  eb(buf, 1); // 1 function
-  long body = body_begin(buf);
+  eb(buf, 1); // 1 pooled func sig (v21)
   emit_i64_pair_sig(buf);
-  eb(buf, 1); // 1 block
+  eb(buf, 1); // 1 function
+  eb(buf, 0); // func 0 -> sig 0
+  long body = body_begin(buf);
+  eb(buf, 1); // 1 block (v21: entry block 0 omits its params)
   eb(buf, 0); // its parent: none, it is the entry (v14)
-  eb(buf, 2); // block params (i64, i64)
-  eb(buf, 1);
-  eb(buf, 1);
   eb(buf, 0); // no captures (v14)
   eb(buf, 2);    // 2 instructions
   eb(buf, 0x10); // v2 = i32.const 0  (import handle placeholder)
   sleb(buf, 0);
-  eb(buf, 0x7B); // v3 = call.sym "f" (import 0) (v0, v1) — v8 link-form placeholder
+  eb(buf, 0x7B); // v3 = call.sym "f" (import 0) (v0, v1) — v21 (#3492: sig derived from import)
   uleb(buf, 0);
-  uleb(buf, 0);  // sig: interned type-section index 0 (#922) — (i64, i64) -> (i64)
   uleb(buf, 2); // handle = v2
   eb(buf, 2);   // 2 args
   uleb(buf, 0);

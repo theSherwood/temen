@@ -416,9 +416,8 @@ fn directed_rule_rejects() {
     let f = func(
         vec![V::V128],
         vec![V::V128],
-        vec![Inst::VIntBin {
-            shape: VShape::F32x4,
-            op: VIntBinOp::Add,
+        vec![Inst::VBin {
+            op: temen_ir::VBinOp::Int(VShape::F32x4, VIntBinOp::Add),
             a: 0,
             b: 0,
         }],
@@ -428,15 +427,46 @@ fn directed_rule_rejects() {
         matches!(e, VerifyError::BadSimdShape { .. })
     });
 
-    // §7: an unresolved named import must be rejected fail-closed. The import-existence check runs
-    // before the sig resolves (#922), so the type index is irrelevant here — index 0 with no manifest.
+    // §12 (#3494): invalid atomic load/store memory orderings are rejected by both verifiers.
+    let mut m = module(vec![func(
+        vec![V::I64],
+        vec![V::I32],
+        vec![Inst::AtomicLoad {
+            ty: temen_ir::IntTy::I32,
+            order: temen_ir::Ordering::Release,
+            addr: 0,
+            offset: 0,
+        }],
+        T::Return(vec![1]),
+    )]);
+    m.memory = Some(temen_ir::Memory { size_log2: 16 });
+    reject(&m, "atomic.load release ordering", |e| {
+        matches!(e, VerifyError::BadAtomicOrdering { .. })
+    });
+    let mut m = module(vec![func(
+        vec![V::I64, V::I32],
+        vec![],
+        vec![Inst::AtomicStore {
+            ty: temen_ir::IntTy::I32,
+            order: temen_ir::Ordering::Acquire,
+            addr: 0,
+            value: 1,
+            offset: 0,
+        }],
+        T::Return(vec![]),
+    )]);
+    m.memory = Some(temen_ir::Memory { size_log2: 16 });
+    reject(&m, "atomic.store acquire ordering", |e| {
+        matches!(e, VerifyError::BadAtomicOrdering { .. })
+    });
+
+    // §7: an unresolved named import must be rejected fail-closed.
     let f = func(
         vec![],
         vec![],
         vec![Inst::CallImport(Box::new(temen_ir::CallImport {
             import: 0,
             op: 0,
-            sig: 0,
             args: vec![].into(),
         }))],
         T::Return(vec![]),
@@ -445,22 +475,16 @@ fn directed_rule_rejects() {
         matches!(e, VerifyError::UnresolvedImport { .. })
     });
 
-    // §7 / IMPORTS.md phase 1 — the manifest-bearing legs. A `call.import` whose index names a
-    // declared import with a matching sig is VALID (executable, no rewrite); a sig disagreement
-    // and a duplicate manifest name are each rejected, by both verifiers.
-    // Build a one-func module whose `call.import` carries `call_sig` as an interned type index
-    // (#922), then declare "ping" with `manifest_sig`. When the two agree the call verifies; when
-    // they disagree it is the ImportSigMismatch case.
-    let import_call_module = |call_sig: FuncType, manifest_sig: FuncType| -> Module {
+    // §7 / IMPORTS.md phase 1 — the manifest-bearing legs (#3492: call.import derives its
+    // signature directly from the manifest, so sig mismatch is structurally impossible).
+    let import_call_module = |manifest_sig: FuncType| -> Module {
         let mut m = module(vec![]);
-        let sig = m.intern_func_type(call_sig);
         m.funcs.push(func(
             vec![],
             vec![],
             vec![Inst::CallImport(Box::new(temen_ir::CallImport {
                 import: 0,
                 op: 0,
-                sig,
                 args: vec![].into(),
             }))],
             T::Return(vec![]),
@@ -473,23 +497,11 @@ fn directed_rule_rejects() {
         results: vec![],
     };
     accept(
-        &import_call_module(unit_sig.clone(), unit_sig.clone()),
+        &import_call_module(unit_sig.clone()),
         "manifest-bearing call.import",
     );
-    // Same module, call-site sig disagrees with the manifest's declaration.
-    reject(
-        &import_call_module(
-            FuncType {
-                params: vec![],
-                results: vec![V::I32],
-            },
-            unit_sig.clone(),
-        ),
-        "import sig mismatch",
-        |e| matches!(e, VerifyError::ImportSigMismatch { .. }),
-    );
     // Two manifest entries sharing a name.
-    let mut m = import_call_module(unit_sig.clone(), unit_sig.clone());
+    let mut m = import_call_module(unit_sig.clone());
     m.add_func_import("ping", unit_sig, temen_ir::ImportMode::Required);
     reject(&m, "duplicate import name", |e| {
         matches!(e, VerifyError::DuplicateImport { .. })
@@ -710,7 +722,6 @@ fn spec_agreement_on_v7_grouped_surface() {
                 Inst::CallImport(Box::new(temen_ir::CallImport {
                     import: 0,
                     op,
-                    sig: 0, // #922: i64_sig is interned at type-section index 0 (below)
                     args: vec![1].into(),
                 })),
             ],

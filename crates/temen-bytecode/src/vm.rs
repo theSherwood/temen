@@ -2555,6 +2555,11 @@ fn load_val(mem: &MemView<'_>, region: &Region, eff: u64, op: LoadOp) -> Reg {
         LoadOp::I64_16U => Reg::from_i64(mem.read_word_raw(region, eff, 2) as u16 as i64),
         LoadOp::I64_32S => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i32 as i64),
         LoadOp::I64_32U => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i64),
+        LoadOp::V128 => {
+            let mut b = [0u8; 16];
+            mem.read_bytes_raw(region, eff, &mut b);
+            Reg::from_v128(b)
+        }
     }
 }
 
@@ -2566,6 +2571,7 @@ fn store_val(mem: &MemView<'_>, region: &Region, eff: u64, op: StoreOp, val: Reg
         StoreOp::I32_8 | StoreOp::I64_8 => mem.write_word_raw(region, eff, 1, val.0 as u64),
         StoreOp::I32_16 | StoreOp::I64_16 => mem.write_word_raw(region, eff, 2, val.0 as u64),
         StoreOp::I64_32 => mem.write_word_raw(region, eff, 4, val.0 as u64),
+        StoreOp::V128 => mem.write_bytes_raw(region, eff, &val.v128()),
     }
 }
 
@@ -4885,9 +4891,11 @@ mod tests {
                         parent: 0,
                         captures: vec![],
                         params: vec![ValType::I64, ValType::I64],
-                        insts: vec![Inst::Eqz {
+                        insts: vec![Inst::IntCmpImm {
                             ty: IntTy::I64,
+                            op: temen_ir::CmpOp::Eq,
                             a: 0,
+                            imm: 0,
                         }],
                         term: Terminator::BrIf {
                             cond: 2,
@@ -5002,7 +5010,7 @@ mod tests {
     #[test]
     fn setjmp_and_longjmp_unwind_callee_within_context() {
         // f0(): if setjmp(buf=0) == 0 { call f1(0, 99); return -1 } else { return r }
-        // f1(buf, v): longjmp(buf, v); unreachable
+        // f1(buf, v): longjmp(buf, v)
         let m = Module {
             memory: Some(Memory { size_log2: 16 }),
             funcs: vec![
@@ -5017,9 +5025,11 @@ mod tests {
                             insts: vec![
                                 Inst::ConstI64(0),
                                 Inst::SetJmp { buf: 0 }, // v1 = 0 first time, 99 on longjmp
-                                Inst::Eqz {
+                                Inst::IntCmpImm {
                                     ty: IntTy::I32,
+                                    op: temen_ir::CmpOp::Eq,
                                     a: 1,
+                                    imm: 0,
                                 }, // v2
                             ],
                             term: Terminator::BrIf {
@@ -5060,8 +5070,8 @@ mod tests {
                         parent: 0,
                         captures: vec![],
                         params: vec![ValType::I64, ValType::I32],
-                        insts: vec![Inst::LongJmp { buf: 0, val: 1 }],
-                        term: Terminator::Unreachable,
+                        insts: vec![],
+                        term: Terminator::LongJmp { buf: 0, val: 1 },
                     }],
                 },
             ],
@@ -5099,7 +5109,7 @@ mod tests {
     fn capture_and_restore_frames_mid_recursion_and_setjmp() {
         // Recursive factorial + setjmp/longjmp across a capture/restore boundary.
         // f0(n): if setjmp(0) == 0 { call f1(n) } else { return r }
-        // f1(n): if n <= 1 { longjmp(0, 77); unreachable } else { call f1(n - 1); return 0 }
+        // f1(n): if n <= 1 { longjmp(0, 77) } else { call f1(n - 1); return 0 }
         let m = Module {
             memory: Some(Memory { size_log2: 16 }),
             funcs: vec![
@@ -5114,9 +5124,11 @@ mod tests {
                             insts: vec![
                                 Inst::ConstI64(0),
                                 Inst::SetJmp { buf: 1 },
-                                Inst::Eqz {
+                                Inst::IntCmpImm {
                                     ty: IntTy::I32,
+                                    op: temen_ir::CmpOp::Eq,
                                     a: 2,
+                                    imm: 0,
                                 },
                             ],
                             term: Terminator::BrIf {
@@ -5175,12 +5187,8 @@ mod tests {
                             parent: 0,
                             captures: vec![],
                             params: vec![],
-                            insts: vec![
-                                Inst::ConstI64(0),
-                                Inst::ConstI32(77),
-                                Inst::LongJmp { buf: 0, val: 1 },
-                            ],
-                            term: Terminator::Unreachable,
+                            insts: vec![Inst::ConstI64(0), Inst::ConstI32(77)],
+                            term: Terminator::LongJmp { buf: 0, val: 1 },
                         },
                         Block {
                             parent: 0,

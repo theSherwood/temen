@@ -37,9 +37,9 @@ use cranelift_module::{FuncId, Linkage, Module};
 use temen_ir::{
     errno, AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, ImplExport,
     Import, Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator,
-    TypeEntry, VBitBinOp, VCvtOp, VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
-    VSatBinOp, VShape, VShiftOp, ValIdx, ValType, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
-    CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
+    TypeEntry, VBinOp, VBitBinOp, VCvtOp, VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp,
+    VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, ValIdx, ValType,
+    CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::{
     find_free_va_range, va_reservation_insert, va_reservation_overlaps, va_reservation_remove,
@@ -3144,9 +3144,19 @@ impl LazyFuncSource {
                 let &(lo, hi) = body_spans
                     .get(idx)
                     .ok_or_else(|| KernelCompileError::Backend("func span out of bounds".into()))?;
+                let stub = stub_module
+                    .funcs
+                    .get(idx)
+                    .ok_or_else(|| KernelCompileError::Backend("func stub out of bounds".into()))?;
                 let syms = temen_encode::SymTableRef::from_parts(&wire[*sym_lo..*sym_hi], sym_ends);
-                let decoded = temen_encode::decode_func_body(&wire[lo..hi], *object, syms)
-                    .map_err(|e| KernelCompileError::Backend(format!("wire func decode: {e:?}")))?;
+                let decoded = temen_encode::decode_func_body(
+                    &wire[lo..hi],
+                    &stub.params,
+                    &stub.results,
+                    *object,
+                    syms,
+                )
+                .map_err(|e| KernelCompileError::Backend(format!("wire func decode: {e:?}")))?;
                 run(stub_module, &decoded)
             }
         }
@@ -6859,8 +6869,6 @@ pub fn module_uses_u32_mem_addrs(m: &IrModule) -> bool {
                 let addr_idx = match inst {
                     Inst::Load { addr, .. }
                     | Inst::Store { addr, .. }
-                    | Inst::V128Load { addr, .. }
-                    | Inst::V128Store { addr, .. }
                     | Inst::AtomicLoad { addr, .. }
                     | Inst::AtomicStore { addr, .. }
                     | Inst::AtomicRmw { addr, .. }
@@ -9511,6 +9519,7 @@ impl<'a> FreezeCtx<'a> {
                         Terminator::Return(_)
                         | Terminator::ReturnCall { .. }
                         | Terminator::ReturnCallIndirect { .. }
+                        | Terminator::LongJmp { .. }
                         | Terminator::Unreachable => {}
                     }
                     for w in 0..words {
@@ -9833,7 +9842,6 @@ fn collect_mem_needs(f: &Func) -> (bool, Vec<u64>) {
             match inst {
                 Inst::Load { op, offset, .. } => add(*offset, op.info().2),
                 Inst::Store { op, offset, .. } => add(*offset, op.info().2),
-                Inst::V128Load { offset, .. } | Inst::V128Store { offset, .. } => add(*offset, 16),
                 Inst::AtomicLoad { ty, offset, .. }
                 | Inst::AtomicStore { ty, offset, .. }
                 | Inst::AtomicRmw { ty, offset, .. }
@@ -9857,7 +9865,9 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
     }
     for blk in &f.blocks {
         match blk.term {
-            Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. } => return true,
+            Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. } => return true,
             Terminator::Br { .. }
             | Terminator::BrIf { .. }
             | Terminator::BrTable { .. }
@@ -9884,7 +9894,6 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::IntCmp { .. }
                 | Inst::IntCmpImm { .. }
                 | Inst::IntUn { .. }
-                | Inst::Eqz { .. }
                 | Inst::Convert { .. }
                 | Inst::Select { .. }
                 | Inst::FBin { .. }
@@ -9899,8 +9908,6 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::Cast { .. }
                 | Inst::Load { .. }
                 | Inst::Store { .. }
-                | Inst::V128Load { .. }
-                | Inst::V128Store { .. }
                 | Inst::AtomicLoad { .. }
                 | Inst::AtomicStore { .. }
                 | Inst::AtomicRmw { .. }
@@ -9909,36 +9916,25 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::Splat { .. }
                 | Inst::ExtractLane { .. }
                 | Inst::ReplaceLane { .. }
-                | Inst::VIntBin { .. }
-                | Inst::VIntCmp { .. }
                 | Inst::VShift { .. }
-                | Inst::VIntUn { .. }
-                | Inst::VPopcnt { .. }
-                | Inst::VAvgr { .. }
-                | Inst::VDot { .. }
-                | Inst::VDotI8 { .. }
-                | Inst::VExtMul { .. }
-                | Inst::VExtAddPairwise { .. }
-                | Inst::VQ15MulrSat { .. }
-                | Inst::VSatBin { .. }
-                | Inst::VWiden { .. }
-                | Inst::VNarrow { .. }
-                | Inst::VConvert { .. }
-                | Inst::VAnyTrue { .. }
-                | Inst::VAllTrue { .. }
-                | Inst::VBitmask { .. }
-                | Inst::VFloatCmp { .. }
-                | Inst::VFloatBin { .. }
-                | Inst::VFloatUn {
-                    op: VFloatUnOp::Abs | VFloatUnOp::Neg | VFloatUnOp::Sqrt,
+                | Inst::VBin { .. }
+                | Inst::VReduce { .. }
+                | Inst::VTernary {
+                    op: VTernaryOp::Bitselect,
                     ..
                 }
-                | Inst::VPMinMax { .. }
-                | Inst::VBitBin { .. }
-                | Inst::VNot { .. }
-                | Inst::Bitselect { .. }
-                | Inst::Shuffle { .. }
-                | Inst::Swizzle { .. } => false,
+                | Inst::VUn {
+                    op:
+                        VUnOp::Int(..)
+                        | VUnOp::Widen(..)
+                        | VUnOp::Convert(..)
+                        | VUnOp::Not
+                        | VUnOp::Popcnt
+                        | VUnOp::ExtAddPairwise { .. }
+                        | VUnOp::Float(_, VFloatUnOp::Abs | VFloatUnOp::Neg | VFloatUnOp::Sqrt),
+                    ..
+                }
+                | Inst::Shuffle { .. } => false,
                 // Guest calls, host thunks, capability/import ops, concurrency, setjmp, and
                 // float/SIMD ops that may lower to a Cranelift libcall on targets without SSE4.1/FMA.
                 Inst::Call { .. }
@@ -9952,7 +9948,6 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::CapSelfTypeId { .. }
                 | Inst::CapSelfCovers { .. }
                 | Inst::MemCopy { .. }
-                | Inst::MemMove { .. }
                 | Inst::MemFill { .. }
                 | Inst::MemoryWait { .. }
                 | Inst::MemoryNotify { .. }
@@ -9962,16 +9957,24 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::ContResume { .. }
                 | Inst::Suspend { .. }
                 | Inst::SetJmp { .. }
-                | Inst::LongJmp { .. }
                 | Inst::Fma { .. }
-                | Inst::VFma { .. }
+                | Inst::VTernary {
+                    op: VTernaryOp::Fma { .. },
+                    ..
+                }
                 | Inst::FUn {
                     op: FUnOp::Ceil | FUnOp::Floor | FUnOp::Trunc | FUnOp::Nearest,
                     ..
                 }
-                | Inst::VFloatUn {
+                | Inst::VUn {
                     op:
-                        VFloatUnOp::Ceil | VFloatUnOp::Floor | VFloatUnOp::Trunc | VFloatUnOp::Nearest,
+                        VUnOp::Float(
+                            _,
+                            VFloatUnOp::Ceil
+                            | VFloatUnOp::Floor
+                            | VFloatUnOp::Trunc
+                            | VFloatUnOp::Nearest,
+                        ),
                     ..
                 } => true,
             };
@@ -10047,6 +10050,7 @@ fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
             Terminator::Return(_)
             | Terminator::ReturnCall { .. }
             | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
             | Terminator::Unreachable => {}
         }
     }
@@ -10114,6 +10118,7 @@ fn compute_reachable_and_dom_ok(f: &Func) -> (Vec<bool>, bool) {
             Terminator::Return(_)
             | Terminator::ReturnCall { .. }
             | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
             | Terminator::Unreachable => true,
         };
         if !edges_ok {
@@ -10152,10 +10157,7 @@ fn lower_func(
         .blocks
         .iter()
         .any(|blk| blk.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. })));
-    let uses_setjmp = has_setjmp
-        || f.blocks
-            .iter()
-            .any(|blk| blk.insts.iter().any(|i| matches!(i, Inst::LongJmp { .. })));
+    let uses_setjmp = f.uses_setjmp();
     if uses_setjmp && !cfg!(setjmp_rt) {
         return Err(KernelCompileError::Unsupported("setjmp"));
     }
@@ -10171,7 +10173,7 @@ fn lower_func(
             ret_tys.push(clif_ty(t)?);
         }
     }
-    let val_types = temen_verify::func_value_types(f, &m.funcs, &m.types, m.memory.is_some());
+    let val_types = temen_verify::func_value_types(f, &m.funcs, &m.imports, &m.types);
     let (has_mem, raw_mem_needs) = collect_mem_needs(f);
     let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx && has_mem {
         (true, raw_mem_needs)
@@ -11810,10 +11812,6 @@ fn lower_inst(
             };
             vec![r]
         }
-        Inst::Eqz { ty: _, a } => {
-            let c = b.ins().icmp_imm(IntCC::Equal, v(*a), 0);
-            vec![b.ins().uextend(I32, c)]
-        }
         Inst::Convert { op, a } => {
             let r = match op {
                 ConvOp::WrapI64 => b.ins().ireduce(I32, v(*a)),
@@ -11945,7 +11943,7 @@ fn lower_inst(
                 ConfineMode::ElideOrShare,
             );
             emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
-            let res = if matches!(rty, ValType::F32 | ValType::F64) {
+            let res = if matches!(rty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
             } else {
                 let load_ty = width_ty(width);
@@ -11980,7 +11978,7 @@ fn lower_inst(
                 ConfineMode::ElideOrShare,
             );
             emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
-            if matches!(vty, ValType::F32 | ValType::F64) {
+            if matches!(vty, ValType::F32 | ValType::F64 | ValType::V128) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
                 let store_ty = width_ty(width);
@@ -11993,7 +11991,7 @@ fn lower_inst(
             }
             vec![]
         }
-        Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
+        Inst::MemCopy { dst, src, len } => {
             emit_fuel_flush(b, lctx);
             let vm = lctx.vmctx.read(b);
             b.ins()
@@ -12015,7 +12013,15 @@ fn lower_inst(
         }
 
         // ---- Atomics, futex, TLS ----
-        Inst::AtomicLoad { ty, addr, offset } => {
+        // #3494: `Relaxed` load/store uses naturally-aligned single-copy atomic `load`/`store`
+        // (avoiding `xchg` on x86-64 and `LDAR`/`STLR` on ARM64); stronger orderings use
+        // Cranelift's `atomic_load`/`atomic_store`.
+        Inst::AtomicLoad {
+            ty,
+            order,
+            addr,
+            offset,
+        } => {
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
             let phys = emit_confine(
@@ -12031,10 +12037,16 @@ fn lower_inst(
             );
             emit_kernel_page_check(b, lctx, phys, width, false, Some(site_reexec));
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
-            vec![b.ins().atomic_load(clif, mem_flags(), phys)]
+            let r = if matches!(order, IrOrdering::Relaxed) {
+                b.ins().load(clif, mem_flags(), phys, 0)
+            } else {
+                b.ins().atomic_load(clif, mem_flags(), phys)
+            };
+            vec![r]
         }
         Inst::AtomicStore {
             ty,
+            order,
             addr,
             value,
             offset,
@@ -12053,12 +12065,17 @@ fn lower_inst(
                 ConfineMode::ElideExact,
             );
             emit_kernel_page_check(b, lctx, phys, width, true, Some(site_reexec));
-            b.ins().atomic_store(mem_flags(), v(*value), phys);
+            if matches!(order, IrOrdering::Relaxed) {
+                b.ins().store(mem_flags(), v(*value), phys, 0);
+            } else {
+                b.ins().atomic_store(mem_flags(), v(*value), phys);
+            }
             vec![]
         }
         Inst::AtomicRmw {
             ty,
             op,
+            order: _,
             addr,
             value,
             offset,
@@ -12084,6 +12101,7 @@ fn lower_inst(
         }
         Inst::AtomicCmpxchg {
             ty,
+            order: _,
             addr,
             expected,
             replacement,
@@ -12691,66 +12709,10 @@ fn lower_inst(
             }
         }
 
-        // ---- `longjmp` (`setjmp` is handled directly in `lower_func` for stack-slot laundering) --
-        Inst::LongJmp { buf, val } => {
-            #[cfg(not(setjmp_rt))]
-            {
-                let _ = (buf, val);
-                return Err(KernelCompileError::Unsupported("setjmp"));
-            }
-            #[cfg(setjmp_rt)]
-            {
-                emit_fuel_flush(b, lctx);
-                let vm = lctx.vmctx.read(b);
-                let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
-                b.ins()
-                    .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
-                emit_check_trap(b, lctx, None);
-                emit_fuel_reload(b, lctx);
-                vec![]
-            }
-        }
-
-        // ---- §17 SIMD (`v128` — all 34 ops, reusing `crate::vec_ty`/`vcast`/`float_bin`) ----
+        // ---- §17 SIMD (`v128` — consolidated in v21 / #3491) ----
         Inst::ConstV128(bytes) => {
             let c = b.func.dfg.constants.insert(ConstantData::from(&bytes[..]));
             vec![b.ins().vconst(I8X16, c)]
-        }
-        Inst::V128Load { addr, offset, .. } => {
-            let phys = emit_confine(
-                b,
-                lctx,
-                checked,
-                ubs,
-                vals,
-                *addr,
-                *offset,
-                16,
-                ConfineMode::ElideOrShare,
-            );
-            emit_kernel_page_check(b, lctx, phys, 16, false, Some(site_reexec));
-            vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
-        }
-        Inst::V128Store {
-            addr,
-            value,
-            offset,
-            ..
-        } => {
-            let phys = emit_confine(
-                b,
-                lctx,
-                checked,
-                ubs,
-                vals,
-                *addr,
-                *offset,
-                16,
-                ConfineMode::ElideOrShare,
-            );
-            emit_kernel_page_check(b, lctx, phys, 16, true, Some(site_reexec));
-            b.ins().store(mem_flags(), v(*value), phys, 0);
-            vec![]
         }
         Inst::Splat { shape, a } => {
             let s = v(*a);
@@ -12804,77 +12766,6 @@ fn lower_inst(
             let r = b.ins().insertlane(xv, s, *lane);
             vec![crate::vcast(b, r, I8X16)]
         }
-        Inst::VIntBin {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let r = match op {
-                VIntBinOp::Add => b.ins().iadd(x, y),
-                VIntBinOp::Sub => b.ins().isub(x, y),
-                VIntBinOp::Mul if *shape == VShape::I8x16 => {
-                    let (xl, yl) = (b.ins().uwiden_low(x), b.ins().uwiden_low(y));
-                    let (xh, yh) = (b.ins().uwiden_high(x), b.ins().uwiden_high(y));
-                    let pl = b.ins().imul(xl, yl);
-                    let ph = b.ins().imul(xh, yh);
-                    let m = b.ins().iconst(I16, 0x00ff);
-                    let mask = b.ins().splat(I16X8, m);
-                    let pl = b.ins().band(pl, mask);
-                    let ph = b.ins().band(ph, mask);
-                    b.ins().unarrow(pl, ph)
-                }
-                VIntBinOp::Mul => b.ins().imul(x, y),
-                VIntBinOp::MinS if *shape == VShape::I64x2 => {
-                    let m = b.ins().icmp(IntCC::SignedLessThan, x, y);
-                    b.ins().bitselect(m, x, y)
-                }
-                VIntBinOp::MinU if *shape == VShape::I64x2 => {
-                    let m = b.ins().icmp(IntCC::UnsignedLessThan, x, y);
-                    b.ins().bitselect(m, x, y)
-                }
-                VIntBinOp::MaxS if *shape == VShape::I64x2 => {
-                    let m = b.ins().icmp(IntCC::SignedGreaterThan, x, y);
-                    b.ins().bitselect(m, x, y)
-                }
-                VIntBinOp::MaxU if *shape == VShape::I64x2 => {
-                    let m = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
-                    b.ins().bitselect(m, x, y)
-                }
-                VIntBinOp::MinS => b.ins().smin(x, y),
-                VIntBinOp::MinU => b.ins().umin(x, y),
-                VIntBinOp::MaxS => b.ins().smax(x, y),
-                VIntBinOp::MaxU => b.ins().umax(x, y),
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VIntCmp {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let cc = match op {
-                VICmpOp::Eq => IntCC::Equal,
-                VICmpOp::Ne => IntCC::NotEqual,
-                VICmpOp::LtS => IntCC::SignedLessThan,
-                VICmpOp::LtU => IntCC::UnsignedLessThan,
-                VICmpOp::GtS => IntCC::SignedGreaterThan,
-                VICmpOp::GtU => IntCC::UnsignedGreaterThan,
-                VICmpOp::LeS => IntCC::SignedLessThanOrEqual,
-                VICmpOp::LeU => IntCC::UnsignedLessThanOrEqual,
-                VICmpOp::GeS => IntCC::SignedGreaterThanOrEqual,
-                VICmpOp::GeU => IntCC::UnsignedGreaterThanOrEqual,
-            };
-            let r = b.ins().icmp(cc, x, y);
-            vec![crate::vcast(b, r, I8X16)]
-        }
         Inst::VShift { shape, op, a, amt } => {
             let ty = crate::vec_ty(*shape);
             let x = crate::vcast(b, v(*a), ty);
@@ -12887,302 +12778,338 @@ fn lower_inst(
             };
             vec![crate::vcast(b, r, I8X16)]
         }
-        Inst::VIntUn { shape, op, a } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let r = match op {
-                VIntUnOp::Abs => b.ins().iabs(x),
-                VIntUnOp::Neg => b.ins().ineg(x),
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VPopcnt { a } => vec![b.ins().popcnt(v(*a))],
-        Inst::VAvgr { shape, a, b: rb } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let r = b.ins().avg_round(x, y);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VDot { a, b: rb } => {
-            let x = crate::vcast(b, v(*a), I16X8);
-            let y = crate::vcast(b, v(*rb), I16X8);
-            let xl = b.ins().swiden_low(x);
-            let xh = b.ins().swiden_high(x);
-            let yl = b.ins().swiden_low(y);
-            let yh = b.ins().swiden_high(y);
-            let pl = b.ins().imul(xl, yl);
-            let ph = b.ins().imul(xh, yh);
-            let r = b.ins().iadd_pairwise(pl, ph);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VDotI8 { a, b: rb } => {
-            let x = crate::vcast(b, v(*a), I8X16);
-            let y = crate::vcast(b, v(*rb), I8X16);
-            let xl = b.ins().swiden_low(x);
-            let xh = b.ins().swiden_high(x);
-            let yl = b.ins().swiden_low(y);
-            let yh = b.ins().swiden_high(y);
-            let pl = b.ins().imul(xl, yl);
-            let ph = b.ins().imul(xh, yh);
-            let r = b.ins().iadd_pairwise(pl, ph);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VExtMul {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let (low, signed) = op.parts();
-            let src = crate::vec_ty(
-                shape
-                    .narrower()
-                    .expect("verifier ensures a narrower source"),
-            );
-            let x = crate::vcast(b, v(*a), src);
-            let y = crate::vcast(b, v(*rb), src);
-            let (wx, wy) = match (low, signed) {
-                (true, true) => (b.ins().swiden_low(x), b.ins().swiden_low(y)),
-                (false, true) => (b.ins().swiden_high(x), b.ins().swiden_high(y)),
-                (true, false) => (b.ins().uwiden_low(x), b.ins().uwiden_low(y)),
-                (false, false) => (b.ins().uwiden_high(x), b.ins().uwiden_high(y)),
-            };
-            let r = b.ins().imul(wx, wy);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VExtAddPairwise { shape, signed, a } => {
-            let src = crate::vec_ty(
-                shape
-                    .narrower()
-                    .expect("verifier ensures a narrower source"),
-            );
-            let x = crate::vcast(b, v(*a), src);
-            let (lo, hi) = if *signed {
-                (b.ins().swiden_low(x), b.ins().swiden_high(x))
-            } else {
-                (b.ins().uwiden_low(x), b.ins().uwiden_high(x))
-            };
-            let r = b.ins().iadd_pairwise(lo, hi);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VQ15MulrSat { a, b: rb } => {
-            let x = crate::vcast(b, v(*a), I16X8);
-            let y = crate::vcast(b, v(*rb), I16X8);
-            let r = b.ins().sqmul_round_sat(x, y);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VFma {
-            shape,
-            neg,
-            a,
-            b: rb,
-            c,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let xa = crate::vcast(b, v(*a), ty);
-            let x = if *neg { b.ins().fneg(xa) } else { xa };
-            let y = crate::vcast(b, v(*rb), ty);
-            let z = crate::vcast(b, v(*c), ty);
-            let r = b.ins().fma(x, y, z);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VSatBin {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let r = match op {
-                VSatBinOp::AddS => b.ins().sadd_sat(x, y),
-                VSatBinOp::AddU => b.ins().uadd_sat(x, y),
-                VSatBinOp::SubS => b.ins().ssub_sat(x, y),
-                VSatBinOp::SubU => b.ins().usub_sat(x, y),
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VWiden { shape, op, a } => {
-            let src_ty =
-                crate::vec_ty(shape.narrower().expect("verifier ensures a narrower shape"));
-            let x = crate::vcast(b, v(*a), src_ty);
-            let (low, signed) = op.parts();
-            let r = match (low, signed) {
-                (true, true) => b.ins().swiden_low(x),
-                (false, true) => b.ins().swiden_high(x),
-                (true, false) => b.ins().uwiden_low(x),
-                (false, false) => b.ins().uwiden_high(x),
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VNarrow {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let src_ty = crate::vec_ty(shape.wider().expect("verifier ensures a wider source"));
-            let x = crate::vcast(b, v(*a), src_ty);
-            let y = crate::vcast(b, v(*rb), src_ty);
-            let r = match op {
-                VNarrowOp::S => b.ins().snarrow(x, y),
-                VNarrowOp::U => b.ins().unarrow(x, y),
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VConvert { op, a } => {
+        Inst::VUn { op, a } => {
             let raw = v(*a);
             let r = match op {
-                VCvtOp::F32x4ConvertI32x4S => {
-                    let x = crate::vcast(b, raw, I32X4);
-                    b.ins().fcvt_from_sint(F32X4, x)
+                VUnOp::Int(shape, o) => {
+                    let x = crate::vcast(b, raw, crate::vec_ty(*shape));
+                    let r = match o {
+                        VIntUnOp::Abs => b.ins().iabs(x),
+                        VIntUnOp::Neg => b.ins().ineg(x),
+                    };
+                    crate::vcast(b, r, I8X16)
                 }
-                VCvtOp::F32x4ConvertI32x4U => {
-                    let x = crate::vcast(b, raw, I32X4);
-                    b.ins().fcvt_from_uint(F32X4, x)
+                VUnOp::Float(shape, o) => {
+                    let x = crate::vcast(b, raw, crate::vec_ty(*shape));
+                    let r = crate::float_un(b, crate::vf_un(*o), x);
+                    crate::vcast(b, r, I8X16)
                 }
-                VCvtOp::I32x4TruncSatF32x4S => {
-                    let x = crate::vcast(b, raw, F32X4);
-                    b.ins().fcvt_to_sint_sat(I32X4, x)
+                VUnOp::Widen(shape, o) => {
+                    let src_ty =
+                        crate::vec_ty(shape.narrower().expect("verifier ensures a narrower shape"));
+                    let x = crate::vcast(b, raw, src_ty);
+                    let r = match o.parts() {
+                        (true, true) => b.ins().swiden_low(x),
+                        (false, true) => b.ins().swiden_high(x),
+                        (true, false) => b.ins().uwiden_low(x),
+                        (false, false) => b.ins().uwiden_high(x),
+                    };
+                    crate::vcast(b, r, I8X16)
                 }
-                VCvtOp::I32x4TruncSatF32x4U => {
-                    let x = crate::vcast(b, raw, F32X4);
-                    b.ins().fcvt_to_uint_sat(I32X4, x)
+                VUnOp::Convert(o) => {
+                    let r = match o {
+                        VCvtOp::F32x4ConvertI32x4S => {
+                            let x = crate::vcast(b, raw, I32X4);
+                            b.ins().fcvt_from_sint(F32X4, x)
+                        }
+                        VCvtOp::F32x4ConvertI32x4U => {
+                            let x = crate::vcast(b, raw, I32X4);
+                            b.ins().fcvt_from_uint(F32X4, x)
+                        }
+                        VCvtOp::I32x4TruncSatF32x4S => {
+                            let x = crate::vcast(b, raw, F32X4);
+                            b.ins().fcvt_to_sint_sat(I32X4, x)
+                        }
+                        VCvtOp::I32x4TruncSatF32x4U => {
+                            let x = crate::vcast(b, raw, F32X4);
+                            b.ins().fcvt_to_uint_sat(I32X4, x)
+                        }
+                        VCvtOp::F32x4DemoteF64x2Zero => {
+                            let x = crate::vcast(b, raw, F64X2);
+                            b.ins().fvdemote(x)
+                        }
+                        VCvtOp::F64x2PromoteLowF32x4 => {
+                            let x = crate::vcast(b, raw, F32X4);
+                            b.ins().fvpromote_low(x)
+                        }
+                        VCvtOp::F64x2ConvertLowI32x4S => {
+                            let x = crate::vcast(b, raw, I32X4);
+                            let w = b.ins().swiden_low(x);
+                            b.ins().fcvt_from_sint(F64X2, w)
+                        }
+                        VCvtOp::F64x2ConvertLowI32x4U => {
+                            let x = crate::vcast(b, raw, I32X4);
+                            let w = b.ins().uwiden_low(x);
+                            b.ins().fcvt_from_uint(F64X2, w)
+                        }
+                        VCvtOp::I32x4TruncSatF64x2SZero => {
+                            let x = crate::vcast(b, raw, F64X2);
+                            let conv = b.ins().fcvt_to_sint_sat(I64X2, x);
+                            let zc = b
+                                .func
+                                .dfg
+                                .constants
+                                .insert(ConstantData::from(&[0u8; 16][..]));
+                            let zero = b.ins().vconst(I64X2, zc);
+                            b.ins().snarrow(conv, zero)
+                        }
+                        VCvtOp::I32x4TruncSatF64x2UZero => {
+                            let x = crate::vcast(b, raw, F64X2);
+                            let conv = b.ins().fcvt_to_uint_sat(I64X2, x);
+                            let zc = b
+                                .func
+                                .dfg
+                                .constants
+                                .insert(ConstantData::from(&[0u8; 16][..]));
+                            let zero = b.ins().vconst(I64X2, zc);
+                            b.ins().uunarrow(conv, zero)
+                        }
+                    };
+                    crate::vcast(b, r, I8X16)
                 }
-                VCvtOp::F32x4DemoteF64x2Zero => {
-                    let x = crate::vcast(b, raw, F64X2);
-                    b.ins().fvdemote(x)
+                VUnOp::Not => b.ins().bnot(raw),
+                VUnOp::Popcnt => b.ins().popcnt(raw),
+                VUnOp::ExtAddPairwise { shape, signed } => {
+                    let src = crate::vec_ty(
+                        shape
+                            .narrower()
+                            .expect("verifier ensures a narrower source"),
+                    );
+                    let x = crate::vcast(b, raw, src);
+                    let (lo, hi) = if *signed {
+                        (b.ins().swiden_low(x), b.ins().swiden_high(x))
+                    } else {
+                        (b.ins().uwiden_low(x), b.ins().uwiden_high(x))
+                    };
+                    let r = b.ins().iadd_pairwise(lo, hi);
+                    crate::vcast(b, r, I8X16)
                 }
-                VCvtOp::F64x2PromoteLowF32x4 => {
-                    let x = crate::vcast(b, raw, F32X4);
-                    b.ins().fvpromote_low(x)
-                }
-                VCvtOp::F64x2ConvertLowI32x4S => {
-                    let x = crate::vcast(b, raw, I32X4);
-                    let w = b.ins().swiden_low(x);
-                    b.ins().fcvt_from_sint(F64X2, w)
-                }
-                VCvtOp::F64x2ConvertLowI32x4U => {
-                    let x = crate::vcast(b, raw, I32X4);
-                    let w = b.ins().uwiden_low(x);
-                    b.ins().fcvt_from_uint(F64X2, w)
-                }
-                VCvtOp::I32x4TruncSatF64x2SZero => {
-                    let x = crate::vcast(b, raw, F64X2);
-                    let conv = b.ins().fcvt_to_sint_sat(I64X2, x);
-                    let zc = b
-                        .func
-                        .dfg
-                        .constants
-                        .insert(ConstantData::from(&[0u8; 16][..]));
-                    let zero = b.ins().vconst(I64X2, zc);
-                    b.ins().snarrow(conv, zero)
-                }
-                VCvtOp::I32x4TruncSatF64x2UZero => {
-                    let x = crate::vcast(b, raw, F64X2);
-                    let conv = b.ins().fcvt_to_uint_sat(I64X2, x);
-                    let zc = b
-                        .func
-                        .dfg
-                        .constants
-                        .insert(ConstantData::from(&[0u8; 16][..]));
-                    let zero = b.ins().vconst(I64X2, zc);
-                    b.ins().uunarrow(conv, zero)
-                }
-            };
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VAnyTrue { a } => {
-            let t = b.ins().vany_true(v(*a));
-            vec![b.ins().uextend(I32, t)]
-        }
-        Inst::VAllTrue { shape, a } => {
-            let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
-            let t = b.ins().vall_true(x);
-            vec![b.ins().uextend(I32, t)]
-        }
-        Inst::VBitmask { shape, a } => {
-            let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
-            vec![b.ins().vhigh_bits(I32, x)]
-        }
-        Inst::VFloatCmp {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let cc = match op {
-                VFCmpOp::Eq => FloatCC::Equal,
-                VFCmpOp::Ne => FloatCC::NotEqual,
-                VFCmpOp::Lt => FloatCC::LessThan,
-                VFCmpOp::Gt => FloatCC::GreaterThan,
-                VFCmpOp::Le => FloatCC::LessThanOrEqual,
-                VFCmpOp::Ge => FloatCC::GreaterThanOrEqual,
-            };
-            let r = b.ins().fcmp(cc, x, y);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VFloatBin {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let y = crate::vcast(b, v(*rb), ty);
-            let r = crate::float_bin(b, crate::vf_bin(*op), x, y);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VFloatUn { shape, op, a } => {
-            let ty = crate::vec_ty(*shape);
-            let x = crate::vcast(b, v(*a), ty);
-            let r = crate::float_un(b, crate::vf_un(*op), x);
-            vec![crate::vcast(b, r, I8X16)]
-        }
-        Inst::VPMinMax {
-            shape,
-            op,
-            a,
-            b: rb,
-        } => {
-            let ty = crate::vec_ty(*shape);
-            let xc = v(*a);
-            let yc = v(*rb);
-            let x = crate::vcast(b, xc, ty);
-            let y = crate::vcast(b, yc, ty);
-            let mask = match op {
-                VPMinMaxOp::Pmin => b.ins().fcmp(FloatCC::LessThan, y, x),
-                VPMinMaxOp::Pmax => b.ins().fcmp(FloatCC::LessThan, x, y),
-            };
-            let m = crate::vcast(b, mask, I8X16);
-            vec![b.ins().bitselect(m, yc, xc)]
-        }
-        Inst::VBitBin { op, a, b: rb } => {
-            let x = v(*a);
-            let y = v(*rb);
-            let r = match op {
-                VBitBinOp::And => b.ins().band(x, y),
-                VBitBinOp::Or => b.ins().bor(x, y),
-                VBitBinOp::Xor => b.ins().bxor(x, y),
-                VBitBinOp::AndNot => b.ins().band_not(x, y),
             };
             vec![r]
         }
-        Inst::VNot { a } => vec![b.ins().bnot(v(*a))],
-        Inst::Bitselect { a, b: rb, mask } => {
-            vec![b.ins().bitselect(v(*mask), v(*a), v(*rb))]
+        Inst::VBin { op, a, b: rb } => {
+            let ra = v(*a);
+            let rbv = v(*rb);
+            let r = match op {
+                VBinOp::Int(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let r = match o {
+                        VIntBinOp::Add => b.ins().iadd(x, y),
+                        VIntBinOp::Sub => b.ins().isub(x, y),
+                        VIntBinOp::Mul if *shape == VShape::I8x16 => {
+                            let (xl, yl) = (b.ins().uwiden_low(x), b.ins().uwiden_low(y));
+                            let (xh, yh) = (b.ins().uwiden_high(x), b.ins().uwiden_high(y));
+                            let pl = b.ins().imul(xl, yl);
+                            let ph = b.ins().imul(xh, yh);
+                            let m = b.ins().iconst(I16, 0x00ff);
+                            let mask = b.ins().splat(I16X8, m);
+                            let pl = b.ins().band(pl, mask);
+                            let ph = b.ins().band(ph, mask);
+                            b.ins().unarrow(pl, ph)
+                        }
+                        VIntBinOp::Mul => b.ins().imul(x, y),
+                        VIntBinOp::MinS if *shape == VShape::I64x2 => {
+                            let m = b.ins().icmp(IntCC::SignedLessThan, x, y);
+                            b.ins().bitselect(m, x, y)
+                        }
+                        VIntBinOp::MinU if *shape == VShape::I64x2 => {
+                            let m = b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+                            b.ins().bitselect(m, x, y)
+                        }
+                        VIntBinOp::MaxS if *shape == VShape::I64x2 => {
+                            let m = b.ins().icmp(IntCC::SignedGreaterThan, x, y);
+                            b.ins().bitselect(m, x, y)
+                        }
+                        VIntBinOp::MaxU if *shape == VShape::I64x2 => {
+                            let m = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+                            b.ins().bitselect(m, x, y)
+                        }
+                        VIntBinOp::MinS => b.ins().smin(x, y),
+                        VIntBinOp::MinU => b.ins().umin(x, y),
+                        VIntBinOp::MaxS => b.ins().smax(x, y),
+                        VIntBinOp::MaxU => b.ins().umax(x, y),
+                    };
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::IntCmp(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let cc = match o {
+                        VICmpOp::Eq => IntCC::Equal,
+                        VICmpOp::Ne => IntCC::NotEqual,
+                        VICmpOp::LtS => IntCC::SignedLessThan,
+                        VICmpOp::LtU => IntCC::UnsignedLessThan,
+                        VICmpOp::GtS => IntCC::SignedGreaterThan,
+                        VICmpOp::GtU => IntCC::UnsignedGreaterThan,
+                        VICmpOp::LeS => IntCC::SignedLessThanOrEqual,
+                        VICmpOp::LeU => IntCC::UnsignedLessThanOrEqual,
+                        VICmpOp::GeS => IntCC::SignedGreaterThanOrEqual,
+                        VICmpOp::GeU => IntCC::UnsignedGreaterThanOrEqual,
+                    };
+                    let r = b.ins().icmp(cc, x, y);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::Float(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let r = crate::float_bin(b, crate::vf_bin(*o), x, y);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::FloatCmp(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let cc = match o {
+                        VFCmpOp::Eq => FloatCC::Equal,
+                        VFCmpOp::Ne => FloatCC::NotEqual,
+                        VFCmpOp::Lt => FloatCC::LessThan,
+                        VFCmpOp::Gt => FloatCC::GreaterThan,
+                        VFCmpOp::Le => FloatCC::LessThanOrEqual,
+                        VFCmpOp::Ge => FloatCC::GreaterThanOrEqual,
+                    };
+                    let r = b.ins().fcmp(cc, x, y);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::Sat(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let r = match o {
+                        VSatBinOp::AddS => b.ins().sadd_sat(x, y),
+                        VSatBinOp::AddU => b.ins().uadd_sat(x, y),
+                        VSatBinOp::SubS => b.ins().ssub_sat(x, y),
+                        VSatBinOp::SubU => b.ins().usub_sat(x, y),
+                    };
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::Narrow(shape, o) => {
+                    let src_ty =
+                        crate::vec_ty(shape.wider().expect("verifier ensures a wider source"));
+                    let x = crate::vcast(b, ra, src_ty);
+                    let y = crate::vcast(b, rbv, src_ty);
+                    let r = match o {
+                        VNarrowOp::S => b.ins().snarrow(x, y),
+                        VNarrowOp::U => b.ins().unarrow(x, y),
+                    };
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::PMinMax(shape, o) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let mask = match o {
+                        VPMinMaxOp::Pmin => b.ins().fcmp(FloatCC::LessThan, y, x),
+                        VPMinMaxOp::Pmax => b.ins().fcmp(FloatCC::LessThan, x, y),
+                    };
+                    let m = crate::vcast(b, mask, I8X16);
+                    b.ins().bitselect(m, rbv, ra)
+                }
+                VBinOp::Bit(o) => match o {
+                    VBitBinOp::And => b.ins().band(ra, rbv),
+                    VBitBinOp::Or => b.ins().bor(ra, rbv),
+                    VBitBinOp::Xor => b.ins().bxor(ra, rbv),
+                    VBitBinOp::AndNot => b.ins().band_not(ra, rbv),
+                },
+                VBinOp::Swizzle => b.ins().swizzle(ra, rbv),
+                VBinOp::Avgr(shape) => {
+                    let ty = crate::vec_ty(*shape);
+                    let x = crate::vcast(b, ra, ty);
+                    let y = crate::vcast(b, rbv, ty);
+                    let r = b.ins().avg_round(x, y);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::Dot => {
+                    let x = crate::vcast(b, ra, I16X8);
+                    let y = crate::vcast(b, rbv, I16X8);
+                    let xl = b.ins().swiden_low(x);
+                    let xh = b.ins().swiden_high(x);
+                    let yl = b.ins().swiden_low(y);
+                    let yh = b.ins().swiden_high(y);
+                    let pl = b.ins().imul(xl, yl);
+                    let ph = b.ins().imul(xh, yh);
+                    let r = b.ins().iadd_pairwise(pl, ph);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::DotI8 => {
+                    let x = crate::vcast(b, ra, I8X16);
+                    let y = crate::vcast(b, rbv, I8X16);
+                    let xl = b.ins().swiden_low(x);
+                    let xh = b.ins().swiden_high(x);
+                    let yl = b.ins().swiden_low(y);
+                    let yh = b.ins().swiden_high(y);
+                    let pl = b.ins().imul(xl, yl);
+                    let ph = b.ins().imul(xh, yh);
+                    let r = b.ins().iadd_pairwise(pl, ph);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::ExtMul(shape, o) => {
+                    let (low, signed) = o.parts();
+                    let src = crate::vec_ty(
+                        shape
+                            .narrower()
+                            .expect("verifier ensures a narrower source"),
+                    );
+                    let x = crate::vcast(b, ra, src);
+                    let y = crate::vcast(b, rbv, src);
+                    let (wx, wy) = match (low, signed) {
+                        (true, true) => (b.ins().swiden_low(x), b.ins().swiden_low(y)),
+                        (false, true) => (b.ins().swiden_high(x), b.ins().swiden_high(y)),
+                        (true, false) => (b.ins().uwiden_low(x), b.ins().uwiden_low(y)),
+                        (false, false) => (b.ins().uwiden_high(x), b.ins().uwiden_high(y)),
+                    };
+                    let r = b.ins().imul(wx, wy);
+                    crate::vcast(b, r, I8X16)
+                }
+                VBinOp::Q15MulrSat => {
+                    let x = crate::vcast(b, ra, I16X8);
+                    let y = crate::vcast(b, rbv, I16X8);
+                    let r = b.ins().sqmul_round_sat(x, y);
+                    crate::vcast(b, r, I8X16)
+                }
+            };
+            vec![r]
+        }
+        Inst::VTernary { op, a, b: rb, c } => {
+            let r = match op {
+                VTernaryOp::Bitselect => b.ins().bitselect(v(*c), v(*a), v(*rb)),
+                VTernaryOp::Fma { shape, neg } => {
+                    let ty = crate::vec_ty(*shape);
+                    let xa = crate::vcast(b, v(*a), ty);
+                    let x = if *neg { b.ins().fneg(xa) } else { xa };
+                    let y = crate::vcast(b, v(*rb), ty);
+                    let z = crate::vcast(b, v(*c), ty);
+                    let r = b.ins().fma(x, y, z);
+                    crate::vcast(b, r, I8X16)
+                }
+            };
+            vec![r]
+        }
+        Inst::VReduce { op, a } => {
+            let r = match op {
+                VReduceOp::AnyTrue => {
+                    let t = b.ins().vany_true(v(*a));
+                    b.ins().uextend(I32, t)
+                }
+                VReduceOp::AllTrue(shape) => {
+                    let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+                    let t = b.ins().vall_true(x);
+                    b.ins().uextend(I32, t)
+                }
+                VReduceOp::Bitmask(shape) => {
+                    let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+                    b.ins().vhigh_bits(I32, x)
+                }
+            };
+            vec![r]
         }
         Inst::Shuffle { lanes, a, b: rb } => {
             let imm = b.func.dfg.immediates.push(ConstantData::from(&lanes[..]));
             vec![b.ins().shuffle(v(*a), v(*rb), imm)]
         }
-        Inst::Swizzle { a, b: rb } => vec![b.ins().swizzle(v(*a), v(*rb))],
 
         _ => return Err(KernelCompileError::Unsupported("stage2-op")),
     };
@@ -13886,6 +13813,24 @@ fn lower_term(
                 b.ins().return_(&rv);
             } else {
                 b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
+            }
+        }
+        Terminator::LongJmp { buf, val } => {
+            #[cfg(not(setjmp_rt))]
+            {
+                let _ = (buf, val);
+                return Err(KernelCompileError::Unsupported("setjmp"));
+            }
+            #[cfg(setjmp_rt)]
+            {
+                emit_fuel_flush(b, lctx);
+                let vm = lctx.vmctx.read(b);
+                let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
+                b.ins()
+                    .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
+                emit_check_trap(b, lctx, None);
+                let tc = b.ins().iconst(I64, Trap::Unreachable.code());
+                emit_jump_trap(b, lctx, tc);
             }
         }
         Terminator::Unreachable => {
@@ -16849,7 +16794,8 @@ block 0 () {
             addr: 11,
             offset: u64::MAX,
         });
-        const_dyn.funcs[0].blocks[0].insts.push(Inst::V128Load {
+        const_dyn.funcs[0].blocks[0].insts.push(Inst::Load {
+            op: temen_ir::LoadOp::V128,
             addr: 11,
             offset: u64::MAX,
         });

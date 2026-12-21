@@ -3086,8 +3086,8 @@ impl DebugInspector {
                 temen_verify::func_value_types(
                     f,
                     &self.module.funcs,
+                    &self.module.imports,
                     &self.module.types,
-                    self.module.memory.is_some(),
                 )
             });
             *ftypes.get(block as usize)?.get(value_idx)?

@@ -42,6 +42,7 @@ pub fn value_numbers(
     s: &SsaFunc,
     cfg: &Cfg,
     fn_results: &[usize],
+    imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<u32> {
     let nblocks = s.blocks.len();
@@ -54,7 +55,7 @@ pub fn value_numbers(
         let mut per = Vec::with_capacity(blk.insts.len());
         let mut slot = blk.params.len();
         for inst in &blk.insts {
-            let rc = inst.result_count(fn_results, types);
+            let rc = inst.result_count(fn_results, imports, types);
             per.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
         }

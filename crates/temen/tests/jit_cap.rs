@@ -1250,7 +1250,7 @@ block 2 (vr: i32) {
     );
     let base = COMPILE_INVOKE_0ARG.replace(
         "  v2 = suspend v1\n  v3 = i64.const 100\n  v4 = i64.add v2 v3\n  return v4\n",
-        "  v2 = i32.const 5\n  longjmp v1 v2\n  unreachable\n",
+        "  v2 = i32.const 5\n  longjmp v1 v2\n",
     );
     let guest = with_len(&base, b.len());
     let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_fibers(0));
@@ -1298,7 +1298,6 @@ func (i64, i64) -> (i64) {
 block 0 (vsp: i64, varg: i64) {
   v5 = i32.const 5
   longjmp varg v5
-  unreachable
   }
 }
 ";
@@ -1331,7 +1330,6 @@ block 0 () {
   vb = i64.const 40000
   v5 = i32.const 5
   longjmp vb v5
-  unreachable
   }
 }
 ",

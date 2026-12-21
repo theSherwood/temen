@@ -285,15 +285,24 @@ fn v128_store_forwards_to_loads() {
             params: vec![ValType::I64],
             insts: vec![
                 Inst::ConstV128(c), // v1
-                Inst::V128Store {
+                Inst::Store {
+                    op: StoreOp::V128,
                     addr: 0,
                     value: 1,
                     offset: 0,
                 },
-                Inst::V128Load { addr: 0, offset: 0 }, // v2 → forwards to v1
-                Inst::V128Load { addr: 0, offset: 0 }, // v3 → forwards to v1
-                Inst::VBitBin {
-                    op: VBitBinOp::Or,
+                Inst::Load {
+                    op: LoadOp::V128,
+                    addr: 0,
+                    offset: 0,
+                }, // v2 → forwards to v1
+                Inst::Load {
+                    op: LoadOp::V128,
+                    addr: 0,
+                    offset: 0,
+                }, // v3 → forwards to v1
+                Inst::VBin {
+                    op: temen_ir::VBinOp::Bit(VBitBinOp::Or),
                     a: 2,
                     b: 3,
                 }, // v4 = x | y
@@ -308,7 +317,13 @@ fn v128_store_forwards_to_loads() {
         .collect();
     let opt = check(&m, &args);
     assert_eq!(
-        count(&opt, |i| matches!(i, Inst::V128Load { .. })),
+        count(&opt, |i| matches!(
+            i,
+            Inst::Load {
+                op: LoadOp::V128,
+                ..
+            }
+        )),
         0,
         "both v128 loads forward to the stored value"
     );

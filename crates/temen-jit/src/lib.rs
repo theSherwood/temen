@@ -349,13 +349,7 @@ fn supported(m: &IrModule) -> Result<(), JitError> {
             "window too large for the reference JIT",
         ));
     }
-    let uses_setjmp = m.funcs.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::SetJmp { .. } | Inst::LongJmp { .. }))
-        })
-    });
+    let uses_setjmp = m.funcs.iter().any(Func::uses_setjmp);
     if uses_setjmp {
         let beside = |f: &Func| f.uses_fibers() || f.uses_threads() || f.uses_futex();
         if !m.impl_exports.is_empty() || m.funcs.iter().any(beside) {
@@ -383,8 +377,14 @@ fn ensure_supported(f: &Func, type_section: &[TypeEntry]) -> Result<(), JitError
     };
     check_v128_sig(&f.results)?;
     for blk in &f.blocks {
-        if let Terminator::ReturnCallIndirect { ty, .. } = &blk.term {
-            check_v128_sig(&sig_of(type_section, *ty).results)?;
+        match &blk.term {
+            Terminator::ReturnCallIndirect { ty, .. } => {
+                check_v128_sig(&sig_of(type_section, *ty).results)?;
+            }
+            Terminator::LongJmp { .. } if !cfg!(setjmp_rt) => {
+                return Err(JitError::Unsupported("setjmp/longjmp"));
+            }
+            _ => {}
         }
         for inst in &blk.insts {
             if let Inst::CallIndirect(c) = inst {
@@ -412,7 +412,7 @@ fn ensure_supported(f: &Func, type_section: &[TypeEntry]) -> Result<(), JitError
                 {
                     return Err(JitError::Unsupported("fiber/thread instruction"));
                 }
-                Inst::SetJmp { .. } | Inst::LongJmp { .. } if !cfg!(setjmp_rt) => {
+                Inst::SetJmp { .. } if !cfg!(setjmp_rt) => {
                     return Err(JitError::Unsupported("setjmp/longjmp"));
                 }
                 _ => {}

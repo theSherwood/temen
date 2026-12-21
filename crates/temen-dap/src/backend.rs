@@ -510,15 +510,18 @@ impl BytecodeBackend {
                     f.blocks.iter().any(|b| {
                         b.insts.iter().any(|inst| match inst {
                             Inst::CallSym(c) => {
-                                module
-                                    .imports
-                                    .get(c.import as usize)
-                                    .is_some_and(|im| im.name == *name)
-                                    && matches!(
-                                        module.types.get(c.sig as usize),
-                                        Some(temen_ir::TypeEntry::Func(ft))
-                                            if ft.results.as_slice() != [ValType::I64]
-                                    )
+                                module.imports.get(c.import as usize).is_some_and(|im| {
+                                    im.name == *name
+                                        && matches!(
+                                            im.shape,
+                                            temen_ir::ImportShape::Func(sig)
+                                                if matches!(
+                                                    module.types.get(sig as usize),
+                                                    Some(temen_ir::TypeEntry::Func(ft))
+                                                        if ft.results.as_slice() != [ValType::I64]
+                                                )
+                                        )
+                                })
                             }
                             _ => false,
                         })
@@ -672,7 +675,7 @@ impl BytecodeBackend {
         let fn_results: Vec<usize> = self.module.funcs.iter().map(|f| f.results.len()).collect();
         let mut max_vals = bdef.inputs();
         for inst in bdef.insts.iter().take(pc.inst) {
-            max_vals += inst.result_count(&fn_results, &self.module.types);
+            max_vals += inst.result_count(&fn_results, &self.module.imports, &self.module.types);
         }
         let mut out = Vec::new();
         for idx in 0..max_vals.min(128) {

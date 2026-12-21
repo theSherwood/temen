@@ -25,7 +25,7 @@ fn localized(m: &Module) -> Module {
     let types: Vec<_> = r
         .funcs
         .iter()
-        .map(|f| func_value_types(f, &r.funcs, &r.types, r.memory.is_some()))
+        .map(|f| func_value_types(f, &r.funcs, &r.imports, &r.types))
         .collect();
     for (f, t) in r.funcs.iter_mut().zip(&types) {
         f.localize(t);
@@ -422,7 +422,6 @@ block 4 in 1 () {
   buf2 = i64.const 40000
   one = i32.const 1
   longjmp buf2 one
-  unreachable
 }
 block 5 in 2 () {
   next = i64.const 1

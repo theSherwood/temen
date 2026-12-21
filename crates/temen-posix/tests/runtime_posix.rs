@@ -548,7 +548,6 @@ block 0 (vsp: i64, vsig: i32) {
   vjb = i64.const 49152
   v55 = i32.const 55
   longjmp vjb v55
-  unreachable
 }
 }
 "#,
