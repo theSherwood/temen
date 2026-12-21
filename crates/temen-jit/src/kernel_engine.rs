@@ -6863,7 +6863,7 @@ pub fn module_uses_u32_mem_addrs(m: &IrModule) -> bool {
         let mut flags: Vec<bool> = Vec::new();
         for blk in &f.blocks {
             flags.resize(flags.len() + blk.params.len(), false);
-            for inst in &blk.insts {
+            for inst in f.insts_of(blk) {
                 let addr_idx = match inst {
                     Inst::Load { addr, .. }
                     | Inst::Store { addr, .. }
@@ -9354,7 +9354,7 @@ fn declare_direct_callees(
     let mut map = std::collections::HashMap::new();
     let allow = |func: u32| lazy_self.is_none_or(|me| me == func);
     for blk in &f.blocks {
-        for inst in &blk.insts {
+        for inst in f.insts_of(blk) {
             if let Inst::Call { func, .. } = inst {
                 if allow(*func) {
                     map.entry(*func).or_insert_with(|| {
@@ -9460,10 +9460,10 @@ impl<'a> FreezeCtx<'a> {
                     }
                 }
             };
-            for inst in &blk.insts {
-                inst.for_each_operand(&mut note);
+            for inst in f.insts_of(blk) {
+                inst.for_each_operand(&f.vals, &f.cap_calls, &mut note);
             }
-            blk.term.for_each_operand(&mut note);
+            blk.term.for_each_operand(&f.vals, &f.edges, &mut note);
         }
         captures.sort_unstable();
         captures.dedup();
@@ -9489,10 +9489,10 @@ impl<'a> FreezeCtx<'a> {
                         }
                     }
                 };
-                for inst in &blk.insts {
-                    inst.for_each_operand(&mut note);
+                for inst in f.insts_of(blk) {
+                    inst.for_each_operand(&f.vals, &f.cap_calls, &mut note);
                 }
-                blk.term.for_each_operand(&mut note);
+                blk.term.for_each_operand(&f.vals, &f.edges, &mut note);
             }
             live_in.copy_from_slice(&use_bits);
             loop {
@@ -9520,7 +9520,7 @@ impl<'a> FreezeCtx<'a> {
                         Terminator::BrTable {
                             targets, default, ..
                         } => {
-                            for e in targets {
+                            for e in f.edges(*targets) {
                                 merge_succ(e.0 as usize, &live_in, &mut live_out);
                             }
                             merge_succ(default.0 as usize, &live_in, &mut live_out);
@@ -9686,6 +9686,7 @@ enum FreezeSite<'a> {
 
 struct LowerCtx<'a> {
     m: &'a IrModule,
+    f: &'a Func,
     func_idx: u32,
     lazy: bool,
     local_funcs: &'a std::collections::HashMap<u32, FuncRef>,
@@ -9790,10 +9791,13 @@ fn module_may_have_pic_callees(m: &IrModule, is_pic: bool, unit_id: u32) -> bool
     }
     for f in &m.funcs {
         for blk in &f.blocks {
-            for inst in &blk.insts {
+            for inst in f.insts_of(blk) {
                 match inst {
-                    Inst::CallImport(_) | Inst::CallImportDyn(_) | Inst::CallSym(_) => return true,
-                    Inst::CapCall(c) => {
+                    Inst::CallImport { .. } | Inst::CallImportDyn { .. } | Inst::CallSym { .. } => {
+                        return true
+                    }
+                    Inst::CapCall { idx, .. } => {
+                        let c = f.cap_call(*idx);
                         let safe = matches!(
                             c.type_id,
                             temen_ir::CAP_SELF_TYPE_ID
@@ -9844,7 +9848,7 @@ fn collect_mem_needs(f: &Func) -> (bool, Vec<u64>) {
         }
     };
     for blk in &f.blocks {
-        for inst in &blk.insts {
+        for inst in f.insts_of(blk) {
             match inst {
                 Inst::Load { op, offset, .. } => add(*offset, op.info().2),
                 Inst::Store { op, offset, .. } => add(*offset, op.info().2),
@@ -9880,7 +9884,7 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
             | Terminator::Return(_)
             | Terminator::Unreachable => {}
         }
-        for inst in &blk.insts {
+        for inst in f.insts_of(blk) {
             let calls = match inst {
                 // Pure leaf instructions that never emit a call or Cranelift libcall.
                 Inst::ConstI32(_)
@@ -9890,7 +9894,7 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 | Inst::ConstV128(_)
                 | Inst::RefFunc { .. }
                 | Inst::DataSelf { .. }
-                | Inst::DataSym(_)
+                | Inst::DataSym { .. }
                 | Inst::DataTop
                 | Inst::RefSym { .. }
                 | Inst::VcpuTlsGet
@@ -9944,11 +9948,11 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
                 // Guest calls, host thunks, capability/import ops, concurrency, setjmp, and
                 // float/SIMD ops that may lower to a Cranelift libcall on targets without SSE4.1/FMA.
                 Inst::Call { .. }
-                | Inst::CallIndirect(_)
-                | Inst::CapCall(_)
-                | Inst::CallImport(_)
-                | Inst::CallSym(_)
-                | Inst::CallImportDyn(_)
+                | Inst::CallIndirect { .. }
+                | Inst::CapCall { .. }
+                | Inst::CallImport { .. }
+                | Inst::CallSym { .. }
+                | Inst::CallImportDyn { .. }
                 | Inst::ExportHandle { .. }
                 | Inst::ImportAttach { .. }
                 | Inst::CapSelfTypeId { .. }
@@ -9997,14 +10001,16 @@ fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
 fn collect_max_sret_bytes(m: &IrModule, f: &Func, is_pic: bool) -> u32 {
     let mut max_results = 0usize;
     for blk in &f.blocks {
-        for inst in &blk.insts {
+        for inst in f.insts_of(blk) {
             let results: Option<&[ValType]> = match inst {
                 Inst::Call { func, .. } => {
                     m.funcs.get(*func as usize).map(|c| c.results.as_slice())
                 }
-                Inst::CallIndirect(c) => func_sig(m, c.ty).ok().map(|ft| ft.results.as_slice()),
-                Inst::CallSym(c) if is_pic => {
-                    m.import_op_sig(c.import, 0).map(|ft| ft.results.as_slice())
+                Inst::CallIndirect { ty, .. } => {
+                    func_sig(m, *ty).ok().map(|ft| ft.results.as_slice())
+                }
+                Inst::CallSym { import, .. } if is_pic => {
+                    m.import_op_sig(*import, 0).map(|ft| ft.results.as_slice())
                 }
                 _ => None,
             };
@@ -10048,7 +10054,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
             Terminator::BrTable {
                 targets, default, ..
             } => {
-                for &(t, _) in targets {
+                for &(t, _) in f.edges(*targets) {
                     push(t);
                 }
                 push(default.0);
@@ -10107,10 +10113,10 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
                 ops_ok = false;
             }
         };
-        for inst in &blk.insts {
-            inst.for_each_operand(&mut check_op);
+        for inst in f.insts_of(blk) {
+            inst.for_each_operand(&f.vals, &f.cap_calls, &mut check_op);
         }
-        blk.term.for_each_operand(&mut check_op);
+        blk.term.for_each_operand(&f.vals, &f.edges, &mut check_op);
         if !ops_ok {
             return (reachable, false);
         }
@@ -10132,7 +10138,7 @@ fn compute_reachable_and_dom_ok(f: &Func, def_blk: &[u32]) -> (Vec<bool>, bool) 
             } => check_edge(*then_blk) && check_edge(*else_blk),
             Terminator::BrTable {
                 targets, default, ..
-            } => targets.iter().all(|&(t, _)| check_edge(t)) && check_edge(default.0),
+            } => f.edges(*targets).iter().all(|&(t, _)| check_edge(t)) && check_edge(default.0),
             Terminator::Return(_)
             | Terminator::ReturnCall { .. }
             | Terminator::ReturnCallIndirect { .. }
@@ -10171,10 +10177,11 @@ fn lower_func(
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
-    let has_setjmp = f
-        .blocks
-        .iter()
-        .any(|blk| blk.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. })));
+    let has_setjmp = f.blocks.iter().any(|blk| {
+        f.insts_of(blk)
+            .iter()
+            .any(|i| matches!(i, Inst::SetJmp { .. }))
+    });
     let uses_setjmp = f.uses_setjmp();
     if uses_setjmp && !cfg!(setjmp_rt) {
         return Err(KernelCompileError::Unsupported("setjmp"));
@@ -10229,7 +10236,7 @@ fn lower_func(
             continue;
         }
         let cb = b.create_block();
-        for &pt in &blk.params {
+        for &pt in f.params_of(blk) {
             b.append_block_param(cb, clif_ty(pt)?);
         }
         clif_blocks.push(Some(cb));
@@ -10346,6 +10353,7 @@ fn lower_func(
 
     let lctx = LowerCtx {
         m,
+        f,
         func_idx,
         lazy,
         local_funcs,
@@ -10438,13 +10446,13 @@ fn lower_func(
                     vals[vi] = block_vals.read(vi, &mut b);
                 }
             };
-            for inst in &blk.insts {
-                inst.for_each_operand(&mut reload);
+            for inst in f.insts_of(blk) {
+                inst.for_each_operand(&f.vals, &f.cap_calls, &mut reload);
             }
-            blk.term.for_each_operand(&mut reload);
+            blk.term.for_each_operand(&f.vals, &f.edges, &mut reload);
         }
 
-        for (inst_idx, inst) in blk.insts.iter().enumerate() {
+        for (inst_idx, inst) in f.insts_of(blk).iter().enumerate() {
             if let Some(map) = srclocs {
                 if let Some(&loc) = map.get(&(func_idx, bi as u32, inst_idx as u32)) {
                     b.set_srcloc(cranelift_codegen::ir::SourceLoc::new(loc));
@@ -10651,10 +10659,11 @@ fn emit_setjmp(
                 live_vals.insert(vi);
             }
         };
-        for inst in &blk.insts[inst_idx + 1..] {
-            inst.for_each_operand(&mut note_if_defined);
+        for inst in &f.insts_of(blk)[inst_idx + 1..] {
+            inst.for_each_operand(&f.vals, &f.cap_calls, &mut note_if_defined);
         }
-        blk.term.for_each_operand(&mut note_if_defined);
+        blk.term
+            .for_each_operand(&f.vals, &f.edges, &mut note_if_defined);
         for (other_i, other) in f.blocks.iter().enumerate() {
             if other_i == bi {
                 continue;
@@ -10675,10 +10684,12 @@ fn emit_setjmp(
             if !dom {
                 continue;
             }
-            for inst in &other.insts {
-                inst.for_each_operand(&mut note_if_defined);
+            for inst in f.insts_of(other) {
+                inst.for_each_operand(&f.vals, &f.cap_calls, &mut note_if_defined);
             }
-            other.term.for_each_operand(&mut note_if_defined);
+            other
+                .term
+                .for_each_operand(&f.vals, &f.edges, &mut note_if_defined);
         }
 
         // 2. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
@@ -10861,10 +10872,11 @@ fn emit_freeze_stub(
             } else {
                 inst_idx + 1
             };
-            for inst in &blk.insts[start..] {
-                inst.for_each_operand(&mut note);
+            for inst in &fctx.f.insts_of(blk)[start..] {
+                inst.for_each_operand(&fctx.f.vals, &fctx.f.cap_calls, &mut note);
             }
-            blk.term.for_each_operand(&mut note);
+            blk.term
+                .for_each_operand(&fctx.f.vals, &fctx.f.edges, &mut note);
             let mut live = std::collections::BTreeMap::new();
             for vi in live_local {
                 live.insert(vi as u32, vals[vi]);
@@ -11730,16 +11742,16 @@ fn lower_inst(
             };
             vec![addr]
         }
-        Inst::DataSym(d) => {
+        Inst::DataSym { name, addend, tls } => {
             let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) else {
                 return Err(KernelCompileError::Unsupported("data.sym"));
             };
-            let name = core::str::from_utf8(&d.name)
+            let name = core::str::from_utf8(lctx.f.sym(*name))
                 .unwrap_or_default()
                 .to_string();
             let &idx = pi
                 .data_sym_idx
-                .get(&(name, d.tls))
+                .get(&(name, *tls))
                 .ok_or(KernelCompileError::Unsupported("data.sym"))?;
             let got = gv.read(b);
             let base = b.ins().load(
@@ -11748,10 +11760,10 @@ fn lower_inst(
                 got,
                 pi.layout.data_sym_off(idx),
             );
-            let addr = if d.addend == 0 {
+            let addr = if *addend == 0 {
                 base
             } else {
-                let add_v = b.ins().iconst(I64, d.addend);
+                let add_v = b.ins().iconst(I64, *addend);
                 b.ins().iadd(base, add_v)
             };
             vec![addr]
@@ -11772,7 +11784,7 @@ fn lower_inst(
             let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) else {
                 return Err(KernelCompileError::Unsupported("ref.sym"));
             };
-            let key = core::str::from_utf8(name).unwrap_or_default();
+            let key = core::str::from_utf8(lctx.f.sym(*name)).unwrap_or_default();
             let &idx = pi
                 .ref_sym_idx
                 .get(key)
@@ -12297,6 +12309,7 @@ fn lower_inst(
             let callee_results = &callee.results;
             let sret = uses_sret(callee_results);
             let vm = lctx.vmctx.read(b);
+            let args = lctx.f.vals(*args);
             let fuel = b.use_var(lctx.fuel_rem);
             let mut call_args = Vec::with_capacity(2 + usize::from(sret) + args.len());
             call_args.push(vm);
@@ -12335,13 +12348,14 @@ fn lower_inst(
             };
             results
         }
-        Inst::CallIndirect(c) => {
-            let ft = func_sig(lctx.m, c.ty)?;
-            let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
+        Inst::CallIndirect { ty, idx, args } => {
+            let ft = func_sig(lctx.m, *ty)?;
+            let args = lctx.f.vals(*args);
+            let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             let sret = uses_sret(&ft.results);
             let vm = lctx.vmctx.read(b);
             let fuel = b.use_var(lctx.fuel_rem);
-            let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
+            let mut call_args = Vec::with_capacity(2 + usize::from(sret) + args.len());
             call_args.push(vm);
             let sret_slot = if sret {
                 let slot = lctx.get_sret_buf(b);
@@ -12351,7 +12365,7 @@ fn lower_inst(
                 None
             };
             call_args.push(fuel);
-            for &a in c.args.iter() {
+            for &a in args.iter() {
                 call_args.push(v(a));
             }
             let raw: Vec<Value> = if let Some(rec_got) = rec_got {
@@ -12425,9 +12439,10 @@ fn lower_inst(
             };
             results
         }
-        Inst::CapCall(c) => {
-            let ft = func_sig(lctx.m, c.sig)?;
-            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+        Inst::CapCall { sig, idx } => {
+            let c = lctx.f.cap_call(*idx);
+            let ft = func_sig(lctx.m, *sig)?;
+            let args: Vec<Value> = lctx.f.vals(c.args).iter().map(|&a| v(a)).collect();
             emit_cap_call(
                 b,
                 lctx,
@@ -12440,12 +12455,12 @@ fn lower_inst(
                 Some(site_reexec),
             )?
         }
-        Inst::CallImport(c) => {
+        Inst::CallImport { import, op, args } => {
             let ft = lctx
                 .m
-                .import_op_sig(c.import, c.op)
-                .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
-            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+                .import_op_sig(*import, *op)
+                .ok_or(KernelCompileError::InvalidTypeRef(*import))?;
+            let args: Vec<Value> = lctx.f.vals(*args).iter().map(|&a| v(a)).collect();
             let zero = b.ins().iconst(I32, 0);
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
                 let got = gv.read(b);
@@ -12453,13 +12468,13 @@ fn lower_inst(
                     I64,
                     MemFlags::trusted().with_readonly(),
                     got,
-                    pi.layout.import_slot_off(c.import),
+                    pi.layout.import_slot_off(*import),
                 );
                 let slot32 = b.ins().ireduce(I32, slot64);
-                let op_v = if c.op == 0 {
+                let op_v = if *op == 0 {
                     slot32
                 } else {
-                    let hi = b.ins().iconst(I32, i64::from(c.op << 16));
+                    let hi = b.ins().iconst(I32, i64::from(*op << 16));
                     b.ins().bor(slot32, hi)
                 };
                 emit_cap_call_val(
@@ -12479,7 +12494,7 @@ fn lower_inst(
                     lctx,
                     zero,
                     CAP_IMPORT_TYPE_ID,
-                    c.import | (c.op << 16),
+                    *import | (*op << 16),
                     &args,
                     &ft.params,
                     &ft.results,
@@ -12487,16 +12502,17 @@ fn lower_inst(
                 )?
             }
         }
-        Inst::CallSym(c) => {
+        Inst::CallSym { import, args, .. } => {
             let ft = lctx
                 .m
-                .import_op_sig(c.import, 0)
-                .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
+                .import_op_sig(*import, 0)
+                .ok_or(KernelCompileError::InvalidTypeRef(*import))?;
+            let arg_ids = lctx.f.vals(*args);
             if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
                 let &ci = pi
                     .call_sym_idx
-                    .get(&c.import)
-                    .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
+                    .get(import)
+                    .ok_or(KernelCompileError::InvalidTypeRef(*import))?;
                 let off = pi.layout.call_sym_off(ci);
                 let my_got = gv.read(b);
                 let code_ptr = b
@@ -12510,7 +12526,7 @@ fn lower_inst(
                 let sret = uses_sret(&ft.results);
                 let vm = lctx.vmctx.read(b);
                 let fuel = b.use_var(lctx.fuel_rem);
-                let mut call_args = Vec::with_capacity(2 + usize::from(sret) + c.args.len());
+                let mut call_args = Vec::with_capacity(2 + usize::from(sret) + arg_ids.len());
                 call_args.push(vm);
                 let sret_slot = if sret {
                     let slot = lctx.get_sret_buf(b);
@@ -12520,7 +12536,7 @@ fn lower_inst(
                     None
                 };
                 call_args.push(fuel);
-                for &a in c.args.iter() {
+                for &a in arg_ids.iter() {
                     call_args.push(v(a));
                 }
                 b.ins().store(MemFlags::trusted(), callee_got, vm, OFF_GOT);
@@ -12543,14 +12559,14 @@ fn lower_inst(
                 };
                 results
             } else {
-                let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+                let args: Vec<Value> = arg_ids.iter().map(|&a| v(a)).collect();
                 let zero = b.ins().iconst(I32, 0);
                 emit_cap_call(
                     b,
                     lctx,
                     zero,
                     CAP_IMPORT_TYPE_ID,
-                    c.import,
+                    *import,
                     &args,
                     &ft.params,
                     &ft.results,
@@ -12558,13 +12574,18 @@ fn lower_inst(
                 )?
             }
         }
-        Inst::CallImportDyn(c) => {
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        } => {
             let ft = lctx
                 .m
-                .interface_ops(c.ty)
-                .and_then(|ops| ops.get(c.op as usize).copied())
-                .ok_or(KernelCompileError::InvalidTypeRef(c.ty))?;
-            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+                .interface_ops(*ty)
+                .and_then(|ops| ops.get(*op as usize).copied())
+                .ok_or(KernelCompileError::InvalidTypeRef(*ty))?;
+            let args: Vec<Value> = lctx.f.vals(*args).iter().map(|&a| v(a)).collect();
             if let Some(gv) = lctx.got_var {
                 let got = gv.read(b);
                 let tbase64 = b.ins().load(
@@ -12574,13 +12595,13 @@ fn lower_inst(
                     temen_ir::PicLayout::OFF_TYPE_BASE,
                 );
                 let tbase = b.ins().ireduce(I32, tbase64);
-                let ty_v = b.ins().iadd_imm(tbase, i64::from(c.ty));
-                let hi = b.ins().iconst(I32, i64::from(c.op << 16));
+                let ty_v = b.ins().iadd_imm(tbase, i64::from(*ty));
+                let hi = b.ins().iconst(I32, i64::from(*op << 16));
                 let op_v = b.ins().bor(ty_v, hi);
                 emit_cap_call_val(
                     b,
                     lctx,
-                    v(c.handle),
+                    v(*handle),
                     CAP_DYN_TYPE_ID,
                     op_v,
                     &args,
@@ -12592,9 +12613,9 @@ fn lower_inst(
                 emit_cap_call(
                     b,
                     lctx,
-                    v(c.handle),
+                    v(*handle),
                     CAP_DYN_TYPE_ID,
-                    c.ty | (c.op << 16),
+                    *ty | (*op << 16),
                     &args,
                     &ft.params,
                     &ft.results,
@@ -13129,7 +13150,11 @@ fn lower_inst(
             vec![r]
         }
         Inst::Shuffle { lanes, a, b: rb } => {
-            let imm = b.func.dfg.immediates.push(ConstantData::from(&lanes[..]));
+            let imm = b
+                .func
+                .dfg
+                .immediates
+                .push(ConstantData::from(&lctx.f.shuffle(*lanes)[..]));
             vec![b.ins().shuffle(v(*a), v(*rb), imm)]
         }
 
@@ -13620,6 +13645,7 @@ fn lower_term(
     };
     match term {
         Terminator::Br { target, args } => {
+            let args = lctx.f.vals(*args);
             if *target <= cur_blk {
                 emit_safepoint(
                     b,
@@ -13641,6 +13667,8 @@ fn lower_term(
             else_blk,
             else_args,
         } => {
+            let then_args = lctx.f.vals(*then_args);
+            let else_args = lctx.f.vals(*else_args);
             let then_back = *then_blk <= cur_blk;
             let else_back = *else_blk <= cur_blk;
             if !then_back && !else_back {
@@ -13692,10 +13720,11 @@ fn lower_term(
             targets,
             default,
         } => {
-            let mut tramps = Vec::with_capacity(targets.len());
-            for (t_blk, t_args) in targets {
+            let target_edges = lctx.f.edges(*targets);
+            let mut tramps = Vec::with_capacity(target_edges.len());
+            for &(t_blk, t_args) in target_edges {
                 let tb = b.create_block();
-                tramps.push((tb, *t_blk, t_args.as_slice()));
+                tramps.push((tb, t_blk, lctx.f.vals(t_args)));
             }
             let def_b = b.create_block();
             let def_call = b.func.dfg.block_call(def_b, &[]);
@@ -13723,6 +13752,7 @@ fn lower_term(
                 }
                 b.ins().jump(cb(t_blk), &edge_args(t_args));
             }
+            let def_args = lctx.f.vals(default.1);
             b.switch_to_block(def_b);
             if default.0 <= cur_blk {
                 emit_safepoint(
@@ -13730,15 +13760,16 @@ fn lower_term(
                     lctx,
                     Some(FreezeSite::BackEdge {
                         target: default.0,
-                        edge_args: &default.1,
+                        edge_args: def_args,
                         vals,
                         block_vals,
                     }),
                 );
             }
-            b.ins().jump(cb(default.0), &edge_args(&default.1));
+            b.ins().jump(cb(default.0), &edge_args(def_args));
         }
         Terminator::Return(rvals) => {
+            let rvals = lctx.f.vals(*rvals);
             emit_setjmp_leave(b, lctx);
             let fuel = b.use_var(lctx.fuel_rem);
             if let Some(sv) = lctx.sret {
@@ -13759,6 +13790,7 @@ fn lower_term(
             }
         }
         Terminator::ReturnCall { func, args } => {
+            let args = lctx.f.vals(*args);
             let lazy_target = if lctx.lazy && *func != lctx.func_idx {
                 let callee = &lctx.m.funcs[*func as usize];
                 Some(emit_lazy_direct_resolve(
@@ -13791,6 +13823,7 @@ fn lower_term(
             }
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
+            let args = lctx.f.vals(*args);
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             emit_setjmp_leave(b, lctx);
@@ -15643,64 +15676,46 @@ block 2 (n: i64, f: f64, vv: v128) {
 
     #[test]
     fn freeze_ctx_exact_backward_liveness_3395() {
-        use temen_ir::{BinOp, Block, Func, Inst, IntTy, Module, Terminator, ValType};
+        use temen_ir::{BinOp, Func, Inst, IntTy, Module, Terminator, ValType};
         // Diamond CFG:
         //   b0 (v0: i32) -> defines v1=10, v2=20, v3=30; br_if v0 b1 else b2
         //   b1 (parent 0) -> uses v1; br b3
         //   b2 (parent 0) -> uses v2; br b3
         //   b3 (parent 0) -> returns v3
-        let f = Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    params: vec![ValType::I32],
-                    parent: 0,
-                    insts: vec![Inst::ConstI64(10), Inst::ConstI64(20), Inst::ConstI64(30)],
-                    term: Terminator::BrIf {
-                        cond: 0,
-                        then_blk: 1,
-                        then_args: vec![],
-                        else_blk: 2,
-                        else_args: vec![],
-                    },
-                },
-                Block {
-                    params: vec![],
-                    parent: 0,
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 1,
-                        b: 1,
-                    }],
-                    term: Terminator::Br {
-                        target: 3,
-                        args: vec![],
-                    },
-                },
-                Block {
-                    params: vec![],
-                    parent: 0,
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 2,
-                        b: 2,
-                    }],
-                    term: Terminator::Br {
-                        target: 3,
-                        args: vec![],
-                    },
-                },
-                Block {
-                    params: vec![],
-                    parent: 0,
-                    insts: vec![],
-                    term: Terminator::Return(vec![3]),
-                },
-            ],
-        };
+        let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
+        let t0 = f.br_if(0, 1, &[], 2, &[]);
+        f.push_block(
+            0,
+            &[ValType::I32],
+            &[Inst::ConstI64(10), Inst::ConstI64(20), Inst::ConstI64(30)],
+            t0,
+        );
+        let t1 = f.br(3, &[]);
+        f.push_block(
+            0,
+            &[],
+            &[Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 1,
+            }],
+            t1,
+        );
+        let t2 = f.br(3, &[]);
+        f.push_block(
+            0,
+            &[],
+            &[Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 2,
+                b: 2,
+            }],
+            t2,
+        );
+        let r3 = f.push_vals(&[3]);
+        f.push_block(0, &[], &[], Terminator::Return(r3));
         let mut m = Module::default();
         m.funcs.push(f);
         let fctx = FreezeCtx::new(&m, 0, &m.funcs[0]).expect("FreezeCtx");
@@ -16807,16 +16822,21 @@ block 0 () {
         .expect("parse const_dyn");
         // Exercise `offset = u64::MAX` (`need` overflow -> `[mem_base, mem_guard]` with width 8 & 16,
         // as in `spec_mem` and `spec_simd`).
-        const_dyn.funcs[0].blocks[0].insts.push(Inst::Load {
+        let mut b0_insts = const_dyn.funcs[0]
+            .insts_of(&const_dyn.funcs[0].blocks[0])
+            .to_vec();
+        b0_insts.push(Inst::Load {
             op: temen_ir::LoadOp::I64,
             addr: 11,
             offset: u64::MAX,
         });
-        const_dyn.funcs[0].blocks[0].insts.push(Inst::Load {
+        b0_insts.push(Inst::Load {
             op: temen_ir::LoadOp::V128,
             addr: 11,
             offset: u64::MAX,
         });
+        let span = const_dyn.funcs[0].push_insts(&b0_insts);
+        const_dyn.funcs[0].blocks[0].insts = span;
         temen_verify::verify_module(&const_dyn).expect("verify const_dyn");
         for isa in &isas {
             total_funcs += validate_module_aarch64(
@@ -17273,14 +17293,14 @@ block 5 () {
     /// emitted stack frame well below `RED_ZONE` (`0x4000`) on both x86-64 and AArch64.
     #[test]
     fn direct_ssa_keeps_deep_nested_loop_captures_under_red_zone_3400() {
-        use temen_ir::{Block, Data, LoadOp, Memory};
+        use temen_ir::{Data, LoadOp, Memory};
 
         // Build a function with 64 chained loop headers (`parent` chain depth ~130) where each
         // block defines values captured by descendants and loads from linear memory. Under the old
         // `Variable`-per-value lowering, Cranelift threaded speculative phis for every ancestor
         // variable across every loop header and blew past `RED_ZONE = 0x4000`.
         const LOOPS: usize = 64;
-        let mut blocks: Vec<Block> = Vec::with_capacity(1 + LOOPS * 2 + 1);
+        let mut func = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
         // block 0: params (v0=base: i64, v1=n: i64), defines 8 ancestor values `v2..v9` (derived addrs).
         let mut b0_insts = Vec::new();
         for k in 0..8i64 {
@@ -17291,15 +17311,8 @@ block 5 () {
                 imm: k * 8,
             });
         }
-        blocks.push(Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts: b0_insts,
-            term: Terminator::Br {
-                target: 1,
-                args: vec![1, 0], // (iter = n, acc = base)
-            },
-        });
+        let b0_term = func.br(1, &[1, 0]);
+        func.push_block(0, &[ValType::I64, ValType::I64], &b0_insts, b0_term);
         let mut next_v: u32 = 10; // block 0 defined v0..v9
         for i in 0..LOOPS {
             let hdr = (1 + i * 2) as u32;
@@ -17320,22 +17333,12 @@ block 5 () {
                 a: iter_v,
                 b: c0_v,
             };
-            blocks.push(Block {
-                parent,
-                params: vec![ValType::I64, ValType::I64],
-                insts: vec![c0, cmp],
-                term: Terminator::BrIf {
-                    cond: cmp_v,
-                    then_blk: next_hdr,
-                    then_args: if i + 1 == LOOPS {
-                        vec![acc_v]
-                    } else {
-                        vec![1, acc_v] // n is flat v1
-                    },
-                    else_blk: body,
-                    else_args: vec![],
-                },
-            });
+            let hdr_term = if i + 1 == LOOPS {
+                func.br_if(cmp_v, next_hdr, &[acc_v], body, &[])
+            } else {
+                func.br_if(cmp_v, next_hdr, &[1, acc_v], body, &[])
+            };
+            func.push_block(parent, &[ValType::I64, ValType::I64], &[c0, cmp], hdr_term);
             // body: load, new_acc, new_iter
             let load_v = next_v;
             let new_acc_v = next_v + 1;
@@ -17358,23 +17361,17 @@ block 5 () {
                 a: iter_v,
                 imm: 1,
             };
-            blocks.push(Block {
-                parent: hdr,
-                params: vec![],
-                insts: vec![load, new_acc, new_iter],
-                term: Terminator::Br {
-                    target: hdr,
-                    args: vec![new_iter_v, new_acc_v],
-                },
-            });
+            let body_term = func.br(hdr, &[new_iter_v, new_acc_v]);
+            func.push_block(hdr, &[], &[load, new_acc, new_iter], body_term);
         }
         let exit_v = next_v;
-        blocks.push(Block {
-            parent: (1 + (LOOPS - 1) * 2) as u32,
-            params: vec![ValType::I64],
-            insts: vec![],
-            term: Terminator::Return(vec![exit_v]),
-        });
+        let ret_exit = func.push_vals(&[exit_v]);
+        func.push_block(
+            (1 + (LOOPS - 1) * 2) as u32,
+            &[ValType::I64],
+            &[],
+            Terminator::Return(ret_exit),
+        );
 
         let mut init = Vec::with_capacity(64);
         for k in 1..=8i64 {
@@ -17387,11 +17384,7 @@ block 5 () {
                 readonly: false,
                 bytes: init,
             }],
-            funcs: vec![Func {
-                params: vec![ValType::I64, ValType::I64],
-                results: vec![ValType::I64],
-                blocks,
-            }],
+            funcs: vec![func],
             ..Default::default()
         };
         temen_verify::verify_module(&m).expect("deep nested-loop IR must verify");
@@ -17439,8 +17432,6 @@ block 5 () {
     /// well below `RED_ZONE = 0x4000` without aliasing results between sequential calls.
     #[test]
     fn shared_sret_and_out_slots_keep_many_call_sites_under_red_zone_3400() {
-        use temen_ir::Block;
-
         // Callee returns 8 i64s (64 bytes via sret): `(x + 1, x + 2, ..., x + 8)`.
         let callee_results = vec![ValType::I64; 8];
         let mut callee_insts = Vec::new();
@@ -17454,29 +17445,20 @@ block 5 () {
             });
             callee_rets.push(k as u32);
         }
-        let callee = Func {
-            params: vec![ValType::I64],
-            results: callee_results,
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: callee_insts,
-                term: Terminator::Return(callee_rets),
-            }],
-        };
+        let mut callee = Func::new(vec![ValType::I64], callee_results);
+        let cret = callee.push_vals(&callee_rets);
+        callee.push_block(0, &[ValType::I64], &callee_insts, Terminator::Return(cret));
 
         // Caller makes 320 sequential sret calls (320 * 64 = 20,480 B > 16 KiB RED_ZONE if
         // each call allocated its own stack slot!) threading `acc` into each call so each call's
         // 8 results are consumed immediately rather than sunk to function exit by egraph GVN.
         const CALLS: usize = 320;
+        let mut caller = Func::new(vec![ValType::I64], vec![ValType::I64]);
         let mut caller_insts = Vec::new();
         let mut acc = 0u32; // v0 = input
         let mut next = 1u32;
         for _ in 0..CALLS {
-            caller_insts.push(Inst::Call {
-                func: 1,
-                args: vec![acc].into_boxed_slice(),
-            });
+            caller_insts.push(caller.call(1, &[acc]));
             let r0 = next;
             next += 8;
             // XOR all 8 results with `acc` so every result is used and values stay bounded.
@@ -17500,16 +17482,13 @@ block 5 () {
             acc = next;
             next += 1;
         }
-        let caller = Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: caller_insts,
-                term: Terminator::Return(vec![acc]),
-            }],
-        };
+        let ret_acc = caller.push_vals(&[acc]);
+        caller.push_block(
+            0,
+            &[ValType::I64],
+            &caller_insts,
+            Terminator::Return(ret_acc),
+        );
 
         let m = IrModule {
             funcs: vec![caller, callee],
@@ -17567,7 +17546,14 @@ block 5 () {
 
     #[test]
     fn lazy_trampolines_compile_on_demand_dedup_canonical_abi_and_share_arc_2825() {
-        use temen_ir::{Block, FBinOp, FloatTy, Func, Inst, IntTy, Terminator, ValType};
+        use temen_ir::{FBinOp, FloatTy, Func, Inst, IntTy, Terminator, ValType};
+
+        let mk = |params: Vec<ValType>, results: Vec<ValType>, insts: &[Inst], ret: &[u32]| {
+            let mut f = Func::new(params.clone(), results);
+            let r = f.push_vals(ret);
+            f.push_block(0, &params, insts, Terminator::Return(r));
+            f
+        };
 
         // 8 functions spanning only 5 canonical trampoline ABI classes:
         //   0: (i64) -> (i64)                            [class A]
@@ -17580,150 +17566,106 @@ block 5 () {
         //   7: (f64, f64) -> (f64)                       [class E: initially uncalled]
         let mut m = IrModule::default();
         // f0: (i64) -> (i64): x + 10
-        m.funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![
-                    Inst::ConstI64(10),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I64,
-                        a: 0,
-                        b: 1,
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        });
-        // f1: (ref) -> (ref): identity
-        m.funcs.push(Func {
-            params: vec![ValType::Ref],
-            results: vec![ValType::Ref],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::Ref],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            }],
-        });
-        // f2: (i32) -> (i32): x + 1
-        m.funcs.push(Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![
-                    Inst::ConstI32(1),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I32,
-                        a: 0,
-                        b: 1,
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        });
-        // f3: (cap) -> (cap): identity
-        m.funcs.push(Func {
-            params: vec![ValType::Cap],
-            results: vec![ValType::Cap],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::Cap],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            }],
-        });
-        // f4: (i64) -> (i64 x 5): (x, x+1, x+2, x+3, x+4)
-        m.funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64; 5],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![
-                    Inst::ConstI64(1),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I64,
-                        a: 0,
-                        b: 1,
-                    },
-                    Inst::ConstI64(2),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I64,
-                        a: 0,
-                        b: 3,
-                    },
-                    Inst::ConstI64(3),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I64,
-                        a: 0,
-                        b: 5,
-                    },
-                    Inst::ConstI64(4),
-                    Inst::IntBin {
-                        op: BinOp::Add,
-                        ty: IntTy::I64,
-                        a: 0,
-                        b: 7,
-                    },
-                ],
-                term: Terminator::Return(vec![0, 2, 4, 6, 8]),
-            }],
-        });
-        // f5: (i64) -> (i32 x 6): (1, 2, 3, 4, 5, 6)
-        m.funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I32; 6],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![
-                    Inst::ConstI32(1),
-                    Inst::ConstI32(2),
-                    Inst::ConstI32(3),
-                    Inst::ConstI32(4),
-                    Inst::ConstI32(5),
-                    Inst::ConstI32(6),
-                ],
-                term: Terminator::Return(vec![1, 2, 3, 4, 5, 6]),
-            }],
-        });
-        // f6: (v128) -> (v128): identity
-        m.funcs.push(Func {
-            params: vec![ValType::V128],
-            results: vec![ValType::V128],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::V128],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            }],
-        });
-        // f7: (f64, f64) -> (f64): a + b
-        m.funcs.push(Func {
-            params: vec![ValType::F64, ValType::F64],
-            results: vec![ValType::F64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::F64, ValType::F64],
-                insts: vec![Inst::FBin {
-                    op: FBinOp::Add,
-                    ty: FloatTy::F64,
+        m.funcs.push(mk(
+            vec![ValType::I64],
+            vec![ValType::I64],
+            &[
+                Inst::ConstI64(10),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I64,
                     a: 0,
                     b: 1,
-                }],
-                term: Terminator::Return(vec![2]),
+                },
+            ],
+            &[2],
+        ));
+        // f1: (ref) -> (ref): identity
+        m.funcs
+            .push(mk(vec![ValType::Ref], vec![ValType::Ref], &[], &[0]));
+        // f2: (i32) -> (i32): x + 1
+        m.funcs.push(mk(
+            vec![ValType::I32],
+            vec![ValType::I32],
+            &[
+                Inst::ConstI32(1),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I32,
+                    a: 0,
+                    b: 1,
+                },
+            ],
+            &[2],
+        ));
+        // f3: (cap) -> (cap): identity
+        m.funcs
+            .push(mk(vec![ValType::Cap], vec![ValType::Cap], &[], &[0]));
+        // f4: (i64) -> (i64 x 5): (x, x+1, x+2, x+3, x+4)
+        m.funcs.push(mk(
+            vec![ValType::I64],
+            vec![ValType::I64; 5],
+            &[
+                Inst::ConstI64(1),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I64,
+                    a: 0,
+                    b: 1,
+                },
+                Inst::ConstI64(2),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I64,
+                    a: 0,
+                    b: 3,
+                },
+                Inst::ConstI64(3),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I64,
+                    a: 0,
+                    b: 5,
+                },
+                Inst::ConstI64(4),
+                Inst::IntBin {
+                    op: BinOp::Add,
+                    ty: IntTy::I64,
+                    a: 0,
+                    b: 7,
+                },
+            ],
+            &[0, 2, 4, 6, 8],
+        ));
+        // f5: (i64) -> (i32 x 6): (1, 2, 3, 4, 5, 6)
+        m.funcs.push(mk(
+            vec![ValType::I64],
+            vec![ValType::I32; 6],
+            &[
+                Inst::ConstI32(1),
+                Inst::ConstI32(2),
+                Inst::ConstI32(3),
+                Inst::ConstI32(4),
+                Inst::ConstI32(5),
+                Inst::ConstI32(6),
+            ],
+            &[1, 2, 3, 4, 5, 6],
+        ));
+        // f6: (v128) -> (v128): identity
+        m.funcs
+            .push(mk(vec![ValType::V128], vec![ValType::V128], &[], &[0]));
+        // f7: (f64, f64) -> (f64): a + b
+        m.funcs.push(mk(
+            vec![ValType::F64, ValType::F64],
+            vec![ValType::F64],
+            &[Inst::FBin {
+                op: FBinOp::Add,
+                ty: FloatTy::F64,
+                a: 0,
+                b: 1,
             }],
-        });
+            &[2],
+        ));
         temen_verify::verify_module(&m).expect("verify");
         let m_arc = Arc::new(m);
 

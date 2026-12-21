@@ -32,7 +32,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_nested -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -95,9 +95,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 }
 /// The precall branch block + the SSA value index of its `ra` (arg 2 of `precall(sp, L, ra, nres)`).
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -407,19 +408,11 @@ fn nested_two_frame_call_stack() {
     // ---- Embed + diff stdout ----
     residual.imports = m.imports.clone();
     residual.types = m.types.clone();
-    residual.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    residual.funcs[luav as usize] = wf;
     temen_verify::verify_module(&residual).expect("embedded residual verifies");
     let baseline = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).expect("baseline");
     let embedded = temen_run::run_powerbox(&residual, SCRIPT.as_bytes()).expect("embedded");

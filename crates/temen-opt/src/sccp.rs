@@ -65,11 +65,11 @@ struct Edge {
 /// Enumerate a terminator's out-edges in a canonical order — `br`: [target]; `br_if`: [then, else];
 /// `br_table`: [targets…, default]; returns/tail-calls/`unreachable`: none. The order matches
 /// [`selector_edges`] so an index means the same edge in both.
-fn term_edges(t: &Terminator) -> Vec<Edge> {
+fn term_edges(f: &Func, t: &Terminator) -> Vec<Edge> {
     match t {
         Terminator::Br { target, args } => vec![Edge {
             to: *target,
-            args: args.clone(),
+            args: f.vals(*args).to_vec(),
         }],
         Terminator::BrIf {
             then_blk,
@@ -80,26 +80,27 @@ fn term_edges(t: &Terminator) -> Vec<Edge> {
         } => vec![
             Edge {
                 to: *then_blk,
-                args: then_args.clone(),
+                args: f.vals(*then_args).to_vec(),
             },
             Edge {
                 to: *else_blk,
-                args: else_args.clone(),
+                args: f.vals(*else_args).to_vec(),
             },
         ],
         Terminator::BrTable {
             targets, default, ..
         } => {
-            let mut v: Vec<Edge> = targets
+            let mut v: Vec<Edge> = f
+                .edges(*targets)
                 .iter()
-                .map(|(to, args)| Edge {
-                    to: *to,
-                    args: args.clone(),
+                .map(|&(to, args)| Edge {
+                    to,
+                    args: f.vals(args).to_vec(),
                 })
                 .collect();
             v.push(Edge {
                 to: default.0,
-                args: default.1.clone(),
+                args: f.vals(default.1).to_vec(),
             });
             v
         }
@@ -149,7 +150,7 @@ pub fn sccp(
     floats: bool,
 ) -> Func {
     let mut s = to_ssa(f, fn_results, imports, types);
-    let nblocks = s.blocks.len();
+    let nblocks = s.func.blocks.len();
     if nblocks == 0 {
         return from_ssa(&s);
     }
@@ -158,8 +159,8 @@ pub fn sccp(
     // ---- Precompute the edge graph and the per-instruction result values. ----
     let mut edges: Vec<Edge> = Vec::new();
     let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); nblocks]; // out_edges[b][k] = eid of b's k-th edge
-    for (b, blk) in s.blocks.iter().enumerate() {
-        for e in term_edges(&blk.term) {
+    for (b, blk) in s.func.blocks.iter().enumerate() {
+        for e in term_edges(&s.func, &blk.term) {
             let eid = edges.len();
             out_edges[b].push(eid);
             edges.push(e);
@@ -167,10 +168,11 @@ pub fn sccp(
     }
     // inst_results[b][ii] = the global value ids the ii-th instruction of block b defines.
     let mut inst_results: Vec<Vec<Vec<Value>>> = Vec::with_capacity(nblocks);
-    for (b, blk) in s.blocks.iter().enumerate() {
-        let mut per_inst = Vec::with_capacity(blk.insts.len());
+    for (b, blk) in s.func.blocks.iter().enumerate() {
+        let insts = s.func.insts_of(blk);
+        let mut per_inst = Vec::with_capacity(insts.len());
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in insts {
             let rc = inst.result_count(fn_results, imports, types);
             per_inst.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
@@ -182,9 +184,11 @@ pub fn sccp(
     let mut inst_uses: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nvals]; // value -> (block, inst_idx)
     let mut sel_uses: Vec<Vec<u32>> = vec![Vec::new(); nvals]; // value -> blocks using it as a selector
     let mut arg_targets: Vec<Vec<u32>> = vec![Vec::new(); nvals]; // value -> target blocks it is an edge-arg for
-    for (b, blk) in s.blocks.iter().enumerate() {
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            each_operand(inst, |v| inst_uses[v as usize].push((b as u32, ii as u32)));
+    for (b, blk) in s.func.blocks.iter().enumerate() {
+        for (ii, inst) in s.func.insts_of(blk).iter().enumerate() {
+            each_operand(inst, &s.func.vals, &s.func.cap_calls, |v| {
+                inst_uses[v as usize].push((b as u32, ii as u32));
+            });
         }
         match &blk.term {
             Terminator::BrIf { cond, .. } => sel_uses[*cond as usize].push(b as u32),
@@ -231,10 +235,12 @@ pub fn sccp(
         }
         let mut any_top = false;
         let mut any_bottom = false;
-        each_operand(inst, |v| match lat[v as usize] {
-            Lat::Top => any_top = true,
-            Lat::Bottom => any_bottom = true,
-            Lat::Const(_) => {}
+        each_operand(inst, &s.func.vals, &s.func.cap_calls, |v| {
+            match lat[v as usize] {
+                Lat::Top => any_top = true,
+                Lat::Bottom => any_bottom = true,
+                Lat::Const(_) => {}
+            }
         });
         if any_bottom {
             return Lat::Bottom; // a varying operand ⇒ result varies
@@ -244,7 +250,7 @@ pub fn sccp(
         }
         // All operands constant: fold exactly like the interpreter, or mark varying if it can't fold
         // (a trapping op, a load, a call — anything `try_fold` declines).
-        match try_fold(inst, known, floats) {
+        match try_fold(inst, &s.func.shuffles, known, floats) {
             Some(k) => Lat::Const(k),
             None => Lat::Bottom,
         }
@@ -255,7 +261,7 @@ pub fn sccp(
     macro_rules! eval_params {
         ($b:expr) => {{
             let b = $b as usize;
-            let nparams = s.blocks[b].params.len();
+            let nparams = s.func.blocks[b].params.len();
             for j in 0..nparams {
                 let pv = s.values[b][j];
                 if b == 0 {
@@ -279,7 +285,7 @@ pub fn sccp(
     macro_rules! eval_term {
         ($b:expr) => {{
             let b = $b as usize;
-            let t = &s.blocks[b].term;
+            let t = &s.func.blocks[b].term;
             for k in selector_edges(t, &lat, out_edges[b].len()) {
                 let eid = out_edges[b][k];
                 if !edge_exec[eid] {
@@ -293,10 +299,11 @@ pub fn sccp(
     macro_rules! eval_body {
         ($b:expr) => {{
             let b = $b as usize;
-            for ii in 0..s.blocks[b].insts.len() {
+            let b_insts = s.func.insts_of(&s.func.blocks[b]);
+            for ii in 0..b_insts.len() {
                 let results = &inst_results[b][ii];
                 if results.len() == 1 {
-                    let nl = eval_inst(&s.blocks[b].insts[ii], &lat, &known);
+                    let nl = eval_inst(&b_insts[ii], &lat, &known);
                     set_val!(results[0], nl);
                 } else {
                     for &r in results {
@@ -332,7 +339,8 @@ pub fn sccp(
             for &(b, ii) in &inst_uses[v as usize].clone() {
                 let results = &inst_results[b as usize][ii as usize];
                 if results.len() == 1 {
-                    let nl = eval_inst(&s.blocks[b as usize].insts[ii as usize], &lat, &known);
+                    let inst = s.func.insts_of(&s.func.blocks[b as usize])[ii as usize];
+                    let nl = eval_inst(&inst, &lat, &known);
                     set_val!(results[0], nl);
                 }
             }
@@ -350,16 +358,21 @@ pub fn sccp(
     }
 
     // ---- Rewrite: materialize proven constants, resolve constant-selector branches. ----
-    for (b, blk) in s.blocks.iter_mut().enumerate() {
-        for (ii, inst) in blk.insts.iter_mut().enumerate() {
-            let results = &inst_results[b][ii];
+    for (block, b_results) in s.func.blocks.iter_mut().zip(&inst_results) {
+        let span = block.insts;
+        for (ii, slot) in span.range().enumerate() {
+            let results = &b_results[ii];
             if results.len() == 1 {
                 if let Some(k) = known[results[0] as usize] {
-                    *inst = k.to_const_inst();
+                    s.func.insts[slot] = k.to_const_inst();
                 }
             }
         }
-        blk.term = resolve_term(&blk.term, &known);
+    }
+    for b in 0..s.func.blocks.len() {
+        let term = s.func.blocks[b].term;
+        let new_term = resolve_term(&s.func, &term, &known);
+        s.func.blocks[b].term = new_term;
     }
 
     from_ssa(&s)

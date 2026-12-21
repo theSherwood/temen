@@ -2,52 +2,52 @@
 //! irreducible-aware loop headers. `Cfg` reads only terminators, so the blocks are minimal (empty
 //! params/insts) and the branch selectors are placeholders.
 
-use temen_ir::{Block, Terminator};
+use temen_ir::{EdgeSpan, Func, Terminator, ValSpan};
 use temen_opt::cfg::{successors, Cfg};
 
-fn blk(term: Terminator) -> Block {
-    Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![],
-        term,
-    }
-}
 fn br(t: u32) -> Terminator {
     Terminator::Br {
         target: t,
-        args: vec![],
+        args: ValSpan::EMPTY,
     }
 }
 fn brif(a: u32, b: u32) -> Terminator {
     Terminator::BrIf {
         cond: 0,
         then_blk: a,
-        then_args: vec![],
+        then_args: ValSpan::EMPTY,
         else_blk: b,
-        else_args: vec![],
+        else_args: ValSpan::EMPTY,
     }
 }
 fn ret() -> Terminator {
-    Terminator::Return(vec![])
+    Terminator::Return(ValSpan::EMPTY)
 }
 fn cfg(terms: Vec<Terminator>) -> Cfg {
-    let blocks: Vec<Block> = terms.into_iter().map(blk).collect();
-    Cfg::new(&blocks)
+    let mut f = Func::new(vec![], vec![]);
+    for term in terms {
+        f.push_block(0, &[], &[], term);
+    }
+    Cfg::new(&f)
 }
 
 #[test]
 fn successors_dedup_equal_arms() {
     // A `br_if` whose arms coincide is a single successor.
-    assert_eq!(successors(&brif(3, 3)), vec![3]);
-    assert_eq!(successors(&brif(1, 2)), vec![1, 2]);
-    assert_eq!(successors(&ret()), Vec::<u32>::new());
+    assert_eq!(successors(&brif(3, 3), &[]), vec![3]);
+    assert_eq!(successors(&brif(1, 2), &[]), vec![1, 2]);
+    assert_eq!(successors(&ret(), &[]), Vec::<u32>::new());
+    let edges = [
+        (1, ValSpan::EMPTY),
+        (2, ValSpan::EMPTY),
+        (1, ValSpan::EMPTY),
+    ];
     let table = Terminator::BrTable {
         idx: 0,
-        targets: vec![(1, vec![]), (2, vec![]), (1, vec![])],
-        default: (2, vec![]),
+        targets: EdgeSpan { start: 0, len: 3 },
+        default: (2, ValSpan::EMPTY),
     };
-    assert_eq!(successors(&table), vec![1, 2]); // deduped, first-seen order
+    assert_eq!(successors(&table, &edges), vec![1, 2]); // deduped, first-seen order
 }
 
 #[test]

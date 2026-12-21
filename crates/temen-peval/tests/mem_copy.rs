@@ -4,9 +4,7 @@
 //! back; the residual must equal the interpreter. Also covers the residual (no-rename) path.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{
-    BinOp, Block, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, ValType,
-};
+use temen_ir::{BinOp, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_verify::verify_module;
 
@@ -18,54 +16,52 @@ fn run(m: &Module, args: &[Value]) -> Result<Vec<Value>, Trap> {
 /// `f(x) = { S.val = x; S.tag = 7; memcpy(D, S, 16); return D.val + D.tag }` — a TValue-shaped copy.
 /// S at 16448, D at 16512 (both constant addresses, above the #1094 NULL guard).
 fn tvalue_copy_module() -> Module {
-    let entry = Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64], // x = v0
-            insts: vec![
-                Inst::ConstI64(16448), // v1: S (above the #1094 NULL guard)
-                Inst::ConstI64(16512), // v2: D
-                Inst::ConstI64(7),     // v3: tag
-                Inst::Store {
-                    op: StoreOp::I64,
-                    addr: 1,
-                    value: 0,
-                    offset: 0,
-                }, // S.val = x
-                Inst::Store {
-                    op: StoreOp::I64_8,
-                    addr: 1,
-                    value: 3,
-                    offset: 8,
-                }, // S.tag = 7
-                Inst::ConstI64(16),    // v4: len
-                Inst::MemCopy {
-                    dst: 2,
-                    src: 1,
-                    len: 4,
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: 2,
-                    offset: 0,
-                }, // v5: D.val
-                Inst::Load {
-                    op: LoadOp::I64_8U,
-                    addr: 2,
-                    offset: 8,
-                }, // v6: D.tag
-                Inst::IntBin {
-                    ty: IntTy::I64,
-                    op: BinOp::Add,
-                    a: 5,
-                    b: 6,
-                }, // v7
-            ],
-            term: Terminator::Return(vec![7]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ret = entry.ret(&[7]);
+    entry.push_block(
+        0,
+        &[ValType::I64], // x = v0
+        &[
+            Inst::ConstI64(16448), // v1: S (above the #1094 NULL guard)
+            Inst::ConstI64(16512), // v2: D
+            Inst::ConstI64(7),     // v3: tag
+            Inst::Store {
+                op: StoreOp::I64,
+                addr: 1,
+                value: 0,
+                offset: 0,
+            }, // S.val = x
+            Inst::Store {
+                op: StoreOp::I64_8,
+                addr: 1,
+                value: 3,
+                offset: 8,
+            }, // S.tag = 7
+            Inst::ConstI64(16),    // v4: len
+            Inst::MemCopy {
+                dst: 2,
+                src: 1,
+                len: 4,
+            },
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 2,
+                offset: 0,
+            }, // v5: D.val
+            Inst::Load {
+                op: LoadOp::I64_8U,
+                addr: 2,
+                offset: 8,
+            }, // v6: D.tag
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 5,
+                b: 6,
+            }, // v7
+        ],
+        ret,
+    );
     Module {
         funcs: vec![entry],
         memory: Some(Memory { size_log2: 16 }),
@@ -100,8 +96,7 @@ fn memcopy_in_rename_region_folds_and_matches() {
     let has_bulk = residual
         .funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| f.iter_insts())
         .any(|i| matches!(i, Inst::MemCopy { .. } | Inst::MemFill { .. }));
     assert!(
         !has_bulk,
@@ -132,8 +127,7 @@ fn memcopy_without_rename_stays_residual_and_matches() {
         residual
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
+            .flat_map(|f| f.iter_insts())
             .any(|i| matches!(i, Inst::MemCopy { .. })),
         "a residual MemCopy should survive when the region is not renamed"
     );

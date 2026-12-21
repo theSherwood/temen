@@ -95,7 +95,7 @@ use alloc::vec::Vec;
 use core::cell::{OnceCell, RefCell};
 
 use temen_ir::{
-    BinOp, Block, CastOp, ConvOp, Func, Inst, IntTy, LoadOp, Module, StoreOp, Terminator, ValType,
+    BinOp, CastOp, ConvOp, Func, Inst, IntTy, LoadOp, Module, StoreOp, Terminator, ValType,
 };
 use temen_verify::func_value_types;
 
@@ -1004,23 +1004,20 @@ fn build_func(
         false, // the entry is never itself a deopt edge
     );
 
-    let mut blocks = Vec::new();
+    let mut out_func = Func::new(residual_params, Vec::new());
     while let Some(task) = spec.queue.pop_front() {
-        if blocks.len() >= DEFAULT_BUDGET {
+        if out_func.blocks.len() >= DEFAULT_BUDGET {
             return Err(SpecError::Budget);
         }
         #[cfg(feature = "trace")]
         let where_ = task.frames.last().map(|f| (f.func, f.block, f.ip));
-        match spec.build_block(task) {
-            Ok(b) => blocks.push(b),
-            Err(e) => {
-                trace_unsup!(
-                    "build_block failed at (func,block,ip)={:?}: {:?}",
-                    where_,
-                    e
-                );
-                return Err(e);
-            }
+        if let Err(e) = spec.build_block(task, &mut out_func) {
+            trace_unsup!(
+                "build_block failed at (func,block,ip)={:?}: {:?}",
+                where_,
+                e
+            );
+            return Err(e);
         }
     }
     // The threaded region cells flow back as extra results (after the callee's own), in the address
@@ -1030,14 +1027,8 @@ fn build_func(
     for &(_, width) in &out_cells {
         results.push(cell_type(width));
     }
-    Ok((
-        Func {
-            params: residual_params,
-            results,
-            blocks,
-        },
-        out_cells,
-    ))
+    out_func.results = results;
+    Ok((out_func, out_cells))
 }
 
 /// The outlining driver: polyvariant interprocedural specialization. A shared memo maps each
@@ -1386,7 +1377,7 @@ impl Spec<'_> {
                     .any(|f| f.func == callee && &f.entry == pattern))
     }
 
-    fn build_block(&mut self, task: Task) -> Result<temen_ir::Block, SpecError> {
+    fn build_block(&mut self, task: Task, dst: &mut Func) -> Result<(), SpecError> {
         let source = self.source;
         let task_is_deopt_edge = task.deopt;
 
@@ -1495,30 +1486,34 @@ impl Spec<'_> {
                 let mut out: Vec<Inst> = Vec::new();
                 self.write_back_cells(&mem, &mut out, &mut rnext)?;
                 let args = self.deopt_handler_args(&mut out, &mut rnext);
-                return Ok(temen_ir::Block {
-                    parent: 0,
-                    params,
-                    insts: out,
-                    term: Terminator::ReturnCall {
+                let args = dst.push_vals(&args);
+                dst.push_block(
+                    0,
+                    &params,
+                    &out,
+                    Terminator::ReturnCall {
                         func: handler,
                         args,
                     },
-                });
+                );
+                return Ok(());
             }
         }
 
-        let src =
-            &source.func(active_func).ok_or(SpecError::BadFunc)?.0.blocks[active_block as usize];
+        let src_func = source.func(active_func).ok_or(SpecError::BadFunc)?.0;
+        let src = &src_func.blocks[active_block as usize];
         let mut out: Vec<Inst> = Vec::new();
         let mut fuel = INLINE_FUEL;
         // `frames` is now exactly the suspended ancestors; together with `(active_func, active_entry)`
         // it is the call stack selective outlining checks for a recursion back-edge.
         let exec = self.exec_insts(
-            &src.insts,
+            src_func,
+            src_func.insts_of(src),
             active_ip,
             &mut env,
             &mut mem,
             &mut out,
+            dst,
             &mut rnext,
             &mut fuel,
             &frames,
@@ -1551,9 +1546,10 @@ impl Spec<'_> {
                     entry: callee_entry,
                 });
                 let (target, args) = self.branch_to(&frames, &mem, false);
-                Terminator::Br { target, args }
+                dst.br(target, &args)
             }
             Exec::Done => self.finish_term(
+                src_func,
                 &src.term,
                 frames,
                 active_func,
@@ -1562,17 +1558,14 @@ impl Spec<'_> {
                 &env,
                 &mut mem,
                 &mut out,
+                dst,
                 &mut rnext,
                 &mut fuel,
             )?,
         };
 
-        Ok(temen_ir::Block {
-            parent: 0,
-            params,
-            insts: out,
-            term,
-        })
+        dst.push_block(0, &params, &out, term);
+        Ok(())
     }
 
     /// Execute the active block's straight-line body from `start_ip`, pushing each instruction's
@@ -1583,11 +1576,13 @@ impl Spec<'_> {
     #[allow(clippy::too_many_arguments)]
     fn exec_insts(
         &self,
+        src_func: &Func,
         insts: &[Inst],
         start_ip: usize,
         env: &mut Vec<Abs>,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
         // The current call stack, for selective outlining's recursion check: the suspended ancestors
@@ -1597,7 +1592,7 @@ impl Spec<'_> {
         active_entry: &ParamPattern,
     ) -> Result<Exec, SpecError> {
         for (k, inst) in insts.iter().enumerate().skip(start_ip) {
-            if let Some((callee, args_abs)) = self.callee_of(inst, env)? {
+            if let Some((callee, args_abs)) = self.callee_of(src_func, inst, env)? {
                 // Precall post-state model (see [`SpecConfig::precall_model`]): the `luaD_precall` cut is
                 // projected specially — its result is bound to the callee frame the branch that follows
                 // will switch on, instead of a blind unknown. It is still a cut (carried + emitted
@@ -1606,15 +1601,16 @@ impl Spec<'_> {
                     if callee == pm.precall {
                         let ridx = self.cut[&callee];
                         let results =
-                            self.emit_precall(ridx, callee, &args_abs, pm, mem, out, rnext)?;
+                            self.emit_precall(ridx, callee, &args_abs, pm, mem, out, dst, rnext)?;
                         env.extend(results);
                         continue;
                     }
                     if let Some(po) = &pm.poscall {
                         if callee == po.poscall {
                             let ridx = self.cut[&callee];
-                            let results = self
-                                .emit_poscall(ridx, callee, &args_abs, pm, po, mem, out, rnext)?;
+                            let results = self.emit_poscall(
+                                ridx, callee, &args_abs, pm, po, mem, out, dst, rnext,
+                            )?;
                             env.extend(results);
                             continue;
                         }
@@ -1625,8 +1621,8 @@ impl Spec<'_> {
                 if let Some(tm) = &self.config.pretailcall_model {
                     if callee == tm.pretailcall {
                         let ridx = self.cut[&callee];
-                        let results =
-                            self.emit_pretailcall(ridx, callee, &args_abs, tm, mem, out, rnext)?;
+                        let results = self
+                            .emit_pretailcall(ridx, callee, &args_abs, tm, mem, out, dst, rnext)?;
                         env.extend(results);
                         continue;
                     }
@@ -1648,7 +1644,7 @@ impl Spec<'_> {
                 if let Some(mode) = mode {
                     let ridx = self.cut[&callee];
                     let results =
-                        self.emit_cut_call(ridx, callee, &args_abs, mode, mem, out, rnext)?;
+                        self.emit_cut_call(ridx, callee, &args_abs, mode, mem, out, dst, rnext)?;
                     env.extend(results);
                     continue;
                 }
@@ -1656,13 +1652,15 @@ impl Spec<'_> {
                     // Full outline: every call becomes a residual call to the shared specialized callee.
                     Some(state) if !self.selective => {
                         let results =
-                            self.outline_call(state, callee, &args_abs, mem, out, rnext)?;
+                            self.outline_call(state, callee, &args_abs, mem, out, dst, rnext)?;
                         env.extend(results);
                     }
                     // Selective: inline if we can (straight-line / bounded recursion); on dynamic
                     // control flow, outline only a recursion back-edge, else fall back to CFG inlining.
                     Some(state) => {
-                        match self.try_straightline(callee, &args_abs, mem, out, rnext, fuel)? {
+                        match self
+                            .try_straightline(callee, &args_abs, mem, out, dst, rnext, fuel)?
+                        {
                             Some(results) => env.extend(results),
                             None => {
                                 let pat = arg_pattern(&args_abs);
@@ -1672,8 +1670,9 @@ impl Spec<'_> {
                                     ancestors,
                                     (active_func, active_entry),
                                 ) {
-                                    let results = self
-                                        .outline_call(state, callee, &args_abs, mem, out, rnext)?;
+                                    let results = self.outline_call(
+                                        state, callee, &args_abs, mem, out, dst, rnext,
+                                    )?;
                                     env.extend(results);
                                 } else {
                                     return Ok(Exec::Suspend {
@@ -1687,7 +1686,9 @@ impl Spec<'_> {
                     }
                     // Inline mode: straight-line if we can, else CFG inlining.
                     None => {
-                        match self.try_straightline(callee, &args_abs, mem, out, rnext, fuel)? {
+                        match self
+                            .try_straightline(callee, &args_abs, mem, out, dst, rnext, fuel)?
+                        {
                             Some(results) => env.extend(results),
                             None => {
                                 return Ok(Exec::Suspend {
@@ -1699,7 +1700,7 @@ impl Spec<'_> {
                         }
                     }
                 }
-            } else if let Some(res) = self.eval_inst(inst, env, mem, out, rnext)? {
+            } else if let Some(res) = self.eval_inst(src_func, inst, env, mem, out, dst, rnext)? {
                 env.push(res);
             }
         }
@@ -1715,6 +1716,7 @@ impl Spec<'_> {
     /// dynamic ones are appended to the call arguments, and the callee's live-out cells come back as
     /// extra results — with which `mem` is rebuilt. So the operand stack stays in SSA across the call
     /// (never spilled to the window), exactly as it is across an inlined call.
+    #[allow(clippy::too_many_arguments)]
     fn outline_call(
         &self,
         state: &RefCell<OutlineState>,
@@ -1722,6 +1724,7 @@ impl Spec<'_> {
         args_abs: &[Abs],
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Vec<Abs>, SpecError> {
         let arg_pat = arg_pattern(args_abs);
@@ -1746,10 +1749,7 @@ impl Spec<'_> {
             arg_pat,
             mem_pat,
         )?;
-        out.push(Inst::Call {
-            func: ridx,
-            args: args.into(),
-        });
+        out.push(dst.call(ridx, &args));
         let nres = self.module.funcs[callee as usize].results.len();
         let results: Vec<Abs> = (0..nres).map(|_| Abs::Dyn(bump(rnext))).collect();
         // The live-out cells are the call's trailing results; rebuild the abstract memory from them.
@@ -1789,6 +1789,7 @@ impl Spec<'_> {
         mode: CutMode,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Vec<Abs>, SpecError> {
         match mode {
@@ -1821,10 +1822,7 @@ impl Spec<'_> {
             .iter()
             .map(|&a| materialize(a, out, rnext))
             .collect();
-        out.push(Inst::Call {
-            func: ridx,
-            args: args.into(),
-        });
+        out.push(dst.call(ridx, &args));
         let nres = self.module.funcs[callee as usize].results.len();
         let results: Vec<Abs> = (0..nres).map(|_| Abs::Dyn(bump(rnext))).collect();
         if mode == CutMode::TouchState {
@@ -1857,6 +1855,7 @@ impl Spec<'_> {
         pm: &PrecallModel,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Vec<Abs>, SpecError> {
         // The call site is identified by its (constant) callee stack slot `ra`.
@@ -1873,10 +1872,7 @@ impl Spec<'_> {
             .iter()
             .map(|&a| materialize(a, out, rnext))
             .collect();
-        out.push(Inst::Call {
-            func: ridx,
-            args: args.into(),
-        });
+        out.push(dst.call(ridx, &args));
         let nres = self.module.funcs[callee as usize].results.len();
         // Result 0 is the `CallInfo*`; bind it per the classification, leaving any further results
         // fresh. The emitted IR `Call` produces all `nres` result values regardless of the abstract
@@ -1934,6 +1930,7 @@ impl Spec<'_> {
         tm: &PretailcallModel,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Vec<Abs>, SpecError> {
         let ra = match args_abs.get(tm.ra_arg) {
@@ -1947,10 +1944,7 @@ impl Spec<'_> {
             .iter()
             .map(|&a| materialize(a, out, rnext))
             .collect();
-        out.push(Inst::Call {
-            func: ridx,
-            args: args.into(),
-        });
+        out.push(dst.call(ridx, &args));
         let nres = self.module.funcs[callee as usize].results.len();
         if let Some(site) = site {
             // The reused frame: L->ci unchanged (re-pinned for robustness), moved slots pinned.
@@ -2007,6 +2001,7 @@ impl Spec<'_> {
         po: &PoscallModel,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Vec<Abs>, SpecError> {
         // The returning frame's `ci` — pinned to a constant at the matching precall (else fall back).
@@ -2047,10 +2042,7 @@ impl Spec<'_> {
             .iter()
             .map(|&a| materialize(a, out, rnext))
             .collect();
-        out.push(Inst::Call {
-            func: ridx,
-            args: args.into(),
-        });
+        out.push(dst.call(ridx, &args));
         let nres = self.module.funcs[callee as usize].results.len();
         let results: Vec<Abs> = (0..nres).map(|_| Abs::Dyn(bump(rnext))).collect();
 
@@ -2136,13 +2128,22 @@ impl Spec<'_> {
     /// callee index and its argument values. `Ok(None)` for a non-call. A `CallIndirect` whose index
     /// is dynamic / out of range / mismatched can't be specialized (the single-function residual has
     /// no table to dispatch through), so it surfaces as [`SpecError::Unsupported`].
-    fn callee_of(&self, inst: &Inst, env: &[Abs]) -> Result<Option<(u32, Vec<Abs>)>, SpecError> {
+    fn callee_of(
+        &self,
+        src_func: &Func,
+        inst: &Inst,
+        env: &[Abs],
+    ) -> Result<Option<(u32, Vec<Abs>)>, SpecError> {
         Ok(match inst {
-            Inst::Call { func, args } => {
-                Some((*func, args.iter().map(|&a| env[a as usize]).collect()))
-            }
-            Inst::CallIndirect(c) => {
-                let temen_ir::CallIndirect { ty, idx, args } = &**c;
+            Inst::Call { func, args } => Some((
+                *func,
+                src_func
+                    .vals(*args)
+                    .iter()
+                    .map(|&a| env[a as usize])
+                    .collect(),
+            )),
+            Inst::CallIndirect { ty, idx, args } => {
                 let callee = self
                     .resolve_indirect(*ty, env[*idx as usize])
                     .ok_or_else(|| {
@@ -2156,7 +2157,14 @@ impl Spec<'_> {
                         );
                         SpecError::Unsupported
                     })?;
-                Some((callee, args.iter().map(|&a| env[a as usize]).collect()))
+                Some((
+                    callee,
+                    src_func
+                        .vals(*args)
+                        .iter()
+                        .map(|&a| env[a as usize])
+                        .collect(),
+                ))
             }
             _ => None,
         })
@@ -2187,22 +2195,32 @@ impl Spec<'_> {
     /// success returns the callee's result values (the emissions are kept). If the callee's control
     /// flow stays dynamic, every emission/memory effect is rolled back and `None` is returned, so
     /// the caller falls back to CFG inlining. A real failure surfaces as [`SpecError`].
+    #[allow(clippy::too_many_arguments)]
     fn try_straightline(
         &self,
         callee: u32,
         args_abs: &[Abs],
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
     ) -> Result<Option<Vec<Abs>>, SpecError> {
         let saved_len = out.len();
+        let saved_vals = dst.vals.len();
+        let saved_shuffles = dst.shuffles.len();
+        let saved_syms = dst.syms.len();
+        let saved_cap_calls = dst.cap_calls.len();
         let saved_rnext = *rnext;
         let saved_mem = mem.clone();
-        match self.inline_call(callee, args_abs, mem, out, rnext, fuel) {
+        match self.inline_call(callee, args_abs, mem, out, dst, rnext, fuel) {
             Ok(results) => Ok(Some(results)),
             Err(InlineErr::NeedsCfg) => {
                 out.truncate(saved_len);
+                dst.vals.truncate(saved_vals);
+                dst.shuffles.truncate(saved_shuffles);
+                dst.syms.truncate(saved_syms);
+                dst.cap_calls.truncate(saved_cap_calls);
                 *rnext = saved_rnext;
                 *mem = saved_mem;
                 Ok(None)
@@ -2218,12 +2236,14 @@ impl Spec<'_> {
     /// depth). Returns [`InlineErr::NeedsCfg`] the moment control flow stays dynamic (a dynamic
     /// branch, or an `unreachable` path that needs to become a real terminator), so the caller can
     /// fall back to CFG inlining; a callee tail call is itself inlined.
+    #[allow(clippy::too_many_arguments)]
     fn inline_call(
         &self,
         func: u32,
         args_abs: &[Abs],
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
     ) -> Result<Vec<Abs>, InlineErr> {
@@ -2244,20 +2264,20 @@ impl Spec<'_> {
                 .ok_or(InlineErr::Spec(SpecError::BadFunc))?;
             // Seed this block's local env with its incoming parameter values, then run the body.
             let mut genv = cur_args;
-            self.exec_insts_sl(&blk.insts, &mut genv, mem, out, rnext, fuel)?;
+            self.exec_insts_sl(g, g.insts_of(blk), &mut genv, mem, out, dst, rnext, fuel)?;
             match &blk.term {
                 Terminator::Return(vals) => {
-                    return Ok(vals.iter().map(|&v| genv[v as usize]).collect());
+                    return Ok(g.vals(*vals).iter().map(|&v| genv[v as usize]).collect());
                 }
                 // A callee tail call: its results are the callee's results, so inline and forward.
                 Terminator::ReturnCall { func, args } => {
-                    let a: Vec<Abs> = args.iter().map(|&x| genv[x as usize]).collect();
-                    return self.inline_call(*func, &a, mem, out, rnext, fuel);
+                    let a: Vec<Abs> = g.vals(*args).iter().map(|&x| genv[x as usize]).collect();
+                    return self.inline_call(*func, &a, mem, out, dst, rnext, fuel);
                 }
                 // Intra-callee control flow must resolve to a single successor (straight-line trace);
                 // a dynamic branch hands off to CFG inlining.
                 Terminator::Br { target, args } => {
-                    cur_args = args.iter().map(|&a| genv[a as usize]).collect();
+                    cur_args = g.vals(*args).iter().map(|&a| genv[a as usize]).collect();
                     block_idx = *target;
                 }
                 Terminator::BrIf {
@@ -2274,11 +2294,11 @@ impl Spec<'_> {
                         Abs::Dyn(_) => return Err(InlineErr::NeedsCfg),
                     };
                     let (blk, args) = if c != 0 {
-                        (*then_blk, then_args)
+                        (*then_blk, *then_args)
                     } else {
-                        (*else_blk, else_args)
+                        (*else_blk, *else_args)
                     };
-                    cur_args = args.iter().map(|&a| genv[a as usize]).collect();
+                    cur_args = g.vals(args).iter().map(|&a| genv[a as usize]).collect();
                     block_idx = blk;
                 }
                 Terminator::BrTable {
@@ -2293,9 +2313,9 @@ impl Spec<'_> {
                         }
                         Abs::Dyn(_) => return Err(InlineErr::NeedsCfg),
                     };
-                    let (blk, args) = targets.get(i).unwrap_or(default);
-                    cur_args = args.iter().map(|&a| genv[a as usize]).collect();
-                    block_idx = *blk;
+                    let &(blk, args) = g.edges(*targets).get(i).unwrap_or(default);
+                    cur_args = g.vals(args).iter().map(|&a| genv[a as usize]).collect();
+                    block_idx = blk;
                 }
                 // An `unreachable` callee path must become a real residual terminator — only the CFG
                 // path can emit one — so hand off.
@@ -2306,8 +2326,8 @@ impl Spec<'_> {
                     let callee = self
                         .resolve_indirect(*ty, genv[*idx as usize])
                         .ok_or(InlineErr::Spec(SpecError::Unsupported))?;
-                    let a: Vec<Abs> = args.iter().map(|&x| genv[x as usize]).collect();
-                    return self.inline_call(callee, &a, mem, out, rnext, fuel);
+                    let a: Vec<Abs> = g.vals(*args).iter().map(|&x| genv[x as usize]).collect();
+                    return self.inline_call(callee, &a, mem, out, dst, rnext, fuel);
                 }
             }
         }
@@ -2316,21 +2336,27 @@ impl Spec<'_> {
     /// Straight-line instruction executor used while tracing an inlined callee: like
     /// [`Self::exec_insts`] but a nested call must also stay straight-line (its
     /// [`InlineErr::NeedsCfg`] propagates so the whole attempt rolls back to the outermost call).
+    #[allow(clippy::too_many_arguments)]
     fn exec_insts_sl(
         &self,
+        src_func: &Func,
         insts: &[Inst],
         env: &mut Vec<Abs>,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
     ) -> Result<(), InlineErr> {
         for inst in insts {
-            if let Some((callee, a)) = self.callee_of(inst, env).map_err(InlineErr::Spec)? {
-                let results = self.inline_call(callee, &a, mem, out, rnext, fuel)?;
+            if let Some((callee, a)) = self
+                .callee_of(src_func, inst, env)
+                .map_err(InlineErr::Spec)?
+            {
+                let results = self.inline_call(callee, &a, mem, out, dst, rnext, fuel)?;
                 env.extend(results);
             } else if let Some(res) = self
-                .eval_inst(inst, env, mem, out, rnext)
+                .eval_inst(src_func, inst, env, mem, out, dst, rnext)
                 .map_err(InlineErr::Spec)?
             {
                 env.push(res);
@@ -2341,12 +2367,15 @@ impl Spec<'_> {
 
     /// Abstractly evaluate one instruction. Returns the abstract value of its result (`None` for a
     /// result-less instruction such as a store), emitting any residual instruction needed.
+    #[allow(clippy::too_many_arguments)]
     fn eval_inst(
         &self,
+        src_func: &Func,
         inst: &Inst,
         env: &[Abs],
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Option<Abs>, SpecError> {
         let abs = match *inst {
@@ -2474,15 +2503,16 @@ impl Spec<'_> {
             // covers the not-yet-folded SIMD ops, casts, and pointer ops. Effectful / multi-result /
             // memory / call ops are not handled here and fall through to Unsupported.
             _ => {
-                let fold =
-                    fold_float(inst, env).or_else(|| crate::fold_simd(inst, |i| cst(env, i)));
+                let fold = fold_float(inst, env)
+                    .or_else(|| crate::fold_simd(inst, &src_func.shuffles, |i| cst(env, i)));
                 if let Some(k) = fold {
                     return Ok(Some(Abs::Const(k)));
                 }
-                let abs = emit_residual_pure(inst, env, out, rnext).ok_or_else(|| {
-                    trace_unsup!("eval_inst fallthrough: {:?}", inst);
-                    SpecError::Unsupported
-                })?;
+                let abs =
+                    emit_residual_pure(inst, src_func, env, out, dst, rnext).ok_or_else(|| {
+                        trace_unsup!("eval_inst fallthrough: {:?}", inst);
+                        SpecError::Unsupported
+                    })?;
                 return Ok(Some(abs));
             }
         };
@@ -2869,6 +2899,7 @@ impl Spec<'_> {
     #[allow(clippy::too_many_arguments)]
     fn finish_term(
         &mut self,
+        src_func: &Func,
         term: &Terminator,
         outer: Vec<FrameAbs>,
         func: u32,
@@ -2877,19 +2908,31 @@ impl Spec<'_> {
         env: &[Abs],
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
     ) -> Result<Terminator, SpecError> {
         Ok(match term {
             Terminator::Return(vals) => {
-                let results: Vec<Abs> = vals.iter().map(|&v| env[v as usize]).collect();
-                self.return_from(outer, &results, mem, out, rnext)?
+                let results: Vec<Abs> = src_func
+                    .vals(*vals)
+                    .iter()
+                    .map(|&v| env[v as usize])
+                    .collect();
+                self.return_from(outer, &results, mem, out, dst, rnext)?
             }
             Terminator::Br { target, args } => {
                 let d = self.is_deopt_edge(func, active_block, *target);
-                let stack = succ_stack(&outer, func, *target, args, env, active_entry.clone());
+                let stack = succ_stack(
+                    &outer,
+                    func,
+                    *target,
+                    src_func.vals(*args),
+                    env,
+                    active_entry.clone(),
+                );
                 let (target, args) = self.branch_to(&stack, mem, d);
-                Terminator::Br { target, args }
+                dst.br(target, &args)
             }
             Terminator::BrIf {
                 cond,
@@ -2902,14 +2945,21 @@ impl Spec<'_> {
                 Abs::Const(c) => {
                     let taken = c.as_i32().map(|c| c != 0).ok_or(SpecError::Unsupported)?;
                     let (blk, args) = if taken {
-                        (*then_blk, then_args)
+                        (*then_blk, *then_args)
                     } else {
-                        (*else_blk, else_args)
+                        (*else_blk, *else_args)
                     };
                     let d = self.is_deopt_edge(func, active_block, blk);
-                    let stack = succ_stack(&outer, func, blk, args, env, active_entry.clone());
+                    let stack = succ_stack(
+                        &outer,
+                        func,
+                        blk,
+                        src_func.vals(args),
+                        env,
+                        active_entry.clone(),
+                    );
                     let (target, args) = self.branch_to(&stack, mem, d);
-                    Terminator::Br { target, args }
+                    dst.br(target, &args)
                 }
                 // Dynamic condition: specialize both successors and keep the branch.
                 Abs::Dyn(cond) => {
@@ -2919,7 +2969,7 @@ impl Spec<'_> {
                         &outer,
                         func,
                         *then_blk,
-                        then_args,
+                        src_func.vals(*then_args),
                         env,
                         active_entry.clone(),
                     );
@@ -2928,18 +2978,12 @@ impl Spec<'_> {
                         &outer,
                         func,
                         *else_blk,
-                        else_args,
+                        src_func.vals(*else_args),
                         env,
                         active_entry.clone(),
                     );
                     let (else_blk, else_args) = self.branch_to(&else_stack, mem, else_d);
-                    Terminator::BrIf {
-                        cond,
-                        then_blk,
-                        then_args,
-                        else_blk,
-                        else_args,
-                    }
+                    dst.br_if(cond, then_blk, &then_args, else_blk, &else_args)
                 }
             },
             Terminator::BrTable {
@@ -2949,32 +2993,47 @@ impl Spec<'_> {
             } => match env[*idx as usize] {
                 Abs::Const(c) => {
                     let i = c.as_i32().ok_or(SpecError::Unsupported)? as u32 as usize;
-                    let (blk, args) = targets.get(i).unwrap_or(default);
-                    let d = self.is_deopt_edge(func, active_block, *blk);
-                    let stack = succ_stack(&outer, func, *blk, args, env, active_entry.clone());
+                    let &(blk, args) = src_func.edges(*targets).get(i).unwrap_or(default);
+                    let d = self.is_deopt_edge(func, active_block, blk);
+                    let stack = succ_stack(
+                        &outer,
+                        func,
+                        blk,
+                        src_func.vals(args),
+                        env,
+                        active_entry.clone(),
+                    );
                     let (target, args) = self.branch_to(&stack, mem, d);
-                    Terminator::Br { target, args }
+                    dst.br(target, &args)
                 }
                 Abs::Dyn(idx) => {
-                    let targets = targets
-                        .iter()
-                        .map(|(blk, args)| {
-                            let d = self.is_deopt_edge(func, active_block, *blk);
-                            let stack =
-                                succ_stack(&outer, func, *blk, args, env, active_entry.clone());
-                            self.branch_to(&stack, mem, d)
-                        })
-                        .collect();
+                    let src_targets = src_func.edges(*targets);
+                    let mut new_targets = Vec::with_capacity(src_targets.len());
+                    for &(blk, args) in src_targets {
+                        let d = self.is_deopt_edge(func, active_block, blk);
+                        let stack = succ_stack(
+                            &outer,
+                            func,
+                            blk,
+                            src_func.vals(args),
+                            env,
+                            active_entry.clone(),
+                        );
+                        let (target, targs) = self.branch_to(&stack, mem, d);
+                        new_targets.push((target, dst.push_vals(&targs)));
+                    }
                     let default_d = self.is_deopt_edge(func, active_block, default.0);
                     let default_stack = succ_stack(
                         &outer,
                         func,
                         default.0,
-                        &default.1,
+                        src_func.vals(default.1),
                         env,
                         active_entry.clone(),
                     );
-                    let default = self.branch_to(&default_stack, mem, default_d);
+                    let (def_blk, def_args) = self.branch_to(&default_stack, mem, default_d);
+                    let default = (def_blk, dst.push_vals(&def_args));
+                    let targets = dst.push_edges(&new_targets);
                     Terminator::BrTable {
                         idx,
                         targets,
@@ -2986,7 +3045,11 @@ impl Spec<'_> {
             Terminator::LongJmp { .. } => return Err(SpecError::Unsupported),
             // A direct tail call.
             Terminator::ReturnCall { func: callee, args } => {
-                let args_abs: Vec<Abs> = args.iter().map(|&a| env[a as usize]).collect();
+                let args_abs: Vec<Abs> = src_func
+                    .vals(*args)
+                    .iter()
+                    .map(|&a| env[a as usize])
+                    .collect();
                 self.tail_call(
                     *callee,
                     args_abs,
@@ -2995,6 +3058,7 @@ impl Spec<'_> {
                     active_entry,
                     mem,
                     out,
+                    dst,
                     rnext,
                     fuel,
                 )?
@@ -3004,7 +3068,11 @@ impl Spec<'_> {
                 let callee = self
                     .resolve_indirect(*ty, env[*idx as usize])
                     .ok_or(SpecError::Unsupported)?;
-                let args_abs: Vec<Abs> = args.iter().map(|&a| env[a as usize]).collect();
+                let args_abs: Vec<Abs> = src_func
+                    .vals(*args)
+                    .iter()
+                    .map(|&a| env[a as usize])
+                    .collect();
                 self.tail_call(
                     callee,
                     args_abs,
@@ -3013,6 +3081,7 @@ impl Spec<'_> {
                     active_entry,
                     mem,
                     out,
+                    dst,
                     rnext,
                     fuel,
                 )?
@@ -3036,6 +3105,7 @@ impl Spec<'_> {
         active_entry: &ParamPattern,
         mem: &mut BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
         fuel: &mut usize,
     ) -> Result<Terminator, SpecError> {
@@ -3050,42 +3120,42 @@ impl Spec<'_> {
                 .iter()
                 .map(|&a| materialize(a, out, rnext))
                 .collect();
+            let args = dst.push_vals(&args);
             return Ok(Terminator::ReturnCall { func: ridx, args });
         }
         if let Some(state) = self.outline {
             // Threading the renamed region across a *tail* call (where the callee's results become
             // this function's results) isn't supported — there's no return point to append this
             // function's own out-cells at. Fail closed; a rename region forces it.
-            let outline_tail = |args_abs: &[Abs]| -> Result<Terminator, SpecError> {
-                if !self.regions.is_empty() {
-                    return Err(SpecError::Unsupported);
-                }
-                let (ridx, _) = request_outline(
-                    self.module,
-                    self.config,
-                    self.source,
-                    state,
-                    callee,
-                    arg_pattern(args_abs),
-                    Vec::new(),
-                )?;
-                Ok(Terminator::ReturnCall {
-                    func: ridx,
-                    args: dyn_args(args_abs),
-                })
-            };
+            let outline_tail =
+                |args_abs: &[Abs], dst: &mut Func| -> Result<Terminator, SpecError> {
+                    if !self.regions.is_empty() {
+                        return Err(SpecError::Unsupported);
+                    }
+                    let (ridx, _) = request_outline(
+                        self.module,
+                        self.config,
+                        self.source,
+                        state,
+                        callee,
+                        arg_pattern(args_abs),
+                        Vec::new(),
+                    )?;
+                    let args = dst.push_vals(&dyn_args(args_abs));
+                    Ok(Terminator::ReturnCall { func: ridx, args })
+                };
             if !self.selective {
-                return outline_tail(&args_abs);
+                return outline_tail(&args_abs, dst);
             }
             // Selective: try to inline; outline only a recursion back-edge.
             if let Some(results) =
-                self.try_straightline(callee, &args_abs, mem, out, rnext, fuel)?
+                self.try_straightline(callee, &args_abs, mem, out, dst, rnext, fuel)?
             {
-                return self.return_from(outer, &results, mem, out, rnext);
+                return self.return_from(outer, &results, mem, out, dst, rnext);
             }
             let pat = arg_pattern(&args_abs);
             if self.is_recursion(callee, &pat, &outer, (active_func, active_entry)) {
-                return outline_tail(&args_abs);
+                return outline_tail(&args_abs, dst);
             }
             let mut stack = outer;
             stack.push(FrameAbs {
@@ -3096,10 +3166,10 @@ impl Spec<'_> {
                 entry: pat,
             });
             let (target, args) = self.branch_to(&stack, mem, false);
-            return Ok(Terminator::Br { target, args });
+            return Ok(dst.br(target, &args));
         }
-        match self.try_straightline(callee, &args_abs, mem, out, rnext, fuel)? {
-            Some(results) => self.return_from(outer, &results, mem, out, rnext),
+        match self.try_straightline(callee, &args_abs, mem, out, dst, rnext, fuel)? {
+            Some(results) => self.return_from(outer, &results, mem, out, dst, rnext),
             None => {
                 let mut stack = outer;
                 stack.push(FrameAbs {
@@ -3110,7 +3180,7 @@ impl Spec<'_> {
                     entry: Vec::new(),
                 });
                 let (target, args) = self.branch_to(&stack, mem, false);
-                Ok(Terminator::Br { target, args })
+                Ok(dst.br(target, &args))
             }
         }
     }
@@ -3124,12 +3194,14 @@ impl Spec<'_> {
     /// address) is fixed at the first return and must match at every other — a function whose returns
     /// leave the renamed region in different shapes can't be given one residual signature, so it fails
     /// closed.
+    #[allow(clippy::too_many_arguments)]
     fn return_from(
         &mut self,
         mut outer: Vec<FrameAbs>,
         results: &[Abs],
         mem: &BTreeMap<u64, (u32, Abs)>,
         out: &mut Vec<Inst>,
+        dst: &mut Func,
         rnext: &mut u32,
     ) -> Result<Terminator, SpecError> {
         Ok(match outer.pop() {
@@ -3158,13 +3230,13 @@ impl Spec<'_> {
                         vals.push(materialize(val, out, rnext));
                     }
                 }
-                Terminator::Return(vals)
+                dst.ret(&vals)
             }
             Some(mut caller) => {
                 caller.env.extend_from_slice(results);
                 outer.push(caller);
                 let (target, args) = self.branch_to(&outer, mem, false);
-                Terminator::Br { target, args }
+                dst.br(target, &args)
             }
         })
     }
@@ -3354,15 +3426,17 @@ fn fold_float(inst: &Inst, env: &[Abs]) -> Option<Known> {
 /// conversion, which is safe to emit residually (it traps at run time exactly as the source would).
 fn emit_residual_pure(
     inst: &Inst,
+    src_func: &Func,
     env: &[Abs],
     out: &mut Vec<Inst>,
+    dst: &mut Func,
     rnext: &mut u32,
 ) -> Option<Abs> {
     if !(crate::is_removable_if_dead(inst) || matches!(inst, Inst::FToITrap { .. })) {
         return None;
     }
-    let mut clone = inst.clone();
-    crate::map_operands(&mut clone, &mut |old| {
+    let mut clone = dst.copy_inst_from(*inst, src_func.pools());
+    crate::map_operands(&mut clone, &mut dst.vals, &mut dst.cap_calls, &mut |old| {
         materialize(env[old as usize], out, rnext)
     });
     out.push(clone);
@@ -3542,10 +3616,13 @@ fn plan_cut_carry(
 /// which carried functions to replace with a trap stub (an unresolved import fails verification, and
 /// these are the guest's I/O layer — off the allocator/GC path the cut closure actually runs).
 fn imports_a_boundary(f: &Func) -> bool {
-    f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+    f.iter_insts().any(|i| {
         matches!(
             i,
-            Inst::CallImport(_) | Inst::CallImportDyn(_) | Inst::CapCall(_) | Inst::CallSym(_)
+            Inst::CallImport { .. }
+                | Inst::CallImportDyn { .. }
+                | Inst::CapCall { .. }
+                | Inst::CallSym { .. }
         )
     })
 }
@@ -3555,16 +3632,9 @@ fn imports_a_boundary(f: &Func) -> bool {
 /// [`imports_a_boundary`]). Filling the slot keeps every other function's index — and the identity
 /// `call.dyn` table — unchanged; the body is unreachable on the cut closure's execution path.
 fn trap_stub(f: &Func) -> Func {
-    Func {
-        params: f.params.clone(),
-        results: f.results.clone(),
-        blocks: vec![Block {
-            parent: 0,
-            params: f.params.clone(),
-            insts: Vec::new(),
-            term: Terminator::Unreachable,
-        }],
-    }
+    let mut out = Func::new(f.params.clone(), f.results.clone());
+    out.push_block(0, &f.params, &[], Terminator::Unreachable);
+    out
 }
 
 /// The direct-call callee indices referenced by `f` (`call` / `return_call`), in program order.
@@ -3573,10 +3643,10 @@ fn trap_stub(f: &Func) -> Func {
 fn direct_callees(f: &Func) -> Result<Vec<u32>, SpecError> {
     let mut out = Vec::new();
     for b in &f.blocks {
-        for inst in &b.insts {
+        for inst in f.insts_of(b) {
             match inst {
                 Inst::Call { func, .. } => out.push(*func),
-                Inst::CallIndirect(_) => return Err(SpecError::Unsupported),
+                Inst::CallIndirect { .. } => return Err(SpecError::Unsupported),
                 _ => {}
             }
         }
@@ -3596,37 +3666,18 @@ fn carry_func(f: &Func, cut: &BTreeMap<u32, u32>) -> Result<Func, SpecError> {
     let remap = |func: u32| -> Result<u32, SpecError> {
         cut.get(&func).copied().ok_or(SpecError::Unsupported)
     };
-    let mut blocks = Vec::with_capacity(f.blocks.len());
-    for b in &f.blocks {
-        let mut insts = Vec::with_capacity(b.insts.len());
-        for inst in &b.insts {
-            match inst {
-                Inst::Call { func, args } => insts.push(Inst::Call {
-                    func: remap(*func)?,
-                    args: args.clone(),
-                }),
-                other => insts.push(other.clone()),
+    let mut out = f.clone();
+    for b in &mut out.blocks {
+        for inst in b.insts.slice_mut(&mut out.insts) {
+            if let Inst::Call { func, .. } = inst {
+                *func = remap(*func)?;
             }
         }
-        let term = match &b.term {
-            Terminator::ReturnCall { func, args } => Terminator::ReturnCall {
-                func: remap(*func)?,
-                args: args.clone(),
-            },
-            other => other.clone(),
-        };
-        blocks.push(temen_ir::Block {
-            parent: b.parent,
-            params: b.params.clone(),
-            insts,
-            term,
-        });
+        if let Terminator::ReturnCall { func, .. } = &mut b.term {
+            *func = remap(*func)?;
+        }
     }
-    Ok(Func {
-        params: f.params.clone(),
-        results: f.results.clone(),
-        blocks,
-    })
+    Ok(out)
 }
 
 /// The full rename region set: [`SpecConfig::rename`] then [`SpecConfig::rename_extra`].

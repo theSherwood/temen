@@ -46,9 +46,8 @@ fn indirect_site_sigs(m: &Module) -> Vec<String> {
     let mut sites = Vec::new();
     for f in &m.funcs {
         for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::CallIndirect(c) = inst {
-                    let temen_ir::CallIndirect { ty, .. } = &**c;
+            for inst in f.insts_of(b) {
+                if let Inst::CallIndirect { ty, .. } = inst {
                     sites.push(site_sig_key(m, *ty));
                 }
             }
@@ -132,15 +131,12 @@ fn candidate_spans(m: &Module, cap: usize) -> Vec<usize> {
     }
     let mut spans = Vec::new();
     for f in &m.funcs {
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::CallIndirect(c) = inst {
-                    let temen_ir::CallIndirect { ty, .. } = &**c;
-                    let key = site_sig_key(m, *ty);
-                    if let Some(idxs) = by_sig.get(&key) {
-                        if (1..=cap).contains(&idxs.len()) {
-                            spans.push(idxs.last().unwrap() - idxs.first().unwrap());
-                        }
+        for inst in f.iter_insts() {
+            if let Inst::CallIndirect { ty, .. } = inst {
+                let key = site_sig_key(m, *ty);
+                if let Some(idxs) = by_sig.get(&key) {
+                    if (1..=cap).contains(&idxs.len()) {
+                        spans.push(idxs.last().unwrap() - idxs.first().unwrap());
                     }
                 }
             }
@@ -157,15 +153,12 @@ fn functions_with_eligible_site(m: &Module, cap: usize) -> (usize, usize) {
     let mut sites_hit = 0usize;
     for f in &m.funcs {
         let mut hit = false;
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::CallIndirect(c) = inst {
-                    let temen_ir::CallIndirect { ty, .. } = &**c;
-                    let n = pop.get(&site_sig_key(m, *ty)).copied().unwrap_or(0);
-                    if (1..=cap).contains(&n) {
-                        sites_hit += 1;
-                        hit = true;
-                    }
+        for inst in f.iter_insts() {
+            if let Inst::CallIndirect { ty, .. } = inst {
+                let n = pop.get(&site_sig_key(m, *ty)).copied().unwrap_or(0);
+                if (1..=cap).contains(&n) {
+                    sites_hit += 1;
+                    hit = true;
                 }
             }
         }

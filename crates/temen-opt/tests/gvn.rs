@@ -5,7 +5,7 @@
 //! threaded output re-verifies, and (3) GVN actually fired (the redundant computation is gone).
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType};
 use temen_opt::{optimize_module, optimize_module_with, OptConfig};
 use temen_verify::verify_module;
 
@@ -49,8 +49,7 @@ fn check_equiv(orig: &Module, argsets: &[Vec<Value>]) -> Module {
 fn count<F: Fn(&Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b).iter()))
         .filter(|i| pred(i))
         .count()
 }
@@ -79,48 +78,15 @@ fn diamond_join_redundancy_eliminated() {
     // b0(a,b): v2 = a+b ; if a { b1(a,b) } else { b2(a,b) }.  b1/b2 forward to b3.
     // b3(x,y): w = x+y  — congruent to a+b, but x,y are fresh params so only GVN can prove it.
     // b3 has two predecessors, so merge_blocks cannot fuse it.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // a, b
-                insts: vec![add(0, 1)],                   // v2 = a + b
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![0, 1],
-                    else_blk: 2,
-                    else_args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // x, y
-                insts: vec![add(0, 1)],                   // w = x + y  (== a + b)
-                term: Terminator::Return(vec![2]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[0, 1], 2, &[0, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[add(0, 1)], t0);
+    let t1 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t1);
+    let t2 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t2);
+    let t3 = f.ret(&[2]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[add(0, 1)], t3);
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::IntBin { .. })), 2);
     let opt = check_equiv(&m, &argsets());
@@ -136,48 +102,25 @@ fn diamond_join_redundancy_eliminated() {
 fn join_recomputation_of_a_derived_expression() {
     // A two-level expression recomputed at a join: b0 computes (a+b) then (a+b)+a; the join recomputes
     // the same, threaded across the diamond. Behavior must be identical and the duplicates gone.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // a, b
-                insts: vec![add(0, 1), add(2, 0)],        // v2=a+b, v3=(a+b)+a
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 1,
-                    then_args: vec![0, 1],
-                    else_blk: 2,
-                    else_args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // x, y
-                insts: vec![add(0, 1), add(2, 0)],        // x+y, (x+y)+x  (== a+b, (a+b)+a)
-                term: Terminator::Return(vec![3]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(1, 1, &[0, 1], 2, &[0, 1]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[add(0, 1), add(2, 0)],
+        t0,
+    );
+    let t1 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t1);
+    let t2 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t2);
+    let t3 = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[add(0, 1), add(2, 0)],
+        t3,
+    );
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::IntBin { .. })), 4);
     let opt = check_equiv(&m, &argsets());
@@ -203,48 +146,15 @@ fn a_redundant_constant_is_not_threaded() {
     // b3(x): k'=5; return x+5.  k' is congruent to b0's k=5 and b0 dominates b3, so *plain* GVN would
     // thread b0's constant into b3 (adding a block parameter on every edge between). But a constant is
     // free to rematerialize — threading it is pure overhead — so GVN leaves it local: no new params.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],                // a
-                insts: vec![Inst::ConstI32(5), add(0, 1)], // v1=5, v2=a+5
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![0],
-                    else_blk: 2,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],                // x
-                insts: vec![Inst::ConstI32(5), add(0, 1)], // v1=5, v2=x+5
-                term: Terminator::Return(vec![2]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[0], 2, &[0]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(5), add(0, 1)], t0);
+    let t1 = f.br(3, &[0]);
+    f.push_block(0, &[ValType::I32], &[], t1);
+    let t2 = f.br(3, &[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
+    let t3 = f.ret(&[2]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(5), add(0, 1)], t3);
     let m = module(f);
     let before = count_params(&m);
     let gvn_only = optimize_module_with(
@@ -273,88 +183,73 @@ fn a_dispatch_loop_is_de_relooped() {
     // the dispatch (recovering the TEMEN-legal irreducible CFG) — but *only* if GVN hasn't first threaded
     // those dispatch constants into parameters. With GVN leaving constants local, the full pipeline
     // de-reloops: no `br_table` survives, and behavior is unchanged.
-    let f = Func {
-        params: vec![ValType::I32], // n
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // n=v0
-                insts: vec![Inst::ConstI32(0), Inst::ConstI32(0), Inst::ConstI32(0)], // acc,i,disp
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1, 2, 3],
-                },
-            },
-            // block1: the dispatch — empty, br_table on `disp` (v3).
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], // n,acc,i,disp
-                insts: vec![],
-                term: Terminator::BrTable {
-                    idx: 3,
-                    targets: vec![(2, vec![0, 1, 2]), (3, vec![0, 1, 2])],
-                    default: (3, vec![0, 1, 2]),
-                },
-            },
-            // block2 (state A): if i<n do work (-> block4) else exit (-> block5).
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32], // n,acc,i
-                insts: vec![Inst::IntCmp {
-                    ty: IntTy::I32,
-                    op: temen_ir::CmpOp::LtS,
-                    a: 2,
-                    b: 0,
-                }], // v3 = i<n
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 4,
-                    then_args: vec![0, 1, 2],
-                    else_blk: 5,
-                    else_args: vec![1],
-                },
-            },
-            // block3 (state B): acc+=2, i++, dispatch back to state A (disp=0, a local const).
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32], // n,acc,i
-                insts: vec![
-                    Inst::ConstI32(2),
-                    add(1, 3), // acc+2
-                    Inst::ConstI32(1),
-                    add(2, 5),         // i+1
-                    Inst::ConstI32(0), // disp=0
-                ],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 4, 6, 7],
-                },
-            },
-            // block4 (state A work): acc+=i, i++, dispatch to state B (disp=1, a local const).
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32], // n,acc,i
-                insts: vec![
-                    add(1, 2), // acc+i
-                    Inst::ConstI32(1),
-                    add(2, 4),         // i+1
-                    Inst::ConstI32(1), // disp=1
-                ],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 3, 5, 6],
-                },
-            },
-            // block5: exit.
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // acc
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br(1, &[0, 1, 2, 3]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(0), Inst::ConstI32(0), Inst::ConstI32(0)],
+        t0,
+    );
+    // block1: the dispatch — empty, br_table on `disp` (v3).
+    let a0 = f.push_vals(&[0, 1, 2]);
+    let a1 = f.push_vals(&[0, 1, 2]);
+    let ad = f.push_vals(&[0, 1, 2]);
+    let targets = f.push_edges(&[(2, a0), (3, a1)]);
+    let t1 = Terminator::BrTable {
+        idx: 3,
+        targets,
+        default: (3, ad),
     };
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        &[],
+        t1,
+    );
+    // block2 (state A): if i<n do work (-> block4) else exit (-> block5).
+    let t2 = f.br_if(3, 4, &[0, 1, 2], 5, &[1]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[Inst::IntCmp {
+            ty: IntTy::I32,
+            op: temen_ir::CmpOp::LtS,
+            a: 2,
+            b: 0,
+        }],
+        t2,
+    );
+    // block3 (state B): acc+=2, i++, dispatch back to state A (disp=0, a local const).
+    let t3 = f.br(1, &[0, 4, 6, 7]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(2),
+            add(1, 3), // acc+2
+            Inst::ConstI32(1),
+            add(2, 5),         // i+1
+            Inst::ConstI32(0), // disp=0
+        ],
+        t3,
+    );
+    // block4 (state A work): acc+=i, i++, dispatch to state B (disp=1, a local const).
+    let t4 = f.br(1, &[0, 3, 5, 6]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[
+            add(1, 2), // acc+i
+            Inst::ConstI32(1),
+            add(2, 4),         // i+1
+            Inst::ConstI32(1), // disp=1
+        ],
+        t4,
+    );
+    // block5: exit.
+    let t5 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t5);
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::Load { .. })), 0, "sanity");
     assert!(
@@ -389,48 +284,15 @@ fn impure_loads_at_a_join_are_not_deduped_by_gvn() {
         addr,
         offset: 0,
     };
-    let f = Func {
-        params: vec![ValType::I32, ValType::I64], // cond, addr
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I64],
-                insts: vec![ld(1)], // v2 = load[addr]
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![1],
-                    else_blk: 2,
-                    else_args: vec![1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64], // addr'
-                insts: vec![ld(0)],         // load[addr'] — must NOT be deduped
-                term: Terminator::Return(vec![1]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[1], 2, &[1]);
+    f.push_block(0, &[ValType::I32, ValType::I64], &[ld(1)], t0);
+    let t1 = f.br(3, &[0]);
+    f.push_block(0, &[ValType::I64], &[], t1);
+    let t2 = f.br(3, &[0]);
+    f.push_block(0, &[ValType::I64], &[], t2);
+    let t3 = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[ld(0)], t3);
     let m = module(f);
     let args = [
         vec![Value::I32(1), Value::I64(0)],
@@ -492,7 +354,7 @@ fn random_dag(rng: &mut Lcg, nparams: u32, nblocks: u32) -> Func {
         BinOp::Xor,
         BinOp::Shl,
     ];
-    let mut blocks = Vec::new();
+    let mut f = Func::new(vec![ValType::I32; p as usize], vec![ValType::I32]);
     for b in 0..nblocks {
         let params = vec![ValType::I32; p as usize];
         let mut slots = p;
@@ -512,39 +374,29 @@ fn random_dag(rng: &mut Lcg, nparams: u32, nblocks: u32) -> Func {
         let arg = |rng: &mut Lcg| rng.upto(slots);
         let mkargs = |rng: &mut Lcg| (0..p).map(|_| arg(rng)).collect::<Vec<_>>();
         let term = if b + 1 >= nblocks {
-            Terminator::Return(vec![arg(rng)])
+            let r = arg(rng);
+            f.ret(&[r])
         } else {
             let remaining = nblocks - (b + 1);
             match rng.upto(3) {
-                0 => Terminator::Br {
-                    target: b + 1 + rng.upto(remaining),
-                    args: mkargs(rng),
-                },
+                0 => {
+                    let target = b + 1 + rng.upto(remaining);
+                    let args = mkargs(rng);
+                    f.br(target, &args)
+                }
                 _ => {
                     let t = b + 1 + rng.upto(remaining);
                     let e = b + 1 + rng.upto(remaining);
-                    Terminator::BrIf {
-                        cond: arg(rng),
-                        then_blk: t,
-                        then_args: mkargs(rng),
-                        else_blk: e,
-                        else_args: mkargs(rng),
-                    }
+                    let c = arg(rng);
+                    let ta = mkargs(rng);
+                    let ea = mkargs(rng);
+                    f.br_if(c, t, &ta, e, &ea)
                 }
             }
         };
-        blocks.push(Block {
-            parent: 0,
-            params,
-            insts,
-            term,
-        });
+        f.push_block(0, &params, &insts, term);
     }
-    Func {
-        params: vec![ValType::I32; p as usize],
-        results: vec![ValType::I32],
-        blocks,
-    }
+    f
 }
 
 #[test]

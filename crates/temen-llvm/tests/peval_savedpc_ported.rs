@@ -169,11 +169,13 @@ fn deopt_resumes_a_ported_interpreter_from_the_saved_pc() {
     }
 
     // The GUARD cold block (the one that calls `bonus`) is the deopt target.
-    let cold = m.funcs[interp as usize]
+    let interp_f = &m.funcs[interp as usize];
+    let cold = interp_f
         .blocks
         .iter()
         .position(|b| {
-            b.insts
+            interp_f
+                .insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == bonus))
         })

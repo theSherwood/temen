@@ -45,17 +45,25 @@ fn accept(m: &Module, what: &str) {
 }
 
 /// `func (params) -> (results) {{ block0(params): insts; term }}`.
-fn func(params: Vec<ValType>, results: Vec<ValType>, insts: Vec<Inst>, term: Terminator) -> Func {
-    Func {
-        params: params.clone(),
-        results,
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts,
-            term,
-        }],
-    }
+fn func_with(
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    build: impl FnOnce(&mut Func) -> (Vec<Inst>, Terminator),
+) -> Func {
+    let mut f = Func::new(params.clone(), results);
+    let (insts, term) = build(&mut f);
+    f.push_block(0, &params, &insts, term);
+    f
+}
+
+/// `func (params) -> (results) {{ block0(params): insts; return rets }}`.
+fn func_ret(
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    insts: Vec<Inst>,
+    rets: &[ValIdx],
+) -> Func {
+    func_with(params, results, |f| (insts, f.ret(rets)))
 }
 
 fn module(funcs: Vec<Func>) -> Module {
@@ -73,18 +81,15 @@ fn module(funcs: Vec<Func>) -> Module {
 fn threaded_verification_reports_the_lowest_failing_function() {
     let ok = |n: usize| {
         let insts = (0..n).map(|_| Inst::ConstI32(1)).collect();
-        func(vec![], vec![], insts, Terminator::Return(vec![]))
+        func_ret(vec![], vec![], insts, &[])
     };
     let mut funcs: Vec<Func> = (0..16)
         .map(|i| ok(if i <= 5 { 20_000 } else { 1 }))
         .collect();
     // Function 5 branches, after its instructions, to a block it does not have.
-    funcs[5].blocks[0].term = Terminator::Br {
-        target: 3,
-        args: vec![],
-    };
+    funcs[5].blocks[0].term = funcs[5].br(3, &[]);
     // Function 9's entry block takes a parameter its signature does not declare.
-    funcs[9].blocks[0].params = vec![ValType::I32];
+    funcs[9].replace_block_params(0, &[ValType::I32]);
     let m = module(funcs);
     let want = verify_module(&m);
     assert!(
@@ -130,13 +135,15 @@ fn spec_row_modules_verify_under_both() {
         });
         let mut wrong_addr = m.clone();
         wrong_addr.funcs[0].params[0] = ValType::I32;
-        wrong_addr.funcs[0].blocks[0].params[0] = ValType::I32;
+        wrong_addr.funcs[0].blocks[0]
+            .params
+            .slice_mut(&mut wrong_addr.funcs[0].types)[0] = ValType::I32;
         reject(&wrong_addr, &format!("{} i32 address", row.id), |e| {
             matches!(e, VerifyError::TypeMismatch { .. })
         });
         let mut oob = m.clone();
         let idx: Vec<ValIdx> = row.operands.iter().map(|_| 100).collect();
-        oob.funcs[0].blocks[0].insts[0] = (row.build)(&idx, 0);
+        oob.funcs[0].block_insts_mut(0)[0] = (row.build)(&idx, 0);
         reject(&oob, &format!("{} undefined operand", row.id), |e| {
             matches!(e, VerifyError::ValueOutOfRange { .. })
         });
@@ -165,7 +172,8 @@ fn spec_row_mutations_reject_under_both() {
             }
         };
         m.funcs[0].params[0] = flip(m.funcs[0].params[0]);
-        m.funcs[0].blocks[0].params[0] = flip(m.funcs[0].blocks[0].params[0]);
+        let p0 = &mut m.funcs[0].blocks[0].params.slice_mut(&mut m.funcs[0].types)[0];
+        *p0 = flip(*p0);
         reject(&m, &format!("{} wrong operand type", row.id), |e| {
             matches!(e, VerifyError::TypeMismatch { .. })
         });
@@ -174,7 +182,7 @@ fn spec_row_mutations_reject_under_both() {
         // defined-earlier, no forward refs).
         let mut m = module_for(&row, &[]);
         let idx: Vec<ValIdx> = row.operands.iter().map(|_| 100).collect();
-        m.funcs[0].blocks[0].insts[0] = (row.build)(&idx, &[]);
+        m.funcs[0].block_insts_mut(0)[0] = (row.build)(&idx, &[]);
         reject(&m, &format!("{} undefined operand", row.id), |e| {
             matches!(e, VerifyError::ValueOutOfRange { .. })
         });
@@ -185,153 +193,81 @@ fn spec_row_mutations_reject_under_both() {
 /// the production verifier's error variant.
 #[test]
 fn directed_rule_rejects() {
-    use Terminator as T;
     use ValType as V;
 
     // Entry rule: block0 params must equal the function's params (§3b rule 2).
-    let mut f = func(vec![V::I32], vec![V::I32], vec![], T::Return(vec![0]));
-    f.blocks[0].params.clear();
+    let mut f = func_ret(vec![V::I32], vec![V::I32], vec![], &[0]);
+    f.replace_block_params(0, &[]);
     reject(&module(vec![f]), "entry params mismatch", |e| {
         matches!(e, VerifyError::EntryParamsMismatch { .. })
     });
 
     // A function with no blocks cannot return.
-    let f = Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![],
-    };
+    let f = Func::new(vec![], vec![]);
     reject(&module(vec![f]), "no blocks", |e| {
         matches!(e, VerifyError::EntryParamsMismatch { .. })
     });
 
     // Branch target out of range.
-    let f = func(
-        vec![],
-        vec![],
-        vec![],
-        T::Br {
-            target: 9,
-            args: vec![],
-        },
-    );
+    let f = func_with(vec![], vec![], |f| (vec![], f.br(9, &[])));
     reject(&module(vec![f]), "branch target out of range", |e| {
         matches!(e, VerifyError::BlockOutOfRange { .. })
     });
 
     // Branch arg count must equal the target block's params (§3b rule 4).
-    let mut f = func(
-        vec![V::I32],
-        vec![V::I32],
-        vec![],
-        T::Br {
-            target: 1,
-            args: vec![],
-        },
-    );
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![V::I32],
-        insts: vec![],
-        term: T::Return(vec![0]),
-    });
+    let mut f = func_with(vec![V::I32], vec![V::I32], |f| (vec![], f.br(1, &[])));
+    let ret = f.ret(&[0]);
+    f.push_block(0, &[V::I32], &[], ret);
     reject(&module(vec![f]), "branch arg count", |e| {
         matches!(e, VerifyError::ArgCountMismatch { .. })
     });
 
     // Branch arg type must match the target param exactly.
-    let mut f = func(
-        vec![V::I64],
-        vec![V::I32],
-        vec![],
-        T::Br {
-            target: 1,
-            args: vec![0],
-        },
-    );
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![V::I32],
-        insts: vec![],
-        term: T::Return(vec![0]),
-    });
+    let mut f = func_with(vec![V::I64], vec![V::I32], |f| (vec![], f.br(1, &[0])));
+    let ret = f.ret(&[0]);
+    f.push_block(0, &[V::I32], &[], ret);
     reject(&module(vec![f]), "branch arg type", |e| {
         matches!(e, VerifyError::TypeMismatch { .. })
     });
 
     // Return arity and type match the signature exactly.
-    let f = func(vec![V::I32], vec![V::I32], vec![], T::Return(vec![]));
+    let f = func_ret(vec![V::I32], vec![V::I32], vec![], &[]);
     reject(&module(vec![f]), "return arity", |e| {
         matches!(e, VerifyError::ResultCountMismatch { .. })
     });
-    let f = func(vec![V::I64], vec![V::I32], vec![], T::Return(vec![0]));
+    let f = func_ret(vec![V::I64], vec![V::I32], vec![], &[0]);
     reject(&module(vec![f]), "return type", |e| {
         matches!(e, VerifyError::TypeMismatch { .. })
     });
 
     // Calls: callee index in range; arg count/types match its signature (§3b rule 5).
-    let f = func(
-        vec![],
-        vec![],
-        vec![Inst::Call {
-            func: 7,
-            args: vec![].into(),
-        }],
-        T::Return(vec![]),
-    );
+    let f = func_with(vec![], vec![], |f| (vec![f.call(7, &[])], f.ret(&[])));
     reject(&module(vec![f]), "call out of range", |e| {
         matches!(e, VerifyError::CallFuncOutOfRange { .. })
     });
-    let callee = func(vec![V::I32], vec![], vec![], T::Return(vec![]));
-    let caller = func(
-        vec![],
-        vec![],
-        vec![Inst::Call {
-            func: 1,
-            args: vec![].into(),
-        }],
-        T::Return(vec![]),
-    );
+    let callee = func_ret(vec![V::I32], vec![], vec![], &[]);
+    let caller = func_with(vec![], vec![], |f| (vec![f.call(1, &[])], f.ret(&[])));
     reject(
         &module(vec![caller, callee.clone()]),
         "call arg count",
         |e| matches!(e, VerifyError::CallArgCountMismatch { .. }),
     );
-    let caller = func(
-        vec![V::I64],
-        vec![],
-        vec![Inst::Call {
-            func: 1,
-            args: vec![0].into(),
-        }],
-        T::Return(vec![]),
-    );
+    let caller = func_with(vec![V::I64], vec![], |f| {
+        (vec![f.call(1, &[0])], f.ret(&[]))
+    });
     reject(&module(vec![caller, callee]), "call arg type", |e| {
         matches!(e, VerifyError::TypeMismatch { .. })
     });
 
     // Tail call: the callee's results must equal this function's results.
-    let callee = func(
-        vec![],
-        vec![V::I64],
-        vec![Inst::ConstI64(0)],
-        T::Return(vec![0]),
-    );
-    let caller = func(
-        vec![],
-        vec![V::I32],
-        vec![],
-        T::ReturnCall {
-            func: 1,
-            args: vec![],
-        },
-    );
+    let callee = func_ret(vec![], vec![V::I64], vec![Inst::ConstI64(0)], &[0]);
+    let caller = func_with(vec![], vec![V::I32], |f| (vec![], f.return_call(1, &[])));
     reject(&module(vec![caller, callee]), "tail-call results", |e| {
         matches!(e, VerifyError::ResultCountMismatch { .. })
     });
 
     // Memory ops need a declared window.
-    let f = func(
+    let f = func_ret(
         vec![V::I64],
         vec![V::I32],
         vec![Inst::Load {
@@ -339,21 +275,21 @@ fn directed_rule_rejects() {
             addr: 0,
             offset: 0,
         }],
-        T::Return(vec![1]),
+        &[1],
     );
     reject(&module(vec![f]), "load without memory", |e| {
         matches!(e, VerifyError::MemoryNotDeclared { .. })
     });
 
     // Window size must be representable.
-    let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+    let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
     m.memory = Some(Memory { size_log2: 64 });
     reject(&m, "memory too large", |e| {
         matches!(e, VerifyError::MemorySizeTooLarge { .. })
     });
 
     // Data segments: need memory, and must fit the window (incl. offset overflow).
-    let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+    let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
     m.data.push(Data {
         offset: 0,
         readonly: false,
@@ -362,7 +298,7 @@ fn directed_rule_rejects() {
     reject(&m, "data without memory", |e| {
         matches!(e, VerifyError::DataWithoutMemory { .. })
     });
-    let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+    let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
     m.memory = Some(Memory { size_log2: 12 });
     m.data.push(Data {
         offset: u64::MAX, // offset+len overflows — must fail closed, not wrap
@@ -374,8 +310,8 @@ fn directed_rule_rejects() {
     });
 
     // §12 thread entry signature is fixed: (i64, i64) -> i64.
-    let entry = func(vec![], vec![], vec![], T::Return(vec![]));
-    let spawner = func(
+    let entry = func_ret(vec![], vec![], vec![], &[]);
+    let spawner = func_ret(
         vec![V::I64],
         vec![V::I32],
         vec![Inst::ThreadSpawn {
@@ -383,7 +319,7 @@ fn directed_rule_rejects() {
             arg0: 0,
             arg1: 0,
         }],
-        T::Return(vec![1]),
+        &[1],
     );
     reject(
         &module(vec![spawner, entry]),
@@ -396,7 +332,7 @@ fn directed_rule_rejects() {
     // its `BadAtomicOrdering` error were cut at the wire rev.
 
     // §17 SIMD: lane indices bounded by the shape; op families constrain shapes.
-    let f = func(
+    let f = func_ret(
         vec![V::V128],
         vec![V::I32],
         vec![Inst::ExtractLane {
@@ -405,12 +341,12 @@ fn directed_rule_rejects() {
             signed: false,
             a: 0,
         }],
-        T::Return(vec![1]),
+        &[1],
     );
     reject(&module(vec![f]), "simd lane out of range", |e| {
         matches!(e, VerifyError::BadSimdLane { .. })
     });
-    let f = func(
+    let f = func_ret(
         vec![V::V128],
         vec![V::V128],
         vec![Inst::VBin {
@@ -418,14 +354,14 @@ fn directed_rule_rejects() {
             a: 0,
             b: 0,
         }],
-        T::Return(vec![1]),
+        &[1],
     );
     reject(&module(vec![f]), "simd shape mismatch", |e| {
         matches!(e, VerifyError::BadSimdShape { .. })
     });
 
     // §12 (#3494): invalid atomic load/store memory orderings are rejected by both verifiers.
-    let mut m = module(vec![func(
+    let mut m = module(vec![func_ret(
         vec![V::I64],
         vec![V::I32],
         vec![Inst::AtomicLoad {
@@ -434,13 +370,13 @@ fn directed_rule_rejects() {
             addr: 0,
             offset: 0,
         }],
-        T::Return(vec![1]),
+        &[1],
     )]);
     m.memory = Some(temen_ir::Memory { size_log2: 16 });
     reject(&m, "atomic.load release ordering", |e| {
         matches!(e, VerifyError::BadAtomicOrdering { .. })
     });
-    let mut m = module(vec![func(
+    let mut m = module(vec![func_ret(
         vec![V::I64, V::I32],
         vec![],
         vec![Inst::AtomicStore {
@@ -450,7 +386,7 @@ fn directed_rule_rejects() {
             value: 1,
             offset: 0,
         }],
-        T::Return(vec![]),
+        &[],
     )]);
     m.memory = Some(temen_ir::Memory { size_log2: 16 });
     reject(&m, "atomic.store acquire ordering", |e| {
@@ -458,16 +394,9 @@ fn directed_rule_rejects() {
     });
 
     // §7: an unresolved named import must be rejected fail-closed.
-    let f = func(
-        vec![],
-        vec![],
-        vec![Inst::CallImport(Box::new(temen_ir::CallImport {
-            import: 0,
-            op: 0,
-            args: vec![].into(),
-        }))],
-        T::Return(vec![]),
-    );
+    let f = func_with(vec![], vec![], |f| {
+        (vec![f.call_import(0, 0, &[])], f.ret(&[]))
+    });
     reject(&module(vec![f]), "unresolved import", |e| {
         matches!(e, VerifyError::UnresolvedImport { .. })
     });
@@ -476,16 +405,9 @@ fn directed_rule_rejects() {
     // signature directly from the manifest, so sig mismatch is structurally impossible).
     let import_call_module = |manifest_sig: FuncType| -> Module {
         let mut m = module(vec![]);
-        m.funcs.push(func(
-            vec![],
-            vec![],
-            vec![Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: 0,
-                op: 0,
-                args: vec![].into(),
-            }))],
-            T::Return(vec![]),
-        ));
+        m.funcs.push(func_with(vec![], vec![], |f| {
+            (vec![f.call_import(0, 0, &[])], f.ret(&[]))
+        }));
         m.add_func_import("ping", manifest_sig, temen_ir::ImportMode::Required);
         m
     };
@@ -506,7 +428,7 @@ fn directed_rule_rejects() {
 
     // Phase-2 `import.attach` (IMPORTS.md): valid against a rebindable declaration; rejected
     // against a required one and past the manifest — by both verifiers.
-    let attach_fn = func(
+    let attach_fn = func_ret(
         vec![],
         vec![],
         vec![
@@ -516,7 +438,7 @@ fn directed_rule_rejects() {
                 handle: 0,
             },
         ],
-        T::Return(vec![]),
+        &[],
     );
     let stream_sig = FuncType {
         params: vec![V::I64, V::I64],
@@ -536,7 +458,7 @@ fn directed_rule_rejects() {
     });
 
     // Exports: real targets, unique names.
-    let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+    let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
     m.exports.push(Export {
         name: "main".into(),
         func: 5,
@@ -544,7 +466,7 @@ fn directed_rule_rejects() {
     reject(&m, "export out of range", |e| {
         matches!(e, VerifyError::ExportFuncOutOfRange { .. })
     });
-    let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+    let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
     m.exports.push(Export {
         name: "main".into(),
         func: 0,
@@ -562,7 +484,7 @@ fn directed_rule_rejects() {
     // declared interface the offer implements exactly, and one name namespace across
     // function exports and offers. An in-range, interface-matching offer is VALID.
     let offer_module = || {
-        let mut m = module(vec![func(vec![], vec![], vec![], T::Return(vec![]))]);
+        let mut m = module(vec![func_ret(vec![], vec![], vec![], &[])]);
         m.types = vec![
             temen_ir::TypeEntry::Func(FuncType {
                 params: vec![],
@@ -653,7 +575,7 @@ fn directed_rule_rejects() {
     );
 
     // Select is polymorphic but exact: `b` must match `a`'s type.
-    let f = func(
+    let f = func_ret(
         vec![V::I32, V::I32, V::I64],
         vec![V::I32],
         vec![Inst::Select {
@@ -661,7 +583,7 @@ fn directed_rule_rejects() {
             a: 1,
             b: 2,
         }],
-        T::Return(vec![3]),
+        &[3],
     );
     reject(&module(vec![f]), "select type mismatch", |e| {
         matches!(e, VerifyError::TypeMismatch { .. })
@@ -701,27 +623,22 @@ fn verifier_agreement_on_generated_modules() {
 /// self-namespace ops — accept/reject legs on both verifiers.
 #[test]
 fn spec_agreement_on_v7_grouped_surface() {
-    use temen_ir::Terminator as T;
     use ValType as V;
     let i64_sig = FuncType {
         params: vec![ValType::I64],
         results: vec![ValType::I64],
     };
     let grouped_call = |op: u32| {
-        func(
-            vec![],
-            vec![],
-            vec![
-                Inst::ConstI32(0),
-                Inst::ConstI64(1),
-                Inst::CallImport(Box::new(temen_ir::CallImport {
-                    import: 0,
-                    op,
-                    args: vec![1].into(),
-                })),
-            ],
-            T::Return(vec![]),
-        )
+        func_with(vec![], vec![], |f| {
+            (
+                vec![
+                    Inst::ConstI32(0),
+                    Inst::ConstI64(1),
+                    f.call_import(0, op, &[1]),
+                ],
+                f.ret(&[]),
+            )
+        })
     };
     let base = |op: u32| {
         let mut m = module(vec![grouped_call(op)]);
@@ -753,21 +670,21 @@ fn spec_agreement_on_v7_grouped_surface() {
         )
     });
     // `export.handle` must name a declared impl export.
-    let m = module(vec![func(
+    let m = module(vec![func_ret(
         vec![],
         vec![],
         vec![Inst::ExportHandle { export: 0 }],
-        T::Return(vec![]),
+        &[],
     )]);
     reject(&m, "export.handle past the offer table", |e| {
         matches!(e, VerifyError::ExportHandleOutOfRange { .. })
     });
     // `self.type_id` must reference a well-formed interface entry.
-    let m = module(vec![func(
+    let m = module(vec![func_ret(
         vec![],
         vec![],
         vec![Inst::CapSelfTypeId { ty: 0 }],
-        T::Return(vec![]),
+        &[],
     )]);
     reject(&m, "self.type_id with no such interface", |e| {
         matches!(e, VerifyError::DynIfaceInvalid { .. })
@@ -783,18 +700,10 @@ fn a_host_call_fits_the_argument_buffer() {
     use ValType as V;
     let n = CAP_MAX_ARITY;
     let call = |params: usize, results: usize| {
-        let mut m = module(vec![func(
-            vec![V::I32, V::I64],
-            vec![V::I64],
-            vec![Inst::CapCall(Box::new(CapCall {
-                type_id: 3,
-                op: 7,
-                sig: 0,
-                handle: 0,
-                args: vec![1; params].into_boxed_slice(),
-            }))],
-            Terminator::Return(vec![2]),
-        )]);
+        let args = vec![1; params];
+        let mut m = module(vec![func_with(vec![V::I32, V::I64], vec![V::I64], |f| {
+            (vec![f.cap_call_inst(3, 7, 0, 0, &args)], f.ret(&[2]))
+        })]);
         m.types = vec![TypeEntry::Func(FuncType {
             params: vec![V::I64; params],
             results: vec![V::I64; results],

@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 
 use temen_interp::{Trap, Value};
 use temen_ir::{
-    BinOp, Block, ConvOp, Func, FuncType, Inst, IntTy, Module, Terminator, TypeEntry, ValType,
-    DEFAULT_RESERVED_LOG2,
+    BinOp, ConvOp, Func, FuncType, Inst, IntTy, Module, TypeEntry, ValType, DEFAULT_RESERVED_LOG2,
 };
 use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
@@ -28,24 +27,23 @@ const ENV_PTR: u32 = 1024;
 const I64: ValType = ValType::I64;
 
 fn handler(op: BinOp, imm: i64) -> Func {
-    Func {
-        params: vec![I64, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I64, I64],
-            insts: vec![
-                Inst::ConstI64(imm),
-                Inst::IntBin {
-                    ty: IntTy::I64,
-                    op,
-                    a: 0,
-                    b: 2,
-                },
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    }
+    let mut f = Func::new(vec![I64, I64], vec![I64]);
+    let ret = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[I64, I64],
+        &[
+            Inst::ConstI64(imm),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op,
+                a: 0,
+                b: 2,
+            },
+        ],
+        ret,
+    );
+    f
 }
 
 /// `run(n)`: seed `acc = cnt = n` (both dynamic), then loop `cnt` times doing
@@ -55,87 +53,61 @@ fn dispatch_loop_module() -> Module {
         params: vec![I64, I64],
         results: vec![I64],
     };
-    let run = Func {
-        params: vec![I64],
-        results: vec![I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![I64],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![I64, I64],
-                insts: vec![
-                    Inst::ConstI64(0),
-                    Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: temen_ir::CmpOp::GtS,
-                        a: 1,
-                        b: 2,
-                    },
-                ],
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 2,
-                    then_args: vec![0, 1],
-                    else_blk: 3,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![I64, I64],
-                insts: vec![
-                    Inst::Convert {
-                        op: ConvOp::WrapI64,
-                        a: 0,
-                    },
-                    Inst::ConstI32(3),
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::And,
-                        a: 2,
-                        b: 3,
-                    },
-                    Inst::ConstI32(1),
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 5,
-                        b: 4,
-                    },
-                    Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                        ty: 0, // #922: hty interned at type-section index 0
-                        idx: 6,
-                        args: vec![0, 0].into(),
-                    })),
-                    Inst::ConstI64(1),
-                    Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Sub,
-                        a: 1,
-                        b: 8,
-                    },
-                ],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![7, 9],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![I64],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
+    let mut run = Func::new(vec![I64], vec![I64]);
+    let t0 = run.br(1, &[0, 0]);
+    run.push_block(0, &[I64], &[], t0);
+    let t1 = run.br_if(3, 2, &[0, 1], 3, &[0]);
+    run.push_block(
+        0,
+        &[I64, I64],
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: temen_ir::CmpOp::GtS,
+                a: 1,
+                b: 2,
             },
         ],
-    };
+        t1,
+    );
+    let ci = run.call_indirect(0, 6, &[0, 0]);
+    let t2 = run.br(1, &[7, 9]);
+    run.push_block(
+        0,
+        &[I64, I64],
+        &[
+            Inst::Convert {
+                op: ConvOp::WrapI64,
+                a: 0,
+            },
+            Inst::ConstI32(3),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::And,
+                a: 2,
+                b: 3,
+            },
+            Inst::ConstI32(1),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 5,
+                b: 4,
+            },
+            ci,
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 1,
+                b: 8,
+            },
+        ],
+        t2,
+    );
+    let t3 = run.ret(&[0]);
+    run.push_block(0, &[I64], &[], t3);
     let mut m = Module {
         funcs: vec![
             run,

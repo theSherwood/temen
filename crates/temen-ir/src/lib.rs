@@ -19,7 +19,6 @@
 extern crate alloc;
 #[cfg(any(feature = "std", feature = "clock"))]
 extern crate std;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec; // the `vec!` macro
 use alloc::vec::Vec;
@@ -2092,9 +2091,228 @@ impl Ordering {
 }
 
 /// Non-terminator instructions. Each produces exactly one result — appended at the
+/// Contiguous `(start, len)` span into a flat `Vec<ValIdx>` pool (`#3473`, `#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ValSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ValSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let lo = self.start as usize;
+        lo..lo + self.len as usize
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[ValIdx]) -> &[ValIdx] {
+        &buf[self.range()]
+    }
+
+    #[inline]
+    pub fn slice_mut(self, buf: &mut [ValIdx]) -> &mut [ValIdx] {
+        &mut buf[self.range()]
+    }
+}
+
+/// Contiguous `(start, len)` span into [`Func::types`] (`#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TypeSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl TypeSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let lo = self.start as usize;
+        lo..lo + self.len as usize
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[ValType]) -> &[ValType] {
+        &buf[self.range()]
+    }
+
+    #[inline]
+    pub fn slice_mut(self, buf: &mut [ValType]) -> &mut [ValType] {
+        &mut buf[self.range()]
+    }
+}
+
+/// Contiguous `(start, len)` span into [`Func::insts`] (`#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct InstSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl InstSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let lo = self.start as usize;
+        lo..lo + self.len as usize
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[Inst]) -> &[Inst] {
+        &buf[self.range()]
+    }
+
+    #[inline]
+    pub fn slice_mut(self, buf: &mut [Inst]) -> &mut [Inst] {
+        &mut buf[self.range()]
+    }
+}
+
+/// Contiguous `(start, len)` span into [`Func::edges`] (`#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct EdgeSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl EdgeSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let lo = self.start as usize;
+        lo..lo + self.len as usize
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[Edge]) -> &[Edge] {
+        &buf[self.range()]
+    }
+
+    #[inline]
+    pub fn slice_mut(self, buf: &mut [Edge]) -> &mut [Edge] {
+        &mut buf[self.range()]
+    }
+}
+
+/// Contiguous `(start, len)` byte span into [`Func::syms`] or a wire symbol blob (`#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ByteSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ByteSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        let lo = self.start as usize;
+        lo..lo + self.len as usize
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[u8]) -> &[u8] {
+        &buf[self.range()]
+    }
+}
+
+/// Borrowed read-only view over the flat pools referenced by [`Inst`] and [`Terminator`] spans
+/// (`#3495`). Shared identically by [`Func::pools`] and streaming wire decoders (`FuncStream`), so
+/// verification and analysis run one canonical code path (Invariant #15).
+#[derive(Clone, Copy, Default)]
+pub struct FuncPools<'a> {
+    pub vals: &'a [ValIdx],
+    pub edges: &'a [Edge],
+    pub cap_calls: &'a [CapCall],
+    pub shuffles: &'a [[u8; 16]],
+    pub syms: &'a [u8],
+}
+
+impl<'a> FuncPools<'a> {
+    #[inline]
+    pub fn vals(self, span: ValSpan) -> &'a [ValIdx] {
+        span.slice(self.vals)
+    }
+
+    #[inline]
+    pub fn edges(self, span: EdgeSpan) -> &'a [Edge] {
+        span.slice(self.edges)
+    }
+
+    #[inline]
+    pub fn cap_call(self, idx: u32) -> &'a CapCall {
+        &self.cap_calls[idx as usize]
+    }
+
+    #[inline]
+    pub fn shuffle(self, idx: u32) -> &'a [u8; 16] {
+        &self.shuffles[idx as usize]
+    }
+
+    #[inline]
+    pub fn sym(self, span: ByteSpan) -> &'a [u8] {
+        span.slice(self.syms)
+    }
+}
+
 /// next block-local value index — **except `Store`, which produces no value** (see
 /// [`Inst::produces_value`]).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Inst {
     ConstI32(i32),
     ConstI64(i64),
@@ -2274,11 +2492,10 @@ pub enum Inst {
     },
     /// Direct call to a function by index (fully static; the verifier checks the
     /// index and argument types). Appends the callee's result values — **0, 1, or
-    /// many** — at the next block-local indices.
+    /// many** — at the next flat SSA indices.
     Call {
         func: FuncIdx,
-        /// A boxed slice, not a `Vec`, so the variant fits an [`Inst`]'s 24 bytes (#2713).
-        args: Box<[ValIdx]>,
+        args: ValSpan,
     },
     /// `ref.func`: materialize a function reference — just the function index as an
     /// `i32` (a `funcref` is a forgeable integer, §3c). The verifier checks the index
@@ -2293,73 +2510,57 @@ pub enum Inst {
     /// at the function's merged index; an unexported name fails the link
     /// ([`LinkError::Unresolved`]), and a unit a guest loads into its running window refuses it
     /// ([`place_loaded_unit`]). Object dialect only, like the data link forms: a runnable module
-    /// never carries one, and a backend that meets one fails closed. Result is one `i32`. The
-    /// name is bytes for the reason [`DataSym::name`] is.
+    /// never carries one, and a backend that meets one fails closed. Result is one `i32`.
     RefSym {
-        name: Box<[u8]>,
+        name: ByteSpan,
     },
     /// Indirect call through the function table (§3c): mask `idx` into the table,
     /// runtime-check the selected function's signature against `ty`, then call.
     /// `idx` is an `i32` table index; results are `ty.results`.
-    CallIndirect(Box<CallIndirect>),
+    CallIndirect {
+        /// Index into [`Module::types`] naming the [`TypeEntry::Func`] signature to runtime-check
+        /// the selected function against (FuncType interning, #922).
+        ty: u32,
+        idx: ValIdx,
+        args: ValSpan,
+    },
     /// Capability call (§3c): invoke operation `op` of the interface identified by
     /// `type_id` on the capability named by `handle` — a forgeable `i32` index into
-    /// the **host-owned** handle table. At this use site the index is masked into the
-    /// table and the entry's `type_id`/generation are re-checked, so a forged index is
-    /// **inert**: it traps (wrong type / dead generation) or selects one of this
-    /// domain's own granted `type_id` capabilities — never host memory or arbitrary
-    /// code (§3c). `sig` is the operation's static signature; its results are appended.
-    ///
-    /// Phase-1 simplification: `type_id`/`op`/`sig` are inlined immediates (mirroring
-    /// `call.dyn`'s inlined `FuncType`). A module-level interface/type section —
-    /// which would let the verifier also bound `op` and cross-check `sig` against the
-    /// canonical interface — is deferred to §13 linking. Safety does **not** depend on
-    /// it: the host-owned table's use-site checks carry it, and the host handler
-    /// treats all guest inputs as hostile (§2a authority-TCB).
-    CapCall(Box<CapCall>),
+    /// the **host-owned** handle table. Payload lives in [`Func::cap_calls`]`[idx]`;
+    /// `sig` is kept inline so result-type derivation and type-index remapping never
+    /// touch the side-pool (`#3495`).
+    CapCall {
+        /// Index into [`Module::types`] naming the operation's [`TypeEntry::Func`] signature.
+        sig: u32,
+        /// Index into [`Func::cap_calls`] holding `(type_id, op, handle, args)`.
+        idx: u32,
+    },
     /// Call a host capability through an **import slot** — the §7 late-binding import,
     /// reshaped by IMPORTS.md §3.5 (wire v7). `import` indexes [`Module::imports`]; `op` is
     /// the **consumer-local op index** into the import's declared interface (always `0` for a
-    /// flat [`ImportShape::Func`] import) — dispatch remaps it to the provider's op through
-    /// the slot's bind-time remap; `args` are the op arguments; `sig` is a self-describing
-    /// copy of the op's signature (mirroring `call.cap`/`call.dyn`, so result counting
-    /// needs no module context — the verifier checks it equals the type-section resolution).
-    /// It deliberately carries **no** `type_id` and **no** handle operand (retired at v8):
-    /// bound at instantiation through the domain's import-binding table
-    /// ([`CAP_IMPORT_TYPE_ID`]) — the module bytes are never rewritten. Link-form symbolic
-    /// calls are a different instruction ([`Inst::CallSym`]).
-    CallImport(Box<CallImport>),
+    /// flat [`ImportShape::Func`] import). Its signature is derived canonically from
+    /// `imports[import]` / `op` via [`import_op_sig_idx`] (`#3492`).
+    CallImport {
+        import: u32,
+        op: u32,
+        args: ValSpan,
+    },
     /// §7/§22 **link-form symbolic call** — the loader ABI's placeholder, never executable.
     /// `import` names an entry of the unit's import section (its symbol list);
-    /// [`resolve_imports_with`] rewrites every `CallSym` 1:1 by what the name resolves to —
-    /// [`Resolved::Func`] → a direct [`Inst::Call`] (`handle` unused), [`Resolved::Slot`] →
-    /// [`Inst::CallIndirect`] (the `ConstI32` defining `handle` is patched to the table slot
-    /// and `handle` becomes the index), [`Resolved::Cap`] → [`Inst::CapCall`] (`handle` is the
-    /// live runtime handle value — link-form cap calls are per-call-site-handle *dynamic*
-    /// dispatch; a manifest slot could never carry them). A `CallSym` that survives to
-    /// verification is an unresolved symbol and is rejected unconditionally — resolve is
-    /// source-to-source *before* `verify_module`, so a mis-link fails closed.
-    ///
-    /// CONSOLIDATION §7: the always-present `handle` operand (meaningful only for the
-    /// `Resolved::Cap` outcome; dead weight for `Func`/`Slot`) is the last special case in the
-    /// call encodings — the v7 `ns` field's sibling. It leaves the instruction and the wire at
-    /// the **next wire rev** (whenever one happens for its own reasons); no rev is spent on it.
-    CallSym(Box<CallSym>),
+    /// [`resolve_imports_with`] rewrites every `CallSym` 1:1 by what the name resolves to.
+    CallSym {
+        import: u32,
+        handle: ValIdx,
+        args: ValSpan,
+    },
     /// A **link-form data-symbol address** — the data-side analogue of [`Inst::CallSym`] (D-LINK):
-    /// the window address of the exported data symbol `name`, plus `addend`, materialized as a
-    /// value. Emitted by a separately-compiled unit that references a global it does **not** define
-    /// (a cross-unit `extern`); [`link`] rewrites it **1:1** into a [`Inst::ConstI64`] holding the
-    /// resolved address once it has placed the defining unit's data. Fail-closed: an unresolved name
-    /// fails the link ([`LinkError::Unresolved`]), and a `DataSym` that *survives* into a runnable
-    /// module is a verify error (an object is not executable — the same guarantee as a surviving
-    /// `CallSym`). The name rides in the instruction, so instruction insertion/reordering never
-    /// desyncs it — there is no position-keyed relocation table. Result is one `i64`.
-    ///
-    /// With `tls` the symbol is a **thread-local** export (#1715) and the result is its offset within
-    /// the program's per-thread block (see [`Module::tls`]), not a window address: code adds it to the
-    /// running thread's block address. Resolving a `tls` reference to a plain data export, or the
-    /// reverse, fails the link ([`LinkError::TlsMismatch`]).
-    DataSym(Box<DataSym>),
+    /// the window address of the exported data symbol `name` (in [`Func::syms`]), plus `addend`,
+    /// materialized as a value. With `tls` the symbol is a thread-local export (#1715).
+    DataSym {
+        name: ByteSpan,
+        addend: i64,
+        tls: bool,
+    },
     /// A **link-form own-data address**: this unit's assigned data base plus `offset` (a unit-local
     /// data offset), materialized as a value — the self-relative counterpart of [`Inst::DataSym`],
     /// for a reference to the unit's *own* global whose final window placement the frontend did not
@@ -2393,7 +2594,12 @@ pub enum Inst {
     /// offer; a type-section reference is resolvable at instantiation. `sig` is the
     /// self-describing copy; the verifier checks it equals `types[ty]`'s op-`op` signature.
     /// Costs the manifest-complete bit, like every dynamic-mode site.
-    CallImportDyn(Box<CallImportDyn>),
+    CallImportDyn {
+        ty: u32,
+        op: u32,
+        handle: ValIdx,
+        args: ValSpan,
+    },
     /// `export.handle` (IMPORTS.md §3.5): reify **this module's own** impl export `export`
     /// (an index into [`Module::impl_exports`]) as an ordinary capability handle — the only
     /// guest-reachable source of offer wiring rights (offer exposure is consent-based: bytes
@@ -2601,12 +2807,12 @@ pub enum Inst {
         a: ValIdx,
         amt: ValIdx,
     },
-    /// `i8x16.shuffle`: a constant byte shuffle. Each `lanes[i]` (0..32) selects byte `i`
-    /// of the result from the 32-byte concatenation `a ++ b` (indices 0..16 = `a`, 16..32
-    /// = `b`). Out-of-range indices (≥32) are verifier-rejected.
+    /// `i8x16.shuffle`: a constant byte shuffle. `lanes` indexes [`Func::shuffles`], where each
+    /// byte (0..32) selects byte `i` of the result from `a ++ b`. Out-of-range indices (≥32) are
+    /// verifier-rejected.
     Shuffle {
-        /// Boxed, so the variant fits an [`Inst`]'s 24 bytes (#2713).
-        lanes: Box<[u8; 16]>,
+        /// Index into [`Func::shuffles`] holding `[u8; 16]` (`#3495`).
+        lanes: u32,
         a: ValIdx,
         b: ValIdx,
     },
@@ -2635,75 +2841,20 @@ pub enum Inst {
     },
 }
 
-// Every instruction is 24 bytes (#2713). Instruction arrays are most of a decoded module, and decode,
-// verify, every compile and the tree-walker walk them, so a variant whose fields would make it larger
-// boxes them: the call variants below, and `DataSym`.
-#[cfg(target_pointer_width = "64")]
+// Every instruction is 24 bytes, `Copy`, and zero-allocation (`#2713`, `#3495`).
 const _: () = {
     assert!(core::mem::size_of::<Inst>() == 24);
 };
 
-/// [`Inst::CallIndirect`]'s fields.
-#[derive(Clone, PartialEq, Debug)]
-pub struct CallIndirect {
-    /// Index into [`Module::types`] naming the [`TypeEntry::Func`] signature to runtime-check the
-    /// selected function against (FuncType interning, #922).
-    pub ty: u32,
-    pub idx: ValIdx,
-    pub args: Box<[ValIdx]>,
-}
-
-/// [`Inst::CapCall`]'s fields.
-#[derive(Clone, PartialEq, Debug)]
+/// Side-pool payload for [`Inst::CapCall`] in [`Func::cap_calls`] (`#3495`).
+/// `sig` is stored inline on [`Inst::CapCall`] so result-type derivation and type-index remapping
+/// never touch this side-pool.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CapCall {
     pub type_id: u32,
     pub op: u32,
-    /// Index into [`Module::types`] naming the operation's [`TypeEntry::Func`] signature (FuncType
-    /// interning, #922); its results are appended.
-    pub sig: u32,
     pub handle: ValIdx,
-    pub args: Box<[ValIdx]>,
-}
-
-/// [`Inst::CallImport`]'s fields. Its signature is derived canonically from
-/// `imports[import]` / `op` via [`import_op_sig_idx`] (`#3492`).
-#[derive(Clone, PartialEq, Debug)]
-pub struct CallImport {
-    pub import: u32,
-    pub op: u32,
-    pub args: Box<[ValIdx]>,
-}
-
-/// [`Inst::CallSym`]'s fields. Its signature is derived canonically from `imports[import]`
-/// (op `0`) via [`import_op_sig_idx`] (`#3492`). `handle` is kept for `Resolved::Cap`
-/// per-call-site runtime capability handles and `Resolved::Slot` 1:1 placeholder patching.
-#[derive(Clone, PartialEq, Debug)]
-pub struct CallSym {
-    pub import: u32,
-    pub handle: ValIdx,
-    pub args: Box<[ValIdx]>,
-}
-
-/// [`Inst::DataSym`]'s fields.
-#[derive(Clone, PartialEq, Debug)]
-pub struct DataSym {
-    /// Bytes, not a `String`, so `Inst: Clone` monomorphizes to a `Copy`-element clone, like a
-    /// call's `args`, and never pulls in the concrete `alloc` `String::clone`. That keeps every
-    /// `Inst`-manipulating crate (e.g. `temen-peval`) translatable by the strict LLVM on-ramp (the
-    /// data-oriented IR invariant that keeps the partial evaluator self-hostable).
-    pub name: Box<[u8]>,
-    pub addend: i64,
-    pub tls: bool,
-}
-
-/// [`Inst::CallImportDyn`]'s fields. Its signature is derived canonically from `types[ty]` /
-/// `op` via [`iface_op_sig_idx`] (`#3492`).
-#[derive(Clone, PartialEq, Debug)]
-pub struct CallImportDyn {
-    pub ty: u32,
-    pub op: u32,
-    pub handle: ValIdx,
-    pub args: Box<[ValIdx]>,
+    pub args: ValSpan,
 }
 
 /// What an instruction can do **besides** producing its SSA result(s) — the single source of truth
@@ -2790,12 +2941,10 @@ pub fn import_op_sig_idx<'a>(
     }
 }
 
-/// The operands of an instruction, visited by `$f` (a `&mut ValIdx` or `&ValIdx` sink, as `$inst` is
-/// `&mut Inst` or `&Inst`): the one exhaustive match behind [`Inst::for_each_operand_mut`] and
-/// [`Inst::for_each_operand`], whose bindings take the instruction's mutability.
+/// The operands of an instruction, visited by `$f` (a `&mut ValIdx` or `&ValIdx` sink):
+/// the one exhaustive match behind [`Inst::for_each_operand_mut`] and [`Inst::for_each_operand`].
 macro_rules! inst_operands {
-    // `$m` is `mut` for the mutable walk: a boxed payload (#2713) is reborrowed through it.
-    ($inst:expr, $f:ident $(, $m:ident)?) => {
+    ($inst:expr, $vals:expr, $cap_calls:expr, $f:ident, $slice:ident) => {
         match $inst {
             // No value operands.
             Inst::ConstI32(_)
@@ -2803,9 +2952,7 @@ macro_rules! inst_operands {
             | Inst::ConstF32(_)
             | Inst::ConstF64(_)
             | Inst::ConstV128(_)
-            // Link-form data addresses carry only immediates (a name+addend, or an offset) — no value
-            // operands to renumber.
-            | Inst::DataSym(_)
+            | Inst::DataSym { .. }
             | Inst::DataSelf { .. }
             | Inst::DataTop
             | Inst::RefFunc { .. }
@@ -2834,7 +2981,9 @@ macro_rules! inst_operands {
             | Inst::VUn { a, .. }
             | Inst::VReduce { a, .. }
             | Inst::IntBinImm { a, .. }
-            | Inst::IntCmpImm { a, .. } => {
+            | Inst::IntCmpImm { a, .. }
+            | Inst::CapSelfCovers { handle: a, .. }
+            | Inst::ImportAttach { handle: a, .. } => {
                 $f(a);
             }
 
@@ -2874,7 +3023,6 @@ macro_rules! inst_operands {
                 $f(a);
                 $f(b);
             }
-            // Bulk-memory ops (D62): dst, src/val, len — all value operands.
             Inst::MemCopy { dst, src, len } => {
                 $f(dst);
                 $f(src);
@@ -2885,7 +3033,6 @@ macro_rules! inst_operands {
                 $f(val);
                 $f(len);
             }
-            // Scalar FMA and consolidated ternary SIMD ops (`bitselect` / vector FMA).
             Inst::Fma { a, b, c, .. } | Inst::VTernary { a, b, c, .. } => {
                 $f(a);
                 $f(b);
@@ -2912,60 +3059,183 @@ macro_rules! inst_operands {
                 $f(timeout);
             }
 
-            // Variable-length operand lists.
-            Inst::Call { args, .. } => {
-                for v in args {
+            // Variable-length operand lists stored in flat `vals` pool.
+            Inst::Call { args, .. } | Inst::CallImport { args, .. } => {
+                for v in args.$slice($vals) {
                     $f(v);
                 }
             }
-            Inst::CallIndirect(c) => {
-                let CallIndirect { idx, args, .. } = &$($m)? **c;
+            Inst::CallIndirect { idx, args, .. }
+            | Inst::CallImportDyn {
+                handle: idx, args, ..
+            }
+            | Inst::CallSym {
+                handle: idx, args, ..
+            } => {
                 $f(idx);
-                for v in args {
+                for v in args.$slice($vals) {
                     $f(v);
                 }
             }
-            Inst::CapSelfCovers { handle, .. } => $f(handle),
-            Inst::CapCall(c) => {
-                let CapCall { handle, args, .. } = &$($m)? **c;
-                $f(handle);
-                for v in args {
+            Inst::CapCall { idx, .. } => {
+                let c = &mut $cap_calls[*idx as usize];
+                $f(&mut c.handle);
+                for v in c.args.$slice($vals) {
                     $f(v);
                 }
             }
-            Inst::CallImportDyn(c) => {
-                let CallImportDyn { handle, args, .. } = &$($m)? **c;
-                $f(handle);
-                for v in args {
+        }
+    };
+}
+
+/// Read-only twin of `inst_operands!` (handles `&[CapCall]` cleanly without `&mut`).
+macro_rules! inst_operands_ref {
+    ($inst:expr, $vals:expr, $cap_calls:expr, $f:ident) => {
+        match $inst {
+            Inst::ConstI32(_)
+            | Inst::ConstI64(_)
+            | Inst::ConstF32(_)
+            | Inst::ConstF64(_)
+            | Inst::ConstV128(_)
+            | Inst::DataSym { .. }
+            | Inst::DataSelf { .. }
+            | Inst::DataTop
+            | Inst::RefFunc { .. }
+            | Inst::RefSym { .. }
+            | Inst::CapSelfTypeId { .. }
+            | Inst::ExportHandle { .. }
+            | Inst::VcpuTlsGet
+            | Inst::AtomicFence { .. } => {}
+
+            Inst::IntUn { a, .. }
+            | Inst::Convert { a, .. }
+            | Inst::FUn { a, .. }
+            | Inst::FToISat { a, .. }
+            | Inst::FToITrap { a, .. }
+            | Inst::IToFConv { a, .. }
+            | Inst::Cast { a, .. }
+            | Inst::Load { addr: a, .. }
+            | Inst::AtomicLoad { addr: a, .. }
+            | Inst::VcpuTlsSet { val: a }
+            | Inst::Suspend { value: a }
+            | Inst::SetJmp { buf: a }
+            | Inst::ThreadJoin { handle: a }
+            | Inst::Splat { a, .. }
+            | Inst::ExtractLane { a, .. }
+            | Inst::VUn { a, .. }
+            | Inst::VReduce { a, .. }
+            | Inst::IntBinImm { a, .. }
+            | Inst::IntCmpImm { a, .. }
+            | Inst::CapSelfCovers { handle: a, .. }
+            | Inst::ImportAttach { handle: a, .. } => {
+                $f(a);
+            }
+
+            Inst::IntBin { a, b, .. }
+            | Inst::IntCmp { a, b, .. }
+            | Inst::FBin { a, b, .. }
+            | Inst::FCmp { a, b, .. }
+            | Inst::Store {
+                addr: a, value: b, ..
+            }
+            | Inst::AtomicStore {
+                addr: a, value: b, ..
+            }
+            | Inst::AtomicRmw {
+                addr: a, value: b, ..
+            }
+            | Inst::MemoryNotify {
+                addr: a, count: b, ..
+            }
+            | Inst::ContNew { func: a, arg0: b }
+            | Inst::ContResume { k: a, arg: b, .. }
+            | Inst::ThreadSpawn {
+                arg0: a, arg1: b, ..
+            }
+            | Inst::ReplaceLane { a, b, .. }
+            | Inst::VShift { a, amt: b, .. }
+            | Inst::Shuffle { a, b, .. }
+            | Inst::VBin { a, b, .. } => {
+                $f(a);
+                $f(b);
+            }
+
+            Inst::Select { cond, a, b } => {
+                $f(cond);
+                $f(a);
+                $f(b);
+            }
+            Inst::MemCopy { dst, src, len } => {
+                $f(dst);
+                $f(src);
+                $f(len);
+            }
+            Inst::MemFill { dst, val, len } => {
+                $f(dst);
+                $f(val);
+                $f(len);
+            }
+            Inst::Fma { a, b, c, .. } | Inst::VTernary { a, b, c, .. } => {
+                $f(a);
+                $f(b);
+                $f(c);
+            }
+            Inst::AtomicCmpxchg {
+                addr,
+                expected,
+                replacement,
+                ..
+            } => {
+                $f(addr);
+                $f(expected);
+                $f(replacement);
+            }
+            Inst::MemoryWait {
+                addr,
+                expected,
+                timeout,
+                ..
+            } => {
+                $f(addr);
+                $f(expected);
+                $f(timeout);
+            }
+
+            Inst::Call { args, .. } | Inst::CallImport { args, .. } => {
+                for v in args.slice($vals) {
                     $f(v);
                 }
             }
-            Inst::CallSym(c) => {
-                let CallSym { handle, args, .. } = &$($m)? **c;
-                $f(handle);
-                for v in args {
+            Inst::CallIndirect { idx, args, .. }
+            | Inst::CallImportDyn {
+                handle: idx, args, ..
+            }
+            | Inst::CallSym {
+                handle: idx, args, ..
+            } => {
+                $f(idx);
+                for v in args.slice($vals) {
                     $f(v);
                 }
             }
-            Inst::CallImport(c) => {
-                for v in &$($m)? c.args {
+            Inst::CapCall { idx, .. } => {
+                let c = &$cap_calls[*idx as usize];
+                $f(&c.handle);
+                for v in c.args.slice($vals) {
                     $f(v);
                 }
             }
-            // Phase-2 attach (IMPORTS.md): the handle is its one value operand (`import` is an
-            // immediate index into the manifest, not a value).
-            Inst::ImportAttach { handle, .. } => $f(handle),
         }
     };
 }
 
 /// The operands of a terminator, visited by `$f`: the one exhaustive match behind
-/// [`Terminator::for_each_operand_mut`] and [`Terminator::for_each_operand`] (see `inst_operands`).
+/// [`Terminator::for_each_operand_mut`] and [`Terminator::for_each_operand`].
 macro_rules! term_operands {
-    ($term:expr, $f:ident) => {
+    ($term:expr, $vals:expr, $edges:expr, $f:ident, $slice:ident) => {
         match $term {
             Terminator::Br { args, .. } => {
-                for v in args {
+                for v in args.$slice($vals) {
                     $f(v);
                 }
             }
@@ -2976,10 +3246,10 @@ macro_rules! term_operands {
                 ..
             } => {
                 $f(cond);
-                for v in then_args {
+                for v in then_args.$slice($vals) {
                     $f(v);
                 }
-                for v in else_args {
+                for v in else_args.$slice($vals) {
                     $f(v);
                 }
             }
@@ -2989,28 +3259,23 @@ macro_rules! term_operands {
                 default: (_, default_args),
             } => {
                 $f(idx);
-                for (_, args) in targets {
-                    for v in args {
+                for &(_, args) in targets.slice($edges) {
+                    for v in args.$slice($vals) {
                         $f(v);
                     }
                 }
-                for v in default_args {
+                for v in default_args.$slice($vals) {
                     $f(v);
                 }
             }
-            Terminator::Return(vals) => {
-                for v in vals {
-                    $f(v);
-                }
-            }
-            Terminator::ReturnCall { args, .. } => {
-                for v in args {
+            Terminator::Return(vals) | Terminator::ReturnCall { args: vals, .. } => {
+                for v in vals.$slice($vals) {
                     $f(v);
                 }
             }
             Terminator::ReturnCallIndirect { idx, args, .. } => {
                 $f(idx);
-                for v in args {
+                for v in args.$slice($vals) {
                     $f(v);
                 }
             }
@@ -3028,41 +3293,61 @@ impl Inst {
     /// calls a capability op: a `call.cap`'s own pair, and the reserved packings of the import forms —
     /// [`CAP_IMPORT_TYPE_ID`] with `slot | consumer_op << 16` (a `call.sym` is a flat import, consumer
     /// op `0`) and [`CAP_DYN_TYPE_ID`] with `type_idx | op << 16`. `None` for every other instruction.
-    /// One definition: the JIT lowers these calls with it, and whatever must know ahead of a call what
-    /// the entry will be handed (the JIT's fork sites, #1768) reads the same pair.
-    pub fn host_dispatch(&self) -> Option<(u32, u32)> {
-        match self {
-            Inst::CapCall(c) => Some((c.type_id, c.op)),
-            Inst::CallImport(c) => Some((CAP_IMPORT_TYPE_ID, c.import | (c.op << 16))),
-            Inst::CallSym(c) => Some((CAP_IMPORT_TYPE_ID, c.import)),
-            Inst::CallImportDyn(c) => Some((CAP_DYN_TYPE_ID, c.ty | (c.op << 16))),
+    pub fn host_dispatch(&self, cap_calls: &[CapCall]) -> Option<(u32, u32)> {
+        match *self {
+            Inst::CapCall { idx, .. } => {
+                let c = &cap_calls[idx as usize];
+                Some((c.type_id, c.op))
+            }
+            Inst::CallImport { import, op, .. } => Some((CAP_IMPORT_TYPE_ID, import | (op << 16))),
+            Inst::CallSym { import, .. } => Some((CAP_IMPORT_TYPE_ID, import)),
+            Inst::CallImportDyn { ty, op, .. } => Some((CAP_DYN_TYPE_ID, ty | (op << 16))),
             _ => None,
         }
     }
 
-    /// The resolved signature index (into `types`) and arguments of each call [`Inst::host_dispatch`]
-    /// names: `call.cap`, `call.import`, `call.sym`, and `call.import.dyn` (`#3492`).
-    /// `None` for every other instruction or a malformed import/interface reference.
-    pub fn host_call(&self, imports: &[Import], types: &[TypeEntry]) -> Option<(u32, &[ValIdx])> {
-        match self {
-            Inst::CapCall(c) => Some((c.sig, &c.args)),
-            Inst::CallImport(c) => Some((
-                import_op_sig_idx(imports, types, c.import, c.op)?.0,
-                &c.args,
-            )),
-            Inst::CallSym(c) => Some((import_op_sig_idx(imports, types, c.import, 0)?.0, &c.args)),
-            Inst::CallImportDyn(c) => Some((iface_op_sig_idx(types, c.ty, c.op)?.0, &c.args)),
+    /// The resolved signature index (into `types`) and argument [`ValSpan`] of each call
+    /// [`Inst::host_dispatch`] names: `call.cap`, `call.import`, `call.sym`, and `call.import.dyn`
+    /// (`#3492`, `#3495`).
+    pub fn host_call_span(
+        &self,
+        cap_calls: &[CapCall],
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Option<(u32, ValSpan)> {
+        match *self {
+            Inst::CapCall { sig, idx } => Some((sig, cap_calls[idx as usize].args)),
+            Inst::CallImport { import, op, args } => {
+                Some((import_op_sig_idx(imports, types, import, op)?.0, args))
+            }
+            Inst::CallSym { import, args, .. } => {
+                Some((import_op_sig_idx(imports, types, import, 0)?.0, args))
+            }
+            Inst::CallImportDyn { ty, op, args, .. } => {
+                Some((iface_op_sig_idx(types, ty, op)?.0, args))
+            }
             _ => None,
         }
+    }
+
+    /// Like [`Inst::host_call_span`], resolving the argument slice against `pools`.
+    pub fn host_call<'a>(
+        &self,
+        pools: FuncPools<'a>,
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Option<(u32, &'a [ValIdx])> {
+        let (sig, span) = self.host_call_span(pools.cap_calls, imports, types)?;
+        Some((sig, pools.vals(span)))
     }
 
     /// The import-table index this instruction carries, read: the forms [`import_slot_mut`]
     /// rewrites (`call.sym`, `call.import`, `import.attach`). `None` for every other instruction.
     pub fn import_slot(&self) -> Option<u32> {
-        match self {
-            Inst::CallSym(c) => Some(c.import),
-            Inst::CallImport(c) => Some(c.import),
-            Inst::ImportAttach { import, .. } => Some(*import),
+        match *self {
+            Inst::CallSym { import, .. }
+            | Inst::CallImport { import, .. }
+            | Inst::ImportAttach { import, .. } => Some(import),
             _ => None,
         }
     }
@@ -3070,7 +3355,6 @@ impl Inst {
     /// This instruction's [`Effects`] — the optimizer's legality oracle. Exhaustive by design (no
     /// wildcard arm) so adding an `Inst` variant forces a classification decision here.
     pub fn effects(&self) -> Effects {
-        // Terse constructor for the non-pure arms: (can_trap, reads_mem, writes_mem, side_effect).
         let fx = |can_trap, reads_mem, writes_mem, side_effect| Effects {
             can_trap,
             reads_mem,
@@ -3078,8 +3362,6 @@ impl Inst {
             side_effect,
         };
         match self {
-            // ---- Pure value ops: consts, integer/float/SIMD arithmetic, compares, conversions,
-            // lane ops, pointer casts. Always the same result, no fault, no memory, no effect. ----
             Inst::ConstI32(_)
             | Inst::ConstI64(_)
             | Inst::ConstF32(_)
@@ -3093,18 +3375,13 @@ impl Inst {
             | Inst::FBin { .. }
             | Inst::FUn { .. }
             | Inst::FCmp { .. }
-            // saturating float→int does not trap (the trapping variant is `FToITrap`, below)
             | Inst::FToISat { .. }
             | Inst::IToFConv { .. }
             | Inst::Cast { .. }
             | Inst::Fma { .. }
             | Inst::RefFunc { .. }
-            // A link-form function reference: pure (a to-be-`ref.func`), like `ref.func` itself.
             | Inst::RefSym { .. }
-            // Link-form address materialization: pure (a to-be-`ConstI64`), no fault/mem/effect.
-            // CSE/DCE on them is sound (same name+addend ⇒ same address); the linker rewrites them
-            // to real consts before any backend runs.
-            | Inst::DataSym(_)
+            | Inst::DataSym { .. }
             | Inst::DataSelf { .. }
             | Inst::DataTop
             | Inst::Splat { .. }
@@ -3117,83 +3394,66 @@ impl Inst {
             | Inst::VTernary { .. }
             | Inst::VReduce { .. } => Effects::default(),
 
-            // `div`/`rem` trap on a zero (or signed-overflow) divisor; the rest of `IntBin` is pure.
             Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => fx(
                 matches!(op, BinOp::DivS | BinOp::DivU | BinOp::RemS | BinOp::RemU),
                 false,
                 false,
                 false,
             ),
-            // Trapping float→int: NaN / out-of-range input traps. Pure otherwise.
             Inst::FToITrap { .. } => fx(true, false, false, false),
 
-            // ---- Guest linear-memory access. Every one can trap (out-of-window / misaligned). ----
             Inst::Load { .. } => fx(true, true, false, false),
             Inst::Store { .. } | Inst::MemFill { .. } => fx(true, false, true, false),
             Inst::MemCopy { .. } => fx(true, true, true, false),
 
-            // ---- Atomics: memory access **plus** a synchronization barrier (`side_effect`), so they
-            // are never removed, duplicated, or reordered across. ----
             Inst::AtomicLoad { .. } => fx(true, true, false, true),
             Inst::AtomicStore { .. } => fx(true, false, true, true),
             Inst::AtomicRmw { .. } | Inst::AtomicCmpxchg { .. } => fx(true, true, true, true),
             Inst::AtomicFence { .. } => fx(false, false, false, true),
-            // futex wait reads the compared word and blocks; notify touches no memory and cannot fault.
             Inst::MemoryWait { .. } => fx(true, true, false, true),
             Inst::MemoryNotify { .. } => fx(false, false, false, true),
 
-            // ---- Calls: a guest callee or host handler may read, write, trap, or do anything — the
-            // conservative full clobber. (`CallImport` is resolved to `CapCall` before a backend, but
-            // is classified for completeness.) ----
             Inst::Call { .. }
-            | Inst::CallIndirect(_)
-            | Inst::CallImport(_)
-            | Inst::CallImportDyn(_)
-            | Inst::CallSym(_)
-            | Inst::CapCall(_) => fx(true, true, true, true),
-            // `export.handle` mints/aliases host capability state (a grant into the own table).
+            | Inst::CallIndirect { .. }
+            | Inst::CallImport { .. }
+            | Inst::CallImportDyn { .. }
+            | Inst::CallSym { .. }
+            | Inst::CapCall { .. } => fx(true, true, true, true),
             Inst::ExportHandle { .. } => fx(false, false, false, true),
-            // `import.attach` mutates host binding state (no guest-memory access, but ordering
-            // against every `call.import` matters) — conservative full clobber, like the calls.
             Inst::ImportAttach { .. } => fx(true, true, true, true),
 
-            // ---- Fibers, threads, and non-local control transfer. ----
-            Inst::ContNew { .. } => fx(false, false, false, true), // allocates a fiber; runs nothing yet
-            Inst::ContResume { .. } | Inst::Suspend { .. } => {
-                fx(true, true, true, true) // stack switch → clobber
-            }
-            Inst::SetJmp { .. } => fx(true, false, true, true), // writes an opaque token into the guest jmp_buf
-            Inst::ThreadSpawn { .. } => fx(false, true, true, true), // shares memory with the new vCPU
-            Inst::ThreadJoin { .. } => fx(true, true, true, true), // blocks; joined writes + trap propagate
+            Inst::ContNew { .. } => fx(false, false, false, true),
+            Inst::ContResume { .. } | Inst::Suspend { .. } => fx(true, true, true, true),
+            Inst::SetJmp { .. } => fx(true, false, true, true),
+            Inst::ThreadSpawn { .. } => fx(false, true, true, true),
+            Inst::ThreadJoin { .. } => fx(true, true, true, true),
 
-            // ---- Ambient runtime-state intrinsics (`vcpu.tls`). Authority-neutral
-            // and read-only over guest memory, but they touch mutable runtime state (the per-vCPU TLS
-            // word), so they carry `side_effect` — never CSE'd across a clobber, never removed. The
-            // `self.count`/`get`/`resolve`/`label`/`attest` reflection ops are now `call.cap
-            // CAP_SELF` and take the generic `CapCall` effects. ----
             Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => fx(false, false, false, true),
-            // §3.5 reflection: `type_id` interns into the host table (mutable runtime state);
-            // `covers` probes a handle (dead handle → -errno, no trap).
-            Inst::CapSelfTypeId { .. } | Inst::CapSelfCovers { .. } => fx(false, false, false, true),
+            Inst::CapSelfTypeId { .. } | Inst::CapSelfCovers { .. } => {
+                fx(false, false, false, true)
+            }
         }
     }
 
-    /// Apply `f` to **every value operand** of this instruction, in place. Exhaustive on purpose
-    /// (no wildcard arm): adding an `Inst` variant that carries a [`ValIdx`] must fail to compile
-    /// here rather than silently skip an operand and miscompile after a renumbering pass. `FuncIdx`
-    /// immediates (`RefFunc`/`ThreadSpawn::func`) are *not* value operands and are left alone.
-    ///
-    /// This lives beside [`Inst::effects`] so temen-ir is the single source of truth for both "what
-    /// effect does this op have" and "what are its operands"; the optimizer's `map_operands` /
-    /// `each_operand` are thin adapters over it (#913).
-    pub fn for_each_operand_mut(&mut self, f: &mut impl FnMut(&mut ValIdx)) {
-        inst_operands!(self, f, mut)
+    /// Apply `f` to **every value operand** of this instruction, in place, resolving span/side-pool
+    /// operands in `vals` and `cap_calls`. Exhaustive on purpose (no wildcard arm).
+    pub fn for_each_operand_mut(
+        &mut self,
+        vals: &mut [ValIdx],
+        cap_calls: &mut [CapCall],
+        f: &mut impl FnMut(&mut ValIdx),
+    ) {
+        inst_operands!(self, vals, cap_calls, f, slice_mut)
     }
 
-    /// [`Inst::for_each_operand_mut`], reading: the same operands in the same order, without a
-    /// copy of the instruction to visit.
-    pub fn for_each_operand(&self, f: &mut impl FnMut(&ValIdx)) {
-        inst_operands!(self, f)
+    /// [`Inst::for_each_operand_mut`], reading against `vals` and `cap_calls`.
+    pub fn for_each_operand(
+        &self,
+        vals: &[ValIdx],
+        cap_calls: &[CapCall],
+        f: &mut impl FnMut(&ValIdx),
+    ) {
+        inst_operands_ref!(self, vals, cap_calls, f)
     }
 
     /// Derive the SSA result types appended by this instruction — the single source of truth shared
@@ -3233,7 +3493,7 @@ impl Inst {
             | Inst::MemoryNotify { .. }
             | Inst::VReduce { .. } => InstResultTypes::One(ValType::I32),
             Inst::ConstI64(_)
-            | Inst::DataSym(_)
+            | Inst::DataSym { .. }
             | Inst::DataSelf { .. }
             | Inst::DataTop
             | Inst::VcpuTlsGet
@@ -3268,23 +3528,23 @@ impl Inst {
             | Inst::VBin { .. }
             | Inst::VTernary { .. } => InstResultTypes::One(ValType::V128),
             Inst::Call { func, .. } => InstResultTypes::Row(func_results(*func)?),
-            Inst::CallIndirect(c) => sig_results(c.ty)?,
-            Inst::CapCall(c) => sig_results(c.sig)?,
-            Inst::CallImport(c) => {
-                InstResultTypes::Row(&import_op_sig_idx(imports, types, c.import, c.op)?.1.results)
+            Inst::CallIndirect { ty, .. } => sig_results(*ty)?,
+            Inst::CapCall { sig, .. } => sig_results(*sig)?,
+            Inst::CallImport { import, op, .. } => {
+                InstResultTypes::Row(&import_op_sig_idx(imports, types, *import, *op)?.1.results)
             }
-            Inst::CallSym(c) => {
-                InstResultTypes::Row(&import_op_sig_idx(imports, types, c.import, 0)?.1.results)
+            Inst::CallSym { import, .. } => {
+                InstResultTypes::Row(&import_op_sig_idx(imports, types, *import, 0)?.1.results)
             }
-            Inst::CallImportDyn(c) => {
-                InstResultTypes::Row(&iface_op_sig_idx(types, c.ty, c.op)?.1.results)
+            Inst::CallImportDyn { ty, op, .. } => {
+                InstResultTypes::Row(&iface_op_sig_idx(types, *ty, *op)?.1.results)
             }
             Inst::ContResume { .. } => InstResultTypes::Two(ValType::I32, ValType::I64),
             Inst::ThreadJoin { .. } => InstResultTypes::Two(ValType::I64, ValType::I64),
         })
     }
 
-    /// How many values this instruction appends at the next block-local indices.
+    /// How many values this instruction appends at the next flat SSA indices.
     ///
     /// Derived from [`Inst::result_types`] (Invariant #15); malformed indices report `0`.
     pub fn result_count(
@@ -3356,34 +3616,35 @@ pub struct FuncType {
     pub results: Vec<ValType>,
 }
 
-/// One branch edge: a target block plus the argument values for its parameters.
-pub type Edge = (BlockIdx, Vec<ValIdx>);
+/// One branch edge: a target block plus the span of argument values in [`Func::vals`].
+pub type Edge = (BlockIdx, ValSpan);
 
-/// Block terminators. Exactly one per block; only at the block end.
-#[derive(Clone, PartialEq, Debug)]
+/// Block terminators. Exactly one per block; only at the block end. `Copy`, 32 bytes, zero heap
+/// allocations (`#3495`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Terminator {
     /// Unconditional branch with block arguments.
-    Br { target: BlockIdx, args: Vec<ValIdx> },
+    Br { target: BlockIdx, args: ValSpan },
     /// Two-target conditional branch (no implicit fallthrough, §3b). `cond` is `i32`.
     BrIf {
         cond: ValIdx,
         then_blk: BlockIdx,
-        then_args: Vec<ValIdx>,
+        then_args: ValSpan,
         else_blk: BlockIdx,
-        else_args: Vec<ValIdx>,
+        else_args: ValSpan,
     },
     /// Indexed multi-way branch. `idx` (`i32`) selects `targets[idx]`, or `default`
     /// when out of range. Each edge carries its own block arguments.
     BrTable {
         idx: ValIdx,
-        targets: Vec<Edge>,
+        targets: EdgeSpan,
         default: Edge,
     },
     /// Return values matching the function's result signature.
-    Return(Vec<ValIdx>),
+    Return(ValSpan),
     /// Tail call (`return_call`): replace the current frame with a direct callee
     /// whose results are this function's results. Args match the callee's params.
-    ReturnCall { func: FuncIdx, args: Vec<ValIdx> },
+    ReturnCall { func: FuncIdx, args: ValSpan },
     /// Indirect tail call (`return_call.dyn`): like [`Terminator::ReturnCall`]
     /// but dispatched through the function table (masked + signature-checked, §3c).
     ReturnCallIndirect {
@@ -3391,7 +3652,7 @@ pub enum Terminator {
         /// runtime-check the selected function against (FuncType interning, #922).
         ty: u32,
         idx: ValIdx,
-        args: Vec<ValIdx>,
+        args: ValSpan,
     },
     /// `longjmp` (the `<setjmp.h>` non-local jump, `#3494`). Reads the checkpoint token from the
     /// guest `jmp_buf` at byte offset `buf` (`i64`), **unwinds** the call stack back to the
@@ -3405,93 +3666,76 @@ pub enum Terminator {
     Unreachable,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<Terminator>() <= 32);
+};
+
 impl Terminator {
-    /// Each edge of this terminator: its successor and the arguments it passes (in `br_table`
-    /// order, the default last). A return or tail call has none.
-    pub fn edges(&self) -> Vec<(BlockIdx, &[ValIdx])> {
-        (0..).map_while(|k| self.edge(k)).collect()
-    }
-
-    /// Edge `k` of [`Terminator::edges`], without building the list.
-    pub fn edge(&self, k: usize) -> Option<(BlockIdx, &[ValIdx])> {
-        let (b, args) = match self {
-            Terminator::Br { target, args } if k == 0 => (target, args),
+    /// Edge `k` of this terminator as `(target, ValSpan)` (in `br_table` order, default last).
+    #[inline]
+    pub fn edge_span(&self, edges: &[Edge], k: usize) -> Option<Edge> {
+        match *self {
+            Terminator::Br { target, args } if k == 0 => Some((target, args)),
             Terminator::BrIf {
                 then_blk,
                 then_args,
                 ..
-            } if k == 0 => (then_blk, then_args),
+            } if k == 0 => Some((then_blk, then_args)),
             Terminator::BrIf {
                 else_blk,
                 else_args,
                 ..
-            } if k == 1 => (else_blk, else_args),
+            } if k == 1 => Some((else_blk, else_args)),
             Terminator::BrTable {
                 targets, default, ..
             } => {
-                let (b, args) = targets.get(k).or((k == targets.len()).then_some(default))?;
-                (b, args)
-            }
-            _ => return None,
-        };
-        Some((*b, args.as_slice()))
-    }
-
-    /// Keep an edge argument only where `keep(successor, position)` says so.
-    pub fn retain_edge_args(&mut self, mut keep: impl FnMut(BlockIdx, usize) -> bool) {
-        let mut trim = |target: BlockIdx, args: &mut Vec<ValIdx>| {
-            let mut j = 0;
-            args.retain(|_| {
-                j += 1;
-                keep(target, j - 1)
-            });
-        };
-        match self {
-            Terminator::Br { target, args } => trim(*target, args),
-            Terminator::BrIf {
-                then_blk,
-                then_args,
-                else_blk,
-                else_args,
-                ..
-            } => {
-                trim(*then_blk, then_args);
-                trim(*else_blk, else_args);
-            }
-            Terminator::BrTable {
-                targets, default, ..
-            } => {
-                for (t, args) in targets.iter_mut() {
-                    trim(*t, args);
+                let ts = targets.slice(edges);
+                if k < ts.len() {
+                    Some(ts[k])
+                } else if k == ts.len() {
+                    Some(default)
+                } else {
+                    None
                 }
-                trim(default.0, &mut default.1);
             }
-            Terminator::Return(_)
-            | Terminator::ReturnCall { .. }
-            | Terminator::ReturnCallIndirect { .. }
-            | Terminator::LongJmp { .. }
-            | Terminator::Unreachable => {}
+            _ => None,
         }
     }
 
-    /// Apply `f` to every **value operand** of this terminator, in place — the branch condition /
-    /// table index, all edge block-arguments, and return / tail-call arguments. Block-index
-    /// *targets* are **not** value operands and are left untouched (the optimizer remaps those
-    /// separately). Exhaustive on purpose (no wildcard arm), the sibling of
-    /// [`Inst::for_each_operand_mut`], so temen-ir owns terminator operand traversal too (#913).
-    pub fn for_each_operand_mut(&mut self, f: &mut impl FnMut(&mut ValIdx)) {
-        term_operands!(self, f)
+    /// Edge `k` resolved against `vals` and `edges`.
+    #[inline]
+    pub fn edge<'a>(
+        &self,
+        vals: &'a [ValIdx],
+        edges: &[Edge],
+        k: usize,
+    ) -> Option<(BlockIdx, &'a [ValIdx])> {
+        let (b, span) = self.edge_span(edges, k)?;
+        Some((b, span.slice(vals)))
     }
 
-    /// [`Terminator::for_each_operand_mut`], reading: the same operands in the same order, without
-    /// a copy of the terminator to visit.
-    pub fn for_each_operand(&self, f: &mut impl FnMut(&ValIdx)) {
-        term_operands!(self, f)
+    /// All edges of this terminator resolved against `vals` and `edges`.
+    pub fn edges<'a>(&self, vals: &'a [ValIdx], edges: &[Edge]) -> Vec<(BlockIdx, &'a [ValIdx])> {
+        (0..).map_while(|k| self.edge(vals, edges, k)).collect()
     }
 
-    /// Apply `f` to every branch target of this terminator, in place, in [`Terminator::edges`]
-    /// order. A return or tail call has none.
-    pub fn for_each_target_mut(&mut self, f: &mut impl FnMut(&mut BlockIdx)) {
+    /// Apply `f` to every **value operand** of this terminator, in place.
+    pub fn for_each_operand_mut(
+        &mut self,
+        vals: &mut [ValIdx],
+        edges: &[Edge],
+        f: &mut impl FnMut(&mut ValIdx),
+    ) {
+        term_operands!(self, vals, edges, f, slice_mut)
+    }
+
+    /// [`Terminator::for_each_operand_mut`], reading.
+    pub fn for_each_operand(&self, vals: &[ValIdx], edges: &[Edge], f: &mut impl FnMut(&ValIdx)) {
+        term_operands!(self, vals, edges, f, slice)
+    }
+
+    /// Apply `f` to every branch target of this terminator, in place, in `edge` order.
+    pub fn for_each_target_mut(&mut self, edges: &mut [Edge], f: &mut impl FnMut(&mut BlockIdx)) {
         match self {
             Terminator::Br { target, .. } => f(target),
             Terminator::BrIf {
@@ -3503,7 +3747,7 @@ impl Terminator {
             Terminator::BrTable {
                 targets, default, ..
             } => {
-                for (t, _) in targets.iter_mut() {
+                for (t, _) in targets.slice_mut(edges) {
                     f(t);
                 }
                 f(&mut default.0);
@@ -3515,205 +3759,1126 @@ impl Terminator {
             | Terminator::Unreachable => {}
         }
     }
+
+    /// Apply `f` to every branch target of this terminator, reading, in `edge` order.
+    pub fn for_each_target(&self, edges: &[Edge], f: &mut impl FnMut(BlockIdx)) {
+        match *self {
+            Terminator::Br { target, .. } => f(target),
+            Terminator::BrIf {
+                then_blk, else_blk, ..
+            } => {
+                f(then_blk);
+                f(else_blk);
+            }
+            Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for &(t, _) in targets.slice(edges) {
+                    f(t);
+                }
+                f(default.0);
+            }
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
 }
 
-/// A basic block: a typed parameter list, a straight-line body, one terminator.
+/// A basic block descriptor inside a flat-pool [`Func`] (`#3495`): a dominance-certificate parent,
+/// spans into [`Func::types`] and [`Func::insts`], and one inline terminator.
 ///
 /// SSA values are numbered function-flat in block order (`#3496`): block 0's params start at `0`,
 /// followed by block 0's instruction results, then block 1's params, block 1's instruction results,
 /// and so on. An operand may directly reference any earlier value defined in this block or any
 /// proper ancestor in the `parent` dominance certificate.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     /// This block's parent in the function's dominance certificate (DESIGN.md §3a): an earlier
     /// block that dominates it. The entry block has none and holds `0`.
     pub parent: BlockIdx,
-    pub params: Vec<ValType>,
-    pub insts: Vec<Inst>,
+    /// Span into [`Func::types`] for this block's parameter types.
+    pub params: TypeSpan,
+    /// Span into [`Func::insts`] for this block's straight-line instructions.
+    pub insts: InstSpan,
     pub term: Terminator,
 }
 
-/// A function: signature plus its blocks (`blocks[0]` is the entry block, whose
-/// parameter types must equal the function's parameter types — §3b).
-#[derive(Clone, PartialEq, Debug)]
+const _: () = {
+    assert!(core::mem::size_of::<Block>() <= 56);
+};
+
+/// A function: signature plus flat per-function pools (`#3495`).
+///
+/// `blocks[0]` is the entry block, whose parameter types must equal `params` (§3b). Every
+/// non-empty span stored in `Block` / `Inst` / `Terminator` owns a disjoint slice of its pool so
+/// in-place operand/target rewrites never alias.
+#[derive(Clone, Debug, Default)]
 pub struct Func {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
     pub blocks: Vec<Block>,
+    /// Flat pool of block parameter types (`Block::params` spans).
+    pub types: Vec<ValType>,
+    /// Flat pool of instructions (`Block::insts` spans).
+    pub insts: Vec<Inst>,
+    /// Flat pool of SSA value operands (`ValSpan` in `Inst` and `Terminator`).
+    pub vals: Vec<ValIdx>,
+    /// Flat pool of `BrTable` target edges (`EdgeSpan` in `Terminator::BrTable`).
+    pub edges: Vec<Edge>,
+    /// Flat side-pool for [`Inst::CapCall`] payloads (empty unless `call.cap` is present).
+    pub cap_calls: Vec<CapCall>,
+    /// Flat side-pool for [`Inst::Shuffle`] 16-byte lane masks (empty unless `shuffle` is present).
+    pub shuffles: Vec<[u8; 16]>,
+    /// Flat byte pool for object-dialect [`Inst::DataSym`]/[`Inst::RefSym`] symbol names.
+    pub syms: Vec<u8>,
+}
+
+/// Semantic equality over two [`Inst`]s resolved against their respective [`FuncPools`].
+pub fn inst_eq(a: &Inst, pa: FuncPools<'_>, b: &Inst, pb: FuncPools<'_>) -> bool {
+    match (*a, *b) {
+        (Inst::Call { func: fa, args: aa }, Inst::Call { func: fb, args: ab }) => {
+            fa == fb && pa.vals(aa) == pb.vals(ab)
+        }
+        (Inst::RefSym { name: na }, Inst::RefSym { name: nb }) => pa.sym(na) == pb.sym(nb),
+        (
+            Inst::CallIndirect {
+                ty: ta,
+                idx: ia,
+                args: aa,
+            },
+            Inst::CallIndirect {
+                ty: tb,
+                idx: ib,
+                args: ab,
+            },
+        ) => ta == tb && ia == ib && pa.vals(aa) == pb.vals(ab),
+        (Inst::CapCall { sig: sa, idx: ia }, Inst::CapCall { sig: sb, idx: ib }) => {
+            if sa != sb {
+                return false;
+            }
+            let ca = pa.cap_call(ia);
+            let cb = pb.cap_call(ib);
+            ca.type_id == cb.type_id
+                && ca.op == cb.op
+                && ca.handle == cb.handle
+                && pa.vals(ca.args) == pb.vals(cb.args)
+        }
+        (
+            Inst::CallImport {
+                import: ia,
+                op: oa,
+                args: aa,
+            },
+            Inst::CallImport {
+                import: ib,
+                op: ob,
+                args: ab,
+            },
+        ) => ia == ib && oa == ob && pa.vals(aa) == pb.vals(ab),
+        (
+            Inst::CallSym {
+                import: ia,
+                handle: ha,
+                args: aa,
+            },
+            Inst::CallSym {
+                import: ib,
+                handle: hb,
+                args: ab,
+            },
+        ) => ia == ib && ha == hb && pa.vals(aa) == pb.vals(ab),
+        (
+            Inst::DataSym {
+                name: na,
+                addend: aa,
+                tls: ta,
+            },
+            Inst::DataSym {
+                name: nb,
+                addend: ab,
+                tls: tb,
+            },
+        ) => aa == ab && ta == tb && pa.sym(na) == pb.sym(nb),
+        (
+            Inst::CallImportDyn {
+                ty: ta,
+                op: oa,
+                handle: ha,
+                args: aa,
+            },
+            Inst::CallImportDyn {
+                ty: tb,
+                op: ob,
+                handle: hb,
+                args: ab,
+            },
+        ) => ta == tb && oa == ob && ha == hb && pa.vals(aa) == pb.vals(ab),
+        (
+            Inst::Shuffle {
+                lanes: la,
+                a: aa,
+                b: ba,
+            },
+            Inst::Shuffle {
+                lanes: lb,
+                a: ab,
+                b: bb,
+            },
+        ) => aa == ab && ba == bb && pa.shuffle(la) == pb.shuffle(lb),
+        (x, y) => x == y,
+    }
+}
+
+/// Semantic equality over two [`Terminator`]s resolved against their respective [`FuncPools`].
+pub fn term_eq(a: &Terminator, pa: FuncPools<'_>, b: &Terminator, pb: FuncPools<'_>) -> bool {
+    match (*a, *b) {
+        (
+            Terminator::Br {
+                target: ta,
+                args: aa,
+            },
+            Terminator::Br {
+                target: tb,
+                args: ab,
+            },
+        ) => ta == tb && pa.vals(aa) == pb.vals(ab),
+        (
+            Terminator::BrIf {
+                cond: ca,
+                then_blk: tba,
+                then_args: taa,
+                else_blk: eba,
+                else_args: eaa,
+            },
+            Terminator::BrIf {
+                cond: cb,
+                then_blk: tbb,
+                then_args: tab,
+                else_blk: ebb,
+                else_args: eab,
+            },
+        ) => {
+            ca == cb
+                && tba == tbb
+                && eba == ebb
+                && pa.vals(taa) == pb.vals(tab)
+                && pa.vals(eaa) == pb.vals(eab)
+        }
+        (
+            Terminator::BrTable {
+                idx: ia,
+                targets: ta,
+                default: da,
+            },
+            Terminator::BrTable {
+                idx: ib,
+                targets: tb,
+                default: db,
+            },
+        ) => {
+            if ia != ib || da.0 != db.0 || pa.vals(da.1) != pb.vals(db.1) {
+                return false;
+            }
+            let esa = pa.edges(ta);
+            let esb = pb.edges(tb);
+            esa.len() == esb.len()
+                && esa
+                    .iter()
+                    .zip(esb)
+                    .all(|(&(xa, xas), &(xb, xbs))| xa == xb && pa.vals(xas) == pb.vals(xbs))
+        }
+        (Terminator::Return(aa), Terminator::Return(ab)) => pa.vals(aa) == pb.vals(ab),
+        (
+            Terminator::ReturnCall { func: fa, args: aa },
+            Terminator::ReturnCall { func: fb, args: ab },
+        ) => fa == fb && pa.vals(aa) == pb.vals(ab),
+        (
+            Terminator::ReturnCallIndirect {
+                ty: ta,
+                idx: ia,
+                args: aa,
+            },
+            Terminator::ReturnCallIndirect {
+                ty: tb,
+                idx: ib,
+                args: ab,
+            },
+        ) => ta == tb && ia == ib && pa.vals(aa) == pb.vals(ab),
+        (x, y) => x == y,
+    }
+}
+
+impl PartialEq for Func {
+    fn eq(&self, other: &Self) -> bool {
+        if self.params != other.params
+            || self.results != other.results
+            || self.blocks.len() != other.blocks.len()
+        {
+            return false;
+        }
+        let pa = self.pools();
+        let pb = other.pools();
+        self.blocks.iter().zip(&other.blocks).all(|(ba, bb)| {
+            if ba.parent != bb.parent || self.params_of(ba) != other.params_of(bb) {
+                return false;
+            }
+            let ia = self.insts_of(ba);
+            let ib = other.insts_of(bb);
+            ia.len() == ib.len()
+                && ia.iter().zip(ib).all(|(x, y)| inst_eq(x, pa, y, pb))
+                && term_eq(&ba.term, pa, &bb.term, pb)
+        })
+    }
 }
 
 impl Func {
+    /// Construct an empty function with the given signature and empty flat pools.
+    pub fn new(params: Vec<ValType>, results: Vec<ValType>) -> Self {
+        Self {
+            params,
+            results,
+            ..Self::default()
+        }
+    }
+
+    /// Borrow a read-only [`FuncPools`] view over this function's flat pools.
+    #[inline]
+    pub fn pools(&self) -> FuncPools<'_> {
+        FuncPools {
+            vals: &self.vals,
+            edges: &self.edges,
+            cap_calls: &self.cap_calls,
+            shuffles: &self.shuffles,
+            syms: &self.syms,
+        }
+    }
+
+    // ---- Pool read accessors ----
+
+    #[inline]
+    pub fn params_of(&self, b: &Block) -> &[ValType] {
+        b.params.slice(&self.types)
+    }
+
+    #[inline]
+    pub fn block_params(&self, bi: usize) -> &[ValType] {
+        self.blocks[bi].params.slice(&self.types)
+    }
+
+    #[inline]
+    pub fn insts_of(&self, b: &Block) -> &[Inst] {
+        b.insts.slice(&self.insts)
+    }
+
+    #[inline]
+    pub fn block_insts(&self, bi: usize) -> &[Inst] {
+        self.blocks[bi].insts.slice(&self.insts)
+    }
+
+    #[inline]
+    pub fn block_insts_mut(&mut self, bi: usize) -> &mut [Inst] {
+        self.blocks[bi].insts.slice_mut(&mut self.insts)
+    }
+
+    #[inline]
+    pub fn vals(&self, span: ValSpan) -> &[ValIdx] {
+        span.slice(&self.vals)
+    }
+
+    #[inline]
+    pub fn vals_mut(&mut self, span: ValSpan) -> &mut [ValIdx] {
+        span.slice_mut(&mut self.vals)
+    }
+
+    #[inline]
+    pub fn edges(&self, span: EdgeSpan) -> &[Edge] {
+        span.slice(&self.edges)
+    }
+
+    #[inline]
+    pub fn edges_mut(&mut self, span: EdgeSpan) -> &mut [Edge] {
+        span.slice_mut(&mut self.edges)
+    }
+
+    #[inline]
+    pub fn cap_call(&self, idx: u32) -> &CapCall {
+        &self.cap_calls[idx as usize]
+    }
+
+    #[inline]
+    pub fn cap_call_mut(&mut self, idx: u32) -> &mut CapCall {
+        &mut self.cap_calls[idx as usize]
+    }
+
+    #[inline]
+    pub fn shuffle(&self, idx: u32) -> &[u8; 16] {
+        &self.shuffles[idx as usize]
+    }
+
+    #[inline]
+    pub fn sym(&self, span: ByteSpan) -> &[u8] {
+        span.slice(&self.syms)
+    }
+
+    #[inline]
+    pub fn term_edge(&self, term: Terminator, k: usize) -> Option<(BlockIdx, &[ValIdx])> {
+        term.edge(&self.vals, &self.edges, k)
+    }
+
+    #[inline]
+    pub fn term_edges(&self, term: Terminator) -> Vec<(BlockIdx, &[ValIdx])> {
+        term.edges(&self.vals, &self.edges)
+    }
+
+    #[inline]
+    pub fn host_dispatch(&self, inst: &Inst) -> Option<(u32, u32)> {
+        inst.host_dispatch(&self.cap_calls)
+    }
+
+    #[inline]
+    pub fn host_call<'a>(
+        &'a self,
+        inst: &Inst,
+        imports: &[Import],
+        types: &[TypeEntry],
+    ) -> Option<(u32, &'a [ValIdx])> {
+        inst.host_call(self.pools(), imports, types)
+    }
+
+    // ---- Pool append & IR constructors ----
+
+    #[inline]
+    pub fn push_vals(&mut self, slice: &[ValIdx]) -> ValSpan {
+        if slice.is_empty() {
+            return ValSpan::EMPTY;
+        }
+        let start = self.vals.len() as u32;
+        self.vals.extend_from_slice(slice);
+        ValSpan {
+            start,
+            len: slice.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn push_types(&mut self, slice: &[ValType]) -> TypeSpan {
+        if slice.is_empty() {
+            return TypeSpan::EMPTY;
+        }
+        let start = self.types.len() as u32;
+        self.types.extend_from_slice(slice);
+        TypeSpan {
+            start,
+            len: slice.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn push_insts(&mut self, slice: &[Inst]) -> InstSpan {
+        if slice.is_empty() {
+            return InstSpan::EMPTY;
+        }
+        let start = self.insts.len() as u32;
+        self.insts.extend_from_slice(slice);
+        InstSpan {
+            start,
+            len: slice.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn push_edges(&mut self, slice: &[Edge]) -> EdgeSpan {
+        if slice.is_empty() {
+            return EdgeSpan::EMPTY;
+        }
+        let start = self.edges.len() as u32;
+        self.edges.extend_from_slice(slice);
+        EdgeSpan {
+            start,
+            len: slice.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn push_cap_call(&mut self, c: CapCall) -> u32 {
+        let idx = self.cap_calls.len() as u32;
+        self.cap_calls.push(c);
+        idx
+    }
+
+    #[inline]
+    pub fn push_shuffle(&mut self, lanes: [u8; 16]) -> u32 {
+        let idx = self.shuffles.len() as u32;
+        self.shuffles.push(lanes);
+        idx
+    }
+
+    #[inline]
+    pub fn push_sym(&mut self, name: &[u8]) -> ByteSpan {
+        if name.is_empty() {
+            return ByteSpan::EMPTY;
+        }
+        let start = self.syms.len() as u32;
+        self.syms.extend_from_slice(name);
+        ByteSpan {
+            start,
+            len: name.len() as u32,
+        }
+    }
+
+    /// Append a complete basic block and return its [`BlockIdx`].
+    pub fn push_block(
+        &mut self,
+        parent: BlockIdx,
+        params: &[ValType],
+        insts: &[Inst],
+        term: Terminator,
+    ) -> BlockIdx {
+        let bi = self.blocks.len() as BlockIdx;
+        let params = self.push_types(params);
+        let insts = self.push_insts(insts);
+        self.blocks.push(Block {
+            parent,
+            params,
+            insts,
+            term,
+        });
+        bi
+    }
+
+    #[inline]
+    pub fn call(&mut self, func: FuncIdx, args: &[ValIdx]) -> Inst {
+        let args = self.push_vals(args);
+        Inst::Call { func, args }
+    }
+
+    #[inline]
+    pub fn call_indirect(&mut self, ty: u32, idx: ValIdx, args: &[ValIdx]) -> Inst {
+        let args = self.push_vals(args);
+        Inst::CallIndirect { ty, idx, args }
+    }
+
+    #[inline]
+    pub fn cap_call_inst(
+        &mut self,
+        type_id: u32,
+        op: u32,
+        sig: u32,
+        handle: ValIdx,
+        args: &[ValIdx],
+    ) -> Inst {
+        let args = self.push_vals(args);
+        let idx = self.push_cap_call(CapCall {
+            type_id,
+            op,
+            handle,
+            args,
+        });
+        Inst::CapCall { sig, idx }
+    }
+
+    #[inline]
+    pub fn call_import(&mut self, import: u32, op: u32, args: &[ValIdx]) -> Inst {
+        let args = self.push_vals(args);
+        Inst::CallImport { import, op, args }
+    }
+
+    #[inline]
+    pub fn call_sym(&mut self, import: u32, handle: ValIdx, args: &[ValIdx]) -> Inst {
+        let args = self.push_vals(args);
+        Inst::CallSym {
+            import,
+            handle,
+            args,
+        }
+    }
+
+    #[inline]
+    pub fn call_import_dyn(&mut self, ty: u32, op: u32, handle: ValIdx, args: &[ValIdx]) -> Inst {
+        let args = self.push_vals(args);
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        }
+    }
+
+    #[inline]
+    pub fn data_sym(&mut self, name: &[u8], addend: i64, tls: bool) -> Inst {
+        let name = self.push_sym(name);
+        Inst::DataSym { name, addend, tls }
+    }
+
+    #[inline]
+    pub fn ref_sym(&mut self, name: &[u8]) -> Inst {
+        let name = self.push_sym(name);
+        Inst::RefSym { name }
+    }
+
+    #[inline]
+    pub fn shuffle_inst(&mut self, lanes: [u8; 16], a: ValIdx, b: ValIdx) -> Inst {
+        let lanes = self.push_shuffle(lanes);
+        Inst::Shuffle { lanes, a, b }
+    }
+
+    #[inline]
+    pub fn br(&mut self, target: BlockIdx, args: &[ValIdx]) -> Terminator {
+        let args = self.push_vals(args);
+        Terminator::Br { target, args }
+    }
+
+    #[inline]
+    pub fn br_if(
+        &mut self,
+        cond: ValIdx,
+        then_blk: BlockIdx,
+        then_args: &[ValIdx],
+        else_blk: BlockIdx,
+        else_args: &[ValIdx],
+    ) -> Terminator {
+        let then_args = self.push_vals(then_args);
+        let else_args = self.push_vals(else_args);
+        Terminator::BrIf {
+            cond,
+            then_blk,
+            then_args,
+            else_blk,
+            else_args,
+        }
+    }
+
+    pub fn br_table(
+        &mut self,
+        idx: ValIdx,
+        targets: &[(BlockIdx, &[ValIdx])],
+        default: (BlockIdx, &[ValIdx]),
+    ) -> Terminator {
+        let start = self.edges.len() as u32;
+        for &(t, args) in targets {
+            let span = self.push_vals(args);
+            self.edges.push((t, span));
+        }
+        let targets = EdgeSpan {
+            start,
+            len: targets.len() as u32,
+        };
+        let default = (default.0, self.push_vals(default.1));
+        Terminator::BrTable {
+            idx,
+            targets,
+            default,
+        }
+    }
+
+    #[inline]
+    pub fn ret(&mut self, vals: &[ValIdx]) -> Terminator {
+        Terminator::Return(self.push_vals(vals))
+    }
+
+    #[inline]
+    pub fn return_call(&mut self, func: FuncIdx, args: &[ValIdx]) -> Terminator {
+        let args = self.push_vals(args);
+        Terminator::ReturnCall { func, args }
+    }
+
+    #[inline]
+    pub fn return_call_indirect(&mut self, ty: u32, idx: ValIdx, args: &[ValIdx]) -> Terminator {
+        let args = self.push_vals(args);
+        Terminator::ReturnCallIndirect { ty, idx, args }
+    }
+
+    // ---- Deep-copy helpers (guarantee non-aliasing spans across functions or within a func) ----
+
+    /// Copy an [`Inst`] whose spans live in `src` into `self`'s pools, producing a fresh owned
+    /// [`Inst`] with non-aliasing spans.
+    pub fn copy_inst_from(&mut self, inst: Inst, src: FuncPools<'_>) -> Inst {
+        match inst {
+            Inst::Call { func, args } => Inst::Call {
+                func,
+                args: self.push_vals(src.vals(args)),
+            },
+            Inst::RefSym { name } => Inst::RefSym {
+                name: self.push_sym(src.sym(name)),
+            },
+            Inst::CallIndirect { ty, idx, args } => Inst::CallIndirect {
+                ty,
+                idx,
+                args: self.push_vals(src.vals(args)),
+            },
+            Inst::CapCall { sig, idx } => {
+                let c = *src.cap_call(idx);
+                let args = self.push_vals(src.vals(c.args));
+                let idx = self.push_cap_call(CapCall { args, ..c });
+                Inst::CapCall { sig, idx }
+            }
+            Inst::CallImport { import, op, args } => Inst::CallImport {
+                import,
+                op,
+                args: self.push_vals(src.vals(args)),
+            },
+            Inst::CallSym {
+                import,
+                handle,
+                args,
+            } => Inst::CallSym {
+                import,
+                handle,
+                args: self.push_vals(src.vals(args)),
+            },
+            Inst::DataSym { name, addend, tls } => Inst::DataSym {
+                name: self.push_sym(src.sym(name)),
+                addend,
+                tls,
+            },
+            Inst::CallImportDyn {
+                ty,
+                op,
+                handle,
+                args,
+            } => Inst::CallImportDyn {
+                ty,
+                op,
+                handle,
+                args: self.push_vals(src.vals(args)),
+            },
+            Inst::Shuffle { lanes, a, b } => Inst::Shuffle {
+                lanes: self.push_shuffle(*src.shuffle(lanes)),
+                a,
+                b,
+            },
+            other => other,
+        }
+    }
+
+    /// Copy a [`Terminator`] whose spans live in `src` into `self`'s pools, producing a fresh
+    /// [`Terminator`] with non-aliasing spans.
+    pub fn copy_term_from(&mut self, term: Terminator, src: FuncPools<'_>) -> Terminator {
+        match term {
+            Terminator::Br { target, args } => Terminator::Br {
+                target,
+                args: self.push_vals(src.vals(args)),
+            },
+            Terminator::BrIf {
+                cond,
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+            } => Terminator::BrIf {
+                cond,
+                then_blk,
+                then_args: self.push_vals(src.vals(then_args)),
+                else_blk,
+                else_args: self.push_vals(src.vals(else_args)),
+            },
+            Terminator::BrTable {
+                idx,
+                targets,
+                default,
+            } => {
+                let ts = src.edges(targets);
+                let start = self.edges.len() as u32;
+                for &(t, args) in ts {
+                    let span = self.push_vals(src.vals(args));
+                    self.edges.push((t, span));
+                }
+                let targets = EdgeSpan {
+                    start,
+                    len: ts.len() as u32,
+                };
+                let default = (default.0, self.push_vals(src.vals(default.1)));
+                Terminator::BrTable {
+                    idx,
+                    targets,
+                    default,
+                }
+            }
+            Terminator::Return(args) => Terminator::Return(self.push_vals(src.vals(args))),
+            Terminator::ReturnCall { func, args } => Terminator::ReturnCall {
+                func,
+                args: self.push_vals(src.vals(args)),
+            },
+            Terminator::ReturnCallIndirect { ty, idx, args } => Terminator::ReturnCallIndirect {
+                ty,
+                idx,
+                args: self.push_vals(src.vals(args)),
+            },
+            other => other,
+        }
+    }
+
+    /// Duplicate an [`Inst`] already in `self` with freshly allocated non-aliasing spans.
+    pub fn clone_inst(&mut self, inst: Inst) -> Inst {
+        match inst {
+            Inst::Call { func, args } => Inst::Call {
+                func,
+                args: self.dup_vals(args),
+            },
+            Inst::RefSym { name } => Inst::RefSym {
+                name: self.dup_sym(name),
+            },
+            Inst::CallIndirect { ty, idx, args } => Inst::CallIndirect {
+                ty,
+                idx,
+                args: self.dup_vals(args),
+            },
+            Inst::CapCall { sig, idx } => {
+                let c = self.cap_calls[idx as usize];
+                let args = self.dup_vals(c.args);
+                let idx = self.push_cap_call(CapCall { args, ..c });
+                Inst::CapCall { sig, idx }
+            }
+            Inst::CallImport { import, op, args } => Inst::CallImport {
+                import,
+                op,
+                args: self.dup_vals(args),
+            },
+            Inst::CallSym {
+                import,
+                handle,
+                args,
+            } => Inst::CallSym {
+                import,
+                handle,
+                args: self.dup_vals(args),
+            },
+            Inst::DataSym { name, addend, tls } => Inst::DataSym {
+                name: self.dup_sym(name),
+                addend,
+                tls,
+            },
+            Inst::CallImportDyn {
+                ty,
+                op,
+                handle,
+                args,
+            } => Inst::CallImportDyn {
+                ty,
+                op,
+                handle,
+                args: self.dup_vals(args),
+            },
+            Inst::Shuffle { lanes, a, b } => Inst::Shuffle {
+                lanes: self.push_shuffle(self.shuffles[lanes as usize]),
+                a,
+                b,
+            },
+            other => other,
+        }
+    }
+
+    /// Duplicate a [`Terminator`] already in `self` with freshly allocated non-aliasing spans.
+    pub fn clone_term(&mut self, term: Terminator) -> Terminator {
+        match term {
+            Terminator::Br { target, args } => Terminator::Br {
+                target,
+                args: self.dup_vals(args),
+            },
+            Terminator::BrIf {
+                cond,
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+            } => Terminator::BrIf {
+                cond,
+                then_blk,
+                then_args: self.dup_vals(then_args),
+                else_blk,
+                else_args: self.dup_vals(else_args),
+            },
+            Terminator::BrTable {
+                idx,
+                targets,
+                default,
+            } => {
+                let start = self.edges.len() as u32;
+                for i in targets.range() {
+                    let (t, args) = self.edges[i];
+                    let span = self.dup_vals(args);
+                    self.edges.push((t, span));
+                }
+                let targets = EdgeSpan {
+                    start,
+                    len: targets.len,
+                };
+                let default = (default.0, self.dup_vals(default.1));
+                Terminator::BrTable {
+                    idx,
+                    targets,
+                    default,
+                }
+            }
+            Terminator::Return(args) => Terminator::Return(self.dup_vals(args)),
+            Terminator::ReturnCall { func, args } => Terminator::ReturnCall {
+                func,
+                args: self.dup_vals(args),
+            },
+            Terminator::ReturnCallIndirect { ty, idx, args } => Terminator::ReturnCallIndirect {
+                ty,
+                idx,
+                args: self.dup_vals(args),
+            },
+            other => other,
+        }
+    }
+
+    fn dup_vals(&mut self, span: ValSpan) -> ValSpan {
+        if span.is_empty() {
+            return ValSpan::EMPTY;
+        }
+        let start = self.vals.len() as u32;
+        self.vals.extend_from_within(span.range());
+        ValSpan {
+            start,
+            len: span.len,
+        }
+    }
+
+    fn dup_sym(&mut self, span: ByteSpan) -> ByteSpan {
+        if span.is_empty() {
+            return ByteSpan::EMPTY;
+        }
+        let start = self.syms.len() as u32;
+        self.syms.extend_from_within(span.range());
+        ByteSpan {
+            start,
+            len: span.len,
+        }
+    }
+
+    // ---- In-place block / terminator mutation helpers ----
+
+    /// Replace block `bi`'s parameter list with `params`.
+    pub fn replace_block_params(&mut self, bi: usize, params: &[ValType]) {
+        self.blocks[bi].params = self.push_types(params);
+    }
+
+    /// Replace block `bi`'s instruction list with `insts`.
+    pub fn replace_block_insts(&mut self, bi: usize, insts: &[Inst]) {
+        self.blocks[bi].insts = self.push_insts(insts);
+    }
+
+    /// Keep block `bi`'s parameter `j` iff `keep(j)` is true (in-place compaction of its span).
+    pub fn retain_block_params(&mut self, bi: usize, mut keep: impl FnMut(usize) -> bool) {
+        let span = self.blocks[bi].params;
+        let lo = span.start as usize;
+        let mut write = lo;
+        for j in 0..span.len() {
+            if keep(j) {
+                self.types[write] = self.types[lo + j];
+                write += 1;
+            }
+        }
+        self.blocks[bi].params.len = (write - lo) as u32;
+    }
+
+    /// Keep an edge argument in block `bi`'s terminator iff `keep(successor, position)` is true
+    /// (in-place compaction of each argument span).
+    pub fn retain_term_edge_args(
+        &mut self,
+        bi: usize,
+        mut keep: impl FnMut(BlockIdx, usize) -> bool,
+    ) {
+        let trim = |vals: &mut [ValIdx],
+                    target: BlockIdx,
+                    span: &mut ValSpan,
+                    keep: &mut dyn FnMut(BlockIdx, usize) -> bool| {
+            let lo = span.start as usize;
+            let mut write = lo;
+            for j in 0..span.len() {
+                if keep(target, j) {
+                    vals[write] = vals[lo + j];
+                    write += 1;
+                }
+            }
+            span.len = (write - lo) as u32;
+        };
+        let vals = &mut self.vals;
+        let edges = &mut self.edges;
+        match &mut self.blocks[bi].term {
+            Terminator::Br { target, args } => trim(vals, *target, args, &mut keep),
+            Terminator::BrIf {
+                then_blk,
+                then_args,
+                else_blk,
+                else_args,
+                ..
+            } => {
+                trim(vals, *then_blk, then_args, &mut keep);
+                trim(vals, *else_blk, else_args, &mut keep);
+            }
+            Terminator::BrTable {
+                targets, default, ..
+            } => {
+                for (t, args) in targets.slice_mut(edges) {
+                    trim(vals, *t, args, &mut keep);
+                }
+                trim(vals, default.0, &mut default.1, &mut keep);
+            }
+            Terminator::Return(_)
+            | Terminator::ReturnCall { .. }
+            | Terminator::ReturnCallIndirect { .. }
+            | Terminator::LongJmp { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
+
+    /// Repack every flat pool tightly in block order, dropping any dead spans left by mutations.
+    pub fn compact(&mut self) {
+        let mut out = Func {
+            params: core::mem::take(&mut self.params),
+            results: core::mem::take(&mut self.results),
+            blocks: Vec::with_capacity(self.blocks.len()),
+            types: Vec::with_capacity(self.types.len()),
+            insts: Vec::with_capacity(self.insts.len()),
+            vals: Vec::with_capacity(self.vals.len()),
+            edges: Vec::with_capacity(self.edges.len()),
+            cap_calls: Vec::with_capacity(self.cap_calls.len()),
+            shuffles: Vec::with_capacity(self.shuffles.len()),
+            syms: Vec::with_capacity(self.syms.len()),
+        };
+        let pools = self.pools();
+        for b in &self.blocks {
+            let params = out.push_types(b.params.slice(&self.types));
+            let inst_lo = out.insts.len() as u32;
+            for &inst in b.insts.slice(&self.insts) {
+                let copied = out.copy_inst_from(inst, pools);
+                out.insts.push(copied);
+            }
+            let insts = InstSpan {
+                start: inst_lo,
+                len: (out.insts.len() as u32) - inst_lo,
+            };
+            let term = out.copy_term_from(b.term, pools);
+            out.blocks.push(Block {
+                parent: b.parent,
+                params,
+                insts,
+                term,
+            });
+        }
+        *self = out;
+    }
+
+    /// Iterate every live instruction across all blocks in order.
+    #[inline]
+    pub fn iter_insts(&self) -> impl Iterator<Item = &Inst> {
+        self.blocks.iter().flat_map(|b| self.insts_of(b))
+    }
+
     /// Whether this function uses any §12 fiber/thread/futex op (`cont.*`, `thread.*`,
-    /// `atomic.wait`/`notify`). The single source of truth for backends that must agree on
-    /// rejecting concurrency in a context that cannot host it — e.g. a §14 JIT child (no
-    /// per-child runtimes). A guest-submitted `Jit`-capability unit is now a *finer* gate — it
-    /// admits fibers and rejects only threads/futex ([`uses_threads`](Func::uses_threads) `||`
-    /// [`uses_futex`](Func::uses_futex)), DESIGN.md §22 "Concurrency" (renegotiated 2026-07-30) —
-    /// so this whole-set predicate is no longer what that path uses.
+    /// `atomic.wait`/`notify`).
     pub fn uses_concurrency(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    Inst::ContNew { .. }
-                        | Inst::ContResume { .. }
-                        | Inst::Suspend { .. }
-                        | Inst::ThreadSpawn { .. }
-                        | Inst::ThreadJoin { .. }
-                        | Inst::MemoryWait { .. }
-                        | Inst::MemoryNotify { .. }
-                )
-            })
+        self.iter_insts().any(|i| {
+            matches!(
+                i,
+                Inst::ContNew { .. }
+                    | Inst::ContResume { .. }
+                    | Inst::Suspend { .. }
+                    | Inst::ThreadSpawn { .. }
+                    | Inst::ThreadJoin { .. }
+                    | Inst::MemoryWait { .. }
+                    | Inst::MemoryNotify { .. }
+            )
         })
     }
 
-    /// Whether this function contains a **fiber** op (`cont.new`/`cont.resume`/`suspend`) — the
-    /// scheduling primitives a guest-submitted `Jit` unit **may** host: they switch stacks *within*
-    /// the domain, on the caller's thread, so a unit that runs its own scheduler to completion never
-    /// parks across the synchronous `call.cap` it runs inside (DESIGN.md §22 "Concurrency"). Split
-    /// out of [`uses_concurrency`](Func::uses_concurrency) so the submitted-unit gate can admit
-    /// fibers while still rejecting threads/futex.
+    /// Whether this function contains a **fiber** op (`cont.new`/`cont.resume`/`suspend`).
     pub fn uses_fibers(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. }
-                )
-            })
+        self.iter_insts().any(|i| {
+            matches!(
+                i,
+                Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. }
+            )
         })
     }
 
-    /// Whether this function contains a **vCPU/thread** op (`thread.spawn`/`thread.join`) — real OS
-    /// threads (§12 vCPUs). A submitted `Jit` unit **may** host these once **installed** into a
-    /// thread-hosting domain (CONSOLIDATION.md §11 — installed code runs in the caller's frames on the
-    /// scheduler seam); an **invoked** unit still may not (its sealed `run_invoke` is seam-free, so a
-    /// thread op CapFaults). Split out for the submitted-unit gate (`define_extra`'s null-thunk check /
-    /// the invoke-dispatch seam gate).
+    /// Whether this function contains a **vCPU/thread** op (`thread.spawn`/`thread.join`).
     pub fn uses_threads(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. }))
-        })
+        self.iter_insts()
+            .any(|i| matches!(i, Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. }))
     }
 
-    /// Whether this function names a function of its own module by index: `ref.func`, or the entry
-    /// of a `thread.spawn`. A §22 unit with such a function has its functions installed into the
-    /// domain's `call.dyn` table, so the index reaches the unit's function rather than module 0's
-    /// (DESIGN.md §22 "Unit-own funcrefs"). Every engine installs on this one test, so they fill the
-    /// same slots.
+    /// Whether this function names a function of its own module by index (`ref.func` or
+    /// `thread.spawn`).
     pub fn names_own_funcs(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::RefFunc { .. } | Inst::ThreadSpawn { .. }))
-        })
+        self.iter_insts()
+            .any(|i| matches!(i, Inst::RefFunc { .. } | Inst::ThreadSpawn { .. }))
     }
 
     /// Whether this function contains a fiber or thread **scheduling** op (`cont.*`, `suspend`,
-    /// `thread.spawn`/`join`) — [`uses_concurrency`](Func::uses_concurrency) minus the futex ops
-    /// (`atomic.wait`/`notify`). A §14 JIT child gets no per-child fiber/thread runtime (rejected),
-    /// but *can* wait/notify against its parent domain's shared futex — the granted-children
-    /// pipeline rendezvous — so the child compile distinguishes the two.
+    /// `thread.spawn`/`join`).
     pub fn uses_fibers_or_threads(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    Inst::ContNew { .. }
-                        | Inst::ContResume { .. }
-                        | Inst::Suspend { .. }
-                        | Inst::ThreadSpawn { .. }
-                        | Inst::ThreadJoin { .. }
-                )
-            })
+        self.iter_insts().any(|i| {
+            matches!(
+                i,
+                Inst::ContNew { .. }
+                    | Inst::ContResume { .. }
+                    | Inst::Suspend { .. }
+                    | Inst::ThreadSpawn { .. }
+                    | Inst::ThreadJoin { .. }
+            )
         })
     }
 
-    /// Whether this function issues a static `Instantiator.instantiate_rec` (`call.cap 6 17` — the
-    /// one spawn form, placed detached, #1863). See [`Module::spawns_detached`].
+    /// Whether this function issues a static `Instantiator.instantiate_rec`.
     pub fn spawns_detached(&self) -> bool {
         self.issues_instantiator(&[0])
     }
 
     /// Whether this function issues a static `Instantiator` op among `ops`.
     fn issues_instantiator(&self, ops: &[u32]) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(i, Inst::CapCall(c) if c.type_id == cap_id::INSTANTIATOR && ops.contains(&c.op))
-            })
+        self.iter_insts().any(|i| match *i {
+            Inst::CapCall { idx, .. } => {
+                let c = &self.cap_calls[idx as usize];
+                c.type_id == cap_id::INSTANTIATOR && ops.contains(&c.op)
+            }
+            _ => false,
         })
     }
 
-    /// Whether this function uses a §12 op other than `atomic.wait`: a fiber or thread op, or
-    /// `notify` ([`uses_concurrency`](Func::uses_concurrency) minus the wait). A process image whose
-    /// only §12 op is the wait runs on one vCPU, and its waits only park it: a host whose cross-tier
-    /// bounces can park runs them in one (#2050), as it runs a pipe read.
+    /// Whether this function uses a §12 op other than `atomic.wait`.
     pub fn uses_concurrency_besides_wait(&self) -> bool {
         self.uses_fibers_or_threads()
-            || self.blocks.iter().any(|b| {
-                b.insts
-                    .iter()
-                    .any(|i| matches!(i, Inst::MemoryNotify { .. }))
-            })
+            || self
+                .iter_insts()
+                .any(|i| matches!(i, Inst::MemoryNotify { .. }))
     }
 
-    /// Whether this function contains a futex op (`atomic.wait`/`notify`). Split out of
-    /// [`uses_concurrency`](Func::uses_concurrency) for the §14 JIT child compile: waits/notifies
-    /// are allowed when the child shares its parent domain's futex, rejected otherwise.
+    /// Whether this function contains a futex op (`atomic.wait`/`notify`).
     pub fn uses_futex(&self) -> bool {
-        self.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i, Inst::MemoryWait { .. } | Inst::MemoryNotify { .. }))
-        })
+        self.iter_insts()
+            .any(|i| matches!(i, Inst::MemoryWait { .. } | Inst::MemoryNotify { .. }))
     }
 
-    /// Whether this function contains a `suspend` op ([`Inst::Suspend`]) — the *yielding* half of
-    /// the fiber family, split out of [`uses_fibers`](Func::uses_fibers) the way
-    /// [`uses_futex`](Func::uses_futex) is split out of
-    /// [`uses_concurrency`](Func::uses_concurrency).
-    ///
-    /// `cont.new`/`cont.resume` create and drive a fiber and are self-contained: whoever runs them
-    /// owns both sides. `suspend` is the one that needs a *resumer already on the stack* — so a
-    /// function reached where no fiber is active (a cross-tier bounce entry, whose nested drive has
-    /// an empty resume chain) can run the other two but not this one. #1370.
+    /// Whether this function contains a `suspend` op ([`Inst::Suspend`]).
     pub fn uses_suspend(&self) -> bool {
-        self.blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Suspend { .. })))
+        self.iter_insts().any(|i| matches!(i, Inst::Suspend { .. }))
     }
 
-    /// #2877 — whether this function takes `setjmp` checkpoints (it contains an [`Inst::SetJmp`]):
-    /// each of its activations owns the checkpoints it took, which die when it exits. The engines drop
-    /// them at each of its exits, and the inliner keeps it whole, since inlining it would move its
-    /// checkpoints into its caller's activation and so outlive its return.
+    /// #2877 — whether this function takes `setjmp` checkpoints (it contains an [`Inst::SetJmp`]).
     pub fn takes_checkpoints(&self) -> bool {
-        self.blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. })))
+        self.iter_insts().any(|i| matches!(i, Inst::SetJmp { .. }))
     }
 
-    /// Whether this function contains any `setjmp`/`longjmp` op ([`Inst::SetJmp`]/[`Terminator::LongJmp`]).
-    /// Used to reject a §14 JIT child that uses `setjmp` (no per-child `setjmp` runtime yet — like
-    /// `uses_concurrency` for fibers/threads).
+    /// Whether this function contains any `setjmp`/`longjmp` op.
     pub fn uses_setjmp(&self) -> bool {
         self.blocks.iter().any(|b| {
             matches!(b.term, Terminator::LongJmp { .. })
-                || b.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. }))
+                || self
+                    .insts_of(b)
+                    .iter()
+                    .any(|i| matches!(i, Inst::SetJmp { .. }))
         })
     }
 }
 
 /// The block params of a function that only forward a value (#2448).
-///
-/// Block-local SSA (D1, D32) makes every value live across a block one of its params, so most of a
-/// large function's params only pass on a value that a block dominating theirs defined: every edge
-/// into such a param passes it that value, or the param itself. A backend may take the param as the
-/// value, with no phi and no copy. That is sound for the reason trivial-phi removal is: the value's
-/// block dominates the param's. Cranelift's `remove_constant_phis` finds the same set. Only edges
-/// from reachable blocks count. A param of the entry block, or of a block nothing reaches, is its own.
 pub struct Forwards {
     /// Each block's first param's place in `src`, then one past the last block's last.
     first: Vec<u32>,
@@ -3722,17 +4887,11 @@ pub struct Forwards {
 }
 
 impl Forwards {
-    /// A param that is its own value.
     const OWN: u32 = u32::MAX;
-    /// A param no edge has spoken for yet (only while [`Func::forwards`] runs).
     const UNKNOWN: u32 = u32::MAX - 1;
-    /// Passes over a function before the analysis gives up and calls every param its own. A pass
-    /// costs one look at each edge argument; real code settles in a few.
     const PASSES: usize = 32;
 
-    /// The flat [`ValIdx`] block `b`'s param `i` forwards (a param that is its own, or an
-    /// instruction result), or `None` for a param that is its own or that the block does not have
-    /// (an edge's extra argument stays an argument).
+    /// The flat [`ValIdx`] block `b`'s param `i` forwards, or `None` if it is its own.
     pub fn source(&self, b: usize, i: usize) -> Option<ValIdx> {
         let (lo, hi) = (
             *self.first.get(b)? as usize,
@@ -3759,7 +4918,7 @@ impl Func {
         for b in &self.blocks {
             starts.push(next);
             next += b.params.len() as u32;
-            for inst in &b.insts {
+            for inst in self.insts_of(b) {
                 next += inst.result_count(fn_results, imports, types) as u32;
             }
         }
@@ -3781,7 +4940,7 @@ impl Func {
             let bi = bi as BlockIdx;
             starts.push(def_blk.len() as ValIdx);
             def_blk.resize(def_blk.len() + b.params.len(), bi);
-            for inst in &b.insts {
+            for inst in self.insts_of(b) {
                 let n = inst.result_count(fn_results, imports, types);
                 def_blk.resize(def_blk.len() + n, bi);
             }
@@ -3791,11 +4950,6 @@ impl Func {
     }
 
     /// This function's block params that only forward a value ([`Forwards`]).
-    ///
-    /// A fixpoint over the edges from reachable blocks, in reverse postorder. Operands are
-    /// function-flat [`ValIdx`]es (`#3496`). An argument that names a block param stands for what
-    /// that param forwards, or for the param once it is its own. A param whose arguments, its own
-    /// aside, all stand for one value forwards it; two values make it its own.
     pub fn forwards(
         &self,
         fn_results: &[usize],
@@ -3825,7 +4979,6 @@ impl Func {
                 src: vec![Forwards::OWN; total_params],
             };
         }
-        // Map each flat ValIdx to its index in `src` if it is a block param, else `u32::MAX`.
         let mut param_slot = vec![u32::MAX; total_vals];
         for (b, blk) in self.blocks.iter().enumerate() {
             let v0 = starts[b] as usize;
@@ -3836,7 +4989,6 @@ impl Func {
                 }
             }
         }
-        // The blocks reachable from the entry, in reverse postorder.
         let mut reach = vec![false; n];
         let mut post = Vec::with_capacity(n);
         let mut into: Vec<(BlockIdx, &[ValIdx])> = Vec::new();
@@ -3844,7 +4996,7 @@ impl Func {
         reach[0] = true;
         while let Some(top) = stack.last_mut() {
             let (b, k) = *top;
-            match self.blocks[b].term.edge(k) {
+            match self.blocks[b].term.edge(&self.vals, &self.edges, k) {
                 Some((t, args)) => {
                     top.1 += 1;
                     let t = t as usize;
@@ -3958,7 +5110,7 @@ impl Func {
                 continue;
             }
             let mut k = 0;
-            while let Some((t, args)) = blk.term.edge(k) {
+            while let Some((t, args)) = blk.term.edge(&self.vals, &self.edges, k) {
                 k += 1;
                 let Some(tb) = self.blocks.get(t as usize) else {
                     continue;
@@ -4985,20 +6137,14 @@ mod effects_tests {
         for inst in [
             Inst::Call {
                 func: 0,
-                args: vec![].into(),
+                args: ValSpan::EMPTY,
             },
-            Inst::CallIndirect(Box::new(CallIndirect {
-                ty: 0, // #922: only effects() is tested here; the sig is never resolved
+            Inst::CallIndirect {
+                ty: 0,
                 idx: 0,
-                args: vec![].into(),
-            })),
-            Inst::CapCall(Box::new(CapCall {
-                type_id: 0,
-                op: 0,
-                sig: 0, // #922: only effects() is tested here; the sig is never resolved
-                handle: 0,
-                args: vec![].into(),
-            })),
+                args: ValSpan::EMPTY,
+            },
+            Inst::CapCall { sig: 0, idx: 0 },
             Inst::ContResume {
                 k: 0,
                 arg: 1,
@@ -5015,9 +6161,6 @@ mod effects_tests {
 
     #[test]
     fn ambient_intrinsics_carry_a_side_effect_but_no_guest_memory() {
-        // `vcpu.tls` reads or writes *runtime* state, not guest memory. (The `self.*`
-        // reflection ops are now `call.cap CAP_SELF` and take the generic full-clobber `CapCall`
-        // effects.)
         let tls = Inst::VcpuTlsGet.effects();
         assert!(tls.side_effect && !tls.reads_mem && !tls.writes_mem && !tls.can_trap);
         assert!(!tls.removable_if_dead());
@@ -5025,7 +6168,6 @@ mod effects_tests {
 
     #[test]
     fn pure_implies_removable_for_every_representative() {
-        // The load-bearing invariant every pass leans on: a pure op is always removable-if-dead.
         for inst in [
             Inst::ConstI32(1),
             Inst::IntUn {
@@ -5056,49 +6198,33 @@ mod effects_tests {
 mod forwards_tests {
     use super::*;
 
-    fn blk(params: usize, consts: usize, term: Terminator) -> Block {
-        Block {
-            parent: 0,
-            params: vec![ValType::I32; params],
-            insts: (0..consts).map(|_| Inst::ConstI32(0)).collect(),
-            term,
-        }
+    enum TermSpec<'a> {
+        Br(BlockIdx, &'a [ValIdx]),
+        BrIf(ValIdx, (BlockIdx, &'a [ValIdx]), (BlockIdx, &'a [ValIdx])),
+        Ret(&'a [ValIdx]),
     }
 
-    fn br(target: BlockIdx, args: &[ValIdx]) -> Terminator {
-        Terminator::Br {
-            target,
-            args: args.to_vec(),
+    fn build_func(specs: &[(usize, usize, TermSpec<'_>)]) -> Func {
+        let mut f = Func::new(vec![ValType::I32; specs[0].0], Vec::new());
+        for &(np, nc, ref ts) in specs {
+            let params = vec![ValType::I32; np];
+            let insts = vec![Inst::ConstI32(0); nc];
+            let term = match *ts {
+                TermSpec::Br(t, a) => f.br(t, a),
+                TermSpec::BrIf(c, t, e) => f.br_if(c, t.0, t.1, e.0, e.1),
+                TermSpec::Ret(v) => f.ret(v),
+            };
+            f.push_block(0, &params, &insts, term);
         }
-    }
-
-    fn br_if(cond: ValIdx, t: (BlockIdx, &[ValIdx]), e: (BlockIdx, &[ValIdx])) -> Terminator {
-        Terminator::BrIf {
-            cond,
-            then_blk: t.0,
-            then_args: t.1.to_vec(),
-            else_blk: e.0,
-            else_args: e.1.to_vec(),
-        }
-    }
-
-    fn func(blocks: Vec<Block>) -> Func {
-        Func {
-            params: blocks[0].params.clone(),
-            results: Vec::new(),
-            blocks,
-        }
+        f
     }
 
     #[test]
     fn a_chain_forwards_to_the_value_and_the_entry_param() {
-        // b0(v0): v1=c; br b1(v1, v0)
-        // b1(v2, v3): br b2(v2, v3)
-        // b2(v4, v5): return
-        let f = func(vec![
-            blk(1, 1, br(1, &[1, 0])),
-            blk(2, 0, br(2, &[2, 3])),
-            blk(2, 0, Terminator::Return(Vec::new())),
+        let f = build_func(&[
+            (1, 1, TermSpec::Br(1, &[1, 0])),
+            (2, 0, TermSpec::Br(2, &[2, 3])),
+            (2, 0, TermSpec::Ret(&[])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(0, 0), None, "an entry param is its own");
@@ -5112,13 +6238,10 @@ mod forwards_tests {
 
     #[test]
     fn a_function_of_phis_forwards_nothing() {
-        // b0(v0): v1=c; br_if v0 b1(v1) b1(v0)
-        // b1(v2): v3=d; br_if v2 b1(v3) b2()
-        // b2(): return
-        let f = func(vec![
-            blk(1, 1, br_if(0, (1, &[1]), (1, &[0]))),
-            blk(1, 1, br_if(2, (1, &[3]), (2, &[]))),
-            blk(0, 0, Terminator::Return(Vec::new())),
+        let f = build_func(&[
+            (1, 1, TermSpec::BrIf(0, (1, &[1]), (1, &[0]))),
+            (1, 1, TermSpec::BrIf(2, (1, &[3]), (2, &[]))),
+            (0, 0, TermSpec::Ret(&[])),
         ]);
         assert_eq!(
             f.forwards(&[], &[], &[]).source(1, 0),
@@ -5129,14 +6252,11 @@ mod forwards_tests {
 
     #[test]
     fn a_cycle_whose_params_each_meet_two_arguments_is_its_own() {
-        // b0(v0): v1=c; br_if v0 b1(v1) b2(v1)
-        // b1(v2): br b2(v2)
-        // b2(v3): br_if v3 b1(v3) b3()
-        let f = func(vec![
-            blk(1, 1, br_if(0, (1, &[1]), (2, &[1]))),
-            blk(1, 0, br(2, &[2])),
-            blk(1, 0, br_if(3, (1, &[3]), (3, &[]))),
-            blk(0, 0, Terminator::Return(Vec::new())),
+        let f = build_func(&[
+            (1, 1, TermSpec::BrIf(0, (1, &[1]), (2, &[1]))),
+            (1, 0, TermSpec::Br(2, &[2])),
+            (1, 0, TermSpec::BrIf(3, (1, &[3]), (3, &[]))),
+            (0, 0, TermSpec::Ret(&[])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(1, 0), None);
@@ -5145,15 +6265,11 @@ mod forwards_tests {
 
     #[test]
     fn a_loop_forwards_its_invariant_and_keeps_its_counter() {
-        // b0(v0): v1=c; br b1(v1, v0)
-        // b1(v2=inv, v3=n): br_if v3 b2(v2, v3) b3(v2)
-        // b2(v4=inv, v5=n): v6=m; br b1(v4, v6)
-        // b3(v7=inv): return v7
-        let f = func(vec![
-            blk(1, 1, br(1, &[1, 0])),
-            blk(2, 0, br_if(3, (2, &[2, 3]), (3, &[2]))),
-            blk(2, 1, br(1, &[4, 6])),
-            blk(1, 0, Terminator::Return(vec![7])),
+        let f = build_func(&[
+            (1, 1, TermSpec::Br(1, &[1, 0])),
+            (2, 0, TermSpec::BrIf(3, (2, &[2, 3]), (3, &[2]))),
+            (2, 1, TermSpec::Br(1, &[4, 6])),
+            (1, 0, TermSpec::Ret(&[7])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(1, 0), Some(1));
@@ -5165,17 +6281,12 @@ mod forwards_tests {
 
     #[test]
     fn a_join_of_two_values_is_its_own_and_is_forwarded_on() {
-        // b0(v0): v1,v2; br_if v0 b1(v1) b2(v2)
-        // b1(v3): br b3(v3)
-        // b2(v4): br b3(v4)
-        // b3(v5): br b4(v5)
-        // b4(v6): return v6
-        let f = func(vec![
-            blk(1, 2, br_if(0, (1, &[1]), (2, &[2]))),
-            blk(1, 0, br(3, &[3])),
-            blk(1, 0, br(3, &[4])),
-            blk(1, 0, br(4, &[5])),
-            blk(1, 0, Terminator::Return(vec![6])),
+        let f = build_func(&[
+            (1, 2, TermSpec::BrIf(0, (1, &[1]), (2, &[2]))),
+            (1, 0, TermSpec::Br(3, &[3])),
+            (1, 0, TermSpec::Br(3, &[4])),
+            (1, 0, TermSpec::Br(4, &[5])),
+            (1, 0, TermSpec::Ret(&[6])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(1, 0), Some(1));
@@ -5186,11 +6297,10 @@ mod forwards_tests {
 
     #[test]
     fn edges_from_unreachable_blocks_do_not_count() {
-        // b0(v0): br b1(v0) — b1(v1): return v1 — b2(v2) (unreachable): v3=c; br b1(v3)
-        let f = func(vec![
-            blk(1, 0, br(1, &[0])),
-            blk(1, 0, Terminator::Return(vec![1])),
-            blk(1, 1, br(1, &[3])),
+        let f = build_func(&[
+            (1, 0, TermSpec::Br(1, &[0])),
+            (1, 0, TermSpec::Ret(&[1])),
+            (1, 1, TermSpec::Br(1, &[3])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(1, 0), Some(0));
@@ -5203,15 +6313,11 @@ mod forwards_tests {
 
     #[test]
     fn self_loops_and_cycles_of_params_forward_what_enters_them() {
-        // b0(v0): br b1(v0)
-        // b1(v1): br_if v1 b1(v1) b2(v1)
-        // b2(v2): br_if v2 b1(v2) b3(v2)
-        // b3(v3): return v3
-        let f = func(vec![
-            blk(1, 0, br(1, &[0])),
-            blk(1, 0, br_if(1, (1, &[1]), (2, &[1]))),
-            blk(1, 0, br_if(2, (1, &[2]), (3, &[2]))),
-            blk(1, 0, Terminator::Return(vec![3])),
+        let f = build_func(&[
+            (1, 0, TermSpec::Br(1, &[0])),
+            (1, 0, TermSpec::BrIf(1, (1, &[1]), (2, &[1]))),
+            (1, 0, TermSpec::BrIf(2, (1, &[2]), (3, &[2]))),
+            (1, 0, TermSpec::Ret(&[3])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         for b in 1..4 {
@@ -5221,10 +6327,9 @@ mod forwards_tests {
 
     #[test]
     fn a_branch_back_to_the_entry_keeps_its_params() {
-        // b0(v0): v1=c; br_if v0 b0(v1) b1(v0) — b1(v2): return v2
-        let f = func(vec![
-            blk(1, 1, br_if(0, (0, &[1]), (1, &[0]))),
-            blk(1, 0, Terminator::Return(vec![2])),
+        let f = build_func(&[
+            (1, 1, TermSpec::BrIf(0, (0, &[1]), (1, &[0]))),
+            (1, 0, TermSpec::Ret(&[2])),
         ]);
         let w = f.forwards(&[], &[], &[]);
         assert_eq!(w.source(0, 0), None);
@@ -5257,55 +6362,43 @@ mod forwards_tests {
             next += (params[b] + consts[b]) as u32;
         }
         starts.push(next);
-        let blocks = (0..n)
-            .map(|b| {
-                let locals = params[b] + consts[b];
-                let base = starts[b];
-                let args = |r: &mut Rng, t: usize| -> Vec<ValIdx> {
-                    (0..params[t])
-                        .map(|_| {
-                            if locals == 0 {
-                                0
-                            } else {
-                                base + r.below(locals) as ValIdx
-                            }
-                        })
-                        .collect()
-                };
-                let term = match (locals, r.below(4)) {
-                    (0, _) | (_, 0) => Terminator::Return(Vec::new()),
-                    (_, 1) => {
-                        let t = r.below(n);
+        let mut f = Func::new(vec![ValType::I32; params[0]], Vec::new());
+        for b in 0..n {
+            let locals = params[b] + consts[b];
+            let base = starts[b];
+            let args = |r: &mut Rng, t: usize| -> Vec<ValIdx> {
+                (0..params[t])
+                    .map(|_| {
+                        if locals == 0 {
+                            0
+                        } else {
+                            base + r.below(locals) as ValIdx
+                        }
+                    })
+                    .collect()
+            };
+            let term = match (locals, r.below(4)) {
+                (0, _) | (_, 0) => Terminator::Return(ValSpan::EMPTY),
+                (_, 1) => {
+                    let t = r.below(n);
+                    if locals == 0 && params[t] > 0 {
+                        Terminator::Return(ValSpan::EMPTY)
+                    } else {
                         let a = args(r, t);
-                        Terminator::Br {
-                            target: t as BlockIdx,
-                            args: a,
-                        }
+                        f.br(t as BlockIdx, &a)
                     }
-                    _ => {
-                        let (t, e) = (r.below(n), r.below(n));
-                        let (ta, ea) = (args(r, t), args(r, e));
-                        Terminator::BrIf {
-                            cond: base,
-                            then_blk: t as BlockIdx,
-                            then_args: ta,
-                            else_blk: e as BlockIdx,
-                            else_args: ea,
-                        }
-                    }
-                };
-                let term = match &term {
-                    Terminator::Br { target, .. }
-                        if locals == 0 && params[*target as usize] > 0 =>
-                    {
-                        Terminator::Return(Vec::new())
-                    }
-                    _ => term,
-                };
-                blk(params[b], consts[b], term)
-            })
-            .collect();
-        func(blocks)
+                }
+                _ => {
+                    let (t, e) = (r.below(n), r.below(n));
+                    let (ta, ea) = (args(r, t), args(r, e));
+                    f.br_if(base, t as BlockIdx, &ta, e as BlockIdx, &ea)
+                }
+            };
+            let p = vec![ValType::I32; params[b]];
+            let ins = vec![Inst::ConstI32(0); consts[b]];
+            f.push_block(0, &p, &ins, term);
+        }
+        f
     }
 
     /// Each block's dominators among the reachable blocks (the iterative definition).
@@ -5315,7 +6408,7 @@ mod forwards_tests {
         let mut stack = vec![0];
         reach[0] = true;
         while let Some(b) = stack.pop() {
-            for (t, _) in f.blocks[b].term.edges() {
+            for (t, _) in f.term_edges(f.blocks[b].term) {
                 if !reach[t as usize] {
                     reach[t as usize] = true;
                     stack.push(t as usize);
@@ -5333,7 +6426,7 @@ mod forwards_tests {
                 }
                 let mut meet = vec![true; n];
                 for (u, blk) in f.blocks.iter().enumerate() {
-                    if reach[u] && blk.term.edges().iter().any(|&(t, _)| t as usize == b) {
+                    if reach[u] && f.term_edges(blk.term).iter().any(|&(t, _)| t as usize == b) {
                         let du = dom[u].as_ref().unwrap();
                         for d in 0..n {
                             meet[d] &= du[d];
@@ -5396,7 +6489,7 @@ mod forwards_tests {
                         next += 1;
                         cur[base + blk.params.len() + k] = Some(next);
                     }
-                    let edges = blk.term.edges();
+                    let edges = f.term_edges(blk.term);
                     if edges.is_empty() {
                         break;
                     }
@@ -5410,5 +6503,73 @@ mod forwards_tests {
             forwarded > 1000 && checked > 1000,
             "{forwarded} forwarded, {checked} checked"
         );
+    }
+}
+
+#[cfg(test)]
+mod flat_func_tests {
+    use super::*;
+
+    #[test]
+    fn compact_preserves_semantic_eq_and_reclaims_dead_pool_slots() {
+        let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        // Push dead garbage into every pool first so live spans sit at non-zero offsets.
+        let _ = f.push_vals(&[99, 98, 97]);
+        let _ = f.push_types(&[ValType::F64, ValType::V128]);
+        let _ = f.push_sym(b"dead_sym");
+        let _ = f.push_shuffle([7; 16]);
+        let _ = f.push_cap_call(CapCall {
+            type_id: 9,
+            op: 9,
+            handle: 0,
+            args: ValSpan::EMPTY,
+        });
+        let _ = f.push_edges(&[(0, ValSpan::EMPTY)]);
+
+        let c = f.call(1, &[0]);
+        let cap = f.cap_call_inst(2, 3, 4, 0, &[0]);
+        let sh = f.shuffle_inst([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 0, 0);
+        let ds = f.data_sym(b"live_sym", 12, false);
+        let term = f.br_table(0, &[(0, &[0][..]), (0, &[0][..])], (0, &[0][..]));
+        f.push_block(0, &[ValType::I32], &[c, cap, sh, ds], term);
+
+        let before = f.clone();
+        assert!(f.vals.len() > 6);
+        assert!(f.syms.len() > b"live_sym".len());
+        f.compact();
+        assert_eq!(f, before);
+        assert_eq!(f.syms, b"live_sym");
+        assert_eq!(f.shuffles.len(), 1);
+        assert_eq!(f.cap_calls.len(), 1);
+        assert_eq!(f.types, vec![ValType::I32]);
+    }
+
+    #[test]
+    fn clone_inst_and_term_produce_disjoint_spans() {
+        let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        let c1 = f.call(0, &[0, 0]);
+        let c2 = f.clone_inst(c1);
+        let t1 = f.br(0, &[0]);
+        let t2 = f.clone_term(t1);
+        let Inst::Call { args: a1, .. } = c1 else {
+            unreachable!()
+        };
+        let Inst::Call { args: a2, .. } = c2 else {
+            unreachable!()
+        };
+        assert_ne!(a1.start, a2.start);
+        // Mutating c1's operands must not affect c2.
+        f.vals_mut(a1)[0] = 42;
+        assert_eq!(f.vals(a2), &[0, 0]);
+
+        let Terminator::Br { args: ta1, .. } = t1 else {
+            unreachable!()
+        };
+        let Terminator::Br { args: ta2, .. } = t2 else {
+            unreachable!()
+        };
+        assert_ne!(ta1.start, ta2.start);
+        f.vals_mut(ta1)[0] = 7;
+        assert_eq!(f.vals(ta2), &[0]);
     }
 }

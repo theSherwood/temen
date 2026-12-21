@@ -5,9 +5,7 @@
 //! dispatch (`call.dyn`) is present, since a funcref equals its funcidx (identity table).
 
 use temen_interp::{Trap, Value};
-use temen_ir::{
-    BinOp, Block, CmpOp, Export, Func, FuncType, Inst, IntTy, Module, Terminator, ValType,
-};
+use temen_ir::{BinOp, CmpOp, Export, Func, FuncType, Inst, IntTy, Module, Terminator, ValType};
 use temen_opt::interproc::{const_prop, dead_func_elim, devirtualize, inline_calls};
 use temen_opt::{optimize_module, optimize_module_with, OptConfig};
 use temen_verify::verify_module;
@@ -15,9 +13,8 @@ use temen_verify::verify_module;
 fn n_call_indirect(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter(|i| matches!(i, Inst::CallIndirect(_)))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
+        .filter(|i| matches!(i, Inst::CallIndirect { .. }))
         .count()
 }
 
@@ -33,8 +30,7 @@ fn mul(a: u32, b: u32) -> Inst {
 fn n_calls(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }
@@ -55,33 +51,19 @@ fn add(a: u32, b: u32) -> Inst {
 
 /// `f(a) = a + k`, a one-block leaf function.
 fn add_const(k: i32) -> Func {
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::ConstI32(k), add(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[2]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(k), add(0, 1)], ret);
+    f
 }
 
 /// Entry (func 0) that returns `helper(a)` via a direct call to `callee`.
 fn entry_calling(callee: u32) -> Func {
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::Call {
-                func: callee,
-                args: vec![0].into(),
-            }],
-            term: Terminator::Return(vec![1]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = f.call(callee, &[0]);
+    let ret = f.ret(&[1]);
+    f.push_block(0, &[ValType::I32], &[c], ret);
+    f
 }
 
 #[test]
@@ -141,16 +123,9 @@ fn drops_uncalled_function_and_renumbers() {
     // func 2: the live helper (a + 1), between the dead func and the exported one so removal shifts
     //         its index (2 -> 1), exercising the funcidx + export remap.
     // func 3: exported "pub_helper" (a * 2 via a+a), a root, kept though nothing calls it.
-    let pub_helper = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![add(0, 0)], // a + a = a*2
-            term: Terminator::Return(vec![1]),
-        }],
-    };
+    let mut pub_helper = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = pub_helper.ret(&[1]);
+    pub_helper.push_block(0, &[ValType::I32], &[add(0, 0)], ret);
     let m = crate::flat(Module {
         funcs: vec![
             entry_calling(2), // 0
@@ -222,23 +197,10 @@ fn keeps_all_functions_when_indirect_dispatch_present() {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::RefFunc { func: 2 }, // v1 = funcref(2)
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 1,
-                    args: vec![0].into(),
-                })), // v2 = (*funcref)(a)
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ci = entry.call_indirect(0, 1, &[0]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::RefFunc { func: 2 }, ci], ret);
     let m = crate::flat(Module {
         funcs: vec![
             entry,          // 0
@@ -275,16 +237,9 @@ fn keeps_functions_when_a_ref_func_value_is_observable() {
     // rewriting the `ref.func` operand to keep *dispatch* correct — but that silently changed the
     // returned integer from 2 to 1, an observable-behavior break. With no `call.dyn` in the
     // module the old dispatch-only guard did not trip; DFE must bail on the live `ref.func` too.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::RefFunc { func: 2 }], // v1 = funcref(2), returned as a plain i32
-            term: Terminator::Return(vec![1]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = entry.ret(&[1]);
+    entry.push_block(0, &[ValType::I32], &[Inst::RefFunc { func: 2 }], ret);
     let m = crate::flat(Module {
         funcs: vec![
             entry,          // 0 — returns the funcref value 2
@@ -324,23 +279,21 @@ fn keeps_functions_when_a_ref_func_value_is_observable() {
 /// and returns it; func 1 is dead. DFE must be a no-op, and the optimizer keeps the record.
 #[test]
 fn keeps_functions_when_the_data_image_holds_an_index() {
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI64(32768),
-                Inst::Load {
-                    op: temen_ir::LoadOp::I32,
-                    addr: 1,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI64(32768),
+            Inst::Load {
+                op: temen_ir::LoadOp::I32,
+                addr: 1,
+                offset: 0,
+            },
+        ],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, add_const(999), add_const(1)],
         memory: Some(temen_ir::Memory { size_log2: 16 }),
@@ -371,42 +324,32 @@ fn keeps_functions_when_the_data_image_holds_an_index() {
 
 /// `helper(a, b) = a*3 + b*5 + 7`, a single-block leaf.
 fn affine_helper() -> Func {
-    Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![
-                Inst::ConstI32(3),
-                mul(0, 2), // a*3
-                Inst::ConstI32(5),
-                mul(1, 4), // b*5
-                add(3, 5), // a*3 + b*5
-                Inst::ConstI32(7),
-                add(6, 7), // + 7
-            ],
-            term: Terminator::Return(vec![8]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[8]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(3),
+            mul(0, 2), // a*3
+            Inst::ConstI32(5),
+            mul(1, 4), // b*5
+            add(3, 5), // a*3 + b*5
+            Inst::ConstI32(7),
+            add(6, 7), // + 7
+        ],
+        ret,
+    );
+    f
 }
 
 #[test]
 fn inlines_leaf_helper_then_dfe_removes_it() {
     // func 0: entry(a,b) = helper(a,b) via a direct call. func 1: the leaf helper.
-    let entry = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![Inst::Call {
-                func: 1,
-                args: vec![0, 1].into(),
-            }],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[0, 1]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32, ValType::I32], &[c], ret);
     let m = crate::flat(Module {
         funcs: vec![entry, affine_helper()],
         ..Default::default()
@@ -450,33 +393,14 @@ fn inlines_leaf_helper_then_dfe_removes_it() {
 fn inlines_with_live_code_after_the_call() {
     // entry(a) = inc(a) * 2, so a value flows *through* the call site and code runs after it — the
     // renumbering across the splice must keep it correct.
-    let inc = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::ConstI32(1), add(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::Call {
-                    func: 1,
-                    args: vec![0].into(),
-                }, // v1 = inc(a)
-                Inst::ConstI32(2),
-                mul(1, 2), // v3 = v1 * 2
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut inc = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = inc.ret(&[2]);
+    inc.push_block(0, &[ValType::I32], &[Inst::ConstI32(1), add(0, 1)], ret);
+
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[0]);
+    let ret = entry.ret(&[3]);
+    entry.push_block(0, &[ValType::I32], &[c, Inst::ConstI32(2), mul(1, 2)], ret);
     let m = crate::flat(Module {
         funcs: vec![entry, inc],
         ..Default::default()
@@ -511,45 +435,32 @@ fn cmp(op: CmpOp, a: u32, b: u32) -> Inst {
 /// `abs(x)` as a three-block callee: `b0` tests `x < 0` and branches; `b1` returns `0 - x`; `b2`
 /// returns `x`. Two return points joining at the inlined continuation.
 fn abs_callee() -> Func {
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x = v0
-                insts: vec![Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)], // v1=0, v2 = x<0
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![0],
-                    else_blk: 2,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x = v0
-                insts: vec![
-                    Inst::ConstI32(0),
-                    Inst::IntBin {
-                        // v1=0, v2 = 0 - x
-                        ty: IntTy::I32,
-                        op: BinOp::Sub,
-                        a: 1,
-                        b: 0,
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x = v0
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(2, 1, &[0], 2, &[0]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)],
+        t0,
+    );
+    let t1 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(0),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 1,
+                b: 0,
             },
         ],
-    }
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
+    f
 }
 
 #[test]
@@ -557,23 +468,10 @@ fn inlines_a_multiblock_callee_threading_a_captured_value() {
     // entry(a): k = 10; t = abs(a); return t + k
     // `k` is defined before the call and used after it, so inlining abs (three blocks, two returns)
     // must thread `k` through the callee's CFG to the continuation where `t + k` lives.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // a = v0
-            insts: vec![
-                Inst::ConstI32(10), // v1 = k
-                Inst::Call {
-                    func: 1,
-                    args: vec![0].into(),
-                }, // v2 = abs(a)
-                add(2, 1),          // v3 = t + k
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[0]);
+    let ret = entry.ret(&[3]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(10), c, add(2, 1)], ret);
     let m = crate::flat(Module {
         funcs: vec![entry, abs_callee()],
         ..Default::default()
@@ -605,19 +503,7 @@ fn inlines_a_multiblock_callee_threading_a_captured_value() {
 fn multiblock_inline_through_the_full_pipeline() {
     // The whole optimizer must inline the multi-block callee, DFE the now-dead function, and preserve
     // behavior — with the output re-verified (guards the threaded block params + CFG splice).
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::Call {
-                func: 1,
-                args: vec![0].into(),
-            }],
-            term: Terminator::Return(vec![1]),
-        }],
-    };
+    let entry = entry_calling(1);
     let m = crate::flat(Module {
         funcs: vec![entry, abs_callee()],
         ..Default::default()
@@ -642,75 +528,45 @@ fn inlines_a_callee_with_a_loop_threading_a_captured_value_around_the_back_edge(
     //   b1(i, acc): brif i!=0 -> b2(i, acc) else b3(acc)
     //   b2(i, acc): br b1(i-1, acc+i)
     //   b3(acc): return acc
-    let sum = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],     // n = v0
-                insts: vec![Inst::ConstI32(0)], // v1 = 0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1],
-                },
+    let mut sum = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = sum.br(1, &[0, 1]);
+    sum.push_block(0, &[ValType::I32], &[Inst::ConstI32(0)], t0);
+    let t1 = sum.br_if(3, 2, &[0, 1], 3, &[1]);
+    sum.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)],
+        t1,
+    );
+    let t2 = sum.br(1, &[3, 4]);
+    sum.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(1),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 0,
+                b: 2,
             },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // i=v0, acc=v1
-                insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)], // v2=0, v3 = i!=0
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 2,
-                    then_args: vec![0, 1],
-                    else_blk: 3,
-                    else_args: vec![1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // i=v0, acc=v1
-                insts: vec![
-                    Inst::ConstI32(1), // v2 = 1
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Sub,
-                        a: 0,
-                        b: 2,
-                    }, // v3 = i-1
-                    add(1, 0),         // v4 = acc + i
-                ],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![3, 4],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // acc = v0
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+            add(1, 0),
         ],
-    };
+        t2,
+    );
+    let t3 = sum.ret(&[0]);
+    sum.push_block(0, &[ValType::I32], &[], t3);
+
     // entry(a): k = 100; t = sum(a); return t + k  — `k` threads through the loop callee.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(100),
-                Inst::Call {
-                    func: 1,
-                    args: vec![0].into(),
-                },
-                add(2, 1),
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[0]);
+    let ret = entry.ret(&[3]);
+    entry.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(100), c, add(2, 1)],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, sum],
         ..Default::default()
@@ -743,23 +599,10 @@ fn devirtualizes_constant_funcref_then_inlines_and_dfes() {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::RefFunc { func: 1 }, // v1 = funcref(1)
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 1,
-                    args: vec![0].into(),
-                })), // v2
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ci = entry.call_indirect(0, 1, &[0]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::RefFunc { func: 1 }, ci], ret);
     let m = crate::flat(Module {
         funcs: vec![entry, add_const(1), add_const(100)],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -809,33 +652,15 @@ fn does_not_devirtualize_on_signature_mismatch() {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::RefFunc { func: 1 }, // funcref to the 2-arg function
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 1,
-                    args: vec![0].into(),
-                })),
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let two_arg = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![add(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ci = entry.call_indirect(0, 1, &[0]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::RefFunc { func: 1 }, ci], ret);
+
+    let mut two_arg = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ret = two_arg.ret(&[2]);
+    two_arg.push_block(0, &[ValType::I32, ValType::I32], &[add(0, 1)], ret);
+
     let m = crate::flat(Module {
         funcs: vec![entry, two_arg],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -870,44 +695,32 @@ fn n_brif(m: &Module) -> usize {
 
 /// `sel(flag, v) = flag ? v : -v`, a two-arm helper whose branch tests `flag`.
 fn sel_helper() -> Func {
-    Func {
-        params: vec![ValType::I32, ValType::I32], // flag=v0, v=v1
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)], // v3 = flag != 0
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 1,
-                    then_args: vec![1],
-                    else_blk: 2,
-                    else_args: vec![1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // v
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // v
-                insts: vec![
-                    Inst::ConstI32(0),
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Sub,
-                        a: 1,
-                        b: 0,
-                    },
-                ], // -v
-                term: Terminator::Return(vec![2]),
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(3, 1, &[1], 2, &[1]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)],
+        t0,
+    );
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t1);
+    let t2 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(0),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 1,
+                b: 0,
             },
         ],
-    }
+        t2,
+    );
+    f
 }
 
 /// const_prop-only config (plus SCCP to fold the propagated constant), no inline/dfe — so the callee
@@ -924,28 +737,16 @@ fn cp_only() -> OptConfig {
 fn const_arg_folds_a_branch_in_the_callee() {
     // entry(x): sel(1, x) + sel(1, x)  — both sites pass flag=1, so const_prop makes `flag` constant in
     // `sel`, SCCP folds `flag != 0` to true, and the branch (and the negate arm) disappear.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // x
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![1, 0].into(),
-                }, // sel(1, x) -> v2
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![3, 0].into(),
-                }, // sel(1, x) -> v4
-                add(2, 4),
-            ],
-            term: Terminator::Return(vec![5]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c1 = entry.call(1, &[1, 0]);
+    let c2 = entry.call(1, &[3, 0]);
+    let ret = entry.ret(&[5]);
+    entry.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(1), c1, Inst::ConstI32(1), c2, add(2, 4)],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         ..Default::default()
@@ -971,28 +772,16 @@ fn const_arg_folds_a_branch_in_the_callee() {
 fn a_parameter_with_differing_constants_is_not_specialized() {
     // Two sites pass flag=1 and flag=0 — no single constant, so `sel` must keep its branch and behave
     // correctly for both.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // x
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![1, 0].into(),
-                }, // sel(1, x) = x
-                Inst::ConstI32(0),
-                Inst::Call {
-                    func: 1,
-                    args: vec![3, 0].into(),
-                }, // sel(0, x) = -x
-                add(2, 4),
-            ],
-            term: Terminator::Return(vec![5]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c1 = entry.call(1, &[1, 0]);
+    let c2 = entry.call(1, &[3, 0]);
+    let ret = entry.ret(&[5]);
+    entry.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(1), c1, Inst::ConstI32(0), c2, add(2, 4)],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         ..Default::default()
@@ -1015,22 +804,10 @@ fn a_parameter_with_differing_constants_is_not_specialized() {
 fn an_exported_function_is_not_specialized() {
     // `sel` is exported, so the host may call it with any `flag` — the single internal call passing
     // flag=1 must not license specializing it. Its branch stays.
-    let entry = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![1, 0].into(),
-                },
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[1, 0]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(1), c], ret);
     let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         exports: vec![Export {
@@ -1069,28 +846,16 @@ fn const_prop_bails_on_an_unresolvable_indirect_index() {
         params: vec![ValType::I32, ValType::I32],
         results: vec![ValType::I32],
     };
-    let entry = Func {
-        params: vec![ValType::I32, ValType::I32], // fp (runtime funcref), x
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![2, 1].into(),
-                }, // sel(1, x) — a direct call passing a constant flag
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 0,
-                    args: vec![2, 1].into(),
-                })), // (*fp)(1, x) — fp is unknown, so the pass can't see who this calls
-                add(3, 4),
-            ],
-            term: Terminator::Return(vec![5]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[2, 1]);
+    let ci = entry.call_indirect(0, 0, &[2, 1]);
+    let ret = entry.ret(&[5]);
+    entry.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[Inst::ConstI32(1), c, ci, add(3, 4)],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, sel_helper()],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -1118,46 +883,17 @@ fn const_funcref_argument_devirtualizes_through_the_callee() {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
-    let entry = Func {
-        params: vec![ValType::I32], // x
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(2), // funcref g (== funcidx 2)
-                Inst::Call {
-                    func: 1,
-                    args: vec![1, 0].into(),
-                }, // apply(g, x)
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let apply = Func {
-        params: vec![ValType::I32, ValType::I32], // fp=v0, a=v1
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: sig interned at type-section index 0
-                idx: 0,
-                args: vec![1].into(),
-            }))], // (*fp)(a)
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let g = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::ConstI32(1), add(0, 1)], // a + 1
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[1, 0]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(2), c], ret);
+
+    let mut apply = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ci = apply.call_indirect(0, 0, &[1]);
+    let ret = apply.ret(&[2]);
+    apply.push_block(0, &[ValType::I32, ValType::I32], &[ci], ret);
+
+    let g = add_const(1);
     let m = crate::flat(Module {
         funcs: vec![entry, apply, g],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -1192,83 +928,27 @@ fn a_non_uniform_funcref_argument_is_not_devirtualized() {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
-    let apply = Func {
-        params: vec![ValType::I32, ValType::I32], // fp, a
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: sig interned at type-section index 0
-                idx: 0,
-                args: vec![1].into(),
-            }))],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let plus1 = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![Inst::ConstI32(1), add(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let times2 = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![add(0, 0)],
-            term: Terminator::Return(vec![1]),
-        }],
-    };
+    let mut apply = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ci = apply.call_indirect(0, 0, &[1]);
+    let ret = apply.ret(&[2]);
+    apply.push_block(0, &[ValType::I32, ValType::I32], &[ci], ret);
+
+    let plus1 = add_const(1);
+    let mut times2 = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = times2.ret(&[1]);
+    times2.push_block(0, &[ValType::I32], &[add(0, 0)], ret);
+
     // entry(sel, x): if sel { apply(plus1, x) } else { apply(times2, x) }
-    let entry = Func {
-        params: vec![ValType::I32, ValType::I32], // sel, x
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![1],
-                    else_blk: 2,
-                    else_args: vec![1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x
-                insts: vec![
-                    Inst::ConstI32(2), // funcref plus1 (funcidx 2)
-                    Inst::Call {
-                        func: 1,
-                        args: vec![1, 0].into(),
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x
-                insts: vec![
-                    Inst::ConstI32(3), // funcref times2 (funcidx 3)
-                    Inst::Call {
-                        func: 1,
-                        args: vec![1, 0].into(),
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            },
-        ],
-    };
+    let mut entry = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let t0 = entry.br_if(0, 1, &[1], 2, &[1]);
+    entry.push_block(0, &[ValType::I32, ValType::I32], &[], t0);
+    let c1 = entry.call(1, &[1, 0]);
+    let t1 = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(2), c1], t1);
+    let c2 = entry.call(1, &[1, 0]);
+    let t2 = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(3), c2], t2);
+
     let m = crate::flat(Module {
         funcs: vec![entry, apply, plus1, times2],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -1297,64 +977,34 @@ fn an_indirect_call_with_a_runtime_arg_blocks_specialization() {
     // constant funcref) with a runtime flag. If const_prop counted only the direct call it would wrongly
     // fix flag=1; it must join in the indirect call's runtime argument, leaving `g`'s branch intact.
     // g(flag) = flag ? 10 : 20   (func 1)
-    let g = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 1)], // flag != 0
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![],
-                    else_blk: 2,
-                    else_args: vec![],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(10)],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(20)],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut g = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = g.br_if(2, 1, &[], 2, &[]);
+    g.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 1)],
+        t0,
+    );
+    let t1 = g.ret(&[0]);
+    g.push_block(0, &[], &[Inst::ConstI32(10)], t1);
+    let t2 = g.ret(&[0]);
+    g.push_block(0, &[], &[Inst::ConstI32(20)], t2);
+
     let sig = FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
     };
     // entry(r): t1 = g(1); t2 = call_indirect(funcref g, r); return t1 + t2
-    let entry = Func {
-        params: vec![ValType::I32], // r (runtime)
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![1].into(),
-                }, // g(1) -> v2
-                Inst::ConstI32(1), // funcref g (funcidx 1)
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 3,
-                    args: vec![0].into(),
-                })), // g(r) -> v4
-                add(2, 4),
-            ],
-            term: Terminator::Return(vec![5]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let c = entry.call(1, &[1]);
+    let ci = entry.call_indirect(0, 3, &[0]);
+    let ret = entry.ret(&[5]);
+    entry.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(1), c, Inst::ConstI32(1), ci, add(2, 4)],
+        ret,
+    );
     let m = crate::flat(Module {
         funcs: vec![entry, g],
         types: vec![temen_ir::TypeEntry::Func(sig.clone())], // #922
@@ -1380,79 +1030,36 @@ fn a_block_parameter_is_not_read_as_a_function_parameter() {
     // *function* parameter. `h(p)` is always called with p=1, so h.p is constant — but in a non-entry
     // block h calls `k(q)` where `q` is a runtime phi (5 or 7). If the analysis read q as h's param it
     // would fix k's argument to 1 and mis-specialize k. k must stay branch-sensitive.
-    let entry = Func {
-        params: vec![],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![0].into(),
-                }, // h(1)
-            ],
-            term: Terminator::Return(vec![1]),
-        }],
-    };
-    let h = Func {
-        params: vec![ValType::I32], // p
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // p = v0
-                insts: vec![Inst::ConstI32(5), Inst::ConstI32(7)],
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![1], // q = 5
-                    else_blk: 1,
-                    else_args: vec![2], // q = 7
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // q = v0 (a phi: 5 or 7)
-                insts: vec![Inst::Call {
-                    func: 2,
-                    args: vec![0].into(),
-                }], // k(q)
-                term: Terminator::Return(vec![1]),
-            },
-        ],
-    };
-    let k = Func {
-        params: vec![ValType::I32], // v
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::ConstI32(5), cmp(CmpOp::Eq, 0, 1)], // v == 5
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![],
-                    else_blk: 2,
-                    else_args: vec![],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(100)],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(200)],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut entry = Func::new(vec![], vec![ValType::I32]);
+    let c = entry.call(1, &[0]);
+    let ret = entry.ret(&[1]);
+    entry.push_block(0, &[], &[Inst::ConstI32(1), c], ret);
+
+    let mut h = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = h.br_if(0, 1, &[1], 1, &[2]);
+    h.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(5), Inst::ConstI32(7)],
+        t0,
+    );
+    let ck = h.call(2, &[0]);
+    let t1 = h.ret(&[1]);
+    h.push_block(0, &[ValType::I32], &[ck], t1);
+
+    let mut k = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = k.br_if(2, 1, &[], 2, &[]);
+    k.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(5), cmp(CmpOp::Eq, 0, 1)],
+        t0,
+    );
+    let t1 = k.ret(&[0]);
+    k.push_block(0, &[], &[Inst::ConstI32(100)], t1);
+    let t2 = k.ret(&[0]);
+    k.push_block(0, &[], &[Inst::ConstI32(200)], t2);
+
     let m = crate::flat(Module {
         funcs: vec![entry, h, k],
         ..Default::default()

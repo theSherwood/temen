@@ -20,7 +20,7 @@
 //! (add `--features temen-peval/trace` to print the first specializer blocker while iterating).
 
 use temen_interp::Value;
-use temen_ir::{Block, Data, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Data, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
@@ -114,8 +114,9 @@ fn dump_allocating_bytecode() {
         if !seen.insert(f) {
             continue;
         }
-        for b in &m.funcs[f as usize].blocks {
-            for i in &b.insts {
+        let func = &m.funcs[f as usize];
+        for b in &func.blocks {
+            for i in func.insts_of(b) {
                 if let Inst::Call { func, .. } = i {
                     stack.push(*func);
                 }
@@ -142,8 +143,9 @@ fn dump_allocating_bytecode() {
     // The functions luaV_execute *directly* calls (the cut points must be direct callees).
     println!("\n=== luaV_execute direct callees ===");
     let mut direct = std::collections::BTreeSet::new();
-    for b in &m.funcs[luav as usize].blocks {
-        for i in &b.insts {
+    let luav_f = &m.funcs[luav as usize];
+    for b in &luav_f.blocks {
+        for i in luav_f.insts_of(b) {
             if let Inst::Call { func, .. } = i {
                 direct.insert(*func);
             }
@@ -301,10 +303,10 @@ fn gc_cut_rolls_the_allocating_loop() {
     let f = &r.funcs[entry as usize];
     let (mut brt, mut calls, mut indirect) = (0, 0, 0);
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in f.insts_of(b) {
             match i {
                 Inst::Call { .. } => calls += 1,
-                Inst::CallIndirect(_) => indirect += 1,
+                Inst::CallIndirect { .. } => indirect += 1,
                 _ => {}
             }
         }
@@ -394,27 +396,27 @@ fn wrap_with_heap(residual: &Module, entry: u32, w: &[u8], x_addr: u64) -> (Modu
         bytes: w.to_vec(),
     });
     let wrapper = m.funcs.len() as u32;
-    m.funcs.push(Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![
-                Inst::ConstI64(x_addr as i64), // v3
-                Inst::Call {
-                    func: entry,
-                    args: vec![0, 1, 2].into(),
-                }, // void
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: 3,
-                    offset: 0,
-                }, // v4
-            ],
-            term: Terminator::Return(vec![4]),
-        }],
-    });
+    let mut f = Func::new(
+        vec![ValType::I64, ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    let call = f.call(entry, &[0, 1, 2]);
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
+            Inst::ConstI64(x_addr as i64), // v3
+            call,                          // void
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 3,
+                offset: 0,
+            }, // v4
+        ],
+        ret,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 fn run_with_heap(residual: &Module, entry: u32, w: &[u8], x_addr: u64, a: &[i64]) -> i64 {

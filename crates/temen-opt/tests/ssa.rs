@@ -4,9 +4,7 @@
 //! interpreter, and over a randomized structural generator.
 
 use temen_interp::{Trap, Value as IValue};
-use temen_ir::{
-    BinOp, Block, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, ValType,
-};
+use temen_ir::{BinOp, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, ValType};
 use temen_opt::ssa::{from_ssa, to_ssa, Def};
 
 fn fn_results(m: &Module) -> Vec<usize> {
@@ -43,111 +41,78 @@ fn one_func_module(f: Func) -> Module {
 #[test]
 fn straight_line_identity() {
     // (i32 a) -> i32 : return a + (a + 7)
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = a
-            insts: vec![
-                Inst::ConstI32(7), // v1
-                Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Add,
-                    a: 0,
-                    b: 1,
-                }, // v2 = a + 7
-                Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Add,
-                    a: 0,
-                    b: 2,
-                }, // v3 = a + v2
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(7), // v1
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // v2 = a + 7
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 2,
+            }, // v3 = a + v2
+        ],
+        ret,
+    );
     assert_roundtrip(&one_func_module(f));
 }
 
 #[test]
 fn block_params_and_brif_identity() {
     // Two blocks, cross-block dataflow via a block parameter (the phi).
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],     // v0 = a
-                insts: vec![Inst::ConstI32(0)], // v1
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![0], // pass a
-                    else_blk: 1,
-                    else_args: vec![1], // pass 0
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // v0 = the phi
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[0], 1, &[1]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(0)], t0);
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t1);
     assert_roundtrip(&one_func_module(f));
 }
 
 #[test]
 fn br_table_and_loop_identity() {
     // A loop with a back edge carrying an accumulator through a block parameter, plus a br_table.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],     // v0 = n
-                insts: vec![Inst::ConstI32(0)], // v1 = acc0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // v0 = i, v1 = acc
-                insts: vec![
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 1,
-                        b: 0,
-                    }, // v2 = acc + i
-                    Inst::ConstI32(1), // v3
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Sub,
-                        a: 0,
-                        b: 3,
-                    }, // v4 = i - 1
-                ],
-                term: Terminator::BrTable {
-                    idx: 0,
-                    targets: vec![(2, vec![2])], // idx 0 -> exit with acc
-                    default: (1, vec![4, 2]),    // else loop with (i-1, acc)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // v0 = result
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br(1, &[0, 1]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(0)], t0);
+    let e0 = (2, f.push_vals(&[2]));
+    let def = (1, f.push_vals(&[4, 2]));
+    let targets = f.push_edges(&[e0]);
+    let t1 = Terminator::BrTable {
+        idx: 0,
+        targets,
+        default: def,
     };
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 1,
+                b: 0,
+            }, // v2 = acc + i
+            Inst::ConstI32(1), // v3
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 0,
+                b: 3,
+            }, // v4 = i - 1
+        ],
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
     assert_roundtrip(&one_func_module(f));
 }
 
@@ -155,37 +120,27 @@ fn br_table_and_loop_identity() {
 fn multi_result_call_identity_and_defs() {
     // func0 calls func1 (which returns 0 values here → a Call that appends nothing), then a second
     // func returning one value, to exercise result-arity-driven global id assignment.
-    let callee = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![],
-            term: Terminator::Return(vec![0]),
-        }],
-    };
-    let caller = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = a
-            insts: vec![
-                Inst::Call {
-                    func: 1,
-                    args: vec![0].into(),
-                }, // v1 = callee(a)
-                Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Add,
-                    a: 0,
-                    b: 1,
-                }, // v2 = a + v1
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut callee = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let cret = callee.ret(&[0]);
+    callee.push_block(0, &[ValType::I32], &[], cret);
+
+    let mut caller = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let call = caller.call(1, &[0]);
+    let ret = caller.ret(&[2]);
+    caller.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            call, // v1 = callee(a)
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // v2 = a + v1
+        ],
+        ret,
+    );
     let m = crate::flat(Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
@@ -229,35 +184,33 @@ fn run(m: &Module, args: &[IValue]) -> Result<Vec<IValue>, Trap> {
 fn roundtrip_preserves_behavior_through_interp() {
     // A memory-touching function so the behavioral check exercises more than arithmetic: store a,
     // load it back, add. Round-tripping must not change the observable result.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = a
-            insts: vec![
-                Inst::ConstI32(0), // v1 = addr
-                Inst::Store {
-                    op: StoreOp::I32,
-                    addr: 1,
-                    value: 0,
-                    offset: 0,
-                },
-                Inst::Load {
-                    op: LoadOp::I32,
-                    addr: 1,
-                    offset: 0,
-                }, // v2 = *addr
-                Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Add,
-                    a: 0,
-                    b: 2,
-                }, // v3 = a + a
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(0), // v1 = addr
+            Inst::Store {
+                op: StoreOp::I32,
+                addr: 1,
+                value: 0,
+                offset: 0,
+            },
+            Inst::Load {
+                op: LoadOp::I32,
+                addr: 1,
+                offset: 0,
+            }, // v2 = *addr
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 2,
+            }, // v3 = a + a
+        ],
+        ret,
+    );
     let m = one_func_module(f);
     let fr = fn_results(&m);
     let back = from_ssa(&to_ssa(&m.funcs[0], &fr, &m.imports, &m.types));
@@ -294,7 +247,7 @@ impl Lcg {
 /// index bookkeeping across many block/param/terminator shapes.
 fn random_func(rng: &mut Lcg) -> Func {
     let nblocks = 1 + rng.upto(5); // 1..=5 blocks
-    let mut blocks = Vec::new();
+    let mut f = Func::new(vec![], vec![]);
     for _ in 0..nblocks {
         let nparams = rng.upto(3); // 0..=2 params
         let params = vec![ValType::I32; nparams as usize];
@@ -322,39 +275,48 @@ fn random_func(rng: &mut Lcg) -> Func {
         // A valid local index for edge args (fall back to 0 when the block is empty of slots).
         let arg = |rng: &mut Lcg| if slots == 0 { 0 } else { rng.upto(slots) };
         let term = match rng.upto(4) {
-            0 => Terminator::Return(if slots == 0 { vec![] } else { vec![arg(rng)] }),
-            1 => Terminator::Br {
-                target: rng.upto(nblocks),
-                args: vec![arg(rng), arg(rng)],
-            },
-            2 => Terminator::BrIf {
-                cond: arg(rng),
-                then_blk: rng.upto(nblocks),
-                then_args: vec![arg(rng)],
-                else_blk: rng.upto(nblocks),
-                else_args: vec![arg(rng)],
-            },
-            _ => Terminator::BrTable {
-                idx: arg(rng),
-                targets: vec![
-                    (rng.upto(nblocks), vec![arg(rng)]),
-                    (rng.upto(nblocks), vec![]),
-                ],
-                default: (rng.upto(nblocks), vec![arg(rng)]),
-            },
+            0 => {
+                if slots == 0 {
+                    f.ret(&[])
+                } else {
+                    let a = arg(rng);
+                    f.ret(&[a])
+                }
+            }
+            1 => {
+                let t = rng.upto(nblocks);
+                let a0 = arg(rng);
+                let a1 = arg(rng);
+                f.br(t, &[a0, a1])
+            }
+            2 => {
+                let c = arg(rng);
+                let tb = rng.upto(nblocks);
+                let ta = arg(rng);
+                let eb = rng.upto(nblocks);
+                let ea = arg(rng);
+                f.br_if(c, tb, &[ta], eb, &[ea])
+            }
+            _ => {
+                let idx = arg(rng);
+                let t0 = rng.upto(nblocks);
+                let a0 = f.push_vals(&[arg(rng)]);
+                let t1 = rng.upto(nblocks);
+                let a1 = f.push_vals(&[]);
+                let td = rng.upto(nblocks);
+                let ad = f.push_vals(&[arg(rng)]);
+                let targets = f.push_edges(&[(t0, a0), (t1, a1)]);
+                Terminator::BrTable {
+                    idx,
+                    targets,
+                    default: (td, ad),
+                }
+            }
         };
-        blocks.push(Block {
-            parent: 0,
-            params,
-            insts,
-            term,
-        });
+        f.push_block(0, &params, &insts, term);
     }
-    Func {
-        params: vec![],
-        results: vec![],
-        blocks,
-    }
+    f.compact();
+    f
 }
 
 #[test]

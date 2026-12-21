@@ -21,18 +21,14 @@
 //! Usage: `cargo run -p temen-wasm-jit --example split_proto -- <out_dir> [n_filler] [filler_len] [hot_blocks] [hot_block_len]`.
 
 use std::path::{Path, PathBuf};
-use temen_ir::{BinOp, Block, CmpOp, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, CmpOp, Func, Inst, IntTy, Memory, Module, ValType};
 use temen_wasm_jit::{
     compile_module_b2, compile_module_split, compile_module_with, compile_split_fn,
     est_emitted_size,
 };
 
 fn i64f() -> Func {
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![],
-    }
+    Func::new(vec![ValType::I64], vec![ValType::I64])
 }
 
 /// `f0(n)`: `acc = 0; for i = n; i != 0; i -= 1 { acc = fold(acc, helper(i)) }; return acc`, where the
@@ -48,20 +44,14 @@ fn hot_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
     let ops = [BinOp::Add, BinOp::Xor, BinOp::Mul, BinOp::Sub, BinOp::Or];
     let mut f = i64f();
     // block 0 (v0=n): v1 = 0; br 1(v0, v1)
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![Inst::ConstI64(0)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1],
-        },
-    });
+    let t0 = f.br(1, &[0, 1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(0)], t0);
     // block 1 (v2=i, v3=acc): v4 = 0; v5 = (v2 == v4); br_if v5 -> 2(v3) : 3(v2, v3)
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let t1 = f.br_if(5, 2, &[3], 3, &[2, 3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(0),
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -70,21 +60,11 @@ fn hot_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
                 b: 4,
             },
         ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 2,
-            then_args: vec![3],
-            else_blk: 3,
-            else_args: vec![2, 3],
-        },
-    });
+        t1,
+    );
     // block 2 (v6=r): return v6
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![],
-        term: Terminator::Return(vec![6]),
-    });
+    let t2 = f.ret(&[6]);
+    f.push_block(0, &[ValType::I64], &[], t2);
     // Chain blocks 3 .. 3+k_chain-1. Each carries (i, acc). The first calls helper(i) once; every block
     // folds `hot_block_len` ops into acc; the last decrements i and loops back to block 1.
     let mut next: u32 = 7;
@@ -95,10 +75,7 @@ fn hot_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
         let mut acc = next + 1;
         next += 2;
         if j == 0 {
-            insts.push(Inst::Call {
-                func: 1,
-                args: vec![i_val].into(),
-            }); // next = helper(i)
+            insts.push(f.call(1, &[i_val])); // next = helper(i)
             insts.push(Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
@@ -124,10 +101,7 @@ fn hot_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
         }
         let term = if j + 1 < k_chain {
             // Pass (i unchanged, acc') to the next chain block.
-            Terminator::Br {
-                target: (this_blk + 1) as u32,
-                args: vec![i_val, acc],
-            }
+            f.br((this_blk + 1) as u32, &[i_val, acc])
         } else {
             // Last chain block: i' = i - 1; br 1(i', acc').
             insts.push(Inst::ConstI64(1));
@@ -141,17 +115,9 @@ fn hot_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
             });
             let dec = next;
             next += 1;
-            Terminator::Br {
-                target: 1,
-                args: vec![dec, acc],
-            }
+            f.br(1, &[dec, acc])
         };
-        f.blocks.push(Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts,
-            term,
-        });
+        f.push_block(0, &[ValType::I64, ValType::I64], &insts, term);
     }
     f
 }
@@ -163,19 +129,13 @@ fn callfree_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
     let k_chain = hot_blocks.max(1);
     let ops = [BinOp::Add, BinOp::Xor, BinOp::Mul, BinOp::Sub, BinOp::Or];
     let mut f = i64f();
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![Inst::ConstI64(0)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1],
-        },
-    });
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let t0 = f.br(1, &[0, 1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(0)], t0);
+    let t1 = f.br_if(5, 2, &[3], 3, &[2, 3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(0),
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -184,20 +144,10 @@ fn callfree_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
                 b: 4,
             },
         ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 2,
-            then_args: vec![3],
-            else_blk: 3,
-            else_args: vec![2, 3],
-        },
-    });
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![],
-        term: Terminator::Return(vec![6]),
-    });
+        t1,
+    );
+    let t2 = f.ret(&[6]);
+    f.push_block(0, &[ValType::I64], &[], t2);
     let mut next: u32 = 7;
     for j in 0..k_chain {
         let this_blk = 3 + j;
@@ -220,10 +170,7 @@ fn callfree_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
             next += 1;
         }
         let term = if j + 1 < k_chain {
-            Terminator::Br {
-                target: (this_blk + 1) as u32,
-                args: vec![i_val, acc],
-            }
+            f.br((this_blk + 1) as u32, &[i_val, acc])
         } else {
             insts.push(Inst::ConstI64(1));
             let one = next;
@@ -236,17 +183,9 @@ fn callfree_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
             });
             let dec = next;
             next += 1;
-            Terminator::Br {
-                target: 1,
-                args: vec![dec, acc],
-            }
+            f.br(1, &[dec, acc])
         };
-        f.blocks.push(Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts,
-            term,
-        });
+        f.push_block(0, &[ValType::I64, ValType::I64], &insts, term);
     }
     f
 }
@@ -254,10 +193,11 @@ fn callfree_loop(hot_blocks: usize, hot_block_len: usize) -> Func {
 /// `helper(x) = 3*x + 1`.
 fn helper() -> Func {
     let mut f = i64f();
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
             Inst::ConstI64(3),
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -273,8 +213,8 @@ fn helper() -> Func {
                 b: 3,
             },
         ],
-        term: Terminator::Return(vec![4]),
-    });
+        ret,
+    );
     f
 }
 
@@ -303,12 +243,8 @@ fn filler(len: usize, seed: u64) -> Func {
         acc = next;
         next += 1;
     }
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts,
-        term: Terminator::Return(vec![acc]),
-    });
+    let ret = f.ret(&[acc]);
+    f.push_block(0, &[ValType::I64], &insts, ret);
     f
 }
 
@@ -351,19 +287,11 @@ fn chain(blocks: usize, block_len: usize, seed: u64) -> Func {
             next += 1;
         }
         let term = if j + 1 < b {
-            Terminator::Br {
-                target: (j + 1) as u32,
-                args: vec![acc],
-            }
+            f.br((j + 1) as u32, &[acc])
         } else {
-            Terminator::Return(vec![acc])
+            f.ret(&[acc])
         };
-        f.blocks.push(Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts,
-            term,
-        });
+        f.push_block(0, &[ValType::I64], &insts, term);
     }
     f
 }
@@ -401,20 +329,14 @@ fn build_outlined(
 fn outlined_dispatcher(k: usize) -> Func {
     let mut f = i64f();
     // block 0 (v0=n): acc=0; br 1(v0, v1)
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![Inst::ConstI64(0)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1],
-        },
-    });
+    let t0 = f.br(1, &[0, 1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(0)], t0);
     // block 1 (v2=i, v3=acc): i==0 ? return acc : body
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let t1 = f.br_if(5, 2, &[3], 3, &[2, 3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(0),
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -423,31 +345,18 @@ fn outlined_dispatcher(k: usize) -> Func {
                 b: 4,
             },
         ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 2,
-            then_args: vec![3],
-            else_blk: 3,
-            else_args: vec![2, 3],
-        },
-    });
+        t1,
+    );
     // block 2 (v6=r): return v6
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![],
-        term: Terminator::Return(vec![6]),
-    });
+    let t2 = f.ret(&[6]);
+    f.push_block(0, &[ValType::I64], &[], t2);
     // block 3 (v7=i, v8=acc): acc = h_k(...h_1(acc)...); i-=1; br 1(i-1, acc)
     let mut insts = Vec::new();
     let i_val: u32 = 7;
     let mut acc: u32 = 8;
     let mut next: u32 = 9;
     for j in 0..k {
-        insts.push(Inst::Call {
-            func: (1 + j) as u32, // handler h_{j+1}
-            args: vec![acc].into(),
-        });
+        insts.push(f.call((1 + j) as u32, &[acc])); // handler h_{j+1}
         acc = next;
         next += 1;
     }
@@ -461,15 +370,8 @@ fn outlined_dispatcher(k: usize) -> Func {
         b: one,
     });
     let dec = next;
-    f.blocks.push(Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts,
-        term: Terminator::Br {
-            target: 1,
-            args: vec![dec, acc],
-        },
-    });
+    let t3 = f.br(1, &[dec, acc]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &insts, t3);
     f
 }
 

@@ -72,47 +72,38 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
             if let Terminator::ReturnCallIndirect { .. } = b.term {
                 s.has_opaque_call = true;
             }
-            for inst in &b.insts {
-                match inst {
-                    Inst::CapCall(c)
-                        if c.type_id == cap_id::INSTANTIATOR
-                            && crate::served_contract(cap_id::INSTANTIATOR, c.op).is_some() =>
-                    {
-                        s.has_instantiate = true
-                    }
-                    Inst::CapCall(c) if c.type_id == cap_id::INSTANTIATOR => {}
-                    // Timed `svc.wait(timeout_ns)` (`self_op::SVC_WAIT` with an arg).
-                    Inst::CapCall(c)
-                        if c.type_id == CAP_SELF_TYPE_ID
+            for inst in f.insts_of(b) {
+                match *inst {
+                    Inst::CapCall { idx, .. } => {
+                        let c = f.cap_call(idx);
+                        if c.type_id == cap_id::INSTANTIATOR {
+                            if crate::served_contract(cap_id::INSTANTIATOR, c.op).is_some() {
+                                s.has_instantiate = true;
+                            }
+                        } else if c.type_id == CAP_SELF_TYPE_ID
                             && c.op == self_op::SVC_WAIT
-                            && !c.args.is_empty() =>
-                    {
-                        s.has_svc = true;
-                        s.has_park_seam = true;
-                        s.has_timed_wait = true;
+                            && !c.args.is_empty()
+                        {
+                            s.has_svc = true;
+                            s.has_park_seam = true;
+                            s.has_timed_wait = true;
+                        } else if c.type_id == CAP_SELF_TYPE_ID && c.op == self_op::SVC_WAIT {
+                            s.has_svc = true;
+                        } else if c.type_id == CAP_SELF_TYPE_ID
+                            && matches!(c.op, self_op::CLONE_CALLER | self_op::REAP)
+                        {
+                            s.has_fork = true;
+                        } else if (c.type_id, c.op) == (cap_id::STREAM, 0)
+                            || c.type_id == CAP_IMPORT_TYPE_ID
+                        {
+                            s.has_park_seam = true;
+                        } else if (c.type_id, c.op) == (cap_id::POST, 0) {
+                            s.has_thread = true;
+                        } else if !iface_never_parks(c.type_id) {
+                            s.has_opaque_call = true;
+                        }
                     }
-                    // Service points (`svc.wait`).
-                    Inst::CapCall(c)
-                        if c.type_id == CAP_SELF_TYPE_ID && c.op == self_op::SVC_WAIT =>
-                    {
-                        s.has_svc = true
-                    }
-                    // FORK.md §9 — `clone_caller` / `reap`.
-                    Inst::CapCall(c)
-                        if c.type_id == CAP_SELF_TYPE_ID
-                            && matches!(c.op, self_op::CLONE_CALLER | self_op::REAP) =>
-                    {
-                        s.has_fork = true
-                    }
-                    // A blocking stream `read` (type 0 op 0) can stdin-park, and an import call
-                    // can be *bound* to one at spawn.
-                    Inst::CapCall(c)
-                        if (c.type_id, c.op) == (cap_id::STREAM, 0)
-                            || c.type_id == CAP_IMPORT_TYPE_ID =>
-                    {
-                        s.has_park_seam = true
-                    }
-                    Inst::CallImport(_) | Inst::SetJmp { .. } => {
+                    Inst::CallImport { .. } | Inst::SetJmp { .. } => {
                         s.has_park_seam = true;
                     }
                     Inst::ContNew { .. }
@@ -122,12 +113,9 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                     | Inst::ThreadJoin { .. }
                     | Inst::MemoryWait { .. }
                     | Inst::MemoryNotify { .. } => s.has_thread = true,
-                    // #1936 — a post's `signal` (`cap_id::POST`, op 0) wakes futex waiters.
-                    Inst::CapCall(c) if (c.type_id, c.op) == (cap_id::POST, 0) => {
-                        s.has_thread = true
+                    Inst::CallIndirect { .. } | Inst::CallImportDyn { .. } => {
+                        s.has_opaque_call = true
                     }
-                    Inst::CallIndirect(_) | Inst::CallImportDyn(_) => s.has_opaque_call = true,
-                    Inst::CapCall(c) if !iface_never_parks(c.type_id) => s.has_opaque_call = true,
                     _ => {}
                 }
             }

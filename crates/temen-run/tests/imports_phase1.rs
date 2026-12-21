@@ -59,15 +59,16 @@ fn no_rewrite_manifest_and_call_imports_survive_instantiation() {
         &m,
         "phase-1 instantiation must keep the module byte-identical (no rewrite)"
     );
-    let insts: Vec<&Inst> = inst.module().funcs[0].blocks[0].insts.iter().collect();
+    let f = &inst.module().funcs[0];
+    let insts: Vec<&Inst> = f.insts_of(&f.blocks[0]).iter().collect();
     // The name-inline text form is the symbolic spelling (v8: `call.sym`); it survives
     // instantiation unrewritten exactly as an indexed `call.import` would.
     assert!(
-        insts.iter().any(|i| matches!(i, Inst::CallSym(_))),
+        insts.iter().any(|i| matches!(i, Inst::CallSym { .. })),
         "symbolic call instructions survive"
     );
     assert!(
-        !insts.iter().any(|i| matches!(i, Inst::CapCall(_))),
+        !insts.iter().any(|i| matches!(i, Inst::CapCall { .. })),
         "no call.cap was manufactured"
     );
 }

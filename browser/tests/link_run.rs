@@ -8,7 +8,7 @@ use temen_browser::{
     temen_link_text_libs, temen_run_value, temen_status, temen_stderr_len, temen_stderr_ptr,
     STATUS_DECODE_ERR, STATUS_UNSUPPORTED,
 };
-use temen_ir::{Block, Export, Func, Inst, LinkUnitRef, Memory, Module, Terminator, ValType};
+use temen_ir::{Export, Func, Inst, LinkUnitRef, Memory, Module, ValType};
 
 #[path = "support/ffi.rs"]
 mod ffi;
@@ -16,18 +16,12 @@ mod ffi;
 /// A minimal unit: one `(i64) -> (i64)` kernel returning `val` (the `i64` param is the data-stack
 /// pointer the synthesized powerbox `_start` passes — the §3e entry shape), with a window.
 fn unit(val: i64) -> Module {
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ret = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(val)], ret);
     Module {
         memory: Some(Memory { size_log2: 16 }),
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![Inst::ConstI64(val)],
-                term: Terminator::Return(vec![1]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }

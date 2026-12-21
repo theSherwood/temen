@@ -5,8 +5,7 @@
 
 use temen_interp::{Trap, Value};
 use temen_ir::{
-    BinOp, Block, CmpOp, Func, Inst, IntTy, IntUnOp, LoadOp, Memory, Module, StoreOp, Terminator,
-    ValType,
+    BinOp, CmpOp, Func, Inst, IntTy, IntUnOp, LoadOp, Memory, Module, StoreOp, Terminator, ValType,
 };
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
@@ -37,17 +36,11 @@ fn single_block_fn(
     insts: Vec<Inst>,
     ret: u32,
 ) -> Module {
+    let mut f = Func::new(params.clone(), results);
+    let term = f.ret(&[ret]);
+    f.push_block(0, &params, &insts, term);
     crate::flat(Module {
-        funcs: vec![Func {
-            params: params.clone(),
-            results,
-            blocks: vec![Block {
-                parent: 0,
-                params,
-                insts,
-                term: Terminator::Return(vec![ret]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     })
 }
@@ -80,7 +73,7 @@ fn folds_integer_arithmetic_chain() {
 
     let opt = check_equiv(&m, &[vec![]]);
     // Fold + DCE collapse the whole chain to a single constant (the dead intermediates go).
-    let insts = &opt.funcs[0].blocks[0].insts;
+    let insts = opt.funcs[0].insts_of(&opt.funcs[0].blocks[0]);
     assert_eq!(insts.len(), 1);
     assert!(matches!(insts[0], Inst::ConstI64(20)));
     assert_eq!(run(&opt, &[]), Ok(vec![Value::I64(20)]));
@@ -110,7 +103,7 @@ fn folds_compare_and_conversion() {
     );
     let opt = check_equiv(&m, &[vec![]]);
     // Compare + convert fold, then DCE drops the now-dead i32 sources, leaving one i64 const.
-    let insts = &opt.funcs[0].blocks[0].insts;
+    let insts = opt.funcs[0].insts_of(&opt.funcs[0].blocks[0]);
     assert_eq!(insts.len(), 1);
     assert!(matches!(insts[0], Inst::ConstI64(1)));
     assert_eq!(run(&opt, &[]), Ok(vec![Value::I64(1)]));
@@ -119,53 +112,41 @@ fn folds_compare_and_conversion() {
 #[test]
 fn resolves_branch_and_prunes_dead_block() {
     // (x: i64) -> i64 : if 1 { x + 10 } else { x + 20 }  -> always x + 10
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let t0 = f.br_if(1, 1, &[0], 2, &[0]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI32(1)], t0);
+    let t1 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(10),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+        ],
+        t1,
+    );
+    let t2 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(20),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+        ],
+        t2,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],     // x = 0
-                    insts: vec![Inst::ConstI32(1)], // 1
-                    term: Terminator::BrIf {
-                        cond: 1,
-                        then_blk: 1,
-                        then_args: vec![0],
-                        else_blk: 2,
-                        else_args: vec![0],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // y = 0
-                    insts: vec![
-                        Inst::ConstI64(10), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        }, // 2
-                    ],
-                    term: Terminator::Return(vec![2]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![
-                        Inst::ConstI64(20), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        }, // 2
-                    ],
-                    term: Terminator::Return(vec![2]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -180,32 +161,23 @@ fn resolves_branch_and_prunes_dead_block() {
 #[test]
 fn resolves_br_table_and_prunes() {
     // () -> i32 : br_table over const 1 -> selects targets[1] (block 2, returns 200)
-    let blk = |c: i32| Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI32(c)],
-        term: Terminator::Return(vec![0]),
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let e0 = (1, f.push_vals(&[]));
+    let e1 = (2, f.push_vals(&[]));
+    let def = (3, f.push_vals(&[]));
+    let targets = f.push_edges(&[e0, e1]);
+    let t0 = Terminator::BrTable {
+        idx: 0,
+        targets,
+        default: def,
     };
+    f.push_block(0, &[], &[Inst::ConstI32(1)], t0);
+    for c in [100, 200, 300] {
+        let ret = f.ret(&[0]);
+        f.push_block(0, &[], &[Inst::ConstI32(c)], ret);
+    }
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![Inst::ConstI32(1)], // 0
-                    term: Terminator::BrTable {
-                        idx: 0,
-                        targets: vec![(1, vec![]), (2, vec![])],
-                        default: (3, vec![]),
-                    },
-                },
-                blk(100),
-                blk(200),
-                blk(300),
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -237,7 +209,7 @@ fn does_not_fold_trapping_div_and_preserves_trap() {
     let opt = check_equiv(&m, &[vec![]]);
     // The division survives the optimizer, its divisor its immediate (#2585).
     assert!(matches!(
-        opt.funcs[0].blocks[0].insts[1],
+        opt.funcs[0].insts_of(&opt.funcs[0].blocks[0])[1],
         Inst::IntBinImm {
             op: BinOp::DivS,
             imm: 0,
@@ -267,7 +239,7 @@ fn signed_min_div_neg_one_not_folded() {
     );
     let opt = check_equiv(&m, &[vec![]]);
     assert!(matches!(
-        opt.funcs[0].blocks[0].insts[1],
+        opt.funcs[0].insts_of(&opt.funcs[0].blocks[0])[1],
         Inst::IntBinImm {
             op: BinOp::DivS,
             imm: -1,
@@ -282,75 +254,53 @@ fn preserves_loops_with_nonconstant_conditions() {
     // (n: i32) -> i32 : sum_{k=1..=n} k, a real back-edge loop. The header compare is
     // data-dependent, so nothing folds away and no block is pruned — the optimizer must
     // leave the loop structurally intact and behaviorally identical.
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    // block 0: entry(n) -> header(acc=0, i=n)
+    let t0 = f.br(1, &[1, 0]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(0)], t0);
+    // block 1: header(acc, i): if i == 0 -> exit(acc) else body(acc, i)
+    let t1 = f.br_if(3, 2, &[0], 3, &[0, 1]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(0),
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a: 1,
+                b: 2,
+            },
+        ],
+        t1,
+    );
+    // block 2: exit(acc) -> return acc
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
+    // block 3: body(acc, i): acc+=i; i-=1; -> header
+    let t3 = f.br(1, &[2, 4]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+            Inst::ConstI32(1),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Sub,
+                a: 1,
+                b: 3,
+            },
+        ],
+        t3,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![
-                // block 0: entry(n) -> header(acc=0, i=n)
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32],     // n = 0
-                    insts: vec![Inst::ConstI32(0)], // 1
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![1, 0],
-                    },
-                },
-                // block 1: header(acc, i): if i == 0 -> exit(acc) else body(acc, i)
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32, ValType::I32], // acc=0, i=1
-                    insts: vec![
-                        Inst::ConstI32(0), // 2
-                        Inst::IntCmp {
-                            ty: IntTy::I32,
-                            op: CmpOp::Eq,
-                            a: 1,
-                            b: 2,
-                        }, // 3
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 3,
-                        then_blk: 2,
-                        then_args: vec![0],
-                        else_blk: 3,
-                        else_args: vec![0, 1],
-                    },
-                },
-                // block 2: exit(acc) -> return acc
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32],
-                    insts: vec![],
-                    term: Terminator::Return(vec![0]),
-                },
-                // block 3: body(acc, i): acc+=i; i-=1; -> header
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32, ValType::I32], // acc=0, i=1
-                    insts: vec![
-                        Inst::IntBin {
-                            ty: IntTy::I32,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        }, // 2 = acc+i
-                        Inst::ConstI32(1), // 3
-                        Inst::IntBin {
-                            ty: IntTy::I32,
-                            op: BinOp::Sub,
-                            a: 1,
-                            b: 3,
-                        }, // 4 = i-1
-                    ],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![2, 4],
-                    },
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -373,45 +323,28 @@ fn preserves_loops_with_nonconstant_conditions() {
 #[test]
 fn merges_straight_line_chain() {
     // (x: i64) -> i64 : entry -> b1 -> b2, all unconditional, computing x + 1.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let t0 = f.br(1, &[0]);
+    f.push_block(0, &[ValType::I64], &[], t0);
+    let t1 = f.br(2, &[2]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+        ],
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], t2);
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // x
-                    insts: vec![],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![0],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // a
-                    insts: vec![
-                        Inst::ConstI64(1), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        }, // 2 = a + 1
-                    ],
-                    term: Terminator::Br {
-                        target: 2,
-                        args: vec![2],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // b
-                    insts: vec![],
-                    term: Terminator::Return(vec![0]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -427,74 +360,49 @@ fn merges_straight_line_chain() {
 /// argument, so only a liveness that follows the edges sees it is dead.
 fn loop_threading_junk() -> Module {
     let i64s = |n: usize| vec![ValType::I64; n];
+    let mut f = Func::new(i64s(1), i64s(1));
+    let t0 = f.br(1, &[0, 1, 2]);
+    f.push_block(0, &i64s(1), &[Inst::ConstI64(0), Inst::ConstI64(777)], t0);
+    let t1 = f.br_if(4, 3, &[1, 2], 2, &[0, 1, 2]);
+    f.push_block(
+        0,
+        &i64s(3),
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 0,
+                b: 3,
+            },
+        ],
+        t1,
+    );
+    let t2 = f.br(1, &[5, 3, 2]);
+    f.push_block(
+        0,
+        &i64s(3),
+        &[
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 0,
+            },
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                b: 4,
+            },
+        ],
+        t2,
+    );
+    let t3 = f.ret(&[0]);
+    f.push_block(0, &i64s(2), &[], t3);
     crate::flat(Module {
-        funcs: vec![Func {
-            params: i64s(1),
-            results: i64s(1),
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: i64s(1), // 0: n
-                    insts: vec![
-                        Inst::ConstI64(0),   // 1: acc
-                        Inst::ConstI64(777), // 2: junk
-                    ],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![0, 1, 2],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: i64s(3), // 0: n, 1: acc, 2: junk
-                    insts: vec![
-                        Inst::ConstI64(0), // 3
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Eq,
-                            a: 0,
-                            b: 3,
-                        }, // 4: n == 0
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 4,
-                        then_blk: 3,
-                        then_args: vec![1, 2],
-                        else_blk: 2,
-                        else_args: vec![0, 1, 2],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: i64s(3), // 0: n, 1: acc, 2: junk
-                    insts: vec![
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 1,
-                            b: 0,
-                        }, // 3: acc + n
-                        Inst::ConstI64(1), // 4
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Sub,
-                            a: 0,
-                            b: 4,
-                        }, // 5: n - 1
-                    ],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![5, 3, 2],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: i64s(2), // 0: acc, 1: junk
-                    insts: vec![],
-                    term: Terminator::Return(vec![0]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     })
 }
@@ -511,7 +419,7 @@ fn drops_a_dead_value_threaded_around_a_loop() {
     assert!(!opt.funcs[0]
         .blocks
         .iter()
-        .flat_map(|b| &b.insts)
+        .flat_map(|b| opt.funcs[0].insts_of(b))
         .any(|i| matches!(i, Inst::ConstI64(777))));
 }
 
@@ -519,41 +427,28 @@ fn drops_a_dead_value_threaded_around_a_loop() {
 fn drops_dead_block_parameter_across_predecessors() {
     // A diamond whose join block has two predecessors (so it cannot be merged) and an unused
     // `junk` parameter that both edges supply. The parameter and both edge args must be dropped.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let t0 = f.br_if(2, 1, &[0, 3], 1, &[1, 4]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 1,
+            },
+            Inst::ConstI64(111),
+            Inst::ConstI64(222),
+        ],
+        t0,
+    );
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t1);
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(0), // 1
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Ne,
-                            a: 0,
-                            b: 1,
-                        }, // 2: x != 0
-                        Inst::ConstI64(111), // 3: junkA
-                        Inst::ConstI64(222), // 4: junkB
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 2,
-                        then_blk: 1,
-                        then_args: vec![0, 3], // join(x, junkA)
-                        else_blk: 1,
-                        else_args: vec![1, 4], // join(0, junkB)
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I64], // 0: v, 1: junk (unused)
-                    insts: vec![],
-                    term: Terminator::Return(vec![0]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -571,7 +466,7 @@ fn drops_dead_block_parameter_across_predecessors() {
     assert!(!opt.funcs[0]
         .blocks
         .iter()
-        .flat_map(|b| &b.insts)
+        .flat_map(|b| opt.funcs[0].insts_of(b))
         .any(|i| matches!(i, Inst::ConstI64(111) | Inst::ConstI64(222))));
     assert!(opt.funcs[0]
         .blocks
@@ -609,7 +504,7 @@ fn drops_dead_arithmetic_keeps_live_path() {
     );
 
     let opt = check_equiv(&m, &[vec![Value::I64(10)], vec![Value::I64(-1)]]);
-    let insts = &opt.funcs[0].blocks[0].insts;
+    let insts = opt.funcs[0].insts_of(&opt.funcs[0].blocks[0]);
     // Only the live add survives, its 7 its immediate (#2585); the dead 100/200/300 chain is gone.
     assert_eq!(insts.len(), 1);
     assert!(matches!(
@@ -626,39 +521,38 @@ fn drops_dead_arithmetic_keeps_live_path() {
 #[test]
 fn keeps_dead_load_but_drops_dead_arithmetic() {
     // A load can fault, so a *dead* load must be kept; a dead pure add is removed.
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let ret = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI64(16384), // 0 : addr (above the #1094 NULL guard)
+            Inst::Load {
+                op: LoadOp::I32,
+                addr: 0,
+                offset: 0,
+            }, // 1 : dead result, but kept (can fault)
+            Inst::ConstI32(3),     // 2
+            Inst::ConstI32(4),     // 3
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 2,
+                b: 3,
+            }, // 4 = 7 (dead)
+            Inst::ConstI32(7),     // 5
+        ],
+        ret,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(16384), // 0 : addr (above the #1094 NULL guard)
-                    Inst::Load {
-                        op: LoadOp::I32,
-                        addr: 0,
-                        offset: 0,
-                    }, // 1 : dead result, but kept (can fault)
-                    Inst::ConstI32(3),     // 2
-                    Inst::ConstI32(4),     // 3
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 2,
-                        b: 3,
-                    }, // 4 = 7 (dead)
-                    Inst::ConstI32(7),     // 5
-                ],
-                term: Terminator::Return(vec![5]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
 
     let opt = check_equiv(&m, &[vec![]]);
-    let insts = &opt.funcs[0].blocks[0].insts;
+    let insts = opt.funcs[0].insts_of(&opt.funcs[0].blocks[0]);
     assert_eq!(insts.len(), 3); // addr const, the load, and the returned const 7
     assert_eq!(
         insts
@@ -679,41 +573,40 @@ fn keeps_dead_load_but_drops_dead_arithmetic() {
 fn keeps_store_effect_across_renumbering() {
     // A store has a side effect (and produces no SSA result), so it is kept even with a dead
     // pure op before it — and the zero-result store must not corrupt value renumbering.
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let ret = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI64(16392), // 0 : addr (above the #1094 NULL guard)
+            Inst::ConstI32(42),    // 1 : value
+            Inst::ConstI32(5),     // 2 (dead)
+            Inst::ConstI32(6),     // 3 (dead)
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Mul,
+                a: 2,
+                b: 3,
+            }, // 4 = 30 (dead)
+            Inst::Store {
+                op: StoreOp::I32,
+                addr: 0,
+                value: 1,
+                offset: 0,
+            }, // (no result)
+            Inst::ConstI32(0),     // 5
+        ],
+        ret,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(16392), // 0 : addr (above the #1094 NULL guard)
-                    Inst::ConstI32(42),    // 1 : value
-                    Inst::ConstI32(5),     // 2 (dead)
-                    Inst::ConstI32(6),     // 3 (dead)
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Mul,
-                        a: 2,
-                        b: 3,
-                    }, // 4 = 30 (dead)
-                    Inst::Store {
-                        op: StoreOp::I32,
-                        addr: 0,
-                        value: 1,
-                        offset: 0,
-                    }, // (no result)
-                    Inst::ConstI32(0),     // 5
-                ],
-                term: Terminator::Return(vec![5]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
 
     let opt = check_equiv(&m, &[vec![]]);
-    let insts = &opt.funcs[0].blocks[0].insts;
+    let insts = opt.funcs[0].insts_of(&opt.funcs[0].blocks[0]);
     assert_eq!(
         insts
             .iter()
@@ -729,46 +622,29 @@ fn keeps_store_effect_across_renumbering() {
 #[test]
 fn dce_removes_dead_branch_condition() {
     // After the constant `br_if` resolves to `br`, the whole condition computation is dead.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let t0 = f.br_if(3, 1, &[0], 2, &[0]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI32(5),
+            Inst::ConstI32(5),
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a: 1,
+                b: 2,
+            },
+        ],
+        t0,
+    );
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], t1);
+    let t2 = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(999)], t2);
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // x = 0
-                    insts: vec![
-                        Inst::ConstI32(5), // 1
-                        Inst::ConstI32(5), // 2
-                        Inst::IntCmp {
-                            ty: IntTy::I32,
-                            op: CmpOp::Eq,
-                            a: 1,
-                            b: 2,
-                        }, // 3 = 1
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 3,
-                        then_blk: 1,
-                        then_args: vec![0],
-                        else_blk: 2,
-                        else_args: vec![0],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![],
-                    term: Terminator::Return(vec![0]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![Inst::ConstI64(999)],
-                    term: Terminator::Return(vec![1]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
 
@@ -898,15 +774,15 @@ fn one_bin(op: BinOp, k: i64, const_first: bool) -> Module {
 /// (the constant and the op are both dead and removed, so the block just returns the param).
 fn assert_forwards_to_param(m: &Module) {
     let opt = check_equiv(m, &x_argsets());
-    let b = &opt.funcs[0].blocks[0];
+    let f = &opt.funcs[0];
+    let b = &f.blocks[0];
     assert!(
         b.insts.is_empty(),
         "identity should be forwarded away, got {:?}",
-        b.insts
+        f.insts_of(b)
     );
-    assert_eq!(
-        b.term,
-        Terminator::Return(vec![0]),
+    assert!(
+        matches!(b.term, Terminator::Return(vs) if f.vals(vs) == [0]),
         "should return the param"
     );
 }
@@ -914,13 +790,14 @@ fn assert_forwards_to_param(m: &Module) {
 /// The identity folded to a constant: equivalent to the original, with no arithmetic op left.
 fn assert_folds_to_const(m: &Module, expect: i64) {
     let opt = check_equiv(m, &x_argsets());
-    let b = &opt.funcs[0].blocks[0];
+    let f = &opt.funcs[0];
+    let b = &f.blocks[0];
     assert!(
-        !b.insts
+        !f.insts_of(b)
             .iter()
             .any(|i| matches!(i, Inst::IntBin { .. } | Inst::Select { .. })),
         "absorbing identity should leave no arithmetic op, got {:?}",
-        b.insts
+        f.insts_of(b)
     );
     assert_eq!(run(&opt, &[Value::I64(0)]), Ok(vec![Value::I64(expect)]));
 }
@@ -1008,12 +885,15 @@ fn select_forwards_chosen_dynamic_operand() {
                 vec![Value::I64(-1), Value::I64(5)],
             ],
         );
-        let b = &opt.funcs[0].blocks[0];
+        let f = &opt.funcs[0];
+        let b = &f.blocks[0];
         assert!(
-            !b.insts.iter().any(|i| matches!(i, Inst::Select { .. })),
+            !f.insts_of(b)
+                .iter()
+                .any(|i| matches!(i, Inst::Select { .. })),
             "select should be forwarded away"
         );
-        assert_eq!(b.term, Terminator::Return(vec![expect_param]));
+        assert!(matches!(b.term, Terminator::Return(vs) if f.vals(vs) == [expect_param]));
     };
     sel(1, 0); // true  -> a (param 0)
     sel(0, 1); // false -> b (param 1)

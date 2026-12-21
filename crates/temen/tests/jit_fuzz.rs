@@ -160,37 +160,36 @@ fn generator_covers_loops_indirect_and_cap_calls() {
         for f in &m.funcs {
             for (bi, blk) in f.blocks.iter().enumerate() {
                 let back = |t: u32| t as usize <= bi; // a back-edge re-enters this/an earlier block
-                let has_back = match &blk.term {
-                    Terminator::Br { target, .. } => back(*target),
+                let has_back = match blk.term {
+                    Terminator::Br { target, .. } => back(target),
                     Terminator::BrIf {
                         then_blk, else_blk, ..
-                    } => back(*then_blk) || back(*else_blk),
+                    } => back(then_blk) || back(else_blk),
                     Terminator::BrTable {
                         targets, default, ..
-                    } => targets.iter().any(|(t, _)| back(*t)) || back(default.0),
+                    } => f.edges(targets).iter().any(|(t, _)| back(*t)) || back(default.0),
                     _ => false,
                 };
                 loops += has_back as u32;
-                indirect += blk
-                    .insts
+                let insts = f.insts_of(blk);
+                indirect += insts
                     .iter()
-                    .filter(|i| matches!(i, Inst::CallIndirect(_)))
+                    .filter(|i| matches!(i, Inst::CallIndirect { .. }))
                     .count() as u32;
-                cap += blk
-                    .insts
+                cap += insts
                     .iter()
-                    .filter(|i| matches!(i, Inst::CapCall(_)))
+                    .filter(|i| matches!(i, Inst::CapCall { .. }))
                     .count() as u32;
                 // type_id 5 = the AddressSpace interface (the whole-window grant): a *valid*
                 // (granted-handle) call.cap, exercising the success path, vs the forged-handle
                 // (CapFault) ones the other arm emits.
-                mem_cap += blk
-                    .insts
+                mem_cap += insts
                     .iter()
-                    .filter(|i| matches!(i, Inst::CapCall(c) if c.type_id == 5))
+                    .filter(
+                        |i| matches!(i, Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == 5),
+                    )
                     .count() as u32;
-                atomics += blk
-                    .insts
+                atomics += insts
                     .iter()
                     .filter(|i| {
                         matches!(
@@ -202,13 +201,11 @@ fn generator_covers_loops_indirect_and_cap_calls() {
                         )
                     })
                     .count() as u32;
-                fences += blk
-                    .insts
+                fences += insts
                     .iter()
                     .filter(|i| matches!(i, Inst::AtomicFence { .. }))
                     .count() as u32;
-                reffuncs += blk
-                    .insts
+                reffuncs += insts
                     .iter()
                     .filter(|i| matches!(i, Inst::RefFunc { .. }))
                     .count() as u32;

@@ -28,6 +28,10 @@ pub struct Op {
     pub mnemonic: String,
     pub family: &'static str,
     pub focus: Focus,
+    /// `(type_id, op)` when `focus` is `Focus::Inst(Inst::CapCall { .. })` (carried separately
+    /// because `Inst::CapCall` indexes `Func::cap_calls` and placeholder rows carry an empty
+    /// module).
+    pub cap_call: Option<(u32, u32)>,
     pub module: Module,
     pub entry: FuncIdx,
     /// `Some(reason)` ⇒ the conformance test does not auto-synthesize a backend check for this op —
@@ -41,9 +45,12 @@ pub struct Op {
 impl Op {
     /// The four-backend classification for this row (from the manifest).
     pub fn cells(&self) -> [super::Cell; 4] {
-        match &self.focus {
-            Focus::Inst(i) => super::parity(i),
-            Focus::Term(t) => super::parity_term(t),
+        match (&self.focus, self.cap_call) {
+            (Focus::Inst(Inst::CapCall { .. }), Some((type_id, op))) => {
+                super::parity_capcall(type_id, op)
+            }
+            (Focus::Inst(i), _) => super::parity(i),
+            (Focus::Term(t), _) => super::parity_term(t),
         }
     }
 }
@@ -52,17 +59,22 @@ impl Op {
 
 const MEM: Memory = Memory { size_log2: 16 };
 
-fn func(params: Vec<ValType>, results: Vec<ValType>, insts: Vec<Inst>, term: Terminator) -> Func {
-    Func {
-        params: params.clone(),
-        results,
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts,
-            term,
-        }],
-    }
+fn func_ret(params: Vec<ValType>, results: Vec<ValType>, insts: &[Inst], ret: &[ValIdx]) -> Func {
+    let mut f = Func::new(params.clone(), results);
+    let term = f.ret(ret);
+    f.push_block(0, &params, insts, term);
+    f
+}
+
+fn func_term(
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    insts: &[Inst],
+    term: Terminator,
+) -> Func {
+    let mut f = Func::new(params.clone(), results);
+    f.push_block(0, &params, insts, term);
+    f
 }
 
 fn module1(f: Func, memory: bool) -> Module {
@@ -81,12 +93,7 @@ fn unit(operands: &[ValType], inst: Inst, results: &[ValType], memory: bool) -> 
     let n = operands.len() as ValIdx;
     let ret: Vec<ValIdx> = (0..results.len() as ValIdx).map(|k| n + k).collect();
     module1(
-        func(
-            operands.to_vec(),
-            results.to_vec(),
-            vec![inst],
-            Terminator::Return(ret),
-        ),
+        func_ret(operands.to_vec(), results.to_vec(), &[inst], &ret),
         memory,
     )
 }
@@ -126,6 +133,7 @@ fn push(ops: &mut Vec<Op>, mnemonic: String, family: &'static str, inst: Inst, m
         mnemonic,
         family,
         focus: Focus::Inst(inst),
+        cap_call: None,
         module,
         entry: 0,
         conf_skip: None,
@@ -144,6 +152,7 @@ fn push_skip(
         mnemonic,
         family,
         focus: Focus::Inst(inst),
+        cap_call: None,
         module,
         entry: 0,
         conf_skip: Some(reason),
@@ -180,7 +189,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t, t], i, &[t], false),
             );
         }
@@ -190,7 +199,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t, t], i, &[ValType::I32], false),
             );
         }
@@ -207,7 +216,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{} imm", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t], i, &[t], false),
             );
         }
@@ -222,7 +231,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{} imm", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t], i, &[ValType::I32], false),
             );
         }
@@ -232,7 +241,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t], i, &[t], false),
             );
         }
@@ -247,7 +256,7 @@ fn scalar_int(ops: &mut Vec<Op>) {
         ops,
         "select".into(),
         FAM,
-        sel.clone(),
+        sel,
         unit(
             &[ValType::I32, ValType::I32, ValType::I32],
             sel,
@@ -287,7 +296,7 @@ fn scalar_float(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t, t], i, &[t], false),
             );
         }
@@ -297,7 +306,7 @@ fn scalar_float(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t], i, &[t], false),
             );
         }
@@ -307,7 +316,7 @@ fn scalar_float(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[t, t], i, &[ValType::I32], false),
             );
         }
@@ -321,7 +330,7 @@ fn scalar_float(ops: &mut Vec<Op>) {
             ops,
             format!("{}.fma", ty.prefix()),
             FAM,
-            fma.clone(),
+            fma,
             unit(&[t, t, t], fma, &[t], false),
         );
     }
@@ -332,13 +341,7 @@ fn conversions(ops: &mut Vec<Op>) {
     for op in [ConvOp::ExtendI32S, ConvOp::ExtendI32U, ConvOp::WrapI64] {
         let (name, src, dst) = op.sig();
         let i = Inst::Convert { op, a: 0 };
-        push(
-            ops,
-            name.into(),
-            FAM,
-            i.clone(),
-            unit(&[src], i, &[dst], false),
-        );
+        push(ops, name.into(), FAM, i, unit(&[src], i, &[dst], false));
     }
     for op in FToI::ALL {
         let (fty, ity, _) = op.parts();
@@ -347,7 +350,7 @@ fn conversions(ops: &mut Vec<Op>) {
             ops,
             op.name().into(),
             FAM,
-            sat.clone(),
+            sat,
             unit(&[fty.val()], sat, &[ity.val()], false),
         );
         let trap = Inst::FToITrap { op, a: 0 };
@@ -355,7 +358,7 @@ fn conversions(ops: &mut Vec<Op>) {
             ops,
             op.trap_name().into(),
             FAM,
-            trap.clone(),
+            trap,
             unit(&[fty.val()], trap, &[ity.val()], false),
         );
     }
@@ -366,20 +369,14 @@ fn conversions(ops: &mut Vec<Op>) {
             ops,
             op.name().into(),
             FAM,
-            i.clone(),
+            i,
             unit(&[ity.val()], i, &[fty.val()], false),
         );
     }
     for op in CastOp::ALL {
         let (name, src, dst) = op.sig();
         let i = Inst::Cast { op, a: 0 };
-        push(
-            ops,
-            name.into(),
-            FAM,
-            i.clone(),
-            unit(&[src], i, &[dst], false),
-        );
+        push(ops, name.into(), FAM, i, unit(&[src], i, &[dst], false));
     }
 }
 
@@ -399,7 +396,7 @@ fn memory(ops: &mut Vec<Op>) {
             ops,
             name.into(),
             FAM,
-            i.clone(),
+            i,
             unit(&[ValType::I64], i, &[res], true),
         );
     }
@@ -418,7 +415,7 @@ fn memory(ops: &mut Vec<Op>) {
             ops,
             name.into(),
             FAM,
-            i.clone(),
+            i,
             unit(&[ValType::I64, val], i, &[], true),
         );
     }
@@ -432,7 +429,7 @@ fn memory(ops: &mut Vec<Op>) {
         ops,
         "mem.copy".into(),
         FAM,
-        copy.clone(),
+        copy,
         unit(&[i64, i64, i64], copy, &[], true),
     );
     // `mem.fill`'s fill byte (`val`) is an i32, not i64.
@@ -445,7 +442,7 @@ fn memory(ops: &mut Vec<Op>) {
         ops,
         "mem.fill".into(),
         FAM,
-        fill.clone(),
+        fill,
         unit(&[i64, ValType::I32, i64], fill, &[], true),
     );
 }
@@ -464,7 +461,7 @@ fn atomics(ops: &mut Vec<Op>) {
             ops,
             format!("{}.atomic.load", ty.prefix()),
             FAM,
-            load.clone(),
+            load,
             unit(&[ValType::I64], load, &[t], true),
         );
         let store = Inst::AtomicStore {
@@ -478,7 +475,7 @@ fn atomics(ops: &mut Vec<Op>) {
             ops,
             format!("{}.atomic.store", ty.prefix()),
             FAM,
-            store.clone(),
+            store,
             unit(&[ValType::I64, t], store, &[], true),
         );
         for op in AtomicRmwOp::ALL {
@@ -494,7 +491,7 @@ fn atomics(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.atomic.rmw.{}", ty.prefix(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[ValType::I64, t], i, &[t], true),
             );
         }
@@ -510,7 +507,7 @@ fn atomics(ops: &mut Vec<Op>) {
             ops,
             format!("{}.atomic.cmpxchg", ty.prefix()),
             FAM,
-            cx.clone(),
+            cx,
             unit(&[ValType::I64, t, t], cx, &[t], true),
         );
     }
@@ -521,7 +518,7 @@ fn atomics(ops: &mut Vec<Op>) {
         ops,
         "atomic.fence".into(),
         FAM,
-        fence.clone(),
+        fence,
         unit(&[], fence, &[], false),
     );
     // Futex ops are concurrency (target-conditional on Cranelift, leaf-declined on wasm) — skip the pin.
@@ -535,7 +532,7 @@ fn atomics(ops: &mut Vec<Op>) {
         ops,
         "i32.atomic.wait".into(),
         FAM,
-        wait.clone(),
+        wait,
         unit(
             &[ValType::I64, ValType::I32, ValType::I64],
             wait,
@@ -549,7 +546,7 @@ fn atomics(ops: &mut Vec<Op>) {
         ops,
         "atomic.notify".into(),
         FAM,
-        notify.clone(),
+        notify,
         unit(&[ValType::I64, ValType::I32], notify, &[ValType::I32], true),
         "concurrency: target-conditional / leaf-declined",
     );
@@ -577,7 +574,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "v128.load".into(),
         FAM,
-        ld.clone(),
+        ld,
         unit(&[ValType::I64], ld, &[v], true),
     );
     let st = Inst::Store {
@@ -590,7 +587,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "v128.store".into(),
         FAM,
-        st.clone(),
+        st,
         unit(&[ValType::I64, v], st, &[], true),
     );
 
@@ -601,7 +598,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.splat", shape.name()),
             FAM,
-            sp.clone(),
+            sp,
             unit(&[lane], sp, &[v], false),
         );
         let narrow = matches!(shape, VShape::I8x16 | VShape::I16x8);
@@ -615,7 +612,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.extract_lane", shape.name()),
             FAM,
-            ex.clone(),
+            ex,
             unit(&[v], ex, &[lane], false),
         );
         let rl = Inst::ReplaceLane {
@@ -628,7 +625,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.replace_lane", shape.name()),
             FAM,
-            rl.clone(),
+            rl,
             unit(&[v, lane], rl, &[v], false),
         );
     }
@@ -643,7 +640,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -657,7 +654,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -673,7 +670,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, sh_amt], i, &[v], false),
             );
         }
@@ -686,7 +683,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v], i, &[v], false),
             );
         }
@@ -698,7 +695,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.all_true", shape.name()),
             FAM,
-            at.clone(),
+            at,
             unit(&[v], at, &[ValType::I32], false),
         );
         let bm = Inst::VReduce {
@@ -709,7 +706,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.bitmask", shape.name()),
             FAM,
-            bm.clone(),
+            bm,
             unit(&[v], bm, &[ValType::I32], false),
         );
     }
@@ -725,7 +722,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -738,7 +735,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("{}.avgr_u", shape.name()),
             FAM,
-            avgr.clone(),
+            avgr,
             unit(&[v, v], avgr, &[v], false),
         );
     }
@@ -753,7 +750,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v], i, &[v], false),
             );
             let em = Inst::VBin {
@@ -765,7 +762,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.extmul_{}", shape.name(), widen_suffix(op)),
                 FAM,
-                em.clone(),
+                em,
                 unit(&[v, v], em, &[v], false),
             );
         }
@@ -782,7 +779,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -802,7 +799,7 @@ fn simd(ops: &mut Vec<Op>) {
                     if signed { "s" } else { "u" }
                 ),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v], i, &[v], false),
             );
         }
@@ -812,13 +809,7 @@ fn simd(ops: &mut Vec<Op>) {
             op: VUnOp::Convert(op),
             a: 0,
         };
-        push(
-            ops,
-            op.name().into(),
-            FAM,
-            i.clone(),
-            unit(&[v], i, &[v], false),
-        );
+        push(ops, op.name().into(), FAM, i, unit(&[v], i, &[v], false));
     }
     for shape in floats {
         for op in VFloatBinOp::ALL {
@@ -831,7 +822,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -844,7 +835,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v], i, &[v], false),
             );
         }
@@ -858,7 +849,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -872,7 +863,7 @@ fn simd(ops: &mut Vec<Op>) {
                 ops,
                 format!("{}.{}", shape.name(), op.name()),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v], i, &[v], false),
             );
         }
@@ -891,7 +882,7 @@ fn simd(ops: &mut Vec<Op>) {
                     if neg { "relaxed_nmadd" } else { "relaxed_madd" }
                 ),
                 FAM,
-                i.clone(),
+                i,
                 unit(&[v, v, v], i, &[v], false),
             );
         }
@@ -906,7 +897,7 @@ fn simd(ops: &mut Vec<Op>) {
             ops,
             format!("v128.{}", op.name()),
             FAM,
-            i.clone(),
+            i,
             unit(&[v, v], i, &[v], false),
         );
     }
@@ -938,13 +929,7 @@ fn simd(ops: &mut Vec<Op>) {
         } else {
             v
         };
-        push(
-            ops,
-            name.into(),
-            FAM,
-            i.clone(),
-            unit(&[v], i, &[res], false),
-        );
+        push(ops, name.into(), FAM, i, unit(&[v], i, &[res], false));
     }
     let bs = Inst::VTernary {
         op: VTernaryOp::Bitselect,
@@ -956,7 +941,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "v128.bitselect".into(),
         FAM,
-        bs.clone(),
+        bs,
         unit(&[v, v, v], bs, &[v], false),
     );
     let dot = Inst::VBin {
@@ -968,7 +953,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "i32x4.dot_i16x8_s".into(),
         FAM,
-        dot.clone(),
+        dot,
         unit(&[v, v], dot, &[v], false),
     );
     let dot8 = Inst::VBin {
@@ -980,7 +965,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "i16x8.dot_i8x16_s".into(),
         FAM,
-        dot8.clone(),
+        dot8,
         unit(&[v, v], dot8, &[v], false),
     );
     let q15 = Inst::VBin {
@@ -992,20 +977,19 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "i16x8.q15mulr_sat_s".into(),
         FAM,
-        q15.clone(),
+        q15,
         unit(&[v, v], q15, &[v], false),
     );
-    let shuf = Inst::Shuffle {
-        lanes: Box::new([0; 16]),
-        a: 0,
-        b: 1,
-    };
+    let mut shuf_fn = Func::new(vec![v, v], vec![v]);
+    let shuf = shuf_fn.shuffle_inst([0; 16], 0, 1);
+    let shuf_ret = shuf_fn.ret(&[2]);
+    shuf_fn.push_block(0, &[v, v], &[shuf], shuf_ret);
     push(
         ops,
         "i8x16.shuffle".into(),
         FAM,
-        shuf.clone(),
-        unit(&[v, v], shuf, &[v], false),
+        shuf,
+        module1(shuf_fn, false),
     );
     let swz = Inst::VBin {
         op: VBinOp::Swizzle,
@@ -1016,7 +1000,7 @@ fn simd(ops: &mut Vec<Op>) {
         ops,
         "i8x16.swizzle".into(),
         FAM,
-        swz.clone(),
+        swz,
         unit(&[v, v], swz, &[v], false),
     );
 }
@@ -1029,27 +1013,21 @@ fn control_and_calls(ops: &mut Vec<Op>) {
         ops,
         "ref.func".into(),
         FAM,
-        rf.clone(),
+        rf,
         unit(&[], rf, &[ValType::I32], false),
     );
     // Direct call: func0 calls func1 (a `() -> ()` nop).
-    let nop = func(vec![], vec![], vec![], Terminator::Return(vec![]));
-    let caller = func(
-        vec![],
-        vec![],
-        vec![Inst::Call {
-            func: 1,
-            args: vec![].into(),
-        }],
-        Terminator::Return(vec![]),
-    );
+    let nop = func_ret(vec![], vec![], &[], &[]);
+    let call_inst = Inst::Call {
+        func: 1,
+        args: ValSpan::EMPTY,
+    };
+    let caller = func_ret(vec![], vec![], &[call_inst], &[]);
     ops.push(Op {
         mnemonic: "call".into(),
         family: FAM,
-        focus: Focus::Inst(Inst::Call {
-            func: 1,
-            args: vec![].into(),
-        }),
+        focus: Focus::Inst(call_inst),
+        cap_call: None,
         module: Module {
             funcs: vec![caller, nop.clone()],
             ..Module::default()
@@ -1058,21 +1036,17 @@ fn control_and_calls(ops: &mut Vec<Op>) {
         conf_skip: None,
     });
     // call.dyn through the function table (idx is an i32; targets funcs[idx]).
-    let ci = Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
+    let ci = Inst::CallIndirect {
         ty: 0, /* #922: interned type index */
         idx: 0,
-        args: vec![].into(),
-    }));
-    let ci_caller = func(
-        vec![],
-        vec![],
-        vec![Inst::ConstI32(1), ci.clone()],
-        Terminator::Return(vec![]),
-    );
+        args: ValSpan::EMPTY,
+    };
+    let ci_caller = func_ret(vec![], vec![], &[Inst::ConstI32(1), ci], &[]);
     ops.push(Op {
         mnemonic: "call.dyn".into(),
         family: FAM,
         focus: Focus::Inst(ci),
+        cap_call: None,
         module: Module {
             funcs: vec![ci_caller, nop],
             // #922: the interned type section — `call.dyn`'s `ty: 0` resolves here.
@@ -1088,34 +1062,22 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
     const FAM: &str = "capabilities & reflection";
     let skip = "host cap/import wiring — covered by the differential harnesses, not auto-synth";
     // Cap-call family: build a verifiable module, but skip the end-to-end pin (needs host wiring).
-    let cc = Inst::CapCall(Box::new(temen_ir::CapCall {
-        type_id: 1,
-        op: 0,
-        sig: 0, /* #922: interned type index */
-        handle: 1,
-        args: vec![].into(),
-    }));
-    push_skip(
-        ops,
-        "call.cap".into(),
-        FAM,
-        cc.clone(),
-        {
-            let mut m = module1(
-                func(
-                    vec![],
-                    vec![],
-                    vec![Inst::ConstI32(0), cc],
-                    Terminator::Return(vec![]),
-                ),
-                false,
-            );
-            // #922: the interned type section — `call.cap`'s `sig: 0` resolves here.
-            m.types = vec![TypeEntry::Func(FuncType::default())];
-            m
-        },
-        skip,
-    );
+    let mut cc_fn = Func::new(vec![], vec![]);
+    let cc = cc_fn.cap_call_inst(1, 0, 0, 1, &[]);
+    let cc_ret = cc_fn.ret(&[]);
+    cc_fn.push_block(0, &[], &[Inst::ConstI32(0), cc], cc_ret);
+    let mut cc_mod = module1(cc_fn, false);
+    // #922: the interned type section — `call.cap`'s `sig: 0` resolves here.
+    cc_mod.types = vec![TypeEntry::Func(FuncType::default())];
+    ops.push(Op {
+        mnemonic: "call.cap".into(),
+        family: FAM,
+        focus: Focus::Inst(cc),
+        cap_call: Some((1, 0)),
+        module: cc_mod,
+        entry: 0,
+        conf_skip: Some(skip),
+    });
     // Reflection intrinsics. `self.count`/`get`/`resolve`/`label`/`attest` are no longer distinct
     // ops — they are `call.cap CAP_SELF op N`, covered by the generic `call.cap` parity row.
     let tls_get = Inst::VcpuTlsGet;
@@ -1123,7 +1085,7 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
         ops,
         "vcpu.tls.get".into(),
         FAM,
-        tls_get.clone(),
+        tls_get,
         unit(&[], tls_get, &[ValType::I64], false),
     );
     let tls_set = Inst::VcpuTlsSet { val: 0 };
@@ -1131,7 +1093,7 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
         ops,
         "vcpu.tls.set".into(),
         FAM,
-        tls_set.clone(),
+        tls_set,
         unit(&[ValType::I64], tls_set, &[], false),
     );
     for (name, inst) in [
@@ -1147,28 +1109,28 @@ fn caps_and_reflection(ops: &mut Vec<Op>) {
         ("self.covers", Inst::CapSelfCovers { handle: 0, ty: 0 }),
         (
             "call.import",
-            Inst::CallImport(Box::new(temen_ir::CallImport {
+            Inst::CallImport {
                 import: 0,
                 op: 0,
-                args: vec![].into(),
-            })),
+                args: ValSpan::EMPTY,
+            },
         ),
         (
             "call.import.dyn",
-            Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
+            Inst::CallImportDyn {
                 ty: 0,
                 op: 0,
                 handle: 0,
-                args: vec![].into(),
-            })),
+                args: ValSpan::EMPTY,
+            },
         ),
         (
             "call.sym",
-            Inst::CallSym(Box::new(temen_ir::CallSym {
+            Inst::CallSym {
                 import: 0,
                 handle: 0,
-                args: vec![].into(),
-            })),
+                args: ValSpan::EMPTY,
+            },
         ),
     ] {
         // Listed for the matrix; module is a placeholder (never compiled — conf_skip).
@@ -1183,20 +1145,11 @@ fn process(ops: &mut Vec<Op>) {
     // and import/export rows. Their support is instead exercised by the fork/serve differential
     // harnesses (`clone_caller.rs`, `svc_serve_loop.rs`, `c_fork.rs`, `fork_manager.rs`); this
     // section makes their **classification** visible in the matrix, where a single `call.cap` row
-    // used to hide the fork gap. `parity()` classifies each by `(type_id, op)`.
+    // used to hide the fork gap. `Op::cells()` classifies each by `(type_id, op)`.
     let skip = "process/serve substrate — scheduler + host wiring; exercised by the fork/serve \
                 differential harnesses, not auto-synth";
     let self_ty = temen_ir::CAP_SELF_TYPE_ID;
     let inst = crate::capcall::INSTANTIATOR;
-    let capcall = |type_id: u32, op: u32| {
-        Inst::CapCall(Box::new(temen_ir::CapCall {
-            type_id,
-            op,
-            sig: 0, /* #922: interned type index */
-            handle: 0,
-            args: vec![].into(),
-        }))
-    };
     for (name, type_id, op) in [
         // §14 executor children — the process-spawn nouns (`0..=6`, `#3263`).
         ("spawn", inst, 0u32),
@@ -1214,14 +1167,15 @@ fn process(ops: &mut Vec<Op>) {
         ("exec_module", self_ty, crate::capcall::EXEC),
         ("parallelism", self_ty, crate::capcall::PARALLELISM),
     ] {
-        push_skip(
-            ops,
-            name.into(),
-            FAM,
-            capcall(type_id, op),
-            Module::default(),
-            skip,
-        );
+        ops.push(Op {
+            mnemonic: name.into(),
+            family: FAM,
+            focus: Focus::Inst(Inst::CapCall { sig: 0, idx: 0 }),
+            cap_call: Some((type_id, op)),
+            module: Module::default(),
+            entry: 0,
+            conf_skip: Some(skip),
+        });
     }
 }
 
@@ -1267,6 +1221,7 @@ fn fibers_threads(ops: &mut Vec<Op>) {
         mnemonic: "longjmp".into(),
         family: FAM,
         focus: Focus::Term(Terminator::LongJmp { buf: 0, val: 1 }),
+        cap_call: None,
         module: Module::default(),
         entry: 0,
         conf_skip: Some(skip),
@@ -1276,19 +1231,14 @@ fn fibers_threads(ops: &mut Vec<Op>) {
 fn terminators(ops: &mut Vec<Op>) {
     const FAM: &str = "terminators";
     // return
+    let ret_fn = func_ret(vec![ValType::I32], vec![ValType::I32], &[], &[0]);
+    let ret_focus = ret_fn.blocks[0].term;
     ops.push(Op {
         mnemonic: "return".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::Return(vec![0])),
-        module: module1(
-            func(
-                vec![ValType::I32],
-                vec![ValType::I32],
-                vec![],
-                Terminator::Return(vec![0]),
-            ),
-            false,
-        ),
+        focus: Focus::Term(ret_focus),
+        cap_call: None,
+        module: module1(ret_fn, false),
         entry: 0,
         conf_skip: None,
     });
@@ -1297,151 +1247,73 @@ fn terminators(ops: &mut Vec<Op>) {
         mnemonic: "unreachable".into(),
         family: FAM,
         focus: Focus::Term(Terminator::Unreachable),
-        module: module1(func(vec![], vec![], vec![], Terminator::Unreachable), false),
+        cap_call: None,
+        module: module1(
+            func_term(vec![], vec![], &[], Terminator::Unreachable),
+            false,
+        ),
         entry: 0,
         conf_skip: None,
     });
     // br: block0 -> block1
-    let br_fn = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut br_fn = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let br_t0 = br_fn.br(1, &[0]);
+    br_fn.push_block(0, &[ValType::I32], &[], br_t0);
+    let br_t1 = br_fn.ret(&[0]);
+    br_fn.push_block(0, &[ValType::I32], &[], br_t1);
     ops.push(Op {
         mnemonic: "br".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::Br {
-            target: 1,
-            args: vec![0],
-        }),
+        focus: Focus::Term(br_t0),
+        cap_call: None,
         module: module1(br_fn, false),
         entry: 0,
         conf_skip: None,
     });
     // br_if
-    let brif_fn = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::BrIf {
-                    cond: 0,
-                    then_blk: 1,
-                    then_args: vec![],
-                    else_blk: 2,
-                    else_args: vec![],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(1)],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(0)],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut brif_fn = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let brif_t0 = brif_fn.br_if(0, 1, &[], 2, &[]);
+    brif_fn.push_block(0, &[ValType::I32], &[], brif_t0);
+    let brif_t1 = brif_fn.ret(&[0]);
+    brif_fn.push_block(0, &[], &[Inst::ConstI32(1)], brif_t1);
+    let brif_t2 = brif_fn.ret(&[0]);
+    brif_fn.push_block(0, &[], &[Inst::ConstI32(0)], brif_t2);
     ops.push(Op {
         mnemonic: "br_if".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::BrIf {
-            cond: 0,
-            then_blk: 1,
-            then_args: vec![],
-            else_blk: 2,
-            else_args: vec![],
-        }),
+        focus: Focus::Term(brif_t0),
+        cap_call: None,
         module: module1(brif_fn, false),
         entry: 0,
         conf_skip: None,
     });
     // br_table
-    let brt_fn = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::BrTable {
-                    idx: 0,
-                    targets: vec![(1, vec![])],
-                    default: (2, vec![]),
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(1)],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(0)],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut brt_fn = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let brt_t0 = brt_fn.br_table(0, &[(1, &[])], (2, &[]));
+    brt_fn.push_block(0, &[ValType::I32], &[], brt_t0);
+    let brt_t1 = brt_fn.ret(&[0]);
+    brt_fn.push_block(0, &[], &[Inst::ConstI32(1)], brt_t1);
+    let brt_t2 = brt_fn.ret(&[0]);
+    brt_fn.push_block(0, &[], &[Inst::ConstI32(0)], brt_t2);
     ops.push(Op {
         mnemonic: "br_table".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::BrTable {
-            idx: 0,
-            targets: vec![(1, vec![])],
-            default: (2, vec![]),
-        }),
+        focus: Focus::Term(brt_t0),
+        cap_call: None,
         module: module1(brt_fn, false),
         entry: 0,
         conf_skip: None,
     });
     // return_call: func0 tail-calls func1 (both `() -> ()`).
-    let rc_target = func(vec![], vec![], vec![], Terminator::Return(vec![]));
-    let rc_caller = Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![],
-            term: Terminator::ReturnCall {
-                func: 1,
-                args: vec![],
-            },
-        }],
-    };
+    let rc_target = func_ret(vec![], vec![], &[], &[]);
+    let mut rc_caller = Func::new(vec![], vec![]);
+    let rc_term = rc_caller.return_call(1, &[]);
+    rc_caller.push_block(0, &[], &[], rc_term);
     ops.push(Op {
         mnemonic: "return_call".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::ReturnCall {
-            func: 1,
-            args: vec![],
-        }),
+        focus: Focus::Term(rc_term),
+        cap_call: None,
         module: Module {
             funcs: vec![rc_caller, rc_target.clone()],
             ..Module::default()
@@ -1450,28 +1322,14 @@ fn terminators(ops: &mut Vec<Op>) {
         conf_skip: None,
     });
     // return_call.dyn
-    let rci_caller = Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![Inst::ConstI32(1)],
-            term: Terminator::ReturnCallIndirect {
-                ty: 0, /* #922: interned type index */
-                idx: 0,
-                args: vec![],
-            },
-        }],
-    };
+    let mut rci_caller = Func::new(vec![], vec![]);
+    let rci_term = rci_caller.return_call_indirect(0, 0, &[]);
+    rci_caller.push_block(0, &[], &[Inst::ConstI32(1)], rci_term);
     ops.push(Op {
         mnemonic: "return_call.dyn".into(),
         family: FAM,
-        focus: Focus::Term(Terminator::ReturnCallIndirect {
-            ty: 0, /* #922: interned type index */
-            idx: 0,
-            args: vec![],
-        }),
+        focus: Focus::Term(rci_term),
+        cap_call: None,
         module: Module {
             funcs: vec![rci_caller, rc_target],
             // #922: the interned type section — `return_call.dyn`'s `ty: 0` resolves here.

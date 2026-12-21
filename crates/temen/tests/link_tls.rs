@@ -133,8 +133,8 @@ fn each_thread_sees_every_units_initial_values_not_another_threads_writes() {
 /// `i64.const`, so find the program's `main` (function 0 of unit 1 is function 0 here — the library
 /// has no functions) and read the constants in order.
 fn main_consts(m: &Module) -> Vec<i64> {
-    m.funcs[0].blocks[0]
-        .insts
+    m.funcs[0]
+        .insts_of(&m.funcs[0].blocks[0])
         .iter()
         .filter_map(|i| match i {
             temen_ir::Inst::ConstI64(c) => Some(*c),

@@ -2,7 +2,7 @@
 //! the reference interpreter and that the targeted op folds away.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, CmpOp, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, CmpOp, Func, Inst, IntTy, Memory, Module, ValType};
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
@@ -41,29 +41,27 @@ fn run(m: &Module, args: &[Value]) -> Result<Vec<Value>, Trap> {
 fn count<F: Fn(&Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b).iter()))
         .filter(|i| pred(i))
         .count()
 }
 
 /// `cmp(op, a, a)` for a single value `a` folds to the constant self-comparison result.
 fn self_cmp_module(op: CmpOp) -> Module {
-    module(Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // a
-            insts: vec![Inst::IntCmp {
-                ty: IntTy::I32,
-                op,
-                a: 0,
-                b: 0,
-            }],
-            term: Terminator::Return(vec![1]),
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[1]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::IntCmp {
+            ty: IntTy::I32,
+            op,
+            a: 0,
+            b: 0,
         }],
-    })
+        ret,
+    );
+    module(f)
 }
 
 #[test]
@@ -123,16 +121,10 @@ fn reassoc_module(op: BinOp, consts: &[i32]) -> Module {
         acc = next;
         next += 1;
     }
-    module(Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts,
-            term: Terminator::Return(vec![acc]),
-        }],
-    })
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[acc]);
+    f.push_block(0, &[ValType::I32], &insts, ret);
+    module(f)
 }
 
 #[test]
@@ -187,26 +179,25 @@ fn a_chain_of_immediates_reassociates() {
 fn reassociation_exposes_cse() {
     // (x + 4) + 4  and  (x + 6) + 2  both become x + 8, then CSE folds them to one add.
     // b0(x): a = (x+4)+4 ; b = (x+6)+2 ; return a + b   → 2*(x+8), a single `x+8` shared.
-    let m = module(Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = x
-            insts: vec![
-                Inst::ConstI32(4),     // v1
-                bin(BinOp::Add, 0, 1), // v2 = x+4
-                Inst::ConstI32(4),     // v3
-                bin(BinOp::Add, 2, 3), // v4 = (x+4)+4
-                Inst::ConstI32(6),     // v5
-                bin(BinOp::Add, 0, 5), // v6 = x+6
-                Inst::ConstI32(2),     // v7
-                bin(BinOp::Add, 6, 7), // v8 = (x+6)+2
-                bin(BinOp::Add, 4, 8), // v9 = a + b
-            ],
-            term: Terminator::Return(vec![9]),
-        }],
-    });
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[9]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(4),     // v1
+            bin(BinOp::Add, 0, 1), // v2 = x+4
+            Inst::ConstI32(4),     // v3
+            bin(BinOp::Add, 2, 3), // v4 = (x+4)+4
+            Inst::ConstI32(6),     // v5
+            bin(BinOp::Add, 0, 5), // v6 = x+6
+            Inst::ConstI32(2),     // v7
+            bin(BinOp::Add, 6, 7), // v8 = (x+6)+2
+            bin(BinOp::Add, 4, 8), // v9 = a + b
+        ],
+        ret,
+    );
+    let m = module(f);
     verify_module(&m).expect("verifies");
     let opt = optimize_module(&m);
     verify_module(&opt).expect("re-verifies");
@@ -224,23 +215,22 @@ fn reassociation_exposes_cse() {
 #[test]
 fn mixed_add_sub_constant_chain_collapses() {
     // ((x + 16) - 4) + 8  →  x + 20 : subtraction normalizes to `+ (-4)` and the whole chain folds.
-    let m = module(Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = x
-            insts: vec![
-                Inst::ConstI32(16),
-                bin(BinOp::Add, 0, 1), // x + 16
-                Inst::ConstI32(4),
-                bin(BinOp::Sub, 2, 3), // (x+16) - 4
-                Inst::ConstI32(8),
-                bin(BinOp::Add, 4, 5), // ((x+16)-4) + 8
-            ],
-            term: Terminator::Return(vec![6]),
-        }],
-    });
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[6]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(16),
+            bin(BinOp::Add, 0, 1), // x + 16
+            Inst::ConstI32(4),
+            bin(BinOp::Sub, 2, 3), // (x+16) - 4
+            Inst::ConstI32(8),
+            bin(BinOp::Add, 4, 5), // ((x+16)-4) + 8
+        ],
+        ret,
+    );
+    let m = module(f);
     verify_module(&m).expect("verifies");
     let opt = optimize_module(&m);
     verify_module(&opt).expect("re-verifies");

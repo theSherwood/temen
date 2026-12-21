@@ -29,18 +29,17 @@
 extern crate alloc;
 
 use alloc::borrow::ToOwned;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use temen_ir::{
-    AtomicRmwOp, BinOp, Block, BlockIdx, CastOp, CmpOp, ConvOp, Data, DataExport, DataPtr,
-    DataPtrTarget, DebugInfo, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field, FloatTy, Func,
-    FuncIdx, FuncName, IToF, Import, Inst, IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering,
-    ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef, TypeEntry, VBinOp, VBitBinOp, VCvtOp,
-    VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
-    VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo,
-    VarLoc,
+    AtomicRmwOp, BinOp, Block, ByteSpan, CapCall, CastOp, CmpOp, ConvOp, Data, DataExport, DataPtr,
+    DataPtrTarget, DebugInfo, Edge, EdgeSpan, Encoding, Export, FBinOp, FCmpOp, FToI, FUnOp, Field,
+    FloatTy, Func, FuncIdx, FuncName, FuncPools, IToF, Import, Inst, InstSpan, IntTy, IntUnOp,
+    LoadOp, Loc, Memory, Module, Ordering, ProducerBlob, SsaLoc, StoreOp, Terminator, TypeDef,
+    TypeEntry, TypeSpan, VBinOp, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp,
+    VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp,
+    VUnOp, VWidenOp, ValIdx, ValSpan, ValType, VarInfo, VarLoc,
 };
 
 /// Decode the atomic/fence memory-ordering byte (its [`Ordering::index`]).
@@ -478,13 +477,30 @@ impl<'a> SymTableRef<'a> {
         self.ends.is_empty()
     }
 
+    /// Raw contiguous symbol byte blob backing this table (zero-copy view into the wire buffer).
+    #[inline]
+    pub const fn blob(&self) -> &'a [u8] {
+        self.blob
+    }
+
+    /// Byte span into [`Self::blob`] for symbol `id`, or `None` if out of range.
+    #[inline]
+    pub fn span(&self, id: SymId) -> Option<ByteSpan> {
+        let i = id.0 as usize;
+        let end = *self.ends.get(i)?;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        let len = end.checked_sub(start)?;
+        if (end as usize) > self.blob.len() {
+            return None;
+        }
+        Some(ByteSpan { start, len })
+    }
+
     /// Raw bytes for symbol `id`, or `None` if out of range.
     #[inline]
     pub fn get(&self, id: SymId) -> Option<&'a [u8]> {
-        let i = id.0 as usize;
-        let end = *self.ends.get(i)? as usize;
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        self.blob.get(start..end)
+        let span = self.span(id)?;
+        self.blob.get(span.range())
     }
 
     /// UTF-8 symbol string for `id`, failing closed on out-of-range index or invalid UTF-8.
@@ -944,23 +960,23 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
         let mut flags = 0u8;
         for f in &m.funcs {
             for b in &f.blocks {
-                for inst in &b.insts {
-                    match inst {
-                        Inst::DataSym(d) => {
-                            let sym = syms.intern(&d.name);
-                            if data_seen.insert((sym, d.tls)) {
-                                data_syms.push((sym, d.tls));
+                for inst in f.insts_of(b) {
+                    match *inst {
+                        Inst::DataSym { name, tls, .. } => {
+                            let sym = syms.intern(f.sym(name));
+                            if data_seen.insert((sym, tls)) {
+                                data_syms.push((sym, tls));
                             }
                         }
                         Inst::RefSym { name } => {
-                            let sym = syms.intern(name);
+                            let sym = syms.intern(f.sym(name));
                             if ref_seen.insert(sym) {
                                 ref_syms.push(sym);
                             }
                         }
-                        Inst::CallSym(c) => {
-                            if call_seen.insert(c.import) {
-                                call_syms.push(c.import);
+                        Inst::CallSym { import, .. } => {
+                            if call_seen.insert(import) {
+                                call_syms.push(import);
                             }
                         }
                         Inst::DataTop => uses_data_top = true,
@@ -1007,13 +1023,7 @@ fn encode_impl(m: &Module, dialect: Dialect) -> Vec<u8> {
     let est_code: usize = m
         .funcs
         .iter()
-        .map(|f| {
-            f.blocks
-                .iter()
-                .map(|b| b.insts.len() * 6 + 12)
-                .sum::<usize>()
-                + 16
-        })
+        .map(|f| f.insts.len() * 6 + f.blocks.len() * 12 + 16)
         .sum();
     let mut out = Vec::with_capacity(64 + syms.total_bytes + est_data + est_code);
     // The unified TEMEN wire header (WIRE.md): the object dialect is its own `kind`, not a flag.
@@ -1419,6 +1429,7 @@ fn encode_func(
     object: bool,
     syms: &SymInterner<'_>,
 ) {
+    let pools = f.pools();
     write_uleb(out, f.blocks.len() as u64);
     let mut cur_val: u32 = 0;
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -1427,32 +1438,44 @@ fn encode_func(
         write_uleb(out, back(b.parent));
         // v21 (#3493): `blocks[0].params` always equals `f.params` so omit it on the wire.
         if bi > 0 {
-            write_types(out, &b.params);
+            write_types(out, f.params_of(b));
         }
         cur_val = cur_val.wrapping_add(b.params.len() as u32);
         // v22 (#3496): no per-block captures table; SSA operands are delta-encoded from `cur_val`.
-        write_uleb(out, b.insts.len() as u64);
-        for inst in &b.insts {
-            encode_inst(out, cur_val, inst, object, syms);
+        let insts = f.insts_of(b);
+        write_uleb(out, insts.len() as u64);
+        for inst in insts {
+            encode_inst(out, cur_val, inst, pools, object, syms);
             cur_val = cur_val.wrapping_add(inst.result_count(fn_results, imports, types) as u32);
         }
-        encode_term(out, cur_val, &b.term);
+        encode_term(out, cur_val, &b.term, pools);
     }
 }
 
-fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms: &SymInterner<'_>) {
+fn encode_inst(
+    out: &mut Vec<u8>,
+    cur_val: u32,
+    inst: &Inst,
+    pools: FuncPools<'_>,
+    object: bool,
+    syms: &SymInterner<'_>,
+) {
     match inst {
-        Inst::CallImport(c) => {
+        Inst::CallImport { import, op, args } => {
             out.push(self::op::CALL_IMPORT);
-            write_uleb(out, c.import as u64);
-            write_uleb(out, c.op as u64);
-            write_vals(out, cur_val, &c.args);
+            write_uleb(out, *import as u64);
+            write_uleb(out, *op as u64);
+            write_vals(out, cur_val, pools.vals(*args));
         }
-        Inst::CallSym(c) => {
+        Inst::CallSym {
+            import,
+            handle,
+            args,
+        } => {
             out.push(self::op::CALL_SYM);
-            write_uleb(out, c.import as u64);
-            write_val(out, cur_val, c.handle);
-            write_vals(out, cur_val, &c.args);
+            write_uleb(out, *import as u64);
+            write_val(out, cur_val, *handle);
+            write_vals(out, cur_val, pools.vals(*args));
         }
         Inst::DataSelf { offset, tls } => {
             assert!(
@@ -1463,15 +1486,15 @@ fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms:
             write_uleb(out, *offset);
             out.push(*tls as u8);
         }
-        Inst::DataSym(d) => {
+        Inst::DataSym { name, addend, tls } => {
             assert!(
                 object,
                 "data.sym is link-form; resolve via link before encode_module"
             );
             out.push(self::op::DATA_SYM);
-            write_uleb(out, syms.get(&d.name).0 as u64);
-            write_sleb(out, d.addend);
-            out.push(d.tls as u8);
+            write_uleb(out, syms.get(pools.sym(*name)).0 as u64);
+            write_sleb(out, *addend);
+            out.push(*tls as u8);
         }
         Inst::DataTop => {
             assert!(
@@ -1486,14 +1509,19 @@ fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms:
                 "ref.sym is link-form; resolve via link before encode_module"
             );
             out.push(self::op::REF_SYM);
-            write_uleb(out, syms.get(name).0 as u64);
+            write_uleb(out, syms.get(pools.sym(*name)).0 as u64);
         }
-        Inst::CallImportDyn(c) => {
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        } => {
             out.push(self::op::CALL_IMPORT_DYN);
-            write_uleb(out, c.ty as u64);
-            write_uleb(out, c.op as u64);
-            write_val(out, cur_val, c.handle);
-            write_vals(out, cur_val, &c.args);
+            write_uleb(out, *ty as u64);
+            write_uleb(out, *op as u64);
+            write_val(out, cur_val, *handle);
+            write_vals(out, cur_val, pools.vals(*args));
         }
         Inst::ExportHandle { export } => {
             out.push(op::EXPORT_HANDLE);
@@ -1731,7 +1759,7 @@ fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms:
         Inst::Call { func, args } => {
             out.push(op::CALL);
             write_uleb(out, *func as u64);
-            write_vals(out, cur_val, args);
+            write_vals(out, cur_val, pools.vals(*args));
         }
         Inst::RefFunc { func } => {
             out.push(op::REF_FUNC);
@@ -1741,19 +1769,20 @@ fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms:
             out.push(op::FTOI_TRAP + o.index());
             write_val(out, cur_val, *a);
         }
-        Inst::CallIndirect(c) => {
+        Inst::CallIndirect { ty, idx, args } => {
             out.push(op::CALL_INDIRECT);
-            write_uleb(out, c.ty as u64);
-            write_val(out, cur_val, c.idx);
-            write_vals(out, cur_val, &c.args);
+            write_uleb(out, *ty as u64);
+            write_val(out, cur_val, *idx);
+            write_vals(out, cur_val, pools.vals(*args));
         }
-        Inst::CapCall(c) => {
+        Inst::CapCall { sig, idx } => {
+            let c = pools.cap_call(*idx);
             out.push(op::CAP_CALL);
             write_uleb(out, c.type_id as u64);
             write_uleb(out, c.op as u64);
-            write_uleb(out, c.sig as u64);
+            write_uleb(out, *sig as u64);
             write_val(out, cur_val, c.handle);
-            write_vals(out, cur_val, &c.args);
+            write_vals(out, cur_val, pools.vals(c.args));
         }
         Inst::ContNew { func, arg0 } => {
             out.push(op::CONT_NEW);
@@ -1855,7 +1884,7 @@ fn encode_inst(out: &mut Vec<u8>, cur_val: u32, inst: &Inst, object: bool, syms:
         Inst::Shuffle { lanes, a, b } => {
             out.push(op::SIMD);
             out.push(op::simd::SHUFFLE);
-            out.extend_from_slice(&lanes[..]);
+            out.extend_from_slice(pools.shuffle(*lanes));
             write_val(out, cur_val, *a);
             write_val(out, cur_val, *b);
         }
@@ -1997,16 +2026,18 @@ fn dec_shape(c: &mut Cursor) -> Result<VShape, DecodeError> {
 }
 
 /// Decode one SIMD sub-opcode (the byte after the [`op::SIMD`] prefix).
-fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
+fn decode_simd(c: &mut Cursor<'_>, shuffles: &mut Vec<[u8; 16]>) -> Result<Inst, DecodeError> {
     let sub = c.byte()?;
-    if sub == op::simd::SHUFFLE {
-        return Ok(StreamInst::Shuffle {
-            lanes: dec_byte16(c)?,
-            a: c.val()?,
-            b: c.val()?,
-        });
-    }
-    Ok(StreamInst::Plain(match sub {
+    Ok(match sub {
+        op::simd::SHUFFLE => {
+            let idx = u32::try_from(shuffles.len()).map_err(|_| DecodeError::CountTooLarge)?;
+            shuffles.push(dec_byte16(c)?);
+            Inst::Shuffle {
+                lanes: idx,
+                a: c.val()?,
+                b: c.val()?,
+            }
+        }
         op::simd::CONST => Inst::ConstV128(dec_byte16(c)?),
         op::simd::LOAD => Inst::Load {
             op: LoadOp::V128,
@@ -2239,7 +2270,7 @@ fn decode_simd<'a>(c: &mut Cursor<'a>) -> Result<StreamInst<'a>, DecodeError> {
             b: c.val()?,
         },
         other => return Err(DecodeError::BadOpcode(other)),
-    }))
+    })
 }
 
 fn fbin_base(ty: FloatTy) -> u8 {
@@ -2261,11 +2292,11 @@ fn fcmp_base(ty: FloatTy) -> u8 {
     }
 }
 
-fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
-    match t {
+fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator, pools: FuncPools<'_>) {
+    match *t {
         Terminator::Br { target, args } => {
             out.push(op::BR);
-            write_edge(out, cur_val, *target, args);
+            write_edge(out, cur_val, target, pools.vals(args));
         }
         Terminator::BrIf {
             cond,
@@ -2275,9 +2306,9 @@ fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
             else_args,
         } => {
             out.push(op::BR_IF);
-            write_val(out, cur_val, *cond);
-            write_edge(out, cur_val, *then_blk, then_args);
-            write_edge(out, cur_val, *else_blk, else_args);
+            write_val(out, cur_val, cond);
+            write_edge(out, cur_val, then_blk, pools.vals(then_args));
+            write_edge(out, cur_val, else_blk, pools.vals(else_args));
         }
         Terminator::BrTable {
             idx,
@@ -2285,23 +2316,26 @@ fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
             default,
         } => {
             out.push(op::BR_TABLE);
-            write_val(out, cur_val, *idx);
-            write_edge(out, cur_val, default.0, &default.1);
-            write_uleb(out, targets.len() as u64);
-            let mut runs: Vec<(u64, Option<&temen_ir::Edge>)> = Vec::new();
+            write_val(out, cur_val, idx);
+            let def_vals = pools.vals(default.1);
+            write_edge(out, cur_val, default.0, def_vals);
+            let target_edges = pools.edges(targets);
+            write_uleb(out, target_edges.len() as u64);
+            let edge_eq = |a: Edge, b: Edge| a.0 == b.0 && pools.vals(a.1) == pools.vals(b.1);
+            let mut runs: Vec<(u64, Option<Edge>)> = Vec::new();
             let mut i = 0;
-            while i < targets.len() {
+            while i < target_edges.len() {
                 let start = i;
-                let cur = &targets[start];
+                let cur = target_edges[start];
                 i += 1;
-                while i < targets.len()
+                while i < target_edges.len()
                     && (i - start) < MAX_BR_TABLE_RUN as usize
-                    && &targets[i] == cur
+                    && edge_eq(target_edges[i], cur)
                 {
                     i += 1;
                 }
                 let run_len = (i - start) as u64;
-                if cur == default {
+                if edge_eq(cur, default) {
                     runs.push((run_len, None));
                 } else {
                     runs.push((run_len, Some(cur)));
@@ -2313,7 +2347,7 @@ fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
                 match edge {
                     Some((target, args)) => {
                         out.push(0);
-                        write_edge(out, cur_val, *target, args);
+                        write_edge(out, cur_val, target, pools.vals(args));
                     }
                     None => out.push(1),
                 }
@@ -2321,23 +2355,23 @@ fn encode_term(out: &mut Vec<u8>, cur_val: u32, t: &Terminator) {
         }
         Terminator::Return(vals) => {
             out.push(op::RETURN);
-            write_vals(out, cur_val, vals);
+            write_vals(out, cur_val, pools.vals(vals));
         }
         Terminator::ReturnCall { func, args } => {
             out.push(op::RETURN_CALL);
-            write_uleb(out, *func as u64);
-            write_vals(out, cur_val, args);
+            write_uleb(out, func as u64);
+            write_vals(out, cur_val, pools.vals(args));
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             out.push(op::RETURN_CALL_INDIRECT);
-            write_uleb(out, *ty as u64);
-            write_val(out, cur_val, *idx);
-            write_vals(out, cur_val, args);
+            write_uleb(out, ty as u64);
+            write_val(out, cur_val, idx);
+            write_vals(out, cur_val, pools.vals(args));
         }
         Terminator::LongJmp { buf, val } => {
             out.push(op::TERM_LONGJMP);
-            write_val(out, cur_val, *buf);
-            write_val(out, cur_val, *val);
+            write_val(out, cur_val, buf);
+            write_val(out, cur_val, val);
         }
         Terminator::Unreachable => out.push(op::UNREACHABLE),
     }
@@ -2543,298 +2577,19 @@ pub fn unit_info(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
 // Decoding (untrusted-input-facing)
 // ----------------------------------------------------------------------------
 
-/// Contiguous `(start, len)` span into a [`FuncStream`]'s reusable `vals` buffer (`#3473`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ValSpan {
-    pub start: u32,
-    pub len: u32,
-}
-
-impl ValSpan {
-    #[inline]
-    pub fn slice(self, buf: &[ValIdx]) -> &[ValIdx] {
-        let lo = self.start as usize;
-        &buf[lo..lo + self.len as usize]
+/// Helper returning the number of SSA results appended by `inst` when caller supplies a function
+/// result-count callback (used by both [`FuncStream`] and [`decode_func`]).
+#[inline]
+fn inst_result_count(
+    inst: &Inst,
+    fn_results: impl Fn(u32) -> Option<usize>,
+    imports: &[Import],
+    types: &[TypeEntry],
+) -> usize {
+    if let Inst::Call { func, .. } = inst {
+        return fn_results(*func).unwrap_or(0);
     }
-}
-
-/// One branch edge in a [`StreamTerm`]: target block plus argument span into [`FuncStream::vals`].
-pub type StreamEdge = (BlockIdx, ValSpan);
-
-/// One run in a run-length-encoded `br_table` (`#3493`): repeats `edge` (`None` = the `default`
-/// edge) `run_len` consecutive times (`run_len >= 1`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StreamBrTableRun {
-    pub run_len: u32,
-    pub edge: Option<StreamEdge>,
-}
-
-/// Zero-allocation streamed IR instruction (`#3473`).
-///
-/// Fixed-size non-allocating opcodes travel inline as [`StreamInst::Plain`] (identical to
-/// [`Inst`], zero heap allocations), while the 9 variable-length / boxed opcodes reference their
-/// arguments via [`ValSpan`] into [`FuncStream`]'s reusable scratch buffer and borrow symbol byte
-/// slices directly from the wire input `&'a [u8]`.
-pub enum StreamInst<'a> {
-    Plain(Inst),
-    Call {
-        func: FuncIdx,
-        args: ValSpan,
-    },
-    RefSym {
-        sym: SymId,
-        name: &'a [u8],
-    },
-    CallIndirect {
-        ty: u32,
-        idx: ValIdx,
-        args: ValSpan,
-    },
-    CapCall {
-        type_id: u32,
-        op: u32,
-        sig: u32,
-        handle: ValIdx,
-        args: ValSpan,
-    },
-    CallImport {
-        import: u32,
-        op: u32,
-        args: ValSpan,
-    },
-    CallSym {
-        import: u32,
-        handle: ValIdx,
-        args: ValSpan,
-    },
-    DataSym {
-        sym: SymId,
-        name: &'a [u8],
-        addend: i64,
-        tls: bool,
-    },
-    CallImportDyn {
-        ty: u32,
-        op: u32,
-        handle: ValIdx,
-        args: ValSpan,
-    },
-    Shuffle {
-        lanes: [u8; 16],
-        a: ValIdx,
-        b: ValIdx,
-    },
-}
-
-impl StreamInst<'_> {
-    /// Materialize an owned [`Inst`] from this streamed instruction and its `vals` scratch slice.
-    fn into_inst(self, vals: &[ValIdx]) -> Inst {
-        match self {
-            StreamInst::Plain(inst) => inst,
-            StreamInst::Call { func, args } => Inst::Call {
-                func,
-                args: args.slice(vals).into(),
-            },
-            StreamInst::RefSym { name, .. } => Inst::RefSym { name: name.into() },
-            StreamInst::CallIndirect { ty, idx, args } => {
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty,
-                    idx,
-                    args: args.slice(vals).into(),
-                }))
-            }
-            StreamInst::CapCall {
-                type_id,
-                op,
-                sig,
-                handle,
-                args,
-            } => Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id,
-                op,
-                sig,
-                handle,
-                args: args.slice(vals).into(),
-            })),
-            StreamInst::CallImport { import, op, args } => {
-                Inst::CallImport(Box::new(temen_ir::CallImport {
-                    import,
-                    op,
-                    args: args.slice(vals).into(),
-                }))
-            }
-            StreamInst::CallSym {
-                import,
-                handle,
-                args,
-            } => Inst::CallSym(Box::new(temen_ir::CallSym {
-                import,
-                handle,
-                args: args.slice(vals).into(),
-            })),
-            StreamInst::DataSym {
-                name, addend, tls, ..
-            } => Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: name.into(),
-                addend,
-                tls,
-            })),
-            StreamInst::CallImportDyn {
-                ty,
-                op,
-                handle,
-                args,
-            } => Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
-                ty,
-                op,
-                handle,
-                args: args.slice(vals).into(),
-            })),
-            StreamInst::Shuffle { lanes, a, b } => Inst::Shuffle {
-                lanes: Box::new(lanes),
-                a,
-                b,
-            },
-        }
-    }
-
-    /// Number of SSA results this instruction appends to `cur_val` (v22 `#3496`).
-    #[inline]
-    pub fn result_count(
-        &self,
-        fn_results: impl Fn(u32) -> Option<usize>,
-        imports: &[Import],
-        types: &[TypeEntry],
-    ) -> usize {
-        match self {
-            StreamInst::Plain(inst) => inst.result_count(&[], imports, types),
-            StreamInst::DataSym { .. } | StreamInst::RefSym { .. } | StreamInst::Shuffle { .. } => {
-                1
-            }
-            StreamInst::Call { func, .. } => fn_results(*func).unwrap_or(0),
-            StreamInst::CallIndirect { ty, .. } | StreamInst::CapCall { sig: ty, .. } => {
-                match types.get(*ty as usize) {
-                    Some(TypeEntry::Func(ft)) => ft.results.len(),
-                    _ => 0,
-                }
-            }
-            StreamInst::CallImport { import, op, .. } => {
-                temen_ir::import_op_sig_idx(imports, types, *import, *op)
-                    .map_or(0, |(_, ft)| ft.results.len())
-            }
-            StreamInst::CallSym { import, .. } => {
-                temen_ir::import_op_sig_idx(imports, types, *import, 0)
-                    .map_or(0, |(_, ft)| ft.results.len())
-            }
-            StreamInst::CallImportDyn { ty, op, .. } => {
-                temen_ir::iface_op_sig_idx(types, *ty, *op).map_or(0, |(_, ft)| ft.results.len())
-            }
-        }
-    }
-}
-
-/// Zero-allocation streamed block terminator (`#3473`). Argument lists live in [`FuncStream::vals`]
-/// and `BrTable` runs live in [`FuncStream::br_table_runs`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StreamTerm {
-    Br {
-        target: BlockIdx,
-        args: ValSpan,
-    },
-    BrIf {
-        cond: ValIdx,
-        then_blk: BlockIdx,
-        then_args: ValSpan,
-        else_blk: BlockIdx,
-        else_args: ValSpan,
-    },
-    BrTable {
-        idx: ValIdx,
-        table_len: u32,
-        runs_len: u32,
-        default: StreamEdge,
-    },
-    Return(ValSpan),
-    ReturnCall {
-        func: FuncIdx,
-        args: ValSpan,
-    },
-    ReturnCallIndirect {
-        ty: u32,
-        idx: ValIdx,
-        args: ValSpan,
-    },
-    LongJmp {
-        buf: ValIdx,
-        val: ValIdx,
-    },
-    Unreachable,
-}
-
-impl StreamTerm {
-    /// Materialize an owned [`Terminator`] from this streamed terminator and its scratch buffers.
-    fn into_terminator(self, vals: &[ValIdx], runs: &[StreamBrTableRun]) -> Terminator {
-        match self {
-            StreamTerm::Br { target, args } => Terminator::Br {
-                target,
-                args: args.slice(vals).to_vec(),
-            },
-            StreamTerm::BrIf {
-                cond,
-                then_blk,
-                then_args,
-                else_blk,
-                else_args,
-            } => Terminator::BrIf {
-                cond,
-                then_blk,
-                then_args: then_args.slice(vals).to_vec(),
-                else_blk,
-                else_args: else_args.slice(vals).to_vec(),
-            },
-            StreamTerm::BrTable {
-                idx,
-                table_len,
-                runs_len,
-                default,
-            } => {
-                let default_edge = (default.0, default.1.slice(vals).to_vec());
-                let mut targets = Vec::with_capacity(table_len as usize);
-                for run in &runs[..runs_len as usize] {
-                    match run.edge {
-                        Some((t, a)) => {
-                            let edge = (t, a.slice(vals).to_vec());
-                            for _ in 0..run.run_len {
-                                targets.push(edge.clone());
-                            }
-                        }
-                        None => {
-                            for _ in 0..run.run_len {
-                                targets.push(default_edge.clone());
-                            }
-                        }
-                    }
-                }
-                Terminator::BrTable {
-                    idx,
-                    targets,
-                    default: default_edge,
-                }
-            }
-            StreamTerm::Return(args) => Terminator::Return(args.slice(vals).to_vec()),
-            StreamTerm::ReturnCall { func, args } => Terminator::ReturnCall {
-                func,
-                args: args.slice(vals).to_vec(),
-            },
-            StreamTerm::ReturnCallIndirect { ty, idx, args } => Terminator::ReturnCallIndirect {
-                ty,
-                idx,
-                args: args.slice(vals).to_vec(),
-            },
-            StreamTerm::LongJmp { buf, val } => Terminator::LongJmp { buf, val },
-            StreamTerm::Unreachable => Terminator::Unreachable,
-        }
-    }
+    inst.result_count(&[], imports, types)
 }
 
 /// Zero-AST scanned view of a wire-encoded module (`#3416`, flat interned signature pool `#3493`):
@@ -2914,11 +2669,10 @@ impl<'a> ScannedModule<'a> {
             .iter()
             .map(|&si| {
                 let (p_lo, p_hi, r_hi) = self.sig_spans[si as usize];
-                Func {
-                    params: self.sig_types[p_lo as usize..p_hi as usize].to_vec(),
-                    results: self.sig_types[p_hi as usize..r_hi as usize].to_vec(),
-                    blocks: Vec::new(),
-                }
+                Func::new(
+                    self.sig_types[p_lo as usize..p_hi as usize].to_vec(),
+                    self.sig_types[p_hi as usize..r_hi as usize].to_vec(),
+                )
             })
             .collect()
     }
@@ -3001,60 +2755,61 @@ impl<'a> ScannedModule<'a> {
             while let Some((_bi, _parent, ninsts)) = stream.next_block(&mut params)? {
                 for _ in 0..ninsts {
                     let inst = stream.next_inst()?;
-                    match &inst {
-                        StreamInst::DataSym { name, tls, .. } => {
-                            if data_seen.insert((*name, *tls)) {
+                    match inst {
+                        Inst::DataSym { name, tls, .. } => {
+                            let bytes = &syms.blob()[name.range()];
+                            if data_seen.insert((bytes, tls)) {
                                 data_syms.push((
-                                    String::from(core::str::from_utf8(name).unwrap_or_default()),
-                                    *tls,
+                                    String::from(core::str::from_utf8(bytes).unwrap_or_default()),
+                                    tls,
                                 ));
                             }
                         }
-                        StreamInst::RefSym { name, .. } => {
-                            if ref_seen.insert(*name) {
+                        Inst::RefSym { name } => {
+                            let bytes = &syms.blob()[name.range()];
+                            if ref_seen.insert(bytes) {
                                 ref_syms.push(String::from(
-                                    core::str::from_utf8(name).unwrap_or_default(),
+                                    core::str::from_utf8(bytes).unwrap_or_default(),
                                 ));
                             }
                         }
-                        StreamInst::CallSym { import, .. } => {
-                            if call_seen.insert(*import) {
-                                call_syms.push(*import);
+                        Inst::CallSym { import, .. } => {
+                            if call_seen.insert(import) {
+                                call_syms.push(import);
                             }
                         }
-                        StreamInst::Plain(Inst::DataTop) => uses_data_top = true,
-                        StreamInst::Plain(Inst::RefFunc { .. }) => {
+                        Inst::DataTop => uses_data_top = true,
+                        Inst::RefFunc { .. } => {
                             flags |= temen_ir::pic_flag::USES_REF_FUNC;
                         }
-                        StreamInst::Plain(Inst::ThreadSpawn { .. }) => {
+                        Inst::ThreadSpawn { .. } => {
                             flags |= temen_ir::pic_flag::USES_REF_FUNC
                                 | temen_ir::pic_flag::USES_THREADS;
                         }
-                        StreamInst::Plain(
-                            Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. },
-                        ) => {
+                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
                             flags |= temen_ir::pic_flag::USES_FIBERS;
                         }
-                        StreamInst::Plain(Inst::SetJmp { .. }) => {
+                        Inst::SetJmp { .. } => {
                             flags |= temen_ir::pic_flag::USES_SETJMP;
                         }
-                        StreamInst::Plain(Inst::DataSelf { tls: true, .. }) => {
+                        Inst::DataSelf { tls: true, .. } => {
                             flags |= temen_ir::pic_flag::USES_DATA_SELF
                                 | temen_ir::pic_flag::USES_TLS_SELF;
                         }
-                        StreamInst::Plain(Inst::DataSelf { tls: false, .. }) => {
+                        Inst::DataSelf { tls: false, .. } => {
                             flags |= temen_ir::pic_flag::USES_DATA_SELF;
                         }
                         _ => {}
                     }
-                    let nres = inst.result_count(
+                    let nres = inst_result_count(
+                        &inst,
                         |f| self.func_sig(f as usize).map(|(_, r)| r.len()),
                         &self.imports,
                         &self.types,
                     );
                     stream.advance_vals(nres)?;
                 }
-                if matches!(stream.read_term()?, StreamTerm::LongJmp { .. }) {
+                if matches!(stream.read_term()?, Terminator::LongJmp { .. }) {
                     flags |= temen_ir::pic_flag::USES_SETJMP;
                 }
             }
@@ -3194,9 +2949,9 @@ pub fn decode_func_body(
     }
 }
 
-/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`, `#3493`, `#3496`):
+/// Reusable zero-allocation streaming per-function wire decoder (`#3416`, `#3473`, `#3472`, `#3493`, `#3496`, `#3495`):
 /// walks a function body block by block and instruction by instruction using reusable scratch
-/// buffers with zero per-block, per-instruction, or per-terminator heap allocations.
+/// pools and returns the canonical [`Inst`] and [`Terminator`] directly (Invariant #15).
 pub struct FuncStream<'a> {
     c: Cursor<'a>,
     func_params: &'a [ValType],
@@ -3205,7 +2960,10 @@ pub struct FuncStream<'a> {
     nblocks: usize,
     next_bi: u32,
     vals: Vec<ValIdx>,
-    br_runs: Vec<StreamBrTableRun>,
+    edges: Vec<Edge>,
+    cap_calls: Vec<CapCall>,
+    shuffles: Vec<[u8; 16]>,
+    last_sym: SymId,
 }
 
 impl Default for FuncStream<'_> {
@@ -3225,7 +2983,10 @@ impl<'a> FuncStream<'a> {
             nblocks: 0,
             next_bi: 0,
             vals: Vec::new(),
-            br_runs: Vec::new(),
+            edges: Vec::new(),
+            cap_calls: Vec::new(),
+            shuffles: Vec::new(),
+            last_sym: SymId(0),
         }
     }
 
@@ -3275,12 +3036,25 @@ impl<'a> FuncStream<'a> {
         Ok(Some((bi, parent, ninsts)))
     }
 
-    /// Decode the next instruction in the current block into [`StreamInst`] using the single
-    /// canonical wire decoder (zero per-instruction heap allocation, `#3473`).
+    /// Decode the next instruction in the current block into [`Inst`] using the single canonical
+    /// wire decoder (zero per-instruction heap allocation, `#3495`).
     #[inline]
-    pub fn next_inst(&mut self) -> Result<StreamInst<'a>, DecodeError> {
+    pub fn next_inst(&mut self) -> Result<Inst, DecodeError> {
         self.vals.clear();
-        decode_inst_stream(&mut self.c, self.object, self.syms, &mut self.vals)
+        self.cap_calls.clear();
+        self.shuffles.clear();
+        decode_inst_into(
+            &mut self.c,
+            self.object,
+            self.syms,
+            DecodePools {
+                vals: &mut self.vals,
+                cap_calls: &mut self.cap_calls,
+                shuffles: &mut self.shuffles,
+                syms_out: None,
+                last_sym: Some(&mut self.last_sym),
+            },
+        )
     }
 
     /// Advance the v22 delta-decoding `cur_val` counter by `n` results produced by the previous
@@ -3296,27 +3070,36 @@ impl<'a> FuncStream<'a> {
         self.c.cur_val = cur_val;
     }
 
-    /// Decode the current block's terminator into [`StreamTerm`] using the single canonical wire
-    /// decoder (zero per-terminator heap allocation, `#3473`).
+    /// Decode the current block's terminator into [`Terminator`] using the single canonical wire
+    /// decoder (zero per-terminator heap allocation, `#3495`).
+    ///
+    /// For RLE `BrTable`, validates the run-length encoding and stores each unique non-default run
+    /// edge once in `pools().edges(targets)` so streaming verification stays O(nruns).
     #[inline]
-    pub fn read_term(&mut self) -> Result<StreamTerm, DecodeError> {
+    pub fn read_term(&mut self) -> Result<Terminator, DecodeError> {
         self.vals.clear();
-        self.br_runs.clear();
-        decode_term_stream(&mut self.c, &mut self.vals, &mut self.br_runs)
+        self.edges.clear();
+        decode_term_into(&mut self.c, &mut self.vals, &mut self.edges, false)
     }
 
-    /// Resolve a [`ValSpan`] returned by the most recent [`Self::next_inst`] or
-    /// [`Self::read_term`] call.
+    /// Borrow the scratch side-pools backing the most recent [`Self::next_inst`] or
+    /// [`Self::read_term`] call (`syms` borrows directly from the wire symbol blob, zero-copy).
     #[inline]
-    pub fn vals(&self, span: ValSpan) -> &[ValIdx] {
-        span.slice(&self.vals)
+    pub fn pools(&self) -> FuncPools<'_> {
+        FuncPools {
+            vals: &self.vals,
+            edges: &self.edges,
+            cap_calls: &self.cap_calls,
+            shuffles: &self.shuffles,
+            syms: self.syms.blob(),
+        }
     }
 
-    /// `BrTable` run-length-encoded runs decoded by the most recent [`Self::read_term`] call
-    /// (`#3493`).
+    /// The [`SymId`] decoded by the most recent [`Inst::DataSym`] or [`Inst::RefSym`] instruction
+    /// (for O(1) `HeaderPicFacts` slot lookup during streaming verification).
     #[inline]
-    pub fn br_table_runs(&self) -> &[StreamBrTableRun] {
-        &self.br_runs
+    pub fn last_sym(&self) -> SymId {
+        self.last_sym
     }
 
     /// Verify that the function body slice has zero trailing bytes.
@@ -3940,153 +3723,173 @@ fn decode_func<'a>(
 ) -> Result<Func, DecodeError> {
     c.cur_val = 0;
     let nblocks = c.count()?;
-    let mut bi = 0;
-    let blocks = c.list(
-        nblocks,
-        |s| &mut s.blocks,
-        |c| {
-            bi += 1;
-            decode_block(c, bi - 1, params, fn_results, imports, types, object, syms)
-        },
-    )?;
-    Ok(Func {
-        params: params.to_vec(),
-        results: results.to_vec(),
-        blocks,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_block<'a>(
-    c: &mut Cursor<'a>,
-    bi: u32,
-    func_params: &[ValType],
-    fn_results: &dyn Fn(u32) -> Option<usize>,
-    imports: &[Import],
-    types: &[TypeEntry],
-    object: bool,
-    syms: SymTableRef<'a>,
-) -> Result<Block, DecodeError> {
-    let parent = c.block_back(bi)?;
-    let params = if bi == 0 {
-        func_params.to_vec()
-    } else {
-        decode_types(c)?
-    };
-    c.advance_vals(params.len())?;
-    let ninsts = c.count()?;
-    let insts = c.list(
-        ninsts,
-        |s| &mut s.insts,
-        |c| decode_inst(c, fn_results, imports, types, object, syms),
-    )?;
-    let term = decode_term(c)?;
-    Ok(Block {
-        parent,
-        params,
-        insts,
-        term,
-    })
-}
-
-fn decode_inst<'a>(
-    c: &mut Cursor<'a>,
-    fn_results: &dyn Fn(u32) -> Option<usize>,
-    imports: &[Import],
-    types: &[TypeEntry],
-    object: bool,
-    syms: SymTableRef<'a>,
-) -> Result<Inst, DecodeError> {
-    let mut vals = core::mem::take(&mut c.spare.idxs);
-    vals.clear();
-    let si = decode_inst_stream(c, object, syms, &mut vals);
-    let res = match si {
-        Ok(si) => {
-            let nres = si.result_count(fn_results, imports, types);
-            let inst = si.into_inst(&vals);
-            c.advance_vals(nres)?;
-            Ok(inst)
+    let mut spare = core::mem::take(&mut c.spare);
+    spare.clear_func_pools();
+    let res = (|| -> Result<Func, DecodeError> {
+        for bi in 0..nblocks {
+            let bi_u32 = u32::try_from(bi).map_err(|_| DecodeError::CountTooLarge)?;
+            let parent = c.block_back(bi_u32)?;
+            let p_start = spare.types.len();
+            if bi == 0 {
+                spare.types.extend_from_slice(params);
+            } else {
+                let nparams = c.count()?;
+                for _ in 0..nparams {
+                    spare.types.push(decode_type(c)?);
+                }
+            }
+            let p_len = spare.types.len() - p_start;
+            let block_params = TypeSpan {
+                start: u32::try_from(p_start).map_err(|_| DecodeError::CountTooLarge)?,
+                len: u32::try_from(p_len).map_err(|_| DecodeError::CountTooLarge)?,
+            };
+            c.advance_vals(p_len)?;
+            let ninsts = c.count()?;
+            let i_start = spare.insts.len();
+            for _ in 0..ninsts {
+                let inst = decode_inst_into(
+                    c,
+                    object,
+                    syms,
+                    DecodePools {
+                        vals: &mut spare.vals,
+                        cap_calls: &mut spare.cap_calls,
+                        shuffles: &mut spare.shuffles,
+                        syms_out: Some(&mut spare.syms),
+                        last_sym: None,
+                    },
+                )?;
+                let nres = inst_result_count(&inst, fn_results, imports, types);
+                spare.insts.push(inst);
+                c.advance_vals(nres)?;
+            }
+            let block_insts = InstSpan {
+                start: u32::try_from(i_start).map_err(|_| DecodeError::CountTooLarge)?,
+                len: u32::try_from(spare.insts.len() - i_start)
+                    .map_err(|_| DecodeError::CountTooLarge)?,
+            };
+            let term = decode_term_into(c, &mut spare.vals, &mut spare.edges, true)?;
+            spare.blocks.push(Block {
+                parent,
+                params: block_params,
+                insts: block_insts,
+                term,
+            });
         }
-        Err(e) => Err(e),
-    };
-    c.spare.idxs = vals;
+        Ok(Func {
+            params: params.to_vec(),
+            results: results.to_vec(),
+            blocks: spare.blocks.clone(),
+            types: spare.types.clone(),
+            insts: spare.insts.clone(),
+            vals: spare.vals.clone(),
+            edges: spare.edges.clone(),
+            cap_calls: spare.cap_calls.clone(),
+            shuffles: spare.shuffles.clone(),
+            syms: spare.syms.clone(),
+        })
+    })();
+    c.spare = spare;
     res
 }
 
-fn decode_inst_stream<'a>(
-    c: &mut Cursor<'a>,
+struct DecodePools<'a> {
+    vals: &'a mut Vec<ValIdx>,
+    cap_calls: &'a mut Vec<CapCall>,
+    shuffles: &'a mut Vec<[u8; 16]>,
+    /// `Some(out)` copies symbol bytes into `Func::syms`; `None` returns a zero-copy `ByteSpan`
+    /// into `SymTableRef::blob()`.
+    syms_out: Option<&'a mut Vec<u8>>,
+    /// Optionally records the `SymId` decoded by `DataSym`/`RefSym` (for `HeaderPicFacts`).
+    last_sym: Option<&'a mut SymId>,
+}
+
+fn decode_sym_span(
+    c: &mut Cursor<'_>,
+    syms: SymTableRef<'_>,
+    pools: &mut DecodePools<'_>,
+) -> Result<ByteSpan, DecodeError> {
+    let sym = SymId(c.idx()?);
+    let wire_span = syms.span(sym).ok_or(DecodeError::BadSymId(sym.0))?;
+    if let Some(last) = pools.last_sym.as_deref_mut() {
+        *last = sym;
+    }
+    match pools.syms_out.as_deref_mut() {
+        None => Ok(wire_span),
+        Some(out) => {
+            let bytes = &syms.blob()[wire_span.range()];
+            let start = u32::try_from(out.len()).map_err(|_| DecodeError::CountTooLarge)?;
+            let len = u32::try_from(bytes.len()).map_err(|_| DecodeError::CountTooLarge)?;
+            out.extend_from_slice(bytes);
+            Ok(ByteSpan { start, len })
+        }
+    }
+}
+
+fn decode_inst_into(
+    c: &mut Cursor<'_>,
     object: bool,
-    syms: SymTableRef<'a>,
-    vals: &mut Vec<ValIdx>,
-) -> Result<StreamInst<'a>, DecodeError> {
+    syms: SymTableRef<'_>,
+    mut pools: DecodePools<'_>,
+) -> Result<Inst, DecodeError> {
     let b = c.byte()?;
     if b == op::SIMD {
-        return decode_simd(c);
+        return decode_simd(c, pools.shuffles);
     }
-    match b {
-        op::CALL => {
-            return Ok(StreamInst::Call {
-                func: c.idx()?,
-                args: decode_vals_into(c, vals)?,
-            });
-        }
-        op::CALL_INDIRECT => {
-            return Ok(StreamInst::CallIndirect {
-                ty: c.idx()?,
-                idx: c.val()?,
-                args: decode_vals_into(c, vals)?,
-            });
-        }
+    Ok(match b {
+        op::CALL => Inst::Call {
+            func: c.idx()?,
+            args: decode_vals_into(c, pools.vals)?,
+        },
+        op::CALL_INDIRECT => Inst::CallIndirect {
+            ty: c.idx()?,
+            idx: c.val()?,
+            args: decode_vals_into(c, pools.vals)?,
+        },
         op::CAP_CALL => {
-            return Ok(StreamInst::CapCall {
-                type_id: c.idx()?,
-                op: c.idx()?,
-                sig: c.idx()?,
-                handle: c.val()?,
-                args: decode_vals_into(c, vals)?,
+            let type_id = c.idx()?;
+            let op = c.idx()?;
+            let sig = c.idx()?;
+            let handle = c.val()?;
+            let args = decode_vals_into(c, pools.vals)?;
+            let idx =
+                u32::try_from(pools.cap_calls.len()).map_err(|_| DecodeError::CountTooLarge)?;
+            pools.cap_calls.push(CapCall {
+                type_id,
+                op,
+                handle,
+                args,
             });
+            Inst::CapCall { sig, idx }
         }
-        op::CALL_IMPORT => {
-            return Ok(StreamInst::CallImport {
-                import: c.idx()?,
-                op: c.idx()?,
-                args: decode_vals_into(c, vals)?,
-            });
-        }
-        op::CALL_SYM => {
-            return Ok(StreamInst::CallSym {
-                import: c.idx()?,
-                handle: c.val()?,
-                args: decode_vals_into(c, vals)?,
-            });
-        }
+        op::CALL_IMPORT => Inst::CallImport {
+            import: c.idx()?,
+            op: c.idx()?,
+            args: decode_vals_into(c, pools.vals)?,
+        },
+        op::CALL_SYM => Inst::CallSym {
+            import: c.idx()?,
+            handle: c.val()?,
+            args: decode_vals_into(c, pools.vals)?,
+        },
         op::DATA_SYM if object => {
-            let sym = SymId(c.idx()?);
-            let name = syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
+            let name = decode_sym_span(c, syms, &mut pools)?;
             let addend = c.sleb()?;
-            return Ok(StreamInst::DataSym {
-                sym,
+            Inst::DataSym {
                 name,
                 addend,
                 tls: c.flag()?,
-            });
+            }
         }
-        op::REF_SYM if object => {
-            let sym = SymId(c.idx()?);
-            let name = syms.get(sym).ok_or(DecodeError::BadSymId(sym.0))?;
-            return Ok(StreamInst::RefSym { sym, name });
-        }
-        op::CALL_IMPORT_DYN => {
-            return Ok(StreamInst::CallImportDyn {
-                ty: c.idx()?,
-                op: c.idx()?,
-                handle: c.val()?,
-                args: decode_vals_into(c, vals)?,
-            });
-        }
-        _ => {}
-    }
-    Ok(StreamInst::Plain(match b {
+        op::REF_SYM if object => Inst::RefSym {
+            name: decode_sym_span(c, syms, &mut pools)?,
+        },
+        op::CALL_IMPORT_DYN => Inst::CallImportDyn {
+            ty: c.idx()?,
+            op: c.idx()?,
+            handle: c.val()?,
+            args: decode_vals_into(c, pools.vals)?,
+        },
         op::CONST_I32 => Inst::ConstI32(c.sleb_i32()?),
         op::CONST_I64 => Inst::ConstI64(c.sleb()?),
 
@@ -4264,7 +4067,7 @@ fn decode_inst_stream<'a>(
         },
 
         other => return Err(DecodeError::BadOpcode(other)),
-    }))
+    })
 }
 
 fn fbin(ty: FloatTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
@@ -4357,34 +4160,35 @@ fn int_un(ty: IntTy, index: u8, c: &mut Cursor) -> Result<Inst, DecodeError> {
     })
 }
 
-fn decode_term(c: &mut Cursor) -> Result<Terminator, DecodeError> {
-    let mut vals = core::mem::take(&mut c.spare.idxs);
-    let mut runs = core::mem::take(&mut c.spare.stream_br_runs);
-    vals.clear();
-    runs.clear();
-    let res =
-        decode_term_stream(c, &mut vals, &mut runs).map(|st| st.into_terminator(&vals, &runs));
-    c.spare.idxs = vals;
-    c.spare.stream_br_runs = runs;
-    res
+fn dup_val_span(vals: &mut Vec<ValIdx>, span: ValSpan) -> Result<ValSpan, DecodeError> {
+    if span.is_empty() {
+        return Ok(ValSpan::EMPTY);
+    }
+    let start = u32::try_from(vals.len()).map_err(|_| DecodeError::CountTooLarge)?;
+    vals.extend_from_within(span.range());
+    Ok(ValSpan {
+        start,
+        len: span.len,
+    })
 }
 
-fn decode_term_stream(
-    c: &mut Cursor,
+fn decode_term_into(
+    c: &mut Cursor<'_>,
     vals: &mut Vec<ValIdx>,
-    runs: &mut Vec<StreamBrTableRun>,
-) -> Result<StreamTerm, DecodeError> {
+    edges: &mut Vec<Edge>,
+    expand_br_table: bool,
+) -> Result<Terminator, DecodeError> {
     let b = c.byte()?;
     Ok(match b {
         op::BR => {
             let (target, args) = decode_edge_into(c, vals)?;
-            StreamTerm::Br { target, args }
+            Terminator::Br { target, args }
         }
         op::BR_IF => {
             let cond = c.val()?;
             let (then_blk, then_args) = decode_edge_into(c, vals)?;
             let (else_blk, else_args) = decode_edge_into(c, vals)?;
-            StreamTerm::BrIf {
+            Terminator::BrIf {
                 cond,
                 then_blk,
                 then_args,
@@ -4399,15 +4203,16 @@ fn decode_term_stream(
             if table_len_u64 > MAX_BR_TABLE_LEN as u64 {
                 return Err(DecodeError::CountTooLarge);
             }
-            let table_len = table_len_u64 as u32;
             let nruns = c.count()?;
+            let edges_start = edges.len();
             let mut total: u64 = 0;
             for _ in 0..nruns {
                 let run_len = c.idx()?;
                 if run_len == 0 || run_len > MAX_BR_TABLE_RUN {
                     return Err(DecodeError::BadBrTable);
                 }
-                let edge = match c.byte()? {
+                let tag = c.byte()?;
+                let edge = match tag {
                     0 => Some(decode_edge_into(c, vals)?),
                     1 => None,
                     _ => return Err(DecodeError::BadBrTable),
@@ -4418,45 +4223,66 @@ fn decode_term_stream(
                 if total > table_len_u64 {
                     return Err(DecodeError::BadBrTable);
                 }
-                runs.push(StreamBrTableRun { run_len, edge });
+                if expand_br_table {
+                    match edge {
+                        Some((t, args)) => {
+                            edges.push((t, args));
+                            for _ in 1..run_len {
+                                let dup = dup_val_span(vals, args)?;
+                                edges.push((t, dup));
+                            }
+                        }
+                        None => {
+                            for _ in 0..run_len {
+                                let dup = dup_val_span(vals, default.1)?;
+                                edges.push((default.0, dup));
+                            }
+                        }
+                    }
+                } else if let Some(e) = edge {
+                    edges.push(e);
+                }
             }
             if total != table_len_u64 {
                 return Err(DecodeError::BadBrTable);
             }
-            let runs_len = u32::try_from(runs.len()).map_err(|_| DecodeError::CountTooLarge)?;
-            StreamTerm::BrTable {
+            let targets = EdgeSpan {
+                start: u32::try_from(edges_start).map_err(|_| DecodeError::CountTooLarge)?,
+                len: u32::try_from(edges.len() - edges_start)
+                    .map_err(|_| DecodeError::CountTooLarge)?,
+            };
+            Terminator::BrTable {
                 idx,
-                table_len,
-                runs_len,
+                targets,
                 default,
             }
         }
-        op::RETURN => StreamTerm::Return(decode_vals_into(c, vals)?),
-        op::RETURN_CALL => StreamTerm::ReturnCall {
+        op::RETURN => Terminator::Return(decode_vals_into(c, vals)?),
+        op::RETURN_CALL => Terminator::ReturnCall {
             func: c.idx()?,
             args: decode_vals_into(c, vals)?,
         },
-        op::RETURN_CALL_INDIRECT => StreamTerm::ReturnCallIndirect {
+        op::RETURN_CALL_INDIRECT => Terminator::ReturnCallIndirect {
             ty: c.idx()?,
             idx: c.val()?,
             args: decode_vals_into(c, vals)?,
         },
-        op::TERM_LONGJMP => StreamTerm::LongJmp {
+        op::TERM_LONGJMP => Terminator::LongJmp {
             buf: c.val()?,
             val: c.val()?,
         },
-        op::UNREACHABLE => StreamTerm::Unreachable,
+        op::UNREACHABLE => Terminator::Unreachable,
         other => return Err(DecodeError::BadOpcode(other)),
     })
 }
 
-fn decode_edge_into(c: &mut Cursor, vals: &mut Vec<ValIdx>) -> Result<StreamEdge, DecodeError> {
+fn decode_edge_into(c: &mut Cursor<'_>, vals: &mut Vec<ValIdx>) -> Result<Edge, DecodeError> {
     let target = c.idx()?;
     let args = decode_vals_into(c, vals)?;
     Ok((target, args))
 }
 
-fn decode_vals_into(c: &mut Cursor, out: &mut Vec<ValIdx>) -> Result<ValSpan, DecodeError> {
+fn decode_vals_into(c: &mut Cursor<'_>, out: &mut Vec<ValIdx>) -> Result<ValSpan, DecodeError> {
     let n = c.count()?;
     let start = out.len();
     for _ in 0..n {
@@ -4492,18 +4318,35 @@ struct Cursor<'a> {
     pos: usize,
     /// Running flat SSA value count in the current function body (v22 `#3496`).
     cur_val: u32,
-    /// The buffers [`Cursor::list`] decodes into, kept from one list to the next.
+    /// Reusable per-thread scratch pools for [`decode_func`] and [`Cursor::list`].
     spare: Spare,
 }
 
-/// One buffer for each kind of list the decoder builds per function, block, edge or call.
+/// Reusable scratch pools kept across functions on each decoder thread so every decoded [`Func`]
+/// allocates each non-empty pool once at its exact final length (`capacity() == len()`).
 #[derive(Default)]
 struct Spare {
     blocks: Vec<Block>,
-    insts: Vec<Inst>,
-    stream_br_runs: Vec<StreamBrTableRun>,
     types: Vec<ValType>,
-    idxs: Vec<ValIdx>,
+    insts: Vec<Inst>,
+    vals: Vec<ValIdx>,
+    edges: Vec<Edge>,
+    cap_calls: Vec<CapCall>,
+    shuffles: Vec<[u8; 16]>,
+    syms: Vec<u8>,
+}
+
+impl Spare {
+    fn clear_func_pools(&mut self) {
+        self.blocks.clear();
+        self.types.clear();
+        self.insts.clear();
+        self.vals.clear();
+        self.edges.clear();
+        self.cap_calls.clear();
+        self.shuffles.clear();
+        self.syms.clear();
+    }
 }
 
 impl<'a> Cursor<'a> {
@@ -4783,38 +4626,32 @@ mod object_tests {
                     tls: true,
                 },
             ],
-            funcs: vec![Func {
-                params: vec![],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![
+            funcs: vec![{
+                let mut f = Func::new(vec![], vec![ValType::I64]);
+                let i1 = f.data_sym(b"g_table", 12, false);
+                let i4 = f.data_sym(b"t_other", 0, true);
+                let i5 = f.ref_sym(b"f_other");
+                let term = f.ret(&[2]);
+                f.push_block(
+                    0,
+                    &[],
+                    &[
                         Inst::DataSelf {
                             offset: 8,
                             tls: false,
                         },
-                        Inst::DataSym(Box::new(temen_ir::DataSym {
-                            name: b"g_table".to_vec().into(),
-                            addend: 12,
-                            tls: false,
-                        })),
+                        i1,
                         Inst::DataTop,
                         Inst::DataSelf {
                             offset: 4,
                             tls: true,
                         },
-                        Inst::DataSym(Box::new(temen_ir::DataSym {
-                            name: b"t_other".to_vec().into(),
-                            addend: 0,
-                            tls: true,
-                        })),
-                        Inst::RefSym {
-                            name: b"f_other".to_vec().into(),
-                        },
+                        i4,
+                        i5,
                     ],
-                    term: Terminator::Return(vec![2]),
-                }],
+                    term,
+                );
+                f
             }],
             imports: vec![],
             exports: vec![Export {
@@ -5185,15 +5022,10 @@ mod debug_tests {
             shape: temen_ir::ImportShape::Func(0),
             mode: temen_ir::ImportMode::Required,
         }];
-        m.funcs.push(Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
+        m.funcs.push({
+            let mut f = Func::new(vec![], vec![]);
+            f.push_block(0, &[], &[], Terminator::Return(ValSpan::EMPTY));
+            f
         });
         m.exports = vec![Export {
             name: "_start".into(),
@@ -5230,15 +5062,10 @@ mod debug_tests {
     #[test]
     fn exports_round_trip_through_binary() {
         let mut m = module(None);
-        m.funcs.push(Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
+        m.funcs.push({
+            let mut f = Func::new(vec![], vec![]);
+            f.push_block(0, &[], &[], Terminator::Return(ValSpan::EMPTY));
+            f
         });
         m.exports = vec![
             Export {
@@ -5261,16 +5088,9 @@ mod debug_tests {
         // are the named functions' declared types, so only indices ride the wire.
         let mut m = module(None);
         for _ in 0..3 {
-            m.funcs.push(Func {
-                params: vec![],
-                results: vec![],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![],
-                    term: Terminator::Return(vec![]),
-                }],
-            });
+            let mut f = Func::new(vec![], vec![]);
+            f.push_block(0, &[], &[], Terminator::Return(ValSpan::EMPTY));
+            m.funcs.push(f);
         }
         let iop = |n: &str| temen_ir::IfaceOp {
             name: n.to_string(),
@@ -5314,15 +5134,10 @@ mod debug_tests {
     #[test]
     fn a_v9_blob_is_rejected_now_that_the_window_is_retired() {
         let mut m = module(None);
-        m.funcs.push(Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
+        m.funcs.push({
+            let mut f = Func::new(vec![], vec![]);
+            f.push_block(0, &[], &[], Terminator::Return(ValSpan::EMPTY));
+            f
         });
         m.types = vec![
             temen_ir::TypeEntry::Func(temen_ir::FuncType {
@@ -5636,47 +5451,20 @@ mod list_tests {
     /// A function whose lists differ in length from one block to the next, so each reused buffer
     /// ([`Cursor::list`]) holds a longer list before a shorter one, and an empty one after both.
     fn func() -> Func {
-        Func {
-            params: vec![ValType::I64, ValType::I32],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I32],
-                    insts: vec![
-                        Inst::ConstI64(7), // v2
-                        Inst::ConstI64(9), // v3
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0, 2, 3].into(),
-                        }, // v4
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 1,
-                        then_blk: 1,
-                        then_args: vec![2],
-                        else_blk: 2,
-                        else_args: vec![],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],     // v5
-                    insts: vec![Inst::ConstI64(1)], // v6
-                    term: Terminator::BrTable {
-                        idx: 1,
-                        targets: vec![(2, vec![]), (2, vec![])],
-                        default: (2, vec![]),
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![],
-                    term: Terminator::Return(vec![4]),
-                },
-            ],
-        }
+        let mut f = Func::new(vec![ValType::I64, ValType::I32], vec![ValType::I64]);
+        let call = f.call(1, &[0, 2, 3]);
+        let t0 = f.br_if(1, 1, &[2], 2, &[]);
+        f.push_block(
+            0,
+            &[ValType::I64, ValType::I32],
+            &[Inst::ConstI64(7), Inst::ConstI64(9), call],
+            t0,
+        );
+        let t1 = f.br_table(1, &[(2, &[][..]), (2, &[][..])], (2, &[][..]));
+        f.push_block(0, &[ValType::I64], &[Inst::ConstI64(1)], t1);
+        let t2 = f.ret(&[4]);
+        f.push_block(0, &[], &[], t2);
+        f
     }
 
     #[test]
@@ -5703,31 +5491,13 @@ mod list_tests {
             assert!(exact(&f.params));
             assert!(exact(&f.results));
             assert!(exact(&f.blocks));
-            for b in &f.blocks {
-                assert!(exact(&b.params));
-                // A call's args are a boxed slice (#2713), exact by construction.
-                assert!(exact(&b.insts));
-                let mut edges: Vec<&Vec<ValIdx>> = Vec::new();
-                match &b.term {
-                    Terminator::BrIf {
-                        then_args,
-                        else_args,
-                        ..
-                    } => edges.extend([then_args, else_args]),
-                    Terminator::BrTable {
-                        targets, default, ..
-                    } => {
-                        assert!(exact(targets));
-                        edges.extend(targets.iter().map(|(_, a)| a));
-                        edges.push(&default.1);
-                    }
-                    Terminator::Return(v) => edges.push(v),
-                    _ => {}
-                }
-                for a in edges {
-                    assert!(exact(a));
-                }
-            }
+            assert!(exact(&f.types));
+            assert!(exact(&f.insts));
+            assert!(exact(&f.vals));
+            assert!(exact(&f.edges));
+            assert!(exact(&f.cap_calls));
+            assert!(exact(&f.shuffles));
+            assert!(exact(&f.syms));
         }
     }
 }
@@ -5736,20 +5506,14 @@ mod list_tests {
 #[cfg(test)]
 mod body_length_tests {
     use super::*;
-    use temen_ir::{Block, Terminator};
+    use temen_ir::Terminator;
 
     /// `n` constants, then a return: a body that grows with `n`.
     fn consts(n: usize) -> Func {
-        Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: (0..n).map(|i| Inst::ConstI32(i as i32)).collect(),
-                term: Terminator::Return(vec![]),
-            }],
-        }
+        let mut f = Func::new(vec![], vec![]);
+        let insts: Vec<Inst> = (0..n).map(|i| Inst::ConstI32(i as i32)).collect();
+        f.push_block(0, &[], &insts, Terminator::Return(ValSpan::EMPTY));
+        f
     }
 
     fn body(f: &Func) -> Vec<u8> {
@@ -5972,42 +5736,34 @@ mod body_length_tests {
     /// `Terminator::LongJmp`, atomic orderings, and consolidated SIMD ops.
     #[test]
     fn wire_v21_sig_pool_rle_br_table_and_longjmp() {
-        let mut targets = vec![(0u32, vec![]); 300];
-        targets[250] = (1, vec![0]);
-        let f_switch = Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32],
-                    insts: vec![
-                        Inst::AtomicLoad {
-                            ty: IntTy::I32,
-                            order: temen_ir::Ordering::Acquire,
-                            addr: 0,
-                            offset: 4,
-                        },
-                        Inst::VBin {
-                            op: VBinOp::Int(temen_ir::VShape::I32x4, temen_ir::VIntBinOp::Add),
-                            a: 0,
-                            b: 0,
-                        },
-                    ],
-                    term: Terminator::BrTable {
-                        idx: 0,
-                        targets,
-                        default: (0, vec![]),
-                    },
+        let mut f_switch = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        let mut targets: Vec<(u32, &[ValIdx])> = vec![(0u32, &[]); 300];
+        targets[250] = (1, &[0]);
+        let t0 = f_switch.br_table(0, &targets, (0, &[]));
+        f_switch.push_block(
+            0,
+            &[ValType::I32],
+            &[
+                Inst::AtomicLoad {
+                    ty: IntTy::I32,
+                    order: temen_ir::Ordering::Acquire,
+                    addr: 0,
+                    offset: 4,
                 },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I32], // v3
-                    insts: vec![],
-                    term: Terminator::LongJmp { buf: 3, val: 0 },
+                Inst::VBin {
+                    op: VBinOp::Int(temen_ir::VShape::I32x4, temen_ir::VIntBinOp::Add),
+                    a: 0,
+                    b: 0,
                 },
             ],
-        };
+            t0,
+        );
+        f_switch.push_block(
+            0,
+            &[ValType::I32],
+            &[],
+            Terminator::LongJmp { buf: 3, val: 0 },
+        );
         let m = module(vec![f_switch.clone(); 50]);
         let wire = encode_module(&m);
         let scanned = scan_module(&wire).expect("scan_module");
@@ -6030,45 +5786,34 @@ mod body_length_tests {
     /// agree with the canonical encoding.
     #[test]
     fn scan_pic_facts_matches_ast_and_streaming_digest_matches() {
-        let mut m = module(vec![Func {
-            params: vec![],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::DataSelf {
-                        offset: 16,
-                        tls: false,
-                    },
-                    Inst::DataSelf {
-                        offset: 8,
-                        tls: true,
-                    },
-                    Inst::DataSym(Box::new(temen_ir::DataSym {
-                        name: b"g_sym".to_vec().into_boxed_slice(),
-                        addend: 0,
-                        tls: false,
-                    })),
-                    Inst::DataSym(Box::new(temen_ir::DataSym {
-                        name: b"t_sym".to_vec().into_boxed_slice(),
-                        addend: 0,
-                        tls: true,
-                    })),
-                    Inst::RefSym {
-                        name: b"fn_sym".to_vec().into_boxed_slice(),
-                    },
-                    Inst::DataTop,
-                    Inst::RefFunc { func: 0 },
-                    Inst::CallSym(Box::new(temen_ir::CallSym {
-                        import: 0,
-                        handle: 0,
-                        args: Vec::new().into_boxed_slice(),
-                    })),
-                ],
-                term: Terminator::Return(vec![0]),
-            }],
-        }]);
+        let mut f = Func::new(vec![], vec![ValType::I64]);
+        let i2 = f.data_sym(b"g_sym", 0, false);
+        let i3 = f.data_sym(b"t_sym", 0, true);
+        let i4 = f.ref_sym(b"fn_sym");
+        let i7 = f.call_sym(0, 0, &[]);
+        let term = f.ret(&[0]);
+        f.push_block(
+            0,
+            &[],
+            &[
+                Inst::DataSelf {
+                    offset: 16,
+                    tls: false,
+                },
+                Inst::DataSelf {
+                    offset: 8,
+                    tls: true,
+                },
+                i2,
+                i3,
+                i4,
+                Inst::DataTop,
+                Inst::RefFunc { func: 0 },
+                i7,
+            ],
+            term,
+        );
+        let mut m = module(vec![f]);
         m.types.push(temen_ir::TypeEntry::Func(temen_ir::FuncType {
             params: vec![],
             results: vec![],
@@ -6120,118 +5865,41 @@ mod body_length_tests {
         );
     }
 
-    /// #3473: `FuncStream` (`StreamInst` + `StreamTerm`) decodes every variable-length/boxed
-    /// opcode and every terminator variant identically to `decode_unit`, and `ScannedModule`'s
-    /// flat `sig_types`/`sig_spans` pool matches every function's signature.
+    /// #3473 / #3495: `FuncStream` decodes every pooled opcode and terminator directly into
+    /// canonical `Inst` / `Terminator` identically to `decode_unit`, and `ScannedModule`'s flat
+    /// `sig_types`/`sig_spans` pool matches every function's signature.
     #[test]
     fn func_stream_round_trips_all_streaming_insts_and_terms_3473() {
-        let mut m = module(vec![
-            Func {
-                params: vec![ValType::I32, ValType::V128],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I32, ValType::V128], // v0, v1
-                        insts: vec![
-                            Inst::Call {
-                                func: 1,
-                                args: vec![0].into_boxed_slice(),
-                            }, // v2
-                            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                                ty: 0,
-                                idx: 0,
-                                args: vec![0, 2].into_boxed_slice(),
-                            })), // v3
-                            Inst::CapCall(Box::new(temen_ir::CapCall {
-                                type_id: 1,
-                                op: 2,
-                                sig: 0,
-                                handle: 0,
-                                args: vec![0].into_boxed_slice(),
-                            })), // v4
-                            Inst::CallImport(Box::new(temen_ir::CallImport {
-                                import: 0,
-                                op: 0,
-                                args: vec![0].into_boxed_slice(),
-                            })), // v5
-                            Inst::CallSym(Box::new(temen_ir::CallSym {
-                                import: 0,
-                                handle: 0,
-                                args: vec![0].into_boxed_slice(),
-                            })), // v6
-                            Inst::DataSym(Box::new(temen_ir::DataSym {
-                                name: b"sym_data".to_vec().into_boxed_slice(),
-                                addend: -16,
-                                tls: true,
-                            })), // v7
-                            Inst::RefSym {
-                                name: b"sym_fn".to_vec().into_boxed_slice(),
-                            }, // v8
-                            Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
-                                ty: 1,
-                                op: 0,
-                                handle: 0,
-                                args: vec![0].into_boxed_slice(),
-                            })), // v9
-                            Inst::Shuffle {
-                                lanes: Box::new([
-                                    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-                                ]),
-                                a: 1,
-                                b: 1,
-                            }, // v10
-                        ],
-                        term: Terminator::BrTable {
-                            idx: 0,
-                            targets: vec![(1, vec![0]), (2, vec![0])],
-                            default: (3, vec![]),
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I32], // v11
-                        insts: vec![],
-                        term: Terminator::BrIf {
-                            cond: 11,
-                            then_blk: 2,
-                            then_args: vec![0],
-                            else_blk: 3,
-                            else_args: vec![],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I32], // v12
-                        insts: vec![],
-                        term: Terminator::ReturnCall {
-                            func: 1,
-                            args: vec![12],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![],
-                        insts: vec![],
-                        term: Terminator::ReturnCallIndirect {
-                            ty: 0,
-                            idx: 0,
-                            args: vec![0],
-                        },
-                    },
-                ],
-            },
-            Func {
-                params: vec![ValType::I32],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I32],
-                    insts: vec![Inst::ConstI64(42)],
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-        ]);
+        let mut f0 = Func::new(vec![ValType::I32, ValType::V128], vec![ValType::I64]);
+        let insts0 = [
+            f0.call(1, &[0]),                    // v2
+            f0.call_indirect(0, 0, &[0, 2]),     // v3
+            f0.cap_call_inst(1, 2, 0, 0, &[0]),  // v4
+            f0.call_import(0, 0, &[0]),          // v5
+            f0.call_sym(0, 0, &[0]),             // v6
+            f0.data_sym(b"sym_data", -16, true), // v7
+            f0.ref_sym(b"sym_fn"),               // v8
+            f0.call_import_dyn(1, 0, 0, &[0]),   // v9
+            f0.shuffle_inst(
+                [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23],
+                1,
+                1,
+            ), // v10
+        ];
+        let t0 = f0.br_table(0, &[(1, &[0][..]), (2, &[0][..])], (3, &[][..]));
+        f0.push_block(0, &[ValType::I32, ValType::V128], &insts0, t0);
+        let t1 = f0.br_if(11, 2, &[0], 3, &[]);
+        f0.push_block(0, &[ValType::I32], &[], t1);
+        let t2 = f0.return_call(1, &[12]);
+        f0.push_block(0, &[ValType::I32], &[], t2);
+        let t3 = f0.return_call_indirect(0, 0, &[0]);
+        f0.push_block(0, &[], &[], t3);
+
+        let mut f1 = Func::new(vec![ValType::I32], vec![ValType::I64]);
+        let r1 = f1.ret(&[1]);
+        f1.push_block(0, &[ValType::I32], &[Inst::ConstI64(42)], r1);
+
+        let mut m = module(vec![f0, f1]);
         m.types.push(temen_ir::TypeEntry::Func(temen_ir::FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I64],
@@ -6277,23 +5945,27 @@ mod body_length_tests {
                 assert_eq!(bi as usize, bi_seen);
                 let blk = &f.blocks[bi_seen];
                 assert_eq!(parent, blk.parent);
-                assert_eq!(params, blk.params);
-                assert_eq!(ninsts, blk.insts.len());
-                for want in &blk.insts {
-                    let si = stream.next_inst().expect("inst");
-                    let nres = si.result_count(
+                assert_eq!(params.as_slice(), f.params_of(blk));
+                let want_insts = f.insts_of(blk);
+                assert_eq!(ninsts, want_insts.len());
+                for want in want_insts {
+                    let got = stream.next_inst().expect("inst");
+                    let nres = inst_result_count(
+                        &got,
                         |f| scanned.func_sig(f as usize).map(|(_, r)| r.len()),
                         &scanned.imports,
                         &scanned.types,
                     );
-                    assert_eq!(&si.into_inst(&stream.vals), want);
+                    assert!(temen_ir::inst_eq(&got, stream.pools(), want, f.pools()));
                     stream.advance_vals(nres).expect("advance");
                 }
-                let st = stream.read_term().expect("term");
-                assert_eq!(
-                    st.into_terminator(&stream.vals, stream.br_table_runs()),
-                    blk.term
-                );
+                let got_term = stream.read_term().expect("term");
+                assert!(temen_ir::term_eq(
+                    &got_term,
+                    stream.pools(),
+                    &blk.term,
+                    f.pools()
+                ));
                 bi_seen += 1;
             }
             stream.finish().expect("finish");
@@ -6343,27 +6015,15 @@ mod body_length_tests {
     #[test]
     fn wire_v20_symtable_interning_and_header_pic_facts_3472() {
         let long_sym = "nim_stdlib_very_long_mangled_symbol_name_for_interning_check_1234567890";
+        let mut f = Func::new(vec![], vec![ValType::I64]);
         let mut insts = Vec::new();
         for _ in 0..32 {
-            insts.push(Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: long_sym.as_bytes().to_vec().into_boxed_slice(),
-                addend: 8,
-                tls: false,
-            })));
-            insts.push(Inst::RefSym {
-                name: long_sym.as_bytes().to_vec().into_boxed_slice(),
-            });
+            insts.push(f.data_sym(long_sym.as_bytes(), 8, false));
+            insts.push(f.ref_sym(long_sym.as_bytes()));
         }
-        let mut m = module(vec![Func {
-            params: vec![],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts,
-                term: Terminator::Return(vec![0]),
-            }],
-        }]);
+        let term = f.ret(&[0]);
+        f.push_block(0, &[], &insts, term);
+        let mut m = module(vec![f]);
         m.exports.push(Export {
             name: String::from("main_entry"),
             func: 0,

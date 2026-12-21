@@ -27,7 +27,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_stitch_chain -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -83,9 +83,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 }
 /// The precall branch block, its `ra` SSA index, and the startfunc arm (see the stitch test).
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -94,10 +95,8 @@ fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
             } = b.term
             {
                 let is_startfunc = |t: u32| {
-                    matches!(
-                        m.funcs[luav as usize].blocks[t as usize].term,
-                        Terminator::Br { .. }
-                    ) && m.funcs[luav as usize].blocks[t as usize].insts.is_empty()
+                    matches!(f.blocks[t as usize].term, Terminator::Br { .. })
+                        && f.blocks[t as usize].insts.is_empty()
                 };
                 let sf = if is_startfunc(then_blk) {
                     then_blk
@@ -361,16 +360,10 @@ fn three_residuals_chain() {
     let (h_a1, h_a2) = (n, n + 1);
     let mut mp = m.clone();
     for _ in 0..2 {
-        mp.funcs.push(Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
-        });
+        let mut f = Func::new(vec![], vec![]);
+        let ret = f.ret(&[]);
+        f.push_block(0, &[], &[], ret);
+        mp.funcs.push(f);
     }
     let base_cfg = |overlays: Vec<(u64, Vec<u8>)>,
                     rename_extra: Vec<(u64, u64)>,
@@ -482,19 +475,11 @@ fn three_residuals_chain() {
     r.funcs[h_a2 as usize] = entry_a2;
     r.imports = m.imports.clone();
     r.types = m.types.clone();
-    r.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry_b,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry_b, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    r.funcs[luav as usize] = wf;
     temen_verify::verify_module(&r).expect("chained module verifies");
     let base = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).expect("baseline");
     let emb = temen_run::run_powerbox(&r, SCRIPT.as_bytes()).expect("chained");

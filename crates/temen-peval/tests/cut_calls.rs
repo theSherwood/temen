@@ -42,23 +42,17 @@ fn cut(calls: Vec<u32>) -> SpecConfig {
 }
 
 fn n_calls(f: &temen_ir::Func) -> usize {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+    f.iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }
 fn n_mem_ops(f: &temen_ir::Func) -> usize {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+    f.iter_insts()
         .filter(|i| matches!(i, Inst::Load { .. } | Inst::Store { .. }))
         .count()
 }
 fn n_muls(f: &temen_ir::Func) -> usize {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+    f.iter_insts()
         .filter(|i| {
             matches!(
                 i,

@@ -9,7 +9,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use temen_ir::{Inst, Terminator, ValType};
+use temen_ir::{Func, Inst, Terminator, ValSpan, ValType};
 
 use crate::ssa::{SsaFunc, Value};
 
@@ -29,13 +29,20 @@ pub(crate) fn dominates(idom: &[Option<u32>], a: u32, b: u32) -> bool {
     }
 }
 
-/// Append `arg` to every edge of `term` that targets block `to` (a predecessor may have several: a
-/// `br_if` with both arms to `to`, or a `br_table` repeating it). Keeps edge args aligned with the
-/// new parameter appended at `to`.
-pub(crate) fn append_edge_arg(term: &mut Terminator, to: u32, arg: Value) {
-    match term {
+fn push_val_to_span(f: &mut Func, span: ValSpan, arg: Value) -> ValSpan {
+    let mut v = f.vals(span).to_vec();
+    v.push(arg);
+    f.push_vals(&v)
+}
+
+/// Append `arg` to every edge of block `bi`'s terminator that targets block `to` (a predecessor may
+/// have several: a `br_if` with both arms to `to`, or a `br_table` repeating it). Keeps edge args
+/// aligned with the new parameter appended at `to`.
+pub(crate) fn append_edge_arg(f: &mut Func, bi: usize, to: u32, arg: Value) {
+    let mut term = f.blocks[bi].term;
+    match &mut term {
         Terminator::Br { target, args } if *target == to => {
-            args.push(arg);
+            *args = push_val_to_span(f, *args, arg);
         }
         Terminator::BrIf {
             then_blk,
@@ -45,26 +52,30 @@ pub(crate) fn append_edge_arg(term: &mut Terminator, to: u32, arg: Value) {
             ..
         } => {
             if *then_blk == to {
-                then_args.push(arg);
+                *then_args = push_val_to_span(f, *then_args, arg);
             }
             if *else_blk == to {
-                else_args.push(arg);
+                *else_args = push_val_to_span(f, *else_args, arg);
             }
         }
         Terminator::BrTable {
             targets, default, ..
         } => {
-            for (t, a) in targets.iter_mut() {
-                if *t == to {
-                    a.push(arg);
+            let range = targets.range();
+            for ei in range {
+                let (t, a) = f.edges[ei];
+                if t == to {
+                    let na = push_val_to_span(f, a, arg);
+                    f.edges[ei].1 = na;
                 }
             }
             if default.0 == to {
-                default.1.push(arg);
+                default.1 = push_val_to_span(f, default.1, arg);
             }
         }
         _ => {}
     }
+    f.blocks[bi].term = term;
 }
 
 /// Threads a dominating value to the blocks that need it, adding block parameters + edge args. Holds
@@ -89,8 +100,15 @@ impl Threader<'_> {
         }
         // Add a fresh parameter to `at`, typed like `e`, at the end of its parameter list.
         let ty = self.gtype[e as usize];
-        let slot = self.s.blocks[at as usize].params.len();
-        self.s.blocks[at as usize].params.push(ty);
+        let mut params = self
+            .s
+            .func
+            .params_of(&self.s.func.blocks[at as usize])
+            .to_vec();
+        let slot = params.len();
+        params.push(ty);
+        let pspan = self.s.func.push_types(&params);
+        self.s.func.blocks[at as usize].params = pspan;
         let g = self.s.num_values;
         self.s.num_values += 1;
         self.gtype.push(ty);
@@ -99,7 +117,7 @@ impl Threader<'_> {
                                        // Feed the new parameter from every predecessor.
         for p in self.preds[at as usize].clone() {
             let arg = self.make_available(e, def_b, p);
-            append_edge_arg(&mut self.s.blocks[p as usize].term, at, arg);
+            append_edge_arg(&mut self.s.func, p as usize, at, arg);
         }
         g
     }
@@ -111,7 +129,14 @@ impl Threader<'_> {
         let v = self.s.num_values;
         self.s.num_values += 1;
         self.gtype.push(ty);
-        self.s.blocks[b as usize].insts.push(inst);
+        let mut insts = self
+            .s
+            .func
+            .insts_of(&self.s.func.blocks[b as usize])
+            .to_vec();
+        insts.push(inst);
+        let ispan = self.s.func.push_insts(&insts);
+        self.s.func.blocks[b as usize].insts = ispan;
         self.s.values[b as usize].push(v);
         v
     }

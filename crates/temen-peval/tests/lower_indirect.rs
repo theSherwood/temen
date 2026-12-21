@@ -7,7 +7,7 @@
 //! known-gap test (both still trap).
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, Func, FuncType, Inst, IntTy, Module, Terminator, TypeEntry, ValType};
+use temen_ir::{BinOp, Func, FuncType, Inst, IntTy, Module, Terminator, TypeEntry, ValType};
 use temen_peval::{lower_indirect_dispatch, specialize_with_config, SpecArg, SpecConfig};
 use temen_verify::verify_module;
 
@@ -21,24 +21,23 @@ const I64: ValType = ValType::I64;
 
 /// A unary `i64 -> i64` leaf: `x <op> imm`.
 fn unary(op: BinOp, imm: i64) -> Func {
-    Func {
-        params: vec![I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I64],
-            insts: vec![
-                Inst::ConstI64(imm),
-                Inst::IntBin {
-                    ty: IntTy::I64,
-                    op,
-                    a: 0,
-                    b: 1,
-                },
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    }
+    let mut f = Func::new(vec![I64], vec![I64]);
+    let ret = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[I64],
+        &[
+            Inst::ConstI64(imm),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op,
+                a: 0,
+                b: 1,
+            },
+        ],
+        ret,
+    );
+    f
 }
 
 /// Entry `dispatch(sel: i32, x: i64) -> i64 = call.dyn[I64->I64](sel)(x) + x`.
@@ -48,28 +47,23 @@ fn dispatch_module() -> Module {
         params: vec![I64],
         results: vec![I64],
     };
-    let entry = Func {
-        params: vec![I32, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I32, I64],
-            insts: vec![
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0,                // #922: interned at type-section index 0
-                    idx: 0,               // sel
-                    args: vec![1].into(), // x
-                })),
-                Inst::IntBin {
-                    ty: IntTy::I64,
-                    op: BinOp::Add,
-                    a: 2, // call result
-                    b: 1, // x
-                },
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
+    let mut entry = Func::new(vec![I32, I64], vec![I64]);
+    let ci = entry.call_indirect(0, 0, &[1]);
+    let ret = entry.ret(&[3]);
+    entry.push_block(
+        0,
+        &[I32, I64],
+        &[
+            ci,
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 2, // call result
+                b: 1, // x
+            },
+        ],
+        ret,
+    );
     crate::flat(Module {
         funcs: vec![
             entry,                  // 0: dispatch (sig [I32,I64]->[I64], not a candidate)
@@ -100,9 +94,12 @@ fn lowering_verifies_and_matches_on_valid_indices() {
     verify_module(&low).expect("lowered residual verifies");
 
     // No `call.dyn` survives; the candidate calls are now direct.
-    let any_indirect = low.funcs.iter().flat_map(|f| &f.blocks).any(|b| {
-        b.insts.iter().any(|i| matches!(i, Inst::CallIndirect(_)))
-            || matches!(b.term, Terminator::ReturnCallIndirect { .. })
+    let any_indirect = low.funcs.iter().any(|f| {
+        f.iter_insts()
+            .any(|i| matches!(i, Inst::CallIndirect { .. }))
+            || f.blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::ReturnCallIndirect { .. }))
     });
     assert!(!any_indirect, "no call.dyn should remain after lowering");
 
@@ -198,59 +195,43 @@ fn branchy_module() -> Module {
         params: vec![I64],
         results: vec![I64],
     };
-    let entry = Func {
-        params: vec![I32, I64],
-        results: vec![I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![I32, I64], // sel=0, x=1
-                insts: vec![
-                    Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                        ty: 0, // #922: interned at type-section index 0
-                        idx: 0,
-                        args: vec![1].into(),
-                    })), // r = v2
-                    Inst::ConstI64(0), // v3
-                    Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: temen_ir::CmpOp::LtS,
-                        a: 2,
-                        b: 3,
-                    }, // r<0 → v4
-                ],
-                term: Terminator::BrIf {
-                    cond: 4,
-                    then_blk: 1,
-                    then_args: vec![2], // pass r
-                    else_blk: 2,
-                    else_args: vec![1], // pass x
-                },
-            },
-            Block {
-                parent: 0,
-                // b1(r) = -r
-                params: vec![I64],
-                insts: vec![
-                    Inst::ConstI64(-1),
-                    Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Mul,
-                        a: 0,
-                        b: 1,
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            },
-            Block {
-                parent: 0,
-                // b2(x) = x
-                params: vec![I64],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
+    let mut entry = Func::new(vec![I32, I64], vec![I64]);
+    let ci = entry.call_indirect(0, 0, &[1]); // r = v2
+    let t0 = entry.br_if(4, 1, &[2], 2, &[1]);
+    entry.push_block(
+        0,
+        &[I32, I64], // sel=0, x=1
+        &[
+            ci,
+            Inst::ConstI64(0), // v3
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: temen_ir::CmpOp::LtS,
+                a: 2,
+                b: 3,
+            }, // r<0 → v4
+        ],
+        t0,
+    );
+    // b1(r) = -r
+    let t1 = entry.ret(&[2]);
+    entry.push_block(
+        0,
+        &[I64],
+        &[
+            Inst::ConstI64(-1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Mul,
+                a: 0,
+                b: 1,
             },
         ],
-    };
+        t1,
+    );
+    // b2(x) = x
+    let t2 = entry.ret(&[0]);
+    entry.push_block(0, &[I64], &[], t2);
     crate::flat(Module {
         funcs: vec![
             entry,
@@ -311,20 +292,10 @@ fn wide_span_uses_chain_fallback_and_stays_faithful() {
         results: vec![I64],
     };
     // entry(idx: i32, x: i64) = call.dyn[I64,I64->I64](idx)(x, x)
-    let entry = Func {
-        params: vec![I32, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I32, I64],
-            insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: interned at type-section index 0
-                idx: 0,
-                args: vec![1, 1].into(),
-            }))],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![I32, I64], vec![I64]);
+    let ci = entry.call_indirect(0, 0, &[1, 1]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[I32, I64], &[ci], ret);
     let mut funcs = vec![entry, unary2(BinOp::Add, 10)]; // index 1: candidate A (x+10)
     for _ in 0..298 {
         funcs.push(unary(BinOp::Add, 0)); // fillers, sig [I64]->[I64] (not candidates)
@@ -360,24 +331,23 @@ fn wide_span_uses_chain_fallback_and_stays_faithful() {
 
 /// A two-arg `i64,i64 -> i64` leaf `a <op> imm` (ignores the second arg).
 fn unary2(op: BinOp, imm: i64) -> Func {
-    Func {
-        params: vec![I64, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I64, I64],
-            insts: vec![
-                Inst::ConstI64(imm),
-                Inst::IntBin {
-                    ty: IntTy::I64,
-                    op,
-                    a: 0,
-                    b: 2,
-                },
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    }
+    let mut f = Func::new(vec![I64, I64], vec![I64]);
+    let ret = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[I64, I64],
+        &[
+            Inst::ConstI64(imm),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op,
+                a: 0,
+                b: 2,
+            },
+        ],
+        ret,
+    );
+    f
 }
 
 /// Candidates clustered at *high* indices (small relative span, but above the absolute br_table
@@ -388,20 +358,10 @@ fn high_index_cluster_uses_offset_table() {
         params: vec![I64, I64],
         results: vec![I64],
     };
-    let entry = Func {
-        params: vec![I32, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I32, I64],
-            insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: interned at type-section index 0
-                idx: 0,
-                args: vec![1, 1].into(),
-            }))],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![I32, I64], vec![I64]);
+    let ci = entry.call_indirect(0, 0, &[1, 1]);
+    let ret = entry.ret(&[2]);
+    entry.push_block(0, &[I32, I64], &[ci], ret);
     let mut funcs = vec![entry];
     for _ in 0..297 {
         funcs.push(unary(BinOp::Add, 0)); // fillers 1..=297, sig [I64]->[I64]
@@ -444,12 +404,9 @@ fn large_tail_uses_shared_continuation() {
         params: vec![I64],
         results: vec![I64],
     };
-    let mut insts = vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-        ty: 0, // #922: interned at type-section index 0
-        idx: 0,
-        args: vec![1].into(),
-    }))]; // r = v2
-          // 10 dependent adds of x into the result → an 11-inst tail after the call (> TAIL_DUP_LIMIT).
+    let mut entry = Func::new(vec![I32, I64], vec![I64]);
+    let mut insts = vec![entry.call_indirect(0, 0, &[1])]; // r = v2
+                                                           // 10 dependent adds of x into the result → an 11-inst tail after the call (> TAIL_DUP_LIMIT).
     for k in 0..10u32 {
         insts.push(Inst::IntBin {
             ty: IntTy::I64,
@@ -459,16 +416,8 @@ fn large_tail_uses_shared_continuation() {
         });
     }
     let last = 2 + 10; // v12
-    let entry = Func {
-        params: vec![I32, I64],
-        results: vec![I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![I32, I64],
-            insts,
-            term: Terminator::Return(vec![last]),
-        }],
-    };
+    let ret = entry.ret(&[last]);
+    entry.push_block(0, &[I32, I64], &insts, ret);
     let m = crate::flat(Module {
         funcs: vec![
             entry,

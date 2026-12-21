@@ -235,11 +235,11 @@ fn a_program_unit_passes_a_libc_function_as_a_pointer() {
     let mut taken: Vec<&[u8]> = prog
         .funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match i {
-            temen_ir::Inst::RefSym { name } => Some(&name[..]),
-            _ => None,
+        .flat_map(|f| {
+            f.iter_insts().filter_map(move |i| match i {
+                temen_ir::Inst::RefSym { name } => Some(f.sym(*name)),
+                _ => None,
+            })
         })
         .collect();
     taken.sort_unstable();

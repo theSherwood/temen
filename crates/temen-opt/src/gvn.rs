@@ -43,7 +43,7 @@ pub fn gvn(
 ) -> Func {
     let fn_results: Vec<usize> = funcs.iter().map(|fu| fu.results.len()).collect();
     let mut s = to_ssa(f, &fn_results, imports, types);
-    let nblocks = s.blocks.len();
+    let nblocks = s.func.blocks.len();
     let nvals = s.num_values as usize;
     if nblocks == 0 || nvals == 0 {
         return from_ssa(&s);
@@ -52,7 +52,7 @@ pub fn gvn(
     // Per-value types, already flat in global SSA order, from the verifier's own typing.
     let gtype = func_value_types(f, funcs, imports, types);
 
-    let cfg = Cfg::new(&f.blocks);
+    let cfg = Cfg::new(f);
     let idom = cfg.dominators();
     let rpo = cfg.rpo();
 
@@ -65,10 +65,11 @@ pub fn gvn(
         };
     }
     let mut inst_results: Vec<Vec<Vec<Value>>> = Vec::with_capacity(nblocks);
-    for (b, blk) in s.blocks.iter().enumerate() {
-        let mut per_inst = Vec::with_capacity(blk.insts.len());
+    for (b, blk) in s.func.blocks.iter().enumerate() {
+        let insts = s.func.insts_of(blk);
+        let mut per_inst = Vec::with_capacity(insts.len());
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in insts {
             let rc = inst.result_count(&fn_results, imports, types);
             per_inst.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
@@ -82,9 +83,9 @@ pub fn gvn(
 
     // Values produced by a constant instruction — never threaded as CSE representatives (below).
     let mut const_valued = vec![false; nvals];
-    for (b, blk) in s.blocks.iter().enumerate() {
+    for (b, blk) in s.func.blocks.iter().enumerate() {
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in s.func.insts_of(blk) {
             let rc = inst.result_count(&fn_results, imports, types);
             if rc == 1 && crate::const_value(inst).is_some() {
                 const_valued[s.values[b][slot] as usize] = true;
@@ -141,11 +142,19 @@ pub fn gvn(
 
     // Rewrite every use to its representative (dead duplicate defs are cleaned by the fixpoint).
     let find = |v: Value| -> Value { replaced.get(&v).copied().unwrap_or(v) };
-    for blk in threader.s.blocks.iter_mut() {
-        for inst in blk.insts.iter_mut() {
-            map_operands(inst, &mut |o| find(o));
+    let func = &mut threader.s.func;
+    for bi in 0..func.blocks.len() {
+        let span = func.blocks[bi].insts;
+        for ii in span.range() {
+            let mut inst = func.insts[ii];
+            map_operands(&mut inst, &mut func.vals, &mut func.cap_calls, &mut |o| {
+                find(o)
+            });
+            func.insts[ii] = inst;
         }
-        map_term_operands(&mut blk.term, &mut |o| find(o));
+        let mut term = func.blocks[bi].term;
+        map_term_operands(&mut term, &mut func.vals, &func.edges, &mut |o| find(o));
+        func.blocks[bi].term = term;
     }
 
     from_ssa(&s)

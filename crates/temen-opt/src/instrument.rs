@@ -32,7 +32,6 @@
 //! embedder scale its fuel limit. `debug_info` is dropped (its `(func, block, inst)` positions
 //! would be stale after insertion).
 
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -215,7 +214,7 @@ fn instrument_func(
     if !f
         .blocks
         .iter()
-        .any(|blk| blk.insts.iter().any(|i| mem_event_of(i).is_some()))
+        .any(|blk| f.insts_of(blk).iter().any(|i| mem_event_of(i).is_some()))
     {
         return;
     }
@@ -230,12 +229,12 @@ fn instrument_func(
         v
     };
 
-    for blk in &mut f.blocks {
-        for _ in 0..blk.params.len() {
+    for bi in 0..f.blocks.len() {
+        for _ in 0..f.blocks[bi].params.len() {
             remap.push(next);
             next += 1;
         }
-        let old_insts = core::mem::take(&mut blk.insts);
+        let old_insts = f.insts_of(&f.blocks[bi]).to_vec();
         let mut insts: Vec<Inst> = Vec::with_capacity(old_insts.len());
 
         for inst in old_insts {
@@ -290,34 +289,35 @@ fn instrument_func(
                         results: vec![],
                     },
                 );
-                insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                    type_id: spec.type_id,
-                    op,
-                    sig,
-                    handle,
-                    args: args.into(),
-                })));
+                let cap = f.cap_call_inst(spec.type_id, op, sig, handle, &args);
+                insts.push(cap);
                 stats.hooked_ops += 1;
                 stats.inserted_insts += insts.len() - before;
             }
             let n = inst.result_count(fn_results, imports, types);
             let mut ni = inst;
-            map_operands(&mut ni, &mut |v| remap[v as usize]);
+            map_operands(&mut ni, &mut f.vals, &mut f.cap_calls, &mut |v| {
+                remap[v as usize]
+            });
             insts.push(ni);
             for _ in 0..n {
                 remap.push(next);
                 next += 1;
             }
         }
-        map_term_operands(&mut blk.term, &mut |v| remap[v as usize]);
-        blk.insts = insts;
+        let mut term = f.blocks[bi].term;
+        map_term_operands(&mut term, &mut f.vals, &f.edges, &mut |v| remap[v as usize]);
+        let ispan = f.push_insts(&insts);
+        f.blocks[bi].insts = ispan;
+        f.blocks[bi].term = term;
     }
+    f.compact();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temen_ir::{Block, LoadOp, Memory, StoreOp, Terminator};
+    use temen_ir::{LoadOp, Memory, StoreOp, Terminator};
 
     // `handle` = what the first grant on a fresh `Host` mints (generation 1 << CAP_LOG2, slot 0).
     // Embedders discover it with a scratch grant rather than hard-coding; this pins the test's host
@@ -332,7 +332,7 @@ mod tests {
     /// The base is one #1094 NULL guard up (`POWERBOX_NULL_GUARD + 16`) so the accesses land in
     /// mapped memory rather than the unconditionally-unmapped `[0, 16384)` guard.
     fn sample() -> Module {
-        let insts = vec![
+        let insts = [
             Inst::ConstI64(16400), // v0 = POWERBOX_NULL_GUARD + 16
             Inst::ConstI64(7),     // v1
             Inst::Store {
@@ -354,22 +354,16 @@ mod tests {
                 offset: 8,
             }, // v4
         ];
+        let mut f = Func::new(vec![], vec![ValType::I64]);
+        let ret = f.push_vals(&[4]);
+        f.push_block(0, &[], &insts, Terminator::Return(ret));
         Module {
             data_ptrs: Vec::new(),
             data_funcrefs: Vec::new(),
             data_funcref_slots: Vec::new(),
             tls: Vec::new(),
             types: vec![],
-            funcs: vec![Func {
-                params: vec![],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts,
-                    term: Terminator::Return(vec![4]),
-                }],
-            }],
+            funcs: vec![f],
             memory: Some(Memory { size_log2: 16 }),
             data: vec![],
             imports: vec![],
@@ -386,10 +380,10 @@ mod tests {
         temen_verify::verify_module(&m).expect("sample verifies");
         let (out, stats) = instrument_mem_hooks(&m, SPEC);
         assert_eq!(stats.hooked_ops, 3);
-        let caps = out.funcs[0].blocks[0]
-            .insts
+        let caps = out.funcs[0]
+            .insts_of(&out.funcs[0].blocks[0])
             .iter()
-            .filter(|i| matches!(i, Inst::CapCall(_)))
+            .filter(|i| matches!(i, Inst::CapCall { .. }))
             .count();
         assert_eq!(caps, 3);
         temen_verify::verify_module(&out).expect("instrumented module re-verifies");
@@ -511,9 +505,9 @@ mod tests {
                     // Calls clobber conservatively; the callee's own ops carry the hooks.
                     // (`self.resolve`/`label` are now `call.cap CAP_SELF`, covered by `CapCall`.)
                     | Inst::Call { .. }
-                    | Inst::CallIndirect(_)
-                    | Inst::CallImport(_)
-                    | Inst::CapCall(_)
+                    | Inst::CallIndirect { .. }
+                    | Inst::CallImport { .. }
+                    | Inst::CapCall { .. }
                     // Stack switches clobber conservatively, like calls.
                     | Inst::ContResume { .. }
                     | Inst::Suspend { .. }
@@ -609,13 +603,7 @@ mod tests {
             Inst::SetJmp { buf: 0 },
             // `self.resolve`/`label` (guest-memory-touching reflection) are now `call.cap
             // CAP_SELF` — represented by the generic `CapCall` in the excluded list.
-            Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: 2,
-                sig: 0, // #922: only `effects()` classification is tested here, sig is never resolved
-                handle: 0,
-                args: vec![1, 2].into(),
-            })),
+            Inst::CapCall { sig: 0, idx: 0 },
         ]
     }
 }

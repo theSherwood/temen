@@ -81,11 +81,11 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
     best.0
 }
 fn precall_block(m: &Module, luav: u32, precall: u32) -> u32 {
-    m.funcs[luav as usize]
-        .blocks
+    let f = &m.funcs[luav as usize];
+    f.blocks
         .iter()
         .position(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == precall))
                 && matches!(b.term, Terminator::BrIf { .. })
@@ -93,11 +93,11 @@ fn precall_block(m: &Module, luav: u32, precall: u32) -> u32 {
         .expect("precall branch block") as u32
 }
 fn precall_ra_val(m: &Module, luav: u32, pblock: u32, precall: u32) -> u32 {
-    m.funcs[luav as usize].blocks[pblock as usize]
-        .insts
+    let f = &m.funcs[luav as usize];
+    f.insts_of(&f.blocks[pblock as usize])
         .iter()
         .find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         })
         .expect("precall ra arg")
@@ -347,9 +347,7 @@ fn a_call_bearing_loop_rolls() {
         .filter(|b| matches!(b.term, Terminator::BrTable { .. }))
         .count();
     let calls: usize = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+        .iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count();
     let has_backedge = f.blocks.iter().enumerate().any(|(bi, b)| match &b.term {

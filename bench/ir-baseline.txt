@@ -8,6 +8,6 @@ call_indirect bytecode gate 423.4
 mem bytecode gate 357.2
 hostcall bytecode gate 799.1
 tls bytecode gate 249.2
-alu tree-walker gate 336.0
+alu tree-walker gate 290.0
 fiber_switch bytecode report 1531.2
 fiber_wait bytecode report 4540.3

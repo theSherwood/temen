@@ -178,7 +178,7 @@ fn clang_saxpy_transpiles_to_verified_simd_ir() {
     let (mut splat, mut load, mut store, mut mul, mut add) = (0, 0, 0, 0, 0);
     for f in &t.module.funcs {
         for b in &f.blocks {
-            for inst in &b.insts {
+            for inst in f.insts_of(b) {
                 match inst {
                     Inst::Splat {
                         shape: VShape::F32x4,

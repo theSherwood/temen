@@ -171,10 +171,14 @@ int main(void) {
     let caps: Vec<(u32, usize)> = m
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            temen_ir::Inst::CapCall(c) if c.type_id == code => Some((c.op, c.args.len())),
-            _ => None,
+        .flat_map(|f| {
+            f.iter_insts().filter_map(move |i| match i {
+                temen_ir::Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(*idx);
+                    (c.type_id == code).then_some((c.op, c.args.len as usize))
+                }
+                _ => None,
+            })
         })
         .collect();
     assert_eq!(caps, vec![(0, 0), (1, 4)], "window, then unbound:\n{ir}");
@@ -227,8 +231,7 @@ fn loop_region_mem_ops(ir: &str) -> usize {
     let m = parse_module(ir).expect("frontend IR should parse");
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().skip(1)) // skip each function's entry block
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().skip(1).flat_map(|b| f.insts_of(b)))
         .filter(|i| {
             matches!(
                 i,
@@ -2475,9 +2478,7 @@ fn c_without_thread_locals_emits_no_block() {
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            f.blocks
-                .iter()
-                .flat_map(|b| &b.insts)
+            f.iter_insts()
                 .any(|i| matches!(i, temen_ir::Inst::VcpuTlsSet { .. }))
         })
         .map(|(i, _)| i)
@@ -2490,7 +2491,7 @@ fn c_without_thread_locals_emits_no_block() {
     let spawned: Vec<u32> = m
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+        .flat_map(|f| f.iter_insts())
         .filter_map(|i| match i {
             temen_ir::Inst::ThreadSpawn { func, .. } => Some(*func),
             _ => None,
@@ -2610,7 +2611,8 @@ fn c_the_line_after_an_initializer_starts_after_its_last_store() {
         (ret.func, ret.block),
         "one block:\n{ir}"
     );
-    let insts = &m.funcs[ret.func as usize].blocks[ret.block as usize].insts;
+    let f = &m.funcs[ret.func as usize];
+    let insts = f.insts_of(&f.blocks[ret.block as usize]);
     let last_store = insts
         .iter()
         .rposition(|i| matches!(i, temen_ir::Inst::Store { .. }))

@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, PretailcallModel, SpecArg,
     SpecConfig, TailSite,
@@ -97,9 +97,13 @@ fn call_site(
     ra_arg: usize,
     extra_arg: usize,
 ) -> (u32, u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let hit = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == callee => Some((args[ra_arg], args[extra_arg])),
+    let luav_f = &m.funcs[luav as usize];
+    for (bi, b) in luav_f.blocks.iter().enumerate() {
+        let hit = luav_f.insts_of(b).iter().find_map(|i| match *i {
+            Inst::Call { func, args } if func == callee => {
+                let a = luav_f.vals(args);
+                Some((a[ra_arg], a[extra_arg]))
+            }
             _ => None,
         });
         if let Some((ra, extra)) = hit {
@@ -608,19 +612,11 @@ pub fn auto_build(script: &str) -> AutoBuild {
         .count();
     r.imports = m.imports.clone();
     r.types = m.types.clone();
-    r.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut tramp = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = tramp.call(entry, &[]);
+    let ret = tramp.ret(&[]);
+    tramp.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    r.funcs[luav as usize] = tramp;
     temen_verify::verify_module(&r).expect("embedded residual verifies");
     AutoBuild {
         baseline: m,

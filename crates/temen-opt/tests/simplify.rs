@@ -4,7 +4,7 @@
 //! Asserts behavior is preserved and the degenerate construct (plus its now-dead selector) is gone.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
@@ -48,8 +48,7 @@ fn check_equiv(orig: &Module, argsets: &[Vec<Value>]) -> Module {
 fn count_insts<F: Fn(&Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b).iter()))
         .filter(|i| pred(i))
         .count()
 }
@@ -66,38 +65,24 @@ fn count_terms<F: Fn(&Terminator) -> bool>(m: &Module, pred: F) -> usize {
 fn coincident_br_if_becomes_unconditional_and_condition_dies() {
     // b0(a): c = a + 1 ; if c { b1(a) } else { b1(a) }   — both arms identical.
     // b1(x): return x.  Simplifies to `br b1(a)`; then `c` is dead, and b1 merges into b0.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // a
-                insts: vec![
-                    Inst::ConstI32(1),
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 0,
-                        b: 1,
-                    }, // c = a + 1
-                ],
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![0],
-                    else_blk: 1,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(2, 1, &[0], 1, &[0]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(1),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // c = a + 1
         ],
-    };
+        t0,
+    );
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t1);
     let m = module(f);
     let opt = check_equiv(
         &m,
@@ -123,28 +108,19 @@ fn coincident_br_if_becomes_unconditional_and_condition_dies() {
 #[test]
 fn coincident_br_table_becomes_unconditional() {
     // b0(a, idx): br_table idx [b1(a), b1(a)] default b1(a)  — every edge identical.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // a, idx
-                insts: vec![],
-                term: Terminator::BrTable {
-                    idx: 1,
-                    targets: vec![(1, vec![0]), (1, vec![0])],
-                    default: (1, vec![0]),
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-        ],
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let a0 = f.push_vals(&[0]);
+    let a1 = f.push_vals(&[0]);
+    let ad = f.push_vals(&[0]);
+    let targets = f.push_edges(&[(1, a0), (1, a1)]);
+    let t0 = Terminator::BrTable {
+        idx: 1,
+        targets,
+        default: (1, ad),
     };
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t0);
+    let t1 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t1);
     let m = module(f);
     let opt = check_equiv(
         &m,
@@ -168,20 +144,18 @@ fn coincident_br_table_becomes_unconditional() {
 #[test]
 fn select_with_equal_arms_folds_to_a_copy() {
     // s = select(cond, a, a) → a, regardless of cond; the select disappears.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32], // cond, a
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32],
-            insts: vec![Inst::Select {
-                cond: 0,
-                a: 1,
-                b: 1,
-            }], // v2 = select(cond, a, a)
-            term: Terminator::Return(vec![2]),
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[Inst::Select {
+            cond: 0,
+            a: 1,
+            b: 1,
         }],
-    };
+        ret,
+    );
     let m = module(f);
     assert_eq!(count_insts(&m, |i| matches!(i, Inst::Select { .. })), 1);
     let opt = check_equiv(

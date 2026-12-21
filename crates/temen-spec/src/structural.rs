@@ -36,20 +36,18 @@ pub struct StructRow {
     pub module: Module,
 }
 
-/// An entry function whose block-0 params are `params` and whose only instruction is
-/// `op`, terminated by `unreachable` (which references nothing, so the op's result may
-/// go unused without tripping the verifier). `extra` functions follow at indices `1..`.
-fn inst_module(params: Vec<ValType>, op: Inst, needs_mem: bool, extra: Vec<Func>) -> Module {
-    let mut funcs = vec![Func {
-        params: params.clone(),
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![op],
-            term: Terminator::Unreachable,
-        }],
-    }];
+/// An entry function whose block-0 params are `params` and whose only instruction is built by `mk`,
+/// terminated by `unreachable`. `extra` functions follow at indices `1..`.
+fn inst_module_with(
+    params: Vec<ValType>,
+    mk: impl FnOnce(&mut Func) -> Inst,
+    needs_mem: bool,
+    extra: Vec<Func>,
+) -> Module {
+    let mut f = Func::new(params.clone(), vec![]);
+    let op = mk(&mut f);
+    f.push_block(0, &params, &[op], Terminator::Unreachable);
+    let mut funcs = vec![f];
     funcs.extend(extra);
     Module {
         funcs,
@@ -58,27 +56,26 @@ fn inst_module(params: Vec<ValType>, op: Inst, needs_mem: bool, extra: Vec<Func>
     }
 }
 
-/// An entry function whose block-0 (params `params`, no instructions) ends in `term`,
-/// with `extra_blocks` appended (branch targets) and `extra_funcs` at indices `1..`.
-fn term_module(
+fn inst_module(params: Vec<ValType>, op: Inst, needs_mem: bool, extra: Vec<Func>) -> Module {
+    inst_module_with(params, |_| op, needs_mem, extra)
+}
+
+/// An entry function whose block-0 (params `params`, no instructions) ends in `mk(&mut f)`,
+/// with `extra_block_params` trap-terminated branch targets appended and `extra_funcs` at `1..`.
+fn term_module_with(
     params: Vec<ValType>,
     results: Vec<ValType>,
-    term: Terminator,
-    extra_blocks: Vec<Block>,
+    mk: impl FnOnce(&mut Func) -> Terminator,
+    extra_block_params: &[&[ValType]],
     extra_funcs: Vec<Func>,
 ) -> Module {
-    let mut blocks = vec![Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term,
-    }];
-    blocks.extend(extra_blocks);
-    let mut funcs = vec![Func {
-        params,
-        results,
-        blocks,
-    }];
+    let mut f = Func::new(params.clone(), results);
+    let term = mk(&mut f);
+    f.push_block(0, &params, &[], term);
+    for bp in extra_block_params {
+        f.push_block(0, bp, &[], Terminator::Unreachable);
+    }
+    let mut funcs = vec![f];
     funcs.extend(extra_funcs);
     Module {
         funcs,
@@ -86,14 +83,10 @@ fn term_module(
     }
 }
 
-/// A trap-terminated `()->()` block, used as a branch target / call sink.
-fn sink_block(params: Vec<ValType>) -> Block {
-    Block {
-        parent: 0,
-        params,
-        insts: vec![],
-        term: Terminator::Unreachable,
-    }
+fn sink_func() -> Func {
+    let mut f = Func::new(vec![], vec![]);
+    f.push_block(0, &[], &[], Terminator::Unreachable);
+    f
 }
 
 fn inst_row(id: &str, enc: Enc, params: Vec<ValType>, op: Inst, needs_mem: bool) -> StructRow {
@@ -215,37 +208,16 @@ pub fn struct_rows() -> Vec<StructRow> {
 
     // ----- calls + ref.func (§3c) -----
     // `call`/`ref.func`/`return_call` reference a real callee at index 1.
-    let callee_void = Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![sink_block(vec![])],
-    };
+    let callee_void = sink_func();
     rows.push(StructRow {
         id: "call".into(),
         encoding: Enc::Byte(0x73),
         verifies: true,
         is_term: false,
-        module: inst_module(
-            vec![],
-            Inst::Call {
-                func: 1,
-                args: vec![].into(),
-            },
-            false,
-            vec![callee_void.clone()],
-        ),
+        module: inst_module_with(vec![], |f| f.call(1, &[]), false, vec![callee_void.clone()]),
     });
     rows.push({
-        let mut m = inst_module(
-            vec![i32t],
-            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: interned type index into the module type section
-                idx: 0,
-                args: vec![].into(),
-            })),
-            false,
-            vec![],
-        );
+        let mut m = inst_module_with(vec![i32t], |f| f.call_indirect(0, 0, &[]), false, vec![]);
         m.types = vec![temen_ir::TypeEntry::Func(ft_void.clone())];
         StructRow {
             id: "call_indirect".into(),
@@ -265,15 +237,9 @@ pub fn struct_rows() -> Vec<StructRow> {
 
     // ----- host: cap.call, cap.self.*, and the unresolved call_import (§7) -----
     rows.push({
-        let mut m = inst_module(
+        let mut m = inst_module_with(
             vec![i32t],
-            Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: 0,
-                op: 0,
-                sig: 0, // #922: interned type index into the module type section
-                handle: 0,
-                args: vec![].into(),
-            })),
+            |f| f.cap_call_inst(0, 0, 0, 0, &[]),
             false,
             vec![],
         );
@@ -292,16 +258,7 @@ pub fn struct_rows() -> Vec<StructRow> {
     // The pre-resolution import form: no valid module contains it (verifier rejects an
     // unresolved import), so `verifies: false` — round-trip + byte pin only.
     rows.push({
-        let mut m = inst_module(
-            vec![i32t],
-            Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: 0,
-                op: 0,
-                args: vec![].into(),
-            })),
-            false,
-            vec![],
-        );
+        let mut m = inst_module_with(vec![i32t], |f| f.call_import(0, 0, &[]), false, vec![]);
         m.types = vec![temen_ir::TypeEntry::Func(ft_void.clone())];
         StructRow {
             id: "call_import".into(),
@@ -315,16 +272,7 @@ pub fn struct_rows() -> Vec<StructRow> {
     // v8 §7/§22 link-form symbolic call: the loader-ABI placeholder. Never verifies by
     // design (a surviving `call.sym` is an unresolved symbol) — round-trip + byte pin only.
     rows.push({
-        let mut m = inst_module(
-            vec![i32t],
-            Inst::CallSym(Box::new(temen_ir::CallSym {
-                import: 0,
-                handle: 0,
-                args: vec![].into(),
-            })),
-            false,
-            vec![],
-        );
+        let mut m = inst_module_with(vec![i32t], |f| f.call_sym(0, 0, &[]), false, vec![]);
         m.types = vec![temen_ir::TypeEntry::Func(ft_void.clone())];
         StructRow {
             id: "call_sym".into(),
@@ -359,16 +307,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x08),
         verifies: true,
         is_term: false,
-        module: inst_module(
-            vec![],
-            Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: b"g".to_vec().into(),
-                addend: 4,
-                tls: false,
-            })),
-            false,
-            vec![],
-        ),
+        module: inst_module_with(vec![], |f| f.data_sym(b"g", 4, false), false, vec![]),
     });
     // #1715: the same two forms as thread-local references (an offset in the per-thread block).
     rows.push(StructRow {
@@ -391,16 +330,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x08),
         verifies: true,
         is_term: false,
-        module: inst_module(
-            vec![],
-            Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: b"t".to_vec().into(),
-                addend: 0,
-                tls: true,
-            })),
-            false,
-            vec![],
-        ),
+        module: inst_module_with(vec![], |f| f.data_sym(b"t", 0, true), false, vec![]),
     });
     rows.push(StructRow {
         id: "data_top".into(),
@@ -415,14 +345,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x0A),
         verifies: true,
         is_term: false,
-        module: inst_module(
-            vec![],
-            Inst::RefSym {
-                name: b"f".to_vec().into(),
-            },
-            false,
-            vec![],
-        ),
+        module: inst_module_with(vec![], |f| f.ref_sym(b"f"), false, vec![]),
     });
 
     // Phase-2 `import.attach` (IMPORTS.md): like `call_import`, the row module carries no
@@ -471,16 +394,9 @@ pub fn struct_rows() -> Vec<StructRow> {
         false,
     ));
     // `thread.spawn`'s callee must have the fixed thread-entry signature (i64,i64)->i64.
-    let thread_entry = Func {
-        params: vec![i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![i64t, i64t],
-            insts: vec![],
-            term: Terminator::Return(vec![0]),
-        }],
-    };
+    let mut thread_entry = Func::new(vec![i64t, i64t], vec![i64t]);
+    let te_ret = thread_entry.ret(&[0]);
+    thread_entry.push_block(0, &[i64t, i64t], &[], te_ret);
     rows.push(StructRow {
         id: "thread.spawn".into(),
         encoding: Enc::Byte(0xCD),
@@ -553,33 +469,18 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x80),
         verifies: true,
         is_term: true,
-        module: term_module(
-            vec![],
-            vec![],
-            Terminator::Br {
-                target: 1,
-                args: vec![],
-            },
-            vec![sink_block(vec![])],
-            vec![],
-        ),
+        module: term_module_with(vec![], vec![], |f| f.br(1, &[]), &[&[]], vec![]),
     });
     rows.push(StructRow {
         id: "br_if".into(),
         encoding: Enc::Byte(0x81),
         verifies: true,
         is_term: true,
-        module: term_module(
+        module: term_module_with(
             vec![i32t],
             vec![],
-            Terminator::BrIf {
-                cond: 0,
-                then_blk: 1,
-                then_args: vec![],
-                else_blk: 2,
-                else_args: vec![],
-            },
-            vec![sink_block(vec![]), sink_block(vec![])],
+            |f| f.br_if(0, 1, &[], 2, &[]),
+            &[&[], &[]],
             vec![],
         ),
     });
@@ -588,15 +489,11 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x82),
         verifies: true,
         is_term: true,
-        module: term_module(
+        module: term_module_with(
             vec![i32t],
             vec![],
-            Terminator::BrTable {
-                idx: 0,
-                targets: vec![(1, vec![])],
-                default: (2, vec![]),
-            },
-            vec![sink_block(vec![]), sink_block(vec![])],
+            |f| f.br_table(0, &[(1, &[][..])], (2, &[][..])),
+            &[&[], &[]],
             vec![],
         ),
     });
@@ -605,46 +502,29 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x83),
         verifies: true,
         is_term: true,
-        module: term_module(
-            vec![i32t],
-            vec![i32t],
-            Terminator::Return(vec![0]),
-            vec![],
-            vec![],
-        ),
+        module: term_module_with(vec![i32t], vec![i32t], |f| f.ret(&[0]), &[], vec![]),
     });
     // `return_call`'s callee results must equal this function's results (both `()`).
-    let callee_void2 = Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![sink_block(vec![])],
-    };
+    let callee_void2 = sink_func();
     rows.push(StructRow {
         id: "return_call".into(),
         encoding: Enc::Byte(0x85),
         verifies: true,
         is_term: true,
-        module: term_module(
+        module: term_module_with(
             vec![],
             vec![],
-            Terminator::ReturnCall {
-                func: 1,
-                args: vec![],
-            },
-            vec![],
+            |f| f.return_call(1, &[]),
+            &[],
             vec![callee_void2],
         ),
     });
     rows.push({
-        let mut m = term_module(
+        let mut m = term_module_with(
             vec![i32t],
             vec![],
-            Terminator::ReturnCallIndirect {
-                ty: 0, // #922: interned type index into the module type section
-                idx: 0,
-                args: vec![],
-            },
-            vec![],
+            |f| f.return_call_indirect(0, 0, &[]),
+            &[],
             vec![],
         );
         m.types = vec![temen_ir::TypeEntry::Func(ft_void)];
@@ -657,11 +537,11 @@ pub fn struct_rows() -> Vec<StructRow> {
         }
     });
     rows.push({
-        let mut m = term_module(
+        let mut m = term_module_with(
             vec![i64t, i32t],
             vec![],
-            Terminator::LongJmp { buf: 0, val: 1 },
-            vec![],
+            |_| Terminator::LongJmp { buf: 0, val: 1 },
+            &[],
             vec![],
         );
         m.memory = Some(Memory { size_log2: 16 });
@@ -678,7 +558,7 @@ pub fn struct_rows() -> Vec<StructRow> {
         encoding: Enc::Byte(0x8F),
         verifies: true,
         is_term: true,
-        module: term_module(vec![], vec![], Terminator::Unreachable, vec![], vec![]),
+        module: term_module_with(vec![], vec![], |_| Terminator::Unreachable, &[], vec![]),
     });
 
     rows
@@ -758,13 +638,13 @@ pub fn row_home(inst: &Inst) -> RowHome {
         | Inst::AtomicCmpxchg { .. }
         | Inst::AtomicFence { .. }
         | Inst::Call { .. }
-        | Inst::CallIndirect(_)
+        | Inst::CallIndirect { .. }
         | Inst::RefFunc { .. }
-        | Inst::CapCall(_)
-        | Inst::CallImport(_)
-        | Inst::CallImportDyn(_)
-        | Inst::CallSym(_)
-        | Inst::DataSym(_)
+        | Inst::CapCall { .. }
+        | Inst::CallImport { .. }
+        | Inst::CallImportDyn { .. }
+        | Inst::CallSym { .. }
+        | Inst::DataSym { .. }
         | Inst::DataSelf { .. }
         | Inst::DataTop
         | Inst::RefSym { .. }
@@ -811,7 +691,7 @@ mod tests {
     #[test]
     fn structural_rows_are_structural_homed() {
         for row in struct_rows().iter().filter(|r| !r.is_term) {
-            let op = &row.module.funcs[0].blocks[0].insts[0];
+            let op = &row.module.funcs[0].block_insts(0)[0];
             assert_eq!(
                 row_home(op),
                 RowHome::Structural,

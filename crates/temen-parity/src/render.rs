@@ -159,12 +159,12 @@ fn op_signature(op: &crate::Op) -> String {
                 Inst::ImportAttach { .. } => "(i32) -> ()".to_string(),
                 Inst::CapSelfTypeId { .. } => "() -> i64".to_string(),
                 Inst::CapSelfCovers { .. } => "(i32) -> i32".to_string(),
-                Inst::CallImport(_) => "(args...) -> results...".to_string(),
-                Inst::CallImportDyn(_) => "(i32, args...) -> results...".to_string(),
-                Inst::CallSym(_) => "(i32, args...) -> results...".to_string(),
-                Inst::CapCall(c) => {
+                Inst::CallImport { .. } => "(args...) -> results...".to_string(),
+                Inst::CallImportDyn { .. } => "(i32, args...) -> results...".to_string(),
+                Inst::CallSym { .. } => "(i32, args...) -> results...".to_string(),
+                Inst::CapCall { .. } => {
                     let self_ty = CAP_SELF_TYPE_ID;
-                    match (c.type_id, c.op) {
+                    match op.cap_call.unwrap_or((0, 0)) {
                         (crate::capcall::INSTANTIATOR, 0) => "(i32, i64, i64) -> i64".to_string(),
                         (crate::capcall::INSTANTIATOR, 1) => "(i32, i32) -> i64".to_string(),
                         (crate::capcall::INSTANTIATOR, 2) => "(i32, i32) -> i64".to_string(),
@@ -208,9 +208,9 @@ fn op_signature(op: &crate::Op) -> String {
 }
 
 /// Concise, exhaustive one-line summary for every `temen_ir::Inst` and `Terminator` variant.
-fn op_summary(focus: &crate::Focus) -> &'static str {
+fn op_summary(op: &crate::Op) -> &'static str {
     use temen_ir::*;
-    match focus {
+    match &op.focus {
         crate::Focus::Inst(inst) => match inst {
             Inst::ConstI32(_) => "32-bit integer constant",
             Inst::ConstI64(_) => "64-bit integer constant",
@@ -291,11 +291,11 @@ fn op_summary(focus: &crate::Focus) -> &'static str {
             Inst::AtomicCmpxchg { .. } => "atomic compare-and-exchange returning prior value",
             Inst::AtomicFence { .. } => "memory ordering fence",
             Inst::Call { .. } => "direct function call within module",
-            Inst::CallIndirect(_) => "indirect call through function table",
+            Inst::CallIndirect { .. } => "indirect call through function table",
             Inst::RefFunc { .. } => "materialise function reference index",
-            Inst::CapCall(c) => {
+            Inst::CapCall { .. } => {
                 let self_ty = CAP_SELF_TYPE_ID;
-                match (c.type_id, c.op) {
+                match op.cap_call.unwrap_or((0, 0)) {
                     (crate::capcall::INSTANTIATOR, 0) => "§14 spawn isolated child domain",
                     (crate::capcall::INSTANTIATOR, 1) => "§14 join child domain and collect result",
                     (crate::capcall::INSTANTIATOR, 2) => "§14 non-blocking poll of child domain",
@@ -328,10 +328,10 @@ fn op_summary(focus: &crate::Focus) -> &'static str {
                     _ => "typed capability invocation across domain/host boundary",
                 }
             }
-            Inst::CallImport(_) => "call statically declared imported capability op",
-            Inst::CallImportDyn(_) => "call capability op via dynamic handle register",
-            Inst::CallSym(_) => "call linked external symbol (PIC / shared unit)",
-            Inst::DataSym(_) => "resolve address of linked data symbol",
+            Inst::CallImport { .. } => "call statically declared imported capability op",
+            Inst::CallImportDyn { .. } => "call capability op via dynamic handle register",
+            Inst::CallSym { .. } => "call linked external symbol (PIC / shared unit)",
+            Inst::DataSym { .. } => "resolve address of linked data symbol",
             Inst::DataSelf { .. } => "resolve offset relative to module data base",
             Inst::DataTop => "read end-of-static-data address",
             Inst::RefSym { .. } => "resolve function reference to linked external symbol",
@@ -422,7 +422,7 @@ pub fn render_json() -> String {
     for (i, op) in ops.iter().enumerate() {
         let cells = op.cells();
         let sig = op_signature(op);
-        let summary = op_summary(&op.focus);
+        let summary = op_summary(op);
         s.push_str("    { \"op\": ");
         json_str(&mut s, &op.mnemonic);
         s.push_str(", \"family\": ");

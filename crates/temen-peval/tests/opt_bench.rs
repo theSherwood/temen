@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use temen_interp::Value;
 use temen_ir::{
-    BinOp, Block, CmpOp, Data, Func, FuncType, Inst, IntTy, LoadOp, Memory, Module, Terminator,
-    ValType, DEFAULT_RESERVED_LOG2,
+    BinOp, CmpOp, Data, Func, FuncType, Inst, IntTy, LoadOp, Memory, Module, ValType,
+    DEFAULT_RESERVED_LOG2,
 };
 use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{optimize_module_with, specialize, OptConfig, SpecArg};
@@ -45,8 +45,7 @@ fn sizes(m: &Module) -> Sizes {
         insts: m
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .map(|b| b.insts.len())
+            .flat_map(|f| f.blocks.iter().map(|b| f.insts_of(b).len()))
             .sum(),
         bytes: temen_encode::encode_module(m).len(),
     }
@@ -172,74 +171,65 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let load = |op, addr, offset| Inst::Load { op, addr, offset };
 
-    let entry = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0), Inst::ConstI64(0)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 3, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![
+    let mut f = Func::new(vec![t()], vec![t()]);
+    let term = f.br(1, &[1, 2, 3, 0]);
+    f.push_block(
+        0,
+        &[t()],
+        &[Inst::ConstI64(0), Inst::ConstI64(0), Inst::ConstI64(0)],
+        term,
+    );
+    let term = f.br_table(
+        6,
+        &[
+            (2, &[0]),
+            (3, &[0, 1, 2, 7, 3]),
+            (4, &[0, 1, 2, 7, 3]),
+            (5, &[0, 1, 2, 7, 3]),
+            (6, &[0, 1, 2, 7, 3]),
+            (7, &[0, 1, 2, 7, 3]),
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()],
+        &[
             Inst::ConstI64(0),
             add(4, 2),
             load(LoadOp::I32_8U, 5, 0),
             load(LoadOp::I64, 5, 1),
         ],
-        term: Terminator::BrTable {
-            idx: 6,
-            targets: vec![
-                (2, vec![0]),
-                (3, vec![0, 1, 2, 7, 3]),
-                (4, vec![0, 1, 2, 7, 3]),
-                (5, vec![0, 1, 2, 7, 3]),
-                (6, vec![0, 1, 2, 7, 3]),
-                (7, vec![0, 1, 2, 7, 3]),
-            ],
-            default: (2, vec![0]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
-    let setacc = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![Inst::ConstI64(9), add(2, 5)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 6, 4],
-        },
-    };
-    let seti_input = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![Inst::ConstI64(9), add(2, 5)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 4, 6, 4],
-        },
-    };
-    let add_i = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![add(0, 1), Inst::ConstI64(9), add(2, 6)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![5, 1, 7, 4],
-        },
-    };
-    let dec_i = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[t()], &[], term);
+    let term = f.br(1, &[3, 1, 6, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[Inst::ConstI64(9), add(2, 5)],
+        term,
+    );
+    let term = f.br(1, &[0, 4, 6, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[Inst::ConstI64(9), add(2, 5)],
+        term,
+    );
+    let term = f.br(1, &[5, 1, 7, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[add(0, 1), Inst::ConstI64(9), add(2, 6)],
+        term,
+    );
+    let term = f.br(1, &[0, 6, 8, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[
             Inst::ConstI64(1),
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -250,15 +240,13 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             Inst::ConstI64(9),
             add(2, 7),
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 6, 8, 4],
-        },
-    };
-    let jnz = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![
+        term,
+    );
+    let term = f.br_if(6, 1, &[0, 1, 3, 4], 1, &[0, 1, 8, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[
             Inst::ConstI64(0),
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -269,21 +257,11 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             Inst::ConstI64(9),
             add(2, 7),
         ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 1,
-            then_args: vec![0, 1, 3, 4],
-            else_blk: 1,
-            else_args: vec![0, 1, 8, 4],
-        },
-    };
+        term,
+    );
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![t()],
-            results: vec![t()],
-            blocks: vec![entry, header, halt, setacc, seti_input, add_i, dec_i, jnz],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 0,
@@ -320,46 +298,33 @@ fn reg_sum_residual() -> Module {
 ///   b1(i,acc,a,b): t1=a*b; t2=a*b; s=t1+t2; acc2=acc+s; i2=i-1; brif i2 → b1(i2,acc2,a,b) else b2(acc2)
 ///   b2(r): return r
 fn licm_cse_kernel() -> Module {
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32, ValType::I32], // n, a, b
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32],
-                insts: vec![Inst::ConstI32(0)], // v3 = acc0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 3, 1, 2],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], // i,acc,a,b
-                insts: vec![
-                    bin32(BinOp::Mul, 2, 3), // v4 = a*b
-                    bin32(BinOp::Mul, 2, 3), // v5 = a*b (redundant)
-                    bin32(BinOp::Add, 4, 5), // v6 = t1+t2
-                    bin32(BinOp::Add, 1, 6), // v7 = acc + s
-                    Inst::ConstI32(1),       // v8
-                    bin32(BinOp::Sub, 0, 8), // v9 = i-1
-                ],
-                term: Terminator::BrIf {
-                    cond: 9,
-                    then_blk: 1,
-                    then_args: vec![9, 7, 2, 3],
-                    else_blk: 2,
-                    else_args: vec![7],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(
+        vec![ValType::I32, ValType::I32, ValType::I32], // n, a, b
+        vec![ValType::I32],
+    );
+    let term = f.br(1, &[0, 3, 1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[Inst::ConstI32(0)], // v3 = acc0
+        term,
+    );
+    let term = f.br_if(9, 1, &[9, 7, 2, 3], 2, &[7]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32, ValType::I32], // i,acc,a,b
+        &[
+            bin32(BinOp::Mul, 2, 3), // v4 = a*b
+            bin32(BinOp::Mul, 2, 3), // v5 = a*b (redundant)
+            bin32(BinOp::Add, 4, 5), // v6 = t1+t2
+            bin32(BinOp::Add, 1, 6), // v7 = acc + s
+            Inst::ConstI32(1),       // v8
+            bin32(BinOp::Sub, 0, 8), // v9 = i-1
         ],
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], term);
     module1(f, None)
 }
 
@@ -370,75 +335,69 @@ fn licm_cse_kernel() -> Module {
 ///   b1(i,acc): c = (acc == 0); i2 = i-1; brif i2 → b1(i2, acc) else b2(acc + c)
 ///   b2(r): return r
 fn sccp_const_loop() -> Module {
-    let f = Func {
-        params: vec![ValType::I32], // n
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::ConstI32(0)], // v1
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // i, acc
-                insts: vec![
-                    Inst::ConstI32(0), // v2
-                    Inst::IntCmp {
-                        ty: IntTy::I32,
-                        op: CmpOp::Eq,
-                        a: 1,
-                        b: 2,
-                    }, // v3 = (acc == 0)  -> SCCP: always 1
-                    Inst::ConstI32(1), // v4
-                    bin32(BinOp::Sub, 0, 4), // v5 = i - 1
-                    bin32(BinOp::Add, 1, 3), // v6 = acc + c
-                ],
-                term: Terminator::BrIf {
-                    cond: 5,
-                    then_blk: 1,
-                    then_args: vec![5, 1], // loop with (i-1, acc)
-                    else_blk: 2,
-                    else_args: vec![6], // exit with acc + c
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(
+        vec![ValType::I32], // n
+        vec![ValType::I32],
+    );
+    let term = f.br(1, &[0, 1]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(0)], // v1
+        term,
+    );
+    let term = f.br_if(
+        5,
+        1,
+        &[5, 1], // loop with (i-1, acc)
+        2,
+        &[6], // exit with acc + c
+    );
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32], // i, acc
+        &[
+            Inst::ConstI32(0), // v2
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a: 1,
+                b: 2,
+            }, // v3 = (acc == 0)  -> SCCP: always 1
+            Inst::ConstI32(1), // v4
+            bin32(BinOp::Sub, 0, 4), // v5 = i - 1
+            bin32(BinOp::Add, 1, 3), // v6 = acc + c
         ],
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], term);
     module1(f, None)
 }
 
 /// A straight-line constant chain `((((x + 1) + 2) + 3) + 4)` — reassociation collapses the constant
 /// tail to a single `x + 10`, then the fixpoint DCEs the intermediate adds.
 fn reassoc_chain() -> Module {
-    let f = Func {
-        params: vec![ValType::I32], // x = v0
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(1),       // v1
-                bin32(BinOp::Add, 0, 1), // v2 = x+1
-                Inst::ConstI32(2),       // v3
-                bin32(BinOp::Add, 2, 3), // v4
-                Inst::ConstI32(3),       // v5
-                bin32(BinOp::Add, 4, 5), // v6
-                Inst::ConstI32(4),       // v7
-                bin32(BinOp::Add, 6, 7), // v8
-            ],
-            term: Terminator::Return(vec![8]),
-        }],
-    };
+    let mut f = Func::new(
+        vec![ValType::I32], // x = v0
+        vec![ValType::I32],
+    );
+    let term = f.ret(&[8]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(1),       // v1
+            bin32(BinOp::Add, 0, 1), // v2 = x+1
+            Inst::ConstI32(2),       // v3
+            bin32(BinOp::Add, 2, 3), // v4
+            Inst::ConstI32(3),       // v5
+            bin32(BinOp::Add, 4, 5), // v6
+            Inst::ConstI32(4),       // v7
+            bin32(BinOp::Add, 6, 7), // v8
+        ],
+        term,
+    );
     module1(f, None)
 }
 
@@ -448,58 +407,40 @@ fn reassoc_chain() -> Module {
 ///   b1(x,flag): brif flag → b2(x) else b3(x)
 ///   b2(y): return y+100 ; b3(y): return y+200
 fn correlated_branch() -> Module {
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![
-                    Inst::ConstI32(5),
-                    Inst::IntCmp {
-                        ty: IntTy::I32,
-                        op: CmpOp::Eq,
-                        a: 0,
-                        b: 1,
-                    },
-                    Inst::ConstI32(1),
-                    Inst::ConstI32(0),
-                ],
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![0, 3],
-                    else_blk: 1,
-                    else_args: vec![0, 4],
-                },
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let term = f.br_if(2, 1, &[0, 3], 1, &[0, 4]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(5),
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a: 0,
+                b: 1,
             },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![],
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 2,
-                    then_args: vec![0],
-                    else_blk: 3,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::ConstI32(100), bin32(BinOp::Add, 0, 1)],
-                term: Terminator::Return(vec![2]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::ConstI32(200), bin32(BinOp::Add, 0, 1)],
-                term: Terminator::Return(vec![2]),
-            },
+            Inst::ConstI32(1),
+            Inst::ConstI32(0),
         ],
-    };
+        term,
+    );
+    let term = f.br_if(1, 2, &[0], 3, &[0]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], term);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(100), bin32(BinOp::Add, 0, 1)],
+        term,
+    );
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(200), bin32(BinOp::Add, 0, 1)],
+        term,
+    );
     module1(f, None)
 }
 
@@ -529,48 +470,35 @@ fn mem_case() -> Module {
         a,
         b,
     };
-    let thru = |t: u32| Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![],
-        term: Terminator::Br {
-            target: t,
-            args: vec![0, 1],
-        },
-    };
-    let f = Func {
-        params: vec![ValType::I64, ValType::I32], // p, sel
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I32], // v0=p, v1=sel
-                insts: vec![
-                    ld(0, 0),  // v2 = mem[p+0]
-                    ld(0, 0),  // v3 = mem[p+0]  (redundant → mem)
-                    add(2, 3), // v4 = a + b
-                ],
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 1,
-                    then_args: vec![0, 4],
-                    else_blk: 2,
-                    else_args: vec![0, 4],
-                },
-            },
-            thru(3), // b1 -> b3
-            thru(3), // b2 -> b3
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // p3, s
-                insts: vec![
-                    ld(0, 0),  // v2 = mem[p3+0]  (join reload → load_elim)
-                    add(1, 2), // v3 = s + d
-                ],
-                term: Terminator::Return(vec![3]),
-            },
+    let mut f = Func::new(
+        vec![ValType::I64, ValType::I32], // p, sel
+        vec![ValType::I64],
+    );
+    let term = f.br_if(1, 1, &[0, 4], 2, &[0, 4]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I32], // v0=p, v1=sel
+        &[
+            ld(0, 0),  // v2 = mem[p+0]
+            ld(0, 0),  // v3 = mem[p+0]  (redundant → mem)
+            add(2, 3), // v4 = a + b
         ],
-    };
+        term,
+    );
+    let term = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], term); // b1 -> b3
+    let term = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], term); // b2 -> b3
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // p3, s
+        &[
+            ld(0, 0),  // v2 = mem[p3+0]  (join reload → load_elim)
+            add(1, 2), // v3 = s + d
+        ],
+        term,
+    );
     crate::flat(Module {
         funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
@@ -606,51 +534,37 @@ fn interproc_case() -> Module {
         params: vec![ValType::I64, ValType::I64],
         results: vec![ValType::I64],
     };
-    let entry = Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts: vec![
-                Inst::RefFunc { func: 1 }, // v2 = funcref(1)
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0, // #922: sig interned at type-section index 0
-                    idx: 2,
-                    args: vec![0, 1].into(),
-                })), // v3
-            ],
-            term: Terminator::Return(vec![3]),
-        }],
-    };
-    let leaf = Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts: vec![
-                Inst::ConstI64(3),
-                mul(0, 2), // a*3
-                Inst::ConstI64(5),
-                mul(1, 4), // b*5
-                add(3, 5),
-                Inst::ConstI64(7),
-                add(6, 7), // a*3 + b*5 + 7
-            ],
-            term: Terminator::Return(vec![8]),
-        }],
-    };
-    let dead = Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts: vec![add(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let ci = entry.call_indirect(0, 2, &[0, 1]); // #922: sig interned at type-section index 0
+    let term = entry.ret(&[3]);
+    entry.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
+            Inst::RefFunc { func: 1 }, // v2 = funcref(1)
+            ci,                        // v3
+        ],
+        term,
+    );
+    let mut leaf = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = leaf.ret(&[8]);
+    leaf.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[
+            Inst::ConstI64(3),
+            mul(0, 2), // a*3
+            Inst::ConstI64(5),
+            mul(1, 4), // b*5
+            add(3, 5),
+            Inst::ConstI64(7),
+            add(6, 7), // a*3 + b*5 + 7
+        ],
+        term,
+    );
+    let mut dead = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = dead.ret(&[2]);
+    dead.push_block(0, &[ValType::I64, ValType::I64], &[add(0, 1)], term);
     crate::flat(Module {
         funcs: vec![entry, leaf, dead],
         types: vec![temen_ir::TypeEntry::Func(sig)], // #922: call.dyn sig, index 0
@@ -669,59 +583,37 @@ fn multiblock_inline_case() -> Module {
         a,
         b,
     };
-    let entry = Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64], // a, b
-            insts: vec![
-                add(0, 1), // v2 = k = a + b  (captured across the call)
-                Inst::Call {
-                    func: 1,
-                    args: vec![0, 1].into(),
-                }, // v3 = max(a, b)
-                add(3, 2), // v4 = t + k
-            ],
-            term: Terminator::Return(vec![4]),
-        }],
-    };
-    // max(a, b): b0 tests a<b and branches; b1 returns b; b2 returns a.
-    let max = Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // a, b
-                insts: vec![Inst::IntCmp {
-                    ty: IntTy::I64,
-                    op: CmpOp::LtS,
-                    a: 0,
-                    b: 1,
-                }], // v2 = a < b
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![1],
-                    else_blk: 2,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64], // b
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64], // a
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut entry = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let call = entry.call(1, &[0, 1]); // v3 = max(a, b)
+    let term = entry.ret(&[4]);
+    entry.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // a, b
+        &[
+            add(0, 1), // v2 = k = a + b  (captured across the call)
+            call,      // v3 = max(a, b)
+            add(3, 2), // v4 = t + k
         ],
-    };
+        term,
+    );
+    // max(a, b): b0 tests a<b and branches; b1 returns b; b2 returns a.
+    let mut max = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = max.br_if(2, 1, &[1], 2, &[0]);
+    max.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // a, b
+        &[Inst::IntCmp {
+            ty: IntTy::I64,
+            op: CmpOp::LtS,
+            a: 0,
+            b: 1,
+        }], // v2 = a < b
+        term,
+    );
+    let term = max.ret(&[0]);
+    max.push_block(0, &[ValType::I64], &[], term); // b
+    let term = max.ret(&[0]);
+    max.push_block(0, &[ValType::I64], &[], term); // a
     crate::flat(Module {
         funcs: vec![entry, max],
         ..Default::default()
@@ -740,60 +632,37 @@ fn const_prop_case() -> Module {
         arm.push(bin32(op, last, 0));
         last = (i + 1) as u32;
     }
-    let helper = Func {
-        params: vec![ValType::I32, ValType::I32], // flag=v0, x=v1
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32],
-                insts: vec![
-                    Inst::ConstI32(0),
-                    Inst::IntCmp {
-                        ty: IntTy::I32,
-                        op: CmpOp::Ne,
-                        a: 0,
-                        b: 2,
-                    },
-                ], // flag != 0
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 1,
-                    then_args: vec![1],
-                    else_blk: 2,
-                    else_args: vec![1],
-                },
+    let mut helper = Func::new(
+        vec![ValType::I32, ValType::I32], // flag=v0, x=v1
+        vec![ValType::I32],
+    );
+    let term = helper.br_if(3, 1, &[1], 2, &[1]);
+    helper.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(0),
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 2,
             },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // r (dead arm once flag is known 1)
-                insts: arm,
-                term: Terminator::Return(vec![last]),
-            },
-        ],
-    };
-    let entry = Func {
-        params: vec![ValType::I32], // x
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts: vec![
-                Inst::ConstI32(1),
-                Inst::Call {
-                    func: 1,
-                    args: vec![1, 0].into(),
-                }, // helper(1, x)
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+        ], // flag != 0
+        term,
+    );
+    let term = helper.ret(&[0]);
+    helper.push_block(0, &[ValType::I32], &[], term); // x
+    let term = helper.ret(&[last]);
+    helper.push_block(0, &[ValType::I32], &arm, term); // r (dead arm once flag is known 1)
+
+    let mut entry = Func::new(
+        vec![ValType::I32], // x
+        vec![ValType::I32],
+    );
+    let call = entry.call(1, &[1, 0]); // helper(1, x)
+    let term = entry.ret(&[2]);
+    entry.push_block(0, &[ValType::I32], &[Inst::ConstI32(1), call], term);
     crate::flat(Module {
         funcs: vec![entry, helper],
         ..Default::default()
@@ -967,57 +836,44 @@ fn heavy_invariant_loop() -> Module {
         a,
         b,
     };
-    let f = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64], // n, a, b
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64, ValType::I64],
-                insts: vec![Inst::ConstI64(0)], // v3 = acc0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 3, 1, 2], // b1(i=n, acc=0, a, b)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64], // i,acc,a,b
-                insts: vec![
-                    bin(BinOp::Mul, 2, 3),  // v4 = a*b
-                    bin(BinOp::Add, 4, 2),  // v5 = a*b + a
-                    Inst::ConstI64(7),      // v6
-                    bin(BinOp::Add, 3, 6),  // v7 = b + 7
-                    bin(BinOp::Mul, 5, 7),  // v8 = (a*b+a)*(b+7)
-                    bin(BinOp::Mul, 2, 3),  // v9 = a*b (redundant — GVN/CSE)
-                    bin(BinOp::Add, 8, 9),  // v10 = inv
-                    bin(BinOp::Add, 1, 10), // v11 = acc + inv
-                    Inst::ConstI64(1),      // v12
-                    bin(BinOp::Sub, 0, 12), // v13 = i - 1
-                    Inst::ConstI64(0),      // v14
-                    Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: CmpOp::Ne,
-                        a: 13,
-                        b: 14,
-                    }, // v15 = (i-1) != 0  (i32 cond)
-                ],
-                term: Terminator::BrIf {
-                    cond: 15,
-                    then_blk: 1,
-                    then_args: vec![13, 11, 2, 3],
-                    else_blk: 2,
-                    else_args: vec![11],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(
+        vec![ValType::I64, ValType::I64, ValType::I64], // n, a, b
+        vec![ValType::I64],
+    );
+    let term = f.br(1, &[0, 3, 1, 2]); // b1(i=n, acc=0, a, b)
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[Inst::ConstI64(0)], // v3 = acc0
+        term,
+    );
+    let term = f.br_if(15, 1, &[13, 11, 2, 3], 2, &[11]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64, ValType::I64], // i,acc,a,b
+        &[
+            bin(BinOp::Mul, 2, 3),  // v4 = a*b
+            bin(BinOp::Add, 4, 2),  // v5 = a*b + a
+            Inst::ConstI64(7),      // v6
+            bin(BinOp::Add, 3, 6),  // v7 = b + 7
+            bin(BinOp::Mul, 5, 7),  // v8 = (a*b+a)*(b+7)
+            bin(BinOp::Mul, 2, 3),  // v9 = a*b (redundant — GVN/CSE)
+            bin(BinOp::Add, 8, 9),  // v10 = inv
+            bin(BinOp::Add, 1, 10), // v11 = acc + inv
+            Inst::ConstI64(1),      // v12
+            bin(BinOp::Sub, 0, 12), // v13 = i - 1
+            Inst::ConstI64(0),      // v14
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 13,
+                b: 14,
+            }, // v15 = (i-1) != 0  (i32 cond)
         ],
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], term);
     module1(f, None)
 }
 

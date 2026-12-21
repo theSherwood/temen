@@ -13,37 +13,23 @@
 //! selects an unreachable function traps instead of running dead code, and nothing is renumbered at
 //! all — so there is no silent-retarget failure mode to test for in the first place.
 
-use temen_ir::{Block, Export, Func, GcError, Inst, Memory, Module, Terminator, ValType};
+use temen_ir::{Export, Func, GcError, Inst, Memory, Module, Terminator, ValType};
 
 /// A function returning `val`, with an optional tail of calls it makes (reachability edges).
 fn leaf(val: i64) -> Func {
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![Inst::ConstI64(val)],
-            term: Terminator::Return(vec![1]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ret = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(val)], ret);
+    f
 }
 
 /// A function that calls `callee` and returns its result.
 fn caller(callee: u32) -> Func {
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![Inst::Call {
-                func: callee,
-                args: vec![0].into(),
-            }],
-            term: Terminator::Return(vec![1]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call = f.call(callee, &[0]);
+    let ret = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[call], ret);
+    f
 }
 
 fn module(funcs: Vec<Func>, exports: &[(&str, u32)]) -> Module {
@@ -89,7 +75,7 @@ fn unreachable_bodies_become_traps_and_every_index_stays_put() {
     }
     // Live bodies, and everything naming an index, are untouched.
     assert_eq!(m.exports[0].func, 2);
-    let Inst::Call { func, .. } = m.funcs[2].blocks[0].insts[0] else {
+    let Inst::Call { func, .. } = m.funcs[2].insts_of(&m.funcs[2].blocks[0])[0] else {
         panic!("expected the entry's call")
     };
     assert_eq!(func, 4, "the call still names the helper's original index");
@@ -111,23 +97,18 @@ fn unreachable_bodies_become_traps_and_every_index_stays_put() {
 /// **different** function, which is what removing-and-renumbering would have produced.
 #[test]
 fn a_computed_indirect_index_still_selects_the_same_slot() {
-    let dialer = Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![
-                Inst::ConstI32(3), // a *computed* index: no ref.func anywhere in the module
-                Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                    ty: 0,
-                    idx: 1,
-                    args: vec![0].into(),
-                })),
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut dialer = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_ind = dialer.call_indirect(0, 1, &[0]);
+    let ret = dialer.ret(&[2]);
+    dialer.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI32(3), // a *computed* index: no ref.func anywhere in the module
+            call_ind,
+        ],
+        ret,
+    );
     let mut m = module(vec![dialer, leaf(11), leaf(12), leaf(77)], &[("main", 0)]);
     m.types = vec![temen_ir::TypeEntry::Func(temen_ir::FuncType {
         params: vec![ValType::I64],
@@ -230,16 +211,9 @@ fn an_extra_root_keeps_an_unexported_entry_alive() {
 /// call-graph-only walk drops and a program then indirect-calls into nothing.
 #[test]
 fn a_function_whose_address_is_taken_survives() {
-    let taker = Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::Ref],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![Inst::RefFunc { func: 2 }],
-            term: Terminator::Return(vec![1]),
-        }],
-    };
+    let mut taker = Func::new(vec![ValType::I64], vec![ValType::Ref]);
+    let ret = taker.ret(&[1]);
+    taker.push_block(0, &[ValType::I64], &[Inst::RefFunc { func: 2 }], ret);
     let mut m = module(vec![leaf(10), taker, leaf(42)], &[("main", 1)]);
     let gc = temen_ir::stub_unreachable_funcs(&mut m, &[]).expect("gc");
     assert_eq!(
@@ -251,7 +225,7 @@ fn a_function_whose_address_is_taken_survives() {
         1,
         "the address-taken function survived"
     );
-    let Inst::RefFunc { func } = m.funcs[1].blocks[0].insts[0] else {
+    let Inst::RefFunc { func } = m.funcs[1].insts_of(&m.funcs[1].blocks[0])[0] else {
         panic!("expected ref.func")
     };
     assert_eq!(func, 2, "and the reference still names it");

@@ -569,11 +569,13 @@ fn another_units_function_as_a_value_in_code_links_and_runs() {
             .module
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
-            .filter_map(|i| match i {
-                temen_ir::Inst::RefSym { name } => Some(String::from_utf8_lossy(name).into()),
-                _ => None,
+            .flat_map(|f| {
+                f.iter_insts().filter_map(move |i| match i {
+                    temen_ir::Inst::RefSym { name } => {
+                        Some(String::from_utf8_lossy(f.sym(*name)).into())
+                    }
+                    _ => None,
+                })
             })
             .collect();
         names.sort();

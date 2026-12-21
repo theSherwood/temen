@@ -879,7 +879,7 @@ fn vextadd_sub(shape: VShape, signed: bool) -> Option<u32> {
 fn func_value_types(m: &Module, f: &Func) -> Result<Vec<ValType>, Error> {
     let mut types = Vec::new();
     for b in &f.blocks {
-        append_block_value_types(m, b, &mut types, |_| {})?;
+        append_block_value_types(m, f, b, &mut types, |_| {})?;
     }
     Ok(types)
 }
@@ -889,27 +889,28 @@ fn func_value_types(m: &Module, f: &Func) -> Result<Vec<ValType>, Error> {
 /// typed; anything else is `Unsupported` (fail-closed).
 fn append_block_value_types(
     m: &Module,
+    f: &Func,
     b: &Block,
     tys: &mut Vec<ValType>,
     mut defined: impl FnMut(usize),
 ) -> Result<(), Error> {
-    tys.extend_from_slice(&b.params);
-    for inst in &b.insts {
+    tys.extend_from_slice(f.params_of(b));
+    for inst in f.insts_of(b) {
         // Gate instructions outside the v1 wasm-JIT subset (they stay on the interpreter tier).
         match inst {
             Inst::Fma { .. } => return Err(Error::Unsupported("scalar fma (no core-wasm op)")),
             Inst::Load { op, .. } if *op != LoadOp::V128 => {
                 let _ = load_op(*op)?;
             }
-            Inst::CapCall(_)
-            | Inst::CallImport(_)
-            | Inst::CallImportDyn(_)
-            | Inst::CallSym(_)
+            Inst::CapCall { .. }
+            | Inst::CallImport { .. }
+            | Inst::CallImportDyn { .. }
+            | Inst::CallSym { .. }
             | Inst::ImportAttach { .. }
             | Inst::ExportHandle { .. }
             | Inst::CapSelfTypeId { .. }
             | Inst::CapSelfCovers { .. }
-            | Inst::DataSym(_)
+            | Inst::DataSym { .. }
             | Inst::DataSelf { .. }
             | Inst::DataTop
             | Inst::RefSym { .. }
@@ -957,6 +958,7 @@ fn append_block_value_types(
 /// here because their locals belong to their defining block.
 fn block_slots(
     m: &Module,
+    f: &Func,
     b: &Block,
     tys: &mut Vec<ValType>,
     pinned: impl Iterator<Item = usize>,
@@ -965,7 +967,7 @@ fn block_slots(
     let start = tys.len();
     let SlotScratch { ends, free } = scratch;
     ends.clear();
-    append_block_value_types(m, b, tys, |n| ends.push(n - start))?;
+    append_block_value_types(m, f, b, tys, |n| ends.push(n - start))?;
     let n = tys.len() - start;
     free.iter_mut().for_each(Vec::clear);
     let mut next = [0u32; NTYPES];
@@ -989,11 +991,14 @@ fn block_slots(
             });
         }
     };
-    b.term
-        .for_each_operand(&mut |v| take(*v as usize, &mut slot, free));
-    for (j, inst) in b.insts.iter().enumerate().rev() {
+    b.term.for_each_operand(&f.vals, &f.edges, &mut |v| {
+        take(*v as usize, &mut slot, free)
+    });
+    for (j, inst) in f.insts_of(b).iter().enumerate().rev() {
         let defs = j.checked_sub(1).map_or(b.params.len(), |p| ends[p])..ends[j];
-        inst.for_each_operand(&mut |v| take(*v as usize, &mut slot, free));
+        inst.for_each_operand(&f.vals, &f.cap_calls, &mut |v| {
+            take(*v as usize, &mut slot, free)
+        });
         for r in defs.clone() {
             take(start + r, &mut slot, free); // a result nothing reads still writes its local
         }
@@ -1080,7 +1085,14 @@ fn lay_out_locals(
     for (k, b) in f.blocks.iter().enumerate() {
         block_starts.push(types.len());
         let pinned = captured.def[captured.defined_in(k)].iter();
-        let slots = block_slots(m, b, &mut types, pinned.map(|&v| v as usize), &mut scratch)?;
+        let slots = block_slots(
+            m,
+            f,
+            b,
+            &mut types,
+            pinned.map(|&v| v as usize),
+            &mut scratch,
+        )?;
         local_of.extend_from_slice(&slots);
     }
     block_starts.push(types.len());
@@ -1254,9 +1266,10 @@ fn func_in_subset(m: &Module, f: &Func) -> bool {
 /// one of these: linking rewrites the `call.sym` to this `call.cap`.
 pub fn module_uses_addr_space_page_ops(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(i, Inst::CapCall(c) if matches!((c.type_id, c.op), (cap_id::ADDRESS_SPACE, 0..=2 | 5)))
+        f.iter_insts().any(|i| {
+            matches!(i, Inst::CapCall { idx, .. } if {
+                let c = f.cap_call(*idx);
+                matches!((c.type_id, c.op), (cap_id::ADDRESS_SPACE, 0..=2 | 5))
             })
         })
     })
@@ -1281,8 +1294,8 @@ pub fn est_emitted_size(f: &Func) -> usize {
     f.blocks
         .iter()
         .map(|b| {
-            let insts: usize = b
-                .insts
+            let insts: usize = f
+                .insts_of(b)
                 .iter()
                 .map(|i| match i {
                     Inst::Load { .. } | Inst::Store { .. } => 128,
@@ -1293,7 +1306,8 @@ pub fn est_emitted_size(f: &Func) -> usize {
             let edges: usize = match &b.term {
                 Terminator::BrTable {
                     targets, default, ..
-                } => targets
+                } => f
+                    .edges(*targets)
                     .iter()
                     .chain(std::iter::once(default))
                     .map(|e| 8 + 6 * pcount(e.0))
@@ -1365,7 +1379,7 @@ const MAX_EST_EMITTED_MODULE_BYTES: usize = 104 << 20;
 fn func_callees(f: &Func) -> Vec<u32> {
     let mut out = Vec::new();
     for b in &f.blocks {
-        for inst in &b.insts {
+        for inst in f.insts_of(b) {
             if let Inst::Call { func, .. } = inst {
                 out.push(*func);
             }
@@ -1380,10 +1394,11 @@ fn func_callees(f: &Func) -> Vec<u32> {
 /// Whether `f` makes an indirect call (`call.dyn`), which can dispatch to **any** function
 /// through the identity funcref table — an edge direct-call reachability can't see.
 fn func_uses_indirect(f: &Func) -> bool {
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| matches!(i, Inst::CallIndirect(_)))
-            || matches!(b.term, Terminator::ReturnCallIndirect { .. })
-    })
+    f.iter_insts()
+        .any(|i| matches!(i, Inst::CallIndirect { .. }))
+        || f.blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::ReturnCallIndirect { .. }))
 }
 
 /// What a host's cross-tier bounce can do besides run its callee to its end, when it services
@@ -1503,15 +1518,16 @@ fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
     if f.uses_setjmp() {
         return true;
     }
-    f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
-        Inst::CapCall(c) => {
+    f.iter_insts().any(|i| match i {
+        Inst::CapCall { idx, .. } => {
+            let c = f.cap_call(*idx);
             c.type_id == temen_ir::CAP_SELF_TYPE_ID
                 && matches!(
                     c.op & 0xFF,
                     temen_ir::self_op::CLONE_CALLER | temen_ir::self_op::EXEC_MODULE
                 )
         }
-        Inst::CallImport(c) => m.imports.get(c.import as usize).is_some_and(|imp| {
+        Inst::CallImport { import, .. } => m.imports.get(*import as usize).is_some_and(|imp| {
             let bare = imp
                 .name
                 .strip_prefix("posix.")
@@ -1526,36 +1542,30 @@ fn rewrites_stack_or_image(m: &Module, f: &Func) -> bool {
 /// Whether `f` resumes a fiber (`cont.resume` or `cont.resume.block`), running code the call graph
 /// does not name.
 fn resumes_a_fiber(f: &Func) -> bool {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, Inst::ContResume { .. }))
+    f.iter_insts().any(|i| matches!(i, Inst::ContResume { .. }))
 }
 
 /// Whether `f` performs a blocking fiber resume (`cont.resume.block`), which can park the calling
 /// task if the resumed fiber parks.
 fn resumes_blocking(f: &Func) -> bool {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+    f.iter_insts()
         .any(|i| matches!(i, Inst::ContResume { block: true, .. }))
 }
 
 /// #744 — whether `f` makes an `Instantiator` call: it starts a child, or joins, polls, detaches or
 /// kills one, which only its task's scheduler can serve.
 fn starts_or_joins(f: &Func) -> bool {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, Inst::CapCall(c) if c.type_id == cap_id::INSTANTIATOR))
+    f.iter_insts()
+        .any(|i| matches!(i, Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == cap_id::INSTANTIATOR))
 }
 
 /// #744 — whether `f` serves calls or makes one to a server: `svc.wait` parks its task until a
 /// client calls, and a call through a non-builtin interface (`>= cap_id::GUEST_IMPL_BASE`) may
 /// reach a live offer and park its task unless `include_ifaces` is false (`sync_only_ifaces`).
 fn serves_or_calls_a_server(f: &Func, include_ifaces: bool) -> bool {
-    f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
-        Inst::CapCall(c) => {
+    f.iter_insts().any(|i| match i {
+        Inst::CapCall { idx, .. } => {
+            let c = f.cap_call(*idx);
             (c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == temen_ir::self_op::SVC_WAIT)
                 || (include_ifaces && temen_ir::is_non_builtin_iface(c.type_id))
         }
@@ -1602,27 +1612,27 @@ fn interp_leaf(f: &Func) -> bool {
         !matches!(
             b.term,
             Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. }
-        ) && b.insts.iter().all(|i| {
-            !matches!(
-                i,
-                // memory ops (a leaf's fresh window would diverge from the shared one),
-                Inst::Load { .. }
-                        | Inst::Store { .. }
-                        | Inst::MemCopy { .. }
-                        | Inst::MemFill { .. }
-                        | Inst::AtomicLoad { .. }
-                        | Inst::AtomicStore { .. }
-                        | Inst::AtomicRmw { .. }
-                        | Inst::AtomicCmpxchg { .. }
-                        // calls (a true leaf only — transitive tiers are a later refinement),
-                        | Inst::Call { .. }
-                        | Inst::CallIndirect(_)
-                        // host/capability ops (no powerbox in the cross-tier callback),
-                        | Inst::CapCall(_)
-                        | Inst::CallImport(_)
-                        | Inst::ImportAttach { .. }
-            )
-        })
+        )
+    }) && f.iter_insts().all(|i| {
+        !matches!(
+            i,
+            // memory ops (a leaf's fresh window would diverge from the shared one),
+            Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::MemCopy { .. }
+                | Inst::MemFill { .. }
+                | Inst::AtomicLoad { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCmpxchg { .. }
+                // calls (a true leaf only — transitive tiers are a later refinement),
+                | Inst::Call { .. }
+                | Inst::CallIndirect { .. }
+                // host/capability ops (no powerbox in the cross-tier callback),
+                | Inst::CapCall { .. }
+                | Inst::CallImport { .. }
+                | Inst::ImportAttach { .. }
+        )
     })
 }
 
@@ -2083,19 +2093,13 @@ pub fn outline_cap_calls(m: &mut Module) {
     let imports = m.imports.clone();
     let types = m.types.clone();
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
-                if let Inst::CapCall(c) = inst {
-                    let temen_ir::CapCall {
-                        type_id,
-                        op,
-                        sig,
-                        handle,
-                        args,
-                    } = &**c;
+        for idx in 0..f.insts.len() {
+            match f.insts[idx] {
+                Inst::CapCall { sig, idx: cidx } => {
+                    let c = *f.cap_call(cidx);
                     let g = base + wrappers.len() as u32;
-                    let ft = sig_of(&types, *sig); // #922: resolve interned call type index
-                                                   // Wrapper signature: (handle: i32, ...sig.params) -> sig.results.
+                    let ft = sig_of(&types, sig); // #922: resolve interned call type index
+                                                  // Wrapper signature: (handle: i32, ...sig.params) -> sig.results.
                     let mut params = Vec::with_capacity(1 + ft.params.len());
                     params.push(ValType::I32);
                     params.extend(ft.params.iter().copied());
@@ -2104,36 +2108,20 @@ pub fn outline_cap_calls(m: &mut Module) {
                     // then return its results (appended right after the params).
                     let wrapper_args: Vec<u32> = (1..nparams).collect();
                     let ret: Vec<u32> = (nparams..nparams + ft.results.len() as u32).collect();
-                    let results = ft.results.clone();
-                    let block = Block {
-                        parent: 0,
-                        params: params.clone(),
-                        insts: vec![Inst::CapCall(Box::new(temen_ir::CapCall {
-                            type_id: *type_id,
-                            op: *op,
-                            sig: *sig,
-                            handle: 0,
-                            args: wrapper_args.into(),
-                        }))],
-                        term: Terminator::Return(ret),
-                    };
-                    wrappers.push(Func {
-                        params,
-                        results,
-                        blocks: vec![block],
-                    });
+                    let mut w = Func::new(params.clone(), ft.results.clone());
+                    let cap_inst = w.cap_call_inst(c.type_id, c.op, sig, 0, &wrapper_args);
+                    let term = w.ret(&ret);
+                    w.push_block(0, &params, &[cap_inst], term);
+                    wrappers.push(w);
                     // Rewrite the call site to invoke the wrapper: prepend the handle to the op args.
-                    let mut call_args = Vec::with_capacity(1 + args.len());
-                    call_args.push(*handle);
-                    call_args.extend(args.iter().copied());
-                    *inst = Inst::Call {
-                        func: g,
-                        args: call_args.into(),
-                    };
-                } else if let Inst::CallImport(c) = inst {
-                    let temen_ir::CallImport { import, op, args } = &**c;
+                    let mut call_args = Vec::with_capacity(1 + c.args.len());
+                    call_args.push(c.handle);
+                    call_args.extend_from_slice(f.vals(c.args));
+                    f.insts[idx] = f.call(g, &call_args);
+                }
+                Inst::CallImport { import, op, args } => {
                     let g = base + wrappers.len() as u32;
-                    let ft = temen_ir::import_op_sig_idx(&imports, &types, *import, *op)
+                    let ft = temen_ir::import_op_sig_idx(&imports, &types, import, op)
                         .map(|(_, ft)| ft)
                         .unwrap_or_else(|| sig_of(&types, u32::MAX));
                     // Wrapper shape (v8): (...sig.params) -> sig.results — no handle operand;
@@ -2142,35 +2130,21 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let nparams = params.len() as u32;
                     let wrapper_args: Vec<u32> = (0..nparams).collect();
                     let ret: Vec<u32> = (nparams..nparams + ft.results.len() as u32).collect();
-                    let results = ft.results.clone();
-                    let block = Block {
-                        parent: 0,
-                        params: params.clone(),
-                        insts: vec![Inst::CallImport(Box::new(temen_ir::CallImport {
-                            import: *import,
-                            op: *op,
-                            args: wrapper_args.into(),
-                        }))],
-                        term: Terminator::Return(ret),
-                    };
-                    wrappers.push(Func {
-                        params,
-                        results,
-                        blocks: vec![block],
-                    });
-                    let call_args = args.clone();
-                    *inst = Inst::Call {
-                        func: g,
-                        args: call_args,
-                    };
-                } else if let Inst::CallSym(c) = inst {
-                    let temen_ir::CallSym {
-                        import,
-                        handle,
-                        args,
-                    } = &**c;
+                    let mut w = Func::new(params.clone(), ft.results.clone());
+                    let imp_inst = w.call_import(import, op, &wrapper_args);
+                    let term = w.ret(&ret);
+                    w.push_block(0, &params, &[imp_inst], term);
+                    wrappers.push(w);
+                    // `CallImport` is overwritten in place, so `args` keeps its unique owner.
+                    f.insts[idx] = Inst::Call { func: g, args };
+                }
+                Inst::CallSym {
+                    import,
+                    handle,
+                    args,
+                } => {
                     let g = base + wrappers.len() as u32;
-                    let ft = temen_ir::import_op_sig_idx(&imports, &types, *import, 0)
+                    let ft = temen_ir::import_op_sig_idx(&imports, &types, import, 0)
                         .map(|(_, ft)| ft)
                         .unwrap_or_else(|| sig_of(&types, u32::MAX));
                     // §7/§22 symbolic call: same shape as the old handle-carrying form —
@@ -2182,51 +2156,29 @@ pub fn outline_cap_calls(m: &mut Module) {
                     let nparams = params.len() as u32;
                     let wrapper_args: Vec<u32> = (1..nparams).collect();
                     let ret: Vec<u32> = (nparams..nparams + ft.results.len() as u32).collect();
-                    let results = ft.results.clone();
-                    let block = Block {
-                        parent: 0,
-                        params: params.clone(),
-                        insts: vec![Inst::CallSym(Box::new(temen_ir::CallSym {
-                            import: *import,
-                            handle: 0,
-                            args: wrapper_args.into(),
-                        }))],
-                        term: Terminator::Return(ret),
-                    };
-                    wrappers.push(Func {
-                        params,
-                        results,
-                        blocks: vec![block],
-                    });
+                    let mut w = Func::new(params.clone(), ft.results.clone());
+                    let sym_inst = w.call_sym(import, 0, &wrapper_args);
+                    let term = w.ret(&ret);
+                    w.push_block(0, &params, &[sym_inst], term);
+                    wrappers.push(w);
                     let mut call_args = Vec::with_capacity(1 + args.len());
-                    call_args.push(*handle);
-                    call_args.extend(args.iter().copied());
-                    *inst = Inst::Call {
-                        func: g,
-                        args: call_args.into(),
-                    };
-                } else if let Some((operands, op, FuncType { params, results })) =
-                    scheduler_op(inst)
-                {
-                    // #2443: the op over the wrapper's own params, its results returned.
-                    let g = base + wrappers.len() as u32;
-                    let nparams = params.len() as u32;
-                    let ret = (nparams..nparams + results.len() as u32).collect();
-                    let block = Block {
-                        parent: 0,
-                        params: params.clone(),
-                        insts: vec![op],
-                        term: Terminator::Return(ret),
-                    };
-                    wrappers.push(Func {
-                        params,
-                        results,
-                        blocks: vec![block],
-                    });
-                    *inst = Inst::Call {
-                        func: g,
-                        args: operands.into(),
-                    };
+                    call_args.push(handle);
+                    call_args.extend_from_slice(f.vals(args));
+                    f.insts[idx] = f.call(g, &call_args);
+                }
+                inst => {
+                    if let Some((operands, op, FuncType { params, results })) = scheduler_op(&inst)
+                    {
+                        // #2443: the op over the wrapper's own params, its results returned.
+                        let g = base + wrappers.len() as u32;
+                        let nparams = params.len() as u32;
+                        let ret: Vec<u32> = (nparams..nparams + results.len() as u32).collect();
+                        let mut w = Func::new(params.clone(), results);
+                        let term = w.ret(&ret);
+                        w.push_block(0, &params, &[op], term);
+                        wrappers.push(w);
+                        f.insts[idx] = f.call(g, &operands);
+                    }
                 }
             }
         }
@@ -3047,11 +2999,9 @@ fn emit_module_inner(
     // must not happen is an import op surviving in a function this emitter actually lowers — the
     // tierability classifier excludes them, so this is a belt-and-braces check, not a filter.
     for &i in emitted {
-        for b in &m.funcs[i].blocks {
-            for inst in &b.insts {
-                if matches!(inst, Inst::CallImport(_) | Inst::ImportAttach { .. }) {
-                    return Err(Error::Unsupported("import op in an emitted function"));
-                }
+        for inst in m.funcs[i].iter_insts() {
+            if matches!(inst, Inst::CallImport { .. } | Inst::ImportAttach { .. }) {
+                return Err(Error::Unsupported("import op in an emitted function"));
             }
         }
     }
@@ -3090,17 +3040,15 @@ fn emit_module_inner(
     // not already present, and note whether the module needs a funcref table + element segment.
     let mut needs_table = false;
     for &fi in emitted {
-        for b in &m.funcs[fi].blocks {
+        let f = &m.funcs[fi];
+        for b in &f.blocks {
             // A `call.dyn` type shows up as an instruction; a `return_call.dyn` as the
             // block terminator — both dispatch through the table and need their signature declared.
-            let indirect_ty = b
-                .insts
+            let indirect_ty = f
+                .insts_of(b)
                 .iter()
                 .filter_map(|inst| match inst {
-                    Inst::CallIndirect(c) => {
-                        let temen_ir::CallIndirect { ty, .. } = &**c;
-                        Some(ty)
-                    }
+                    Inst::CallIndirect { ty, .. } => Some(ty),
                     _ => None,
                 })
                 .chain(match &b.term {
@@ -3118,8 +3066,8 @@ fn emit_module_inner(
             // through the shared table, so its env-prepended signature must be declared too (exactly as
             // an explicit indirect target's is above). The mask uses `table_size`, so `needs_table` in
             // reserved mode is moot (the table is always imported), but declare the type either way.
-            let xmod_target = b
-                .insts
+            let xmod_target = f
+                .insts_of(b)
                 .iter()
                 .filter_map(|inst| match inst {
                     Inst::Call { func, .. } if is_xmod(*func as usize) => Some(*func),
@@ -3683,11 +3631,7 @@ fn emit_trampoline_module(
             params: params.to_vec(),
             results: results.to_vec(),
         };
-        let f = Func {
-            params: params.to_vec(),
-            results: results.to_vec(),
-            blocks: Vec::new(),
-        };
+        let f = Func::new(params.to_vec(), results.to_vec());
         let body = emit_trampoline(&f, target)?; // arity-guarded there (XCALL_MAX_SLOTS)
         let key = indirect_type_bytes(&sig)?;
         let ty_idx = if let Some(&idx) = type_map.get(&key) {
@@ -3899,7 +3843,13 @@ impl Structure {
         let succ: Vec<Vec<u32>> = f
             .blocks
             .iter()
-            .map(|b| b.term.edges().iter().map(|e| e.0).collect())
+            .map(|b| {
+                b.term
+                    .edges(&f.vals, &f.edges)
+                    .iter()
+                    .map(|e| e.0)
+                    .collect()
+            })
             .collect();
 
         // Depth-first from the entry; `order` ends in reverse postorder.
@@ -4402,7 +4352,7 @@ fn emit_split_group(
     for &eb in entry_blocks {
         code.push(OP_END); // close this arm's block
         open -= 1;
-        let params = &f.blocks[eb].params;
+        let params = f.params_of(&f.blocks[eb]);
         let eb_start = cx.block_starts[eb];
         for (i, pty) in params.iter().enumerate() {
             code.push(OP_LOCAL_GET);
@@ -4558,7 +4508,7 @@ fn emit_split_wrapper(f: &Func, entry_ord0: u32, group0_widx: u32) -> Result<Vec
 }
 
 /// The block targets of a terminator (successor block indices) — for the split's cross-group edge scan.
-fn term_targets(t: &Terminator) -> Vec<u32> {
+fn term_targets(f: &Func, t: &Terminator) -> Vec<u32> {
     match t {
         Terminator::Br { target, .. } => vec![*target],
         Terminator::BrIf {
@@ -4566,7 +4516,8 @@ fn term_targets(t: &Terminator) -> Vec<u32> {
         } => vec![*then_blk, *else_blk],
         Terminator::BrTable {
             targets, default, ..
-        } => targets
+        } => f
+            .edges(*targets)
             .iter()
             .map(|(t, _)| *t)
             .chain(core::iter::once(default.0))
@@ -4642,7 +4593,7 @@ fn plan_fn_split(fi: usize, f: Func, block_group: &[usize], group_base: u32) -> 
     let mut is_entry = vec![false; n];
     is_entry[0] = true; // the function entry
     for b in 0..n {
-        for t in term_targets(&f.blocks[b].term) {
+        for t in term_targets(&f, &f.blocks[b].term) {
             if block_group[t as usize] != block_group[b] {
                 is_entry[t as usize] = true;
             }
@@ -4652,7 +4603,7 @@ fn plan_fn_split(fi: usize, f: Func, block_group: &[usize], group_base: u32) -> 
     let mut entry_blocks = vec![Vec::new(); k];
     for (b, &entry) in is_entry.iter().enumerate() {
         if entry {
-            if slot_count(&f.blocks[b].params) > GROUP_SCRATCH_SLOTS as u64 {
+            if slot_count(f.params_of(&f.blocks[b])) > GROUP_SCRATCH_SLOTS as u64 {
                 return None;
             }
             let g = block_group[b];
@@ -4699,19 +4650,19 @@ pub fn compile_split_fn(
     // Restrict to direct-call compute: no indirect/import/cap/tail calls (no table / cross-tier here),
     // no page ops. Plain `Call`, memory, and all control flow are fine — in every function.
     for func in &m.funcs {
-        for b in &func.blocks {
-            for inst in &b.insts {
-                if matches!(
-                    inst,
-                    Inst::CallIndirect(_)
-                        | Inst::CallImport(_)
-                        | Inst::CapCall(_)
-                        | Inst::CallSym(_)
-                        | Inst::RefFunc { .. }
-                ) {
-                    return Err(Error::Unsupported("split-fn: only direct calls"));
-                }
+        for inst in func.iter_insts() {
+            if matches!(
+                inst,
+                Inst::CallIndirect { .. }
+                    | Inst::CallImport { .. }
+                    | Inst::CapCall { .. }
+                    | Inst::CallSym { .. }
+                    | Inst::RefFunc { .. }
+            ) {
+                return Err(Error::Unsupported("split-fn: only direct calls"));
             }
+        }
+        for b in &func.blocks {
             if matches!(
                 b.term,
                 Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. }
@@ -4735,7 +4686,7 @@ pub fn compile_split_fn(
     let mut is_entry = vec![false; n];
     is_entry[0] = true;
     for b in 0..n {
-        for t in term_targets(&f.blocks[b].term) {
+        for t in term_targets(f, &f.blocks[b].term) {
             if block_group[t as usize] != block_group[b] {
                 is_entry[t as usize] = true;
             }
@@ -4749,7 +4700,7 @@ pub fn compile_split_fn(
             entry_ordinal[b] = entry_blocks[g].len() as u32;
             entry_blocks[g].push(b);
             // Every entry block's params ride the group-edge scratch — decline if any exceeds its capacity.
-            if slot_count(&f.blocks[b].params) > GROUP_SCRATCH_SLOTS as u64 {
+            if slot_count(f.params_of(&f.blocks[b])) > GROUP_SCRATCH_SLOTS as u64 {
                 return Err(Error::Unsupported(
                     "entry block params exceed the group-edge scratch",
                 ));
@@ -5026,20 +4977,18 @@ fn emit_mem_state_load(cx: &FnCtx, code: &mut Vec<u8>) {
 /// a lowering that confines an instruction kind missing here fails in tests rather than reading an
 /// unloaded local (which would trap every access: `mapped_l` reads 0).
 fn touches_memory(f: &Func) -> bool {
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::Load { .. }
-                    | Inst::Store { .. }
-                    | Inst::AtomicLoad { .. }
-                    | Inst::AtomicStore { .. }
-                    | Inst::AtomicRmw { .. }
-                    | Inst::AtomicCmpxchg { .. }
-                    | Inst::MemCopy { .. }
-                    | Inst::MemFill { .. }
-            )
-        })
+    f.iter_insts().any(|i| {
+        matches!(
+            i,
+            Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::AtomicLoad { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCmpxchg { .. }
+                | Inst::MemCopy { .. }
+                | Inst::MemFill { .. }
+        )
     })
 }
 
@@ -5052,7 +5001,8 @@ fn outlined_memory_wait_ty(f: &Func) -> Option<IntTy> {
         return None;
     }
     let b = &f.blocks[0];
-    if b.insts.len() != 1 {
+    let insts = f.insts_of(b);
+    if insts.len() != 1 {
         return None;
     }
     let Inst::MemoryWait {
@@ -5060,17 +5010,17 @@ fn outlined_memory_wait_ty(f: &Func) -> Option<IntTy> {
         addr: 0,
         expected: 1,
         timeout: 2,
-    } = b.insts[0]
+    } = insts[0]
     else {
         return None;
     };
     if f.params.as_slice() != [ValType::I64, ty.val(), ValType::I64] {
         return None;
     }
-    if b.term != Terminator::Return(vec![3]) {
-        return None;
+    match b.term {
+        Terminator::Return(vals) if f.vals(vals) == [3] => Some(ty),
+        _ => None,
     }
-    Some(ty)
 }
 
 /// Like [`touches_memory`], also counting shared-memory calls to outlined `MemoryWait` wrappers
@@ -5082,16 +5032,14 @@ fn touches_memory_in(m: &Module, f: &Func, shared: bool) -> bool {
     if !shared {
         return false;
     }
-    f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::Call { func, .. }
-                    if m.funcs
-                        .get(*func as usize)
-                        .is_some_and(|callee| outlined_memory_wait_ty(callee).is_some())
-            )
-        })
+    f.iter_insts().any(|i| {
+        matches!(
+            i,
+            Inst::Call { func, .. }
+                if m.funcs
+                    .get(*func as usize)
+                    .is_some_and(|callee| outlined_memory_wait_ty(callee).is_some())
+        )
     })
 }
 
@@ -5295,7 +5243,7 @@ fn emit_xgroup_edge(
     if (target as usize) <= from_block {
         emit_fuel_check(cx, code);
     }
-    let tparams = &f.blocks[target as usize].params;
+    let tparams = f.params_of(&f.blocks[target as usize]);
     for (i, a) in args.iter().enumerate() {
         code.push(OP_LOCAL_GET);
         uleb(code, 1); // env
@@ -5377,6 +5325,7 @@ fn emit_edge(
 /// `block_start + rel` (`b.insts.len()` for the terminator; `0` if nothing does), and `anc_last`
 /// holds `(captured_id, last_inst)` for dominating ancestor values read inside `b`.
 fn spill_liveness(
+    f: &Func,
     captured: &Captured,
     k: usize,
     b: &Block,
@@ -5397,14 +5346,16 @@ fn spill_liveness(
             }
         }
     };
-    for (j, inst) in b.insts.iter().enumerate() {
-        inst.for_each_operand(&mut |v| note(*v, j));
+    let insts = f.insts_of(b);
+    for (j, inst) in insts.iter().enumerate() {
+        inst.for_each_operand(&f.vals, &f.cap_calls, &mut |v| note(*v, j));
     }
-    b.term.for_each_operand(&mut |v| note(*v, b.insts.len()));
+    b.term
+        .for_each_operand(&f.vals, &f.edges, &mut |v| note(*v, insts.len()));
     if captured.def.is_empty() {
         return (last, anc_last, Vec::new());
     }
-    let mut exit: Vec<usize> = term_targets(&b.term)
+    let mut exit: Vec<usize> = term_targets(f, &b.term)
         .into_iter()
         .flat_map(|s| captured.live_in(s as usize))
         .collect();
@@ -5414,7 +5365,7 @@ fn spill_liveness(
     for (rel, l) in last.iter_mut().enumerate() {
         if let Some(d) = captured.id((block_start + rel) as u32) {
             if exit.binary_search(&d).is_ok() {
-                *l = b.insts.len();
+                *l = insts.len();
             }
             defined_here.push(d);
         }
@@ -5566,11 +5517,11 @@ fn emit_block_body(
     };
     // #1627 spill mode: where each value is last read, so a call site pushes exactly the live ones.
     let (last_use, anc_last, through) = if cx.spill_l.is_some() {
-        spill_liveness(&cx.captured, k, b, block_start, value_types.len())
+        spill_liveness(f, &cx.captured, k, b, block_start, value_types.len())
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    for (j, inst) in b.insts.iter().enumerate() {
+    for (j, inst) in f.insts_of(b).iter().enumerate() {
         let val_before = next_val;
         match inst {
             Inst::ConstI32(v) => {
@@ -5945,6 +5896,7 @@ fn emit_block_body(
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::Call { func, args } => {
+                let args = f.vals(*args);
                 let callee = &m.funcs[*func as usize];
                 let n_results = callee.results.len();
                 let spilled = gc_reach.get(*func as usize).copied().unwrap_or(false)
@@ -6130,8 +6082,8 @@ fn emit_block_body(
             // `call.dyn` the declared signature: wasm's built-in signature check is the type-id
             // check (a mismatch traps `IndirectCallType`); a null padding slot traps too (an empty
             // interpreter slot). No fuel debit here — the callee debits on entry to its own loop.
-            Inst::CallIndirect(c) => {
-                let temen_ir::CallIndirect { ty, idx, args } = &**c;
+            Inst::CallIndirect { ty, idx, args } => {
+                let args = f.vals(*args);
                 let ft = sig_of(&m.types, *ty); // #922: resolve interned call type index
                 let n_results = ft.results.len();
                 // #1627: any slot may hold a bounce shim into a collector (see `reaches`).
@@ -6215,7 +6167,7 @@ fn emit_block_body(
                 get(code, cx, *a);
                 get(code, cx, *b);
                 emit_simd(code, 13); // i8x16.shuffle
-                code.extend_from_slice(&lanes[..]); // 16 lane-index immediates
+                code.extend_from_slice(f.shuffle(*lanes)); // 16 lane-index immediates
                 set_result(cx, code, k, &mut next_val);
             }
             Inst::VUn { op, a } => {
@@ -6338,7 +6290,7 @@ fn emit_block_body(
 
     match &b.term {
         Terminator::Br { target, args } => {
-            emit_edge_maybe_xgroup(f, cx, code, split, k, *target, args);
+            emit_edge_maybe_xgroup(f, cx, code, split, k, *target, f.vals(*args));
         }
         Terminator::BrIf {
             cond,
@@ -6352,9 +6304,9 @@ fn emit_block_body(
             code.push(BLOCKTYPE_VOID);
             cx.depth += 1;
             // Each arm leaves: a branch, or an inter-group `return_call`.
-            emit_edge_maybe_xgroup(f, cx, code, split, k, *then_blk, then_args);
+            emit_edge_maybe_xgroup(f, cx, code, split, k, *then_blk, f.vals(*then_args));
             code.push(OP_ELSE);
-            emit_edge_maybe_xgroup(f, cx, code, split, k, *else_blk, else_args);
+            emit_edge_maybe_xgroup(f, cx, code, split, k, *else_blk, f.vals(*else_args));
             code.push(OP_END);
             cx.depth -= 1;
             code.push(OP_UNREACHABLE);
@@ -6366,14 +6318,16 @@ fn emit_block_body(
         } => {
             // One landing block per distinct edge, which assigns its args: a switch's cases mostly
             // share a few (QuickJS's interpreter loop: 1837 cases, 300 distinct edges).
-            let mut arms: Vec<&temen_ir::Edge> = Vec::new();
+            let mut arms: Vec<(u32, &[temen_ir::ValIdx])> = Vec::new();
             let mut arm_of = std::collections::HashMap::new();
-            let labels: Vec<usize> = targets
+            let target_edges = f.edges(*targets);
+            let labels: Vec<usize> = target_edges
                 .iter()
                 .chain(core::iter::once(default))
-                .map(|e| {
-                    *arm_of.entry(e).or_insert_with(|| {
-                        arms.push(e);
+                .map(|&(target, args)| {
+                    let key = (target, f.vals(args));
+                    *arm_of.entry(key).or_insert_with(|| {
+                        arms.push(key);
                         arms.len() - 1
                     })
                 })
@@ -6385,7 +6339,7 @@ fn emit_block_body(
             }
             get(code, cx, *idx);
             code.push(OP_BR_TABLE);
-            uleb(code, targets.len() as u64);
+            uleb(code, target_edges.len() as u64);
             for l in labels {
                 uleb(code, l as u64); // the last is the default
             }
@@ -6393,11 +6347,11 @@ fn emit_block_body(
                 code.push(OP_END);
                 cx.depth -= 1;
                 // The branch or `return_call` leaves this position unreachable; the next `end` follows.
-                emit_edge_maybe_xgroup(f, cx, code, split, k, *target, args);
+                emit_edge_maybe_xgroup(f, cx, code, split, k, target, args);
             }
         }
         Terminator::Return(vals) => {
-            for v in vals {
+            for v in f.vals(*vals) {
                 get(code, cx, *v);
             }
             code.push(OP_RETURN);
@@ -6417,6 +6371,7 @@ fn emit_block_body(
         // case can't: its result comes back from the host via `env.call_interp`, so it stays an ordinary
         // call + `return` (a bounded, one-deep bounce — no frame to reuse anyway).
         Terminator::ReturnCall { func, args } => {
+            let args = f.vals(*args);
             let callee = &m.funcs[*func as usize];
             let n_results = callee.results.len();
             match wasm_of[*func as usize] {
@@ -6510,7 +6465,7 @@ fn emit_block_body(
             uleb(code, 0); // win
             code.push(OP_LOCAL_GET);
             uleb(code, 1); // env
-            for a in args {
+            for a in f.vals(*args) {
                 get(code, cx, *a);
             }
             get(code, cx, *idx);
@@ -6525,7 +6480,6 @@ fn emit_block_body(
             uleb(code, 0); // table index 0
         }
     }
-    let _ = f;
     Ok(())
 }
 
@@ -6543,17 +6497,12 @@ mod emit_cap_tests {
     /// interpreter leaf) and `0` restores the default, which admits it again.
     #[test]
     fn host_emit_cap_drops_oversized_functions() {
+        let mut f = temen_ir::Func::new(vec![], vec![]);
+        let insts: Vec<Inst> = (0..64).map(|_| Inst::ConstI64(1)).collect();
+        let ret = f.ret(&[]);
+        f.push_block(0, &[], &insts, ret);
         let m = temen_ir::Module {
-            funcs: vec![temen_ir::Func {
-                params: vec![],
-                results: vec![],
-                blocks: vec![temen_ir::Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: (0..64).map(|_| Inst::ConstI64(1)).collect(),
-                    term: Terminator::Return(vec![]),
-                }],
-            }],
+            funcs: vec![f],
             ..Default::default()
         };
         let est = est_emitted_size(&m.funcs[0]);

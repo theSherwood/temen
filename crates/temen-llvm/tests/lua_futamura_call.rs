@@ -19,7 +19,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -82,9 +82,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 /// `(block, ra_value_index)` — the SSA value index of the precall's `ra` argument (arg index 2:
 /// `precall(sp, L, ra, nres)`).
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         let Some(ra) = ra else { continue };
@@ -236,8 +237,10 @@ fn capture_all() -> Cap {
     // exit luaV_execute" logic).
     let post_return = {
         let mut t = None;
-        for b in &m.funcs[luav as usize].blocks {
-            if b.insts
+        let luav_f = &m.funcs[luav as usize];
+        for b in &luav_f.blocks {
+            if luav_f
+                .insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == poscall))
             {
@@ -363,19 +366,11 @@ fn capture_all() -> Cap {
 fn embed_and_diff(mut residual: Module, src: &Module, luav: u32, entry: u32) {
     residual.imports = src.imports.clone();
     residual.types = src.types.clone();
-    residual.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    residual.funcs[luav as usize] = wf;
     temen_verify::verify_module(&residual).expect("embedded residual verifies");
     let baseline = temen_run::run_powerbox(src, SCRIPT.as_bytes()).expect("baseline run");
     let embedded =
@@ -443,9 +438,7 @@ fn project_through_a_lua_call() {
     let entry = (residual.funcs.len() - 1) as u32;
     let f = &residual.funcs[entry as usize];
     let calls_precall = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+        .iter_insts()
         .any(|i| matches!(i, Inst::Call { func, .. } if *func == c.precall));
     println!(
         "SLICE 1 PROJECTED: entry {} blocks, br_table={}",

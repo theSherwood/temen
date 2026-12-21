@@ -8,28 +8,35 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use temen_ir::{Inst, Terminator};
+use temen_ir::{Func, Inst, Terminator};
 
 use crate::cfg::Cfg;
-use crate::map_operands;
 use crate::ssa::{SsaFunc, Value};
+use crate::{map_operands, pure_inst_eq};
 
 /// Enumerate a terminator's out-edges as `(target, args)`.
-fn edges(term: &Terminator) -> Vec<(u32, &Vec<Value>)> {
+fn edges<'a>(f: &'a Func, term: &Terminator) -> Vec<(u32, &'a [Value])> {
     match term {
-        Terminator::Br { target, args } => vec![(*target, args)],
+        Terminator::Br { target, args } => vec![(*target, f.vals(*args))],
         Terminator::BrIf {
             then_blk,
             then_args,
             else_blk,
             else_args,
             ..
-        } => vec![(*then_blk, then_args), (*else_blk, else_args)],
+        } => vec![
+            (*then_blk, f.vals(*then_args)),
+            (*else_blk, f.vals(*else_args)),
+        ],
         Terminator::BrTable {
             targets, default, ..
         } => {
-            let mut v: Vec<(u32, &Vec<Value>)> = targets.iter().map(|(t, a)| (*t, a)).collect();
-            v.push((default.0, &default.1));
+            let mut v: Vec<(u32, &'a [Value])> = f
+                .edges(*targets)
+                .iter()
+                .map(|&(t, a)| (t, f.vals(a)))
+                .collect();
+            v.push((default.0, f.vals(default.1)));
             v
         }
         _ => Vec::new(),
@@ -45,16 +52,19 @@ pub fn value_numbers(
     imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> Vec<u32> {
-    let nblocks = s.blocks.len();
+    let f = &s.func;
+    let pools = f.pools();
+    let nblocks = f.blocks.len();
     let nvals = s.num_values as usize;
     let rpo = cfg.rpo();
 
     // inst_results[b][ii] = the value ids the ii-th instruction of block b defines.
     let mut inst_results: Vec<Vec<Vec<Value>>> = Vec::with_capacity(nblocks);
-    for (b, blk) in s.blocks.iter().enumerate() {
-        let mut per = Vec::with_capacity(blk.insts.len());
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let insts = f.insts_of(blk);
+        let mut per = Vec::with_capacity(insts.len());
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in insts {
             let rc = inst.result_count(fn_results, imports, types);
             per.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
@@ -64,10 +74,10 @@ pub fn value_numbers(
 
     // in_args[b][j] = the values passed to block b's parameter j over all in-edges.
     let mut in_args: Vec<Vec<Vec<Value>>> = (0..nblocks)
-        .map(|b| vec![Vec::new(); s.blocks[b].params.len()])
+        .map(|b| vec![Vec::new(); f.blocks[b].params.len()])
         .collect();
-    for blk in &s.blocks {
-        for (to, args) in edges(&blk.term) {
+    for blk in &f.blocks {
+        for (to, args) in edges(f, &blk.term) {
             for (j, &a) in args.iter().enumerate() {
                 if j < in_args[to as usize].len() {
                     in_args[to as usize][j].push(a);
@@ -83,7 +93,7 @@ pub fn value_numbers(
         let mut table: Vec<(Inst, u32)> = Vec::new(); // canonical (operands→VN) pure inst → its VN
         for &b in &rpo {
             let bi = b as usize;
-            let nparams = s.blocks[bi].params.len();
+            let nparams = f.blocks[bi].params.len();
             // Parameters: congruent to the incoming value when every predecessor agrees.
             for (&pv, incoming) in s.values[bi][..nparams].iter().zip(in_args[bi].iter()) {
                 let new = if incoming.is_empty() {
@@ -102,15 +112,17 @@ pub fn value_numbers(
                 }
             }
             // Instruction results: a pure single-result op is numbered by (op, operand VNs).
-            for (ii, inst) in s.blocks[bi].insts.iter().enumerate() {
+            for (ii, inst) in f.insts_of(&f.blocks[bi]).iter().enumerate() {
                 let results = &inst_results[bi][ii];
                 if results.len() != 1 || !inst.effects().is_pure() {
                     continue;
                 }
                 let v = results[0];
-                let mut canon = inst.clone();
-                map_operands(&mut canon, &mut |o| vn[o as usize]);
-                let new = match table.iter().find(|(c, _)| *c == canon) {
+                // Pure instructions carry only inline operands (no ValSpan/CapCall), so passing
+                // empty pool slices cannot mutate any pool.
+                let mut canon = *inst;
+                map_operands(&mut canon, &mut [], &mut [], &mut |o| vn[o as usize]);
+                let new = match table.iter().find(|(c, _)| pure_inst_eq(pools, c, &canon)) {
                     Some(&(_, num)) => num,
                     None => {
                         table.push((canon, v));

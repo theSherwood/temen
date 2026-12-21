@@ -2,7 +2,6 @@
 //!
 //! Re-exported at the crate root so callers continue to use `temen_ir::*`.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 #[cfg(test)]
@@ -10,14 +9,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    cap_id, data_funcref_targets, import_slot_mut, trap_body, Block, CallIndirect, CapCall, Data,
-    DataExport, DataFuncref, DataPtr, DataPtrTarget, DebugInfo, Export, Field, Func, FuncIdx,
-    FuncName, FuncType, IfaceOp, ImplExport, Import, ImportShape, Inst, Loc, Memory, Module,
-    Terminator, TypeDef, TypeEntry, TypeId, VarInfo, VarLoc, GLOBAL_SCOPE, HEAP_BASE_SYM,
-    POWERBOX_STACK_ALIGN, POWERBOX_STACK_RESERVE, TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
+    cap_id, data_funcref_targets, import_slot_mut, trap_func, CapCall, Data, DataExport,
+    DataFuncref, DataPtr, DataPtrTarget, DebugInfo, Export, Field, Func, FuncIdx, FuncName,
+    FuncType, IfaceOp, ImplExport, Import, ImportShape, Inst, Loc, Memory, Module, Terminator,
+    TypeDef, TypeEntry, TypeId, VarInfo, VarLoc, GLOBAL_SCOPE, HEAP_BASE_SYM, POWERBOX_STACK_ALIGN,
+    POWERBOX_STACK_RESERVE, TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
 };
 #[cfg(test)]
-use crate::{powerbox_entry_sp, CallSym, DataSym, ImportMode, ValType};
+use crate::{powerbox_entry_sp, ImportMode, ValType};
 
 /// A capability binding resolved from an import name at link time (§7 / DESIGN.md §22): the
 /// concrete interface `type_id` and operation `op` a name bound to. Returned by the resolver
@@ -214,21 +213,25 @@ pub fn resolve_imports_with(
     let imports = out.imports.clone();
     let types = out.types.clone();
     for f in &mut out.funcs {
-        // Map each flat ValIdx to its defining `(block_idx, inst_idx)` (block params -> `None`).
-        let mut def_of: Vec<Option<(usize, usize)>> = Vec::new();
-        for (bi, b) in f.blocks.iter().enumerate() {
+        // Map each flat ValIdx to its defining index in `f.insts` (block params -> `None`).
+        let mut def_of: Vec<Option<usize>> = Vec::new();
+        for b in &f.blocks {
             def_of.resize(def_of.len() + b.params.len(), None);
-            for (p, inst) in b.insts.iter().enumerate() {
-                for _ in 0..inst.result_count(&fn_results, &imports, &types) {
-                    def_of.push(Some((bi, p)));
+            for idx in b.insts.range() {
+                for _ in 0..f.insts[idx].result_count(&fn_results, &imports, &types) {
+                    def_of.push(Some(idx));
                 }
             }
         }
         for bi in 0..f.blocks.len() {
-            let ninsts = f.blocks[bi].insts.len();
-            for i in 0..ninsts {
-                let (import, handle) = match &f.blocks[bi].insts[i] {
-                    Inst::CallSym(c) => (c.import, c.handle),
+            let span = f.blocks[bi].insts;
+            for i in span.range() {
+                let (import, handle, args) = match f.insts[i] {
+                    Inst::CallSym {
+                        import,
+                        handle,
+                        args,
+                    } => (import, handle, args),
                     _ => continue,
                 };
                 let bind = *bound
@@ -237,29 +240,27 @@ pub fn resolve_imports_with(
                 let sig = crate::import_op_sig_idx(&imports, &types, import, 0)
                     .map(|(t, _)| t)
                     .ok_or(ImportError::BadImportIndex(import))?;
-                let args = match &mut f.blocks[bi].insts[i] {
-                    Inst::CallSym(c) => core::mem::take(&mut c.args),
-                    _ => unreachable!(),
-                };
                 let replacement = match bind {
-                    Resolved::Cap(cap) => Inst::CapCall(Box::new(CapCall {
-                        type_id: cap.type_id,
-                        op: cap.op,
-                        sig,
-                        handle,
-                        args,
-                    })),
+                    Resolved::Cap(cap) => {
+                        let idx = f.push_cap_call(CapCall {
+                            type_id: cap.type_id,
+                            op: cap.op,
+                            handle,
+                            args,
+                        });
+                        Inst::CapCall { sig, idx }
+                    }
                     Resolved::Func(func) => Inst::Call { func, args },
                     Resolved::Slot(slot) => {
-                        patch_placeholder(&mut f.blocks, &def_of, handle, slot as i32)?;
-                        Inst::CallIndirect(Box::new(CallIndirect {
+                        patch_placeholder(&mut f.insts, &def_of, handle, slot as i32)?;
+                        Inst::CallIndirect {
                             ty: sig,
                             idx: handle,
                             args,
-                        }))
+                        }
                     }
                 };
-                f.blocks[bi].insts[i] = replacement;
+                f.insts[i] = replacement;
             }
         }
     }
@@ -271,17 +272,17 @@ pub fn resolve_imports_with(
 /// [`Resolved::Slot`] rewrite. Fails closed if the operand's defining instruction is not a
 /// `ConstI32`.
 fn patch_placeholder(
-    blocks: &mut [Block],
-    def_of: &[Option<(usize, usize)>],
+    insts: &mut [Inst],
+    def_of: &[Option<usize>],
     handle: u32,
     value: i32,
 ) -> Result<(), ImportError> {
-    let (bi, def) = def_of
+    let def = def_of
         .get(handle as usize)
         .copied()
         .flatten()
         .ok_or(ImportError::SlotHandleNotConst)?;
-    match &mut blocks[bi].insts[def] {
+    match &mut insts[def] {
         Inst::ConstI32(c) => {
             *c = value;
             Ok(())
@@ -500,17 +501,14 @@ pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
                 DataPtrTarget::SelfOff(_) => !p.tls,
                 DataPtrTarget::Sym { name, .. } => !p.tls && !synthetic_sym(name.as_bytes()),
             })
-            && !m
-                .funcs
-                .iter()
-                .flat_map(|f| &f.blocks)
-                .flat_map(|b| &b.insts)
-                .any(|i| match i {
+            && !m.funcs.iter().any(|f| {
+                f.iter_insts().any(|i| match *i {
                     Inst::DataTop => true,
-                    Inst::DataSym(d) => d.tls || synthetic_sym(&d.name),
-                    Inst::DataSelf { tls, .. } => *tls,
+                    Inst::DataSym { name, tls, .. } => tls || synthetic_sym(f.sym(name)),
+                    Inst::DataSelf { tls, .. } => tls,
                     _ => false,
                 })
+            })
     });
     placed_alone
         .then(|| link_impl(units, true, false).ok())
@@ -518,21 +516,6 @@ pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
 }
 
 fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<Module, LinkError> {
-    // Function and data layout: each unit's functions occupy `[fbase, fbase + n_funcs)` in the merged
-    // list, and its data occupies the window region `[dbase, dbase + data_span)`. `data_span` is the
-    // high-water mark of the unit's own (un-relocated) data.
-    //
-    // `dbase` is aligned to the **max host page** ([`POWERBOX_STACK_ALIGN`], 64 KiB), not merely 16
-    // bytes. The confinement runtime applies the D40 read-only-segment protection at *host-page*
-    // granularity — it rounds a read-only segment's end **up to the host page** and marks the page
-    // `PROT_READ`. A frontend lays each unit out so its own read-only and writable data never share a
-    // host page (rodata last, page-aligned), but stacking units 16-byte-tight reintroduces the hazard
-    // *across* units: one unit's read-only tail lands on the same host page as the next unit's writable
-    // head, and that writable data's first store faults. Page-aligning every unit's base keeps each
-    // unit on its own host pages (no cross-unit sharing) **and** preserves each unit's internal
-    // offset-mod-page coloring (the shift is a page multiple), so the intra-unit separation survives
-    // the relocation. The padding is a few reserved (`PROT_NONE`, lazily paged) KiB per unit — free in
-    // the sparse window (§1a), and load-bearing for confinement, not cosmetic.
     let page_align = |x: u64| (x + (POWERBOX_STACK_ALIGN - 1)) & !(POWERBOX_STACK_ALIGN - 1);
     let mut fbases = Vec::with_capacity(units.len());
     let mut dbases = Vec::with_capacity(units.len());
@@ -544,12 +527,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
         dbases.push(dbase);
         dtotal = dbase + unit_data_span(u.module);
     }
-    // Thread-local layout (#1715): each unit's template ([`Module::tls`]) takes `[tbase, tbase +
-    // span)` of the one per-thread block, 16-byte aligned so every unit keeps its own alignment.
-    // The merged template is placed twice above all unit data, each copy on its own host pages (the
-    // same page rule as a unit's `dbase`): a read-only pristine image a new thread's block is copied
-    // from, then the root thread's writable block. With no thread-locals nothing is placed, and the
-    // three symbols name the (empty) range at the data top.
     let tls_bases: Vec<u64> = units
         .iter()
         .scan(0u64, |acc, u| {
@@ -572,19 +549,13 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
         dtotal = root + tls_size;
         (image, root)
     };
-    // Symbol tables: exported name → global function index, and exported data name → window address.
     let mut funcs_tab: alloc::collections::BTreeMap<String, FuncIdx> =
         alloc::collections::BTreeMap::new();
     let mut data_tab: alloc::collections::BTreeMap<String, u64> =
         alloc::collections::BTreeMap::new();
-    // Exported thread-local name → offset within the per-thread block (#1715).
     let mut tls_tab: alloc::collections::BTreeMap<String, u64> =
         alloc::collections::BTreeMap::new();
-    // The merged module's first-class export table — every unit's function exports, in declaration
-    // order (deterministic, unlike a by-name map walk), at their reindexed global funcidxs.
     let mut exports: Vec<Export> = Vec::new();
-    // The merged module's first-class data-export table — every unit's data exports at their
-    // reindexed (base-added) window offsets, in declaration order. Symmetric with `exports`.
     let mut data_exports: Vec<DataExport> = Vec::new();
     for ((u, (&fbase, &dbase)), &tbase) in
         units.iter().zip(fbases.iter().zip(&dbases)).zip(&tls_bases)
@@ -616,8 +587,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
             if tab.insert(e.name.clone(), addr).is_some() {
                 return Err(LinkError::DuplicateSymbol(e.name.clone()));
             }
-            // A thread-local has no one window address in a linked module, so only plain data joins
-            // the merged table; a PIC link unit keeps TLS exports at their merged TLS offsets (#3294).
             if !e.tls || pic_unit {
                 data_exports.push(DataExport {
                     name: e.name.clone(),
@@ -634,10 +603,7 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
     let has_data_top = units.iter().any(|u| {
         u.module.funcs.iter().enumerate().any(|(i, f)| {
             u.live.is_none_or(|l| l.get(i).copied().unwrap_or(true))
-                && f.blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|inst| matches!(inst, Inst::DataTop))
+                && f.iter_insts().any(|inst| matches!(inst, Inst::DataTop))
         })
     });
     let merged_memory = units
@@ -678,7 +644,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
             return Err(LinkError::DuplicateSymbol(name.into()));
         }
     }
-    // One namespace across functions, data and thread-locals.
     if let Some(name) = data_tab
         .keys()
         .chain(tls_tab.keys())
@@ -687,8 +652,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
     {
         return Err(LinkError::DuplicateSymbol(name.clone()));
     }
-    // Per-unit type-section bases (prefix sums), so instruction-level type references
-    // (`call.import` dynamic mode, `self.type_id`/`covers`) reindex alongside funcidxs.
     let tbases: Vec<u32> = units
         .iter()
         .scan(0u32, |acc, u| {
@@ -697,12 +660,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
             Some(b)
         })
         .collect();
-    // Partition every unit's imports (DESIGN §7: "the same named-import mechanism generalizes to
-    // cross-unit linking"): a name some unit exports is link-time resolved to a direct call; any
-    // other name is a host-bound slot — retained in the merged manifest when `retain`
-    // ([`link_with_manifest`]), fail-closed otherwise ([`link`]). Retained same-named imports
-    // dedup to one merged slot iff their **resolved** shapes and modes agree (D59: structural
-    // identity — compare meaning, never raw type indices).
     let mut merged_imports: Vec<Import> = Vec::new();
     let mut merged_shapes: Vec<ResolvedShape> = Vec::new();
     let mut merged_by_name: alloc::collections::BTreeMap<String, u32> =
@@ -737,8 +694,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
                 let j = merged_imports.len() as u32;
                 merged_imports.push(Import {
                     name: imp.name.clone(),
-                    // The shape's type reference follows its unit's entries into the merged
-                    // type section (concatenated at `tbase`, below).
                     shape: match imp.shape {
                         ImportShape::Func(t) => ImportShape::Func(tbase + t),
                         ImportShape::Interface(t) => ImportShape::Interface(tbase + t),
@@ -752,7 +707,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
         }
         disps.push(d);
     }
-    // Per unit: place its data, apply its relocations, reindex its functions, resolve its imports.
     let mut funcs: Vec<Func> = Vec::with_capacity(ftotal as usize);
     let mut data: Vec<Data> = Vec::new();
     let mut merged_tls: Vec<Data> = Vec::new();
@@ -765,10 +719,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
         .zip(&disps)
         .zip(&tls_bases)
     {
-        // The unit's working copy: what the steps below read and rewrite — its functions (a trap
-        // for each its `live` mask says nothing reaches) and its data image with the forms that
-        // patch it. Its exports, impl surface and debug info merge from the unit itself below, so
-        // they are not copied.
         let live = |i: usize| u.live.is_none_or(|l| l.get(i).copied().unwrap_or(true));
         let mut m = Module {
             funcs: u
@@ -780,11 +730,7 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool, pic_unit: bool) -> Result<
                     if live(i) {
                         f.clone()
                     } else {
-                        Func {
-                            params: f.params.clone(),
-                            results: f.results.clone(),
-                            blocks: trap_body(&f.params),
-                        }
+                        trap_func(f.params.clone(), f.results.clone())
                     }
                 })
                 .collect(),
@@ -1091,41 +1037,36 @@ fn resolve_unit_func_syms(
     funcs_tab: &alloc::collections::BTreeMap<String, FuncIdx>,
     retain_unresolved: bool,
 ) -> Result<(), LinkError> {
-    let insts = m
-        .funcs
-        .iter_mut()
-        .flat_map(|f| &mut f.blocks)
-        .flat_map(|b| &mut b.insts);
-    for inst in insts {
-        if let Inst::RefSym { name } = inst {
-            if let Some(&func) = core::str::from_utf8(name)
-                .ok()
-                .and_then(|name| funcs_tab.get(name))
-            {
-                *inst = Inst::RefFunc { func };
-            } else if !retain_unresolved {
-                return Err(LinkError::Unresolved(
-                    String::from_utf8_lossy(name).into_owned(),
-                ));
+    for f in &mut m.funcs {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for i in span.range() {
+                if let Inst::RefSym { name } = f.insts[i] {
+                    let bytes = f.sym(name);
+                    if let Some(&func) = core::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| funcs_tab.get(s))
+                    {
+                        f.insts[i] = Inst::RefFunc { func };
+                    } else if !retain_unresolved {
+                        return Err(LinkError::Unresolved(
+                            String::from_utf8_lossy(bytes).into_owned(),
+                        ));
+                    }
+                }
             }
         }
     }
     Ok(())
 }
 
-/// [`resolve_imports_with`]'s `Func` case, extended with slot **retention**. A link-resolved name
-/// lowers 1:1 to a direct [`Inst::Call`] (`call.sym`'s unused handle operand is dropped, no value
-/// renumbering — the same rewrite [`resolve_imports_with`] does; a manifest-form `call.import`
-/// must be flat, op 0). A retained name's references reindex into the merged manifest: `call.sym`
-/// stays symbolic (executable slot dispatch at wire v8), `call.import`/`import.attach` follow
-/// their slot. Fail-closed on an out-of-range index; `import.attach` to a link-resolved function
-/// is [`LinkError::AttachResolved`] (there is no slot to rebind). Clears the unit manifest — the
-/// retained entries live in the merged module's.
+/// [`resolve_imports_with`]'s `Func` case, extended with slot **retention**.
 fn rewrite_unit_imports(m: &mut Module, disps: &[ImportDisp]) -> Result<(), LinkError> {
     let names: Vec<String> = m.imports.iter().map(|i| i.name.clone()).collect();
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for inst in span.slice_mut(&mut f.insts) {
                 let slot = match import_slot_mut(inst) {
                     Some(slot) => *slot,
                     None => continue,
@@ -1133,26 +1074,24 @@ fn rewrite_unit_imports(m: &mut Module, disps: &[ImportDisp]) -> Result<(), Link
                 let disp = disps
                     .get(slot as usize)
                     .ok_or(LinkError::BadImportIndex(slot))?;
-                match (disp, &mut *inst) {
-                    (ImportDisp::Func(func), Inst::CallSym(c)) => {
-                        let args = core::mem::take(&mut c.args);
+                match (disp, *inst) {
+                    (ImportDisp::Func(func), Inst::CallSym { args, .. }) => {
                         *inst = Inst::Call { func: *func, args };
                     }
-                    (ImportDisp::Func(func), Inst::CallImport(c)) => {
-                        if c.op != 0 {
+                    (ImportDisp::Func(func), Inst::CallImport { op, args, .. }) => {
+                        if op != 0 {
                             return Err(LinkError::ImportShapeMismatch(format!(
                                 "grouped `call.import` op {} of `{}` cannot resolve to a single \
                                  exported function",
-                                c.op, names[slot as usize]
+                                op, names[slot as usize]
                             )));
                         }
-                        let args = core::mem::take(&mut c.args);
                         *inst = Inst::Call { func: *func, args };
                     }
                     (ImportDisp::Func(_), Inst::ImportAttach { .. }) => {
                         return Err(LinkError::AttachResolved(names[slot as usize].clone()));
                     }
-                    (ImportDisp::Keep(j), inst) => {
+                    (ImportDisp::Keep(j), _) => {
                         *import_slot_mut(inst).expect("an import-bearing instruction") = *j
                     }
                     _ => unreachable!("slot extraction and rewrite match the same instructions"),
@@ -1298,21 +1237,25 @@ fn rebase_unit_data_for_pic(
 
     // 4. Rebase code data-address instructions without baking constants.
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
-                match inst {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for i in span.range() {
+                match f.insts[i] {
                     Inst::DataSelf { offset, tls } => {
-                        let base = if *tls { env.tls_base } else { dbase };
-                        *offset = base.wrapping_add(*offset);
+                        let base = if tls { env.tls_base } else { dbase };
+                        f.insts[i] = Inst::DataSelf {
+                            offset: base.wrapping_add(offset),
+                            tls,
+                        };
                     }
                     Inst::DataTop => {}
-                    Inst::DataSym(d) => {
-                        if let Ok(key) = core::str::from_utf8(&d.name) {
-                            let tab = if d.tls { env.tls } else { env.data };
+                    Inst::DataSym { name, addend, tls } => {
+                        if let Ok(key) = core::str::from_utf8(f.sym(name)) {
+                            let tab = if tls { env.tls } else { env.data };
                             if let Some(&base) = tab.get(key) {
-                                *inst = Inst::DataSelf {
-                                    offset: base.wrapping_add(d.addend as u64),
-                                    tls: d.tls,
+                                f.insts[i] = Inst::DataSelf {
+                                    offset: base.wrapping_add(addend as u64),
+                                    tls,
                                 };
                             }
                         }
@@ -1330,32 +1273,18 @@ fn rebase_unit_data_for_pic(
     })
 }
 
-/// Place a unit a guest loads into its **running** window (DESIGN.md §22, #2167): the guest chose
-/// `base`, an address in its window with [`unit_data_span`] bytes of room, and the unit's data is
-/// relocated there by the same step [`link`] takes for every unit ([`place_unit_data`]). A
-/// `data.sym` resolves to the unit's own data export first (at `base + offset`), else to `data_syms`
-/// — the window addresses the guest names, such as another loaded unit's data. On success the unit
-/// carries no link form: its data segments sit at window offsets in `[base, base + span)`, ready to
-/// be written there, and its code holds their addresses as constants.
-///
-/// Refused ([`LinkError::NotLoadable`]) is what only a whole-program link can lay out: thread-locals
-/// (the program has one per-thread block), function indices baked into data (the unit's functions
-/// have no table slots until an engine installs them), a `ref.sym` (likewise, a function index in
-/// code — #2182), and `data.top` (the program's data stack).
-/// The caller checks that `[base, base + span)` does not wrap, so nothing here overflows.
+/// Place a unit a guest loads into its **running** window (DESIGN.md §22, #2167).
 pub fn place_loaded_unit(
     m: &mut Module,
     base: u64,
     data_syms: &alloc::collections::BTreeMap<String, u64>,
 ) -> Result<(), LinkError> {
-    let tls_inst = m
-        .funcs
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .any(|i| {
-            matches!(i, Inst::DataSelf { tls: true, .. }) || matches!(i, Inst::DataSym(d) if d.tls)
-        });
+    let tls_inst = m.funcs.iter().flat_map(|f| f.iter_insts()).any(|i| {
+        matches!(
+            i,
+            Inst::DataSelf { tls: true, .. } | Inst::DataSym { tls: true, .. }
+        )
+    });
     if tls_inst
         || !m.tls.is_empty()
         || m.data_ptrs.iter().any(|p| p.tls)
@@ -1366,12 +1295,7 @@ pub fn place_loaded_unit(
     if !m.data_funcrefs.is_empty() || !m.data_funcref_slots.is_empty() {
         return Err(LinkError::NotLoadable("function indices in data"));
     }
-    let insts = || {
-        m.funcs
-            .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
-    };
+    let insts = || m.funcs.iter().flat_map(|f| f.iter_insts());
     if insts().any(|i| matches!(i, Inst::RefSym { .. })) {
         return Err(LinkError::NotLoadable("ref.sym"));
     }
@@ -1397,11 +1321,7 @@ pub fn place_loaded_unit(
 }
 
 /// A guest's **symbol table** for a unit it loads into its running window (DESIGN.md §22,
-/// `compile_linked`): everything the unit links against. The guest builds it and the host decodes it
-/// (`temen_encode::decode_symbol_table`), then links the unit against it before verifying
-/// ([`load_unit`]). Every value is guest-chosen and confers no authority: a slot is masked and
-/// type-checked at the call, a data address is confined at every access, and the place names room the
-/// guest could write itself.
+/// `compile_linked`): everything the unit links against.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SymbolTable {
     /// Function symbols: a name → a `call.dyn` table slot or a host capability.
@@ -1413,9 +1333,7 @@ pub struct SymbolTable {
     pub place: Option<u64>,
 }
 
-/// A loaded unit's data, relocated to the window: it occupies `[base, base + span)`, which starts out
-/// zero (its zero-initialized data) under `data`, each segment at its window offset. Written whole, so
-/// the unit starts from its initial image whatever the guest's allocator left in the room.
+/// A loaded unit's data, relocated to the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataImage {
     pub base: u64,
@@ -1423,8 +1341,7 @@ pub struct DataImage {
     pub data: Vec<Data>,
 }
 
-/// Why [`load_unit`] refused a unit. Fail-closed: the host reports `-EFAULT` for
-/// [`LoadError::OutOfWindow`] and `-EINVAL` for the rest, and nothing is installed.
+/// Why [`load_unit`] refused a unit.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LoadError {
     /// A §7 import found no binding, or a malformed one.
@@ -1442,17 +1359,7 @@ pub enum LoadError {
     Memory,
 }
 
-/// Link a unit a guest submits to its running window (DESIGN.md §22): bind its §7 imports against
-/// `table.funcs`, and for a **link unit** (`object`, the pre-link dialect) place its data at
-/// `table.place` ([`place_loaded_unit`]). A runnable module may carry no data, since its data offsets
-/// are absolute. `mem_log2` is the window's declared memory. A link unit's own declaration is only
-/// what it needs, as [`link`] reads it when it merges units into one window, so it must fit and the
-/// unit takes the window's; a runnable module's must equal it (the caller checks, after verify).
-///
-/// Returns the unit, now with no import, link form or data, ready to verify; and its data image, if
-/// it has data. Whether the image's room lies inside the window is the host's check, made when it
-/// writes the image through the window's own accessor. The host runs this the same way for every
-/// engine, so a unit is linked by one path wherever it runs (invariant 15).
+/// Link a unit a guest submits to its running window (DESIGN.md §22).
 pub fn load_unit(
     m: &Module,
     object: bool,
@@ -1480,8 +1387,7 @@ pub fn load_unit(
             .any(|p| matches!(p.target, DataPtrTarget::SelfOff(_)))
         || m.funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
+            .flat_map(|f| f.iter_insts())
             .any(|i| matches!(i, Inst::DataSelf { .. }));
     let base = match table.place {
         Some(base) => base,
@@ -1496,16 +1402,7 @@ pub fn load_unit(
     Ok((m, (span > 0).then_some(DataImage { base, span, data })))
 }
 
-/// Resolve a unit's **link-form data addresses** to concrete `ConstI64`s, now that the linker has
-/// fixed the window layout (the data twin of [`resolve_imports_with`]'s `call.sym → call` rewrite).
-/// [`Inst::DataSelf`] `{offset}` → `ConstI64(dbase + offset)` (own data). [`Inst::DataSym`]
-/// `{name, addend}` → `ConstI64(addr(name) + addend)`, where `addr` comes from the merged
-/// `data_tab`; an unexported name is fail-closed ([`LinkError::Unresolved`], like a missing function
-/// symbol). Rewrites **1:1** in place (the result value index is unchanged), so no value
-/// renumbering — the same discipline the call-symbol rewrite follows.
-/// `data.top` resolves to `entry_sp` (the whole program's post-link data-stack base, the same for
-/// every unit). Returns `true` if any `data.top` was rewritten, so [`link`] knows to reserve the
-/// data stack above it in the merged window.
+/// Resolve a unit's **link-form data addresses** to concrete `ConstI64`s.
 fn resolve_unit_data_addrs(
     m: &mut Module,
     dbase: u64,
@@ -1516,29 +1413,29 @@ fn resolve_unit_data_addrs(
 ) -> Result<bool, LinkError> {
     let mut saw_data_top = false;
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
-                let addr = match inst {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for i in span.range() {
+                let addr = match f.insts[i] {
                     Inst::DataSelf { offset, tls } => {
-                        let base = if *tls { tls_base } else { dbase };
-                        base.wrapping_add(*offset)
+                        let base = if tls { tls_base } else { dbase };
+                        base.wrapping_add(offset)
                     }
                     Inst::DataTop => {
                         saw_data_top = true;
                         entry_sp
                     }
-                    Inst::DataSym(d) => {
-                        // The name is stored as raw bytes (Copy-clone friendly); resolve it against
-                        // the string-keyed symbol table. Non-UTF-8 or unexported ⇒ fail closed.
-                        let key = core::str::from_utf8(&d.name).map_err(|_| {
-                            LinkError::Unresolved(String::from_utf8_lossy(&d.name).into_owned())
+                    Inst::DataSym { name, addend, tls } => {
+                        let bytes = f.sym(name);
+                        let key = core::str::from_utf8(bytes).map_err(|_| {
+                            LinkError::Unresolved(String::from_utf8_lossy(bytes).into_owned())
                         })?;
-                        let base = lookup_data_sym(key, d.tls, data_tab, tls_tab)?;
-                        base.wrapping_add(d.addend as u64)
+                        let base = lookup_data_sym(key, tls, data_tab, tls_tab)?;
+                        base.wrapping_add(addend as u64)
                     }
                     _ => continue,
                 };
-                *inst = Inst::ConstI64(addr as i64);
+                f.insts[i] = Inst::ConstI64(addr as i64);
             }
         }
     }
@@ -1671,32 +1568,32 @@ impl PicLayout {
         let mut uses_data_top = false;
 
         for f in &m.funcs {
-            for b in &f.blocks {
-                for inst in &b.insts {
-                    match inst {
-                        Inst::DataSym(d) => {
-                            let name = core::str::from_utf8(&d.name)
-                                .unwrap_or_default()
-                                .to_string();
-                            let key = (name.clone(), d.tls);
-                            if data_seen.insert(key) {
-                                data_syms.push((name, d.tls));
-                            }
+            for inst in f.iter_insts() {
+                match *inst {
+                    Inst::DataSym { name, tls, .. } => {
+                        let name = core::str::from_utf8(f.sym(name))
+                            .unwrap_or_default()
+                            .to_string();
+                        let key = (name.clone(), tls);
+                        if data_seen.insert(key) {
+                            data_syms.push((name, tls));
                         }
-                        Inst::RefSym { name } => {
-                            let name = core::str::from_utf8(name).unwrap_or_default().to_string();
-                            if ref_seen.insert(name.clone()) {
-                                ref_syms.push(name);
-                            }
-                        }
-                        Inst::CallSym(c) => {
-                            if call_seen.insert(c.import) {
-                                call_syms.push(c.import);
-                            }
-                        }
-                        Inst::DataTop => uses_data_top = true,
-                        _ => {}
                     }
+                    Inst::RefSym { name } => {
+                        let name = core::str::from_utf8(f.sym(name))
+                            .unwrap_or_default()
+                            .to_string();
+                        if ref_seen.insert(name.clone()) {
+                            ref_syms.push(name);
+                        }
+                    }
+                    Inst::CallSym { import, .. } => {
+                        if call_seen.insert(import) {
+                            call_syms.push(import);
+                        }
+                    }
+                    Inst::DataTop => uses_data_top = true,
+                    _ => {}
                 }
             }
         }
@@ -1790,7 +1687,7 @@ pub fn pic_unit_flags(m: &Module) -> u8 {
     let mut flags = 0u8;
     for f in &m.funcs {
         for b in &f.blocks {
-            for inst in &b.insts {
+            for inst in f.insts_of(b) {
                 match inst {
                     Inst::RefFunc { .. } => flags |= pic_flag::USES_REF_FUNC,
                     Inst::ThreadSpawn { .. } => {
@@ -1916,22 +1813,19 @@ fn offset_type_indices(m: &mut Module, offset: u32) {
         return;
     }
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for inst in span.slice_mut(&mut f.insts) {
                 match inst {
-                    Inst::CapSelfTypeId { ty } | Inst::CapSelfCovers { ty, .. } => *ty += offset,
-                    // FuncType interning (#922): a call variant's `sig`/`ty` names an entry in the
-                    // unit's own type section, which the linker concatenates at `offset` — reindex
-                    // it alongside the interface refs so it resolves in the merged type section.
-                    Inst::CallIndirect(c) => c.ty += offset,
-                    Inst::CapCall(c) => c.sig += offset,
-                    // `call.import.dyn` carries an interface ref (`ty`); its op sig is derived
-                    // from `types[ty]` (`#3492`).
-                    Inst::CallImportDyn(c) => c.ty += offset,
+                    Inst::CapSelfTypeId { ty }
+                    | Inst::CapSelfCovers { ty, .. }
+                    | Inst::CallIndirect { ty, .. }
+                    | Inst::CallImportDyn { ty, .. } => *ty += offset,
+                    Inst::CapCall { sig, .. } => *sig += offset,
                     _ => {}
                 }
             }
-            if let Terminator::ReturnCallIndirect { ty, .. } = &mut b.term {
+            if let Terminator::ReturnCallIndirect { ty, .. } = &mut f.blocks[bi].term {
                 *ty += offset;
             }
         }
@@ -1943,8 +1837,9 @@ pub(crate) fn offset_func_indices(m: &mut Module, offset: u32) {
         return;
     }
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for inst in span.slice_mut(&mut f.insts) {
                 match inst {
                     Inst::Call { func, .. }
                     | Inst::RefFunc { func }
@@ -1952,15 +1847,11 @@ pub(crate) fn offset_func_indices(m: &mut Module, offset: u32) {
                     _ => {}
                 }
             }
-            if let Terminator::ReturnCall { func, .. } = &mut b.term {
+            if let Terminator::ReturnCall { func, .. } = &mut f.blocks[bi].term {
                 *func += offset;
             }
         }
     }
-    // Named exports, impl-export ops, and function-indexed debug info point at funcidxs too, so
-    // they shift with the functions. ([`link`] merges impl surfaces and debug info from the
-    // *original* unit modules, so this only serves whole-module shifts like
-    // [`synth_manifest_start`]'s prepend — never double-applies there.)
     for e in &mut m.exports {
         e.func += offset;
     }
@@ -1982,13 +1873,10 @@ pub(crate) fn offset_func_indices(m: &mut Module, offset: u32) {
             n.func += offset;
         }
     }
-    // A function index the data image holds at a slot [`link`] recorded (#1830) is a funcidx too: it
-    // shifts like `ref.func`, rewritten in every segment that lays the slot's bytes down. (Inside
-    // `link` the unit's list is empty by now; its slots were written already global.)
     let targets = data_funcref_targets(m);
     for (&at, target) in m.data_funcref_slots.iter().zip(targets) {
         let Some(func) = target else {
-            continue; // an unlaid slot, which the verifier rejects
+            continue;
         };
         for (b, byte) in (func + offset).to_le_bytes().into_iter().enumerate() {
             let x = at + b as u64;
@@ -2005,7 +1893,6 @@ pub(crate) fn offset_func_indices(m: &mut Module, offset: u32) {
 mod import_tests {
     use super::*;
 
-    // Build a one-function module whose body issues two link-form CallSyms ("write", "exit").
     fn module_with_imports() -> Module {
         let sig_write = FuncType {
             params: vec![ValType::I64, ValType::I64],
@@ -2015,53 +1902,30 @@ mod import_tests {
             params: vec![ValType::I32],
             results: vec![],
         };
-        let block = Block {
-            parent: 0,
-            params: vec![ValType::I32], // v0 = a capability handle
-            insts: vec![
-                Inst::ConstI64(0), // v1 = buf
-                Inst::ConstI64(3), // v2 = len
-                Inst::CallSym(Box::new(CallSym {
-                    // v3 = write(handle=v0, v1, v2)
-                    import: 0,
-                    handle: 0,
-                    args: vec![1, 2].into(),
-                })),
-                Inst::ConstI32(0), // v4 = exit code
-                Inst::CallSym(Box::new(CallSym {
-                    // exit(handle=v0, v4)
-                    import: 1,
-                    handle: 0,
-                    args: vec![4].into(),
-                })),
+        let mut f = Func::new(vec![ValType::I32], vec![]);
+        let call_write = f.call_sym(0, 0, &[1, 2]);
+        let call_exit = f.call_sym(1, 0, &[4]);
+        f.push_block(
+            0,
+            &[ValType::I32],
+            &[
+                Inst::ConstI64(0),
+                Inst::ConstI64(3),
+                call_write,
+                Inst::ConstI32(0),
+                call_exit,
             ],
-            term: Terminator::Unreachable,
-        };
+            Terminator::Unreachable,
+        );
         let mut m = Module {
-            data_ptrs: Vec::new(),
-            data_funcrefs: Vec::new(),
-            data_funcref_slots: Vec::new(),
-            tls: Vec::new(),
-            types: vec![],
-            funcs: vec![Func {
-                params: vec![ValType::I32],
-                results: vec![],
-                blocks: vec![block],
-            }],
-            memory: None,
-            data: vec![],
-            imports: vec![],
-            exports: vec![],
-            data_exports: vec![],
-            impl_exports: vec![],
-            debug_info: None,
+            funcs: vec![f],
+            ..Module::default()
         };
         m.add_func_import("write", sig_write, ImportMode::Required);
         m.add_func_import("exit", sig_exit, ImportMode::Required);
         m
     }
 
-    // The host policy under test: "write" → (Stream=0, op 1), "exit" → (Exit=1, op 0).
     fn policy(name: &str) -> Option<ResolvedCap> {
         match name {
             "write" => Some(ResolvedCap { type_id: 0, op: 1 }),
@@ -2074,32 +1938,30 @@ mod import_tests {
     fn resolves_callsyms_to_capcalls() {
         let m = module_with_imports();
         let r = resolve_imports_with(&m, |n| policy(n).map(Resolved::Cap)).expect("resolve");
-        // Import section is gone; the module is now backend-ready.
         assert!(r.imports.is_empty());
-        let insts = &r.funcs[0].blocks[0].insts;
-        // No CallSym survives.
+        let f = &r.funcs[0];
+        let insts = f.block_insts(0);
         assert!(
-            !insts.iter().any(|i| matches!(i, Inst::CallSym(_))),
+            !insts.iter().any(|i| matches!(i, Inst::CallSym { .. })),
             "all symbols must be lowered"
         );
-        // "write" became call.cap 0 1 on handle v0 with args [1,2].
-        match &insts[2] {
-            Inst::CapCall(c) => {
+        match insts[2] {
+            Inst::CapCall { sig, idx } => {
+                let c = f.cap_call(idx);
                 assert_eq!((c.type_id, c.op, c.handle), (0, 1, 0));
-                assert_eq!(*c.args, [1, 2]);
-                // #922: the resolved call.cap carries an interned type index into `r.types`.
-                let TypeEntry::Func(ft) = &r.types[c.sig as usize] else {
+                assert_eq!(f.vals(c.args), &[1, 2]);
+                let TypeEntry::Func(ft) = &r.types[sig as usize] else {
                     panic!("call.cap sig must name a func type");
                 };
                 assert_eq!(ft.results.len(), 1);
             }
             other => panic!("expected CapCall, got {other:?}"),
         }
-        // "exit" became call.cap 1 0.
-        match &insts[4] {
-            Inst::CapCall(c) => {
+        match insts[4] {
+            Inst::CapCall { idx, .. } => {
+                let c = f.cap_call(idx);
                 assert_eq!((c.type_id, c.op), (1, 0));
-                assert_eq!(*c.args, [4]);
+                assert_eq!(f.vals(c.args), &[4]);
             }
             other => panic!("expected CapCall, got {other:?}"),
         }
@@ -2108,7 +1970,6 @@ mod import_tests {
     #[test]
     fn unresolved_import_fails_closed() {
         let m = module_with_imports();
-        // A policy that knows "write" but not "exit" must error, not silently drop it.
         let err = resolve_imports_with(&m, |n| {
             (n == "write").then_some(Resolved::Cap(ResolvedCap { type_id: 0, op: 1 }))
         })
@@ -2119,10 +1980,9 @@ mod import_tests {
     #[test]
     fn module_without_imports_is_unchanged() {
         let mut m = module_with_imports();
-        // Replace the import calls with a plain return so there's nothing to resolve.
         m.imports.clear();
-        m.funcs[0].blocks[0].insts.clear();
-        m.funcs[0].blocks[0].term = Terminator::Return(vec![]);
+        m.funcs[0].replace_block_insts(0, &[]);
+        m.funcs[0].blocks[0].term = Terminator::Return(crate::ValSpan::EMPTY);
         let r = resolve_imports_with(&m, |n| policy(n).map(Resolved::Cap)).expect("resolve");
         assert_eq!(r, m, "a no-import module round-trips identically");
     }
@@ -2132,45 +1992,22 @@ mod import_tests {
 mod link_layout_tests {
     use super::*;
 
-    /// A minimal link unit: one linear-memory window and a single data segment (no funcs/exports),
-    /// enough to exercise the linker's data-stacking layout.
     fn data_unit(seg_offset: u64, len: usize, readonly: bool) -> LinkUnit {
         LinkUnit {
             module: Module {
-                data_ptrs: Vec::new(),
-                data_funcrefs: Vec::new(),
-                data_funcref_slots: Vec::new(),
-                tls: Vec::new(),
-                types: vec![],
-                funcs: vec![],
                 memory: Some(Memory { size_log2: 16 }),
                 data: vec![Data {
                     offset: seg_offset,
                     readonly,
                     bytes: vec![0u8; len],
                 }],
-                imports: vec![],
-                exports: vec![],
-                data_exports: vec![],
-                impl_exports: vec![],
-                debug_info: None,
+                ..Module::default()
             },
             exports: vec![],
             data_exports: vec![],
         }
     }
 
-    /// The confinement property the linker must preserve when it stacks units: the runtime applies the
-    /// read-only-segment protection at **host-page** granularity (it rounds a read-only segment up to
-    /// the host page and marks the whole page `PROT_READ`), so **no host page may hold bytes from both
-    /// a read-only and a writable segment** — otherwise the writable data's first store faults. A
-    /// frontend guarantees this within one unit; the linker must not break it *across* units by packing
-    /// one unit's writable head onto the same page as the previous unit's read-only tail. Regression
-    /// guard for the emit-object self-host libc, whose writable arena landed on the entry unit's
-    /// read-only symbol page under the old 16-byte-tight stacking (task #20).
-    /// #1373: the borrowed-unit entry ([`link_with_manifest_ref`]) is the same linker — an embedder
-    /// holding one decoded library resident and re-linking programs against it must get exactly the
-    /// module the owned entry produces (the browser's live-editing path relies on this equality).
     #[test]
     fn borrowed_units_link_identically_to_owned() {
         let a = data_unit(0, 4096 + 32, true);
@@ -2179,20 +2016,15 @@ mod link_layout_tests {
         let refs = [LinkUnitRef::from(&a), LinkUnitRef::from(&b)];
         let borrowed = link_with_manifest_ref(&refs).expect("borrowed link");
         assert_eq!(owned, borrowed);
-        // The inputs are untouched (borrowed, not consumed): linking again is possible.
         assert_eq!(link_with_manifest_ref(&refs).unwrap(), owned);
     }
 
     #[test]
     fn stacked_units_never_share_a_host_page_between_ro_and_rw() {
-        // Unit A ends in read-only data whose tail spills into a second 4 KiB page; unit B begins with
-        // writable data at a low in-unit offset. 16-byte-tight, B's store page would coincide with A's
-        // read-only page; page-aligned unit bases keep them apart.
-        let a = data_unit(0, 4096 + 32, true); // read-only
-        let b = data_unit(32, 64, false); // writable, low offset
+        let a = data_unit(0, 4096 + 32, true);
+        let b = data_unit(32, 64, false);
         let linked = link_with_manifest(&[a, b]).expect("link ro-provider + rw-consumer");
 
-        // No 64 KiB host page (the max host page, [`POWERBOX_STACK_ALIGN`]) mixes ro and rw bytes.
         let page = POWERBOX_STACK_ALIGN;
         let mut ro_pages = alloc::collections::BTreeSet::new();
         let mut rw_pages = alloc::collections::BTreeSet::new();
@@ -2216,8 +2048,6 @@ mod link_layout_tests {
             "no host page may mix read-only and writable data; shared pages: {shared:?}"
         );
 
-        // Concretely: unit B was relocated onto its own page-aligned base (the mechanism), so its
-        // writable segment keeps its in-unit offset (32) modulo the page and sits above unit A.
         let rw = linked
             .data
             .iter()
@@ -2234,47 +2064,30 @@ mod link_layout_tests {
         );
     }
 
-    /// A link unit with a `data.top` stack and a data segment — enough to make [`link`] take the
-    /// powerbox-window-sizing branch.
     fn data_top_unit(data_len: usize) -> LinkUnit {
+        let mut f = Func::new(vec![], vec![]);
+        f.push_block(
+            0,
+            &[],
+            &[Inst::DataTop],
+            Terminator::Return(crate::ValSpan::EMPTY),
+        );
         LinkUnit {
             module: Module {
-                data_ptrs: Vec::new(),
-                data_funcrefs: Vec::new(),
-                data_funcref_slots: Vec::new(),
-                tls: Vec::new(),
-                types: vec![],
-                funcs: vec![Func {
-                    params: vec![],
-                    results: vec![],
-                    blocks: vec![Block {
-                        parent: 0,
-                        params: vec![],
-                        insts: vec![Inst::DataTop], // v0 = data.top (dead; marks has_data_top)
-                        term: Terminator::Return(vec![]),
-                    }],
-                }],
-                memory: Some(Memory { size_log2: 16 }), // small declared window (64 KiB)
+                funcs: vec![f],
+                memory: Some(Memory { size_log2: 16 }),
                 data: vec![Data {
                     offset: 0,
                     readonly: false,
                     bytes: vec![0u8; data_len],
                 }],
-                imports: vec![],
-                exports: vec![],
-                data_exports: vec![],
-                impl_exports: vec![],
-                debug_info: None,
+                ..Module::default()
             },
             exports: vec![],
             data_exports: vec![],
         }
     }
 
-    /// A powerbox program's merged window is the smallest power of two that covers its data and the
-    /// data stack above it, whatever window its units declared. It reserves no heap (#2346): the
-    /// heap grows past the window's top with `vm_map`, so room for it here is window an exec'd
-    /// process zeroes for nothing.
     #[test]
     fn powerbox_window_covers_the_stack_and_no_more() {
         let linked = link(&[data_top_unit(4096)]).expect("link data.top unit");
@@ -2289,7 +2102,6 @@ mod link_layout_tests {
             win / 2 < cover,
             "window {win:#x} is the smallest that covers the stack's top {cover:#x}"
         );
-        // And it grew past the unit's small declared window to do so (the stack is load-bearing).
         assert!(
             mem.size_log2 > 16,
             "window grew past the declared 64 KiB to hold the stack (got 2^{})",
@@ -2300,17 +2112,28 @@ mod link_layout_tests {
 
 #[cfg(test)]
 mod load_unit_tests {
-    //! [`load_unit`]: a link unit a guest loads into its running window is placed and relocated by the
-    //! linker's own per-unit step, and refused when it carries what only a whole-program link can lay
-    //! out (#2167).
     use super::*;
 
     const ROOM: u64 = 0x1_0000;
 
-    /// A link unit with two data segments (`[16, 24)`: a pointer slot, `[40, 48)`: an exported
-    /// global `g`) and one function returning the addresses it names: `data.self 40`, its own `g`,
-    /// and the guest's `ext + 4`.
     fn unit() -> Module {
+        let mut f = Func::new(vec![], vec![ValType::I64, ValType::I64, ValType::I64]);
+        let g = f.data_sym(b"g", 0, false);
+        let ext = f.data_sym(b"ext", 4, false);
+        let ret = f.ret(&[0, 1, 2]);
+        f.push_block(
+            0,
+            &[],
+            &[
+                Inst::DataSelf {
+                    offset: 40,
+                    tls: false,
+                },
+                g,
+                ext,
+            ],
+            ret,
+        );
         Module {
             memory: Some(Memory { size_log2: 17 }),
             data: vec![
@@ -2335,31 +2158,7 @@ mod load_unit_tests {
                 offset: 40,
                 tls: false,
             }],
-            funcs: vec![Func {
-                params: vec![],
-                results: vec![ValType::I64, ValType::I64, ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![
-                        Inst::DataSelf {
-                            offset: 40,
-                            tls: false,
-                        },
-                        Inst::DataSym(Box::new(DataSym {
-                            name: b"g".to_vec().into(),
-                            addend: 0,
-                            tls: false,
-                        })),
-                        Inst::DataSym(Box::new(DataSym {
-                            name: b"ext".to_vec().into(),
-                            addend: 4,
-                            tls: false,
-                        })),
-                    ],
-                    term: Terminator::Return(vec![0, 1, 2]),
-                }],
-            }],
+            funcs: vec![f],
             ..Module::default()
         }
     }
@@ -2374,8 +2173,8 @@ mod load_unit_tests {
     }
 
     fn consts(m: &Module) -> Vec<i64> {
-        m.funcs[0].blocks[0]
-            .insts
+        m.funcs[0]
+            .block_insts(0)
             .iter()
             .map(|i| match i {
                 Inst::ConstI64(v) => *v,
@@ -2390,11 +2189,9 @@ mod load_unit_tests {
         let g = (ROOM + 40) as i64;
         assert_eq!(consts(&m), [g, g, 0x5004]);
         assert!(m.data.is_empty() && m.data_ptrs.is_empty() && m.data_exports.is_empty());
-        // It runs in the window it joins: its declared 2^17 fits the 2^20 window, which it takes.
         assert_eq!(m.memory.map(|mc| mc.size_log2), Some(20));
         let image = image.expect("the unit has data");
         assert_eq!((image.base, image.span), (ROOM, 48));
-        // The segments sit at their window offsets, and the pointer slot holds `&g`.
         let at: Vec<u64> = image.data.iter().map(|d| d.offset).collect();
         assert_eq!(at, [ROOM + 16, ROOM + 40]);
         assert_eq!(image.data[0].bytes, (ROOM + 40).to_le_bytes());
@@ -2414,8 +2211,8 @@ mod load_unit_tests {
         m.data.clear();
         m.data_ptrs.clear();
         m.data_exports.clear();
-        m.funcs[0].blocks[0].insts.clear();
-        m.funcs[0].blocks[0].term = Terminator::Return(vec![]);
+        m.funcs[0].replace_block_insts(0, &[]);
+        m.funcs[0].blocks[0].term = Terminator::Return(crate::ValSpan::EMPTY);
         m.funcs[0].results.clear();
         let (_, image) = load_unit(&m, true, &table(None), Some(20)).expect("loads");
         assert_eq!(image, None);
@@ -2424,35 +2221,29 @@ mod load_unit_tests {
     #[test]
     fn what_a_running_window_cannot_take_is_refused() {
         let t = table(Some(ROOM));
-        // No room named for the unit's data.
         assert_eq!(
             load_unit(&unit(), true, &table(None), Some(20)).err(),
             Some(LoadError::Unplaced)
         );
-        // A room that wraps the address space.
         let wraps = table(Some(u64::MAX - 8));
         assert_eq!(
             load_unit(&unit(), true, &wraps, Some(20)).err(),
             Some(LoadError::OutOfWindow)
         );
-        // A unit declaring more memory than the window.
         assert_eq!(
             load_unit(&unit(), true, &t, Some(16)).err(),
             Some(LoadError::Memory)
         );
-        // A runnable module's data offsets are absolute: it may carry none.
         assert_eq!(
             load_unit(&unit(), false, &t, Some(17)).err(),
             Some(LoadError::ModuleData)
         );
-        // A data symbol nobody defines.
         let mut no_ext = t.clone();
         no_ext.data.clear();
         assert_eq!(
             load_unit(&unit(), true, &no_ext, Some(20)).err(),
             Some(LoadError::Link(LinkError::Unresolved("ext".into())))
         );
-        // Only a whole-program link lays out thread-locals, function indices in data and `data.top`.
         let mut tls = unit();
         tls.tls.push(Data {
             offset: 0,
@@ -2465,7 +2256,7 @@ mod load_unit_tests {
             name: "f".into(),
         });
         let mut top = unit();
-        top.funcs[0].blocks[0].insts[0] = Inst::DataTop;
+        top.funcs[0].block_insts_mut(0)[0] = Inst::DataTop;
         for (m, what) in [
             (tls, "thread-local data"),
             (funcref, "function indices in data"),

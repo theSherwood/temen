@@ -4957,14 +4957,14 @@ fn osr_inst_allowed(inst: &temen_ir::Inst) -> bool {
     !matches!(
         inst,
         temen_ir::Inst::Call { .. }
-            | temen_ir::Inst::CallIndirect(..)
-            | temen_ir::Inst::CapCall(..)
-            | temen_ir::Inst::CallImport(..)
-            | temen_ir::Inst::CallImportDyn(..)
-            | temen_ir::Inst::CallSym(..)
+            | temen_ir::Inst::CallIndirect { .. }
+            | temen_ir::Inst::CapCall { .. }
+            | temen_ir::Inst::CallImport { .. }
+            | temen_ir::Inst::CallImportDyn { .. }
+            | temen_ir::Inst::CallSym { .. }
             | temen_ir::Inst::RefFunc { .. }
             | temen_ir::Inst::RefSym { .. }
-            | temen_ir::Inst::DataSym(..)
+            | temen_ir::Inst::DataSym { .. }
             | temen_ir::Inst::DataSelf { .. }
             | temen_ir::Inst::DataTop
             | temen_ir::Inst::ExportHandle { .. }
@@ -5014,7 +5014,7 @@ fn build_and_compile_osr_entry(
     queue.push_back(header_block);
     while let Some(bi) = queue.pop_front() {
         let blk = f.blocks.get(bi as usize)?;
-        if !blk.insts.iter().all(osr_inst_allowed) {
+        if !f.insts_of(blk).iter().all(osr_inst_allowed) {
             return None;
         }
         match &blk.term {
@@ -5036,7 +5036,7 @@ fn build_and_compile_osr_entry(
             temen_ir::Terminator::BrTable {
                 targets, default, ..
             } => {
-                for &(t, _) in targets {
+                for &(t, _) in f.edges(*targets) {
                     if visited.insert(t) {
                         queue.push_back(t);
                     }
@@ -5100,18 +5100,20 @@ fn build_and_compile_osr_entry(
                 }
             }
         };
-        for inst in &blk.insts {
-            inst.for_each_operand(&mut record_outer);
+        for inst in f.insts_of(blk) {
+            inst.for_each_operand(&f.vals, &f.cap_calls, &mut record_outer);
         }
-        blk.term.for_each_operand(&mut record_outer);
+        blk.term
+            .for_each_operand(&f.vals, &f.edges, &mut record_outer);
     }
 
     let header = &f.blocks[header_block as usize];
     let header_lo = orig_layout.param_base(header_block as usize)?;
-    let n_header_params = header.params.len();
+    let header_params = f.params_of(header);
+    let n_header_params = header_params.len();
     let mut osr_params = Vec::with_capacity(n_header_params + outer_vals.len());
     let mut entry_regs = Vec::with_capacity(n_header_params + outer_vals.len());
-    for (i, &ty) in header.params.iter().enumerate() {
+    for (i, &ty) in header_params.iter().enumerate() {
         let orig_r = orig_layout.val_reg(header_lo as usize + i)?;
         osr_params.push(ty);
         entry_regs.push((orig_r, ty));
@@ -5146,16 +5148,11 @@ fn build_and_compile_osr_entry(
         }
     }
 
-    let mut osr_blocks = Vec::with_capacity(reachable.len() + 1);
-    osr_blocks.push(temen_ir::Block {
-        parent: 0,
-        params: osr_params.clone(),
-        insts: Vec::new(),
-        term: temen_ir::Terminator::Br {
-            target: 1,
-            args: (0..n_header_params as u32).collect(),
-        },
-    });
+    let mut osr_func = temen_ir::Func::new(osr_params.clone(), f.results.clone());
+    let entry_args: Vec<u32> = (0..n_header_params as u32).collect();
+    let entry_term = osr_func.br(1, &entry_args);
+    osr_func.push_block(0, &osr_params, &[], entry_term);
+    let src_pools = f.pools();
     for &bi in &reachable {
         let orig_blk = &f.blocks[bi as usize];
         let parent = if bi == header_block {
@@ -5163,10 +5160,14 @@ fn build_and_compile_osr_entry(
         } else {
             *orig_to_osr.get(&orig_blk.parent)?
         };
-        let mut insts = orig_blk.insts.clone();
+        let mut insts: Vec<temen_ir::Inst> = f
+            .insts_of(orig_blk)
+            .iter()
+            .map(|&inst| osr_func.copy_inst_from(inst, src_pools))
+            .collect();
         let mut remap_ok = true;
         for inst in &mut insts {
-            inst.for_each_operand_mut(&mut |v| {
+            inst.for_each_operand_mut(&mut osr_func.vals, &mut osr_func.cap_calls, &mut |v| {
                 if let Some(&mapped) = orig_to_osr_val.get(v) {
                     *v = mapped;
                 } else {
@@ -5174,8 +5175,8 @@ fn build_and_compile_osr_entry(
                 }
             });
         }
-        let mut term = orig_blk.term.clone();
-        term.for_each_operand_mut(&mut |v| {
+        let mut term = osr_func.copy_term_from(orig_blk.term, src_pools);
+        term.for_each_operand_mut(&mut osr_func.vals, &osr_func.edges, &mut |v| {
             if let Some(&mapped) = orig_to_osr_val.get(v) {
                 *v = mapped;
             } else {
@@ -5185,24 +5186,15 @@ fn build_and_compile_osr_entry(
         if !remap_ok {
             return None;
         }
-        term.for_each_target_mut(&mut |t| {
+        term.for_each_target_mut(&mut osr_func.edges, &mut |t| {
             *t = orig_to_osr[t];
         });
-        osr_blocks.push(temen_ir::Block {
-            parent,
-            params: orig_blk.params.clone(),
-            insts,
-            term,
-        });
+        osr_func.push_block(parent, f.params_of(orig_blk), &insts, term);
     }
 
     let osr_mod = temen_ir::Module {
         memory: orig_mod.memory,
-        funcs: vec![temen_ir::Func {
-            params: osr_params,
-            results: f.results.clone(),
-            blocks: osr_blocks,
-        }],
+        funcs: vec![osr_func],
         ..Default::default()
     };
     temen_verify::verify_module(&osr_mod).ok()?;

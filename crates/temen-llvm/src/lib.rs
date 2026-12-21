@@ -1527,8 +1527,8 @@ fn translate_impl(
         for (fi, f) in t.module.funcs.iter_mut().enumerate() {
             let starts = f.block_val_starts(&fn_results, imports, types);
             let fc = func_captures.get(&fi);
-            for (bi, b) in f.blocks.iter_mut().enumerate() {
-                let np = b.params.len() as ValIdx;
+            for bi in 0..f.blocks.len() {
+                let np = f.blocks[bi].params.len;
                 let caps = fc
                     .and_then(|v| v.get(bi))
                     .map(|v| v.as_slice())
@@ -1549,10 +1549,12 @@ fn translate_impl(
                         base_v + (old - nc)
                     };
                 };
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut remap);
+                for i in f.blocks[bi].insts.range() {
+                    f.insts[i].for_each_operand_mut(&mut f.vals, &mut f.cap_calls, &mut remap);
                 }
-                b.term.for_each_operand_mut(&mut remap);
+                f.blocks[bi]
+                    .term
+                    .for_each_operand_mut(&mut f.vals, &f.edges, &mut remap);
             }
         }
     }
@@ -3299,6 +3301,7 @@ fn translate_func(
     let block_params = block_params(f, &scan);
     let captured = captures(f, &scan, &cfg, &order)?;
 
+    let mut func = Func::new(params, results);
     let n = f.basic_blocks.len();
     let mut blocks: Vec<Option<Block>> = (0..n).map(|_| None).collect();
     // Temporary per-block capture source tables resolved when flattening to function-flat SSA.
@@ -3314,6 +3317,7 @@ fn translate_func(
     // translated first, and a block records its ancestor reads for flat-SSA resolution (#3496).
     for bi in order.iter().map(|&b| b as usize) {
         let (block, caps, ids) = translate_block(
+            &mut func,
             &f.basic_blocks[bi],
             bi,
             func_idx,
@@ -3352,15 +3356,18 @@ fn translate_func(
     }
     // A block the entry can't reach runs never; it keeps its params, so the module stays well
     // formed until `raise` drops it.
-    let blocks: Vec<Block> = blocks
+    func.blocks = blocks
         .into_iter()
         .enumerate()
         .map(|(bi, b)| {
-            b.unwrap_or_else(|| Block {
-                parent: 0,
-                params: block_param_types(&block_params[bi], &scan),
-                insts: vec![],
-                term: Terminator::Unreachable,
+            b.unwrap_or_else(|| {
+                let ps = block_param_types(&block_params[bi], &scan);
+                Block {
+                    parent: 0,
+                    params: func.push_types(&ps),
+                    insts: temen_ir::InstSpan::EMPTY,
+                    term: Terminator::Unreachable,
+                }
             })
         })
         .chain(aux_blocks)
@@ -3416,15 +3423,7 @@ fn translate_func(
             });
         }
     }
-    Ok((
-        Func {
-            params,
-            results,
-            blocks,
-        },
-        frame_size,
-        block_captures,
-    ))
+    Ok((func, frame_size, block_captures))
 }
 
 /// The data-stack offset of each `alloca` **in textual order** (ordinal → offset). This is the
@@ -4182,13 +4181,14 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
     let p = params.len() as u32; // first inst value index in every block (all blocks carry P params)
     let all: Vec<u32> = (0..p).collect();
     let na = arms.len() as u32;
+    let mut func = Func::new(params.clone(), key.results.clone());
     // Blocks: tests 0..na (test k falls through to k+1), default at `na`, arm bodies at na+1+k.
-    let mut blocks: Vec<Block> = Vec::new();
     for (k, arm) in arms.iter().enumerate() {
-        blocks.push(Block {
-            parent: 0,
-            params: params.clone(),
-            insts: vec![
+        let term = func.br_if(p + 2, na + 1 + k as u32, &all, k as u32 + 1, &all);
+        func.push_block(
+            0,
+            &params,
+            &[
                 Inst::RefFunc { func: arm.func },
                 Inst::Convert {
                     op: ConvOp::ExtendI32U,
@@ -4201,14 +4201,8 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
                     b: p + 1,
                 },
             ],
-            term: Terminator::BrIf {
-                cond: p + 2,
-                then_blk: na + 1 + k as u32,
-                then_args: all.clone(),
-                else_blk: k as u32 + 1,
-                else_args: all.clone(),
-            },
-        });
+            term,
+        );
     }
     // Default: the strict varargs `call.dyn` — deposit extras at own scratch (sp+0…), store
     // the area pointer at the target's frame slot 0, coerce the fixed args to the site type.
@@ -4274,22 +4268,16 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
                 _ => cargs.push(av),
             }
         }
-        insts.push(Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-            ty: site_ty, // #922: the site signature, pre-interned by the caller
-            idx: idx32,
-            args: cargs.into(),
-        })));
+        // #922: the site signature, pre-interned by the caller
+        let call = func.call_indirect(site_ty, idx32, &cargs);
+        insts.push(call);
         let ret = if key.results.is_empty() {
             vec![]
         } else {
             vec![v]
         };
-        blocks.push(Block {
-            parent: 0,
-            params: params.clone(),
-            insts,
-            term: Terminator::Return(ret),
-        });
+        let term = func.ret(&ret);
+        func.push_block(0, &params, &insts, term);
     }
     // Arm bodies: the direct call with the definition's own signature.
     for arm in arms {
@@ -4329,10 +4317,8 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
                 _ => cargs.push(av),
             }
         }
-        insts.push(Inst::Call {
-            func: arm.func,
-            args: cargs.into(),
-        });
+        let call = func.call(arm.func, &cargs);
+        insts.push(call);
         let callv = v;
         if !arm.results.is_empty() {
             v += 1;
@@ -4364,18 +4350,10 @@ fn synth_dispatcher(key: &DispatchKey, arms: &[DispatchArm], site_ty: u32) -> Fu
             }
             _ => vec![callv], // unreachable by the int-only arm filter
         };
-        blocks.push(Block {
-            parent: 0,
-            params: params.clone(),
-            insts,
-            term: Terminator::Return(ret),
-        });
+        let term = func.ret(&ret);
+        func.push_block(0, &params, &insts, term);
     }
-    Func {
-        params,
-        results: key.results.clone(),
-        blocks,
-    }
+    func
 }
 
 /// The callee name of a direct call, or `None` for an indirect/inline-asm call.
@@ -4983,6 +4961,12 @@ fn synth_start(
     } else {
         Vec::new()
     };
+    let results = if child_entry {
+        vec![ValType::I64]
+    } else {
+        main_results.to_vec()
+    };
+    let mut func = Func::new(params.clone(), results);
     let mut next: ValIdx = params.len() as ValIdx;
     // Initialize the heap: the bump pointer and the committed boundary both start at `heap_base` (the
     // window's mapped boundary — the first reserved page); the allocator `vm_map`-commits upward.
@@ -5018,26 +5002,20 @@ fn synth_start(
     // it appends no value (sequential calls, each takes its own frame above `sp`). Static init then
     // happens exactly as native, before the program proper.
     for &ctor in ctors {
-        insts.push(Inst::Call {
-            func: ctor,
-            args: vec![sp].into(),
-        });
+        insts.push(func.call(ctor, &[sp]));
     }
-    insts.push(Inst::Call {
-        func: main_idx,
-        args: vec![sp].into(),
-    });
+    insts.push(func.call(main_idx, &[sp]));
     // The entry's result: a top-level powerbox entry returns `main`'s value verbatim (or `()` for a
     // void `main`); a §14 child entry always returns an `i64` status — `0` for a void `main`, else
     // `main`'s result widened to `i64` — the value the parent reads back through `join`.
-    let (results, term) = if child_entry {
+    let term = if child_entry {
         match main_results.first() {
             None => {
                 insts.push(Inst::ConstI64(0)); // void `main`: status 0
                 let z = next;
-                (vec![ValType::I64], Terminator::Return(vec![z]))
+                func.ret(&[z])
             }
-            Some(ValType::I64) => (vec![ValType::I64], Terminator::Return(vec![next])),
+            Some(ValType::I64) => func.ret(&[next]),
             Some(_) => {
                 let main_ret = next;
                 next += 1;
@@ -5045,24 +5023,16 @@ fn synth_start(
                     op: ConvOp::ExtendI32U, // widen `main`'s i32 status to the i64 the ABI returns
                     a: main_ret,
                 });
-                (vec![ValType::I64], Terminator::Return(vec![next]))
+                func.ret(&[next])
             }
         }
     } else if main_results.is_empty() {
-        (Vec::new(), Terminator::Return(vec![]))
+        Terminator::Return(temen_ir::ValSpan::EMPTY)
     } else {
-        (main_results.to_vec(), Terminator::Return(vec![next])) // main's single result, appended by the call
+        func.ret(&[next]) // main's single result, appended by the call
     };
-    Func {
-        results,
-        blocks: vec![Block {
-            parent: 0,
-            params: params.clone(),
-            insts,
-            term,
-        }],
-        params: params.clone(),
-    }
+    func.push_block(0, &params, &insts, term);
+    func
 }
 
 /// The `_start` for a `main(int argc, char** argv)` (and, when `wants_envp`, `main(…, char** envp)`):
@@ -5137,6 +5107,13 @@ fn synth_start_argv(
     } else {
         Vec::new()
     };
+    // A §14 child entry always returns the i64 join status; a top-level entry returns main's result.
+    let results = if child_entry {
+        vec![ValType::I64]
+    } else {
+        main_results.to_vec()
+    };
+    let mut func = Func::new(params.clone(), results);
     let mut insts: Vec<Inst> = Vec::new();
     let mut next: ValIdx = params.len() as ValIdx;
     if let Some(hb) = heap_base {
@@ -5178,59 +5155,47 @@ fn synth_start_argv(
     next += 1;
     insts.push(Inst::ConstI64(0)); // i = 0
     let v_i0 = next;
-    let b0 = Block {
-        parent: 0,
-        params: params.clone(),
-        insts,
-        term: Terminator::Br {
-            target: 1,
-            args: vec![v_argc64, v_i0, v_p0],
-        },
-    };
+    let t0 = func.br(1, &[v_argc64, v_i0, v_p0]);
+    func.push_block(0, &params, &insts, t0);
 
     // ---- block 1: loop_head(argc=0, i=1, p=2) — continue while i <u argc, else finish. ----
-    let b1 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![Inst::IntCmp {
+    // The env strings begin where the argv walk left off, so when we need `envp` carry `p`
+    // (= &first env string) into block 5; the argv-only path drops it.
+    let else_args_b1: &[ValIdx] = if wants_envp { &[0, 2] } else { &[0] };
+    let t1 = func.br_if(3, 2, &[0, 1, 2], 5, else_args_b1);
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::LtU,
             a: 1,
             b: 0,
         }], // v3 = i < argc
-        term: Terminator::BrIf {
-            cond: 3,
-            then_blk: 2,
-            then_args: vec![0, 1, 2],
-            else_blk: 5,
-            // The env strings begin where the argv walk left off, so when we need `envp` carry `p`
-            // (= &first env string) into block 5; the argv-only path drops it.
-            else_args: if wants_envp { vec![0, 2] } else { vec![0] },
-        },
-    };
+        t1,
+    );
 
     // ---- block 2: body(argc=0, i=1, p=2) — argv[i] = p, then scan p to its NUL. ----
-    let b2 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let t2 = func.br(3, &[0, 1, 2, 2]); // scan(argc, i, p, q=p)
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(entry_sp as i64), // v3 = argv base
             Inst::ConstI64(8),               // v4
             mul(1, 4),                       // v5 = i*8
             add(3, 5),                       // v6 = &argv[i]
             store64(6, 2),                   // argv[i] = p
         ],
-        term: Terminator::Br {
-            target: 3,
-            args: vec![0, 1, 2, 2], // scan(argc, i, p, q=p)
-        },
-    };
+        t2,
+    );
 
     // ---- block 3: scan(argc=0, i=1, p=2, q=3) — advance q to the byte past the NUL. ----
-    let b3 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let t3 = func.br_if(8, 4, &[0, 1, 6], 3, &[0, 1, 2, 6]);
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        &[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 3,
@@ -5246,28 +5211,20 @@ fn synth_start_argv(
                 b: 7,
             }, // v8 = (*q == 0)
         ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 4,
-            then_args: vec![0, 1, 6], // next(argc, i, p_next = q+1)
-            else_blk: 3,
-            else_args: vec![0, 1, 2, 6], // scan(argc, i, p, q+1)
-        },
-    };
+        t3,
+    );
 
     // ---- block 4: next(argc=0, i=1, p_next=2) — i++ and loop. ----
-    let b4 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let t4 = func.br(1, &[0, 4, 2]); // loop_head(argc, i+1, p_next)
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(1), // v3
             add(1, 3),         // v4 = i+1
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 4, 2], // loop_head(argc, i+1, p_next)
-        },
-    };
+        t4,
+    );
 
     // ---- block 5 (argv-only `main(int, char**)`): done(argc) — argv[argc] = NULL, compute main_sp
     // one page above the array, run ctors, call main(main_sp, argc, argv). ----
@@ -5294,16 +5251,10 @@ fn synth_start_argv(
         ];
         // ctors run on the real frame (`main_sp`); each is `(i64 sp) -> ()`, appending no value.
         for &ctor in ctors {
-            d.push(Inst::Call {
-                func: ctor,
-                args: vec![13].into(),
-            });
+            d.push(func.call(ctor, &[13]));
         }
         // main(main_sp, argc, argv) — argv is the pointer array at the entry SP (v1).
-        d.push(Inst::Call {
-            func: main_idx,
-            args: vec![13, 14, 1].into(),
-        });
+        d.push(func.call(main_idx, &[13, 14, 1]));
         // main's result is v15 (params 1 + 14 value insts before the call). A top-level entry returns
         // it verbatim (or `()` for a void main); a §14 child entry returns the i64 status the parent
         // joins — `0` for void, else `main`'s result widened to i64.
@@ -5311,38 +5262,24 @@ fn synth_start_argv(
             match main_results.first() {
                 None => {
                     d.push(Inst::ConstI64(0)); // void main → status 0, at v15
-                    Terminator::Return(vec![15])
+                    func.ret(&[15])
                 }
-                Some(ValType::I64) => Terminator::Return(vec![15]),
+                Some(ValType::I64) => func.ret(&[15]),
                 Some(_) => {
                     d.push(Inst::Convert {
                         op: ConvOp::ExtendI32U,
                         a: 15,
                     }); // widen i32 status → v16
-                    Terminator::Return(vec![16])
+                    func.ret(&[16])
                 }
             }
         } else if main_results.is_empty() {
-            Terminator::Return(vec![])
+            Terminator::Return(temen_ir::ValSpan::EMPTY)
         } else {
-            Terminator::Return(vec![15])
+            func.ret(&[15])
         };
-        let b5 = Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: d,
-            term,
-        };
-        return Func {
-            // A §14 child entry always returns the i64 join status; a top-level entry returns main's.
-            results: if child_entry {
-                vec![ValType::I64]
-            } else {
-                main_results.to_vec()
-            },
-            blocks: vec![b0, b1, b2, b3, b4, b5],
-            params: params.clone(),
-        };
+        func.push_block(0, &[ValType::I64], &d, term);
+        return func;
     }
 
     // ===== `main(int, char**, char** envp)`: parse the blob's `envc` env strings into a second =====
@@ -5357,10 +5294,11 @@ fn synth_start_argv(
     };
 
     // ---- block 5: argv_done(argc=0, p=1) — terminate argv[], compute envp_base, load envc, loop. ----
-    let b5 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64], // argc, p (= &first env string)
-        insts: vec![
+    let t5 = func.br(6, &[13, 14, 1, 10]); // env_head(envc, j=0, q=p, envp_base)
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // argc, p (= &first env string)
+        &[
             Inst::ConstI64(entry_sp as i64), // v2 = argv base
             Inst::ConstI64(8),               // v3
             mul(0, 3),                       // v4 = argc*8
@@ -5379,58 +5317,49 @@ fn synth_start_argv(
             }, // v13 = envc (i64)
             Inst::ConstI64(0),               // v14 = j = 0
         ],
-        term: Terminator::Br {
-            target: 6,
-            args: vec![13, 14, 1, 10], // env_head(envc, j=0, q=p, envp_base)
-        },
-    };
+        t5,
+    );
 
     // ---- block 6: env_head(envc=0, j=1, q=2, envp_base=3) — continue while j <u envc, else done. ----
-    let b6 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![Inst::IntCmp {
+    let t6 = func.br_if(4, 7, &[0, 1, 2, 3], 10, &[0, 3]);
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        &[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::LtU,
             a: 1,
             b: 0,
         }], // v4 = j < envc
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 7,
-            then_args: vec![0, 1, 2, 3],
-            else_blk: 10,
-            else_args: vec![0, 3], // env_done(envc, envp_base)
-        },
-    };
+        t6,
+    );
 
     // ---- block 7: env_body(envc=0, j=1, q=2, envp_base=3) — envp[j] = q, then scan q. ----
-    let b7 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let t7 = func.br(8, &[0, 1, 2, 3, 2]); // env_scan(envc, j, q, envp_base, r=q)
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(8), // v4
             mul(1, 4),         // v5 = j*8
             add(3, 5),         // v6 = &envp[j]
             store64(6, 2),     // envp[j] = q
         ],
-        term: Terminator::Br {
-            target: 8,
-            args: vec![0, 1, 2, 3, 2], // env_scan(envc, j, q, envp_base, r=q)
-        },
-    };
+        t7,
+    );
 
     // ---- block 8: env_scan(envc=0, j=1, q=2, envp_base=3, r=4) — advance r to the byte past NUL. ----
-    let b8 = Block {
-        parent: 0,
-        params: vec![
+    let t8 = func.br_if(9, 9, &[0, 1, 7, 3], 8, &[0, 1, 2, 3, 7]);
+    func.push_block(
+        0,
+        &[
             ValType::I64,
             ValType::I64,
             ValType::I64,
             ValType::I64,
             ValType::I64,
         ],
-        insts: vec![
+        &[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 4,
@@ -5446,28 +5375,20 @@ fn synth_start_argv(
                 b: 8,
             }, // v9 = (*r == 0)
         ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 9,
-            then_args: vec![0, 1, 7, 3], // env_next(envc, j, q_next = r+1, envp_base)
-            else_blk: 8,
-            else_args: vec![0, 1, 2, 3, 7], // env_scan(envc, j, q, envp_base, r+1)
-        },
-    };
+        t8,
+    );
 
     // ---- block 9: env_next(envc=0, j=1, q_next=2, envp_base=3) — j++ and loop. ----
-    let b9 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let t9 = func.br(6, &[0, 5, 2, 3]); // env_head(envc, j+1, q_next, envp_base)
+    func.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(1), // v4
             add(1, 4),         // v5 = j+1
         ],
-        term: Terminator::Br {
-            target: 6,
-            args: vec![0, 5, 2, 3], // env_head(envc, j+1, q_next, envp_base)
-        },
-    };
+        t9,
+    );
 
     // ---- block 10: env_done(envc=0, envp_base=1) — envp[envc] = NULL, compute main_sp above both
     // arrays, run ctors, call main(main_sp, argc, argv, envp). ----
@@ -5490,55 +5411,34 @@ fn synth_start_argv(
         Inst::ConstI64(entry_sp as i64), // v16 = argv base
     ];
     for &ctor in ctors {
-        e.push(Inst::Call {
-            func: ctor,
-            args: vec![13].into(),
-        });
+        e.push(func.call(ctor, &[13]));
     }
     // main(main_sp, argc, argv, envp): argv is at the entry SP (v16), envp just above it (v1).
-    e.push(Inst::Call {
-        func: main_idx,
-        args: vec![13, 15, 16, 1].into(),
-    });
+    e.push(func.call(main_idx, &[13, 15, 16, 1]));
     // main's result is v17 (params 2 + 15 value insts before the call); §14 child entry returns the i64
     // status (0 for void, else widened), a top-level entry returns main's value verbatim. See block 5.
     let term = if child_entry {
         match main_results.first() {
             None => {
                 e.push(Inst::ConstI64(0)); // void main → status 0, at v17
-                Terminator::Return(vec![17])
+                func.ret(&[17])
             }
-            Some(ValType::I64) => Terminator::Return(vec![17]),
+            Some(ValType::I64) => func.ret(&[17]),
             Some(_) => {
                 e.push(Inst::Convert {
                     op: ConvOp::ExtendI32U,
                     a: 17,
                 }); // widen i32 status → v18
-                Terminator::Return(vec![18])
+                func.ret(&[18])
             }
         }
     } else if main_results.is_empty() {
-        Terminator::Return(vec![])
+        Terminator::Return(temen_ir::ValSpan::EMPTY)
     } else {
-        Terminator::Return(vec![17])
+        func.ret(&[17])
     };
-    let b10 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: e,
-        term,
-    };
-
-    Func {
-        // A §14 child entry always returns the i64 join status; a top-level entry returns main's result.
-        results: if child_entry {
-            vec![ValType::I64]
-        } else {
-            main_results.to_vec()
-        },
-        blocks: vec![b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10],
-        params: params.clone(),
-    }
+    func.push_block(0, &[ValType::I64, ValType::I64], &e, term);
+    func
 }
 
 /// Indices of the synthesized **runtime mem-loop helpers**. A variable-length (or oversized-constant)
@@ -5987,12 +5887,12 @@ fn build_eh_subtypes(
 /// the guard `__cxa_end_catch` cannot express inline — it lowers in effect position, where it has no
 /// way to branch — so the conditional indirect call is pushed into this helper instead.
 fn synth_eh_destroy(dtor_sig: u32) -> Func {
+    let mut func = Func::default();
     let params = vec![ValType::I64, ValType::I64, ValType::I64];
     // block0(sp=0, exn=1, dtor=2): have = dtor != 0; br_if have call(sp,exn,dtor) done()
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(0), // v3
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -6000,43 +5900,52 @@ fn synth_eh_destroy(dtor_sig: u32) -> Func {
                 a: 2,
                 b: 3,
             }, // v4 = dtor != 0
-        ],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 1,
-            then_args: vec![0, 1, 2],
-            else_blk: 2,
-            else_args: vec![],
-        },
+        ]);
+        let _term = func.br_if(4, 1, &[0, 1, 2], 2, &[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // call(sp=0, exn=1, dtor=2): the destructor's funcref index is the low 32 bits of `dtor`; call it
     // `dtor(sp, exn)` (void — the `(data-SP, this)` calling convention), then return.
-    let call = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![
+    let call = {
+        let _params = func.push_types(&params);
+        let _insts_buf = [
             Inst::Convert {
                 op: ConvOp::WrapI64,
                 a: 2,
             }, // v3 = funcref idx
-            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: dtor_sig, // #922: `(i64 dtor_sp, i64 this) -> ()`, pre-interned by the caller
-                idx: 3,
-                args: vec![0, 1].into(), // (dtor_sp = sp, this = exn)
-            })), // void
-        ],
-        term: Terminator::Return(vec![]),
+            // #922: `(i64 dtor_sp, i64 this) -> ()`, pre-interned by the caller
+            func.call_indirect(dtor_sig, 3, &[0, 1]), // (dtor_sp = sp, this = exn), void
+        ];
+        let _insts = func.push_insts(&_insts_buf);
+        let _term = func.ret(&[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![],
-        term: Terminator::Return(vec![]),
+    let done = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![],
-        blocks: vec![entry, call, done],
+    {
+        func.params = params;
+        func.results = vec![];
+        func.blocks = vec![entry, call, done];
+        func
     }
 }
 
@@ -6047,11 +5956,11 @@ fn synth_eh_destroy(dtor_sig: u32) -> Func {
 /// `__cxa_throw`/`__cxa_rethrow`/`_Unwind_Resume` lower in effect position and cannot branch inline,
 /// and a bare `HSP-1` would underflow to a bogus slot and long-jump into garbage.
 fn synth_eh_unwind() -> Func {
+    let mut func = Func::default();
     // block0(base=0): k = *(base+EH_HSP_O); if k == 0 -> terminate() else unwind(hsp_addr, k, base)
-    let entry = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(EH_HSP_O as i64), // v1
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -6071,27 +5980,31 @@ fn synth_eh_unwind() -> Func {
                 a: 3,
                 b: 4,
             }, // v5 = k == 0
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 1, // terminate()
-            then_args: vec![],
-            else_blk: 2, // unwind(hsp_addr, k, base)
-            else_args: vec![2, 3, 0],
-        },
+        ]);
+        let _term = func.br_if(5, 1, &[], 2, &[2, 3, 0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // terminate(): an uncaught exception — trap (the on-ramp's `unreachable` is the clean fault).
-    let terminate = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![],
-        term: Terminator::Unreachable,
+    let terminate = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[]);
+        let _term = Terminator::Unreachable;
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // unwind(hsp_addr=0, k=1, base=2): *(hsp_addr) = k-1; longjmp(base+EH_BUFS_O + (k-1)*EH_SLOT, 1).
-    let unwind = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let unwind = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(1), // v3
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -6126,55 +6039,63 @@ fn synth_eh_unwind() -> Func {
                 b: 8,
             }, // v9 = buf = bufs_base + off
             Inst::ConstI32(1), // v10
-        ],
-        term: Terminator::LongJmp { buf: 9, val: 10 },
+        ]);
+        let _term = Terminator::LongJmp { buf: 9, val: 10 };
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params: vec![ValType::I64],
-        results: vec![],
-        blocks: vec![entry, terminate, unwind],
+    {
+        func.params = vec![ValType::I64];
+        func.results = vec![];
+        func.blocks = vec![entry, terminate, unwind];
+        func
     }
 }
 
 /// Synthesize `__temen_memcpy(dst:i64, src:i64, len:i64)`: a counted byte loop
 /// `for (i=0; i<len; i++) dst[i] = src[i]` (forward — caller guarantees no overlap, as `memcpy` does).
 fn synth_memcpy() -> Func {
+    let mut func = Func::default();
     use temen_ir::{LoadOp, StoreOp};
     let params = vec![ValType::I64, ValType::I64, ValType::I64];
     // block0(dst=0, src=1, len=2): i = 0; br loop(dst, src, len, i)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![Inst::ConstI64(0)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2, 3],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.br(1, &[0, 1, 2, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64];
     // loop(dst=0, src=1, len=2, i=3): cond = i <u len; br_if cond body done
-    let test = Block {
-        parent: 0,
-        params: loop_params.clone(),
-        insts: vec![Inst::IntCmp {
+    let test = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::LtU,
             a: 3,
             b: 2,
-        }],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 2,
-            then_args: vec![0, 1, 2, 3],
-            else_blk: 3,
-            else_args: vec![],
-        },
+        }]);
+        let _term = func.br_if(4, 2, &[0, 1, 2, 3], 3, &[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // body(dst=0, src=1, len=2, i=3): dst[i] = src[i]; br loop(dst, src, len, i+1)
-    let body = Block {
-        parent: 0,
-        params: loop_params,
-        insts: vec![
+    let body = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[
             Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
@@ -6205,22 +6126,31 @@ fn synth_memcpy() -> Func {
                 a: 3,
                 b: 7,
             }, // v8 = i + 1
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2, 8],
-        },
+        ]);
+        let _term = func.br(1, &[0, 1, 2, 8]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![],
-        term: Terminator::Return(vec![]),
+    let done = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![],
-        blocks: vec![entry, test, body, done],
+    {
+        func.params = params;
+        func.results = vec![];
+        func.blocks = vec![entry, test, body, done];
+        func
     }
 }
 
@@ -6231,42 +6161,43 @@ fn synth_memcpy() -> Func {
 /// either returns the difference or steps `i`. Backs `memcmp` *and* `bcmp` (a `bcmp` caller only tests
 /// `!= 0`, which this preserves).
 fn synth_memcmp() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64, ValType::I64, ValType::I64]; // a, b, len
                                                                  // block0(a=0, b=1, len=2): i = 0; br loop(a, b, len, i)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![Inst::ConstI64(0)], // v3 = i
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2, 3],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.br(1, &[0, 1, 2, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64]; // a, b, len, i
                                                                                     // loop(a=0, b=1, len=2, i=3): cond = i <u len; br_if cond → body, else → equal
-    let test = Block {
-        parent: 0,
-        params: loop_params.clone(),
-        insts: vec![Inst::IntCmp {
+    let test = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::LtU,
             a: 3,
             b: 2,
-        }], // v4
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 2, // body
-            then_args: vec![0, 1, 2, 3],
-            else_blk: 4, // equal
-            else_args: vec![],
-        },
+        }]);
+        let _term = func.br_if(4, 2, &[0, 1, 2, 3], 4, &[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // body(a=0, b=1, len=2, i=3): av = a[i]; bv = b[i]; if av != bv → diff(av,bv) else loop(.., i+1)
-    let body = Block {
-        parent: 0,
-        params: loop_params,
-        insts: vec![
+    let body = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[
             Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
@@ -6302,38 +6233,49 @@ fn synth_memcmp() -> Func {
                 a: 3,
                 b: 9,
             }, // v10 = i + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 3, // diff(av, bv)
-            then_args: vec![5, 7],
-            else_blk: 1, // loop(a, b, len, i+1)
-            else_args: vec![0, 1, 2, 10],
-        },
+        ]);
+        let _term = func.br_if(8, 3, &[5, 7], 1, &[0, 1, 2, 10]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // diff(av=0, bv=1): return av - bv (signed i32 difference of two unsigned bytes).
-    let diff = Block {
-        parent: 0,
-        params: vec![ValType::I32, ValType::I32],
-        insts: vec![Inst::IntBin {
+    let diff = {
+        let _params = func.push_types(&[ValType::I32, ValType::I32]);
+        let _insts = func.push_insts(&[Inst::IntBin {
             ty: IntTy::I32,
             op: BinOp::Sub,
             a: 0,
             b: 1,
-        }], // v2
-        term: Terminator::Return(vec![2]),
+        }]);
+        let _term = func.ret(&[2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // equal(): all bytes matched → 0.
-    let equal = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI32(0)], // v0
-        term: Terminator::Return(vec![0]),
+    let equal = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[Inst::ConstI32(0)]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I32],
-        blocks: vec![entry, test, body, diff, equal],
+    {
+        func.params = params;
+        func.results = vec![ValType::I32];
+        func.blocks = vec![entry, test, body, diff, equal];
+        func
     }
 }
 
@@ -6348,44 +6290,45 @@ fn synth_memcmp() -> Func {
 ///   notfound:             return 0
 /// ```
 fn synth_memchr() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64, ValType::I32, ValType::I64]; // s, c, n (matches the call ABI)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![Inst::IntBin {
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[Inst::IntBin {
             ty: IntTy::I64,
             op: BinOp::Add,
             a: 0,
             b: 2,
-        }], // v3 = end = s + n
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 3, 1], // loop(cur=s, end, c)
-        },
+        }]);
+        let _term = func.br(1, &[0, 3, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I32]; // cur, end, c
-    let test = Block {
-        parent: 0,
-        params: loop_params.clone(),
-        insts: vec![Inst::IntCmp {
+    let test = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::Eq,
             a: 0,
             b: 1,
-        }], // v3 = cur == end
-        term: Terminator::BrIf {
-            cond: 3,
-            then_blk: 4, // notfound
-            then_args: vec![],
-            else_blk: 2, // body
-            else_args: vec![0, 1, 2],
-        },
+        }]);
+        let _term = func.br_if(3, 4, &[], 2, &[0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let body = Block {
-        parent: 0,
-        params: loop_params,
-        insts: vec![
+    let body = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 0,
@@ -6411,31 +6354,42 @@ fn synth_memchr() -> Func {
                 a: 0,
                 b: 7,
             }, // v8 = cur + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 3, // found(cur)
-            then_args: vec![0],
-            else_blk: 1, // loop(cur+1, end, c)
-            else_args: vec![8, 1, 2],
-        },
+        ]);
+        let _term = func.br_if(6, 3, &[0], 1, &[8, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let found = Block {
-        parent: 0,
-        params: vec![ValType::I64], // p
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let found = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let notfound = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI64(0)], // v0
-        term: Terminator::Return(vec![0]),
+    let notfound = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, test, body, found, notfound],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, test, body, found, notfound];
+        func
     }
 }
 
@@ -6452,16 +6406,19 @@ fn synth_memchr() -> Func {
 ///   done(start):                           return start
 /// ```
 fn synth_utoa() -> Func {
+    let mut func = Func::default();
     use temen_ir::StoreOp;
     let params = vec![ValType::I64, ValType::I64, ValType::I64]; // value, base, bufend
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // loop(value=0, base=1, p=2)
     let i64bin = |op: BinOp, a: ValIdx, b: ValIdx| Inst::IntBin {
@@ -6470,10 +6427,9 @@ fn synth_utoa() -> Func {
         a,
         b,
     };
-    let lp = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let lp = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             i64bin(BinOp::RemU, 0, 1), // v3 = value % base
             Inst::Convert {
                 op: ConvOp::WrapI64,
@@ -6522,25 +6478,31 @@ fn synth_utoa() -> Func {
                 a: 15,
                 b: 16,
             }, // v17 = value' != 0
-        ],
-        term: Terminator::BrIf {
-            cond: 17,
-            then_blk: 1,
-            then_args: vec![15, 1, 14], // loop(value/base, base, p-1)
-            else_blk: 2,
-            else_args: vec![14], // done(p-1)
-        },
+        ]);
+        let _term = func.br_if(17, 1, &[15, 1, 14], 2, &[14]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64], // start
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, lp, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, lp, done];
+        func
     }
 }
 
@@ -6564,6 +6526,7 @@ fn synth_utoa() -> Func {
 ///   done(qlo,qhi,rlo,rhi):   return (qlo,qhi,rlo,rhi)
 /// ```
 fn synth_udivmod128() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Or, Shl, ShrU, Sub};
     use CmpOp::{Eq, GeU, GtU, LtU};
     let i64t = ValType::I64;
@@ -6572,35 +6535,32 @@ fn synth_udivmod128() -> Func {
 
     // entry(nlo=0, nhi=1, dlo=2, dhi=3): trap on a zero divisor, else seed the loop.
     let entry = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let dor = b.bin(Or, 2, 3); // dlo | dhi
         let dz = b.cmpi(Eq, dor, 0); // divisor == 0?
         let zero = b.k(0);
         // ge/lt etc. read `dlo`/`dhi` (2,3) again in the loop; pass them through.
-        b.block(
-            vec![i64t; 4],
-            Terminator::BrIf {
-                cond: dz,
-                then_blk: 1,
-                then_args: vec![],
-                else_blk: LOOP,
-                // loop(i=0, qlo=nlo, qhi=nhi, rlo=0, rhi=0, dlo, dhi)
-                else_args: vec![zero, 0, 1, zero, zero, 2, 3],
-            },
+        b.block_br_if(
+            &[i64t; 4],
+            dz,
+            1,
+            &[],
+            LOOP,
+            &[zero, 0, 1, zero, zero, 2, 3],
         )
     };
     // trap(): an `i64 / 0` raises DivByZero (i128 divide-by-zero, like the scalar path). Unreachable
     // return keeps the block well-formed.
     let trap = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let one = b.k(1);
         let z = b.k(0);
         let t = b.bin(temen_ir::BinOp::DivU, one, z); // traps
-        b.block(vec![], Terminator::Return(vec![t, t, t, t]))
+        b.block_ret(&[], &[t, t, t, t])
     };
     // loop(i=0, qlo=1, qhi=2, rlo=3, rhi=4, dlo=5, dhi=6).
     let lp = {
-        let mut b = Bdr::new(7);
+        let mut b = Bdr::new(&mut func, 7);
         // 256-bit left shift of [rhi:rlo:qhi:qlo] by one — each word's incoming bit0 is the prior
         // (lower) word's outgoing top bit.
         let car_rhi = b.bini(ShrU, 3, 63); // top bit of rlo → rhi bit0
@@ -6642,28 +6602,32 @@ fn synth_udivmod128() -> Func {
         // i + 1 < 128 ? loop : done
         let i1 = b.bini(Add, 0, 1);
         let cont = b.cmpi(LtU, i1, 128);
-        b.block(
-            vec![i64t; 7],
-            Terminator::BrIf {
-                cond: cont,
-                then_blk: LOOP,
-                then_args: vec![i1, q_lo2, nq_hi, r_lo2, r_hi2, 5, 6],
-                else_blk: DONE,
-                else_args: vec![q_lo2, nq_hi, r_lo2, r_hi2],
-            },
+        b.block_br_if(
+            &[i64t; 7],
+            cont,
+            LOOP,
+            &[i1, q_lo2, nq_hi, r_lo2, r_hi2, 5, 6],
+            DONE,
+            &[q_lo2, nq_hi, r_lo2, r_hi2],
         )
     };
     // done(qlo, qhi, rlo, rhi): return the pair-of-pairs.
-    let done = Block {
-        parent: 0,
-        params: vec![i64t; 4],
-        insts: vec![],
-        term: Terminator::Return(vec![0, 1, 2, 3]),
+    let done = {
+        let _params = func.push_types(&[i64t; 4]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0, 1, 2, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params: vec![i64t; 4],
-        results: vec![i64t; 4],
-        blocks: vec![entry, trap, lp, done],
+    {
+        func.params = vec![i64t; 4];
+        func.results = vec![i64t; 4];
+        func.blocks = vec![entry, trap, lp, done];
+        func
     }
 }
 
@@ -6677,21 +6641,23 @@ fn synth_udivmod128() -> Func {
 ///   done(len):           return len
 /// ```
 fn synth_strlen() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64]; // p
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 0], // loop(p, p)
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let lp = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64], // cur, start
-        insts: vec![
+    let lp = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 0,
@@ -6717,25 +6683,31 @@ fn synth_strlen() -> Func {
                 a: 0,
                 b: 1,
             }, // v7 = cur - start
-        ],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 1,
-            then_args: vec![6, 1], // loop(cur+1, start)
-            else_blk: 2,
-            else_args: vec![7], // done(cur-start)
-        },
+        ]);
+        let _term = func.br_if(4, 1, &[6, 1], 2, &[7]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64], // len
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, lp, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, lp, done];
+        func
     }
 }
 
@@ -6744,21 +6716,23 @@ fn synth_strlen() -> Func {
 /// as **unsigned `char`s** (`(unsigned char)a[i] - (unsigned char)b[i]`, matching glibc). Backs
 /// `strcmp` and (in the C locale) `strcoll`.
 fn synth_strcmp() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64, ValType::I64]; // a, b
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1], // loop(a, b)
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let lp = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64], // pa, pb
-        insts: vec![
+    let lp = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 0,
@@ -6807,25 +6781,31 @@ fn synth_strcmp() -> Func {
                 a: 1,
                 b: 9,
             }, // v11 = pb + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 1,
-            then_args: vec![10, 11], // loop(pa+1, pb+1)
-            else_blk: 2,
-            else_args: vec![4], // done(ca - cb)
-        },
+        ]);
+        let _term = func.br_if(8, 1, &[10, 11], 2, &[4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I32], // diff
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I32]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I32],
-        blocks: vec![entry, lp, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I32];
+        func.blocks = vec![entry, lp, done];
+        func
     }
 }
 
@@ -6834,40 +6814,41 @@ fn synth_strcmp() -> Func {
 /// else the first-mismatch difference). The `strcmp` analog with an index bound. Used by the stdlib
 /// (option/keyword matching in `lstrlib`/`lbaselib`).
 fn synth_strncmp() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64, ValType::I64, ValType::I64]; // a, b, n
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![Inst::ConstI64(0)], // v3 = i = 0
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2, 3],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.br(1, &[0, 1, 2, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // loop(a=0, b=1, n=2, i=3): while i < n
     let loop_params = vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64];
-    let test = Block {
-        parent: 0,
-        params: loop_params.clone(),
-        insts: vec![Inst::IntCmp {
+    let test = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[Inst::IntCmp {
             ty: IntTy::I64,
             op: CmpOp::LtU,
             a: 3,
             b: 2,
-        }], // v4 = i < n
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 2,
-            then_args: vec![0, 1, 2, 3],
-            else_blk: 3,
-            else_args: vec![], // ran out of bytes with no mismatch → equal
-        },
+        }]);
+        let _term = func.br_if(4, 2, &[0, 1, 2, 3], 3, &[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let body = Block {
-        parent: 0,
-        params: loop_params,
-        insts: vec![
+    let body = {
+        let _params = func.push_types(&loop_params);
+        let _insts = func.push_insts(&[
             Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
@@ -6922,31 +6903,42 @@ fn synth_strncmp() -> Func {
                 a: 3,
                 b: 13,
             }, // v14 = i + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 12,
-            then_blk: 1,
-            then_args: vec![0, 1, 2, 14], // loop(a, b, n, i+1)
-            else_blk: 4,
-            else_args: vec![8], // done(ca - cb)
-        },
+        ]);
+        let _term = func.br_if(12, 1, &[0, 1, 2, 14], 4, &[8]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let retz = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI32(0)],
-        term: Terminator::Return(vec![0]),
+    let retz = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[Inst::ConstI32(0)]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I32],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I32]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I32],
-        blocks: vec![entry, test, body, retz, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I32];
+        func.blocks = vec![entry, test, body, retz, done];
+        func
     }
 }
 
@@ -6954,12 +6946,12 @@ fn synth_strncmp() -> Func {
 /// NUL-terminated string `s`, or NULL. When `c == 0` this returns a pointer to the terminating NUL (C
 /// semantics): the byte test fires on the NUL itself.
 fn synth_strchr() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let params = vec![ValType::I64, ValType::I32]; // s, c
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(255), // v2
             Inst::IntBin {
                 ty: IntTy::I32,
@@ -6967,16 +6959,18 @@ fn synth_strchr() -> Func {
                 a: 1,
                 b: 2,
             }, // v3 = cc = c & 0xff
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 3], // loop(s, cc)
-        },
+        ]);
+        let _term = func.br(1, &[0, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let lp = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I32], // p, cc
-        insts: vec![
+    let lp = {
+        let _params = func.push_types(&[ValType::I64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 0,
@@ -7008,19 +7002,18 @@ fn synth_strchr() -> Func {
                 a: 0,
                 b: 7,
             }, // v8 = p + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 2,
-            then_args: vec![0, 1, 2], // finish(p, cc, ch)
-            else_blk: 1,
-            else_args: vec![8, 1], // loop(p+1, cc)
-        },
+        ]);
+        let _term = func.br_if(6, 2, &[0, 1, 2], 1, &[8, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let finish = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I32, ValType::I32], // p, cc, ch
-        insts: vec![
+    let finish = {
+        let _params = func.push_types(&[ValType::I64, ValType::I32, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::IntCmp {
                 ty: IntTy::I32,
                 op: CmpOp::Eq,
@@ -7033,34 +7026,43 @@ fn synth_strchr() -> Func {
                 a: 0,
                 b: 4,
             }, // v5 = hit ? p : NULL
-        ],
-        term: Terminator::Return(vec![5]),
+        ]);
+        let _term = func.ret(&[5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, lp, finish],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, lp, finish];
+        func
     }
 }
 
 /// Synthesize `__temen_strcpy(dst:i64, src:i64) -> i64` — copy the NUL-terminated string `src` into
 /// `dst` (including the terminator) and return the original `dst`. No overlap handling (C `strcpy`).
 fn synth_strcpy() -> Func {
+    let mut func = Func::default();
     use temen_ir::{LoadOp, StoreOp};
     let params = vec![ValType::I64, ValType::I64]; // dst, src
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 0], // loop(dst, src, orig=dst)
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1, 0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let lp = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64], // d, s, orig
-        insts: vec![
+    let lp = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::Load {
                 op: LoadOp::I32_8U,
                 addr: 1,
@@ -7092,25 +7094,31 @@ fn synth_strcpy() -> Func {
                 a: 1,
                 b: 6,
             }, // v8 = s + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 2,
-            then_args: vec![2], // done(orig)
-            else_blk: 1,
-            else_args: vec![7, 8, 2], // loop(d+1, s+1, orig)
-        },
+        ]);
+        let _term = func.br_if(5, 2, &[2], 1, &[7, 8, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64], // orig
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, lp, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, lp, done];
+        func
     }
 }
 
@@ -7118,6 +7126,7 @@ fn synth_strcpy() -> Func {
 /// consisting entirely of bytes in the NUL-terminated `set`. An inner loop scans `set` for each
 /// byte of `s`; the first `s` byte not found in `set` ends the span.
 fn synth_strspn() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let l8 = |addr: u32| Inst::Load {
         op: LoadOp::I32_8U,
@@ -7126,20 +7135,21 @@ fn synth_strspn() -> Func {
     };
     let params = vec![ValType::I64, ValType::I64]; // s, set
                                                    // block0 entry(s=0, set=1): outer(p=s, set, s0=s)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 0],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1, 0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block1 outer(p=0, set=1, s0=2)
-    let outer = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let outer = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             l8(0),             // v3 = cp = *p
             Inst::ConstI32(0), // v4
             Inst::IntCmp {
@@ -7148,26 +7158,25 @@ fn synth_strspn() -> Func {
                 a: 3,
                 b: 4,
             }, // v5 = cp == 0
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 4,
-            then_args: vec![0, 2], // done(p, s0)
-            else_blk: 2,
-            else_args: vec![1, 3, 0, 1, 2], // inner(q=set, cp, p, set, s0)
-        },
+        ]);
+        let _term = func.br_if(5, 4, &[0, 2], 2, &[1, 3, 0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block2 inner(q=0, cp=1, p=2, set=3, s0=4)
-    let inner = Block {
-        parent: 0,
-        params: vec![
+    let inner = {
+        let _params = func.push_types(&[
             ValType::I64,
             ValType::I32,
             ValType::I64,
             ValType::I64,
             ValType::I64,
-        ],
-        insts: vec![
+        ]);
+        let _insts = func.push_insts(&[
             l8(0),             // v5 = cq = *q
             Inst::ConstI32(0), // v6
             Inst::IntCmp {
@@ -7195,26 +7204,25 @@ fn synth_strspn() -> Func {
                 a: 0,
                 b: 10,
             }, // v11 = q + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 3,
-            then_args: vec![5, 1, 2, 3, 4], // inner_done(cq, cp, p, set, s0)
-            else_blk: 2,
-            else_args: vec![11, 1, 2, 3, 4], // inner(q+1, cp, p, set, s0)
-        },
+        ]);
+        let _term = func.br_if(9, 3, &[5, 1, 2, 3, 4], 2, &[11, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block3 inner_done(cq=0, cp=1, p=2, set=3, s0=4)
-    let inner_done = Block {
-        parent: 0,
-        params: vec![
+    let inner_done = {
+        let _params = func.push_types(&[
             ValType::I32,
             ValType::I32,
             ValType::I64,
             ValType::I64,
             ValType::I64,
-        ],
-        insts: vec![
+        ]);
+        let _insts = func.push_insts(&[
             Inst::IntCmp {
                 ty: IntTy::I32,
                 op: CmpOp::Eq,
@@ -7228,31 +7236,37 @@ fn synth_strspn() -> Func {
                 a: 2,
                 b: 6,
             }, // v7 = p + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 1,
-            then_args: vec![7, 3, 4], // outer(p+1, set, s0)  — cp was in set
-            else_blk: 4,
-            else_args: vec![2, 4], // done(p, s0)  — cp not in set
-        },
+        ]);
+        let _term = func.br_if(5, 1, &[7, 3, 4], 4, &[2, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block4 done(p=0, s0=1)
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![Inst::IntBin {
+    let done = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[Inst::IntBin {
             ty: IntTy::I64,
             op: BinOp::Sub,
             a: 0,
             b: 1,
-        }], // v2 = p - s0
-        term: Terminator::Return(vec![2]),
+        }]);
+        let _term = func.ret(&[2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, outer, inner, inner_done, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, outer, inner, inner_done, done];
+        func
     }
 }
 
@@ -7260,6 +7274,7 @@ fn synth_strspn() -> Func {
 /// containing **no** byte from the NUL-terminated `set` (the complement of [`synth_strcspn`]'s
 /// sibling `__temen_strspn`: identical outer/inner scan, inverted continue condition).
 fn synth_strcspn() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let l8 = |addr: u32| Inst::Load {
         op: LoadOp::I32_8U,
@@ -7268,20 +7283,21 @@ fn synth_strcspn() -> Func {
     };
     let params = vec![ValType::I64, ValType::I64]; // s, set
                                                    // block0 entry(s=0, set=1): outer(p=s, set, s0=s)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 0],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1, 0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block1 outer(p=0, set=1, s0=2)
-    let outer = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let outer = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             l8(0),             // v3 = cp = *p
             Inst::ConstI32(0), // v4
             Inst::IntCmp {
@@ -7290,26 +7306,25 @@ fn synth_strcspn() -> Func {
                 a: 3,
                 b: 4,
             }, // v5 = cp == 0
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 4,
-            then_args: vec![0, 2], // done(p, s0)
-            else_blk: 2,
-            else_args: vec![1, 3, 0, 1, 2], // inner(q=set, cp, p, set, s0)
-        },
+        ]);
+        let _term = func.br_if(5, 4, &[0, 2], 2, &[1, 3, 0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block2 inner(q=0, cp=1, p=2, set=3, s0=4)
-    let inner = Block {
-        parent: 0,
-        params: vec![
+    let inner = {
+        let _params = func.push_types(&[
             ValType::I64,
             ValType::I32,
             ValType::I64,
             ValType::I64,
             ValType::I64,
-        ],
-        insts: vec![
+        ]);
+        let _insts = func.push_insts(&[
             l8(0),             // v5 = cq = *q
             Inst::ConstI32(0), // v6
             Inst::IntCmp {
@@ -7337,27 +7352,26 @@ fn synth_strcspn() -> Func {
                 a: 0,
                 b: 10,
             }, // v11 = q + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 3,
-            then_args: vec![5, 1, 2, 3, 4], // inner_done(cq, cp, p, set, s0)
-            else_blk: 2,
-            else_args: vec![11, 1, 2, 3, 4], // inner(q+1, cp, p, set, s0)
-        },
+        ]);
+        let _term = func.br_if(9, 3, &[5, 1, 2, 3, 4], 2, &[11, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block3 inner_done(cq=0, cp=1, p=2, set=3, s0=4) — the inversion vs `strspn`: a match means
     // `cp` IS in `set`, which for strCspn ENDS the run; no match continues the outer scan.
-    let inner_done = Block {
-        parent: 0,
-        params: vec![
+    let inner_done = {
+        let _params = func.push_types(&[
             ValType::I32,
             ValType::I32,
             ValType::I64,
             ValType::I64,
             ValType::I64,
-        ],
-        insts: vec![
+        ]);
+        let _insts = func.push_insts(&[
             Inst::IntCmp {
                 ty: IntTy::I32,
                 op: CmpOp::Eq,
@@ -7371,31 +7385,37 @@ fn synth_strcspn() -> Func {
                 a: 2,
                 b: 6,
             }, // v7 = p + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 4,
-            then_args: vec![2, 4], // done(p, s0)  — cp in set: the run ends here
-            else_blk: 1,
-            else_args: vec![7, 3, 4], // outer(p+1, set, s0)  — cp not in set: keep scanning
-        },
+        ]);
+        let _term = func.br_if(5, 4, &[2, 4], 1, &[7, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block4 done(p=0, s0=1)
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![Inst::IntBin {
+    let done = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[Inst::IntBin {
             ty: IntTy::I64,
             op: BinOp::Sub,
             a: 0,
             b: 1,
-        }], // v2 = p - s0
-        term: Terminator::Return(vec![2]),
+        }]);
+        let _term = func.ret(&[2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, outer, inner, inner_done, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, outer, inner, inner_done, done];
+        func
     }
 }
 
@@ -7403,6 +7423,7 @@ fn synth_strcspn() -> Func {
 /// `(unsigned char)c` in `s`, or NULL; `c == 0` finds the terminating NUL (C semantics). One forward
 /// scan tracking the most recent match (no second pass), select-updated per byte.
 fn synth_strrchr() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let l8 = |addr: u32| Inst::Load {
         op: LoadOp::I32_8U,
@@ -7411,10 +7432,9 @@ fn synth_strrchr() -> Func {
     };
     let params = vec![ValType::I64, ValType::I32]; // s, c
                                                    // block0 entry(s=0, c=1): loop(p=s, c8=c&255, best=NULL)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(255), // v2
             Inst::IntBin {
                 ty: IntTy::I32,
@@ -7423,17 +7443,19 @@ fn synth_strrchr() -> Func {
                 b: 2,
             }, // v3 = c8
             Inst::ConstI64(0),   // v4 = best = NULL
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 3, 4],
-        },
+        ]);
+        let _term = func.br(1, &[0, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block1 loop(p=0, c8=1, best=2)
-    let scan = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I32, ValType::I64],
-        insts: vec![
+    let scan = {
+        let _params = func.push_types(&[ValType::I64, ValType::I32, ValType::I64]);
+        let _insts = func.push_insts(&[
             l8(0), // v3 = cp = *p
             Inst::IntCmp {
                 ty: IntTy::I32,
@@ -7460,32 +7482,39 @@ fn synth_strrchr() -> Func {
                 a: 0,
                 b: 8,
             }, // v9 = p + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 7,
-            then_blk: 2,
-            then_args: vec![5], // done(newbest)
-            else_blk: 1,
-            else_args: vec![9, 1, 5], // loop(p+1, c8, newbest)
-        },
+        ]);
+        let _term = func.br_if(7, 2, &[5], 1, &[9, 1, 5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block2 done(best=0)
-    let done = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let done = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, scan, done],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, scan, done];
+        func
     }
 }
 
 /// Synthesize `__temen_strpbrk(s:i64, set:i64) -> i64` — a pointer to the first byte of `s` that is in
 /// the NUL-terminated `set`, or NULL if none. An inner loop scans `set` for each byte of `s`.
 fn synth_strpbrk() -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let l8 = |addr: u32| Inst::Load {
         op: LoadOp::I32_8U,
@@ -7494,20 +7523,21 @@ fn synth_strpbrk() -> Func {
     };
     let params = vec![ValType::I64, ValType::I64]; // s, set
                                                    // block0 entry(s=0, set=1): outer(p=s, set)
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1],
-        },
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[]);
+        let _term = func.br(1, &[0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block1 outer(p=0, set=1)
-    let outer = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let outer = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             l8(0),             // v2 = cp = *p
             Inst::ConstI32(0), // v3
             Inst::IntCmp {
@@ -7516,20 +7546,19 @@ fn synth_strpbrk() -> Func {
                 a: 2,
                 b: 3,
             }, // v4 = cp == 0
-        ],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 5,
-            then_args: vec![], // retnull
-            else_blk: 2,
-            else_args: vec![1, 2, 0, 1], // inner(q=set, cp, p, set)
-        },
+        ]);
+        let _term = func.br_if(4, 5, &[], 2, &[1, 2, 0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block2 inner(q=0, cp=1, p=2, set=3)
-    let inner = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I32, ValType::I64, ValType::I64],
-        insts: vec![
+    let inner = {
+        let _params = func.push_types(&[ValType::I64, ValType::I32, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             l8(0),             // v4 = cq = *q
             Inst::ConstI32(0), // v5
             Inst::IntCmp {
@@ -7557,20 +7586,19 @@ fn synth_strpbrk() -> Func {
                 a: 0,
                 b: 9,
             }, // v10 = q + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 3,
-            then_args: vec![7, 2, 3], // inner_done(match, p, set)
-            else_blk: 2,
-            else_args: vec![10, 1, 2, 3], // inner(q+1, cp, p, set)
-        },
+        ]);
+        let _term = func.br_if(8, 3, &[7, 2, 3], 2, &[10, 1, 2, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block3 inner_done(match=0, p=1, set=2)
-    let inner_done = Block {
-        parent: 0,
-        params: vec![ValType::I32, ValType::I64, ValType::I64],
-        insts: vec![
+    let inner_done = {
+        let _params = func.push_types(&[ValType::I32, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(1), // v3
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -7578,33 +7606,44 @@ fn synth_strpbrk() -> Func {
                 a: 1,
                 b: 3,
             }, // v4 = p + 1
-        ],
-        term: Terminator::BrIf {
-            cond: 0,
-            then_blk: 4,
-            then_args: vec![1], // found(p)
-            else_blk: 1,
-            else_args: vec![4, 2], // outer(p+1, set)
-        },
+        ]);
+        let _term = func.br_if(0, 4, &[1], 1, &[4, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block4 found(p=0)
-    let found = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
+    let found = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block5 retnull()
-    let retnull = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI64(0)], // v0
-        term: Terminator::Return(vec![0]),
+    let retnull = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::I64],
-        blocks: vec![entry, outer, inner, inner_done, found, retnull],
+    {
+        func.params = params;
+        func.results = vec![ValType::I64];
+        func.blocks = vec![entry, outer, inner, inner_done, found, retnull];
+        func
     }
 }
 
@@ -7615,15 +7654,22 @@ fn synth_strpbrk() -> Func {
 /// transcendentals (`pow`/`fmod`/…) require matching a specific host libm — an architecture decision
 /// (host-libm delegation) tracked separately; until then this keeps the module honest and translating.
 fn synth_trap_stub(params: Vec<ValType>, results: Vec<ValType>) -> Func {
-    Func {
-        params: params.clone(),
-        results,
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![],
-            term: Terminator::Unreachable,
-        }],
+    let mut func = Func::default();
+    {
+        func.params = params.clone();
+        func.results = results;
+        func.blocks = vec![{
+            let _params = func.push_types(&params);
+            let _insts = func.push_insts(&[]);
+            let _term = Terminator::Unreachable;
+            Block {
+                parent: 0,
+                params: _params,
+                insts: _insts,
+                term: _term,
+            }
+        }];
+        func
     }
 }
 
@@ -7631,16 +7677,23 @@ fn synth_trap_stub(params: Vec<ValType>, results: Vec<ValType>) -> Func {
 /// libc function whose *value* does not affect a deterministic result (e.g. `time()` as the `makeseed`
 /// RNG source: the seed only perturbs hash iteration order, not computed results).
 fn synth_const_i64(params: Vec<ValType>, val: i64) -> Func {
+    let mut func = Func::default();
     let nparams = params.len() as u32;
-    Func {
-        params: params.clone(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![Inst::ConstI64(val)], // value index `nparams`
-            term: Terminator::Return(vec![nparams]),
-        }],
+    {
+        func.params = params.clone();
+        func.results = vec![ValType::I64];
+        func.blocks = vec![{
+            let _params = func.push_types(&params);
+            let _insts = func.push_insts(&[Inst::ConstI64(val)]);
+            let _term = func.ret(&[nparams]);
+            Block {
+                parent: 0,
+                params: _params,
+                insts: _insts,
+                term: _term,
+            }
+        }];
+        func
     }
 }
 
@@ -7649,6 +7702,7 @@ fn synth_const_i64(params: Vec<ValType>, val: i64) -> Func {
 /// `2^n` built directly from the exponent field. Bit-exact to libc (the IEEE multiplies carry the
 /// rounding, incl. overflow→±inf and gradual underflow→denormal/0). `ldexp` ≡ `scalbn` for `double`.
 fn synth_ldexp() -> Func {
+    let mut func = Func::default();
     // 2^1023 and 2^-969 (= 2^-1022 · 2^53) as raw double bit patterns (exponent field only).
     const TWO_P1023: i64 = 0x7FE0000000000000u64 as i64;
     const TWO_M969: i64 = 0x0360000000000000;
@@ -7664,10 +7718,9 @@ fn synth_ldexp() -> Func {
     };
     let params = vec![ValType::F64, ValType::I32]; // x, n
                                                    // block0 entry(x=0, n=1): n>1023 → hi1; else chk_lo
-    let entry = Block {
-        parent: 0,
-        params: params.clone(),
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&params);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(1023), // v2
             Inst::IntCmp {
                 ty: IntTy::I32,
@@ -7675,20 +7728,19 @@ fn synth_ldexp() -> Func {
                 a: 1,
                 b: 2,
             }, // v3 = n > 1023
-        ],
-        term: Terminator::BrIf {
-            cond: 3,
-            then_blk: 2,
-            then_args: vec![0, 1],
-            else_blk: 1,
-            else_args: vec![0, 1],
-        },
+        ]);
+        let _term = func.br_if(3, 2, &[0, 1], 1, &[0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block1 chk_lo(x=0, n=1): n < -1022 → lo1; else finish
-    let chk_lo = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let chk_lo = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(-1022), // v2
             Inst::IntCmp {
                 ty: IntTy::I32,
@@ -7696,20 +7748,19 @@ fn synth_ldexp() -> Func {
                 a: 1,
                 b: 2,
             }, // v3 = n < -1022
-        ],
-        term: Terminator::BrIf {
-            cond: 3,
-            then_blk: 4,
-            then_args: vec![0, 1],
-            else_blk: 6,
-            else_args: vec![0, 1],
-        },
+        ]);
+        let _term = func.br_if(3, 4, &[0, 1], 6, &[0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block2 hi1(x=0, n=1): y = x·2^1023; m = n-1023; m>1023 → hi2 else finish
-    let hi1 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let hi1 = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(TWO_P1023), // v2
             reinterp(2),               // v3 = 2^1023
             fmul(0, 3),                // v4 = y
@@ -7727,20 +7778,19 @@ fn synth_ldexp() -> Func {
                 a: 6,
                 b: 7,
             }, // v8 = m > 1023
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 3,
-            then_args: vec![4, 6],
-            else_blk: 6,
-            else_args: vec![4, 6],
-        },
+        ]);
+        let _term = func.br_if(8, 3, &[4, 6], 6, &[4, 6]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block3 hi2(y=0, m=1): y·2^1023; clamp m-1023 to 1023; → finish
-    let hi2 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let hi2 = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(TWO_P1023), // v2
             reinterp(2),               // v3
             fmul(0, 3),                // v4 = y2
@@ -7763,17 +7813,19 @@ fn synth_ldexp() -> Func {
                 a: 7,
                 b: 6,
             }, // v9 = min(m-1023, 1023)
-        ],
-        term: Terminator::Br {
-            target: 6,
-            args: vec![4, 9],
-        },
+        ]);
+        let _term = func.br(6, &[4, 9]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block4 lo1(x=0, n=1): y = x·2^-969; m = n+969; m<-1022 → lo2 else finish
-    let lo1 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let lo1 = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(TWO_M969), // v2
             reinterp(2),              // v3 = 2^-969
             fmul(0, 3),               // v4 = y
@@ -7791,20 +7843,19 @@ fn synth_ldexp() -> Func {
                 a: 6,
                 b: 7,
             }, // v8 = m < -1022
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 5,
-            then_args: vec![4, 6],
-            else_blk: 6,
-            else_args: vec![4, 6],
-        },
+        ]);
+        let _term = func.br_if(8, 5, &[4, 6], 6, &[4, 6]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block5 lo2(y=0, m=1): y·2^-969; clamp m+969 to -1022; → finish
-    let lo2 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let lo2 = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(TWO_M969), // v2
             reinterp(2),              // v3
             fmul(0, 3),               // v4 = y2
@@ -7827,17 +7878,19 @@ fn synth_ldexp() -> Func {
                 a: 7,
                 b: 6,
             }, // v9 = max(m+969, -1022)
-        ],
-        term: Terminator::Br {
-            target: 6,
-            args: vec![4, 9],
-        },
+        ]);
+        let _term = func.br(6, &[4, 9]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // block6 finish(y=0, m=1): return y · 2^m, 2^m built from the (0x3ff+m) exponent field
-    let finish = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I32],
-        insts: vec![
+    let finish = {
+        let _params = func.push_types(&[ValType::F64, ValType::I32]);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(1023), // v2
             Inst::IntBin {
                 ty: IntTy::I32,
@@ -7858,13 +7911,20 @@ fn synth_ldexp() -> Func {
             }, // v6 = bits
             reinterp(6),          // v7 = 2^m
             fmul(0, 7),           // v8 = y · 2^m
-        ],
-        term: Terminator::Return(vec![8]),
+        ]);
+        let _term = func.ret(&[8]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
-    Func {
-        params,
-        results: vec![ValType::F64],
-        blocks: vec![entry, chk_lo, hi1, hi2, lo1, lo2, finish],
+    {
+        func.params = params;
+        func.results = vec![ValType::F64];
+        func.blocks = vec![entry, chk_lo, hi1, hi2, lo1, lo2, finish];
+        func
     }
 }
 
@@ -7881,6 +7941,7 @@ fn synth_ldexp() -> Func {
 /// ```
 /// Five blocks: classify → (finite | special); finite → (subnormal-normalize | mantissa-pack).
 fn synth_frexp() -> Func {
+    let mut func = Func::default();
     use temen_ir::StoreOp;
     let reinterp_to_f = |a: u32| Inst::Cast {
         op: CastOp::ReinterpI64F64,
@@ -7910,10 +7971,9 @@ fn synth_frexp() -> Func {
     };
 
     // block0 entry(x=v0:f64, eptr=v1:i64): classify finite-and-nonzero vs special (zero/inf/nan).
-    let entry = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I64],
-        insts: vec![
+    let entry = {
+        let _params = func.push_types(&[ValType::F64, ValType::I64]);
+        let _insts = func.push_insts(&[
             reinterp_to_i(0),      // v2 = ix (raw bits of x)
             Inst::ConstI64(52),    // v3
             shru(2, 3),            // v4 = ix >> 52
@@ -7941,21 +8001,20 @@ fn synth_frexp() -> Func {
                 a: 8,
                 b: 12,
             }, // v13 = finite && nonzero
-        ],
-        term: Terminator::BrIf {
-            cond: 13,
-            then_blk: 1, // finite(x, ix, ex, eptr)
-            then_args: vec![0, 2, 6, 1],
-            else_blk: 2, // special(x, eptr)
-            else_args: vec![0, 1],
-        },
+        ]);
+        let _term = func.br_if(13, 1, &[0, 2, 6, 1], 2, &[0, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block1 finite(x=v0:f64, ix=v1:i64, ex=v2:i64, eptr=v3:i64): subnormal → normalize; else pack.
-    let finite = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let finite = {
+        let _params = func.push_types(&[ValType::F64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(0), // v4
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -7965,21 +8024,20 @@ fn synth_frexp() -> Func {
             }, // v5 = (ex == 0) subnormal?  → i32
             Inst::ConstI64(1022), // v6
             sub(2, 6),         // v7 = e = ex - 1022
-        ],
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 3, // sub(x, eptr)
-            then_args: vec![0, 3],
-            else_blk: 4, // pack(ix, e, eptr)
-            else_args: vec![1, 7, 3],
-        },
+        ]);
+        let _term = func.br_if(5, 3, &[0, 3], 4, &[1, 7, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block2 special(x=v0:f64, eptr=v1:i64): *eptr = 0; return x + x (quiets/signals NaN, ±0/±inf pass).
-    let special = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I64],
-        insts: vec![
+    let special = {
+        let _params = func.push_types(&[ValType::F64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI32(0), // v2
             Inst::Store {
                 op: StoreOp::I32,
@@ -7993,15 +8051,20 @@ fn synth_frexp() -> Func {
                 a: 0,
                 b: 0,
             }, // v3 = x + x
-        ],
-        term: Terminator::Return(vec![3]),
+        ]);
+        let _term = func.ret(&[3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block3 sub(x=v0:f64, eptr=v1:i64): scale by 2^54 into the normal range, recompute ex and e.
-    let sub_blk = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::I64],
-        insts: vec![
+    let sub_blk = {
+        let _params = func.push_types(&[ValType::F64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(0x4350_0000_0000_0000), // v2 = bits(2^54)
             reinterp_to_f(2),                      // v3 = 2^54
             Inst::FBin {
@@ -8017,19 +8080,21 @@ fn synth_frexp() -> Func {
             and(7, 8),                             // v9 = ex2
             Inst::ConstI64(1076),                  // v10 = 1022 + 54
             sub(9, 10),                            // v11 = e2 = ex2 - 1076
-        ],
-        term: Terminator::Br {
-            target: 4, // pack(ix2, e2, eptr)
-            args: vec![5, 11, 1],
-        },
+        ]);
+        let _term = func.br(4, &[5, 11, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block4 pack(ix=v0:i64, e=v1:i64, eptr=v2:i64): set the biased exponent to 0x3fe (m ∈ [0.5,1)),
     // store e (as int), return the reconstructed mantissa.
-    let pack = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let pack = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(0x800f_ffff_ffff_ffffu64 as i64), // v3 = sign|mantissa mask
             and(0, 3),                                       // v4 = ix & mask
             Inst::ConstI64(0x3fe0_0000_0000_0000),           // v5 = exponent field for 0.5
@@ -8050,14 +8115,21 @@ fn synth_frexp() -> Func {
                 value: 8,
                 offset: 0,
             }, // *eptr = e (no value)
-        ],
-        term: Terminator::Return(vec![7]),
+        ]);
+        let _term = func.ret(&[7]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
-    Func {
-        params: vec![ValType::F64, ValType::I64],
-        results: vec![ValType::F64],
-        blocks: vec![entry, finite, special, sub_blk, pack],
+    {
+        func.params = vec![ValType::F64, ValType::I64];
+        func.results = vec![ValType::F64];
+        func.blocks = vec![entry, finite, special, sub_blk, pack];
+        func
     }
 }
 
@@ -8078,6 +8150,7 @@ fn synth_frexp() -> Func {
 /// ```
 /// `sign(x)*0` is built as `reinterpret(sx<<63)` (±0). All arithmetic is on the raw `i64` bit images.
 fn synth_fmod() -> Func {
+    let mut func = Func::default();
     const MANT: i64 = 0x000f_ffff_ffff_ffff; // -1ULL >> 12 (52-bit mantissa mask)
     const IMPLICIT: i64 = 0x0010_0000_0000_0000; // 1 << 52 (the hidden mantissa bit)
     const ABS: i64 = 0x7fff_ffff_ffff_ffff; // sign-clearing mask
@@ -8142,10 +8215,9 @@ fn synth_fmod() -> Func {
     };
 
     // 0 entry(x=v0:f64, y=v1:f64)
-    let b0 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::F64],
-        insts: vec![
+    let b0 = {
+        let _params = func.push_types(&[ValType::F64, ValType::F64]);
+        let _insts = func.push_insts(&[
             to_i(0),                 // v2 = ux
             to_i(1),                 // v3 = uy
             ci(52),                  // v4
@@ -8167,423 +8239,451 @@ fn synth_fmod() -> Func {
             cmp(CmpOp::Eq, 7, 6),    // v20 = (ex == 0x7ff)  xinf/xnan
             or_i32(15, 19),          // v21
             or_i32(21, 20),          // v22 = special
-        ],
-        term: Terminator::BrIf {
-            cond: 22,
-            then_blk: 1,
-            then_args: vec![0, 1],
-            else_blk: 2,
-            else_args: vec![2, 3, 7, 9, 11],
-        },
+        ]);
+        let _term = func.br_if(22, 1, &[0, 1], 2, &[2, 3, 7, 9, 11]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 1 special(x=v0, y=v1): (x*y)/(x*y) → NaN
-    let b1 = Block {
-        parent: 0,
-        params: vec![ValType::F64, ValType::F64],
-        insts: vec![
+    let b1 = {
+        let _params = func.push_types(&[ValType::F64, ValType::F64]);
+        let _insts = func.push_insts(&[
             fbin(FBinOp::Mul, 0, 1), // v2 = x*y
             fbin(FBinOp::Div, 2, 2), // v3
-        ],
-        term: Terminator::Return(vec![3]),
+        ]);
+        let _term = func.ret(&[3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 2 magcmp(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
-    let b2 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b2 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(1),                 // v5
             shl(0, 5),             // v6 = ux<<1
             shl(1, 5),             // v7 = uy<<1
             cmp(CmpOp::LeU, 6, 7), // v8 = ux<<1 <= uy<<1
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 3, // lecase(ux,uy,sx,ux1,uy1)
-            then_args: vec![0, 1, 4, 6, 7],
-            else_blk: 6, // normx_check(ux,uy,ex,ey,sx)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br_if(8, 3, &[0, 1, 4, 6, 7], 6, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 3 lecase(ux=v0, uy=v1, sx=v2, ux1=v3, uy1=v4)
-    let b3 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![cmp(CmpOp::Eq, 3, 4)], // v5 = (|x| == |y|)
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 5, // retzero(sx)
-            then_args: vec![2],
-            else_blk: 4, // retx(ux)
-            else_args: vec![0],
-        },
+    let b3 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[cmp(CmpOp::Eq, 3, 4)]);
+        let _term = func.br_if(5, 5, &[2], 4, &[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 4 retx(ux=v0): return reinterpret(ux)
-    let b4 = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![to_f(0)], // v1
-        term: Terminator::Return(vec![1]),
+    let b4 = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[to_f(0)]);
+        let _term = func.ret(&[1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 5 retzero(sx=v0): return reinterpret(sx<<63)  (±0)
-    let b5 = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![ci(63), shl(0, 1), to_f(2)], // v1,v2,v3
-        term: Terminator::Return(vec![3]),
+    let b5 = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[ci(63), shl(0, 1), to_f(2)]);
+        let _term = func.ret(&[3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 6 normx_check(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
-    let b6 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b6 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(0),                // v5
             cmp(CmpOp::Eq, 2, 5), // v6 = (ex == 0) subnormal x
             ci(12),               // v7
             shl(0, 7),            // v8 = ux<<12 (loop seed)
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 8, // normx_loop_head(ux,i,uy,ex,ey,sx)
-            then_args: vec![0, 8, 1, 2, 3, 4],
-            else_blk: 7, // normx_normal(ux,uy,ex,ey,sx)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br_if(6, 8, &[0, 8, 1, 2, 3, 4], 7, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 7 normx_normal(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): set the implicit bit
-    let b7 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b7 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(MANT),     // v5
             and(0, 5),    // v6
             ci(IMPLICIT), // v7
             or(6, 7),     // v8 = normalized ux
-        ],
-        term: Terminator::Br {
-            target: 11, // normy_check(ux,uy,ex,ey,sx)
-            args: vec![8, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br(11, &[8, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 8 normx_loop_head(ux=v0, i=v1, uy=v2, ex=v3, ey=v4, sx=v5)
-    let b8 = Block {
-        parent: 0,
-        params: p6(),
-        insts: vec![
+    let b8 = {
+        let _params = func.push_types(&p6());
+        let _insts = func.push_insts(&[
             ci(63),               // v6
             shru(1, 6),           // v7 = i>>63
             ci(0),                // v8
             cmp(CmpOp::Eq, 7, 8), // v9 = (i>>63 == 0) → keep looping
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 9, // body(ux,i,uy,ex,ey,sx)
-            then_args: vec![0, 1, 2, 3, 4, 5],
-            else_blk: 10, // done(ux,ex,uy,ey,sx)
-            else_args: vec![0, 3, 2, 4, 5],
-        },
+        ]);
+        let _term = func.br_if(9, 9, &[0, 1, 2, 3, 4, 5], 10, &[0, 3, 2, 4, 5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 9 normx_loop_body(ux=v0, i=v1, uy=v2, ex=v3, ey=v4, sx=v5): ex--, i<<=1
-    let b9 = Block {
-        parent: 0,
-        params: p6(),
-        insts: vec![
+    let b9 = {
+        let _params = func.push_types(&p6());
+        let _insts = func.push_insts(&[
             ci(1),     // v6
             sub(3, 6), // v7 = ex-1
             shl(1, 6), // v8 = i<<1
-        ],
-        term: Terminator::Br {
-            target: 8,
-            args: vec![0, 8, 2, 7, 4, 5],
-        },
+        ]);
+        let _term = func.br(8, &[0, 8, 2, 7, 4, 5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 10 normx_loop_done(ux=v0, ex=v1, uy=v2, ey=v3, sx=v4): ux <<= 1-ex
-    let b10 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b10 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(1),     // v5
             sub(5, 1), // v6 = 1-ex
             shl(0, 6), // v7 = ux << (1-ex)
-        ],
-        term: Terminator::Br {
-            target: 11, // normy_check(ux,uy,ex,ey,sx)
-            args: vec![7, 2, 1, 3, 4],
-        },
+        ]);
+        let _term = func.br(11, &[7, 2, 1, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 11 normy_check(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
-    let b11 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b11 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(0),                // v5
             cmp(CmpOp::Eq, 3, 5), // v6 = (ey == 0) subnormal y
             ci(12),               // v7
             shl(1, 7),            // v8 = uy<<12 (loop seed)
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 13, // normy_loop_head(ux,uy,i,ex,ey,sx)
-            then_args: vec![0, 1, 8, 2, 3, 4],
-            else_blk: 12, // normy_normal(ux,uy,ex,ey,sx)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br_if(6, 13, &[0, 1, 8, 2, 3, 4], 12, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 12 normy_normal(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4)
-    let b12 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b12 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(MANT),     // v5
             and(1, 5),    // v6
             ci(IMPLICIT), // v7
             or(6, 7),     // v8 = normalized uy
-        ],
-        term: Terminator::Br {
-            target: 16, // mainloop_head(ux,uy,ex,ey,sx)
-            args: vec![0, 8, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br(16, &[0, 8, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 13 normy_loop_head(ux=v0, uy=v1, i=v2, ex=v3, ey=v4, sx=v5)
-    let b13 = Block {
-        parent: 0,
-        params: p6(),
-        insts: vec![
+    let b13 = {
+        let _params = func.push_types(&p6());
+        let _insts = func.push_insts(&[
             ci(63),               // v6
             shru(2, 6),           // v7 = i>>63
             ci(0),                // v8
             cmp(CmpOp::Eq, 7, 8), // v9
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 14, // body(ux,uy,i,ex,ey,sx)
-            then_args: vec![0, 1, 2, 3, 4, 5],
-            else_blk: 15, // done(ux,uy,ey,ex,sx)
-            else_args: vec![0, 1, 4, 3, 5],
-        },
+        ]);
+        let _term = func.br_if(9, 14, &[0, 1, 2, 3, 4, 5], 15, &[0, 1, 4, 3, 5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 14 normy_loop_body(ux=v0, uy=v1, i=v2, ex=v3, ey=v4, sx=v5): ey--, i<<=1
-    let b14 = Block {
-        parent: 0,
-        params: p6(),
-        insts: vec![
+    let b14 = {
+        let _params = func.push_types(&p6());
+        let _insts = func.push_insts(&[
             ci(1),     // v6
             sub(4, 6), // v7 = ey-1
             shl(2, 6), // v8 = i<<1
-        ],
-        term: Terminator::Br {
-            target: 13,
-            args: vec![0, 1, 8, 3, 7, 5],
-        },
+        ]);
+        let _term = func.br(13, &[0, 1, 8, 3, 7, 5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 15 normy_loop_done(ux=v0, uy=v1, ey=v2, ex=v3, sx=v4): uy <<= 1-ey
-    let b15 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b15 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(1),     // v5
             sub(5, 2), // v6 = 1-ey
             shl(1, 6), // v7 = uy << (1-ey)
-        ],
-        term: Terminator::Br {
-            target: 16, // mainloop_head(ux,uy,ex,ey,sx)
-            args: vec![0, 7, 3, 2, 4],
-        },
+        ]);
+        let _term = func.br(16, &[0, 7, 3, 2, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 16 mainloop_head(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): while ex > ey
-    let b16 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![cmp(CmpOp::GtS, 2, 3)], // v5 = ex > ey
-        term: Terminator::BrIf {
-            cond: 5,
-            then_blk: 17, // body(ux,uy,ex,ey,sx)
-            then_args: vec![0, 1, 2, 3, 4],
-            else_blk: 20, // postsub(ux,uy,ex,ey,sx)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+    let b16 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[cmp(CmpOp::GtS, 2, 3)]);
+        let _term = func.br_if(5, 17, &[0, 1, 2, 3, 4], 20, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 17 mainloop_body(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): i = ux-uy; classify
-    let b17 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b17 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             sub(0, 1),            // v5 = i
             ci(63),               // v6
             shru(5, 6),           // v7 = i>>63
             ci(0),                // v8
             cmp(CmpOp::Eq, 7, 8), // v9 = (i >= 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 18, // nonneg(i,uy,ex,ey,sx)
-            then_args: vec![5, 1, 2, 3, 4],
-            else_blk: 19, // shift(ux,uy,ex,ey,sx)  (i<0: ux unchanged)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br_if(9, 18, &[5, 1, 2, 3, 4], 19, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 18 mb_nonneg(i=v0, uy=v1, ex=v2, ey=v3, sx=v4): if i==0 → ±0 else ux=i, shift
-    let b18 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b18 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(0),                // v5
             cmp(CmpOp::Eq, 0, 5), // v6 = (i == 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 5, // retzero(sx)
-            then_args: vec![4],
-            else_blk: 19, // shift(ux=i,uy,ex,ey,sx)
-            else_args: vec![0, 1, 2, 3, 4],
-        },
+        ]);
+        let _term = func.br_if(6, 5, &[4], 19, &[0, 1, 2, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 19 mb_shift(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): ux<<=1; ex--
-    let b19 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b19 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             ci(1),     // v5
             shl(0, 5), // v6 = ux<<1
             sub(2, 5), // v7 = ex-1
-        ],
-        term: Terminator::Br {
-            target: 16, // mainloop_head
-            args: vec![6, 1, 7, 3, 4],
-        },
+        ]);
+        let _term = func.br(16, &[6, 1, 7, 3, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 20 postsub(ux=v0, uy=v1, ex=v2, ey=v3, sx=v4): the final subtract after the loop
-    let b20 = Block {
-        parent: 0,
-        params: p5(),
-        insts: vec![
+    let b20 = {
+        let _params = func.push_types(&p5());
+        let _insts = func.push_insts(&[
             sub(0, 1),            // v5 = i
             ci(63),               // v6
             shru(5, 6),           // v7 = i>>63
             ci(0),                // v8
             cmp(CmpOp::Eq, 7, 8), // v9 = (i >= 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 21, // nonneg(i,ex,sx)
-            then_args: vec![5, 2, 4],
-            else_blk: 22, // finalnorm_head(ux,ex,sx)  (i<0: ux unchanged)
-            else_args: vec![0, 2, 4],
-        },
+        ]);
+        let _term = func.br_if(9, 21, &[5, 2, 4], 22, &[0, 2, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 21 postsub_nonneg(i=v0, ex=v1, sx=v2): if i==0 → ±0 else ux=i
-    let b21 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b21 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(0),                // v3
             cmp(CmpOp::Eq, 0, 3), // v4 = (i == 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 5, // retzero(sx)
-            then_args: vec![2],
-            else_blk: 22, // finalnorm_head(ux=i,ex,sx)
-            else_args: vec![0, 1, 2],
-        },
+        ]);
+        let _term = func.br_if(4, 5, &[2], 22, &[0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 22 finalnorm_head(ux=v0, ex=v1, sx=v2): while ux>>52 == 0
-    let b22 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b22 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(52),               // v3
             shru(0, 3),           // v4 = ux>>52
             ci(0),                // v5
             cmp(CmpOp::Eq, 4, 5), // v6 = (ux>>52 == 0) → keep normalizing
-        ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 23, // body(ux,ex,sx)
-            then_args: vec![0, 1, 2],
-            else_blk: 24, // done(ux,ex,sx)
-            else_args: vec![0, 1, 2],
-        },
+        ]);
+        let _term = func.br_if(6, 23, &[0, 1, 2], 24, &[0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 23 finalnorm_body(ux=v0, ex=v1, sx=v2): ux<<=1; ex--
-    let b23 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b23 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(1),     // v3
             shl(0, 3), // v4 = ux<<1
             sub(1, 3), // v5 = ex-1
-        ],
-        term: Terminator::Br {
-            target: 22,
-            args: vec![4, 5, 2],
-        },
+        ]);
+        let _term = func.br(22, &[4, 5, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 24 finalnorm_done(ux=v0, ex=v1, sx=v2): scale by ex
-    let b24 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b24 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(0),                 // v3
             cmp(CmpOp::GtS, 1, 3), // v4 = (ex > 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 25, // scale_pos(ux,ex,sx)
-            then_args: vec![0, 1, 2],
-            else_blk: 26, // scale_nonpos(ux,ex,sx)
-            else_args: vec![0, 1, 2],
-        },
+        ]);
+        let _term = func.br_if(4, 25, &[0, 1, 2], 26, &[0, 1, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 25 scale_pos(ux=v0, ex=v1, sx=v2): ux = (ux - (1<<52)) | (ex<<52)
-    let b25 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b25 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(IMPLICIT), // v3
             sub(0, 3),    // v4 = ux - 1<<52
             ci(52),       // v5
             shl(1, 5),    // v6 = ex<<52
             or(4, 6),     // v7
-        ],
-        term: Terminator::Br {
-            target: 27, // finish(ux,sx)
-            args: vec![7, 2],
-        },
+        ]);
+        let _term = func.br(27, &[7, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 26 scale_nonpos(ux=v0, ex=v1, sx=v2): ux >>= 1-ex (subnormal output)
-    let b26 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b26 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(1),      // v3
             sub(3, 1),  // v4 = 1-ex
             shru(0, 4), // v5 = ux >> (1-ex)
-        ],
-        term: Terminator::Br {
-            target: 27, // finish(ux,sx)
-            args: vec![5, 2],
-        },
+        ]);
+        let _term = func.br(27, &[5, 2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
     // 27 finish(ux=v0, sx=v1): ux |= sx<<63; return reinterpret(ux)
-    let b27 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let b27 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             ci(63),    // v2
             shl(1, 2), // v3 = sx<<63
             or(0, 3),  // v4
             to_f(4),   // v5
-        ],
-        term: Terminator::Return(vec![5]),
+        ]);
+        let _term = func.ret(&[5]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
-    Func {
-        params: vec![ValType::F64, ValType::F64],
-        results: vec![ValType::F64],
-        blocks: vec![
+    {
+        func.params = vec![ValType::F64, ValType::F64];
+        func.results = vec![ValType::F64];
+        func.blocks = vec![
             b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,
             b19, b20, b21, b22, b23, b24, b25, b26, b27,
-        ],
+        ];
+        func
     }
 }
 
@@ -8596,6 +8696,7 @@ fn synth_fmod() -> Func {
 /// strings to reach the env section, then for each of the `envc` env strings compare it against `name`
 /// char by char; a full `name` match landing on `=` yields the value pointer.
 fn synth_getenv(scratch: u64) -> Func {
+    let mut func = Func::default();
     use temen_ir::LoadOp;
     let args_base = (scratch + temen_ir::POWERBOX_ARGS_BASE) as i64;
     let add = |a: ValIdx, b: ValIdx| Inst::IntBin {
@@ -8628,10 +8729,9 @@ fn synth_getenv(scratch: u64) -> Func {
     };
 
     // block 0: entry(name=0) — load argc, jump into the argv-skip loop.
-    let b0 = Block {
-        parent: 0,
-        params: vec![ValType::I64], // name
-        insts: vec![
+    let b0 = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(args_base), // v1
             load32(1),                 // v2 = argc (u32)
             Inst::Convert {
@@ -8640,63 +8740,65 @@ fn synth_getenv(scratch: u64) -> Func {
             }, // v3 = argc (i64)
             Inst::ConstI64(args_base + 8), // v4 = p0 (first string)
             Inst::ConstI64(0),         // v5 = i = 0
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 3, 5, 4], // skip_head(name, argc, i, p)
-        },
+        ]);
+        let _term = func.br(1, &[0, 3, 5, 4]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 1: skip_head(name=0, argc=1, i=2, p=3) — while i <u argc skip a string, else env_setup.
-    let b1 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![ltu64(2, 1)], // v4 = i < argc
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 2,
-            then_args: vec![0, 1, 2, 3],
-            else_blk: 4,
-            else_args: vec![0, 3], // env_setup(name, env_start = p)
-        },
+    let b1 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[ltu64(2, 1)]);
+        let _term = func.br_if(4, 2, &[0, 1, 2, 3], 4, &[0, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 2: skip_scan(name=0, argc=1, i=2, p=3) — advance p past this string's NUL.
-    let b2 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![
+    let b2 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             load8(3),          // v4 = *p
             Inst::ConstI64(1), // v5
             add(3, 5),         // v6 = p+1
             Inst::ConstI32(0), // v7
             eq32(4, 7),        // v8 = (*p == 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 3,
-            then_args: vec![0, 1, 2, 6], // skip_next(name, argc, i, p_next)
-            else_blk: 2,
-            else_args: vec![0, 1, 2, 6], // skip_scan(name, argc, i, p+1)
-        },
+        ]);
+        let _term = func.br_if(8, 3, &[0, 1, 2, 6], 2, &[0, 1, 2, 6]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 3: skip_next(name=0, argc=1, i=2, p=3) — i++ and loop.
-    let b3 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![Inst::ConstI64(1), add(2, 4)], // v4=1, v5 = i+1
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 5, 3],
-        },
+    let b3 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[Inst::ConstI64(1), add(2, 4)]);
+        let _term = func.br(1, &[0, 1, 5, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 4: env_setup(name=0, p=1) — load envc, enter the env-match loop.
-    let b4 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![
+    let b4 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(args_base + 4), // v2
             load32(2),                     // v3 = envc (u32)
             Inst::Convert {
@@ -8704,50 +8806,50 @@ fn synth_getenv(scratch: u64) -> Func {
                 a: 3,
             }, // v4 = envc (i64)
             Inst::ConstI64(0),             // v5 = j = 0
-        ],
-        term: Terminator::Br {
-            target: 5,
-            args: vec![0, 4, 5, 1], // env_head(name, envc, j, p)
-        },
+        ]);
+        let _term = func.br(5, &[0, 4, 5, 1]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 5: env_head(name=0, envc=1, j=2, p=3) — while j <u envc try a match, else return NULL.
-    let b5 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![ltu64(2, 1)], // v4 = j < envc
-        term: Terminator::BrIf {
-            cond: 4,
-            then_blk: 6,
-            then_args: vec![0, 1, 2, 3, 0, 3], // cmp(name, envc, j, p, a=name, b=p)
-            else_blk: 13,
-            else_args: vec![],
-        },
+    let b5 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[ltu64(2, 1)]);
+        let _term = func.br_if(4, 6, &[0, 1, 2, 3, 0, 3], 13, &[]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 6: cmp(name=0, envc=1, j=2, p=3, a=4, b=5) — *a==0 ⇒ key ended, check '='; else compare.
-    let b6 = Block {
-        parent: 0,
-        params: vec![ValType::I64; 6],
-        insts: vec![
+    let b6 = {
+        let _params = func.push_types(&[ValType::I64; 6]);
+        let _insts = func.push_insts(&[
             load8(4),          // v6 = *a (name char)
             Inst::ConstI32(0), // v7
             eq32(6, 7),        // v8 = (*a == 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 9,
-            then_args: vec![0, 1, 2, 3, 5], // check_sep(name, envc, j, p, b)
-            else_blk: 7,
-            else_args: vec![0, 1, 2, 3, 4, 5, 6], // cmp2(.., a, b, ca=*a)
-        },
+        ]);
+        let _term = func.br_if(8, 9, &[0, 1, 2, 3, 5], 7, &[0, 1, 2, 3, 4, 5, 6]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 7: cmp2(name=0, envc=1, j=2, p=3, a=4, b=5, ca=6) — *a==*b ? advance : skip this entry.
     // `ca` (the just-read name byte) is an i32, the rest are pointers/counts.
-    let b7 = Block {
-        parent: 0,
-        params: vec![
+    let b7 = {
+        let _params = func.push_types(&[
             ValType::I64,
             ValType::I64,
             ValType::I64,
@@ -8755,104 +8857,117 @@ fn synth_getenv(scratch: u64) -> Func {
             ValType::I64,
             ValType::I64,
             ValType::I32,
-        ],
-        insts: vec![
+        ]);
+        let _insts = func.push_insts(&[
             load8(5),   // v7 = *b
             eq32(6, 7), // v8 = (ca == *b)
-        ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 8,
-            then_args: vec![0, 1, 2, 3, 4, 5], // cmp_adv(name, envc, j, p, a, b)
-            else_blk: 11,
-            else_args: vec![0, 1, 2, 3, 3], // env_scan(name, envc, j, p, r = p)
-        },
+        ]);
+        let _term = func.br_if(8, 8, &[0, 1, 2, 3, 4, 5], 11, &[0, 1, 2, 3, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 8: cmp_adv(name=0, envc=1, j=2, p=3, a=4, b=5) — a++, b++ and re-compare.
-    let b8 = Block {
-        parent: 0,
-        params: vec![ValType::I64; 6],
-        insts: vec![
+    let b8 = {
+        let _params = func.push_types(&[ValType::I64; 6]);
+        let _insts = func.push_insts(&[
             Inst::ConstI64(1), // v6
             add(4, 6),         // v7 = a+1
             add(5, 6),         // v8 = b+1
-        ],
-        term: Terminator::Br {
-            target: 6,
-            args: vec![0, 1, 2, 3, 7, 8],
-        },
+        ]);
+        let _term = func.br(6, &[0, 1, 2, 3, 7, 8]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 9: check_sep(name=0, envc=1, j=2, p=3, b=4) — key matched; is *b the '=' separator?
-    let b9 = Block {
-        parent: 0,
-        params: vec![ValType::I64; 5],
-        insts: vec![
+    let b9 = {
+        let _params = func.push_types(&[ValType::I64; 5]);
+        let _insts = func.push_insts(&[
             load8(4),                    // v5 = *b
             Inst::ConstI32(b'=' as i32), // v6
             eq32(5, 6),                  // v7 = (*b == '=')
-        ],
-        term: Terminator::BrIf {
-            cond: 7,
-            then_blk: 10,
-            then_args: vec![4], // found(b)
-            else_blk: 11,
-            else_args: vec![0, 1, 2, 3, 3], // env_scan(..) — `name` was only a key prefix
-        },
+        ]);
+        let _term = func.br_if(7, 10, &[4], 11, &[0, 1, 2, 3, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 10: found(b=0) — the value is the byte just past the '='.
-    let b10 = Block {
-        parent: 0,
-        params: vec![ValType::I64],
-        insts: vec![Inst::ConstI64(1), add(0, 1)], // v1=1, v2 = b+1
-        term: Terminator::Return(vec![2]),
+    let b10 = {
+        let _params = func.push_types(&[ValType::I64]);
+        let _insts = func.push_insts(&[Inst::ConstI64(1), add(0, 1)]);
+        let _term = func.ret(&[2]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 11: env_scan(name=0, envc=1, j=2, p=3, r=4) — advance r past this entry's NUL.
-    let b11 = Block {
-        parent: 0,
-        params: vec![ValType::I64; 5],
-        insts: vec![
+    let b11 = {
+        let _params = func.push_types(&[ValType::I64; 5]);
+        let _insts = func.push_insts(&[
             load8(4),          // v5 = *r
             Inst::ConstI64(1), // v6
             add(4, 6),         // v7 = r+1
             Inst::ConstI32(0), // v8
             eq32(5, 8),        // v9 = (*r == 0)
-        ],
-        term: Terminator::BrIf {
-            cond: 9,
-            then_blk: 12,
-            then_args: vec![0, 1, 2, 7], // env_next(name, envc, j, p_next = r+1)
-            else_blk: 11,
-            else_args: vec![0, 1, 2, 3, 7], // env_scan(.., r+1)
-        },
+        ]);
+        let _term = func.br_if(9, 12, &[0, 1, 2, 7], 11, &[0, 1, 2, 3, 7]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 12: env_next(name=0, envc=1, j=2, p_next=3) — j++ and loop.
-    let b12 = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-        insts: vec![Inst::ConstI64(1), add(2, 4)], // v4=1, v5 = j+1
-        term: Terminator::Br {
-            target: 5,
-            args: vec![0, 1, 5, 3],
-        },
+    let b12 = {
+        let _params = func.push_types(&[ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
+        let _insts = func.push_insts(&[Inst::ConstI64(1), add(2, 4)]);
+        let _term = func.br(5, &[0, 1, 5, 3]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
     // block 13: not_found() — return NULL.
-    let b13 = Block {
-        parent: 0,
-        params: vec![],
-        insts: vec![Inst::ConstI64(0)], // v0
-        term: Terminator::Return(vec![0]),
+    let b13 = {
+        let _params = func.push_types(&[]);
+        let _insts = func.push_insts(&[Inst::ConstI64(0)]);
+        let _term = func.ret(&[0]);
+        Block {
+            parent: 0,
+            params: _params,
+            insts: _insts,
+            term: _term,
+        }
     };
 
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13],
+    {
+        func.params = vec![ValType::I64];
+        func.results = vec![ValType::I64];
+        func.blocks = vec![b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13];
+        func
     }
 }
 
@@ -8861,13 +8976,15 @@ fn synth_getenv(scratch: u64) -> Func {
 /// running count: `push` returns the new value's index and bumps the counter, `eff` appends a
 /// 0-result inst (store/fence) without consuming an index. The convenience methods cover the shapes
 /// `__temen_dtoa_fixed` leans on (consts, i64 arith/compare, width-typed loads/stores, select).
-struct Bdr {
+struct Bdr<'a> {
+    func: &'a mut Func,
     insts: Vec<Inst>,
     n: u32,
 }
-impl Bdr {
-    fn new(nparams: u32) -> Self {
+impl<'a> Bdr<'a> {
+    fn new(func: &'a mut Func, nparams: u32) -> Self {
         Bdr {
+            func,
             insts: Vec::new(),
             n: nparams,
         }
@@ -9013,26 +9130,46 @@ impl Bdr {
         })
     }
     /// Call a synth helper that returns one i64 (`big_cmp`); yields its result value.
-    fn call1(&mut self, func: u32, args: Vec<ValIdx>) -> u32 {
-        self.push(Inst::Call {
-            func,
-            args: args.into(),
-        })
+    fn call1(&mut self, target: u32, args: &[ValIdx]) -> u32 {
+        let inst = self.func.call(target, args);
+        self.push(inst)
     }
     /// Call a synth helper that returns nothing (`big_zero`/`sub`/`mul_small`/`shl_bits`/`copy`).
-    fn call0(&mut self, func: u32, args: Vec<ValIdx>) {
-        self.eff(Inst::Call {
-            func,
-            args: args.into(),
-        });
+    fn call0(&mut self, target: u32, args: &[ValIdx]) {
+        let inst = self.func.call(target, args);
+        self.eff(inst);
     }
-    fn block(self, params: Vec<ValType>, term: Terminator) -> Block {
+    fn block(self, params: &[ValType], term: Terminator) -> Block {
+        let params = self.func.push_types(params);
+        let insts = self.func.push_insts(&self.insts);
         Block {
             parent: 0,
             params,
-            insts: self.insts,
+            insts,
             term,
         }
+    }
+    fn block_br(self, params: &[ValType], target: u32, args: &[ValIdx]) -> Block {
+        let term = self.func.br(target, args);
+        self.block(params, term)
+    }
+    fn block_br_if(
+        self,
+        params: &[ValType],
+        cond: ValIdx,
+        then_blk: u32,
+        then_args: &[ValIdx],
+        else_blk: u32,
+        else_args: &[ValIdx],
+    ) -> Block {
+        let term = self
+            .func
+            .br_if(cond, then_blk, then_args, else_blk, else_args);
+        self.block(params, term)
+    }
+    fn block_ret(self, params: &[ValType], vals: &[ValIdx]) -> Block {
+        let term = self.func.ret(vals);
+        self.block(params, term)
     }
 }
 
@@ -9048,6 +9185,7 @@ const BIG_NLIMBS: i64 = 48;
 /// `__temen_big_is_zero(a) -> i64` — 1 if every limb of the big integer at `a` is zero, else 0.
 #[allow(dead_code)]
 fn synth_big_is_zero() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, Shl};
     use CmpOp::{GeS, Ne};
     let i64t = ValType::I64;
@@ -9057,34 +9195,19 @@ fn synth_big_is_zero() -> Func {
     const RET0: u32 = 4;
     // 0: entry(a) → LOOP(a, 0)
     let b0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], LOOP, &[0, z])
     };
     // 1: LOOP(a, i) — i ≥ N ⇒ all-zero, else test limb i
     let b1 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let done = b.cmpi(GeS, 1, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET1,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, RET1, &[], BODY, &[0, 1])
     };
     // 2: BODY(a, i) — limb != 0 ⇒ not zero, else advance
     let b2 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let c2 = b.k(2);
         let off = b.bin(Shl, 1, c2);
         let addr = b.bin(Add, 0, off);
@@ -9092,31 +9215,23 @@ fn synth_big_is_zero() -> Func {
         let nz = b.cmpi(Ne, la, 0);
         let c1 = b.k(1);
         let ni = b.bin(Add, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: nz,
-                then_blk: RET0,
-                then_args: vec![],
-                else_blk: LOOP,
-                else_args: vec![0, ni],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], nz, RET0, &[], LOOP, &[0, ni])
     };
     let b3 = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let one = b.k(1);
-        b.block(vec![], Terminator::Return(vec![one]))
+        b.block_ret(&[], &[one])
     };
     let b4 = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let zero = b.k(0);
-        b.block(vec![], Terminator::Return(vec![zero]))
+        b.block_ret(&[], &[zero])
     };
-    Func {
-        params: vec![i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2, b3, b4],
+    {
+        func.params = vec![i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2, b3, b4];
+        func
     }
 }
 
@@ -9124,6 +9239,7 @@ fn synth_big_is_zero() -> Func {
 /// first).
 #[allow(dead_code)]
 fn synth_big_cmp() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, Shl, Sub};
     use CmpOp::{GtU, LtS, LtU};
     let i64t = ValType::I64;
@@ -9135,34 +9251,19 @@ fn synth_big_cmp() -> Func {
     const RET0: u32 = 6;
     // 0: entry(a, b) → LOOP(a, b, N-1)
     let b0 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let top = b.k(BIG_NLIMBS - 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, top],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, 1, top])
     };
     // 1: LOOP(a, b, i) — i < 0 ⇒ equal, else compare limb i
     let b1 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let done = b.cmpi(LtS, 2, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET0,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], done, RET0, &[], BODY, &[0, 1, 2])
     };
     // 2: BODY(a, b, i) — la < lb ⇒ -1, else check greater
     let b2 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let c2 = b.k(2);
         let off = b.bin(Shl, 2, c2);
         let aa = b.bin(Add, 0, off);
@@ -9170,59 +9271,57 @@ fn synth_big_cmp() -> Func {
         let ba = b.bin(Add, 1, off);
         let lb = b.load32u(ba);
         let lt = b.cmp(LtU, la, lb);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: lt,
-                then_blk: RETM1,
-                then_args: vec![],
-                else_blk: BODY2,
-                else_args: vec![0, 1, 2, la, lb],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t],
+            lt,
+            RETM1,
+            &[],
+            BODY2,
+            &[0, 1, 2, la, lb],
         )
     };
     // 3: BODY2(a, b, i, la, lb) — la > lb ⇒ 1, else next limb
     let b3 = {
-        let mut b = Bdr::new(5);
+        let mut b = Bdr::new(&mut func, 5);
         let gt = b.cmp(GtU, 3, 4);
         let c1 = b.k(1);
         let ni = b.bin(Sub, 2, c1);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: gt,
-                then_blk: RETP1,
-                then_args: vec![],
-                else_blk: LOOP,
-                else_args: vec![0, 1, ni],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            gt,
+            RETP1,
+            &[],
+            LOOP,
+            &[0, 1, ni],
         )
     };
     let bm1 = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let v = b.k(-1);
-        b.block(vec![], Terminator::Return(vec![v]))
+        b.block_ret(&[], &[v])
     };
     let bp1 = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let v = b.k(1);
-        b.block(vec![], Terminator::Return(vec![v]))
+        b.block_ret(&[], &[v])
     };
     let b0e = {
-        let mut b = Bdr::new(0);
+        let mut b = Bdr::new(&mut func, 0);
         let v = b.k(0);
-        b.block(vec![], Terminator::Return(vec![v]))
+        b.block_ret(&[], &[v])
     };
-    Func {
-        params: vec![i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2, b3, bm1, bp1, b0e],
+    {
+        func.params = vec![i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2, b3, bm1, bp1, b0e];
+        func
     }
 }
 
 /// `__temen_big_sub(a, b)` — `a -= b` in place (assumes `a ≥ b`); borrow-propagating, low limb first.
 #[allow(dead_code)]
 fn synth_big_sub() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Shl, ShrS, Sub};
     use CmpOp::GeS;
     let i64t = ValType::I64;
@@ -9232,35 +9331,27 @@ fn synth_big_sub() -> Func {
     const RET: u32 = 3;
     // 0: entry(a, b) → LOOP(a, b, 0, 0)
     let b0 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let z0 = b.k(0);
         let z1 = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, z0, z1],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, 1, z0, z1])
     };
     // 1: LOOP(a, b, i, borrow)
     let b1 = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let done = b.cmpi(GeS, 2, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2, 3],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t],
+            done,
+            RET,
+            &[],
+            BODY,
+            &[0, 1, 2, 3],
         )
     };
     // 2: BODY(a, b, i, borrow) — t = la - lb - borrow; store low 32; borrow' = (t < 0)
     let b2 = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let c2 = b.k(2);
         let off = b.bin(Shl, 2, c2);
         let aa = b.bin(Add, 0, off);
@@ -9278,22 +9369,17 @@ fn synth_big_sub() -> Func {
         let nb = b.bin(And, sgn, one);
         let c1 = b.k(1);
         let ni = b.bin(Add, 2, c1);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, ni, nb],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t, i64t], LOOP, &[0, 1, ni, nb])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t, i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t, i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -9301,6 +9387,7 @@ fn synth_big_sub() -> Func {
 /// carry-propagating, low limb first.
 #[allow(dead_code)]
 fn synth_big_mul_small() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Mul, Shl, ShrU};
     use CmpOp::GeS;
     let i64t = ValType::I64;
@@ -9310,35 +9397,27 @@ fn synth_big_mul_small() -> Func {
     const RET: u32 = 3;
     // 0: entry(a, c) → LOOP(a, c, 0, 0)
     let b0 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let i0 = b.k(0);
         let cy0 = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, i0, cy0],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, 1, i0, cy0])
     };
     // 1: LOOP(a, c, i, carry)
     let b1 = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let done = b.cmpi(GeS, 2, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2, 3],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t],
+            done,
+            RET,
+            &[],
+            BODY,
+            &[0, 1, 2, 3],
         )
     };
     // 2: BODY(a, c, i, carry) — t = la*c + carry; store low 32; carry' = t >> 32
     let b2 = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let c2 = b.k(2);
         let off = b.bin(Shl, 2, c2);
         let aa = b.bin(Add, 0, off);
@@ -9352,22 +9431,17 @@ fn synth_big_mul_small() -> Func {
         let ncy = b.bin(ShrU, t, c32);
         let c1 = b.k(1);
         let ni = b.bin(Add, 2, c1);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, ni, ncy],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t, i64t], LOOP, &[0, 1, ni, ncy])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t, i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t, i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -9375,6 +9449,7 @@ fn synth_big_mul_small() -> Func {
 /// reads see pre-shift limbs); a shift past the top simply zero-fills.
 #[allow(dead_code)]
 fn synth_big_shl_bits() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Or, Shl, ShrU, Sub};
     use CmpOp::LtS;
     let i64t = ValType::I64;
@@ -9384,38 +9459,30 @@ fn synth_big_shl_bits() -> Func {
     const RET: u32 = 3;
     // 0: entry(a, n) — word = n>>5, bit = n&31 → LOOP(a, word, bit, N-1)
     let b0 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let c5 = b.k(5);
         let word = b.bin(ShrU, 1, c5);
         let c31 = b.k(31);
         let bit = b.bin(And, 1, c31);
         let top = b.k(BIG_NLIMBS - 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, word, bit, top],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, word, bit, top])
     };
     // 1: LOOP(a, word, bit, i) — i < 0 ⇒ done
     let b1 = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let done = b.cmpi(LtS, 3, 0);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2, 3],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t],
+            done,
+            RET,
+            &[],
+            BODY,
+            &[0, 1, 2, 3],
         )
     };
     // 2: BODY(a, word, bit, i) — res = (a[i-word] << bit) | (a[i-word-1] >> (32-bit))
     let b2 = {
-        let mut b = Bdr::new(4); // a=0, word=1, bit=2, i=3
+        let mut b = Bdr::new(&mut func, 4); // a=0, word=1, bit=2, i=3
         let c2 = b.k(2);
         // src_hi = i - word, src_lo = src_hi - 1
         let shi = b.bin(Sub, 3, 1);
@@ -9450,28 +9517,24 @@ fn synth_big_shl_bits() -> Func {
         b.store32(addi, res);
         let c1 = b.k(1);
         let ni = b.bin(Sub, 3, c1);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, 2, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t, i64t], LOOP, &[0, 1, 2, ni])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t, i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t, i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
 /// `__temen_big_zero(a)` — set every limb of the big integer at `a` to 0.
 #[allow(dead_code)]
 fn synth_big_zero() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, Shl};
     use CmpOp::GeS;
     let i64t = ValType::I64;
@@ -9479,32 +9542,17 @@ fn synth_big_zero() -> Func {
     const BODY: u32 = 2;
     const RET: u32 = 3;
     let b0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], LOOP, &[0, z])
     };
     let b1 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let done = b.cmpi(GeS, 1, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, RET, &[], BODY, &[0, 1])
     };
     let b2 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let c2 = b.k(2);
         let off = b.bin(Shl, 1, c2);
         let addr = b.bin(Add, 0, off);
@@ -9512,28 +9560,24 @@ fn synth_big_zero() -> Func {
         b.store32(addr, z);
         let c1 = b.k(1);
         let ni = b.bin(Add, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, ni])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
 /// `__temen_big_copy(dst, src)` — copy all `BIG_NLIMBS` limbs from `src` to `dst`.
 #[allow(dead_code)]
 fn synth_big_copy() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, Shl};
     use CmpOp::GeS;
     let i64t = ValType::I64;
@@ -9541,32 +9585,17 @@ fn synth_big_copy() -> Func {
     const BODY: u32 = 2;
     const RET: u32 = 3;
     let b0 = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let z = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, z],
-            },
-        )
+        b.block_br(&[i64t, i64t], LOOP, &[0, 1, z])
     };
     let b1 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let done = b.cmpi(GeS, 2, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], done, RET, &[], BODY, &[0, 1, 2])
     };
     let b2 = {
-        let mut b = Bdr::new(3); // dst=0, src=1, i=2
+        let mut b = Bdr::new(&mut func, 3); // dst=0, src=1, i=2
         let c2 = b.k(2);
         let off = b.bin(Shl, 2, c2);
         let sa = b.bin(Add, 1, off);
@@ -9575,22 +9604,17 @@ fn synth_big_copy() -> Func {
         b.store32(da, v);
         let c1 = b.k(1);
         let ni = b.bin(Add, 2, c1);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], LOOP, &[0, 1, ni])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t, i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t, i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -9607,6 +9631,7 @@ fn synth_big_copy() -> Func {
 /// big_mul_small, big_shl_bits]` and inspect `scratch` after `run_capture`).
 #[allow(dead_code)]
 fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u32) -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Mul, Or, ShrS, ShrU, Sub};
     use CmpOp::{Eq, GeS, LtS, Ne};
     let i64t = ValType::I64;
@@ -9641,7 +9666,7 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
 
     // 0: ENTRY(bits, nsig, scratch) — decode IEEE-754; stash nsig; split zero vs finite-nonzero.
     let b_entry = {
-        let mut b = Bdr::new(3); // bits=0, nsig=1, scratch=2
+        let mut b = Bdr::new(&mut func, 3); // bits=0, nsig=1, scratch=2
         let kn = b.k(nsig_o);
         let nsa = b.bin(Add, 2, kn);
         b.store64(nsa, 1);
@@ -9661,66 +9686,49 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let enorm = b.bin(Sub, exp, c1075);
         let ebin = b.sel(iszexp, cm1074, enorm);
         let iszero = b.cmpi(Eq, f, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: iszero,
-                then_blk: ZEROCASE,
-                then_args: vec![2],
-                else_blk: BUILD,
-                else_args: vec![2, f, ebin],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t],
+            iszero,
+            ZEROCASE,
+            &[2],
+            BUILD,
+            &[2, f, ebin],
         )
     };
 
     // 1: ZEROCASE(scratch) — E = 0, digits all zero.
     let b_zerocase = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ke = b.k(e_o);
         let ea = b.bin(Add, 0, ke);
         let z = b.k(0);
         b.store64(ea, z);
         let z2 = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: ZCASE_LOOP,
-                args: vec![0, z2],
-            },
-        )
+        b.block_br(&[i64t], ZCASE_LOOP, &[0, z2])
     };
 
     // 2: ZCASE_LOOP(scratch, i) — dbuf[i]=0 for i in 0..nsig.
     let b_zcase_loop = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kn = b.k(nsig_o);
         let nsa = b.bin(Add, 0, kn);
         let nsig = b.load64(nsa);
         let done = b.cmp(GeS, 1, nsig);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![0],
-                else_blk: 18, // ZCASE_BODY
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, RET, &[0], 18, &[0, 1])
     };
 
     // 3: BUILD(scratch, f, ebin) — zero the bigints, seed num=f / den=1, stash E_est, then shift.
     let b_build = {
-        let mut b = Bdr::new(3); // scratch=0, f=1, ebin=2
+        let mut b = Bdr::new(&mut func, 3); // scratch=0, f=1, ebin=2
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let kt = b.k(tmp_o);
         let tmp = b.bin(Add, 0, kt);
-        b.call0(zero, vec![num]);
-        b.call0(zero, vec![den]);
-        b.call0(zero, vec![tmp]);
+        b.call0(zero, &[num]);
+        b.call0(zero, &[den]);
+        b.call0(zero, &[tmp]);
         // num[0..1] = f (low/high 32); den[0] = 1
         b.store32(num, 1);
         let c4 = b.k(4);
@@ -9741,175 +9749,107 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let ea = b.bin(Add, 0, ke);
         b.store64(ea, eest);
         let eneg = b.cmpi(LtS, 2, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: eneg,
-                then_blk: SHLDEN,
-                then_args: vec![0, 2],
-                else_blk: SHLNUM,
-                else_args: vec![0, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], eneg, SHLDEN, &[0, 2], SHLNUM, &[0, 2])
     };
 
     // 4: SHLNUM(scratch, ebin) — num <<= ebin (ebin ≥ 0).
     let b_shlnum = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
-        b.call0(shl, vec![num, 1]);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: SCALE,
-                args: vec![0],
-            },
-        )
+        b.call0(shl, &[num, 1]);
+        b.block_br(&[i64t, i64t], SCALE, &[0])
     };
 
     // 5: SHLDEN(scratch, ebin) — den <<= -ebin (ebin < 0).
     let b_shlden = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let z = b.k(0);
         let neg = b.bin(Sub, z, 1);
-        b.call0(shl, vec![den, neg]);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: SCALE,
-                args: vec![0],
-            },
-        )
+        b.call0(shl, &[den, neg]);
+        b.block_br(&[i64t, i64t], SCALE, &[0])
     };
 
     // 6: SCALE(scratch) — multiply den by 10^E (E≥0) or num by 10^(-E) (E<0).
     let b_scale = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ke = b.k(e_o);
         let ea = b.bin(Add, 0, ke);
         let e = b.load64(ea);
         let eneg = b.cmpi(LtS, e, 0);
         let z = b.k(0);
         let nege = b.bin(Sub, z, e);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: eneg,
-                then_blk: SCALE_NUM,
-                then_args: vec![0, nege],
-                else_blk: SCALE_DEN,
-                else_args: vec![0, e],
-            },
-        )
+        b.block_br_if(&[i64t], eneg, SCALE_NUM, &[0, nege], SCALE_DEN, &[0, e])
     };
 
     // 7: SCALE_DEN(scratch, cnt) — loop test; the den *= 10 effect lives in SCALE_DEN_BODY.
     let b_scale_den = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let done = b.cmpi(LtS, 1, 1); // cnt < 1 ⇒ cnt <= 0
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: FIXUP_HI,
-                then_args: vec![0],
-                else_blk: 19, // SCALE_DEN_BODY
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, FIXUP_HI, &[0], 19, &[0, 1])
     };
 
     // 8: SCALE_NUM(scratch, cnt) — num *= 10, cnt times.
     let b_scale_num = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let done = b.cmpi(LtS, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: FIXUP_HI,
-                then_args: vec![0],
-                else_blk: 20, // SCALE_NUM_BODY
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, FIXUP_HI, &[0], 20, &[0, 1])
     };
 
     // 9: FIXUP_HI(scratch) — while num ≥ 10·den: den *= 10, E++.
     let b_fixup_hi = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kt = b.k(tmp_o);
         let tmp = b.bin(Add, 0, kt);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
-        b.call0(copy, vec![tmp, den]); // tmp = den
+        b.call0(copy, &[tmp, den]); // tmp = den
         let c10 = b.k(10);
-        b.call0(mul, vec![tmp, c10]); // tmp = 10·den
-        let c = b.call1(cmp, vec![num, tmp]); // num vs 10·den
+        b.call0(mul, &[tmp, c10]); // tmp = 10·den
+        let c = b.call1(cmp, &[num, tmp]); // num vs 10·den
         let lt = b.cmpi(LtS, c, 0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: lt,
-                then_blk: FIXUP_LO,
-                then_args: vec![0],
-                else_blk: 21, // FIXUP_HI_BODY
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], lt, FIXUP_LO, &[0], 21, &[0])
     };
 
     // 10: FIXUP_LO(scratch) — while num < den: num *= 10, E--.
     let b_fixup_lo = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
-        let c = b.call1(cmp, vec![num, den]);
+        let c = b.call1(cmp, &[num, den]);
         let ge = b.cmpi(GeS, c, 0);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: ge,
-                then_blk: DIGIT_INNER,
-                then_args: vec![0, z, z], // j = 0, d = 0
-                else_blk: 22,             // FIXUP_LO_BODY
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], ge, DIGIT_INNER, &[0, z, z], 22, &[0])
     };
 
     // 11: DIGIT_INNER(scratch, j, d) — count d = #(num ≥ den) subtractions for digit j.
     let b_digit_inner = {
-        let mut b = Bdr::new(3); // scratch=0, j=1, d=2
+        let mut b = Bdr::new(&mut func, 3); // scratch=0, j=1, d=2
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
-        let c = b.call1(cmp, vec![num, den]);
+        let c = b.call1(cmp, &[num, den]);
         let lt = b.cmpi(LtS, c, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: lt,
-                then_blk: DIGIT_STORE,
-                then_args: vec![0, 1, 2],
-                else_blk: 23, // DIGIT_SUB
-                else_args: vec![0, 1, 2],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t],
+            lt,
+            DIGIT_STORE,
+            &[0, 1, 2],
+            23,
+            &[0, 1, 2],
         )
     };
 
     // 12: DIGIT_STORE(scratch, j, d) — dbuf[j]=d; if last digit ⇒ ROUND, else num*=10 and next j.
     let b_digit_store = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let kb = b.k(dbuf_o);
         let dba = b.bin(Add, 0, kb);
         let da = b.bin(Add, dba, 1);
@@ -9920,28 +9860,19 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let nsa = b.bin(Add, 0, kn);
         let nsig = b.load64(nsa);
         let last = b.cmp(GeS, j2, nsig);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: last,
-                then_blk: ROUND,
-                then_args: vec![0],
-                else_blk: 24, // DIGIT_NEXT
-                else_args: vec![0, j2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], last, ROUND, &[0], 24, &[0, j2])
     };
 
     // 13: ROUND(scratch) — round half-to-even using 2·remainder vs den; carry if rounding up.
     let b_round = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
         let c10 = b.k(2);
-        b.call0(mul, vec![num, c10]); // num = 2·remainder
+        b.call0(mul, &[num, c10]); // num = 2·remainder
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
-        let c = b.call1(cmp, vec![num, den]);
+        let c = b.call1(cmp, &[num, den]);
         let gt = b.cmpi(CmpOp::GtS, c, 0);
         let gt64 = b.ext(gt);
         let eq = b.cmpi(Eq, c, 0);
@@ -9960,37 +9891,19 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let tie = b.bin(And, eq64, odd); // tie (2·rem == den) and last digit odd ⇒ round to even
         let up = b.bin(Or, gt64, tie);
         let upb = b.cmpi(Ne, up, 0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: upb,
-                then_blk: ROUND_CARRY,
-                then_args: vec![0, lastidx],
-                else_blk: RET,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], upb, ROUND_CARRY, &[0, lastidx], RET, &[0])
     };
 
     // 14: ROUND_CARRY(scratch, k) — dbuf[k]++ with carry; past 0 ⇒ CARRY_OUT.
     let b_round_carry = {
-        let mut b = Bdr::new(2); // scratch=0, k=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, k=1
         let neg = b.cmpi(LtS, 1, 0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: neg,
-                then_blk: CARRY_OUT,
-                then_args: vec![0],
-                else_blk: 25, // ROUND_CARRY_BODY
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], neg, CARRY_OUT, &[0], 25, &[0, 1])
     };
 
     // 15: CARRY_OUT(scratch) — all 9s rolled over: dbuf="1"+zeros, E++.
     let b_carry_out = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kb = b.k(dbuf_o);
         let dba = b.bin(Add, 0, kb);
         let one = b.k(1);
@@ -10002,46 +9915,31 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let e2 = b.bin(Add, e, c1);
         b.store64(ea, e2);
         let one2 = b.k(1);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: ZERO_TAIL,
-                args: vec![0, one2],
-            },
-        )
+        b.block_br(&[i64t], ZERO_TAIL, &[0, one2])
     };
 
     // 16: ZERO_TAIL(scratch, i) — dbuf[i]=0 for i in 1..nsig (after a carry-out).
     let b_zero_tail = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kn = b.k(nsig_o);
         let nsa = b.bin(Add, 0, kn);
         let nsig = b.load64(nsa);
         let done = b.cmp(GeS, 1, nsig);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![0],
-                else_blk: 26, // ZERO_TAIL_BODY
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, RET, &[0], 26, &[0, 1])
     };
 
     // 17: RET(scratch) — return the stashed E.
     let b_ret = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ke = b.k(e_o);
         let ea = b.bin(Add, 0, ke);
         let e = b.load64(ea);
-        b.block(vec![i64t], Terminator::Return(vec![e]))
+        b.block_ret(&[i64t], &[e])
     };
 
     // 18: ZCASE_BODY(scratch, i) — dbuf[i]=0; i++.
     let b_zcase_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kb = b.k(dbuf_o);
         let dba = b.bin(Add, 0, kb);
         let a = b.bin(Add, dba, 1);
@@ -10049,134 +9947,92 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         b.store8(a, z);
         let c1 = b.k(1);
         let ni = b.bin(Add, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: ZCASE_LOOP,
-                args: vec![0, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t], ZCASE_LOOP, &[0, ni])
     };
 
     // 19: SCALE_DEN_BODY(scratch, cnt) — den *= 10; cnt--.
     let b_scale_den_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let c10 = b.k(10);
-        b.call0(mul, vec![den, c10]);
+        b.call0(mul, &[den, c10]);
         let c1 = b.k(1);
         let nc = b.bin(Sub, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: SCALE_DEN,
-                args: vec![0, nc],
-            },
-        )
+        b.block_br(&[i64t, i64t], SCALE_DEN, &[0, nc])
     };
 
     // 20: SCALE_NUM_BODY(scratch, cnt) — num *= 10; cnt--.
     let b_scale_num_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
         let c10 = b.k(10);
-        b.call0(mul, vec![num, c10]);
+        b.call0(mul, &[num, c10]);
         let c1 = b.k(1);
         let nc = b.bin(Sub, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: SCALE_NUM,
-                args: vec![0, nc],
-            },
-        )
+        b.block_br(&[i64t, i64t], SCALE_NUM, &[0, nc])
     };
 
     // 21: FIXUP_HI_BODY(scratch) — den *= 10 (via tmp copy), E++.
     let b_fixup_hi_body = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let c10 = b.k(10);
-        b.call0(mul, vec![den, c10]);
+        b.call0(mul, &[den, c10]);
         let ke = b.k(e_o);
         let ea = b.bin(Add, 0, ke);
         let e = b.load64(ea);
         let c1 = b.k(1);
         let e2 = b.bin(Add, e, c1);
         b.store64(ea, e2);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: FIXUP_HI,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], FIXUP_HI, &[0])
     };
 
     // 22: FIXUP_LO_BODY(scratch) — num *= 10, E--.
     let b_fixup_lo_body = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
         let c10 = b.k(10);
-        b.call0(mul, vec![num, c10]);
+        b.call0(mul, &[num, c10]);
         let ke = b.k(e_o);
         let ea = b.bin(Add, 0, ke);
         let e = b.load64(ea);
         let c1 = b.k(1);
         let e2 = b.bin(Sub, e, c1);
         b.store64(ea, e2);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: FIXUP_LO,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], FIXUP_LO, &[0])
     };
 
     // 23: DIGIT_SUB(scratch, j, d) — num -= den; d++.
     let b_digit_sub = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let kd = b.k(den_o);
         let den = b.bin(Add, 0, kd);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
-        b.call0(sub, vec![num, den]);
+        b.call0(sub, &[num, den]);
         let c1 = b.k(1);
         let d2 = b.bin(Add, 2, c1);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: DIGIT_INNER,
-                args: vec![0, 1, d2],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], DIGIT_INNER, &[0, 1, d2])
     };
 
     // 24: DIGIT_NEXT(scratch, j2) — num *= 10; start digit j2.
     let b_digit_next = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kn = b.k(num_o);
         let num = b.bin(Add, 0, kn);
         let c10 = b.k(10);
-        b.call0(mul, vec![num, c10]);
+        b.call0(mul, &[num, c10]);
         let z = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: DIGIT_INNER,
-                args: vec![0, 1, z],
-            },
-        )
+        b.block_br(&[i64t, i64t], DIGIT_INNER, &[0, 1, z])
     };
 
     // 25: ROUND_CARRY_BODY(scratch, k) — dbuf[k]+1; <10 ⇒ done, else dbuf[k]=0 and carry to k-1.
     let b_round_carry_body = {
-        let mut b = Bdr::new(2); // scratch=0, k=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, k=1
         let kb = b.k(dbuf_o);
         let dba = b.bin(Add, 0, kb);
         let a = b.bin(Add, dba, 1);
@@ -10189,21 +10045,12 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         let stored = b.sel(lt10, d2, z);
         b.store8(a, stored);
         let km1 = b.bin(Sub, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: lt10,
-                then_blk: RET,
-                then_args: vec![0],
-                else_blk: ROUND_CARRY,
-                else_args: vec![0, km1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], lt10, RET, &[0], ROUND_CARRY, &[0, km1])
     };
 
     // 26: ZERO_TAIL_BODY(scratch, i) — dbuf[i]=0; i++.
     let b_zero_tail_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kb = b.k(dbuf_o);
         let dba = b.bin(Add, 0, kb);
         let a = b.bin(Add, dba, 1);
@@ -10211,19 +10058,13 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
         b.store8(a, z);
         let c1 = b.k(1);
         let ni = b.bin(Add, 1, c1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: ZERO_TAIL,
-                args: vec![0, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t], ZERO_TAIL, &[0, ni])
     };
 
-    Func {
-        params: vec![i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![
+    {
+        func.params = vec![i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![
             b_entry,
             b_zerocase,
             b_zcase_loop,
@@ -10251,7 +10092,8 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
             b_digit_next,
             b_round_carry_body,
             b_zero_tail_body,
-        ],
+        ];
+        func
     }
 }
 
@@ -10259,6 +10101,7 @@ fn synth_dtoa_digits(zero: u32, copy: u32, cmp: u32, sub: u32, mul: u32, shl: u3
 /// out (its old bit 0). Low limb first (so each limb reads its not-yet-shifted higher neighbor).
 #[allow(dead_code)]
 fn synth_big_shr1() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Or, Shl, ShrU};
     use CmpOp::GeS;
     let i64t = ValType::I64;
@@ -10268,36 +10111,21 @@ fn synth_big_shr1() -> Func {
     const RET: u32 = 3;
     // 0: entry(a) — out = a[0] & 1 → LOOP(a, 0, out)
     let b0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let v0 = b.load32u(0);
         let out = b.bini(And, v0, 1);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, z, out],
-            },
-        )
+        b.block_br(&[i64t], LOOP, &[0, z, out])
     };
     // 1: LOOP(a, i, out)
     let b1 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let done = b.cmpi(GeS, 1, BIG_NLIMBS);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![2],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], done, RET, &[2], BODY, &[0, 1, 2])
     };
     // 2: BODY(a, i, out) — a[i] = (a[i]>>1) | (a[i+1]<<31)
     let b2 = {
-        let mut b = Bdr::new(3); // a=0, i=1, out=2
+        let mut b = Bdr::new(&mut func, 3); // a=0, i=1, out=2
         let off = b.bini(Shl, 1, 2);
         let addr = b.bin(Add, 0, off);
         let cur = b.load32u(addr);
@@ -10316,22 +10144,17 @@ fn synth_big_shr1() -> Func {
         let new = b.bin(And, orr, mask);
         b.store32(addr, new);
         let ni = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, ni, 2],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], LOOP, &[0, ni, 2])
     };
     let b3 = {
-        let b = Bdr::new(1);
-        b.block(vec![i64t], Terminator::Return(vec![0]))
+        let b = Bdr::new(&mut func, 1);
+        b.block_ret(&[i64t], &[0])
     };
-    Func {
-        params: vec![i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -10339,6 +10162,7 @@ fn synth_big_shr1() -> Func {
 /// remainder (`0..9`). High limb first.
 #[allow(dead_code)]
 fn synth_big_divmod10() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, DivU, Or, RemU, Shl, Sub};
     use CmpOp::LtS;
     let i64t = ValType::I64;
@@ -10347,35 +10171,20 @@ fn synth_big_divmod10() -> Func {
     const RET: u32 = 3;
     // 0: entry(a) → LOOP(a, N-1, rem=0)
     let b0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let top = b.k(BIG_NLIMBS - 1);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, top, z],
-            },
-        )
+        b.block_br(&[i64t], LOOP, &[0, top, z])
     };
     // 1: LOOP(a, i, rem)
     let b1 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let done = b.cmpi(LtS, 1, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: RET,
-                then_args: vec![2],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], done, RET, &[2], BODY, &[0, 1, 2])
     };
     // 2: BODY(a, i, rem) — cur = (rem<<32)|a[i]; a[i]=cur/10; rem=cur%10
     let b2 = {
-        let mut b = Bdr::new(3); // a=0, i=1, rem=2
+        let mut b = Bdr::new(&mut func, 3); // a=0, i=1, rem=2
         let off = b.bini(Shl, 1, 2);
         let addr = b.bin(Add, 0, off);
         let v = b.load32u(addr);
@@ -10385,28 +10194,24 @@ fn synth_big_divmod10() -> Func {
         let r = b.bini(RemU, cur, 10);
         b.store32(addr, q);
         let ni = b.bini(Sub, 1, 1);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, ni, r],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], LOOP, &[0, ni, r])
     };
     let b3 = {
-        let b = Bdr::new(1);
-        b.block(vec![i64t], Terminator::Return(vec![0]))
+        let b = Bdr::new(&mut func, 1);
+        b.block_ret(&[i64t], &[0])
     };
-    Func {
-        params: vec![i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
 /// `__temen_big_inc(a)` — add 1 to the big integer at `a` in place (carry-propagating).
 #[allow(dead_code)]
 fn synth_big_inc() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, ShrU};
     use CmpOp::{Eq, GeS};
     let i64t = ValType::I64;
@@ -10416,40 +10221,25 @@ fn synth_big_inc() -> Func {
     const RET: u32 = 3;
     // 0: entry(a) → LOOP(a, 0, carry=1)
     let b0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let one = b.k(1);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, z, one],
-            },
-        )
+        b.block_br(&[i64t], LOOP, &[0, z, one])
     };
     // 1: LOOP(a, i, carry) — stop at end or when carry is 0
     let b1 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let end = b.cmpi(GeS, 1, BIG_NLIMBS);
         let noc = b.cmpi(Eq, 2, 0);
         let ende = b.ext(end);
         let noce = b.ext(noc);
         let stop = b.bin(BinOp::Or, ende, noce);
         let stopb = b.cmpi(CmpOp::Ne, stop, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: stopb,
-                then_blk: RET,
-                then_args: vec![],
-                else_blk: BODY,
-                else_args: vec![0, 1, 2],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], stopb, RET, &[], BODY, &[0, 1, 2])
     };
     // 2: BODY(a, i, carry) — t = a[i]+carry; a[i]=t&mask; carry'=t>>32
     let b2 = {
-        let mut b = Bdr::new(3);
+        let mut b = Bdr::new(&mut func, 3);
         let off = b.bini(BinOp::Shl, 1, 2);
         let addr = b.bin(Add, 0, off);
         let v = b.load32u(addr);
@@ -10460,22 +10250,17 @@ fn synth_big_inc() -> Func {
         let c32 = b.k(32);
         let nc = b.bin(ShrU, t, c32);
         let ni = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, ni, nc],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], LOOP, &[0, ni, nc])
     };
     let b3 = {
-        let b = Bdr::new(0);
-        b.block(vec![], Terminator::Return(vec![]))
+        let b = Bdr::new(&mut func, 0);
+        b.block_ret(&[], &[])
     };
-    Func {
-        params: vec![i64t],
-        results: vec![],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t];
+        func.results = vec![];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -10500,7 +10285,7 @@ const FMT_SKIP_O: i64 = 2264; // sign bytes kept at out[0..skip) under zero-fill
 
 /// Emit the sign byte for a float field: `'-'` if the sign bit is set, else `'+'`/`' '` for the
 /// `+`/space flags, else `0` (none). `sign`/`flags` are loaded from the scratch locals at `scratch`.
-fn fmt_sign_byte(b: &mut Bdr, scratch: ValIdx) -> ValIdx {
+fn fmt_sign_byte(b: &mut Bdr<'_>, scratch: ValIdx) -> ValIdx {
     use BinOp::{Add, And};
     use CmpOp::Ne;
     let ksa = b.k(FMT_SIGN_O);
@@ -10532,6 +10317,7 @@ fn fmt_sign_byte(b: &mut Bdr, scratch: ValIdx) -> ValIdx {
 /// bit3 = uppercase (`%E` ⇒ `E`/`INF`/`NAN`). Composes `dtoa_digits` by func index `dd`.
 #[allow(dead_code)]
 fn synth_dtoa_sci(dd: u32) -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, DivU, RemU, ShrU, Sub};
     use CmpOp::{Eq, GtS, LtS, LtU, Ne};
     let i64t = ValType::I64;
@@ -10553,7 +10339,7 @@ fn synth_dtoa_sci(dd: u32) -> Func {
 
     // 0: ENTRY(bits, prec, width, flags, scratch) — stash params; split non-finite vs finite.
     let b_entry = {
-        let mut b = Bdr::new(5); // bits=0, prec=1, width=2, flags=3, scratch=4
+        let mut b = Bdr::new(&mut func, 5); // bits=0, prec=1, width=2, flags=3, scratch=4
         let kp = b.k(FMT_PREC_O);
         let pa = b.bin(Add, 4, kp);
         b.store64(pa, 1);
@@ -10573,21 +10359,19 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let m7ff = b.k(0x7FF);
         let exp = b.bin(And, e0, m7ff);
         let isspec = b.cmpi(Eq, exp, 0x7FF);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: isspec,
-                then_blk: SPECIAL,
-                then_args: vec![4, 0],
-                else_blk: FINITE,
-                else_args: vec![4, 0, 1],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            isspec,
+            SPECIAL,
+            &[4, 0],
+            FINITE,
+            &[4, 0, 1],
         )
     };
 
     // 1: SPECIAL(scratch, bits) — "[sign]inf" (mant==0) or "nan", uppercased for %E.
     let b_special = {
-        let mut b = Bdr::new(2); // scratch=0, bits=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, bits=1
         let sc = fmt_sign_byte(&mut b, 0);
         let kc = b.k(FMT_CBUF_O);
         let cb = b.bin(Add, 0, kc);
@@ -10644,36 +10428,24 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let kcl = b.k(FMT_CLEN_O);
         let cla = b.bin(Add, 0, kcl);
         b.store64(cla, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_START, &[0])
     };
 
     // 2: FINITE(scratch, bits, prec) — nsig = prec+1; run the digit engine; stash E.
     let b_finite = {
-        let mut b = Bdr::new(3); // scratch=0, bits=1, prec=2
+        let mut b = Bdr::new(&mut func, 3); // scratch=0, bits=1, prec=2
         let one = b.k(1);
         let nsig = b.bin(Add, 2, one);
-        let e = b.call1(dd, vec![1, nsig, 0]); // dtoa_digits(bits, nsig, scratch)
+        let e = b.call1(dd, &[1, nsig, 0]); // dtoa_digits(bits, nsig, scratch)
         let ke = b.k(FMT_E_O);
         let ea = b.bin(Add, 0, ke);
         b.store64(ea, e);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::Br {
-                target: ASSEMBLE,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t], ASSEMBLE, &[0])
     };
 
     // 3: ASSEMBLE(scratch) — [sign] d0 ; then '.' + fraction iff prec>0.
     let b_assemble = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let sc = fmt_sign_byte(&mut b, 0);
         let kc = b.k(FMT_CBUF_O);
         let cb = b.bin(Add, 0, kc);
@@ -10709,21 +10481,12 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let one1 = b.k(1);
         let dotsel = b.sel(pos, one1, af);
         let godot = b.cmpi(Ne, dotsel, 0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: godot,
-                then_blk: DOT,
-                then_args: vec![0],
-                else_blk: EXPSTART,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], godot, DOT, &[0], EXPSTART, &[0])
     };
 
     // 4: DOT(scratch) — write '.', enter the fraction loop at j=1.
     let b_dot = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kcl = b.k(FMT_CLEN_O);
         let cla = b.bin(Add, 0, kcl);
         let cur = b.load64(cla);
@@ -10736,37 +10499,22 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let cur2 = b.bin(Add, cur, one);
         b.store64(cla, cur2);
         let j = b.k(1);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: FRAC_LOOP,
-                args: vec![0, j],
-            },
-        )
+        b.block_br(&[i64t], FRAC_LOOP, &[0, j])
     };
 
     // 5: FRAC_LOOP(scratch, j) — emit dbuf[1..=prec].
     let b_frac_loop = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kp = b.k(FMT_PREC_O);
         let pa = b.bin(Add, 0, kp);
         let prec = b.load64(pa);
         let done = b.cmp(GtS, 1, prec); // j > prec
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: EXPSTART,
-                then_args: vec![0],
-                else_blk: FRAC_BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, EXPSTART, &[0], FRAC_BODY, &[0, 1])
     };
 
     // 6: FRAC_BODY(scratch, j) — cbuf[cur++] = '0' + dbuf[j].
     let b_frac_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kd = b.k(FMT_DBUF_O);
         let dba = b.bin(Add, 0, kd);
         let da = b.bin(Add, dba, 1);
@@ -10784,18 +10532,12 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let cur2 = b.bin(Add, cur, one);
         b.store64(cla, cur2);
         let j2 = b.bin(Add, 1, one);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: FRAC_LOOP,
-                args: vec![0, j2],
-            },
-        )
+        b.block_br(&[i64t, i64t], FRAC_LOOP, &[0, j2])
     };
 
     // 7: EXPSTART(scratch) — write 'e'/'E', the exponent sign, and set up |E|.
     let b_expstart = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kcl = b.k(FMT_CLEN_O);
         let cla = b.bin(Add, 0, kcl);
         let cur = b.load64(cla);
@@ -10830,18 +10572,12 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let zero = b.k(0);
         let nege = b.bin(Sub, zero, e);
         let abs_e = b.sel(eneg, nege, e);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: EXPDIGITS,
-                args: vec![0, abs_e],
-            },
-        )
+        b.block_br(&[i64t], EXPDIGITS, &[0, abs_e])
     };
 
     // 8: EXPDIGITS(scratch, absE) — |E| as ≥2 digits (3 if ≥100), then pad.
     let b_expdigits = {
-        let mut b = Bdr::new(2); // scratch=0, absE=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, absE=1
         let c100 = b.k(100);
         let h = b.bin(DivU, 1, c100);
         let c10 = b.k(10);
@@ -10871,18 +10607,12 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         b.store8(ao, och);
         let cur_end = b.bin(Add, cur_o, one);
         b.store64(cla, cur_end);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_START, &[0])
     };
 
     // 9: PAD_START(scratch) — total = max(clen,width); lead = left?0:pad; fill the field.
     let b_pad_start = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kcl = b.k(FMT_CLEN_O);
         let cla = b.bin(Add, 0, kcl);
         let clen = b.load64(cla);
@@ -10927,38 +10657,30 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         let ska = b.bin(Add, 0, ksk);
         b.store64(ska, skip);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], PAD_FILL_TEST, &[0, z])
     };
 
     // 10: PAD_FILL_TEST(scratch, j) — fill out[0..total] with the fill byte.
     let b_pad_fill_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kt = b.k(FMT_TOTAL_O);
         let ta = b.bin(Add, 0, kt);
         let total = b.load64(ta);
         let go = b.cmp(LtS, 1, total);
         let z = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_FILL_BODY,
-                then_args: vec![0, 1],
-                else_blk: PAD_COPY_TEST,
-                else_args: vec![0, z],
-            },
+        b.block_br_if(
+            &[i64t, i64t],
+            go,
+            PAD_FILL_BODY,
+            &[0, 1],
+            PAD_COPY_TEST,
+            &[0, z],
         )
     };
 
     // 11: PAD_FILL_BODY(scratch, j) — out[j] = fill byte (' ', or '0' under the `0` flag).
     let b_pad_fill_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ko = b.k(FMT_OUT_O);
         let ob = b.bin(Add, 0, ko);
         let a = b.bin(Add, ob, 1);
@@ -10968,38 +10690,23 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         b.store8(a, sp);
         let one = b.k(1);
         let nj = b.bin(Add, 1, one);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, nj],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_FILL_TEST, &[0, nj])
     };
 
     // 12: PAD_COPY_TEST(scratch, k) — copy content[0..clen] into out[lead..].
     let b_pad_copy_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kcl = b.k(FMT_CLEN_O);
         let cla = b.bin(Add, 0, kcl);
         let clen = b.load64(cla);
         let go = b.cmp(LtS, 1, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_COPY_BODY,
-                then_args: vec![0, 1],
-                else_blk: RET,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], go, PAD_COPY_BODY, &[0, 1], RET, &[0])
     };
 
     // 13: PAD_COPY_BODY(scratch, k) — out[lead+k] = content[k]; under zero-fill the sign stays at
     // out[0..skip) (byte k < skip lands at k, the '0' fill occupies the gap).
     let b_pad_copy_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let kc = b.k(FMT_CBUF_O);
         let cb = b.bin(Add, 0, kc);
         let ca = b.bin(Add, cb, 1);
@@ -11019,28 +10726,22 @@ fn synth_dtoa_sci(dd: u32) -> Func {
         b.store8(oa, ch);
         let one = b.k(1);
         let nk = b.bin(Add, 1, one);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_COPY_TEST,
-                args: vec![0, nk],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_COPY_TEST, &[0, nk])
     };
 
     // 14: RET(scratch) — return the padded field length.
     let b_ret = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let kt = b.k(FMT_TOTAL_O);
         let ta = b.bin(Add, 0, kt);
         let total = b.load64(ta);
-        b.block(vec![i64t], Terminator::Return(vec![total]))
+        b.block_ret(&[i64t], &[total])
     };
 
-    Func {
-        params: vec![i64t, i64t, i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![
+    {
+        func.params = vec![i64t, i64t, i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![
             b_entry,
             b_special,
             b_finite,
@@ -11056,7 +10757,8 @@ fn synth_dtoa_sci(dd: u32) -> Func {
             b_pad_copy_test,
             b_pad_copy_body,
             b_ret,
-        ],
+        ];
+        func
     }
 }
 
@@ -11067,6 +10769,7 @@ fn synth_dtoa_sci(dd: u32) -> Func {
 /// fraction (and a bare `.`) unless the `#` flag (bit4) is set. `flags` bit3 = uppercase (`%G`).
 #[allow(dead_code)]
 fn synth_dtoa_gen(dd: u32) -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, DivU, RemU, ShrU, Sub};
     use CmpOp::{Eq, GeS, GtS, LtS, LtU, Ne};
     let i64t = ValType::I64;
@@ -11110,7 +10813,7 @@ fn synth_dtoa_gen(dd: u32) -> Func {
 
     // 0: ENTRY(bits, prec, width, flags, scratch) — stash params (P = max(prec,1)); split special.
     let b_entry = {
-        let mut b = Bdr::new(5);
+        let mut b = Bdr::new(&mut func, 5);
         let one = b.k(1);
         let pgt = b.cmpi(GtS, 1, 1); // prec > 1 ? (prec >= 1 already after sel below)
         let pp = b.sel(pgt, 1, one); // P = max(prec, 1)
@@ -11133,21 +10836,19 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let m7ff = b.k(0x7FF);
         let exp = b.bin(And, e0, m7ff);
         let isspec = b.cmpi(Eq, exp, 0x7FF);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: isspec,
-                then_blk: SPECIAL,
-                then_args: vec![4, 0],
-                else_blk: FINITE,
-                else_args: vec![4, 0],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            isspec,
+            SPECIAL,
+            &[4, 0],
+            FINITE,
+            &[4, 0],
         )
     };
 
     // 1: SPECIAL(scratch, bits) — "[sign]inf"/"nan" (uppercased for %G), then pad.
     let b_special = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let sc = fmt_sign_byte(&mut b, 0);
         let kc = b.k(FMT_CBUF_O);
         let cb = b.bin(Add, 0, kc);
@@ -11196,21 +10897,15 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let clen = b.bini(Add, count, 3);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         b.store64(cla, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_START, &[0])
     };
 
     // 2: FINITE(scratch, bits) — P sig digits + E from the engine; seed sign/cursor; pick e vs f.
     let b_finite = {
-        let mut b = Bdr::new(2); // scratch=0, bits=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, bits=1
         let pa = b.bini(Add, 0, FMT_P_O);
         let pp = b.load64(pa);
-        let e = b.call1(dd, vec![1, pp, 0]);
+        let e = b.call1(dd, &[1, pp, 0]);
         let ea = b.bini(Add, 0, FMT_E_O);
         b.store64(ea, e);
         // sign byte + initial cursor
@@ -11230,21 +10925,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let ge64 = b.ext(ge);
         let ue = b.bin(BinOp::Or, lt64, ge64);
         let useexp = b.cmpi(Ne, ue, 0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: useexp,
-                then_blk: EM_D0,
-                then_args: vec![0],
-                else_blk: FM_INT,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], useexp, EM_D0, &[0], FM_INT, &[0])
     };
 
     // 3: EM_D0(scratch) — e-mode: d0, '.', seed sigend (= position before '.').
     let b_em_d0 = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let dba = b.bini(Add, 0, FMT_DBUF_O);
         let d0 = b.load8u(dba);
         let z = b.k(b'0' as i64);
@@ -11258,36 +10944,21 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let dot = b.k(b'.' as i64);
         emit(&mut b, 0, dot);
         let one = b.k(1);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: EM_FRAC_TEST,
-                args: vec![0, one],
-            },
-        )
+        b.block_br(&[i64t], EM_FRAC_TEST, &[0, one])
     };
 
     // 5: EM_FRAC_TEST(scratch, k) — emit dbuf[1..P-1].
     let b_em_frac_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let pa = b.bini(Add, 0, FMT_P_O);
         let pp = b.load64(pa);
         let done = b.cmp(GeS, 1, pp); // k >= P
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: EM_STRIP,
-                then_args: vec![0],
-                else_blk: EM_FRAC_BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, EM_STRIP, &[0], EM_FRAC_BODY, &[0, 1])
     };
 
     // 6: EM_FRAC_BODY(scratch, k) — emit '0'+dbuf[k]; if nonzero, sigend = cur.
     let b_em_frac_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let dba = b.bini(Add, 0, FMT_DBUF_O);
         let da = b.bin(Add, dba, 1);
         let d = b.load8u(da);
@@ -11302,18 +10973,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let newse = b.sel(nz, cur, oldse);
         b.store64(sea, newse);
         let k2 = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: EM_FRAC_TEST,
-                args: vec![0, k2],
-            },
-        )
+        b.block_br(&[i64t, i64t], EM_FRAC_TEST, &[0, k2])
     };
 
     // 7: EM_STRIP(scratch) — drop trailing zeros (cursor = alt ? cur : sigend), then exponent.
     let b_em_strip = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let fa = b.bini(Add, 0, FMT_FLAGS_O);
         let flags = b.load64(fa);
         let altf = b.bini(And, flags, 32);
@@ -11324,18 +10989,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let se = b.load64(sea);
         let newcur = b.sel(isalt, cur, se);
         b.store64(cla, newcur);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: EXPSTART,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], EXPSTART, &[0])
     };
 
     // 8: EXPSTART(scratch) — 'e'/'E', exponent sign, set up |E|.
     let b_expstart = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let fa = b.bini(Add, 0, FMT_FLAGS_O);
         let flags = b.load64(fa);
         let upf = b.bini(And, flags, 8);
@@ -11354,18 +11013,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let zero = b.k(0);
         let nege = b.bin(Sub, zero, e);
         let abse = b.sel(eneg, nege, e);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: EXPDIGITS,
-                args: vec![0, abse],
-            },
-        )
+        b.block_br(&[i64t], EXPDIGITS, &[0, abse])
     };
 
     // 9: EXPDIGITS(scratch, absE) — ≥2 digits (3 if ≥100), then pad.
     let b_expdigits = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let h = b.bini(DivU, 1, 100);
         let tens0 = b.bini(DivU, 1, 10);
         let t = b.bini(RemU, tens0, 10);
@@ -11389,73 +11042,43 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         b.store8(ao, och);
         let cur_end = b.bini(Add, cur_o, 1);
         b.store64(cla, cur_end);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_START, &[0])
     };
 
     // 10: FM_INT(scratch) — f-mode integer part: d[0..E] if E≥0, else '0'.
     let b_fm_int = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ea = b.bini(Add, 0, FMT_E_O);
         let e = b.load64(ea);
         let eneg = b.cmpi(LtS, e, 0);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: eneg,
-                then_blk: FM_DOT, // integer "0" handled in FM_DOT's pre-step
-                then_args: vec![0],
-                else_blk: FM_INT_TEST,
-                else_args: vec![0, z], // j = 0
-            },
-        )
+        b.block_br_if(&[i64t], eneg, FM_DOT, &[0], FM_INT_TEST, &[0, z])
     };
 
     // 11: FM_INT_TEST(scratch, j) — emit d[j] for j in 0..=E.
     let b_fm_int_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ea = b.bini(Add, 0, FMT_E_O);
         let e = b.load64(ea);
         let done = b.cmp(GtS, 1, e); // j > E
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: FM_DOT,
-                then_args: vec![0],
-                else_blk: FM_INT_BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, FM_DOT, &[0], FM_INT_BODY, &[0, 1])
     };
 
     // 12: FM_INT_BODY(scratch, j) — emit '0'+dbuf[j].
     let b_fm_int_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let dba = b.bini(Add, 0, FMT_DBUF_O);
         let da = b.bin(Add, dba, 1);
         let d = b.load8u(da);
         let ch = b.bini(Add, d, b'0' as i64);
         emit(&mut b, 0, ch);
         let j2 = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: FM_INT_TEST,
-                args: vec![0, j2],
-            },
-        )
+        b.block_br(&[i64t, i64t], FM_INT_TEST, &[0, j2])
     };
 
     // 13: FM_DOT(scratch) — write integer '0' when E<0, then '.', seed sigend.
     let b_fm_dot = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         // If nothing was written yet (E<0), the cursor is still at the sign end ⇒ emit a leading '0'.
         let ea = b.bini(Add, 0, FMT_E_O);
         let e = b.load64(ea);
@@ -11476,18 +11099,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let dot = b.k(b'.' as i64);
         emit(&mut b, 0, dot);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: FM_FRAC_TEST,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], FM_FRAC_TEST, &[0, z])
     };
 
     // 14: FM_FRAC_TEST(scratch, k) — L = P-1-E fraction places.
     let b_fm_frac_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let pa = b.bini(Add, 0, FMT_P_O);
         let pp = b.load64(pa);
         let ea = b.bini(Add, 0, FMT_E_O);
@@ -11495,21 +11112,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let pm1 = b.bini(Sub, pp, 1);
         let lcount = b.bin(Sub, pm1, e); // P-1-E
         let done = b.cmp(GeS, 1, lcount); // k >= L
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: FM_STRIP,
-                then_args: vec![0],
-                else_blk: FM_FRAC_BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, FM_STRIP, &[0], FM_FRAC_BODY, &[0, 1])
     };
 
     // 15: FM_FRAC_BODY(scratch, k) — idx=E+1+k; digit = (idx≥0) ? dbuf[idx] : 0; track sigend.
     let b_fm_frac_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ea = b.bini(Add, 0, FMT_E_O);
         let e = b.load64(ea);
         let idx = b.bin(Add, e, 1); // E + k ... then +1 below
@@ -11532,18 +11140,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let newse = b.sel(nz, cur, oldse);
         b.store64(sea, newse);
         let k2 = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: FM_FRAC_TEST,
-                args: vec![0, k2],
-            },
-        )
+        b.block_br(&[i64t, i64t], FM_FRAC_TEST, &[0, k2])
     };
 
     // 16: FM_STRIP(scratch) — drop trailing zeros, then pad.
     let b_fm_strip = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let fa = b.bini(Add, 0, FMT_FLAGS_O);
         let flags = b.load64(fa);
         let altf = b.bini(And, flags, 32);
@@ -11554,18 +11156,12 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let se = b.load64(sea);
         let newcur = b.sel(isalt, cur, se);
         b.store64(cla, newcur);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], PAD_START, &[0])
     };
 
     // 17: PAD_START(scratch) — total = max(clen,width); lead = left?0:pad; fill.
     let b_pad_start = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         let clen = b.load64(cla);
         let wa = b.bini(Add, 0, FMT_WIDTH_O);
@@ -11601,73 +11197,50 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let ska = b.bini(Add, 0, FMT_SKIP_O);
         b.store64(ska, skip);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], PAD_FILL_TEST, &[0, z])
     };
 
     // 18: PAD_FILL_TEST(scratch, j).
     let b_pad_fill_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ta = b.bini(Add, 0, FMT_TOTAL_O);
         let total = b.load64(ta);
         let go = b.cmp(LtS, 1, total);
         let z = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_FILL_BODY,
-                then_args: vec![0, 1],
-                else_blk: PAD_COPY_TEST,
-                else_args: vec![0, z],
-            },
+        b.block_br_if(
+            &[i64t, i64t],
+            go,
+            PAD_FILL_BODY,
+            &[0, 1],
+            PAD_COPY_TEST,
+            &[0, z],
         )
     };
 
     // 19: PAD_FILL_BODY(scratch, j).
     let b_pad_fill_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ob = b.bini(Add, 0, FMT_OUT_O);
         let a = b.bin(Add, ob, 1);
         let fla = b.bini(Add, 0, FMT_FILL_O);
         let sp = b.load64(fla);
         b.store8(a, sp);
         let nj = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, nj],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_FILL_TEST, &[0, nj])
     };
 
     // 20: PAD_COPY_TEST(scratch, k).
     let b_pad_copy_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         let clen = b.load64(cla);
         let go = b.cmp(LtS, 1, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_COPY_BODY,
-                then_args: vec![0, 1],
-                else_blk: RET,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], go, PAD_COPY_BODY, &[0, 1], RET, &[0])
     };
 
     // 21: PAD_COPY_BODY(scratch, k).
     let b_pad_copy_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let cb = b.bini(Add, 0, FMT_CBUF_O);
         let ca = b.bin(Add, cb, 1);
         let ch = b.load8u(ca);
@@ -11684,27 +11257,21 @@ fn synth_dtoa_gen(dd: u32) -> Func {
         let oa = b.bin(Add, ob, off);
         b.store8(oa, ch);
         let nk = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_COPY_TEST,
-                args: vec![0, nk],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_COPY_TEST, &[0, nk])
     };
 
     // 22: RET(scratch) — return the padded field length.
     let b_ret = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ta = b.bini(Add, 0, FMT_TOTAL_O);
         let total = b.load64(ta);
-        b.block(vec![i64t], Terminator::Return(vec![total]))
+        b.block_ret(&[i64t], &[total])
     };
 
-    Func {
-        params: vec![i64t, i64t, i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![
+    {
+        func.params = vec![i64t, i64t, i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![
             b_entry,
             b_special,
             b_finite,
@@ -11727,7 +11294,8 @@ fn synth_dtoa_gen(dd: u32) -> Func {
             b_pad_copy_test,
             b_pad_copy_body,
             b_ret,
-        ],
+        ];
+        func
     }
 }
 
@@ -11747,6 +11315,7 @@ fn synth_dtoa_fix_big(
     divmod: u32,
     iszero: u32,
 ) -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Or, ShrU, Sub};
     use CmpOp::{Eq, GeS, GtS, LeS, LtS, LtU, Ne};
     let i64t = ValType::I64;
@@ -11798,7 +11367,7 @@ fn synth_dtoa_fix_big(
 
     // 0: ENTRY(bits, prec, width, flags, scratch) — decompose; stash; split special/finite.
     let b_entry = {
-        let mut b = Bdr::new(5); // bits=0, prec=1, width=2, flags=3, scratch=4
+        let mut b = Bdr::new(&mut func, 5); // bits=0, prec=1, width=2, flags=3, scratch=4
         let pa = b.bini(Add, 4, FMT_PREC_O);
         b.store64(pa, 1);
         let wa = b.bini(Add, 4, FMT_WIDTH_O);
@@ -11824,21 +11393,19 @@ fn synth_dtoa_fix_big(
         let sa2 = b.bini(Add, 4, s_o);
         b.store64(sa2, s);
         let isspec = b.cmpi(Eq, exp, 0x7FF);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: isspec,
-                then_blk: SPECIAL,
-                then_args: vec![4, 0],
-                else_blk: FINITE,
-                else_args: vec![4, f],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            isspec,
+            SPECIAL,
+            &[4, 0],
+            FINITE,
+            &[4, f],
         )
     };
 
     // 1: SPECIAL(scratch, bits) — "[sign]inf"/"nan".
     let b_special = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let sc = fmt_sign_byte(&mut b, 0);
         let cb = b.bini(Add, 0, FMT_CBUF_O);
         b.store8(cb, sc);
@@ -11883,206 +11450,129 @@ fn synth_dtoa_fix_big(
         let clen = b.bini(Add, count, 3);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         b.store64(cla, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_START,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_START, &[0])
     };
 
     // 2: FINITE(scratch, f) — A = f; enter ×5^prec.
     let b_finite = {
-        let mut b = Bdr::new(2); // scratch=0, f=1
+        let mut b = Bdr::new(&mut func, 2); // scratch=0, f=1
         let a = b.bini(Add, 0, a_o);
-        b.call0(zero, vec![a]);
+        b.call0(zero, &[a]);
         b.store32(a, 1); // A[0] = f low 32
         let a4 = b.bini(Add, a, 4);
         let fhi = b.bini(ShrU, 1, 32);
         b.store32(a4, fhi); // A[1] = f high
         let pa = b.bini(Add, 0, FMT_PREC_O);
         let prec = b.load64(pa);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: MUL5_TEST,
-                args: vec![0, prec],
-            },
-        )
+        b.block_br(&[i64t, i64t], MUL5_TEST, &[0, prec])
     };
 
     // 3: MUL5_TEST(scratch, count).
     let b_mul5_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let done = b.cmpi(LeS, 1, 0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: SHIFT,
-                then_args: vec![0],
-                else_blk: MUL5_BODY,
-                else_args: vec![0, 1],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], done, SHIFT, &[0], MUL5_BODY, &[0, 1])
     };
 
     // 4: MUL5_BODY(scratch, count) — A *= 5.
     let b_mul5_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let a = b.bini(Add, 0, a_o);
         let c5 = b.k(5);
-        b.call0(mul, vec![a, c5]);
+        b.call0(mul, &[a, c5]);
         let nc = b.bini(Sub, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: MUL5_TEST,
-                args: vec![0, nc],
-            },
-        )
+        b.block_br(&[i64t, i64t], MUL5_TEST, &[0, nc])
     };
 
     // 5: SHIFT(scratch) — s ≥ 0 ⇒ left shift, else round-shift right.
     let b_shift = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let sa = b.bini(Add, 0, s_o);
         let s = b.load64(sa);
         let neg = b.cmpi(LtS, s, 0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: neg,
-                then_blk: SHR_SETUP,
-                then_args: vec![0],
-                else_blk: SHL_DO,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], neg, SHR_SETUP, &[0], SHL_DO, &[0])
     };
 
     // 6: SHL_DO(scratch) — A <<= s.
     let b_shl_do = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let a = b.bini(Add, 0, a_o);
         let sa = b.bini(Add, 0, s_o);
         let s = b.load64(sa);
-        b.call0(shl, vec![a, s]);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: DEC_INIT,
-                args: vec![0],
-            },
-        )
+        b.call0(shl, &[a, s]);
+        b.block_br(&[i64t], DEC_INIT, &[0])
     };
 
     // 7: SHR_SETUP(scratch) — shift = -s; enter the ≫1 round loop.
     let b_shr_setup = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let sa = b.bini(Add, 0, s_o);
         let s = b.load64(sa);
         let zero = b.k(0);
         let shift = b.bin(Sub, zero, s);
         let z1 = b.k(0);
         let z2 = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: SHR_LOOP,
-                args: vec![0, shift, z1, z2],
-            },
-        )
+        b.block_br(&[i64t], SHR_LOOP, &[0, shift, z1, z2])
     };
 
     // 8: SHR_LOOP(scratch, count, sticky, lastout).
     let b_shr_loop = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let done = b.cmpi(LeS, 1, 0);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: done,
-                then_blk: SHR_ROUND,
-                then_args: vec![0, 2, 3],
-                else_blk: SHR_BODY,
-                else_args: vec![0, 1, 2, 3],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t],
+            done,
+            SHR_ROUND,
+            &[0, 2, 3],
+            SHR_BODY,
+            &[0, 1, 2, 3],
         )
     };
 
     // 9: SHR_BODY(scratch, count, sticky, lastout) — out = A≫1; sticky |= lastout.
     let b_shr_body = {
-        let mut b = Bdr::new(4);
+        let mut b = Bdr::new(&mut func, 4);
         let a = b.bini(Add, 0, a_o);
-        let out = b.call1(shr1, vec![a]);
+        let out = b.call1(shr1, &[a]);
         let nsticky = b.bin(Or, 2, 3);
         let nc = b.bini(Sub, 1, 1);
-        b.block(
-            vec![i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: SHR_LOOP,
-                args: vec![0, nc, nsticky, out],
-            },
-        )
+        b.block_br(&[i64t, i64t, i64t, i64t], SHR_LOOP, &[0, nc, nsticky, out])
     };
 
     // 10: SHR_ROUND(scratch, sticky, lastout) — round half-to-even.
     let b_shr_round = {
-        let mut b = Bdr::new(3); // scratch=0, sticky=1, lastout=2
+        let mut b = Bdr::new(&mut func, 3); // scratch=0, sticky=1, lastout=2
         let a = b.bini(Add, 0, a_o);
         let v0 = b.load32u(a);
         let lsb = b.bini(And, v0, 1);
         let tie = b.bin(Or, 1, lsb); // sticky | lsb
         let up = b.bin(And, 2, tie); // lastout & (sticky | lsb)
         let upb = b.cmpi(Ne, up, 0);
-        b.block(
-            vec![i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: upb,
-                then_blk: SHR_INC,
-                then_args: vec![0],
-                else_blk: DEC_INIT,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t, i64t], upb, SHR_INC, &[0], DEC_INIT, &[0])
     };
 
     // 11: SHR_INC(scratch) — N += 1.
     let b_shr_inc = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let a = b.bini(Add, 0, a_o);
-        b.call0(inc, vec![a]);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: DEC_INIT,
-                args: vec![0],
-            },
-        )
+        b.call0(inc, &[a]);
+        b.block_br(&[i64t], DEC_INIT, &[0])
     };
 
     // 12: DEC_INIT(scratch) — D = 0 (do-while ⇒ ≥1 digit).
     let b_dec_init = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let z = b.k(0);
         let da = b.bini(Add, 0, dcnt_o);
         b.store64(da, z);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: DEC_BODY,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], DEC_BODY, &[0])
     };
 
     // 13: DEC_BODY(scratch) — digit = N % 10; N /= 10; dbuf[D++] = digit.
     let b_dec_body = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let a = b.bini(Add, 0, a_o);
-        let digit = b.call1(divmod, vec![a]);
+        let digit = b.call1(divmod, &[a]);
         let da = b.bini(Add, 0, dcnt_o);
         let d = b.load64(da);
         let dbase = b.bini(Add, 0, FMT_DBUF_O);
@@ -12090,36 +11580,21 @@ fn synth_dtoa_fix_big(
         b.store8(addr, digit);
         let nd = b.bini(Add, d, 1);
         b.store64(da, nd);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: DEC_TEST,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], DEC_TEST, &[0])
     };
 
     // 14: DEC_TEST(scratch) — all zero ⇒ assemble.
     let b_dec_test = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let a = b.bini(Add, 0, a_o);
-        let z = b.call1(iszero, vec![a]);
+        let z = b.call1(iszero, &[a]);
         let zb = b.cmpi(Ne, z, 0);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: zb,
-                then_blk: ASM_SIGN,
-                then_args: vec![0],
-                else_blk: DEC_BODY,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], zb, ASM_SIGN, &[0], DEC_BODY, &[0])
     };
 
     // 15: ASM_SIGN(scratch) — sign byte + cursor seed.
     let b_asm_sign = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let sc = fmt_sign_byte(&mut b, 0);
         let cb = b.bini(Add, 0, FMT_CBUF_O);
         b.store8(cb, sc);
@@ -12129,89 +11604,53 @@ fn synth_dtoa_fix_big(
         let count = b.sel(hassign, one, zero);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         b.store64(cla, count);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: ASM_INT,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], ASM_INT, &[0])
     };
 
     // 16: ASM_INT(scratch) — integer = D-prec digits, else "0".
     let b_asm_int = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let da = b.bini(Add, 0, dcnt_o);
         let d = b.load64(da);
         let pa = b.bini(Add, 0, FMT_PREC_O);
         let prec = b.load64(pa);
         let has = b.cmp(GtS, d, prec);
         let istart = b.bini(Sub, d, 1);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: has,
-                then_blk: ASM_INT_TEST,
-                then_args: vec![0, istart],
-                else_blk: ASM_INT_ZERO,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], has, ASM_INT_TEST, &[0, istart], ASM_INT_ZERO, &[0])
     };
 
     // 17: ASM_INT_ZERO(scratch) — emit "0".
     let b_asm_int_zero = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let z = b.k(b'0' as i64);
         emit(&mut b, 0, z);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: ASM_DOT,
-                args: vec![0],
-            },
-        )
+        b.block_br(&[i64t], ASM_DOT, &[0])
     };
 
     // 18: ASM_INT_TEST(scratch, i) — i ≥ prec ⇒ emit dbuf[i].
     let b_asm_int_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let pa = b.bini(Add, 0, FMT_PREC_O);
         let prec = b.load64(pa);
         let go = b.cmp(GeS, 1, prec);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: ASM_INT_BODY,
-                then_args: vec![0, 1],
-                else_blk: ASM_DOT,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], go, ASM_INT_BODY, &[0, 1], ASM_DOT, &[0])
     };
 
     // 19: ASM_INT_BODY(scratch, i) — emit '0'+dbuf[i]; i--.
     let b_asm_int_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let dbase = b.bini(Add, 0, FMT_DBUF_O);
         let da = b.bin(Add, dbase, 1);
         let dig = b.load8u(da);
         let ch = b.bini(Add, dig, b'0' as i64);
         emit(&mut b, 0, ch);
         let ni = b.bini(Sub, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: ASM_INT_TEST,
-                args: vec![0, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t], ASM_INT_TEST, &[0, ni])
     };
 
     // 20: ASM_DOT(scratch) — '.' iff prec>0, then fraction.
     let b_asm_dot = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let pa = b.bini(Add, 0, FMT_PREC_O);
         let prec = b.load64(pa);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
@@ -12231,37 +11670,19 @@ fn synth_dtoa_fix_big(
         let cur2 = b.sel(pos, curp, curalt);
         b.store64(cla, cur2);
         let istart = b.bini(Sub, prec, 1);
-        b.block(
-            vec![i64t],
-            Terminator::BrIf {
-                cond: pos,
-                then_blk: ASM_FRAC_TEST,
-                then_args: vec![0, istart],
-                else_blk: PAD_START,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t], pos, ASM_FRAC_TEST, &[0, istart], PAD_START, &[0])
     };
 
     // 21: ASM_FRAC_TEST(scratch, i) — i ≥ 0 ⇒ emit fraction digit.
     let b_asm_frac_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let go = b.cmpi(GeS, 1, 0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: ASM_FRAC_BODY,
-                then_args: vec![0, 1],
-                else_blk: PAD_START,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], go, ASM_FRAC_BODY, &[0, 1], PAD_START, &[0])
     };
 
     // 22: ASM_FRAC_BODY(scratch, i) — digit = (i<D)?dbuf[i]:0.
     let b_asm_frac_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let da = b.bini(Add, 0, dcnt_o);
         let d = b.load64(da);
         let iltd = b.cmp(LtS, 1, d);
@@ -12273,18 +11694,12 @@ fn synth_dtoa_fix_big(
         let ch = b.bini(Add, dig, b'0' as i64);
         emit(&mut b, 0, ch);
         let ni = b.bini(Sub, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: ASM_FRAC_TEST,
-                args: vec![0, ni],
-            },
-        )
+        b.block_br(&[i64t, i64t], ASM_FRAC_TEST, &[0, ni])
     };
 
     // 23: PAD_START(scratch).
     let b_pad_start = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         let clen = b.load64(cla);
         let wa = b.bini(Add, 0, FMT_WIDTH_O);
@@ -12320,73 +11735,50 @@ fn synth_dtoa_fix_big(
         let ska = b.bini(Add, 0, FMT_SKIP_O);
         b.store64(ska, skip);
         let z = b.k(0);
-        b.block(
-            vec![i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, z],
-            },
-        )
+        b.block_br(&[i64t], PAD_FILL_TEST, &[0, z])
     };
 
     // 24: PAD_FILL_TEST(scratch, j).
     let b_pad_fill_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ta = b.bini(Add, 0, FMT_TOTAL_O);
         let total = b.load64(ta);
         let go = b.cmp(LtS, 1, total);
         let z = b.k(0);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_FILL_BODY,
-                then_args: vec![0, 1],
-                else_blk: PAD_COPY_TEST,
-                else_args: vec![0, z],
-            },
+        b.block_br_if(
+            &[i64t, i64t],
+            go,
+            PAD_FILL_BODY,
+            &[0, 1],
+            PAD_COPY_TEST,
+            &[0, z],
         )
     };
 
     // 25: PAD_FILL_BODY(scratch, j).
     let b_pad_fill_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let ob = b.bini(Add, 0, FMT_OUT_O);
         let a = b.bin(Add, ob, 1);
         let fla = b.bini(Add, 0, FMT_FILL_O);
         let sp = b.load64(fla);
         b.store8(a, sp);
         let nj = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_FILL_TEST,
-                args: vec![0, nj],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_FILL_TEST, &[0, nj])
     };
 
     // 26: PAD_COPY_TEST(scratch, k).
     let b_pad_copy_test = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let cla = b.bini(Add, 0, FMT_CLEN_O);
         let clen = b.load64(cla);
         let go = b.cmp(LtS, 1, clen);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::BrIf {
-                cond: go,
-                then_blk: PAD_COPY_BODY,
-                then_args: vec![0, 1],
-                else_blk: RET,
-                else_args: vec![0],
-            },
-        )
+        b.block_br_if(&[i64t, i64t], go, PAD_COPY_BODY, &[0, 1], RET, &[0])
     };
 
     // 27: PAD_COPY_BODY(scratch, k).
     let b_pad_copy_body = {
-        let mut b = Bdr::new(2);
+        let mut b = Bdr::new(&mut func, 2);
         let cb = b.bini(Add, 0, FMT_CBUF_O);
         let ca = b.bin(Add, cb, 1);
         let ch = b.load8u(ca);
@@ -12403,27 +11795,21 @@ fn synth_dtoa_fix_big(
         let oa = b.bin(Add, ob, off);
         b.store8(oa, ch);
         let nk = b.bini(Add, 1, 1);
-        b.block(
-            vec![i64t, i64t],
-            Terminator::Br {
-                target: PAD_COPY_TEST,
-                args: vec![0, nk],
-            },
-        )
+        b.block_br(&[i64t, i64t], PAD_COPY_TEST, &[0, nk])
     };
 
     // 28: RET(scratch) — return padded field length.
     let b_ret = {
-        let mut b = Bdr::new(1);
+        let mut b = Bdr::new(&mut func, 1);
         let ta = b.bini(Add, 0, FMT_TOTAL_O);
         let total = b.load64(ta);
-        b.block(vec![i64t], Terminator::Return(vec![total]))
+        b.block_ret(&[i64t], &[total])
     };
 
-    Func {
-        params: vec![i64t, i64t, i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![
+    {
+        func.params = vec![i64t, i64t, i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![
             b_entry,
             b_special,
             b_finite,
@@ -12453,7 +11839,8 @@ fn synth_dtoa_fix_big(
             b_pad_copy_test,
             b_pad_copy_body,
             b_ret,
-        ],
+        ];
+        func
     }
 }
 
@@ -12462,6 +11849,7 @@ fn synth_dtoa_fix_big(
 /// field's bit offset within the word, `width_mask` its unshifted mask (0xFF / 0xFFFF). Returns the
 /// **old** field value (zero-extended). `opcode`: 0=xchg 1=add 2=sub 3=and 4=or 5=xor.
 fn synth_atomic_rmw_narrow() -> Func {
+    let mut func = Func::default();
     use BinOp::{Add, And, Or, Shl, ShrU, Sub, Xor};
     use CmpOp::Eq;
     let i64t = ValType::I64;
@@ -12469,18 +11857,12 @@ fn synth_atomic_rmw_narrow() -> Func {
     const RET: u32 = 2;
     // 0: ENTRY → LOOP(word_addr, shift, width_mask, value, opcode)
     let b0 = {
-        let b = Bdr::new(5);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, 2, 3, 4],
-            },
-        )
+        let b = Bdr::new(&mut func, 5);
+        b.block_br(&[i64t, i64t, i64t, i64t, i64t], LOOP, &[0, 1, 2, 3, 4])
     };
     // 1: LOOP — load word, splice the new field, CAS; retry on contention.
     let b1 = {
-        let mut b = Bdr::new(5); // word_addr=0, shift=1, width_mask=2, value=3, opcode=4
+        let mut b = Bdr::new(&mut func, 5); // word_addr=0, shift=1, width_mask=2, value=3, opcode=4
         let w32 = b.atomic_load32(0);
         let w = b.ext(w32);
         let sh = b.bin(ShrU, w, 1);
@@ -12511,25 +11893,24 @@ fn synth_atomic_rmw_narrow() -> Func {
         let got32 = b.atomic_cas32(0, w32, neww32);
         let gotw = b.ext(got32);
         let ok = b.cmp(Eq, gotw, w);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: ok,
-                then_blk: RET,
-                then_args: vec![old],
-                else_blk: LOOP,
-                else_args: vec![0, 1, 2, 3, 4],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            ok,
+            RET,
+            &[old],
+            LOOP,
+            &[0, 1, 2, 3, 4],
         )
     };
     let b2 = {
-        let b = Bdr::new(1);
-        b.block(vec![i64t], Terminator::Return(vec![0]))
+        let b = Bdr::new(&mut func, 1);
+        b.block_ret(&[i64t], &[0])
     };
-    Func {
-        params: vec![i64t, i64t, i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2],
+    {
+        func.params = vec![i64t, i64t, i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2];
+        func
     }
 }
 
@@ -12537,6 +11918,7 @@ fn synth_atomic_rmw_narrow() -> Func {
 /// narrow (i8/i16) `cmpxchg` via a seq-cst 32-bit CAS loop. `expected`/`replacement` are pre-masked
 /// by the caller. Returns the **old** field value; the caller derives success from `old == expected`.
 fn synth_atomic_cas_narrow() -> Func {
+    let mut func = Func::default();
     use BinOp::{And, Or, Shl, ShrU};
     use CmpOp::{Eq, Ne};
     let i64t = ValType::I64;
@@ -12545,38 +11927,30 @@ fn synth_atomic_cas_narrow() -> Func {
     const RET: u32 = 3;
     // 0: ENTRY → LOOP
     let b0 = {
-        let b = Bdr::new(5);
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::Br {
-                target: LOOP,
-                args: vec![0, 1, 2, 3, 4],
-            },
-        )
+        let b = Bdr::new(&mut func, 5);
+        b.block_br(&[i64t, i64t, i64t, i64t, i64t], LOOP, &[0, 1, 2, 3, 4])
     };
     // 1: LOOP(word_addr, shift, width_mask, expected, replacement) — load + mismatch check.
     let b1 = {
-        let mut b = Bdr::new(5);
+        let mut b = Bdr::new(&mut func, 5);
         let w32 = b.atomic_load32(0);
         let w = b.ext(w32);
         let sh = b.bin(ShrU, w, 1);
         let old = b.bin(And, sh, 2);
         let ne = b.cmp(Ne, old, 3); // old != expected ⇒ cmpxchg fails, return old
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t],
-            Terminator::BrIf {
-                cond: ne,
-                then_blk: RET,
-                then_args: vec![old],
-                else_blk: TRY,
-                else_args: vec![0, 1, 2, 3, 4, w32, w],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t],
+            ne,
+            RET,
+            &[old],
+            TRY,
+            &[0, 1, 2, 3, 4, w32, w],
         )
     };
     // 2: TRY(word_addr, shift, width_mask, expected, replacement, w32:i32, w:i64) — splice, CAS.
     let i32t = ValType::I32;
     let b2 = {
-        let mut b = Bdr::new(7);
+        let mut b = Bdr::new(&mut func, 7);
         let newfield = b.bin(And, 4, 2); // replacement & width_mask
         let fieldmask = b.bin(Shl, 2, 1);
         let notmask = b.bini(BinOp::Xor, fieldmask, -1);
@@ -12589,25 +11963,24 @@ fn synth_atomic_cas_narrow() -> Func {
         let ok = b.cmp(Eq, gotw, 6); // gotw == w
         let sh = b.bin(ShrU, 6, 1);
         let old = b.bin(And, sh, 2); // == expected (we got here only on a match)
-        b.block(
-            vec![i64t, i64t, i64t, i64t, i64t, i32t, i64t],
-            Terminator::BrIf {
-                cond: ok,
-                then_blk: RET,
-                then_args: vec![old],
-                else_blk: LOOP,
-                else_args: vec![0, 1, 2, 3, 4],
-            },
+        b.block_br_if(
+            &[i64t, i64t, i64t, i64t, i64t, i32t, i64t],
+            ok,
+            RET,
+            &[old],
+            LOOP,
+            &[0, 1, 2, 3, 4],
         )
     };
     let b3 = {
-        let b = Bdr::new(1);
-        b.block(vec![i64t], Terminator::Return(vec![0]))
+        let b = Bdr::new(&mut func, 1);
+        b.block_ret(&[i64t], &[0])
     };
-    Func {
-        params: vec![i64t, i64t, i64t, i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![b0, b1, b2, b3],
+    {
+        func.params = vec![i64t, i64t, i64t, i64t, i64t];
+        func.results = vec![i64t];
+        func.blocks = vec![b0, b1, b2, b3];
+        func
     }
 }
 
@@ -12951,20 +12324,14 @@ fn lower_vm_builtin(
                 .float_scratch
                 .ok_or_else(|| Error::Unsupported(format!("{name}: float scratch missing")))?;
             let scratchv = ctx.const_i64(scratch as i64);
-            let len = ctx.push(Inst::Call {
-                func: formatter,
-                args: vec![bits, precv, widthv, flagsv, scratchv].into(),
-            });
+            let len = ctx.push_call(formatter, &[bits, precv, widthv, flagsv, scratchv]);
             // Copy the formatted field (`scratch + FMT_OUT_O .. +len`) into the guest buffer.
             let memcpy = ctx
                 .helpers
                 .memcpy
                 .ok_or_else(|| Error::Unsupported(format!("{name}: memcpy helper missing")))?;
             let src = ctx.const_i64((scratch + FMT_OUT_O as u64) as i64);
-            ctx.push_effect(Inst::Call {
-                func: memcpy,
-                args: vec![out, src, len].into(),
-            });
+            ctx.push_call_effect(memcpy, &[out, src, len]);
             let len32 = ctx.push(Inst::Convert {
                 op: ConvOp::WrapI64,
                 a: len,
@@ -12982,21 +12349,13 @@ fn lower_vm_builtin(
             if name != "__vm_unmap" {
                 args.push(ctx.operand_i32(vm_arg(c, 2)?)?); // prot
             }
-            let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: imp,
-                op: 0,
-                args: args.into(),
-            })));
+            let r = ctx.push_call_import(imp, 0, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
         "__vm_page_size" => {
             let imp = ctx.import_of("vm_page_size")?;
-            let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: imp,
-                op: 0,
-                args: vec![].into(),
-            })));
+            let r = ctx.push_call_import(imp, 0, &[]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13047,11 +12406,7 @@ fn lower_vm_builtin(
             for i in 0..argc {
                 args.push(ctx.operand_i64(vm_arg(c, i)?)?);
             }
-            let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: imp,
-                op: 0,
-                args: args.into(),
-            })));
+            let r = ctx.push_call_import(imp, 0, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13062,11 +12417,7 @@ fn lower_vm_builtin(
         "__vm_region_create" => {
             let imp = ctx.import_of("vm_region_create")?;
             let len = ctx.operand_i64(vm_arg(c, 0)?)?;
-            let r = ctx.push(Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: imp,
-                op: 0,
-                args: vec![len].into(),
-            })));
+            let r = ctx.push_call_import(imp, 0, &[len]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13107,13 +12458,7 @@ fn lower_vm_builtin(
                 _ => 3,                 // vm_region_page_size
             };
             let sig = ctx.intern_sig(import_sig(import)); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: SHARED_REGION_TYPE_ID,
-                op,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(SHARED_REGION_TYPE_ID, op, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13148,13 +12493,7 @@ fn lower_vm_builtin(
                 params: vec![I64; args.len()],
                 results: vec![I64],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id,
-                op,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(type_id, op, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13170,13 +12509,13 @@ fn lower_vm_builtin(
                 params: vec![],
                 results: vec![ValType::I32],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_ATTEST_TYPE_ID,
-                op: temen_ir::attest_op::SELF_EXPOSURE,
+            let r = ctx.push_cap_call(
+                temen_ir::CAP_ATTEST_TYPE_ID,
+                temen_ir::attest_op::SELF_EXPOSURE,
                 sig,
                 handle,
-                args: vec![].into(),
-            })));
+                &[],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13189,13 +12528,13 @@ fn lower_vm_builtin(
                 params: vec![ValType::I32, ValType::I64, ValType::I64],
                 results: vec![ValType::I32],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_ATTEST_TYPE_ID,
-                op: temen_ir::attest_op::IS_TRUSTED,
+            let r = ctx.push_cap_call(
+                temen_ir::CAP_ATTEST_TYPE_ID,
+                temen_ir::attest_op::IS_TRUSTED,
                 sig,
-                handle: dummy,
-                args: vec![target, path_ptr, path_len].into(),
-            })));
+                dummy,
+                &[target, path_ptr, path_len],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13208,13 +12547,13 @@ fn lower_vm_builtin(
                 params: vec![ValType::I32, ValType::I64, ValType::I64],
                 results: vec![ValType::I32],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::cap_id::ATTESTER,
-                op: 0,
+            let r = ctx.push_cap_call(
+                temen_ir::cap_id::ATTESTER,
+                0,
                 sig,
-                handle: attester,
-                args: vec![target, path_ptr, path_len].into(),
-            })));
+                attester,
+                &[target, path_ptr, path_len],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13226,13 +12565,13 @@ fn lower_vm_builtin(
                 params: vec![ValType::I64, ValType::I64],
                 results: vec![ValType::I32],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::cap_id::ATTESTER,
-                op: 1,
+            let r = ctx.push_cap_call(
+                temen_ir::cap_id::ATTESTER,
+                1,
                 sig,
-                handle: attester,
-                args: vec![pats_ptr, pats_len].into(),
-            })));
+                attester,
+                &[pats_ptr, pats_len],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13516,13 +12855,13 @@ fn lower_vm_builtin(
                 params,
                 results: vec![ValType::I64],
             });
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: temen_ir::self_op::SVC_WAIT,
+            let r = ctx.push_cap_call(
+                temen_ir::CAP_SELF_TYPE_ID,
+                temen_ir::self_op::SVC_WAIT,
                 sig,
                 handle,
-                args: args.into(),
-            })));
+                &args,
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13588,13 +12927,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: GUEST_IFACE_TYPE_ID,
-                op: op_const,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(GUEST_IFACE_TYPE_ID, op_const, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13611,13 +12944,13 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: temen_ir::self_op::PIPE,
+            let r = ctx.push_cap_call(
+                temen_ir::CAP_SELF_TYPE_ID,
+                temen_ir::self_op::PIPE,
                 sig,
                 handle,
-                args: vec![fds].into(),
-            })));
+                &[fds],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13635,13 +12968,13 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: temen_ir::self_op::EXEC_MODULE,
+            let r = ctx.push_cap_call(
+                temen_ir::CAP_SELF_TYPE_ID,
+                temen_ir::self_op::EXEC_MODULE,
                 sig,
                 handle,
-                args: args.into(),
-            })));
+                &args,
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13659,13 +12992,13 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::cap_id::STREAM,
-                op: if name == "__vm_read" { 0 } else { 1 },
+            let r = ctx.push_cap_call(
+                temen_ir::cap_id::STREAM,
+                if name == "__vm_read" { 0 } else { 1 },
                 sig,
                 handle,
-                args: vec![buf, len].into(),
-            })));
+                &[buf, len],
+            );
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13676,13 +13009,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::cap_id::STREAM,
-                op: 2,
-                sig,
-                handle,
-                args: vec![].into(),
-            })));
+            let r = ctx.push_cap_call(temen_ir::cap_id::STREAM, 2, sig, handle, &[]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13710,13 +13037,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: SHARED_REGION_TYPE_ID,
-                op: op_const,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(SHARED_REGION_TYPE_ID, op_const, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13736,13 +13057,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: INSTANTIATOR_TYPE_ID,
-                op: 0,
-                sig,
-                handle,
-                args: vec![rec].into(),
-            })));
+            let r = ctx.push_cap_call(INSTANTIATOR_TYPE_ID, 0, sig, handle, &[rec]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13763,13 +13078,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: MODULE_LOADER_TYPE_ID,
-                op: 0,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(MODULE_LOADER_TYPE_ID, 0, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13789,16 +13098,10 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64, ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let rs = ctx.push_multi(
-                Inst::CapCall(Box::new(temen_ir::CapCall {
-                    type_id: INSTANTIATOR_TYPE_ID,
-                    op: 1,
-                    sig,
-                    handle,
-                    args: vec![child].into(),
-                })),
-                2,
-            ); // (status, value)
+            let inst = ctx
+                .func
+                .cap_call_inst(INSTANTIATOR_TYPE_ID, 1, sig, handle, &[child]);
+            let rs = ctx.push_multi(inst, 2); // (status, value)
             ctx.push_effect(Inst::Store {
                 op: StoreOp::I64,
                 addr: status,
@@ -13828,19 +13131,14 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: INSTANTIATOR_TYPE_ID,
-                op: match name {
-                    "__vm_poll" => 2,
-                    "__vm_detach" => 3,
-                    "__vm_kill" => 4,
-                    "__vm_child_offer" => 5,
-                    _ => 6, // `__vm_grant`
-                },
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let op = match name {
+                "__vm_poll" => 2,
+                "__vm_detach" => 3,
+                "__vm_kill" => 4,
+                "__vm_child_offer" => 5,
+                _ => 6, // `__vm_grant`
+            };
+            let r = ctx.push_cap_call(INSTANTIATOR_TYPE_ID, op, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13867,13 +13165,7 @@ fn lower_vm_builtin(
                 results: vec![ValType::I64],
             };
             let sig = ctx.intern_sig(sig); // #922
-            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id,
-                op,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            let r = ctx.push_cap_call(type_id, op, sig, handle, &args);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13945,11 +13237,7 @@ fn lower_iface_call(
         args.push(convert(ctx, v, storage.params[k], sig.params[k]));
     }
     let n = sig.results.len();
-    let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
-        import,
-        op,
-        args: args.into(),
-    }));
+    let inst = ctx.func.call_import(import, op, &args);
     if c.dest.is_none() || n == 0 {
         ctx.push_effect(inst);
         return Ok(true);
@@ -13989,11 +13277,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             args.push(ctx.operand_i64(a)?);
         }
         let returns = !sig.results.is_empty();
-        let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
-            import,
-            op: 0,
-            args: args.into(),
-        }));
+        let inst = ctx.func.call_import(import, 0, &args);
         if returns {
             let r = ctx.push(inst);
             ctx.bind_dest(&c.dest, r);
@@ -14009,11 +13293,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
         for (a, _attrs) in c.arguments.iter().skip(spec.drop_args) {
             args.push(ctx.operand(a)?);
         }
-        let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
-            import,
-            op: 0,
-            args: args.into(),
-        }));
+        let inst = ctx.func.call_import(import, 0, &args);
         // A non-void result (write/read) is a value to bind; `exit` is void (`push_effect`).
         match &c.dest {
             Some(_) => {
@@ -14046,10 +13326,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                     let strlen = ctx.helpers.strlen.ok_or_else(|| {
                         Error::Unsupported(format!("`{name}` of a non-literal string (no strlen)"))
                     })?;
-                    let n = ctx.push(Inst::Call {
-                        func: strlen,
-                        args: vec![p].into(),
-                    });
+                    let n = ctx.push_call(strlen, &[p]);
                     (p, n)
                 }
             };
@@ -14103,10 +13380,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             let a = ctx.operand(&c.arguments[0].0)?;
             let b = ctx.operand(&c.arguments[1].0)?;
             let n = ctx.operand(&c.arguments[2].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![a, b, n].into(),
-            });
+            let r = ctx.push_call(f, &[a, b, n]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14127,10 +13401,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                 return Ok(false); // no strlen helper synthesized → fail-closed
             };
             let p = ctx.operand(&c.arguments[0].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![p].into(),
-            });
+            let r = ctx.push_call(f, &[p]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14142,10 +13413,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let a = ctx.operand(&c.arguments[0].0)?;
             let b = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![a, b].into(),
-            });
+            let r = ctx.push_call(f, &[a, b]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14157,10 +13425,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             let a = ctx.operand(&c.arguments[0].0)?;
             let b = ctx.operand(&c.arguments[1].0)?;
             let n = ctx.operand(&c.arguments[2].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![a, b, n].into(),
-            });
+            let r = ctx.push_call(f, &[a, b, n]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14171,10 +13436,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let ch = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, ch].into(),
-            });
+            let r = ctx.push_call(f, &[s, ch]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14185,10 +13447,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let d = ctx.operand(&c.arguments[0].0)?;
             let s = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![d, s].into(),
-            });
+            let r = ctx.push_call(f, &[d, s]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14199,10 +13458,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let set = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, set].into(),
-            });
+            let r = ctx.push_call(f, &[s, set]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14213,10 +13469,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let set = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, set].into(),
-            });
+            let r = ctx.push_call(f, &[s, set]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14227,10 +13480,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let ch = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, ch].into(),
-            });
+            let r = ctx.push_call(f, &[s, ch]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14240,10 +13490,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let set = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, set].into(),
-            });
+            let r = ctx.push_call(f, &[s, set]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14254,10 +13501,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let x = ctx.operand(&c.arguments[0].0)?;
             let n = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![x, n].into(),
-            });
+            let r = ctx.push_call(f, &[x, n]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14269,10 +13513,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let x = ctx.operand(&c.arguments[0].0)?;
             let y = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![x, y].into(),
-            });
+            let r = ctx.push_call(f, &[x, y]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14283,10 +13524,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let x = ctx.operand(&c.arguments[0].0)?;
             let y = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![x, y].into(),
-            });
+            let r = ctx.push_call(f, &[x, y]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14297,10 +13535,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let x = ctx.operand(&c.arguments[0].0)?;
             let e = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![x, e].into(),
-            });
+            let r = ctx.push_call(f, &[x, e]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14311,10 +13546,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             };
             let s = ctx.operand(&c.arguments[0].0)?;
             let e = ctx.operand(&c.arguments[1].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, e].into(),
-            });
+            let r = ctx.push_call(f, &[s, e]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14330,10 +13562,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             let Some(f) = ctx.helpers.localeconv else {
                 return Ok(false);
             };
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![].into(),
-            });
+            let r = ctx.push_call(f, &[]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14341,10 +13570,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             let Some(f) = ctx.helpers.errno_stub else {
                 return Ok(false);
             };
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![].into(),
-            });
+            let r = ctx.push_call(f, &[]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14354,10 +13580,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                 return Ok(false);
             };
             let t = ctx.operand(&c.arguments[0].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![t].into(),
-            });
+            let r = ctx.push_call(f, &[t]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14369,10 +13592,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
             let s = ctx.operand(&c.arguments[0].0)?;
             let ch = ctx.operand(&c.arguments[1].0)?;
             let n = ctx.operand(&c.arguments[2].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![s, ch, n].into(),
-            });
+            let r = ctx.push_call(f, &[s, ch, n]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14399,10 +13619,7 @@ fn lower_io_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                 return Ok(false); // no powerbox entry → fail-closed
             };
             let name = ctx.operand(&c.arguments[0].0)?;
-            let r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![name].into(),
-            });
+            let r = ctx.push_call(f, &[name]);
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -14479,10 +13696,7 @@ fn lower_format(
                     .helpers
                     .strlen
                     .ok_or_else(|| Error::Unsupported("printf: strlen helper missing".into()))?;
-                let mut len = ctx.push(Inst::Call {
-                    func: strlen,
-                    args: vec![ptr].into(),
-                });
+                let mut len = ctx.push_call(strlen, &[ptr]);
                 // Precision truncates: write at most `prec` bytes (`len = min(strlen, prec)`).
                 if let Some(p) = prec {
                     let pv = ctx.const_i64(p as i64);
@@ -14645,10 +13859,7 @@ fn lower_format(
                     .float_scratch
                     .ok_or_else(|| Error::Unsupported("printf: float scratch missing".into()))?;
                 let scratchv = ctx.const_i64(scratch as i64);
-                let len = ctx.push(Inst::Call {
-                    func: formatter,
-                    args: vec![bits, precv, widthv, flagsv, scratchv].into(),
-                });
+                let len = ctx.push_call(formatter, &[bits, precv, widthv, flagsv, scratchv]);
                 let outp = ctx.const_i64((scratch + FMT_OUT_O as u64) as i64);
                 ctx.emit_write(outp, len)?;
             }
@@ -14680,10 +13891,7 @@ fn lower_snprintf(ctx: &mut BlockCtx, c: &crate::ll::ast::Call) -> Result<(), Er
         let f = ctx.helpers.snprintf_rt.ok_or_else(|| {
             Error::Unsupported("snprintf: unlowerable format (no runtime stub)".into())
         })?;
-        let r = ctx.push(Inst::Call {
-            func: f,
-            args: vec![].into(),
-        });
+        let r = ctx.push_call(f, &[]);
         ctx.bind_dest(&c.dest, r);
         return Ok(());
     }
@@ -14907,10 +14115,7 @@ fn emit_printf_int_field(
     }
     let basec = ctx.const_i64(base as i64);
     let bufend = ctx.const_i64(bufend_off as i64);
-    let start = ctx.push(Inst::Call {
-        func: utoa,
-        args: vec![mag, basec, bufend].into(),
-    }); // real digits at [start, bufend)
+    let start = ctx.push_call(utoa, &[mag, basec, bufend]); // real digits at [start, bufend)
 
     // The effective leftmost digit, after precision zero-extension / `%.0` suppression.
     let eff_start = match prec {
@@ -17922,10 +17127,7 @@ fn lower_eh_call(ctx: &mut BlockCtx, c: &crate::ll::ast::Call, name: &str) -> Re
                 offset: 0,
             });
             let callee_sp = ctx.callee_base()?;
-            ctx.push_effect(Inst::Call {
-                func: helper,
-                args: vec![callee_sp, exn, dtor].into(),
-            });
+            ctx.push_call_effect(helper, &[callee_sp, exn, dtor]);
             // Clear the dtor slot so a later `__cxa_end_catch` without an intervening throw cannot
             // re-destroy the (now-dead) object; the next `__cxa_throw` re-stores it.
             let zero = ctx.const_i64(0);
@@ -18147,6 +17349,7 @@ impl Parts {
 /// A block under construction: the straight-line body, the value-id → block-local-index map
 /// (seeded with the block's parameters), and the running block-local value counter.
 struct BlockCtx<'a> {
+    func: &'a mut Func,
     s: &'a Scan,
     /// `alloca` value-id → its `sp`-relative window offset (the data-stack frame layout).
     frame: &'a HashMap<ValueId, u64>,
@@ -18261,6 +17464,38 @@ impl<'a> BlockCtx<'a> {
         let start = self.next_val;
         self.next_val += n as ValIdx;
         (start..self.next_val).collect()
+    }
+
+    fn push_call(&mut self, func: u32, args: &[ValIdx]) -> ValIdx {
+        let inst = self.func.call(func, args);
+        self.push(inst)
+    }
+
+    fn push_call_effect(&mut self, func: u32, args: &[ValIdx]) {
+        let inst = self.func.call(func, args);
+        self.push_effect(inst);
+    }
+
+    fn push_call_import(&mut self, import: u32, op: u32, args: &[ValIdx]) -> ValIdx {
+        let inst = self.func.call_import(import, op, args);
+        self.push(inst)
+    }
+
+    fn push_cap_call(
+        &mut self,
+        type_id: u32,
+        op: u32,
+        sig: u32,
+        handle: ValIdx,
+        args: &[ValIdx],
+    ) -> ValIdx {
+        let inst = self.func.cap_call_inst(type_id, op, sig, handle, args);
+        self.push(inst)
+    }
+
+    fn push_shuffle(&mut self, lanes: [u8; 16], a: ValIdx, b: ValIdx) -> ValIdx {
+        let inst = self.func.shuffle_inst(lanes, a, b);
+        self.push(inst)
     }
 
     /// #922: intern a call's `FuncType` into the shared module type section and return its `Func`
@@ -18476,10 +17711,7 @@ impl<'a> BlockCtx<'a> {
                 b: room,
             }); // min(len, room)
             let dst = self.add_i64(sink.dest, sink.offset);
-            self.push_effect(Inst::Call {
-                func: memcpy,
-                args: vec![dst, buf, ncopy].into(),
-            });
+            self.push_call_effect(memcpy, &[dst, buf, ncopy]);
             let new_off = self.push(Inst::IntBin {
                 ty: IntTy::I64,
                 op: BinOp::Add,
@@ -18493,11 +17725,7 @@ impl<'a> BlockCtx<'a> {
             return Ok(new_off);
         }
         let import = self.import_of("write")?;
-        Ok(self.push(Inst::CallImport(Box::new(temen_ir::CallImport {
-            import,
-            op: 0,
-            args: vec![buf, len].into(),
-        }))))
+        Ok(self.push_call_import(import, 0, &[buf, len]))
     }
 
     /// Store a single byte `value` (`i32`-typed) into the 1-byte stash scratch and return its window
@@ -18718,11 +17946,10 @@ impl<'a> BlockCtx<'a> {
                 })
             }
             Some(CBase::SelfData) => self.data_addr(v.off as u64),
-            Some(CBase::DataSym(name)) => self.push(Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: name.into_bytes().into(),
-                addend: v.off,
-                tls: false,
-            }))),
+            Some(CBase::DataSym(name)) => {
+                let inst = self.func.data_sym(name.as_bytes(), v.off, false);
+                self.push(inst)
+            }
             Some(CBase::Func(name)) => {
                 let func = match self.name2idx.get(&name) {
                     Some(&f) if v.off == 0 => f,
@@ -18739,9 +17966,8 @@ impl<'a> BlockCtx<'a> {
                 if v.off != 0 {
                     return unsup(format!("arithmetic on the address of `@{name}`"));
                 }
-                let r = self.push(Inst::RefSym {
-                    name: name.into_bytes().into(),
-                });
+                let inst = self.func.ref_sym(name.as_bytes());
+                let r = self.push(inst);
                 self.push(Inst::Convert {
                     op: ConvOp::ExtendI32U,
                     a: r,
@@ -18778,16 +18004,10 @@ impl<'a> BlockCtx<'a> {
     ) -> Vec<ValIdx> {
         let sig = self.intern_sig(sig); // #922
         let handle = self.push(Inst::ConstI32(0));
-        self.push_multi(
-            Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op,
-                sig,
-                handle,
-                args: args.into(),
-            })),
-            n,
-        )
+        let inst = self
+            .func
+            .cap_call_inst(temen_ir::CAP_SELF_TYPE_ID, op, sig, handle, &args);
+        self.push_multi(inst, n)
     }
 
     fn add_i64(&mut self, a: ValIdx, b: ValIdx) -> ValIdx {
@@ -18875,10 +18095,7 @@ impl<'a> BlockCtx<'a> {
             .eh_unwind
             .ok_or_else(|| Error::Unsupported("EH unwinder helper not synthesized".into()))?;
         let base_c = self.const_i64(base as i64);
-        self.push_effect(Inst::Call {
-            func: helper,
-            args: vec![base_c].into(),
-        });
+        self.push_call_effect(helper, &[base_c]);
         Ok(())
     }
 
@@ -19197,15 +18414,11 @@ impl<'a> BlockCtx<'a> {
                         // A link unit reaches a global another unit defines through the linker
                         // (#1746), and the address of a function another unit defines (#2203).
                         if link.extern_data.contains(&n) {
-                            Ok(self.push(Inst::DataSym(Box::new(temen_ir::DataSym {
-                                name: n.into_bytes().into(),
-                                addend: 0,
-                                tls: false,
-                            }))))
+                            let inst = self.func.data_sym(n.as_bytes(), 0, false);
+                            Ok(self.push(inst))
                         } else {
-                            let r = self.push(Inst::RefSym {
-                                name: n.into_bytes().into(),
-                            });
+                            let inst = self.func.ref_sym(n.as_bytes());
+                            let r = self.push(inst);
                             Ok(self.push(Inst::Convert {
                                 op: ConvOp::ExtendI32U,
                                 a: r,
@@ -19308,6 +18521,7 @@ fn tail_call_index(bb: &BasicBlock) -> Option<usize> {
 
 #[allow(clippy::too_many_arguments)]
 fn translate_block(
+    func: &mut Func,
     bb: &BasicBlock,
     bi: usize,
     func_idx: u32,
@@ -19365,6 +18579,7 @@ fn translate_block(
         }
     }
     let mut ctx = BlockCtx {
+        func,
         s,
         frame,
         frame_size,
@@ -19487,16 +18702,18 @@ fn translate_block(
         Some(t) => t,
         None => translate_term(&mut ctx, &bb.term, bi, f, s, block_params, defs, aux_blocks)?,
     };
+    let np = params.len() as ValIdx;
+    let params_span = ctx.func.push_types(&params);
+    let insts_span = ctx.func.push_insts(&ctx.insts);
     let block = Block {
         parent: 0,
-        params,
-        insts: ctx.insts,
+        params: params_span,
+        insts: insts_span,
         term,
     };
     // Record where each value this block defines lives (in 0-based capture-free local indices),
     // for dominated blocks to reference. A value bound to a temporary capture slot resolves to
     // that capture's defining source directly.
-    let np = block.params.len() as ValIdx;
     let nc = captures.len() as ValIdx;
     let place = |i: ValIdx| {
         if i < np {
@@ -19708,10 +18925,7 @@ fn lower_narrow_atomic_rmw(
         a: value,
     });
     let opc = ctx.const_i64(opcode);
-    let old64 = ctx.push(Inst::Call {
-        func: h,
-        args: vec![word, shift, mask, value64, opc].into(),
-    });
+    let old64 = ctx.push_call(h, &[word, shift, mask, value64, opc]);
     Ok(ctx.push(Inst::Convert {
         op: ConvOp::WrapI64,
         a: old64,
@@ -19754,10 +18968,7 @@ fn lower_narrow_atomic_cas(
         a: masked_exp64,
     });
     let repl64 = ext(ctx, replacement);
-    let old64 = ctx.push(Inst::Call {
-        func: h,
-        args: vec![word, shift, mask, masked_exp64, repl64].into(),
-    });
+    let old64 = ctx.push_call(h, &[word, shift, mask, masked_exp64, repl64]);
     let old32 = ctx.push(Inst::Convert {
         op: ConvOp::WrapI64,
         a: old64,
@@ -20457,13 +19668,8 @@ fn i128_divrem(
     } else {
         (alo, ahi, blo, bhi)
     };
-    let parts = ctx.push_multi(
-        Inst::Call {
-            func: udivmod,
-            args: vec![nlo, nhi, dlo, dhi].into(),
-        },
-        4,
-    );
+    let inst = ctx.func.call(udivmod, &[nlo, nhi, dlo, dhi]);
+    let parts = ctx.push_multi(inst, 4);
     // parts = [q_lo, q_hi, r_lo, r_hi]; pick the quotient or the remainder.
     let (lo, hi) = if rem {
         (parts[2], parts[3])
@@ -21059,29 +20265,19 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                 // `stub_unresolved_externs`: mint (or reuse) a trap stub and call it, deferring the
                 // fail-closed to run time (§2a).
                 match (ctx.name2idx.get(&name), ctx.link, ctx.stubs) {
-                    (Some(&func), _, _) => Inst::Call {
-                        func,
-                        args: args.into(),
-                    },
+                    (Some(&func), _, _) => ctx.func.call(func, &args),
                     (None, Some(link), _) => {
                         let sig = ctx.intern_sig(extern_stub_sig(c, types)?);
                         let import = link.imports.borrow_mut().import(&name, sig);
                         // The handle operand is unused once the linker resolves the import to a
                         // direct call (chibicc's `--emit-object` emits the same placeholder).
                         let handle = ctx.push(Inst::ConstI32(0));
-                        Inst::CallSym(Box::new(temen_ir::CallSym {
-                            import,
-                            handle,
-                            args: args.into(),
-                        }))
+                        ctx.func.call_sym(import, handle, &args)
                     }
                     (None, None, Some(cell)) => {
                         let sig = extern_stub_sig(c, types)?;
                         let func = cell.borrow_mut().get_or_insert(&name, sig);
-                        Inst::Call {
-                            func,
-                            args: args.into(),
-                        }
+                        ctx.func.call(func, &args)
                     }
                     (None, None, None) => {
                         return Err(Error::Unsupported(format!(
@@ -21103,10 +20299,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                     // (default arm), and the strict `call.dyn` fallback.
                     Some(d) => {
                         args.insert(1, fref64);
-                        Inst::Call {
-                            func: d,
-                            args: args.into(),
-                        }
+                        ctx.func.call(d, &args)
                     }
                     None => {
                         let idx = ctx.push(Inst::Convert {
@@ -21114,11 +20307,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                             a: fref64,
                         }); // → i32 funcref index
                         let ty = ctx.intern_sig(indirect_sig(c, types)?); // #922
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty,
-                            idx,
-                            args: args.into(),
-                        }))
+                        ctx.func.call_indirect(ty, idx, &args)
                     }
                 }
             }
@@ -21131,19 +20320,11 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
         // leaf-frame (`frame_size == 0`) case. (Reclaiming a non-empty caller frame would need
         // `musttail` detection, which the LLVM-C binding doesn't expose.) A call to a link unit's
         // import has no `return_call` form, so it stays a call and the block's `ret` follows it.
-        if ctx.tail_return && !matches!(inst, Inst::CallSym(_)) {
+        if ctx.tail_return && !matches!(inst, Inst::CallSym { .. }) {
             let term = match inst {
-                Inst::Call { func, args } => Terminator::ReturnCall {
-                    func,
-                    args: args.into_vec(),
-                },
-                Inst::CallIndirect(c) => {
-                    let temen_ir::CallIndirect { ty, idx, args } = *c;
-                    Terminator::ReturnCallIndirect {
-                        ty,
-                        idx,
-                        args: args.into_vec(),
-                    }
+                Inst::Call { func, args } => Terminator::ReturnCall { func, args },
+                Inst::CallIndirect { ty, idx, args } => {
+                    Terminator::ReturnCallIndirect { ty, idx, args }
                 }
                 _ => unreachable!("tail call lowered to a non-call inst"),
             };
@@ -21726,10 +20907,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                     a: b,
                 });
             }
-            let mut r = ctx.push(Inst::Call {
-                func: f,
-                args: vec![a, b].into(),
-            });
+            let mut r = ctx.push_call(f, &[a, b]);
             if ty == FloatTy::F32 {
                 r = ctx.push(Inst::Cast {
                     op: CastOp::Demote,
@@ -22028,14 +21206,7 @@ fn translate_inst(ctx: &mut BlockCtx, instr: &Instruction, types: &Types) -> Res
                         lanes[lb as usize * k + b as usize] = base + b;
                     }
                 }
-                (
-                    &sv.dest,
-                    ctx.push(Inst::Shuffle {
-                        lanes: Box::new(lanes),
-                        a: v0,
-                        b: v1,
-                    }),
-                )
+                (&sv.dest, ctx.push_shuffle(lanes, v0, v1))
             } else if let Some(lane_ty) = vec2_lane_ty(vty.as_ref()).filter(|_| mask.len() == 2) {
                 // vec2 → vec2: pick + repack the two scalarized lanes.
                 let pick = |ctx: &mut BlockCtx, m: u64| {
@@ -22454,11 +21625,7 @@ fn try_chunk_shuffle(
     for (c0, c1, lanes) in plan {
         let v = match lanes {
             None => src_chunk_val(c0),
-            Some(m) => ctx.push(Inst::Shuffle {
-                lanes: Box::new(m),
-                a: src_chunk_val(c0),
-                b: src_chunk_val(c1),
-            }),
+            Some(m) => ctx.push_shuffle(m, src_chunk_val(c0), src_chunk_val(c1)),
         };
         out.push(v);
     }
@@ -24516,11 +23683,7 @@ fn try_native_vnarrow(
     {
         let v = ctx.operand(operand)?;
         let mask = [0, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0];
-        let shuf = ctx.push(Inst::Shuffle {
-            lanes: Box::new(mask),
-            a: v,
-            b: v,
-        });
+        let shuf = ctx.push_shuffle(mask, v, v);
         let packed = ctx.push(Inst::ExtractLane {
             shape: temen_ir::VShape::I64x2,
             lane: 0,
@@ -24564,11 +23727,7 @@ fn try_native_vnarrow(
         }
         let mut next = Vec::with_capacity(parts.len() / 2);
         for pair in parts.chunks_exact(2) {
-            next.push(ctx.push(Inst::Shuffle {
-                lanes: Box::new(mask),
-                a: pair[0],
-                b: pair[1],
-            }));
+            next.push(ctx.push_shuffle(mask, pair[0], pair[1]));
         }
         parts = next;
         cur_bytes = next_bytes;
@@ -24760,11 +23919,7 @@ fn try_native_vfp_convert(
             let mut out = Vec::with_capacity(parts.len() * 2);
             for c in parts {
                 out.push(ctx.push(Inst::VUn { op: vop, a: c }));
-                let hi = ctx.push(Inst::Shuffle {
-                    lanes: Box::new(HI_TO_LO),
-                    a: c,
-                    b: c,
-                });
+                let hi = ctx.push_shuffle(HI_TO_LO, c, c);
                 out.push(ctx.push(Inst::VUn { op: vop, a: hi }));
             }
             ctx.bind_wide(dest, out);
@@ -24812,11 +23967,7 @@ fn try_native_vfp_convert(
                         op: vop,
                         a: pair[1],
                     });
-                    out.push(ctx.push(Inst::Shuffle {
-                        lanes: Box::new(MERGE_LO),
-                        a: d0,
-                        b: d1,
-                    }));
+                    out.push(ctx.push_shuffle(MERGE_LO, d0, d1));
                 }
                 if out.len() == 1 {
                     finish(ctx, dest, out[0])?;
@@ -24927,28 +24078,28 @@ fn translate_term(
 ) -> Result<Terminator, Error> {
     match term {
         LTerm::Ret(r) => match &r.return_operand {
-            None => Ok(Terminator::Return(Vec::new())),
+            None => Ok(Terminator::Return(temen_ir::ValSpan::EMPTY)),
             // A small by-value struct return yields its fields (§3a multi-result); a scalar, one
             // value. `agg_fields` covers a struct **constant** return too (`ret {i64,i64} {0,6}`
             // — QuickJS's `JS_EXCEPTION`), which `agg_of` alone (locals only) would drop to the
             // scalar path and reject.
             Some(op) => {
                 if let Some(layout) = wide_vec_layout(op.get_type(ctx.types).as_ref()) {
-                    Ok(Terminator::Return(ctx.wide_operand(op, layout)?))
+                    let vals = ctx.wide_operand(op, layout)?;
+                    Ok(ctx.func.ret(&vals))
                 } else if let Some(fields) = ctx.agg_fields(op) {
-                    Ok(Terminator::Return(fields?))
+                    let vals = fields?;
+                    Ok(ctx.func.ret(&vals))
                 } else {
-                    Ok(Terminator::Return(vec![ctx.operand(op)?]))
+                    let v = ctx.operand(op)?;
+                    Ok(ctx.func.ret(&[v]))
                 }
             }
         },
         LTerm::Br(x) => {
             let target = s.block_idx[&x.dest];
             let args = branch_args(ctx, bi, target, f, s)?;
-            Ok(Terminator::Br {
-                target: target as u32,
-                args,
-            })
+            Ok(ctx.func.br(target as u32, &args))
         }
         LTerm::CondBr(x) => {
             let cond = ctx.operand(&x.condition)?;
@@ -24956,13 +24107,13 @@ fn translate_term(
             let else_blk = s.block_idx[&x.false_dest];
             let then_args = branch_args(ctx, bi, then_blk, f, s)?;
             let else_args = branch_args(ctx, bi, else_blk, f, s)?;
-            Ok(Terminator::BrIf {
+            Ok(ctx.func.br_if(
                 cond,
-                then_blk: then_blk as u32,
-                then_args,
-                else_blk: else_blk as u32,
-                else_args,
-            })
+                then_blk as u32,
+                &then_args,
+                else_blk as u32,
+                &else_args,
+            ))
         }
         LTerm::Switch(sw) => translate_switch(ctx, sw, bi, f, s, block_params, aux_blocks),
         LTerm::IndirectBr(ib) => translate_indirectbr(ctx, ib, bi, f, s),
@@ -25168,10 +24319,7 @@ fn lower_invoke(
     for &a in &arg_vals {
         cargs.push(pos[&a] as ValIdx);
     }
-    insts.push(Inst::Call {
-        func,
-        args: cargs.into(),
-    }); // p+6 (result, if any)
+    insts.push(ctx.func.call(func, &cargs)); // p+6 (result, if any)
     let result = p + 6;
     // pop HSP back to `d` (normal return).
     insts.push(Inst::Store {
@@ -25193,14 +24341,14 @@ fn lower_invoke(
         })
         .collect();
     let bcall_idx = (f.basic_blocks.len() + aux_blocks.len()) as u32;
+    let bcall_params = ctx.func.push_types(&t_types);
+    let bcall_insts = ctx.func.push_insts(&insts);
+    let bcall_term = ctx.func.br(ok_blk as u32, &ok_remapped);
     aux_blocks.push(Block {
         parent: 0,
-        params: t_types,
-        insts,
-        term: Terminator::Br {
-            target: ok_blk as u32,
-            args: ok_remapped,
-        },
+        params: bcall_params,
+        insts: bcall_insts,
+        term: bcall_term,
     });
     if let Some(rv) = result_vid {
         defs.insert(rv, Parts::One((bcall_idx, result)));
@@ -25225,13 +24373,9 @@ fn lower_invoke(
         a: r,
         b: zero,
     });
-    Ok(Terminator::BrIf {
-        cond,
-        then_blk: bcall_idx,
-        then_args: t_vals,
-        else_blk: lpad_blk as u32,
-        else_args: lpad_args,
-    })
+    Ok(ctx
+        .func
+        .br_if(cond, bcall_idx, &t_vals, lpad_blk as u32, &lpad_args))
 }
 
 /// Lower an `indirectbr` (computed `goto`, `goto *p`) to a `br_table` (the §computed-goto half). The
@@ -25277,17 +24421,26 @@ fn translate_indirectbr(
     }
 
     // The table is indexed by block index, so it spans every block; unlisted indices → the default.
+    // Every edge owns a distinct `ValSpan` (flat-pool non-aliasing invariant).
     let nblocks = f.basic_blocks.len();
     let default_blk = dests[0];
-    let default_edge: temen_ir::Edge = (default_blk as u32, args_for[&default_blk].clone());
-    let mut targets: Vec<temen_ir::Edge> = vec![default_edge.clone(); nblocks];
+    let mut target_blks: Vec<usize> = vec![default_blk; nblocks];
     for &d in &dests {
-        targets[d] = (d as u32, args_for[&d].clone());
+        target_blks[d] = d;
     }
+    let edges: Vec<temen_ir::Edge> = target_blks
+        .into_iter()
+        .map(|d| (d as u32, ctx.func.push_vals(&args_for[&d])))
+        .collect();
+    let targets = ctx.func.push_edges(&edges);
+    let default = (
+        default_blk as u32,
+        ctx.func.push_vals(&args_for[&default_blk]),
+    );
     Ok(Terminator::BrTable {
         idx,
         targets,
-        default: default_edge,
+        default,
     })
 }
 
@@ -25336,10 +24489,7 @@ fn translate_switch(
     if cases.is_empty() {
         // Degenerate: an unconditional branch to the default.
         let args = branch_args(ctx, bi, default_blk, f, s)?;
-        return Ok(Terminator::Br {
-            target: default_blk as u32,
-            args,
-        });
+        return Ok(ctx.func.br(default_blk as u32, &args));
     }
     let min = cases.iter().map(|(v, _)| *v).min().unwrap();
     let max = cases.iter().map(|(v, _)| *v).max().unwrap();
@@ -25443,16 +24593,21 @@ fn translate_switch(
         }
     }
 
-    // Build the dense target vector, gaps → default.
-    let mut targets: Vec<temen_ir::Edge> =
-        vec![(default_blk as u32, default_args.clone()); span as usize];
+    // Build the dense target vector, gaps → default. Every edge owns a distinct `ValSpan`.
+    let mut target_blks: Vec<usize> = vec![default_blk; span as usize];
     for &(v, blk) in &cases {
-        targets[(v - min) as usize] = (blk as u32, args_for[&blk].clone());
+        target_blks[(v - min) as usize] = blk;
     }
+    let edges: Vec<temen_ir::Edge> = target_blks
+        .into_iter()
+        .map(|blk| (blk as u32, ctx.func.push_vals(&args_for[&blk])))
+        .collect();
+    let targets = ctx.func.push_edges(&edges);
+    let default = (default_blk as u32, ctx.func.push_vals(&default_args));
     Ok(Terminator::BrTable {
         idx,
         targets,
-        default: (default_blk as u32, default_args),
+        default,
     })
 }
 
@@ -25574,7 +24729,7 @@ fn lower_sparse_switch(
         // Block-local ids: params `0..t_vals.len()`, then the two pushed insts.
         let cst = t_vals.len() as ValIdx;
         let cond = cst + 1;
-        let insts = vec![
+        let insts = [
             mk_const(v),
             Inst::IntCmp {
                 ty: cmp_ty,
@@ -25589,17 +24744,17 @@ fn lower_sparse_switch(
         } else {
             (default_blk as u32, remap(&default_args))
         };
+        let then_args = remap(&case_args[k]);
+        let params_span = ctx.func.push_types(&t_types);
+        let insts_span = ctx.func.push_insts(&insts);
+        let term = ctx
+            .func
+            .br_if(cond, target as u32, &then_args, else_blk, &else_args);
         aux_blocks.push(Block {
             parent: 0,
-            params: t_types.clone(),
-            insts,
-            term: Terminator::BrIf {
-                cond,
-                then_blk: target as u32,
-                then_args: remap(&case_args[k]),
-                else_blk,
-                else_args,
-            },
+            params: params_span,
+            insts: insts_span,
+            term,
         });
     }
 
@@ -25614,17 +24769,13 @@ fn lower_sparse_switch(
         b: cst,
     });
     let (else_blk, else_args) = if n > 1 {
-        (chain_blk(1), t_vals.clone())
+        (chain_blk(1), t_vals)
     } else {
-        (default_blk as u32, default_args.clone())
+        (default_blk as u32, default_args)
     };
-    Ok(Terminator::BrIf {
-        cond,
-        then_blk: target0 as u32,
-        then_args: case_args[0].clone(),
-        else_blk,
-        else_args,
-    })
+    Ok(ctx
+        .func
+        .br_if(cond, target0 as u32, &case_args[0], else_blk, &else_args))
 }
 
 /// The integer bit width of a switch operand (a local carries its type; a constant its width).

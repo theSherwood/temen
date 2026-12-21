@@ -108,9 +108,7 @@ fn jit(m: &Module, e: u32, args: &[i64]) -> i64 {
 }
 
 fn n_calls(f: &temen_ir::Func) -> usize {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+    f.iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }
@@ -130,7 +128,7 @@ fn block_calling(f: &temen_ir::Func, target: u32) -> u32 {
     f.blocks
         .iter()
         .position(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == target))
         })

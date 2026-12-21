@@ -7,8 +7,8 @@
 
 use temen_interp::Value;
 use temen_ir::{
-    BinOp, Block, CmpOp, DebugInfo, FBinOp, FloatTy, Func, FuncName, Inst, IntTy, Loc, Module,
-    SsaLoc, Terminator, ValType, VarInfo, VarLoc,
+    BinOp, CmpOp, DebugInfo, FBinOp, FloatTy, Func, FuncName, Inst, IntTy, Loc, Module, SsaLoc,
+    Terminator, ValType, VarInfo, VarLoc,
 };
 use temen_opt::cfg::{successors, Cfg};
 use temen_opt::interproc::{inline_calls, inline_calls_with, InlineLimits};
@@ -27,7 +27,7 @@ fn run(m: &Module, func: u32, args: &[Value]) -> (Vec<Value>, u64) {
 fn index_back_edges(f: &Func) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
-        for t in successors(&blk.term) {
+        for t in successors(&blk.term, &f.edges) {
             if t <= b as u32 {
                 out.push((b as u32, t));
             }
@@ -38,7 +38,7 @@ fn index_back_edges(f: &Func) -> Vec<(u32, u32)> {
 
 /// Whether block `a` dominates block `b` in `f`.
 fn dominates(f: &Func, a: u32, b: u32) -> bool {
-    let idom = Cfg::new(&f.blocks).dominators();
+    let idom = Cfg::new(f).dominators();
     let mut at = Some(b);
     while let Some(x) = at {
         if x == a {
@@ -52,8 +52,7 @@ fn dominates(f: &Func, a: u32, b: u32) -> bool {
 fn n_calls(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }
@@ -85,42 +84,13 @@ fn cmp(op: CmpOp, a: u32, b: u32) -> Inst {
     }
 }
 
-fn call(func: u32, args: Vec<u32>) -> Inst {
-    Inst::Call {
-        func,
-        args: args.into(),
-    }
+fn push_i32_block(f: &mut Func, params: usize, insts: &[Inst], term: Terminator) {
+    let ps = vec![ValType::I32; params];
+    f.push_block(0, &ps, insts, term);
 }
 
-fn func(params: usize, blocks: Vec<Block>) -> Func {
-    Func {
-        params: vec![ValType::I32; params],
-        results: vec![ValType::I32],
-        blocks,
-    }
-}
-
-fn block(params: usize, insts: Vec<Inst>, term: Terminator) -> Block {
-    Block {
-        parent: 0,
-        params: vec![ValType::I32; params],
-        insts,
-        term,
-    }
-}
-
-fn br(target: u32, args: Vec<u32>) -> Terminator {
-    Terminator::Br { target, args }
-}
-
-fn br_if(cond: u32, then: (u32, Vec<u32>), els: (u32, Vec<u32>)) -> Terminator {
-    Terminator::BrIf {
-        cond,
-        then_blk: then.0,
-        then_args: then.1,
-        else_blk: els.0,
-        else_args: els.1,
-    }
+fn i32_func(params: usize) -> Func {
+    Func::new(vec![ValType::I32; params], vec![ValType::I32])
 }
 
 fn module(funcs: Vec<Func>) -> Module {
@@ -135,21 +105,16 @@ fn module(funcs: Vec<Func>) -> Module {
 /// `pick(a) = a != 0 ? 10 : 20`, laid out the way leng lays out an `if`: the join block (1) before
 /// the arms (2, 3) that branch to it.
 fn early_join() -> Func {
-    func(
-        1,
-        vec![
-            // b0(a): a != 0 ? b2 : b3
-            block(
-                1,
-                vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 1)],
-                br_if(2, (2, vec![]), (3, vec![])),
-            ),
-            // b1(x): the join
-            block(1, vec![], Terminator::Return(vec![0])),
-            block(0, vec![Inst::ConstI32(10)], br(1, vec![0])),
-            block(0, vec![Inst::ConstI32(20)], br(1, vec![0])),
-        ],
-    )
+    let mut f = i32_func(1);
+    let t0 = f.br_if(2, 2, &[], 3, &[]);
+    push_i32_block(&mut f, 1, &[Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 1)], t0);
+    let t1 = f.ret(&[0]);
+    push_i32_block(&mut f, 1, &[], t1);
+    let t2 = f.br(1, &[0]);
+    push_i32_block(&mut f, 0, &[Inst::ConstI32(10)], t2);
+    let t3 = f.br(1, &[0]);
+    push_i32_block(&mut f, 0, &[Inst::ConstI32(20)], t3);
+    f
 }
 
 #[test]
@@ -168,7 +133,8 @@ fn an_early_join_moves_after_its_arms_and_stops_charging_fuel() {
         "an `if` has no loop, so no back edge"
     );
     assert_eq!(
-        o.funcs[0].blocks[0].insts, m.funcs[0].blocks[0].insts,
+        o.funcs[0].insts_of(&o.funcs[0].blocks[0]),
+        m.funcs[0].insts_of(&m.funcs[0].blocks[0]),
         "the entry stays block 0"
     );
     for a in [0, 1, -5] {
@@ -187,23 +153,16 @@ fn an_early_join_moves_after_its_arms_and_stops_charging_fuel() {
 /// `b0(n): br b2(n, 0)` / `b1(acc): return acc` / `b2(i, acc): i != 0 ? b3(i, acc) : b1(acc)` /
 /// `b3(i, acc): br b2(i-1, acc+i)`.
 fn loop_with_early_exit() -> Func {
-    func(
-        1,
-        vec![
-            block(1, vec![Inst::ConstI32(0)], br(2, vec![0, 1])),
-            block(1, vec![], Terminator::Return(vec![0])),
-            block(
-                2,
-                vec![Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)],
-                br_if(3, (3, vec![0, 1]), (1, vec![1])),
-            ),
-            block(
-                2,
-                vec![Inst::ConstI32(1), sub(0, 2), add(1, 0)],
-                br(2, vec![3, 4]),
-            ),
-        ],
-    )
+    let mut f = i32_func(1);
+    let t0 = f.br(2, &[0, 1]);
+    push_i32_block(&mut f, 1, &[Inst::ConstI32(0)], t0);
+    let t1 = f.ret(&[0]);
+    push_i32_block(&mut f, 1, &[], t1);
+    let t2 = f.br_if(3, 3, &[0, 1], 1, &[1]);
+    push_i32_block(&mut f, 2, &[Inst::ConstI32(0), cmp(CmpOp::Ne, 0, 2)], t2);
+    let t3 = f.br(2, &[3, 4]);
+    push_i32_block(&mut f, 2, &[Inst::ConstI32(1), sub(0, 2), add(1, 0)], t3);
+    f
 }
 
 #[test]
@@ -240,22 +199,21 @@ fn a_loop_keeps_exactly_its_back_edge() {
 #[test]
 fn unreachable_blocks_are_dropped() {
     // b0(a): br b2(a) / b1: unreachable from the entry, br b2(7) / b2(x): return x
-    let m = module(vec![func(
-        1,
-        vec![
-            block(1, vec![], br(2, vec![0])),
-            block(0, vec![Inst::ConstI32(7)], br(2, vec![0])),
-            block(1, vec![], Terminator::Return(vec![0])),
-        ],
-    )]);
+    let mut f = i32_func(1);
+    let t0 = f.br(2, &[0]);
+    push_i32_block(&mut f, 1, &[], t0);
+    let t1 = f.br(2, &[0]);
+    push_i32_block(&mut f, 0, &[Inst::ConstI32(7)], t1);
+    let t2 = f.ret(&[0]);
+    push_i32_block(&mut f, 1, &[], t2);
+    let m = module(vec![f]);
     let mut o = m.clone();
     o.raise();
     verify_module(&o).expect("ordered module verifies");
     let f = &o.funcs[0];
     assert_eq!(f.blocks.len(), 2, "the unreachable block is gone");
-    assert_eq!(
-        f.blocks[1].term,
-        Terminator::Return(vec![0]),
+    assert!(
+        matches!(f.blocks[1].term, Terminator::Return(vs) if f.vals(vs) == [0]),
         "the return block follows the entry"
     );
     assert_eq!(
@@ -301,7 +259,7 @@ fn debug_positions_move_with_their_blocks() {
     let at_const = |c: i32| {
         f.blocks
             .iter()
-            .position(|b| b.insts == [Inst::ConstI32(c)])
+            .position(|b| f.insts_of(b) == [Inst::ConstI32(c)])
             .unwrap() as u32
     };
     let ten = at_const(10);
@@ -338,18 +296,18 @@ fn leaf_of(n: usize) -> Func {
         insts.push(add(if k == 1 { 0 } else { k }, 1));
     }
     let last = n as u32;
-    func(1, vec![block(1, insts, Terminator::Return(vec![last]))])
+    let mut f = i32_func(1);
+    let ret = f.ret(&[last]);
+    push_i32_block(&mut f, 1, &insts, ret);
+    f
 }
 
 fn entry_calling(callee: u32) -> Func {
-    func(
-        1,
-        vec![block(
-            1,
-            vec![call(callee, vec![0])],
-            Terminator::Return(vec![1]),
-        )],
-    )
+    let mut f = i32_func(1);
+    let c = f.call(callee, &[0]);
+    let ret = f.ret(&[1]);
+    push_i32_block(&mut f, 1, &[c], ret);
+    f
 }
 
 #[test]
@@ -383,14 +341,10 @@ fn the_inliner_stops_at_its_size_limit() {
 fn a_splice_brings_its_calls_into_the_pass() {
     // entry(a) = f(a); f(a) = g(a) + 1; g(a) = a + 1. One pass inlines f, then the call to g that
     // f's body brought along.
-    let f = func(
-        1,
-        vec![block(
-            1,
-            vec![call(2, vec![0]), Inst::ConstI32(1), add(1, 2)],
-            Terminator::Return(vec![3]),
-        )],
-    );
+    let mut f = i32_func(1);
+    let c2 = f.call(2, &[0]);
+    let ret = f.ret(&[3]);
+    push_i32_block(&mut f, 1, &[c2, Inst::ConstI32(1), add(1, 2)], ret);
     let m = module(vec![entry_calling(1), f, leaf_of(2)]);
     let inl = inline_calls(&m);
     verify_module(&inl).expect("inlined module verifies");
@@ -403,30 +357,19 @@ fn a_splice_brings_its_calls_into_the_pass() {
 
     // entry(a) = add1(abs(a)): the call after the multi-block `abs` lands in the appended
     // continuation, which the pass reaches too.
-    let abs = func(
-        1,
-        vec![
-            block(
-                1,
-                vec![Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)],
-                br_if(2, (1, vec![0]), (2, vec![0])),
-            ),
-            block(
-                1,
-                vec![Inst::ConstI32(0), sub(1, 0)],
-                Terminator::Return(vec![2]),
-            ),
-            block(1, vec![], Terminator::Return(vec![0])),
-        ],
-    );
-    let entry = func(
-        1,
-        vec![block(
-            1,
-            vec![call(1, vec![0]), call(2, vec![1])],
-            Terminator::Return(vec![2]),
-        )],
-    );
+    let mut abs = i32_func(1);
+    let t0 = abs.br_if(2, 1, &[0], 2, &[0]);
+    push_i32_block(&mut abs, 1, &[Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)], t0);
+    let t1 = abs.ret(&[2]);
+    push_i32_block(&mut abs, 1, &[Inst::ConstI32(0), sub(1, 0)], t1);
+    let t2 = abs.ret(&[0]);
+    push_i32_block(&mut abs, 1, &[], t2);
+
+    let mut entry = i32_func(1);
+    let c1 = entry.call(1, &[0]);
+    let c2 = entry.call(2, &[1]);
+    let ret = entry.ret(&[2]);
+    push_i32_block(&mut entry, 1, &[c1, c2], ret);
     let m = module(vec![entry, abs, leaf_of(2)]);
     let inl = inline_calls(&m);
     verify_module(&inl).expect("inlined module verifies");
@@ -478,9 +421,13 @@ fn optimize_linked_inlines_tiny_callees_and_orders_blocks() {
     // moves after the arms that branch to it.
     let mut entry = early_join();
     for arm in [2usize, 3] {
-        entry.blocks[arm].insts.push(call(1, vec![0]));
-        entry.blocks[arm].term = br(1, vec![1]);
+        let mut insts = entry.insts_of(&entry.blocks[arm]).to_vec();
+        let c = entry.call(1, &[0]);
+        insts.push(c);
+        entry.blocks[arm].insts = entry.push_insts(&insts);
+        entry.blocks[arm].term = entry.br(1, &[1]);
     }
+    entry.compact();
     let m = module(vec![entry, leaf_of(2)]);
     let o = optimize_linked(&m, LinkOpt::Default);
     verify_module(&o).expect("linked output verifies");
@@ -505,30 +452,18 @@ fn optimize_linked_inlines_tiny_callees_and_orders_blocks() {
 fn optimize_linked_cleans_up_after_its_splices() {
     // entry(a) = abs(-5) + a. Inlining threads -5 into `abs`'s branch; the cleanup resolves the
     // branch, prunes the arm it never takes and merges what is left into one block.
-    let abs = func(
-        1,
-        vec![
-            block(
-                1,
-                vec![Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)],
-                br_if(2, (1, vec![0]), (2, vec![0])),
-            ),
-            block(
-                1,
-                vec![Inst::ConstI32(0), sub(1, 0)],
-                Terminator::Return(vec![2]),
-            ),
-            block(1, vec![], Terminator::Return(vec![0])),
-        ],
-    );
-    let entry = func(
-        1,
-        vec![block(
-            1,
-            vec![Inst::ConstI32(-5), call(1, vec![1]), add(2, 0)],
-            Terminator::Return(vec![3]),
-        )],
-    );
+    let mut abs = i32_func(1);
+    let t0 = abs.br_if(2, 1, &[0], 2, &[0]);
+    push_i32_block(&mut abs, 1, &[Inst::ConstI32(0), cmp(CmpOp::LtS, 0, 1)], t0);
+    let t1 = abs.ret(&[2]);
+    push_i32_block(&mut abs, 1, &[Inst::ConstI32(0), sub(1, 0)], t1);
+    let t2 = abs.ret(&[0]);
+    push_i32_block(&mut abs, 1, &[], t2);
+
+    let mut entry = i32_func(1);
+    let c = entry.call(1, &[1]);
+    let ret = entry.ret(&[3]);
+    push_i32_block(&mut entry, 1, &[Inst::ConstI32(-5), c, add(2, 0)], ret);
     // The uncalled leaf makes the program big enough for the inline budget, half the program, to
     // cover the splice.
     let m = module(vec![entry, abs, leaf_of(8)]);
@@ -574,14 +509,11 @@ fn a_speed_link_inlines_the_smallest_callees_first() {
     // limit spends its budget, half the program, on `big`, and then cannot afford `small`: on
     // nisaba's regex kernel that left the hot loop's helpers as calls. A speed link's rounds double
     // the limit from the default's, so `small` goes in before `big` is considered.
-    let entry = func(
-        1,
-        vec![block(
-            1,
-            vec![call(1, vec![0]), call(2, vec![0]), add(1, 2)],
-            Terminator::Return(vec![3]),
-        )],
-    );
+    let mut entry = i32_func(1);
+    let c1 = entry.call(1, &[0]);
+    let c2 = entry.call(2, &[0]);
+    let ret = entry.ret(&[3]);
+    push_i32_block(&mut entry, 1, &[c1, c2, add(1, 2)], ret);
     let m = module(vec![entry, leaf_of(80), leaf_of(10), leaf_of(75)]);
     let size: usize = m
         .funcs
@@ -609,11 +541,16 @@ fn a_speed_link_inlines_the_smallest_callees_first() {
 
 /// `node(a) = callee(callee(a))` and five adds: seven instructions, two of them calls to `callee`.
 fn node(callee: u32) -> Func {
-    let mut insts = vec![call(callee, vec![0]), call(callee, vec![1])];
+    let mut f = i32_func(1);
+    let c0 = f.call(callee, &[0]);
+    let c1 = f.call(callee, &[1]);
+    let mut insts = vec![c0, c1];
     for v in 2..7 {
         insts.push(add(v, 1));
     }
-    func(1, vec![block(1, insts, Terminator::Return(vec![7]))])
+    let ret = f.ret(&[7]);
+    push_i32_block(&mut f, 1, &insts, ret);
+    f
 }
 
 /// `entry → n1 → … → n7 → leaf`, each node calling the next twice: a DAG of nine functions that
@@ -669,8 +606,12 @@ fn a_speed_link_stops_growing_a_caller_at_its_limit() {
     let caller = |n: usize| -> Func {
         let mut f = leaf_of(n - 1);
         let last = (n - 1) as u32;
-        f.blocks[0].insts.push(call(1, vec![last]));
-        f.blocks[0].term = Terminator::Return(vec![last + 1]);
+        let mut insts = f.insts_of(&f.blocks[0]).to_vec();
+        let c = f.call(1, &[last]);
+        insts.push(c);
+        f.blocks[0].insts = f.push_insts(&insts);
+        f.blocks[0].term = f.ret(&[last + 1]);
+        f.compact();
         f
     };
     for (n, inlined) in [
@@ -691,32 +632,30 @@ fn a_speed_link_stops_growing_a_caller_at_its_limit() {
 fn optimize_linked_folds_no_floats() {
     // f() = (1.5 + 2.25, 2 + 3): the link folds the integer add and leaves the float add, because a
     // host linker and an in-guest one must produce the same module and a float fold need not.
-    let f = Func {
-        params: vec![],
-        results: vec![ValType::F64, ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![
-                Inst::ConstF64(1.5f64.to_bits()),
-                Inst::ConstF64(2.25f64.to_bits()),
-                Inst::FBin {
-                    ty: FloatTy::F64,
-                    op: FBinOp::Add,
-                    a: 0,
-                    b: 1,
-                },
-                Inst::ConstI32(2),
-                Inst::ConstI32(3),
-                add(3, 4),
-            ],
-            term: Terminator::Return(vec![2, 5]),
-        }],
-    };
+    let mut f = Func::new(vec![], vec![ValType::F64, ValType::I32]);
+    let ret = f.ret(&[2, 5]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstF64(1.5f64.to_bits()),
+            Inst::ConstF64(2.25f64.to_bits()),
+            Inst::FBin {
+                ty: FloatTy::F64,
+                op: FBinOp::Add,
+                a: 0,
+                b: 1,
+            },
+            Inst::ConstI32(2),
+            Inst::ConstI32(3),
+            add(3, 4),
+        ],
+        ret,
+    );
     let m = module(vec![f]);
     let o = optimize_linked(&m, LinkOpt::Default);
     verify_module(&o).expect("linked output verifies");
-    let insts = &o.funcs[0].blocks[0].insts;
+    let insts = o.funcs[0].insts_of(&o.funcs[0].blocks[0]);
     assert!(
         insts.iter().any(|i| matches!(i, Inst::FBin { .. })),
         "the float add stays: {insts:?}"
@@ -731,13 +670,13 @@ fn optimize_linked_folds_no_floats() {
 #[test]
 fn the_cleanup_drops_only_the_positions_it_made_stale() {
     // f0 folds `2 + 3`, so its positions go stale; nothing in f1 changes, so its stay.
-    let folds = func(
+    let mut folds = i32_func(1);
+    let ret = folds.ret(&[3]);
+    push_i32_block(
+        &mut folds,
         1,
-        vec![block(
-            1,
-            vec![Inst::ConstI32(2), Inst::ConstI32(3), add(1, 2)],
-            Terminator::Return(vec![3]),
-        )],
+        &[Inst::ConstI32(2), Inst::ConstI32(3), add(1, 2)],
+        ret,
     );
     // f1's position is its first add's: its constant becomes the add's immediate (#2585), which
     // moves the add to instruction 0.
@@ -767,22 +706,18 @@ fn a_call_that_does_not_match_its_callee_stays_unverifiable() {
     // on a function's ABI (#2719): a C library passes the data-stack pointer to a callback that takes
     // none. The verifier refuses that call. Inlining it would bind the arguments by position, `1 + 2`,
     // and ship a module that verifies and computes something else.
-    let callee = func(
-        2,
-        vec![block(2, vec![add(0, 1)], Terminator::Return(vec![2]))],
-    );
-    let caller = func(
+    let mut callee = i32_func(2);
+    let ret = callee.ret(&[2]);
+    push_i32_block(&mut callee, 2, &[add(0, 1)], ret);
+
+    let mut caller = i32_func(0);
+    let c = caller.call(0, &[0, 1, 2]);
+    let ret = caller.ret(&[3]);
+    push_i32_block(
+        &mut caller,
         0,
-        vec![block(
-            0,
-            vec![
-                Inst::ConstI32(1),
-                Inst::ConstI32(2),
-                Inst::ConstI32(3),
-                call(0, vec![0, 1, 2]),
-            ],
-            Terminator::Return(vec![3]),
-        )],
+        &[Inst::ConstI32(1), Inst::ConstI32(2), Inst::ConstI32(3), c],
+        ret,
     );
     let m = crate::flat(Module {
         funcs: vec![callee, caller],

@@ -27,7 +27,7 @@ fn check(id: &str, encoding: Enc, m: &Module) {
     // (2) Opcode pin by first divergence against a const baseline (a different const
     // for the const rows themselves).
     let mut base = m.clone();
-    base.funcs[0].blocks[0].insts[0] = if encoding == Enc::Byte(0x10) {
+    base.funcs[0].block_insts_mut(0)[0] = if encoding == Enc::Byte(0x10) {
         Inst::ConstI64(0)
     } else {
         Inst::ConstI32(0)

@@ -3,9 +3,7 @@
 //! (a load: memory may change, it may trap) is left untouched, which is the load-bearing safety line.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{
-    BinOp, Block, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, ValType,
-};
+use temen_ir::{BinOp, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, ValType};
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
@@ -49,8 +47,7 @@ fn check_equiv(orig: &Module, argsets: &[Vec<Value>]) -> Module {
 fn count<F: Fn(&Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b).iter()))
         .filter(|i| pred(i))
         .count()
 }
@@ -76,16 +73,14 @@ fn argsets() -> Vec<Vec<Value>> {
 #[test]
 fn redundant_pure_expression_is_deduped() {
     // v2 = a + b ; v3 = a + b (redundant) ; v4 = v2 + v3 ; return v4   → 2*(a+b)
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32], // v0=a, v1=b
-            insts: vec![add(0, 1), add(0, 1), add(2, 3)],
-            term: Terminator::Return(vec![4]),
-        }],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[add(0, 1), add(0, 1), add(2, 3)],
+        ret,
+    );
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::IntBin { .. })), 3);
     let opt = check_equiv(&m, &argsets());
@@ -97,22 +92,20 @@ fn redundant_pure_expression_is_deduped() {
 fn equal_expressions_from_equal_subexpressions_are_deduped() {
     // v2 = a+b ; v3 = a+b ; v4 = v2+a ; v5 = v3+a ; return v4 + v5.
     // After canonicalizing v3→v2, v5 = v2+a matches v4 → deduped, so the result is (v2+a)*2.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I32], // v0=a, v1=b
-            insts: vec![
-                add(0, 1), // v2 = a+b
-                add(0, 1), // v3 = a+b   (dup of v2)
-                add(2, 0), // v4 = v2+a
-                add(3, 0), // v5 = v3+a  (dup of v4 after canonicalization)
-                add(4, 5), // v6 = v4+v5
-            ],
-            term: Terminator::Return(vec![6]),
-        }],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let ret = f.ret(&[6]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            add(0, 1), // v2 = a+b
+            add(0, 1), // v3 = a+b   (dup of v2)
+            add(2, 0), // v4 = v2+a
+            add(3, 0), // v5 = v3+a  (dup of v4 after canonicalization)
+            add(4, 5), // v6 = v4+v5
+        ],
+        ret,
+    );
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::IntBin { .. })), 5);
     let opt = check_equiv(&m, &argsets());
@@ -128,35 +121,33 @@ fn loads_across_a_may_alias_store_are_not_merged() {
     // store address is a parameter, so never provably distinct from the load address). With no
     // intervening write the memory pass *does* forward such loads — see `tests/memopt.rs`; this pins
     // the conservative boundary that keeps that sound.
-    let f = Func {
-        params: vec![ValType::I32, ValType::I64], // v0 = value, v1 = store address (runtime)
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32, ValType::I64],
-            insts: vec![
-                Inst::ConstI64(16384), // v2 = load address (const 16384, above the #1094 NULL guard)
-                Inst::Load {
-                    op: LoadOp::I32,
-                    addr: 2,
-                    offset: 0,
-                }, // v3 = mem[16384]  (x)
-                Inst::Store {
-                    op: StoreOp::I32,
-                    addr: 1,
-                    value: 0,
-                    offset: 0,
-                }, // mem[b] = value — may alias mem[16384]
-                Inst::Load {
-                    op: LoadOp::I32,
-                    addr: 2,
-                    offset: 0,
-                }, // v4 = mem[16384]  (y) — must NOT merge with x
-                add(3, 4),             // v5 = x + y
-            ],
-            term: Terminator::Return(vec![5]),
-        }],
-    };
+    let mut f = Func::new(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
+    let ret = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64],
+        &[
+            Inst::ConstI64(16384), // v2 = load address (const 16384, above the #1094 NULL guard)
+            Inst::Load {
+                op: LoadOp::I32,
+                addr: 2,
+                offset: 0,
+            }, // v3 = mem[16384]  (x)
+            Inst::Store {
+                op: StoreOp::I32,
+                addr: 1,
+                value: 0,
+                offset: 0,
+            }, // mem[b] = value — may alias mem[16384]
+            Inst::Load {
+                op: LoadOp::I32,
+                addr: 2,
+                offset: 0,
+            }, // v4 = mem[16384]  (y) — must NOT merge with x
+            add(3, 4),             // v5 = x + y
+        ],
+        ret,
+    );
     let m = module(f);
     let opt = check_equiv(
         &m,

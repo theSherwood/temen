@@ -51,26 +51,29 @@ fn putdec(mut x: u64) {
     }
 }
 
-use temen_ir::{Block, Func, IntTy, BinOp, Inst, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Module, ValType};
 
 /// The module both this guest and the host oracle build: a single `() -> i32` whose body is the
 /// constant product `21 * 2` — foldable, so a *correct* specializer collapses it (proving the
 /// in-sandbox engine actually runs its folding logic, not just returns the input unchanged).
 pub fn build_module() -> Module {
-    let f = Func {
-        params: vec![],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![
-                Inst::ConstI32(21),
-                Inst::ConstI32(2),
-                Inst::IntBin { ty: IntTy::I32, op: BinOp::Mul, a: 0, b: 1 },
-            ],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI32(21),
+            Inst::ConstI32(2),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Mul,
+                a: 0,
+                b: 1,
+            },
+        ],
+        term,
+    );
     Module {
         types: vec![],
         funcs: vec![f],

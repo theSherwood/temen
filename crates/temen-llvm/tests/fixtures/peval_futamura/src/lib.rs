@@ -93,9 +93,7 @@ unsafe fn parse_u8(mut p: *const u8) -> u8 {
     v as u8
 }
 
-use temen_ir::{
-    BinOp, Block, ConvOp, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType,
-};
+use temen_ir::{BinOp, ConvOp, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType};
 use temen_peval::{SpecArg, SpecConfig};
 
 // The bytecode opcodes (an accumulator machine over inputs `(a, b)`; `acc` starts at `a`).
@@ -163,22 +161,33 @@ fn build_interpreter(win_log2: u8) -> Module {
         b,
     };
 
+    let mut interp = Func::new(vec![i64t, i64t], vec![i64t]);
+
     // Block 0 — entry(a=v0, b=v1): seed acc=a, i=0, jump to the loop.
-    let entry = Block {
-        parent: 0,
-        params: vec![i64t, i64t],
-        insts: vec![Inst::ConstI64(0)], // v2 = 0 (the initial program counter)
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2], // loop(acc=a, b, i=0)
-        },
-    };
+    let t0 = interp.br(1, &[0, 1, 2]); // loop(acc=a, b, i=0)
+    interp.push_block(
+        0,
+        &[i64t, i64t],
+        &[Inst::ConstI64(0)], // v2 = 0 (the initial program counter)
+        t0,
+    );
 
     // Block 1 — loop(acc=v0, b=v1, i=v2): decode the instruction at PROG_BASE + i*16 and dispatch.
-    let loop_blk = Block {
-        parent: 0,
-        params: vec![i64t, i64t, i64t],
-        insts: vec![
+    // targets[op]: 0=addb, 1=mulb, 2=addk, 3=mulk. END (4) is out of range -> default.
+    let t1 = interp.br_table(
+        9,
+        &[
+            (2, &[0, 1, 11][..]),    // addb(acc, b, i+1)
+            (3, &[0, 1, 11][..]),    // mulb(acc, b, i+1)
+            (4, &[0, 1, 11, 8][..]), // addk(acc, b, i+1, k)
+            (5, &[0, 1, 11, 8][..]), // mulk(acc, b, i+1, k)
+        ],
+        (6, &[0]), // end(acc)
+    );
+    interp.push_block(
+        0,
+        &[i64t, i64t, i64t],
+        &[
             Inst::ConstI64(PROG_BASE as i64), // v3
             Inst::ConstI64(16),               // v4
             mul(2, 4),                        // v5 = i*16
@@ -200,70 +209,25 @@ fn build_interpreter(win_log2: u8) -> Module {
             Inst::ConstI64(1),                // v10
             add(2, 10),                       // v11 = i + 1
         ],
-        term: Terminator::BrTable {
-            idx: 9,
-            // targets[op]: 0=addb, 1=mulb, 2=addk, 3=mulk. END (4) is out of range -> default.
-            targets: vec![
-                (2, vec![0, 1, 11]),    // addb(acc, b, i+1)
-                (3, vec![0, 1, 11]),    // mulb(acc, b, i+1)
-                (4, vec![0, 1, 11, 8]), // addk(acc, b, i+1, k)
-                (5, vec![0, 1, 11, 8]), // mulk(acc, b, i+1, k)
-            ],
-            default: (6, vec![0]), // end(acc)
-        },
-    };
+        t1,
+    );
 
     // Blocks 2..5 — the ops. Each folds into acc, then loops back with the advanced counter.
-    let addb = Block {
-        parent: 0,
-        params: vec![i64t, i64t, i64t],
-        insts: vec![add(0, 1)], // v3 = acc + b
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 2],
-        },
-    };
-    let mulb = Block {
-        parent: 0,
-        params: vec![i64t, i64t, i64t],
-        insts: vec![mul(0, 1)], // v3 = acc * b
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 2],
-        },
-    };
-    let addk = Block {
-        parent: 0,
-        params: vec![i64t, i64t, i64t, i64t],
-        insts: vec![add(0, 3)], // v4 = acc + k
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 1, 2],
-        },
-    };
-    let mulk = Block {
-        parent: 0,
-        params: vec![i64t, i64t, i64t, i64t],
-        insts: vec![mul(0, 3)], // v4 = acc * k
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 1, 2],
-        },
-    };
+    let t2 = interp.br(1, &[3, 1, 2]);
+    interp.push_block(0, &[i64t, i64t, i64t], &[add(0, 1)], t2); // v3 = acc + b
+
+    let t3 = interp.br(1, &[3, 1, 2]);
+    interp.push_block(0, &[i64t, i64t, i64t], &[mul(0, 1)], t3); // v3 = acc * b
+
+    let t4 = interp.br(1, &[4, 1, 2]);
+    interp.push_block(0, &[i64t, i64t, i64t, i64t], &[add(0, 3)], t4); // v4 = acc + k
+
+    let t5 = interp.br(1, &[4, 1, 2]);
+    interp.push_block(0, &[i64t, i64t, i64t, i64t], &[mul(0, 3)], t5); // v4 = acc * k
 
     // Block 6 — end(acc=v0): return the accumulator.
-    let end = Block {
-        parent: 0,
-        params: vec![i64t],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
-
-    let interp = Func {
-        params: vec![i64t, i64t],
-        results: vec![i64t],
-        blocks: vec![entry, loop_blk, addb, mulb, addk, mulk, end],
-    };
+    let t6 = interp.ret(&[0]);
+    interp.push_block(0, &[i64t], &[], t6);
     let mut m = Module {
         types: vec![],
         funcs: vec![interp],
@@ -326,7 +290,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             if matches!(b.term, Terminator::BrTable { .. }) {
                 dispatch_left = true;
             }
-            if b.insts.iter().any(|i| matches!(i, Inst::Load { .. })) {
+            if f.insts_of(b).iter().any(|i| matches!(i, Inst::Load { .. })) {
                 decode_left = true;
             }
         }

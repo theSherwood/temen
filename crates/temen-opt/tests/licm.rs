@@ -4,7 +4,7 @@
 //! must stay in the loop.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Memory, Module, ValType};
 use temen_opt::cfg::Cfg;
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
@@ -43,7 +43,7 @@ fn bin(op: BinOp, a: u32, b: u32) -> Inst {
 
 /// Is any instruction matching `pred` located in a block that is part of a loop (a cyclic SCC)?
 fn matches_inside_loop<F: Fn(&Inst) -> bool>(f: &Func, pred: F) -> bool {
-    let cfg = Cfg::new(&f.blocks);
+    let cfg = Cfg::new(f);
     let mut in_loop = vec![false; f.blocks.len()];
     for comp in cfg.sccs() {
         let cyclic =
@@ -57,7 +57,7 @@ fn matches_inside_loop<F: Fn(&Inst) -> bool>(f: &Func, pred: F) -> bool {
     f.blocks
         .iter()
         .enumerate()
-        .any(|(b, blk)| in_loop[b] && blk.insts.iter().any(&pred))
+        .any(|(b, blk)| in_loop[b] && f.insts_of(blk).iter().any(&pred))
 }
 
 /// A counted loop that accumulates `body(a, b)` each iteration.
@@ -67,44 +67,32 @@ fn matches_inside_loop<F: Fn(&Inst) -> bool>(f: &Func, pred: F) -> bool {
 /// b2(r): return r
 /// `body` is built from the four block-1 params (i=0, acc=1, a'=2, b'=3).
 fn loop_module(body: Inst) -> Module {
-    module(Func {
-        params: vec![ValType::I32, ValType::I32, ValType::I32], // n, a, b
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32], // n, a, b
-                insts: vec![Inst::ConstI32(0)],                         // v3 = acc0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 3, 1, 2], // (i=n, acc=0, a'=a, b'=b)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], // i, acc, a', b'
-                insts: vec![
-                    body,                  // v4 = body(...)
-                    bin(BinOp::Add, 1, 4), // v5 = acc + body
-                    Inst::ConstI32(1),     // v6
-                    bin(BinOp::Sub, 0, 6), // v7 = i - 1
-                ],
-                term: Terminator::BrIf {
-                    cond: 7,
-                    then_blk: 1,
-                    then_args: vec![7, 5, 2, 3], // loop with (i-1, acc2, a', b')
-                    else_blk: 2,
-                    else_args: vec![5], // exit with acc2
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // r
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(
+        vec![ValType::I32, ValType::I32, ValType::I32],
+        vec![ValType::I32],
+    );
+    let t0 = f.br(1, &[0, 3, 1, 2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[Inst::ConstI32(0)],
+        t0,
+    );
+    let t1 = f.br_if(7, 1, &[7, 5, 2, 3], 2, &[5]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        &[
+            body,                  // v4 = body(...)
+            bin(BinOp::Add, 1, 4), // v5 = acc + body
+            Inst::ConstI32(1),     // v6
+            bin(BinOp::Sub, 0, 6), // v7 = i - 1
         ],
-    })
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
+    module(f)
 }
 
 fn check_equiv(m: &Module) -> Module {
@@ -186,45 +174,25 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
     // hoisted out even though one operand is a loop-body constant: the constant is rematerialized in
     // the preheader (not threaded), so the add can still move. The add must end up outside the loop and
     // results must be unchanged.
-    let m = module(Func {
-        params: vec![ValType::I32, ValType::I32], // n, a
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // n, a
-                insts: vec![Inst::ConstI32(0)],           // v2 = acc0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 2, 1], // (i=n, acc=0, a'=a)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32, ValType::I32], // i, acc, a'
-                insts: vec![
-                    Inst::ConstI32(100),   // v3 = k (loop-body constant)
-                    bin(BinOp::Add, 2, 3), // v4 = a' + k  (invariant)
-                    bin(BinOp::Add, 1, 4), // v5 = acc + t
-                    Inst::ConstI32(1),     // v6
-                    bin(BinOp::Sub, 0, 6), // v7 = i - 1
-                ],
-                term: Terminator::BrIf {
-                    cond: 7,
-                    then_blk: 1,
-                    then_args: vec![7, 5, 2], // (i-1, acc2, a')
-                    else_blk: 2,
-                    else_args: vec![5],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // r
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+    let t0 = f.br(1, &[0, 2, 1]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[Inst::ConstI32(0)], t0);
+    let t1 = f.br_if(7, 1, &[7, 5, 2], 2, &[5]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32, ValType::I32],
+        &[
+            Inst::ConstI32(100),   // v3 = k (loop-body constant)
+            bin(BinOp::Add, 2, 3), // v4 = a' + k  (invariant)
+            bin(BinOp::Add, 1, 4), // v5 = acc + t
+            Inst::ConstI32(1),     // v6
+            bin(BinOp::Sub, 0, 6), // v7 = i - 1
         ],
-    });
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
+    let m = module(f);
     verify_module(&m).expect("verifies");
     let opt = optimize_module(&m);
     verify_module(&opt).expect("optimized re-verifies");
@@ -250,7 +218,7 @@ fn an_invariant_op_over_a_constant_is_still_hoisted() {
         opt.funcs[0]
             .blocks
             .iter()
-            .flat_map(|b| &b.insts)
+            .flat_map(|b| opt.funcs[0].insts_of(b))
             .any(is_100),
         "the constant is rematerialized in the preheader, not dropped"
     );

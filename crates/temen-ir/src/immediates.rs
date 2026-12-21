@@ -91,7 +91,7 @@ impl Func {
             cur += b.params.len() as ValIdx;
             let mut bc = Vec::with_capacity(b.insts.len());
             let mut bf = Vec::with_capacity(b.insts.len());
-            for inst in &b.insts {
+            for inst in self.insts_of(b) {
                 let n = inst.result_count(fn_results, imports, types) as u32;
                 bf.push(cur);
                 bc.push(n);
@@ -105,7 +105,7 @@ impl Func {
         // Collect all integer constants across the function (flat ValIdx).
         let mut constant: Vec<Option<(IntTy, i64)>> = vec![None; total_vals];
         for (b, first) in self.blocks.iter().zip(&firsts) {
-            for (inst, &v) in b.insts.iter().zip(first) {
+            for (inst, &v) in self.insts_of(b).iter().zip(first) {
                 match *inst {
                     Inst::ConstI32(c) => constant[v as usize] = Some((IntTy::I32, i64::from(c))),
                     Inst::ConstI64(c) => constant[v as usize] = Some((IntTy::I64, c)),
@@ -119,8 +119,9 @@ impl Func {
         };
 
         // Fold integer ops whose operand is a constant.
-        for b in &mut self.blocks {
-            for inst in &mut b.insts {
+        for bi in 0..self.blocks.len() {
+            let span = self.blocks[bi].insts;
+            for inst in span.slice_mut(&mut self.insts) {
                 *inst = match *inst {
                     Inst::IntBin { ty, op, a, b } => match (k(a, ty), k(b, ty)) {
                         (_, Some(imm)) => Inst::IntBinImm { ty, op, a, imm },
@@ -150,10 +151,10 @@ impl Func {
             }
         };
         for b in &self.blocks {
-            for inst in &b.insts {
-                inst.for_each_operand(&mut mark);
+            for inst in self.insts_of(b) {
+                inst.for_each_operand(&self.vals, &self.cap_calls, &mut mark);
             }
-            b.term.for_each_operand(&mut mark);
+            b.term.for_each_operand(&self.vals, &self.edges, &mut mark);
         }
 
         // Delete constants nothing reads, and compute one flat renumbering table for the function.
@@ -161,17 +162,15 @@ impl Func {
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut next: ValIdx = 0;
         let mut any_dead = false;
-        for (bi, (b, (first, bc))) in self
-            .blocks
-            .iter_mut()
-            .zip(firsts.iter().zip(&counts))
-            .enumerate()
-        {
+        for bi in 0..self.blocks.len() {
+            let b = self.blocks[bi];
             for _ in 0..b.params.len() {
                 values.push(Some(next));
                 next += 1;
             }
-            let dead: Vec<bool> = (b.insts.iter().zip(first))
+            let first = &firsts[bi];
+            let bc = &counts[bi];
+            let dead: Vec<bool> = (b.insts.slice(&self.insts).iter().zip(first))
                 .map(|(inst, &v)| {
                     matches!(inst, Inst::ConstI32(_) | Inst::ConstI64(_))
                         && !read[v as usize]
@@ -191,8 +190,15 @@ impl Func {
             before.push(kept);
             if dead.contains(&true) {
                 any_dead = true;
-                let mut d = dead.iter();
-                b.insts.retain(|_| !d.next().copied().unwrap_or(false));
+                let lo = b.insts.start as usize;
+                let mut write = lo;
+                for (j, &d) in dead.iter().enumerate() {
+                    if !d {
+                        self.insts[write] = self.insts[lo + j];
+                        write += 1;
+                    }
+                }
+                self.blocks[bi].insts.len = (write - lo) as u32;
             }
             blocks.push(BlockInstMoves { dead, before });
         }
@@ -203,11 +209,18 @@ impl Func {
                     *v = n;
                 }
             };
-            for b in &mut self.blocks {
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut to);
+            for bi in 0..self.blocks.len() {
+                let span = self.blocks[bi].insts;
+                for i in span.range() {
+                    self.insts[i].for_each_operand_mut(
+                        &mut self.vals,
+                        &mut self.cap_calls,
+                        &mut to,
+                    );
                 }
-                b.term.for_each_operand_mut(&mut to);
+                self.blocks[bi]
+                    .term
+                    .for_each_operand_mut(&mut self.vals, &self.edges, &mut to);
             }
         }
 
@@ -225,26 +238,27 @@ impl Func {
         let mut values: Vec<Option<ValIdx>> = Vec::new();
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut next: ValIdx = 0;
-        for b in &mut self.blocks {
+        let old_insts = core::mem::take(&mut self.insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for bi in 0..self.blocks.len() {
+            let b = self.blocks[bi];
             for _ in 0..b.params.len() {
                 values.push(Some(next));
                 next += 1;
             }
-            let old = core::mem::take(&mut b.insts);
-            let (mut insts, mut before) = (
-                Vec::with_capacity(old.len()),
-                Vec::with_capacity(old.len() + 1),
-            );
-            for mut inst in old.iter().cloned() {
+            let old_slice = b.insts.slice(&old_insts);
+            let start = new_insts.len() as u32;
+            let mut before = Vec::with_capacity(old_slice.len() + 1);
+            for mut inst in old_slice.iter().copied() {
                 let count = inst.result_count(fn_results, imports, types);
-                inst.for_each_operand_mut(&mut |v| {
+                inst.for_each_operand_mut(&mut self.vals, &mut self.cap_calls, &mut |v| {
                     if let Some(&Some(n)) = values.get(*v as usize) {
                         *v = n;
                     }
                 });
                 let inst = match inst {
                     Inst::IntBinImm { ty, op, a, imm } => {
-                        insts.push(constant(ty, imm));
+                        new_insts.push(constant(ty, imm));
                         next += 1;
                         Inst::IntBin {
                             ty,
@@ -254,7 +268,7 @@ impl Func {
                         }
                     }
                     Inst::IntCmpImm { ty, op, a, imm } => {
-                        insts.push(constant(ty, imm));
+                        new_insts.push(constant(ty, imm));
                         next += 1;
                         Inst::IntCmp {
                             ty,
@@ -265,25 +279,29 @@ impl Func {
                     }
                     other => other,
                 };
-                before.push(insts.len() as u32);
-                insts.push(inst);
+                before.push((new_insts.len() as u32) - start);
+                new_insts.push(inst);
                 for _ in 0..count {
                     values.push(Some(next));
                     next += 1;
                 }
             }
-            before.push(insts.len() as u32);
-            b.term.for_each_operand_mut(&mut |v| {
-                if let Some(&Some(n)) = values.get(*v as usize) {
-                    *v = n;
-                }
-            });
-            b.insts = insts;
+            let len = (new_insts.len() as u32) - start;
+            before.push(len);
+            self.blocks[bi].insts = crate::InstSpan { start, len };
+            self.blocks[bi]
+                .term
+                .for_each_operand_mut(&mut self.vals, &self.edges, &mut |v| {
+                    if let Some(&Some(n)) = values.get(*v as usize) {
+                        *v = n;
+                    }
+                });
             blocks.push(BlockInstMoves {
-                dead: vec![false; old.len()],
+                dead: vec![false; old_slice.len()],
                 before,
             });
         }
+        self.insts = new_insts;
         Renumbered { values, blocks }
     }
 }
@@ -409,54 +427,50 @@ fn remap_debug(di: &mut DebugInfo, folded: &[Renumbered]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BinOp, Block, CmpOp, DebugInfo, Loc, Terminator, ValType, VarInfo};
+    use crate::{BinOp, CmpOp, DebugInfo, Loc, Terminator, ValType, VarInfo};
     use alloc::string::String;
-
-    fn block(params: Vec<ValType>, insts: Vec<Inst>, term: Terminator) -> Block {
-        Block {
-            parent: 0,
-            params,
-            insts,
-            term,
-        }
-    }
 
     fn bin(ty: IntTy, op: BinOp, a: ValIdx, b: ValIdx) -> Inst {
         Inst::IntBin { ty, op, a, b }
     }
 
+    fn ret_vals(f: &Func, bi: usize) -> &[ValIdx] {
+        match f.blocks[bi].term {
+            Terminator::Return(s) => f.vals(s),
+            other => panic!("expected Return, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_constant_of_the_block_folds_and_goes() {
         let i32 = IntTy::I32;
-        let mut f = Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![block(
-                vec![ValType::I32],
-                vec![
-                    Inst::ConstI32(5),          // v1
-                    bin(i32, BinOp::Add, 0, 1), // v2 = v0 + 5
-                    Inst::ConstI32(7),          // v3
-                    bin(i32, BinOp::Sub, 3, 0), // v4 = 7 - v0: stays
-                    Inst::ConstI32(-2),         // v5
-                    bin(i32, BinOp::Mul, 5, 2), // v6 = -2 * v2
-                    Inst::ConstI32(10),         // v7
-                    Inst::IntCmp {
-                        ty: i32,
-                        op: CmpOp::LtS,
-                        a: 7,
-                        b: 6,
-                    }, // v8 = 10 < v6
-                ],
-                Terminator::Return(vec![8]),
-            )],
-        };
+        let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        let ret8 = f.ret(&[8]);
+        f.push_block(
+            0,
+            &[ValType::I32],
+            &[
+                Inst::ConstI32(5),          // v1
+                bin(i32, BinOp::Add, 0, 1), // v2 = v0 + 5
+                Inst::ConstI32(7),          // v3
+                bin(i32, BinOp::Sub, 3, 0), // v4 = 7 - v0: stays
+                Inst::ConstI32(-2),         // v5
+                bin(i32, BinOp::Mul, 5, 2), // v6 = -2 * v2
+                Inst::ConstI32(10),         // v7
+                Inst::IntCmp {
+                    ty: i32,
+                    op: CmpOp::LtS,
+                    a: 7,
+                    b: 6,
+                }, // v8 = 10 < v6
+            ],
+            ret8,
+        );
         let folded = f.fold_immediates(&[], &[], &[], |_, _| false);
         assert!(!folded.is_empty());
-        let b = &f.blocks[0];
         assert_eq!(
-            b.insts,
-            vec![
+            f.block_insts(0),
+            &[
                 Inst::IntBinImm {
                     ty: i32,
                     op: BinOp::Add,
@@ -479,7 +493,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(b.term, Terminator::Return(vec![5]));
+        assert_eq!(ret_vals(&f, 0), &[5]);
     }
 
     /// A constant used in a dominated block folds there too, and operands across blocks follow
@@ -487,34 +501,25 @@ mod tests {
     #[test]
     fn cross_block_constant_and_operand_follow_fold() {
         let i64 = IntTy::I64;
-        let mut f = Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                block(
-                    vec![ValType::I64],
-                    vec![
-                        Inst::ConstI64(8),          // v1: used in block 1 (folds to imm!)
-                        bin(i64, BinOp::Add, 0, 1), // v2
-                        Inst::ConstI64(16),         // v3: goes
-                        bin(i64, BinOp::Xor, 3, 2), // v4 = 16 ^ v2
-                    ],
-                    Terminator::Br {
-                        target: 1,
-                        args: vec![],
-                    },
-                ),
-                block(
-                    vec![],
-                    vec![bin(i64, BinOp::Sub, 1, 4)], // v5 = 8 - v4 (not commutative -> v1 stays!)
-                    Terminator::Return(vec![5]),
-                ),
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let br1 = f.br(1, &[]);
+        f.push_block(
+            0,
+            &[ValType::I64],
+            &[
+                Inst::ConstI64(8),          // v1: used in block 1 (folds to imm!)
+                bin(i64, BinOp::Add, 0, 1), // v2
+                Inst::ConstI64(16),         // v3: goes
+                bin(i64, BinOp::Xor, 3, 2), // v4 = 16 ^ v2
             ],
-        };
+            br1,
+        );
+        let ret5 = f.ret(&[5]);
+        f.push_block(0, &[], &[bin(i64, BinOp::Sub, 1, 4)], ret5);
         f.fold_immediates(&[], &[], &[], |_, _| false);
         assert_eq!(
-            f.blocks[0].insts,
-            vec![
+            f.block_insts(0),
+            &[
                 Inst::ConstI64(8),
                 Inst::IntBinImm {
                     ty: i64,
@@ -531,8 +536,8 @@ mod tests {
             ]
         );
         // v4 shifted down to v3; v5 shifted down to v4.
-        assert_eq!(f.blocks[1].insts, vec![bin(i64, BinOp::Sub, 1, 3)]);
-        assert_eq!(f.blocks[1].term, Terminator::Return(vec![4]));
+        assert_eq!(f.block_insts(1), &[bin(i64, BinOp::Sub, 1, 3)]);
+        assert_eq!(ret_vals(&f, 1), &[4]);
     }
 
     /// Unfolding gives the register form back: each immediate is a constant just before its op, and
@@ -540,7 +545,7 @@ mod tests {
     #[test]
     fn unfold_puts_each_constant_back_before_its_op() {
         let i64 = IntTy::I64;
-        let folded = vec![
+        let folded = [
             Inst::IntBinImm {
                 ty: i64,
                 op: BinOp::Add,
@@ -554,26 +559,16 @@ mod tests {
                 imm: -1,
             }, // v2
         ];
-        let mut f = Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                block(
-                    vec![ValType::I64],
-                    folded,
-                    Terminator::Br {
-                        target: 1,
-                        args: vec![],
-                    },
-                ),
-                block(vec![], vec![], Terminator::Return(vec![1])),
-            ],
-        };
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let br1 = f.br(1, &[]);
+        f.push_block(0, &[ValType::I64], &folded, br1);
+        let ret1 = f.ret(&[1]);
+        f.push_block(0, &[], &[], ret1);
         let moved = f.unfold_immediates(&[], &[], &[]);
         assert!(!moved.is_empty());
         assert_eq!(
-            f.blocks[0].insts,
-            vec![
+            f.block_insts(0),
+            &[
                 Inst::ConstI64(8),
                 bin(i64, BinOp::Add, 0, 1),
                 Inst::ConstI64(-1),
@@ -585,11 +580,11 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(f.blocks[1].term, Terminator::Return(vec![2]));
+        assert_eq!(ret_vals(&f, 1), &[2]);
         // And folding again gives the folded form back.
         f.fold_immediates(&[], &[], &[], |_, _| false);
         assert_eq!(
-            f.blocks[0].insts[0],
+            f.block_insts(0)[0],
             Inst::IntBinImm {
                 ty: i64,
                 op: BinOp::Add,
@@ -597,27 +592,27 @@ mod tests {
                 imm: 8
             }
         );
-        assert_eq!(f.blocks[1].term, Terminator::Return(vec![1]));
+        assert_eq!(ret_vals(&f, 1), &[1]);
     }
 
     #[test]
     fn debug_info_follows_the_fold() {
         let i32 = IntTy::I32;
+        let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        let ret4 = f.ret(&[4]);
+        f.push_block(
+            0,
+            &[ValType::I32],
+            &[
+                Inst::ConstI32(3),          // v1: a variable's value; stays
+                bin(i32, BinOp::Shl, 0, 1), // v2
+                Inst::ConstI32(1),          // v3: goes
+                bin(i32, BinOp::Add, 2, 3), // v4
+            ],
+            ret4,
+        );
         let mut m = Module {
-            funcs: vec![Func {
-                params: vec![ValType::I32],
-                results: vec![ValType::I32],
-                blocks: vec![block(
-                    vec![ValType::I32],
-                    vec![
-                        Inst::ConstI32(3),          // v1: a variable's value; stays
-                        bin(i32, BinOp::Shl, 0, 1), // v2
-                        Inst::ConstI32(1),          // v3: goes
-                        bin(i32, BinOp::Add, 2, 3), // v4
-                    ],
-                    Terminator::Return(vec![4]),
-                )],
-            }],
+            funcs: vec![f],
             ..Default::default()
         };
         let loc = |inst: u32| Loc {
@@ -646,10 +641,9 @@ mod tests {
             ..Default::default()
         });
         m.fold_immediates();
-        let b = &m.funcs[0].blocks[0];
         assert_eq!(
-            b.insts,
-            vec![
+            m.funcs[0].block_insts(0),
+            &[
                 Inst::ConstI32(3),
                 Inst::IntBinImm {
                     ty: i32,

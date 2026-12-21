@@ -386,14 +386,15 @@ fn ensure_supported(f: &Func, type_section: &[TypeEntry]) -> Result<(), JitError
             }
             _ => {}
         }
-        for inst in &blk.insts {
-            if let Inst::CallIndirect(c) = inst {
-                check_v128_sig(&sig_of(type_section, c.ty).results)?;
+        for inst in f.insts_of(blk) {
+            if let Inst::CallIndirect { ty, .. } = inst {
+                check_v128_sig(&sig_of(type_section, *ty).results)?;
             }
-            if let Inst::CapCall(c) = inst {
+            if let Inst::CapCall { sig, idx } = inst {
+                let c = f.cap_call(*idx);
                 if c.type_id == temen_ir::CAP_SELF_TYPE_ID
                     && c.op == temen_ir::self_op::EXEC_MODULE
-                    && temen_ir::served_shape_ok(c.type_id, c.op, sig_of(type_section, c.sig))
+                    && temen_ir::served_shape_ok(c.type_id, c.op, sig_of(type_section, *sig))
                 {
                     return Err(JitError::Unsupported(
                         "exec_module: eval-loop-only image-replace (op 13)",

@@ -11,8 +11,8 @@
 //! never calls must not change its manifest at all.**
 
 use temen_ir::{
-    Block, Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, LinkUnitRef, Memory,
-    Module, Terminator, TypeEntry, ValType,
+    Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, LinkUnitRef, Memory, Module,
+    TypeEntry, ValType,
 };
 
 /// `(i64) -> (i32)` at type 0 — the powerbox entry shape, shared by every function here so one
@@ -38,20 +38,11 @@ fn imports(names: &[&str]) -> Vec<Import> {
 /// A `(i64) -> (i32)` function that calls import slot `slot` with its own argument and returns the
 /// result — the smallest thing that makes a capability *reachable*.
 fn calls_import(slot: u32) -> Func {
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I32],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![Inst::CallImport(Box::new(temen_ir::CallImport {
-                import: slot,
-                op: 0,
-                args: vec![0].into(),
-            }))],
-            term: Terminator::Return(vec![1]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I32]);
+    let imp = f.call_import(slot, 0, &[0]);
+    let ret = f.ret(&[1]);
+    f.push_block(0, &[ValType::I64], &[imp], ret);
+    f
 }
 
 fn unit(funcs: Vec<Func>, import_names: &[&str], exports: &[(&str, u32)]) -> Module {
@@ -132,21 +123,12 @@ fn a_capability_reached_through_a_library_survives_and_still_dispatches() {
         &[("fb_flush", 0), ("fb_key", 1)],
     );
     // `main` calls `gfx::fb_flush` — a cross-unit call the linker resolves to a direct `call`.
+    let mut main_f = Func::new(vec![ValType::I64], vec![ValType::I32]);
+    let cs = main_f.call_sym(0, 0, &[0]);
+    let ret = main_f.ret(&[1]);
+    main_f.push_block(0, &[ValType::I64], &[cs], ret);
     let prog = Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![Inst::CallSym(Box::new(temen_ir::CallSym {
-                    import: 0,
-                    handle: 0,
-                    args: vec![0].into(),
-                }))],
-                term: Terminator::Return(vec![1]),
-            }],
-        }],
+        funcs: vec![main_f],
         ..unit(vec![], &["fb_flush"], &[("main", 0)])
     };
 
@@ -168,12 +150,9 @@ fn a_capability_reached_through_a_library_survives_and_still_dispatches() {
     // And the surviving `call.import` names it through the *renumbered* table.
     let mut reached = Vec::new();
     for f in &linked.funcs {
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::CallImport(c) = inst {
-                    let temen_ir::CallImport { import, .. } = &**c;
-                    reached.push(linked.imports[*import as usize].name.clone());
-                }
+        for inst in f.iter_insts() {
+            if let Inst::CallImport { import, .. } = inst {
+                reached.push(linked.imports[*import as usize].name.clone());
             }
         }
     }

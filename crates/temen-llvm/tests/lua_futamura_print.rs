@@ -32,7 +32,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_print -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
@@ -90,8 +90,9 @@ fn closure(m: &Module, f: u32) -> std::collections::BTreeSet<u32> {
         if !seen.insert(c) {
             continue;
         }
-        for b in &m.funcs[c as usize].blocks {
-            for i in &b.insts {
+        let cf = &m.funcs[c as usize];
+        for b in &cf.blocks {
+            for i in cf.insts_of(b) {
                 if let Inst::Call { func, .. } = i {
                     stack.push(*func);
                 }
@@ -170,8 +171,9 @@ fn dump_print_chunk() {
     }
     // Direct callees of luaV_execute (the cut points must be direct callees).
     let mut direct: Vec<u32> = Vec::new();
-    for b in &m.funcs[luav as usize].blocks {
-        for i in &b.insts {
+    let luav_f = &m.funcs[luav as usize];
+    for b in &luav_f.blocks {
+        for i in luav_f.insts_of(b) {
             if let Inst::Call { func, .. } = i {
                 if !direct.contains(func) {
                     direct.push(*func);
@@ -285,9 +287,9 @@ fn project_whole_print_chunk_from_entry() {
                 && matches!(b.term, Terminator::Br { target, .. } if target == top))
     };
     let mut deopt_edges: Vec<(u32, u32, u32)> = Vec::new();
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let calls_precall = b
-            .insts
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let calls_precall = f
+            .insts_of(b)
             .iter()
             .any(|i| matches!(i, Inst::Call { func, .. } if *func == precall));
         if !calls_precall {
@@ -344,9 +346,7 @@ fn project_whole_print_chunk_from_entry() {
         .filter(|b| matches!(b.term, Terminator::BrTable { .. }))
         .count();
     let calls: usize = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
+        .iter_insts()
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count();
     println!(
@@ -368,19 +368,11 @@ fn project_whole_print_chunk_from_entry() {
                                       // entry. The main chunk is the only luaV_execute activation (print is a C call), so every dispatch
                                       // goes through the folded residual; the deterministic arena reproduces the captured addresses on a
                                       // fresh run, so the residual's baked constants hold.
-    residual.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    residual.funcs[luav as usize] = wf;
     // (`run_powerbox` resolves the import manifest to capability calls and verifies internally, the
     // same path the original module takes — a raw `verify_module` on an unresolved-import module is not
     // the right gate here.)

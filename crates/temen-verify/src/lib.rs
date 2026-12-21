@@ -23,7 +23,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use temen_ir::{
-    Block, BlockIdx, Func, Inst, InstResultTypes as InstResults, Module, Terminator, ValIdx,
+    BlockIdx, Func, FuncPools, Inst, InstResultTypes as InstResults, Module, Terminator, ValIdx,
     ValType,
 };
 
@@ -618,16 +618,19 @@ fn resolve_interface_ops(
 pub fn manifest_complete(m: &Module) -> bool {
     m.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| {
-            !b.insts.iter().any(|i| {
+            !f.insts_of(b).iter().any(|i| {
                 matches!(
-                    i,
-                    Inst::CapCall(c)
-                        if c.type_id != temen_ir::CAP_SELF_TYPE_ID
-                            && c.type_id != temen_ir::CAP_ATTEST_TYPE_ID
+                    *i,
+                    Inst::CapCall { idx, .. }
+                        if {
+                            let tid = f.cap_call(idx).type_id;
+                            tid != temen_ir::CAP_SELF_TYPE_ID
+                                && tid != temen_ir::CAP_ATTEST_TYPE_ID
+                        }
                 )
                     // §3.5: dynamic-mode dispatch by type-section reference is dispatch on a
                     // runtime handle value — it costs the bit exactly like `call.cap`.
-                    || matches!(i, Inst::CallImportDyn(_))
+                    || matches!(i, Inst::CallImportDyn { .. })
             })
         })
     })
@@ -1023,9 +1026,9 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
             if let Some(pc) = pic_check {
                 let ord = inst_ord;
                 inst_ord = inst_ord.wrapping_add(1);
-                match &inst {
-                    temen_encode::StreamInst::DataSym { sym, tls, .. } => {
-                        let slot = pc.data_slot(*sym, *tls);
+                match inst {
+                    Inst::DataSym { tls, .. } => {
+                        let slot = pc.data_slot(s.stream.last_sym(), tls);
                         if slot == u32::MAX {
                             return Err(VerifyError::HeaderPicFactsMismatch.into());
                         }
@@ -1037,8 +1040,8 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
                             &mut obs.first_data,
                         );
                     }
-                    temen_encode::StreamInst::RefSym { sym, .. } => {
-                        let slot = pc.ref_slot(*sym);
+                    Inst::RefSym { .. } => {
+                        let slot = pc.ref_slot(s.stream.last_sym());
                         if slot == u32::MAX {
                             return Err(VerifyError::HeaderPicFactsMismatch.into());
                         }
@@ -1050,8 +1053,8 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
                             &mut obs.first_ref,
                         );
                     }
-                    temen_encode::StreamInst::CallSym { import, .. } => {
-                        let slot = pc.call_slot(*import);
+                    Inst::CallSym { import, .. } => {
+                        let slot = pc.call_slot(import);
                         if slot == u32::MAX {
                             return Err(VerifyError::HeaderPicFactsMismatch.into());
                         }
@@ -1063,32 +1066,30 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
                             &mut obs.first_call,
                         );
                     }
-                    temen_encode::StreamInst::Plain(Inst::DataTop) => {
+                    Inst::DataTop => {
                         if !pc.expected_uses_data_top {
                             return Err(VerifyError::HeaderPicFactsMismatch.into());
                         }
                         obs.uses_data_top = true;
                     }
-                    temen_encode::StreamInst::Plain(Inst::RefFunc { .. }) => {
+                    Inst::RefFunc { .. } => {
                         obs.flags |= temen_ir::pic_flag::USES_REF_FUNC;
                     }
-                    temen_encode::StreamInst::Plain(Inst::ThreadSpawn { .. }) => {
+                    Inst::ThreadSpawn { .. } => {
                         obs.flags |=
                             temen_ir::pic_flag::USES_REF_FUNC | temen_ir::pic_flag::USES_THREADS;
                     }
-                    temen_encode::StreamInst::Plain(
-                        Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. },
-                    ) => {
+                    Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
                         obs.flags |= temen_ir::pic_flag::USES_FIBERS;
                     }
-                    temen_encode::StreamInst::Plain(Inst::SetJmp { .. }) => {
+                    Inst::SetJmp { .. } => {
                         obs.flags |= temen_ir::pic_flag::USES_SETJMP;
                     }
-                    temen_encode::StreamInst::Plain(Inst::DataSelf { tls: true, .. }) => {
+                    Inst::DataSelf { tls: true, .. } => {
                         obs.flags |=
                             temen_ir::pic_flag::USES_DATA_SELF | temen_ir::pic_flag::USES_TLS_SELF;
                     }
-                    temen_encode::StreamInst::Plain(Inst::DataSelf { tls: false, .. }) => {
+                    Inst::DataSelf { tls: false, .. } => {
                         obs.flags |= temen_ir::pic_flag::USES_DATA_SELF;
                     }
                     _ => {}
@@ -1097,11 +1098,11 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
                     return Err(VerifyError::HeaderPicFactsMismatch.into());
                 }
             }
-            type_stream_inst(
+            type_inst(
                 fi,
                 bi,
                 &inst,
-                &s.stream,
+                s.stream.pools(),
                 &s.types,
                 &s.def_blk,
                 DomCheck::Deferred {
@@ -1125,7 +1126,7 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
 
         let term = s.stream.read_term()?;
         if let Some(pc) = pic_check {
-            if matches!(term, temen_encode::StreamTerm::LongJmp { .. }) {
+            if matches!(term, Terminator::LongJmp { .. }) {
                 obs.flags |= temen_ir::pic_flag::USES_SETJMP;
                 if obs.flags & !pc.expected_flags != 0 {
                     return Err(VerifyError::HeaderPicFactsMismatch.into());
@@ -1134,11 +1135,11 @@ fn verify_scanned_func<'a, F: FuncSigTable + ?Sized>(
         }
         let deferred_edges = &mut s.deferred_edges;
         let deferred_edge_tys = &mut s.deferred_edge_tys;
-        check_stream_terminator(
+        check_terminator(
             fi,
             bi,
-            term,
-            &s.stream,
+            &term,
+            s.stream.pools(),
             &s.types,
             &s.def_blk,
             DomCheck::Deferred {
@@ -1245,7 +1246,7 @@ fn verify_func(
     s: &mut Scratch,
 ) -> Result<(), VerifyError> {
     match f.blocks.first() {
-        Some(entry) if entry.params == f.params => {}
+        Some(entry) if f.params_of(entry) == f.params.as_slice() => {}
         Some(_) => return Err(VerifyError::EntryParamsMismatch { func: fi }),
         None => return Err(VerifyError::EntryParamsMismatch { func: fi }),
     }
@@ -1253,17 +1254,19 @@ fn verify_func(
     s.tree.build(fi, f)?;
     s.types.clear();
     s.def_blk.clear();
+    let pools = f.pools();
     for (bi, b) in f.blocks.iter().enumerate() {
         let bi = bi as u32;
-        s.types.extend_from_slice(&b.params);
+        s.types.extend_from_slice(f.params_of(b));
         s.def_blk.resize(s.types.len(), bi);
 
-        for inst in &b.insts {
+        for inst in f.insts_of(b) {
             let before = s.types.len();
             let res = type_inst(
                 fi,
                 bi,
                 inst,
+                pools,
                 &s.types,
                 &s.def_blk,
                 DomCheck::Immediate {
@@ -1301,6 +1304,7 @@ fn verify_func(
             fi,
             bi,
             &b.term,
+            pools,
             &s.types,
             &s.def_blk,
             DomCheck::Immediate {
@@ -1392,8 +1396,8 @@ pub fn func_value_types(
 ) -> Vec<ValType> {
     let mut types: Vec<ValType> = Vec::new();
     for b in &f.blocks {
-        types.extend_from_slice(&b.params);
-        type_insts(b, &mut types, funcs, imports, type_section);
+        types.extend_from_slice(f.params_of(b));
+        type_insts(f.insts_of(b), &mut types, funcs, imports, type_section);
     }
     types
 }
@@ -1410,15 +1414,15 @@ pub fn inst_result_count(inst: &Inst, m: &Module) -> usize {
     .map_or(0, |r| r.len())
 }
 
-/// Extend flat function `types` with `b`'s instructions' results.
+/// Extend flat function `types` with `insts`'s results.
 fn type_insts(
-    b: &Block,
+    insts: &[Inst],
     types: &mut Vec<ValType>,
     funcs: &[Func],
     imports: &[temen_ir::Import],
     type_section: &[temen_ir::TypeEntry],
 ) {
-    for inst in &b.insts {
+    for inst in insts {
         if let Some(res) = inst.result_types(
             |callee| funcs.get(callee as usize).map(|f| f.results.as_slice()),
             imports,
@@ -1430,18 +1434,17 @@ fn type_insts(
     }
 }
 
-/// The **one** per-instruction dispatch (#895): check an instruction's operands against the running
-/// SSA type vector and return the result types it appends. Every opcode lives in exactly one arm —
-/// the whole-module-dependent ops (`call`/`call.dyn`/`call.cap`/the import & iface calls,
-/// `ref.func`, `thread.spawn`, `cont.resume`, the reflection ops) fold in here rather than being
-/// checked in a parallel chain in [`verify_func`], so there is no ordering-sensitive `if let` cascade
-/// and no `unreachable!()` arm. Operands must reference strictly-earlier indices. `Store` and the
-/// other no-result ops return [`InstResults::None`].
+/// The **one** per-instruction dispatch (#895, #3495): check an instruction's operands against the
+/// running SSA type vector and return the result types it appends. Shared identically by AST
+/// verification (`verify_func`) and zero-AST streaming verification (`verify_scanned_func`,
+/// Invariant #15) via [`FuncPools`]. Operands must reference strictly-earlier indices. `Store` and
+/// the other no-result ops return [`InstResults::None`].
 #[allow(clippy::too_many_arguments)]
 fn type_inst<'a, F: FuncSigTable + ?Sized>(
     fi: u32,
     bi: u32,
     inst: &Inst,
+    pools: FuncPools<'_>,
     types: &[ValType],
     def_blk: &[BlockIdx],
     dom: DomCheck<'_>,
@@ -1461,7 +1464,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
     };
     // #2534 — every host-dispatched call fits the JIT's argument buffer (`CAP_MAX_ARITY` words each
     // way). A signature index that names no function is the arm's own `CallSigInvalid` below.
-    if let Some((sig, _)) = inst.host_call(imports, type_section) {
+    if let Some((sig, _)) = inst.host_call(pools, imports, type_section) {
         check_host_call_arity(&cx, type_section, sig)?;
     }
     // `Store` is the only instruction that yields no value; handle it up front so the
@@ -1549,7 +1552,7 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
         Inst::ConstI64(_) => ValType::I64,
         // Link-form data addresses (the `call.sym` analogue for data): valid only in object units;
         // `link` rewrites them to `ConstI64` before anything runs (`#3488`).
-        Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop => {
+        Inst::DataSym { .. } | Inst::DataSelf { .. } | Inst::DataTop => {
             if !object_unit {
                 return Err(VerifyError::UnlinkedInst {
                     func: fi,
@@ -1570,17 +1573,47 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             ValType::I32
         }
         // §7 executable named import (v21 `#3492`: signature derived canonically from the manifest).
-        Inst::CallImport(c) => {
-            return check_call_import(&mut cx, imports, type_section, c.import, c.op, &c.args);
+        Inst::CallImport { import, op, args } => {
+            return check_call_import(
+                &mut cx,
+                imports,
+                type_section,
+                *import,
+                *op,
+                pools.vals(*args),
+            );
         }
         // §3.5 dynamic-mode dispatch by type-section reference (v21 `#3492`: signature derived
-        // canonically from `types[c.ty].ops[c.op]`).
-        Inst::CallImportDyn(c) => {
-            return check_call_import_dyn(&mut cx, type_section, c.ty, c.op, c.handle, &c.args);
+        // canonically from `types[ty].ops[op]`).
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        } => {
+            return check_call_import_dyn(
+                &mut cx,
+                type_section,
+                *ty,
+                *op,
+                *handle,
+                pools.vals(*args),
+            );
         }
-        // §7/§22 symbolic call (v21 `#3492`: signature derived canonically from `imports[c.import]`).
-        Inst::CallSym(c) => {
-            return check_call_sym(&mut cx, imports, type_section, c.import, c.handle, &c.args);
+        // §7/§22 symbolic call (v21 `#3492`: signature derived canonically from `imports[import]`).
+        Inst::CallSym {
+            import,
+            handle,
+            args,
+        } => {
+            return check_call_sym(
+                &mut cx,
+                imports,
+                type_section,
+                *import,
+                *handle,
+                pools.vals(*args),
+            );
         }
         // Phase-2 `import.attach`: the index must name a declared **rebindable** import (attaching to
         // a `required` slot would break its immutability-per-instance); the handle is an ordinary
@@ -1917,12 +1950,16 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             cx.expect(*a, ValType::V128)?;
             ValType::I32
         }
-        Inst::Shuffle { lanes, a, b } => return check_shuffle(&mut cx, lanes, *a, *b),
+        Inst::Shuffle { lanes, a, b } => {
+            return check_shuffle(&mut cx, pools.shuffle(*lanes), *a, *b);
+        }
 
         // ----- whole-module-dependent calls (results are a callee/signature row) -----
         // `call` needs the callee's signature; a dangling funcidx is rejected (and appends nothing
         // in the typing-only walk, where `result_count` also reports 0).
-        Inst::Call { func, args } => return check_direct_call(&mut cx, funcs, *func, args),
+        Inst::Call { func, args } => {
+            return check_direct_call(&mut cx, funcs, *func, pools.vals(*args));
+        }
         // `ref.func` materializes a function reference (`i32`); the index must name a function.
         Inst::RefFunc { func } => {
             if *func as usize >= funcs.len() {
@@ -1935,13 +1972,16 @@ fn type_inst<'a, F: FuncSigTable + ?Sized>(
             return Ok(InstResults::One(ValType::I32));
         }
         // `call.dyn`: the interned `sig` (#922) must name a `Func`; `idx` is the `i32` table slot.
-        Inst::CallIndirect(c) => {
-            return check_call_indirect(&mut cx, type_section, c.ty, c.idx, &c.args);
+        Inst::CallIndirect { ty, idx, args } => {
+            return check_call_indirect(&mut cx, type_section, *ty, *idx, pools.vals(*args));
         }
         // `call.cap`: self-asserted signature (no manifest to resolve against), so the interned `sig`
         // need only name a `Func`; the runtime use-site check (host-owned table type_id/generation)
         // carries safety, not typing. `handle` is a forgeable `i32`.
-        Inst::CapCall(c) => return check_cap_call(&mut cx, type_section, c.sig, c.handle, &c.args),
+        Inst::CapCall { sig, idx } => {
+            let c = pools.cap_call(*idx);
+            return check_cap_call(&mut cx, type_section, *sig, c.handle, pools.vals(c.args));
+        }
         // §12 `cont.resume` (blocking and non-blocking) appends `(status: i32, value: i64)`; the
         // `block` flag does not affect typing. `k` is a forgeable i64 fiber handle, `arg` an i64.
         Inst::ContResume { k, arg, block: _ } => {
@@ -2160,111 +2200,6 @@ fn check_call_import_dyn<'a>(
     Ok(InstResults::Row(&sig_ft.results))
 }
 
-/// Zero-allocation streaming instruction verifier (`#3473`): delegates the non-allocating
-/// opcodes directly to [`type_inst`] and validates the 9 call/symbol/shuffle opcodes through the
-/// exact same helpers without materializing `Box`/`Vec` (Invariant #15).
-#[allow(clippy::too_many_arguments)]
-fn type_stream_inst<'a, F: FuncSigTable + ?Sized>(
-    fi: u32,
-    bi: u32,
-    inst: &temen_encode::StreamInst<'_>,
-    stream: &temen_encode::FuncStream<'_>,
-    types: &[ValType],
-    def_blk: &[BlockIdx],
-    dom: DomCheck<'_>,
-    has_memory: bool,
-    object_unit: bool,
-    funcs: &'a F,
-    imports: &[temen_ir::Import],
-    type_section: &'a [temen_ir::TypeEntry],
-    n_impl_exports: usize,
-) -> Result<InstResults<'a>, VerifyError> {
-    use temen_encode::StreamInst;
-    if let StreamInst::Plain(plain) = inst {
-        return type_inst(
-            fi,
-            bi,
-            plain,
-            types,
-            def_blk,
-            dom,
-            has_memory,
-            object_unit,
-            funcs,
-            imports,
-            type_section,
-            n_impl_exports,
-        );
-    }
-    let mut cx = Cx {
-        fi,
-        bi,
-        types,
-        def_blk,
-        dom,
-    };
-    match inst {
-        StreamInst::Plain(_) => unreachable!(),
-        StreamInst::DataSym { .. } => {
-            if !object_unit {
-                return Err(VerifyError::UnlinkedInst {
-                    func: fi,
-                    block: bi,
-                });
-            }
-            Ok(InstResults::One(ValType::I64))
-        }
-        StreamInst::RefSym { .. } => {
-            if !object_unit {
-                return Err(VerifyError::UnlinkedInst {
-                    func: fi,
-                    block: bi,
-                });
-            }
-            Ok(InstResults::One(ValType::I32))
-        }
-        StreamInst::Shuffle { lanes, a, b } => check_shuffle(&mut cx, lanes, *a, *b),
-        StreamInst::Call { func, args } => {
-            check_direct_call(&mut cx, funcs, *func, stream.vals(*args))
-        }
-        StreamInst::CallIndirect { ty, idx, args } => {
-            check_call_indirect(&mut cx, type_section, *ty, *idx, stream.vals(*args))
-        }
-        StreamInst::CapCall {
-            sig, handle, args, ..
-        } => {
-            check_host_call_arity(&cx, type_section, *sig)?;
-            check_cap_call(&mut cx, type_section, *sig, *handle, stream.vals(*args))
-        }
-        StreamInst::CallImport { import, op, args } => check_call_import(
-            &mut cx,
-            imports,
-            type_section,
-            *import,
-            *op,
-            stream.vals(*args),
-        ),
-        StreamInst::CallSym {
-            import,
-            handle,
-            args,
-        } => check_call_sym(
-            &mut cx,
-            imports,
-            type_section,
-            *import,
-            *handle,
-            stream.vals(*args),
-        ),
-        StreamInst::CallImportDyn {
-            ty,
-            op,
-            handle,
-            args,
-        } => check_call_import_dyn(&mut cx, type_section, *ty, *op, *handle, stream.vals(*args)),
-    }
-}
-
 fn check_return_vals(
     cx: &mut Cx<'_>,
     vals: &[ValIdx],
@@ -2339,80 +2274,11 @@ fn check_longjmp(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_stream_terminator<F: FuncSigTable + ?Sized>(
-    fi: u32,
-    bi: u32,
-    term: temen_encode::StreamTerm,
-    stream: &temen_encode::FuncStream<'_>,
-    types: &[ValType],
-    def_blk: &[BlockIdx],
-    dom: DomCheck<'_>,
-    has_memory: bool,
-    type_section: &[temen_ir::TypeEntry],
-    func_results: &[ValType],
-    funcs: &F,
-    mut on_edge: impl FnMut(&mut Cx<'_>, BlockIdx, &[ValIdx]) -> Result<(), VerifyError>,
-) -> Result<(), VerifyError> {
-    use temen_encode::StreamTerm;
-    let mut cx = Cx {
-        fi,
-        bi,
-        types,
-        def_blk,
-        dom,
-    };
-    match term {
-        StreamTerm::Br { target, args } => on_edge(&mut cx, target, stream.vals(args))?,
-        StreamTerm::BrIf {
-            cond,
-            then_blk,
-            then_args,
-            else_blk,
-            else_args,
-        } => {
-            cx.expect(cond, ValType::I32)?;
-            on_edge(&mut cx, then_blk, stream.vals(then_args))?;
-            on_edge(&mut cx, else_blk, stream.vals(else_args))?;
-        }
-        StreamTerm::BrTable {
-            idx,
-            table_len: _,
-            runs_len: _,
-            default,
-        } => {
-            cx.expect(idx, ValType::I32)?;
-            for run in stream.br_table_runs() {
-                if let Some((t, args)) = run.edge {
-                    on_edge(&mut cx, t, stream.vals(args))?;
-                }
-            }
-            on_edge(&mut cx, default.0, stream.vals(default.1))?;
-        }
-        StreamTerm::Return(args) => check_return_vals(&mut cx, stream.vals(args), func_results)?,
-        StreamTerm::ReturnCall { func, args } => {
-            check_return_call(&mut cx, funcs, func, stream.vals(args), func_results)?;
-        }
-        StreamTerm::ReturnCallIndirect { ty, idx, args } => {
-            check_return_call_indirect(
-                &mut cx,
-                type_section,
-                ty,
-                idx,
-                stream.vals(args),
-                func_results,
-            )?;
-        }
-        StreamTerm::LongJmp { buf, val } => check_longjmp(&mut cx, has_memory, buf, val)?,
-        StreamTerm::Unreachable => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn check_terminator<F: FuncSigTable + ?Sized>(
     fi: u32,
     bi: u32,
     term: &Terminator,
+    pools: FuncPools<'_>,
     types: &[ValType],
     def_blk: &[BlockIdx],
     dom: DomCheck<'_>,
@@ -2429,8 +2295,8 @@ fn check_terminator<F: FuncSigTable + ?Sized>(
         def_blk,
         dom,
     };
-    match term {
-        Terminator::Br { target, args } => on_edge(&mut cx, *target, args)?,
+    match *term {
+        Terminator::Br { target, args } => on_edge(&mut cx, target, pools.vals(args))?,
         Terminator::BrIf {
             cond,
             then_blk,
@@ -2438,29 +2304,36 @@ fn check_terminator<F: FuncSigTable + ?Sized>(
             else_blk,
             else_args,
         } => {
-            cx.expect(*cond, ValType::I32)?;
-            on_edge(&mut cx, *then_blk, then_args)?;
-            on_edge(&mut cx, *else_blk, else_args)?;
+            cx.expect(cond, ValType::I32)?;
+            on_edge(&mut cx, then_blk, pools.vals(then_args))?;
+            on_edge(&mut cx, else_blk, pools.vals(else_args))?;
         }
         Terminator::BrTable {
             idx,
             targets,
             default,
         } => {
-            cx.expect(*idx, ValType::I32)?;
-            for (t, args) in targets {
-                on_edge(&mut cx, *t, args)?;
+            cx.expect(idx, ValType::I32)?;
+            for &(t, args) in pools.edges(targets) {
+                on_edge(&mut cx, t, pools.vals(args))?;
             }
-            on_edge(&mut cx, default.0, &default.1)?;
+            on_edge(&mut cx, default.0, pools.vals(default.1))?;
         }
-        Terminator::Return(vals) => check_return_vals(&mut cx, vals, func_results)?,
+        Terminator::Return(vals) => check_return_vals(&mut cx, pools.vals(vals), func_results)?,
         Terminator::ReturnCall { func, args } => {
-            check_return_call(&mut cx, funcs, *func, args, func_results)?;
+            check_return_call(&mut cx, funcs, func, pools.vals(args), func_results)?;
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
-            check_return_call_indirect(&mut cx, type_section, *ty, *idx, args, func_results)?;
+            check_return_call_indirect(
+                &mut cx,
+                type_section,
+                ty,
+                idx,
+                pools.vals(args),
+                func_results,
+            )?;
         }
-        Terminator::LongJmp { buf, val } => check_longjmp(&mut cx, has_memory, *buf, *val)?,
+        Terminator::LongJmp { buf, val } => check_longjmp(&mut cx, has_memory, buf, val)?,
         // Aborts unconditionally; references nothing, so nothing to check.
         Terminator::Unreachable => {}
     }
@@ -2514,7 +2387,7 @@ fn check_edge(
             target,
         });
     }
-    let target_params = &t.params;
+    let target_params = f.params_of(t);
     if args.len() != target_params.len() {
         return Err(VerifyError::ArgCountMismatch {
             func: cx.fi,
@@ -2669,20 +2542,10 @@ mod kani_proofs {
     #[kani::unwind(7)]
     fn dom_cert_is_ancestor_matches_parent_walk_for_all_5_node_trees() {
         let parents: [u32; 5] = kani::any();
-        let blocks: Vec<Block> = parents
-            .iter()
-            .map(|&p| Block {
-                parent: p,
-                params: Vec::new(),
-                insts: Vec::new(),
-                term: Terminator::Return(Vec::new()),
-            })
-            .collect();
-        let func = Func {
-            params: Vec::new(),
-            results: Vec::new(),
-            blocks,
-        };
+        let mut func = Func::new(Vec::new(), Vec::new());
+        for &p in &parents {
+            func.push_block(p, &[], &[], Terminator::Return(temen_ir::ValSpan::EMPTY));
+        }
         let valid =
             parents[0] == 0 && parents[1] < 1 && parents[2] < 2 && parents[3] < 3 && parents[4] < 4;
 
@@ -2718,7 +2581,7 @@ mod kani_proofs {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
-    use temen_ir::{BinOp, CmpOp, Export, FuncType, IntTy, Memory, TypeEntry};
+    use temen_ir::{BinOp, CmpOp, Export, FuncType, IntTy, Memory, TypeEntry, ValSpan};
 
     fn sample_complex_module(n_extra: usize) -> Module {
         let mut m = Module {
@@ -2731,104 +2594,69 @@ mod streaming_tests {
         }));
         // func 0: loop with direct cross-block ancestor use, forward + backward branches, direct
         // call, indirect call.
-        m.funcs.push(Func {
-            params: alloc::vec![ValType::I64],
-            results: alloc::vec![ValType::I64],
-            blocks: alloc::vec![
-                // b0: v0=param, v1=0
-                Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I64],
-                    insts: alloc::vec![Inst::ConstI64(0)],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: alloc::vec![1, 1],
-                    },
+        let mut f0 = Func::new(alloc::vec![ValType::I64], alloc::vec![ValType::I64]);
+        // b0: v0=param, v1=0
+        let t0 = f0.br(1, &[1, 1]);
+        f0.push_block(0, &[ValType::I64], &[Inst::ConstI64(0)], t0);
+        // b1: v2, v3=params, v4=cmp(v2, v0)
+        let t1 = f0.br_if(4, 3, &[3], 2, &[2, 3]);
+        f0.push_block(
+            0,
+            &[ValType::I64, ValType::I64],
+            &[Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::GeS,
+                a: 2,
+                b: 0, // directly references entry param v0 (dominates b1)
+            }],
+            t1,
+        );
+        // b2: v5, v6=params, v7=1, v8=add(v5,v7), v9=call(f1, v6)
+        let c2 = f0.call(1, &[6]);
+        let t2 = f0.br(1, &[8, 9]);
+        f0.push_block(
+            1,
+            &[ValType::I64, ValType::I64],
+            &[
+                Inst::ConstI64(1),
+                Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Add,
+                    a: 5,
+                    b: 7,
                 },
-                // b1: v2, v3=params, v4=cmp(v2, v0)
-                Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I64, ValType::I64],
-                    insts: alloc::vec![Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: CmpOp::GeS,
-                        a: 2,
-                        b: 0, // directly references entry param v0 (dominates b1)
-                    }],
-                    term: Terminator::BrIf {
-                        cond: 4,
-                        then_blk: 3,
-                        then_args: alloc::vec![3],
-                        else_blk: 2,
-                        else_args: alloc::vec![2, 3],
-                    },
-                },
-                // b2: v5, v6=params, v7=1, v8=add(v5,v7), v9=call(f1, v6)
-                Block {
-                    parent: 1,
-                    params: alloc::vec![ValType::I64, ValType::I64],
-                    insts: alloc::vec![
-                        Inst::ConstI64(1),
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 5,
-                            b: 7,
-                        },
-                        Inst::Call {
-                            func: 1,
-                            args: alloc::vec![6].into_boxed_slice(),
-                        },
-                    ],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: alloc::vec![8, 9],
-                    },
-                },
-                // b3: v10=param, v11=ref.func 1, v12=call_indirect(v11, v10)
-                Block {
-                    parent: 1,
-                    params: alloc::vec![ValType::I64],
-                    insts: alloc::vec![
-                        Inst::RefFunc { func: 1 },
-                        Inst::CallIndirect(alloc::boxed::Box::new(temen_ir::CallIndirect {
-                            ty: 0,
-                            idx: 11,
-                            args: alloc::vec![10].into_boxed_slice(),
-                        })),
-                    ],
-                    term: Terminator::Return(alloc::vec![12]),
-                },
+                c2,
             ],
-        });
+            t2,
+        );
+        // b3: v10=param, v11=ref.func 1, v12=call_indirect(v11, v10)
+        let ci3 = f0.call_indirect(0, 11, &[10]);
+        let t3 = f0.ret(&[12]);
+        f0.push_block(1, &[ValType::I64], &[Inst::RefFunc { func: 1 }, ci3], t3);
+        m.funcs.push(f0);
         // func 1..=n_extra: simple helpers with tail calls to test parallel body verification.
         for i in 0..=n_extra {
+            let mut fi = Func::new(alloc::vec![ValType::I64], alloc::vec![ValType::I64]);
             let term = if i < n_extra {
-                Terminator::ReturnCall {
-                    func: (i + 2) as u32,
-                    args: alloc::vec![2],
-                }
+                fi.return_call((i + 2) as u32, &[2])
             } else {
-                Terminator::Return(alloc::vec![2])
+                fi.ret(&[2])
             };
-            m.funcs.push(Func {
-                params: alloc::vec![ValType::I64],
-                results: alloc::vec![ValType::I64],
-                blocks: alloc::vec![Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I64],
-                    insts: alloc::vec![
-                        Inst::ConstI64(1),
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        },
-                    ],
-                    term,
-                }],
-            });
+            fi.push_block(
+                0,
+                &[ValType::I64],
+                &[
+                    Inst::ConstI64(1),
+                    Inst::IntBin {
+                        ty: IntTy::I64,
+                        op: BinOp::Add,
+                        a: 0,
+                        b: 1,
+                    },
+                ],
+                term,
+            );
+            m.funcs.push(fi);
         }
         m.exports.push(Export {
             name: "main".into(),
@@ -2860,86 +2688,42 @@ mod streaming_tests {
     fn streaming_verify_rejects_same_malformed_and_corrupted_inputs_as_ast() {
         // 1. Dead malformed function (fail-fast eager parity — must reject even if func 0 is valid).
         let mut bad_dead = sample_complex_module(4);
-        bad_dead.funcs[3].blocks[0].insts.push(Inst::IntBin {
+        let mut insts = bad_dead.funcs[3].block_insts(0).to_vec();
+        insts.push(Inst::IntBin {
             ty: IntTy::I32, // type mismatch against i64 param 0!
             op: BinOp::Add,
             a: 0,
             b: 0,
         });
+        bad_dead.funcs[3].replace_block_insts(0, &insts);
         let wire_dead = temen_encode::encode_module(&bad_dead);
         assert!(verify_module(&bad_dead).is_err());
         assert!(verify_encoded_module(&wire_dead).is_err());
 
         // 2. Non-dominating forward branch edge (Rule 1).
         let mut bad_dom = Module::default();
-        bad_dom.funcs.push(Func {
-            params: alloc::vec![ValType::I32],
-            results: alloc::vec![],
-            blocks: alloc::vec![
-                Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I32],
-                    insts: alloc::vec![],
-                    term: Terminator::BrIf {
-                        cond: 0,
-                        then_blk: 1,
-                        then_args: alloc::vec![],
-                        else_blk: 2,
-                        else_args: alloc::vec![],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: alloc::vec![],
-                    insts: alloc::vec![],
-                    term: Terminator::Return(alloc::vec![]),
-                },
-                Block {
-                    // parent=1 does NOT dominate block 0, yet block 0 branches to block 2!
-                    parent: 1,
-                    params: alloc::vec![],
-                    insts: alloc::vec![],
-                    term: Terminator::Return(alloc::vec![]),
-                },
-            ],
-        });
+        let mut f_dom = Func::new(alloc::vec![ValType::I32], alloc::vec![]);
+        let t0 = f_dom.br_if(0, 1, &[], 2, &[]);
+        f_dom.push_block(0, &[ValType::I32], &[], t0);
+        f_dom.push_block(0, &[], &[], Terminator::Return(ValSpan::EMPTY));
+        // parent=1 does NOT dominate block 0, yet block 0 branches to block 2!
+        f_dom.push_block(1, &[], &[], Terminator::Return(ValSpan::EMPTY));
+        bad_dom.funcs.push(f_dom);
         let wire_dom = temen_encode::encode_module(&bad_dom);
         assert!(verify_module(&bad_dom).is_err());
         assert!(verify_encoded_module(&wire_dom).is_err());
 
         // 3. Non-ancestor operand use (Rule 2): block 2 uses v1 defined in sibling block 1.
         let mut bad_dom_use = Module::default();
-        bad_dom_use.funcs.push(Func {
-            params: alloc::vec![ValType::I32],
-            results: alloc::vec![ValType::I32],
-            blocks: alloc::vec![
-                Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I32],
-                    insts: alloc::vec![],
-                    term: Terminator::BrIf {
-                        cond: 0,
-                        then_blk: 1,
-                        then_args: alloc::vec![],
-                        else_blk: 2,
-                        else_args: alloc::vec![],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: alloc::vec![],
-                    insts: alloc::vec![Inst::ConstI32(7)], // v1
-                    term: Terminator::Return(alloc::vec![1]),
-                },
-                Block {
-                    parent: 0,
-                    params: alloc::vec![],
-                    insts: alloc::vec![],
-                    // Block 1 is a sibling, NOT an ancestor of block 2!
-                    term: Terminator::Return(alloc::vec![1]),
-                },
-            ],
-        });
+        let mut f_use = Func::new(alloc::vec![ValType::I32], alloc::vec![ValType::I32]);
+        let t0 = f_use.br_if(0, 1, &[], 2, &[]);
+        f_use.push_block(0, &[ValType::I32], &[], t0);
+        let t1 = f_use.ret(&[1]);
+        f_use.push_block(0, &[], &[Inst::ConstI32(7)], t1);
+        // Block 1 is a sibling, NOT an ancestor of block 2!
+        let t2 = f_use.ret(&[1]);
+        f_use.push_block(0, &[], &[], t2);
+        bad_dom_use.funcs.push(f_use);
         let wire_dom_use = temen_encode::encode_module(&bad_dom_use);
         assert_eq!(
             verify_module(&bad_dom_use),
@@ -2990,30 +2774,18 @@ mod streaming_tests {
 
     #[test]
     fn header_pic_facts_verified_fail_closed_3472() {
+        let mut f = Func::new(alloc::vec![], alloc::vec![ValType::I64]);
+        let d0 = f.data_sym(b"sym_a", 0, false);
+        let d1 = f.data_sym(b"sym_b", 0, false);
+        let term = f.ret(&[0]);
+        f.push_block(
+            0,
+            &[],
+            &[d0, d1, Inst::DataTop, Inst::RefFunc { func: 0 }],
+            term,
+        );
         let m = Module {
-            funcs: alloc::vec![Func {
-                params: alloc::vec![],
-                results: alloc::vec![ValType::I64],
-                blocks: alloc::vec![Block {
-                    parent: 0,
-                    params: alloc::vec![],
-                    insts: alloc::vec![
-                        Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
-                            name: b"sym_a".to_vec().into_boxed_slice(),
-                            addend: 0,
-                            tls: false,
-                        })),
-                        Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
-                            name: b"sym_b".to_vec().into_boxed_slice(),
-                            addend: 0,
-                            tls: false,
-                        })),
-                        Inst::DataTop,
-                        Inst::RefFunc { func: 0 },
-                    ],
-                    term: Terminator::Return(alloc::vec![0]),
-                }],
-            }],
+            funcs: alloc::vec![f],
             ..Module::default()
         };
         let wire = temen_encode::encode_unit(&m);
@@ -3094,45 +2866,23 @@ mod streaming_tests {
 
     #[test]
     fn runnable_module_rejects_link_only_opcodes_3488() {
-        let cases: [(&str, Inst, ValType); 4] = [
-            (
-                "data.sym",
-                Inst::DataSym(alloc::boxed::Box::new(temen_ir::DataSym {
-                    name: b"ext".to_vec().into_boxed_slice(),
-                    addend: 0,
-                    tls: false,
-                })),
-                ValType::I64,
-            ),
-            (
-                "data.self",
-                Inst::DataSelf {
-                    offset: 0,
-                    tls: false,
-                },
-                ValType::I64,
-            ),
-            ("data.top", Inst::DataTop, ValType::I64),
-            (
-                "ref.sym",
-                Inst::RefSym {
-                    name: b"fn_ext".to_vec().into_boxed_slice(),
-                },
-                ValType::I32,
-            ),
+        type LinkOnlyCase = (&'static str, ValType, fn(&mut Func) -> Inst);
+        let cases: [LinkOnlyCase; 4] = [
+            ("data.sym", ValType::I64, |f| f.data_sym(b"ext", 0, false)),
+            ("data.self", ValType::I64, |_| Inst::DataSelf {
+                offset: 0,
+                tls: false,
+            }),
+            ("data.top", ValType::I64, |_| Inst::DataTop),
+            ("ref.sym", ValType::I32, |f| f.ref_sym(b"fn_ext")),
         ];
-        for (label, inst, rty) in cases {
+        for (label, rty, mk) in cases {
+            let mut f = Func::new(alloc::vec![], alloc::vec![rty]);
+            let inst = mk(&mut f);
+            let term = f.ret(&[0]);
+            f.push_block(0, &[], &[inst], term);
             let m = Module {
-                funcs: alloc::vec![Func {
-                    params: alloc::vec![],
-                    results: alloc::vec![rty],
-                    blocks: alloc::vec![Block {
-                        parent: 0,
-                        params: alloc::vec![],
-                        insts: alloc::vec![inst],
-                        term: Terminator::Return(alloc::vec![0]),
-                    }],
-                }],
+                funcs: alloc::vec![f],
                 ..Module::default()
             };
             assert_eq!(
@@ -3178,19 +2928,14 @@ mod streaming_tests {
     #[test]
     fn atomic_ordering_and_longjmp_terminator_verify_3494() {
         use temen_ir::{IntTy, Memory, Ordering};
-        let make = |inst: Inst, term: Terminator, mem: bool| Module {
-            memory: mem.then_some(Memory { size_log2: 16 }),
-            funcs: alloc::vec![Func {
-                params: alloc::vec![ValType::I64, ValType::I32],
-                results: alloc::vec![],
-                blocks: alloc::vec![Block {
-                    parent: 0,
-                    params: alloc::vec![ValType::I64, ValType::I32],
-                    insts: alloc::vec![inst],
-                    term,
-                }],
-            }],
-            ..Module::default()
+        let make = |inst: Inst, term: Terminator, mem: bool| {
+            let mut f = Func::new(alloc::vec![ValType::I64, ValType::I32], alloc::vec![]);
+            f.push_block(0, &[ValType::I64, ValType::I32], &[inst], term);
+            Module {
+                memory: mem.then_some(Memory { size_log2: 16 }),
+                funcs: alloc::vec![f],
+                ..Module::default()
+            }
         };
         // Valid load/store orderings pass both AST and streaming verifiers.
         for ord in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
@@ -3217,7 +2962,7 @@ mod streaming_tests {
                     addr: 0,
                     offset: 0,
                 },
-                Terminator::Return(alloc::vec![]),
+                Terminator::Return(ValSpan::EMPTY),
                 true,
             );
             assert_eq!(
@@ -3242,7 +2987,7 @@ mod streaming_tests {
                     value: 1,
                     offset: 0,
                 },
-                Terminator::Return(alloc::vec![]),
+                Terminator::Return(ValSpan::EMPTY),
                 true,
             );
             assert_eq!(

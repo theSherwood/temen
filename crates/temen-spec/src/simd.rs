@@ -15,7 +15,7 @@ use crate::{Enc, SpecVal};
 use temen_ir::*;
 
 /// Constructor of a SIMD row's op over its baked inputs' value indices.
-pub type SimdBuildFn = Box<dyn Fn(&[ValIdx]) -> Inst>;
+pub type SimdBuildFn = Box<dyn Fn(&mut Func, &[ValIdx]) -> Inst>;
 /// A SIMD row's reference lane semantics (total — SIMD value ops never trap).
 pub type SimdEvalFn = Box<dyn Fn(&[SpecVal]) -> SpecVal>;
 
@@ -573,7 +573,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x00),
-        build: Box::new(|_| unreachable!("const row is built from its input directly")),
+        build: Box::new(|_, _| unreachable!("const row is built from its input directly")),
         eval: Box::new(|x| x[0]),
     });
 
@@ -584,7 +584,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::V128,
             nan_lanes: None, // splat moves bits, it computes nothing
             encoding: enc(0x03),
-            build: Box::new(move |v| Inst::Splat { shape, a: v[0] }),
+            build: Box::new(move |_, v| Inst::Splat { shape, a: v[0] }),
             eval: Box::new(move |x| {
                 let bits: u64 = match x[0] {
                     SpecVal::I32(v) => v as u32 as u64,
@@ -623,7 +623,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                     result: shape.lane_val(),
                     nan_lanes: None,
                     encoding: enc(0x04),
-                    build: Box::new(move |v| Inst::ExtractLane {
+                    build: Box::new(move |_, v| Inst::ExtractLane {
                         shape,
                         lane,
                         signed,
@@ -653,7 +653,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None, // a bit move
                 encoding: enc(0x05),
-                build: Box::new(move |v| Inst::ReplaceLane {
+                build: Box::new(move |_, v| Inst::ReplaceLane {
                     shape,
                     lane,
                     a: v[0],
@@ -682,7 +682,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x06),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::Int(shape, op),
                     a: v[0],
                     b: v[1],
@@ -697,7 +697,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x0F),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::IntCmp(shape, op),
                     a: v[0],
                     b: v[1],
@@ -712,7 +712,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x11),
-                build: Box::new(move |v| Inst::VShift {
+                build: Box::new(move |_, v| Inst::VShift {
                     shape,
                     op,
                     a: v[0],
@@ -728,7 +728,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x12),
-                build: Box::new(move |v| Inst::VUn {
+                build: Box::new(move |_, v| Inst::VUn {
                     op: VUnOp::Int(shape, op),
                     a: v[0],
                 }),
@@ -741,7 +741,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::I32,
             nan_lanes: None,
             encoding: enc(0x14),
-            build: Box::new(move |v| Inst::VReduce {
+            build: Box::new(move |_, v| Inst::VReduce {
                 op: VReduceOp::AllTrue(shape),
                 a: v[0],
             }),
@@ -755,7 +755,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::I32,
             nan_lanes: None,
             encoding: enc(0x15),
-            build: Box::new(move |v| Inst::VReduce {
+            build: Box::new(move |_, v| Inst::VReduce {
                 op: VReduceOp::Bitmask(shape),
                 a: v[0],
             }),
@@ -779,7 +779,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x16),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::Sat(shape, op),
                     a: v[0],
                     b: v[1],
@@ -793,7 +793,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::V128,
             nan_lanes: None,
             encoding: enc(0x1C),
-            build: Box::new(move |v| Inst::VBin {
+            build: Box::new(move |_, v| Inst::VBin {
                 op: VBinOp::Avgr(shape),
                 a: v[0],
                 b: v[1],
@@ -811,7 +811,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x18),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::Narrow(shape, op),
                     a: v[0],
                     b: v[1],
@@ -829,7 +829,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x17),
-                build: Box::new(move |v| Inst::VUn {
+                build: Box::new(move |_, v| Inst::VUn {
                     op: VUnOp::Widen(shape, op),
                     a: v[0],
                 }),
@@ -841,7 +841,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x1E),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::ExtMul(shape, op),
                     a: v[0],
                     b: v[1],
@@ -872,7 +872,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None,
                 encoding: enc(0x1F),
-                build: Box::new(move |v| Inst::VUn {
+                build: Box::new(move |_, v| Inst::VUn {
                     op: VUnOp::ExtAddPairwise { shape, signed },
                     a: v[0],
                 }),
@@ -902,7 +902,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x1B),
-        build: Box::new(|v| Inst::VUn {
+        build: Box::new(|_, v| Inst::VUn {
             op: VUnOp::Popcnt,
             a: v[0],
         }),
@@ -920,7 +920,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x1D),
-        build: Box::new(|v| Inst::VBin {
+        build: Box::new(|_, v| Inst::VBin {
             op: VBinOp::Dot,
             a: v[0],
             b: v[1],
@@ -945,7 +945,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x22),
-        build: Box::new(|v| Inst::VBin {
+        build: Box::new(|_, v| Inst::VBin {
             op: VBinOp::DotI8,
             a: v[0],
             b: v[1],
@@ -970,7 +970,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x20),
-        build: Box::new(|v| Inst::VBin {
+        build: Box::new(|_, v| Inst::VBin {
             op: VBinOp::Q15MulrSat,
             a: v[0],
             b: v[1],
@@ -996,7 +996,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: Some(shape),
                 encoding: enc(0x07),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::Float(shape, op),
                     a: v[0],
                     b: v[1],
@@ -1013,7 +1013,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: nan.then_some(shape),
                 encoding: enc(0x08),
-                build: Box::new(move |v| Inst::VUn {
+                build: Box::new(move |_, v| Inst::VUn {
                     op: VUnOp::Float(shape, op),
                     a: v[0],
                 }),
@@ -1027,7 +1027,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: None, // masks are integer lanes — exact
                 encoding: enc(0x10),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::FloatCmp(shape, op),
                     a: v[0],
                     b: v[1],
@@ -1042,7 +1042,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: Some(shape),
                 encoding: enc(0x1A),
-                build: Box::new(move |v| Inst::VBin {
+                build: Box::new(move |_, v| Inst::VBin {
                     op: VBinOp::PMinMax(shape, op),
                     a: v[0],
                     b: v[1],
@@ -1057,7 +1057,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
                 result: V::V128,
                 nan_lanes: Some(shape),
                 encoding: enc(0x21),
-                build: Box::new(move |v| Inst::VTernary {
+                build: Box::new(move |_, v| Inst::VTernary {
                     op: VTernaryOp::Fma { shape, neg },
                     a: v[0],
                     b: v[1],
@@ -1101,7 +1101,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::V128,
             nan_lanes: nan,
             encoding: enc(0x19),
-            build: Box::new(move |v| Inst::VUn {
+            build: Box::new(move |_, v| Inst::VUn {
                 op: VUnOp::Convert(op),
                 a: v[0],
             }),
@@ -1117,7 +1117,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::V128,
             nan_lanes: None,
             encoding: enc(0x09),
-            build: Box::new(move |v| Inst::VBin {
+            build: Box::new(move |_, v| Inst::VBin {
                 op: VBinOp::Bit(op),
                 a: v[0],
                 b: v[1],
@@ -1143,7 +1143,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x0A),
-        build: Box::new(|v| Inst::VUn {
+        build: Box::new(|_, v| Inst::VUn {
             op: VUnOp::Not,
             a: v[0],
         }),
@@ -1161,7 +1161,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x0B),
-        build: Box::new(|v| Inst::VTernary {
+        build: Box::new(|_, v| Inst::VTernary {
             op: VTernaryOp::Bitselect,
             a: v[0],
             b: v[1],
@@ -1182,7 +1182,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::I32,
         nan_lanes: None,
         encoding: enc(0x13),
-        build: Box::new(|v| Inst::VReduce {
+        build: Box::new(|_, v| Inst::VReduce {
             op: VReduceOp::AnyTrue,
             a: v[0],
         }),
@@ -1203,11 +1203,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
             result: V::V128,
             nan_lanes: None,
             encoding: enc(0x0C),
-            build: Box::new(move |v| Inst::Shuffle {
-                lanes: Box::new(lanes),
-                a: v[0],
-                b: v[1],
-            }),
+            build: Box::new(move |f, v| f.shuffle_inst(lanes, v[0], v[1])),
             eval: Box::new(move |x| {
                 let (a, b) = (v(x[0]), v(x[1]));
                 let mut out = [0u8; 16];
@@ -1225,7 +1221,7 @@ pub fn simd_rows() -> Vec<SimdRow> {
         result: V::V128,
         nan_lanes: None,
         encoding: enc(0x0D),
-        build: Box::new(|v| Inst::VBin {
+        build: Box::new(|_, v| Inst::VBin {
             op: VBinOp::Swizzle,
             a: v[0],
             b: v[1],
@@ -1264,9 +1260,9 @@ fn const_inst(x: SpecVal) -> Inst {
 /// together. SIMD value ops are total, so the whole batch always completes — this
 /// amortizes one JIT compile over the batch.
 pub fn module_for_simd_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) -> Module {
+    let mut f = Func::new(vec![], vec![]);
     let mut insts: Vec<Inst> = Vec::new();
     let mut results: Vec<ValIdx> = Vec::new();
-    let mut result_tys: Vec<ValType> = Vec::new();
     let mut idx: ValIdx = 0;
     for vector in batch {
         let base = idx;
@@ -1283,7 +1279,7 @@ pub fn module_for_simd_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) -> Module {
         if row.id == "v128.const" {
             insts.push(const_inst(vector[0]));
         } else {
-            insts.push((row.build)(&opnds));
+            insts.push((row.build)(&mut f, &opnds));
         }
         let r = idx;
         idx += 1;
@@ -1297,47 +1293,35 @@ pub fn module_for_simd_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) -> Module {
                 });
                 results.push(idx);
                 idx += 1;
-                result_tys.push(ValType::I64);
+                f.results.push(ValType::I64);
             }
         } else {
             results.push(r);
-            result_tys.push(row.result);
+            f.results.push(row.result);
         }
     }
+    let ret = f.push_vals(&results);
+    f.push_block(0, &[], &insts, Terminator::Return(ret));
     Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: result_tys,
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts,
-                term: Terminator::Return(results),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }
 
 /// A raw single-inst module for the encoding suite (indices dangle — `encode`/`decode`
 /// are structural, so the round-trip and opcode pin don't need a verifiable module).
-pub fn encode_probe_module(inst: Inst) -> Module {
+pub fn encode_probe_module(build: impl FnOnce(&mut Func) -> Inst) -> Module {
+    let mut f = Func::new(vec![], vec![]);
+    let inst = build(&mut f);
     let mut nparams = 0usize;
-    inst.for_each_operand(&mut |&v| {
+    inst.for_each_operand(&f.vals, &f.cap_calls, &mut |&v| {
         nparams = nparams.max(v as usize + 1);
     });
     let params = vec![ValType::I32; nparams];
+    f.params = params.clone();
+    f.push_block(0, &params, &[inst], Terminator::Return(ValSpan::EMPTY));
     Module {
-        funcs: vec![Func {
-            params: params.clone(),
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params,
-                insts: vec![inst],
-                term: Terminator::Return(vec![]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }

@@ -61,7 +61,7 @@ pub fn reassociate(
     types: &[temen_ir::TypeEntry],
 ) -> Func {
     let mut s = to_ssa(f, fn_results, imports, types);
-    for bi in 0..s.blocks.len() {
+    for bi in 0..s.func.blocks.len() {
         // Each pass collapses one level; iterate so `((x+a)+b)+c` fully folds. Cap guards pathologies.
         for _ in 0..16 {
             if !reassociate_block(&mut s, bi, fn_results, imports, types) {
@@ -80,20 +80,20 @@ fn reassociate_block(
     imports: &[temen_ir::Import],
     types: &[temen_ir::TypeEntry],
 ) -> bool {
-    let nparams = s.blocks[bi].params.len();
+    let nparams = s.func.blocks[bi].params.len();
 
     // Value → its constant (if a literal `const`) and Value → its defining instruction.
     let mut cst: BTreeMap<Value, Known> = BTreeMap::new();
     let mut def: BTreeMap<Value, Inst> = BTreeMap::new();
     let mut slot = nparams;
-    for inst in &s.blocks[bi].insts {
+    for inst in s.func.insts_of(&s.func.blocks[bi]) {
         let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             let v = s.values[bi][slot];
             if let Some(k) = const_value(inst) {
                 cst.insert(v, k);
             }
-            def.insert(v, inst.clone());
+            def.insert(v, *inst);
         }
         slot += rc;
     }
@@ -106,7 +106,7 @@ fn reassociate_block(
     // outer value → (new op, variable operand, combined-const value).
     let mut rewrites: BTreeMap<Value, (BinOp, Value, Value)> = BTreeMap::new();
     let mut slot = nparams;
-    for inst in &s.blocks[bi].insts {
+    for inst in s.func.insts_of(&s.func.blocks[bi]) {
         let rc = inst.result_count(fn_results, imports, types);
         if rc == 1 {
             let ov = s.values[bi][slot];
@@ -167,7 +167,7 @@ fn reassociate_block(
         new_values.push(base + i as u32);
     }
 
-    let orig = core::mem::take(&mut s.blocks[bi].insts);
+    let orig = s.func.insts_of(&s.func.blocks[bi]).to_vec();
     let mut slot = nparams;
     for inst in orig {
         let rc = inst.result_count(fn_results, imports, types);
@@ -196,7 +196,8 @@ fn reassociate_block(
     }
     new_values.extend_from_slice(&s.values[bi][nparams..]);
 
-    s.blocks[bi].insts = new_insts;
+    let span = s.func.push_insts(&new_insts);
+    s.func.blocks[bi].insts = span;
     s.values[bi] = new_values;
     true
 }

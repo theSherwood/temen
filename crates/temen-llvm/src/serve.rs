@@ -29,9 +29,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use temen_ir::seams::handler_never_parks;
-use temen_ir::{
-    Block, Func, FuncType, IfaceOp, ImplExport, Inst, Module, Terminator, TypeEntry, ValType,
-};
+use temen_ir::{Func, FuncType, IfaceOp, ImplExport, Inst, Module, TypeEntry, ValType};
 
 use crate::ll::ast::{Module as LModule, Parameter, Type};
 use crate::{param_vtypes, result_types, unsup, Error, Types};
@@ -252,6 +250,7 @@ pub(crate) fn impl_exports(
 }
 
 fn trampoline(target: u32, sig: &FuncType, storage: &FuncType, serve_sp: u64) -> Func {
+    let mut func = Func::new(sig.params.clone(), sig.results.clone());
     // v0..n are the op's arguments; `next` is the next value an instruction defines.
     let n = sig.params.len() as u32;
     let mut b = Body {
@@ -262,26 +261,17 @@ fn trampoline(target: u32, sig: &FuncType, storage: &FuncType, serve_sp: u64) ->
     for (k, (&want, &have)) in storage.params.iter().zip(&sig.params).enumerate() {
         args.push(b.convert(k as u32, have, want));
     }
-    b.insts.push(Inst::Call {
-        func: target,
-        args: args.into(),
-    });
+    let call = func.call(target, &args);
+    b.insts.push(call);
     let first = b.next;
     b.next += sig.results.len() as u32;
     let mut results = Vec::with_capacity(sig.results.len());
     for (k, (&have, &want)) in storage.results.iter().zip(&sig.results).enumerate() {
         results.push(b.convert(first + k as u32, have, want));
     }
-    Func {
-        params: sig.params.clone(),
-        results: sig.results.clone(),
-        blocks: vec![Block {
-            parent: 0,
-            params: sig.params.clone(),
-            insts: b.insts,
-            term: Terminator::Return(results),
-        }],
-    }
+    let term = func.ret(&results);
+    func.push_block(0, &sig.params, &b.insts, term);
+    func
 }
 
 /// A one-block body under construction: its instructions and the next value one defines.

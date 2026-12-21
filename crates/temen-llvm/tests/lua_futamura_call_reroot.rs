@@ -86,9 +86,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 }
 /// The precall branch block + the SSA value index of its `ra` (arg 2 of `precall(sp, L, ra, nres)`).
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -388,9 +389,7 @@ fn reroot_at_outer_folds_the_nested_call() {
     let count_calls = |targets: &[Option<u32>]| {
         let set: Vec<u32> = targets.iter().filter_map(|t| *t).collect();
         entry
-            .blocks
-            .iter()
-            .flat_map(|b| b.insts.iter())
+            .iter_insts()
             .filter(|i| matches!(i, Inst::Call { func, .. } if set.contains(func)))
             .count()
     };
@@ -408,9 +407,7 @@ fn reroot_at_outer_folds_the_nested_call() {
         entry.blocks.len()
     );
     let n_c22 = entry
-        .blocks
-        .iter()
-        .flat_map(|b| b.insts.iter())
+        .iter_insts()
         .filter(|i| matches!(i, Inst::ConstI64(22)))
         .count();
     println!("folded ConstI64(22) occurrences: {n_c22}");

@@ -131,7 +131,7 @@ fn verify_func(
 ) -> R {
     // §3b rule 2: the entry block's params equal the function signature's params.
     match f.blocks.first() {
-        Some(entry) if entry.params == f.params => {}
+        Some(entry) if f.params_of(entry) == f.params.as_slice() => {}
         _ => return Err("entry block params != function params (or no blocks)".into()),
     }
     // The dominance certificate (#2454): the entry names no parent, every other block an earlier
@@ -159,9 +159,9 @@ fn verify_func(
     let mut types: Vec<ValType> = Vec::new();
     let mut def_blk: Vec<usize> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        types.extend_from_slice(&b.params);
+        types.extend_from_slice(f.params_of(b));
         def_blk.resize(types.len(), bi);
-        for inst in &b.insts {
+        for inst in f.insts_of(b) {
             let push = {
                 let scope = ValScope {
                     bi,
@@ -170,7 +170,7 @@ fn verify_func(
                     def_blk: &def_blk,
                     ancestor: &ancestor,
                 };
-                check_inst(inst, &scope, funcs, imports, tsec, n_impl, has_memory)?
+                check_inst(f, inst, &scope, funcs, imports, tsec, n_impl, has_memory)?
             };
             types.extend_from_slice(&push);
             def_blk.resize(types.len(), bi);
@@ -277,7 +277,9 @@ fn need_memory(has_memory: bool) -> R {
 /// One instruction: check operands, return result type(s) to append. Exhaustive over `Inst`, so
 /// a new instruction forces a rule decision here (the same forcing function as
 /// [`crate::coverage`]).
+#[allow(clippy::too_many_arguments)]
 fn check_inst(
+    f: &Func,
     inst: &Inst,
     scope: &ValScope<'_>,
     funcs: &[Func],
@@ -290,7 +292,7 @@ fn check_inst(
     let w = |v: ValIdx, t: V| scope.want(v, t);
     // DESIGN.md §3c (#2534): a host-dispatched call passes at most `CAP_MAX_ARITY` arguments and
     // results, each way.
-    if let Some((sig, _)) = inst.host_call(imports, tsec) {
+    if let Some((sig, _)) = inst.host_call(f.pools(), imports, tsec) {
         if let Some(ft) = func_sig(tsec, sig) {
             let max = temen_ir::CAP_MAX_ARITY;
             if ft.params.len() > max || ft.results.len() > max {
@@ -310,7 +312,7 @@ fn check_inst(
         Inst::ConstF64(_) => vec![V::F64],
         // Link-form data/function addresses are object-dialect only; surviving into a runnable
         // module fails verification (#3488).
-        Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. } => {
+        Inst::DataSym { .. } | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. } => {
             return Err("link-only instruction in runnable module".into());
         }
         Inst::IntBin { ty, a, b, .. } => {
@@ -488,15 +490,14 @@ fn check_inst(
             let callee = funcs
                 .get(*func as usize)
                 .ok_or_else(|| format!("call to out-of-range fn{func}"))?;
-            check_args(scope, args, &callee.params)?;
+            check_args(scope, f.vals(*args), &callee.params)?;
             callee.results.clone()
         }
-        Inst::CallIndirect(c) => {
-            let temen_ir::CallIndirect { ty, idx, args } = &**c;
+        Inst::CallIndirect { ty, idx, args } => {
             w(*idx, V::I32)?;
             let sig = func_sig(tsec, *ty)
                 .ok_or_else(|| format!("call_indirect type {ty} is not a func type"))?;
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(*args), &sig.params)?;
             sig.results.clone()
         }
         Inst::RefFunc { func } => {
@@ -505,23 +506,20 @@ fn check_inst(
             }
             vec![V::I32] // a funcref is a plain i32 table index (§3c/D37)
         }
-        Inst::CapCall(c) => {
-            let temen_ir::CapCall {
-                sig, handle, args, ..
-            } = &**c;
-            w(*handle, V::I32)?; // forgeable index; safety is the runtime check (D37)
+        Inst::CapCall { sig, idx } => {
+            let temen_ir::CapCall { handle, args, .. } = *f.cap_call(*idx);
+            w(handle, V::I32)?; // forgeable index; safety is the runtime check (D37)
             let sig = func_sig(tsec, *sig)
                 .ok_or_else(|| format!("cap.call type {sig} is not a func type"))?;
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(args), &sig.params)?;
             sig.results.clone()
         }
         // §7/§22 symbolic call (v8, #3492): derives signature from the import manifest.
-        Inst::CallSym(c) => {
-            let temen_ir::CallSym {
-                import,
-                handle,
-                args,
-            } = &**c;
+        Inst::CallSym {
+            import,
+            handle,
+            args,
+        } => {
             let Some(decl) = imports.get(*import as usize) else {
                 return Err(format!(
                     "unresolved import {import} (out of manifest range)"
@@ -538,12 +536,11 @@ fn check_inst(
                 return Err(format!("import {import} op 0 out of range for its shape"));
             };
             w(*handle, V::I32)?;
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(*args), &sig.params)?;
             sig.results.clone()
         }
         // §7 / IMPORTS.md phase 1 (#3492): derives signature from the import manifest.
-        Inst::CallImport(c) => {
-            let temen_ir::CallImport { import, op, args } = &**c;
+        Inst::CallImport { import, op, args } => {
             let Some(decl) = imports.get(*import as usize) else {
                 return Err(format!(
                     "unresolved import {import} (out of manifest range)"
@@ -561,24 +558,23 @@ fn check_inst(
                     "import {import} op {op} out of range for its shape"
                 ));
             };
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(*args), &sig.params)?;
             sig.results.clone()
         }
         // §3.5 dynamic-mode dispatch by type-section reference (#3492): derives sig from (ty, op).
-        Inst::CallImportDyn(c) => {
-            let temen_ir::CallImportDyn {
-                ty,
-                op,
-                handle,
-                args,
-            } = &**c;
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        } => {
             let Some(sig) = iface_op_sig(tsec, *ty, *op) else {
                 return Err(format!(
                     "call.import.dyn type {ty} op {op} is not a well-formed interface op"
                 ));
             };
             w(*handle, V::I32)?;
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(*args), &sig.params)?;
             sig.results.clone()
         }
         // §3.5 `export.handle`: index must name a declared impl export; appends the handle.
@@ -728,7 +724,7 @@ fn check_inst(
             vec![V::I32]
         }
         Inst::Shuffle { lanes, a, b } => {
-            if lanes.iter().any(|&l| l >= 32) {
+            if f.shuffle(*lanes).iter().any(|&l| l >= 32) {
                 return Err("shuffle lane index >= 32".into());
             }
             w(*a, V::V128)?;
@@ -775,20 +771,21 @@ fn check_term(
                 "block{target}'s parent is not the branch's block or above it"
             ));
         }
-        if args.len() != tb.params.len() {
+        let params = f.params_of(tb);
+        if args.len() != params.len() {
             return Err(format!(
                 "branch to block{target}: {} args for {} params",
                 args.len(),
-                tb.params.len()
+                params.len()
             ));
         }
-        for (a, p) in args.iter().zip(&tb.params) {
+        for (a, p) in args.iter().zip(params) {
             scope.want(*a, *p)?;
         }
         Ok(())
     };
     match term {
-        Terminator::Br { target, args } => edge(*target, args),
+        Terminator::Br { target, args } => edge(*target, f.vals(*args)),
         Terminator::BrIf {
             cond,
             then_blk,
@@ -797,8 +794,8 @@ fn check_term(
             else_args,
         } => {
             scope.want(*cond, V::I32)?;
-            edge(*then_blk, then_args)?;
-            edge(*else_blk, else_args)
+            edge(*then_blk, f.vals(*then_args))?;
+            edge(*else_blk, f.vals(*else_args))
         }
         Terminator::BrTable {
             idx,
@@ -806,12 +803,13 @@ fn check_term(
             default,
         } => {
             scope.want(*idx, V::I32)?;
-            for (t, args) in targets {
-                edge(*t, args)?;
+            for (t, args) in f.edges(*targets) {
+                edge(*t, f.vals(*args))?;
             }
-            edge(default.0, &default.1)
+            edge(default.0, f.vals(default.1))
         }
         Terminator::Return(vals) => {
+            let vals = f.vals(*vals);
             if vals.len() != f.results.len() {
                 return Err(format!(
                     "return of {} values from a {}-result function",
@@ -830,7 +828,7 @@ fn check_term(
             let callee = funcs
                 .get(*func as usize)
                 .ok_or_else(|| format!("return_call to out-of-range fn{func}"))?;
-            check_args(scope, args, &callee.params)?;
+            check_args(scope, f.vals(*args), &callee.params)?;
             if callee.results != f.results {
                 return Err("tail-callee results != function results".into());
             }
@@ -840,7 +838,7 @@ fn check_term(
             scope.want(*idx, V::I32)?;
             let sig = func_sig(tsec, *ty)
                 .ok_or_else(|| format!("return_call_indirect type {ty} is not a func type"))?;
-            check_args(scope, args, &sig.params)?;
+            check_args(scope, f.vals(*args), &sig.params)?;
             if sig.results != f.results {
                 return Err("tail-callee results != function results".into());
             }

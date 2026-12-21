@@ -754,22 +754,14 @@ fn compute_block_starts(func: &Func, fn_results: &[usize], m: &Module) -> Vec<Va
     func.block_val_starts(fn_results, &m.imports, &m.types)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn branch(
     f: &mut Frame,
-    func: &Func,
-    starts_cache: &mut [Vec<ValIdx>],
-    fn_results: &[usize],
-    m: &Module,
+    starts: &[ValIdx],
     target: usize,
     args: &[ValIdx],
     buf: &mut Vec<Reg>,
 ) -> Result<(), Trap> {
-    let starts = &mut starts_cache[f.func as usize];
-    if starts.is_empty() {
-        *starts = compute_block_starts(func, fn_results, m);
-    }
     let start = *starts.get(target).ok_or(Trap::Malformed)? as usize;
     match args {
         [] => {
@@ -869,205 +861,213 @@ fn eval_module(
 
     'frames: loop {
         let top = frames.len() - 1;
-        let func = funcs
-            .get(frames[top].func as usize)
-            .ok_or(Trap::Malformed)?;
-        let block = func.blocks.get(frames[top].block).ok_or(Trap::Malformed)?;
+        let func_idx = frames[top].func as usize;
+        let func = funcs.get(func_idx).ok_or(Trap::Malformed)?;
+        if starts_cache[func_idx].is_empty() {
+            starts_cache[func_idx] = compute_block_starts(func, &fn_results, m);
+        }
+        let starts = &starts_cache[func_idx];
+        let frame = &mut frames[top];
 
-        while frames[top].inst < block.insts.len() {
-            let idx = frames[top].inst;
-            frames[top].inst = idx + 1;
-            let inst = &block.insts[idx];
+        loop {
+            let block = func.blocks.get(frame.block).ok_or(Trap::Malformed)?;
+            let insts = func.insts_of(block);
+            while frame.inst < insts.len() {
+                let idx = frame.inst;
+                frame.inst = idx + 1;
+                let inst = &insts[idx];
 
-            match inst {
-                Inst::Call { func: callee, args } => {
+                match inst {
+                    Inst::Call { func: callee, args } => {
+                        burn_fuel(fuel)?;
+                        if funcs.get(*callee as usize).is_none() {
+                            return Err(Trap::Malformed);
+                        }
+                        let argv = callee_vals(&mut spare, &frame.vals, func.vals(*args))?;
+                        if frames.len() > MAX_CALL_DEPTH {
+                            return Err(Trap::StackOverflow);
+                        }
+                        frames.push(Frame::new(*callee, argv));
+                        continue 'frames;
+                    }
+                    Inst::CallIndirect { ty, idx, args } => {
+                        burn_fuel(fuel)?;
+                        let sig = call_sig(types, *ty)?;
+                        let callee =
+                            dispatch_indirect(funcs, table_mask, get_i32(&frame.vals, *idx)?, sig)?;
+                        let argv = callee_vals(&mut spare, &frame.vals, func.vals(*args))?;
+                        if frames.len() > MAX_CALL_DEPTH {
+                            return Err(Trap::StackOverflow);
+                        }
+                        frames.push(Frame::new(callee, argv));
+                        continue 'frames;
+                    }
+                    Inst::VcpuTlsGet => {
+                        frame.vals.push(Reg::from_i64(tls));
+                    }
+                    Inst::VcpuTlsSet { val } => {
+                        tls = get_i64(&frame.vals, *val)?;
+                    }
+                    Inst::SetJmp { buf } => {
+                        eval_setjmp(frame, mem.as_mut(), &mut next_setjmp_token, *buf)?;
+                    }
+                    Inst::MemoryNotify { addr, .. } => {
+                        let a = get_i64(&frame.vals, *addr)? as u64;
+                        let mm = mem.as_ref().ok_or(Trap::Malformed)?;
+                        mm.confine_checked(a, 0, 1)?;
+                        frame.vals.push(Reg::from_i32(0));
+                    }
+                    Inst::MemoryWait {
+                        ty,
+                        addr,
+                        expected,
+                        timeout,
+                    } => {
+                        let width = atomic_width(*ty);
+                        let a = get_i64(&frame.vals, *addr)? as u64;
+                        let exp = get(&frame.vals, *expected)?.lo & width_mask(width);
+                        let to_ns = get_i64(&frame.vals, *timeout)?;
+                        let mm = mem.as_ref().ok_or(Trap::Malformed)?;
+                        let base = mm.confine_checked(a, 0, width)?;
+                        mm.check_align(base, width)?;
+                        mm.check_prot(base, width, false)?;
+                        let cur = mm.read_le(base, width);
+                        if cur != exp {
+                            frame.vals.push(Reg::from_i32(WAIT_NOT_EQUAL));
+                        } else if to_ns >= 0 {
+                            frame.vals.push(Reg::from_i32(WAIT_TIMED_OUT));
+                        } else {
+                            return Err(Trap::ThreadFault);
+                        }
+                    }
+                    Inst::CapCall { .. }
+                    | Inst::CapSelfTypeId { .. }
+                    | Inst::CapSelfCovers { .. } => {
+                        return Err(Trap::CapFault);
+                    }
+                    Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
+                        return Err(Trap::FiberFault);
+                    }
+                    Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. } => {
+                        return Err(Trap::ThreadFault);
+                    }
+                    Inst::Shuffle { lanes, a, b } => {
+                        let v = Reg::from_v128(simd_shuffle(
+                            func.shuffle(*lanes),
+                            get(&frame.vals, *a)?.v128(),
+                            get(&frame.vals, *b)?.v128(),
+                        ));
+                        frame.vals.push(v);
+                    }
+                    _ => {
+                        if let Some(v) = eval_inst(inst, &frame.vals, mem)? {
+                            frame.vals.push(v);
+                        }
+                    }
+                }
+            }
+
+            match &block.term {
+                Terminator::Br { target, args } => {
+                    if (*target as usize) <= frame.block {
+                        burn_fuel(fuel)?;
+                    }
+                    branch(
+                        frame,
+                        starts,
+                        *target as usize,
+                        func.vals(*args),
+                        &mut edge_buf,
+                    )?;
+                }
+                Terminator::BrIf {
+                    cond,
+                    then_blk,
+                    then_args,
+                    else_blk,
+                    else_args,
+                } => {
+                    let (target, edge_args) = if get_i32(&frame.vals, *cond)? != 0 {
+                        (*then_blk, *then_args)
+                    } else {
+                        (*else_blk, *else_args)
+                    };
+                    if (target as usize) <= frame.block {
+                        burn_fuel(fuel)?;
+                    }
+                    branch(
+                        frame,
+                        starts,
+                        target as usize,
+                        func.vals(edge_args),
+                        &mut edge_buf,
+                    )?;
+                }
+                Terminator::BrTable {
+                    idx,
+                    targets,
+                    default,
+                } => {
+                    let i = get_i32(&frame.vals, *idx)? as u32 as usize;
+                    let (target, edge_args) = func.edges(*targets).get(i).unwrap_or(default);
+                    if (*target as usize) <= frame.block {
+                        burn_fuel(fuel)?;
+                    }
+                    branch(
+                        frame,
+                        starts,
+                        *target as usize,
+                        func.vals(*edge_args),
+                        &mut edge_buf,
+                    )?;
+                }
+                Terminator::Return(out) => {
+                    collect_into(&mut ret_buf, &frame.vals, func.vals(*out))?;
+                    let popped = frames.pop();
+                    if let Some(caller) = frames.last_mut() {
+                        caller.vals.extend_from_slice(&ret_buf);
+                        if let Some(p) = popped {
+                            recycle(&mut spare, p.vals);
+                        }
+                        continue 'frames;
+                    } else {
+                        let results = match popped.as_ref().and_then(|p| funcs.get(p.func as usize))
+                        {
+                            Some(f) => ret_buf
+                                .iter()
+                                .zip(&f.results)
+                                .map(|(s, ty)| s.to_value(*ty))
+                                .collect(),
+                            None => ret_buf.iter().map(|s| s.to_value(ValType::I64)).collect(),
+                        };
+                        return Ok(results);
+                    }
+                }
+                Terminator::LongJmp { buf, val } => {
+                    eval_longjmp(&mut frames, top, mem.as_ref(), *buf, *val)?;
+                    continue 'frames;
+                }
+                Terminator::Unreachable => return Err(Trap::Unreachable),
+                Terminator::ReturnCall { func: callee, args } => {
                     burn_fuel(fuel)?;
                     if funcs.get(*callee as usize).is_none() {
                         return Err(Trap::Malformed);
                     }
-                    let argv = callee_vals(&mut spare, &frames[top].vals, args)?;
-                    if frames.len() > MAX_CALL_DEPTH {
-                        return Err(Trap::StackOverflow);
-                    }
-                    frames.push(Frame::new(*callee, argv));
+                    let argv = callee_vals(&mut spare, &frame.vals, func.vals(*args))?;
+                    let old = std::mem::replace(frame, Frame::new(*callee, argv));
+                    recycle(&mut spare, old.vals);
                     continue 'frames;
                 }
-                Inst::CallIndirect(c) => {
+                Terminator::ReturnCallIndirect { ty, idx, args } => {
                     burn_fuel(fuel)?;
-                    let sig = call_sig(types, c.ty)?;
-                    let callee = dispatch_indirect(
-                        funcs,
-                        table_mask,
-                        get_i32(&frames[top].vals, c.idx)?,
-                        sig,
-                    )?;
-                    let argv = callee_vals(&mut spare, &frames[top].vals, &c.args)?;
-                    if frames.len() > MAX_CALL_DEPTH {
-                        return Err(Trap::StackOverflow);
-                    }
-                    frames.push(Frame::new(callee, argv));
+                    let sig = call_sig(types, *ty)?;
+                    let callee =
+                        dispatch_indirect(funcs, table_mask, get_i32(&frame.vals, *idx)?, sig)?;
+                    let argv = callee_vals(&mut spare, &frame.vals, func.vals(*args))?;
+                    let old = std::mem::replace(frame, Frame::new(callee, argv));
+                    recycle(&mut spare, old.vals);
                     continue 'frames;
                 }
-                Inst::VcpuTlsGet => {
-                    frames[top].vals.push(Reg::from_i64(tls));
-                }
-                Inst::VcpuTlsSet { val } => {
-                    tls = get_i64(&frames[top].vals, *val)?;
-                }
-                Inst::SetJmp { buf } => {
-                    eval_setjmp(&mut frames[top], mem.as_mut(), &mut next_setjmp_token, *buf)?;
-                }
-                Inst::MemoryNotify { addr, .. } => {
-                    let a = get_i64(&frames[top].vals, *addr)? as u64;
-                    let mm = mem.as_ref().ok_or(Trap::Malformed)?;
-                    mm.confine_checked(a, 0, 1)?;
-                    frames[top].vals.push(Reg::from_i32(0));
-                }
-                Inst::MemoryWait {
-                    ty,
-                    addr,
-                    expected,
-                    timeout,
-                } => {
-                    let width = atomic_width(*ty);
-                    let a = get_i64(&frames[top].vals, *addr)? as u64;
-                    let exp = get(&frames[top].vals, *expected)?.lo & width_mask(width);
-                    let to_ns = get_i64(&frames[top].vals, *timeout)?;
-                    let mm = mem.as_ref().ok_or(Trap::Malformed)?;
-                    let base = mm.confine_checked(a, 0, width)?;
-                    mm.check_align(base, width)?;
-                    mm.check_prot(base, width, false)?;
-                    let cur = mm.read_le(base, width);
-                    if cur != exp {
-                        frames[top].vals.push(Reg::from_i32(WAIT_NOT_EQUAL));
-                    } else if to_ns >= 0 {
-                        frames[top].vals.push(Reg::from_i32(WAIT_TIMED_OUT));
-                    } else {
-                        return Err(Trap::ThreadFault);
-                    }
-                }
-                Inst::CapCall(_) | Inst::CapSelfTypeId { .. } | Inst::CapSelfCovers { .. } => {
-                    return Err(Trap::CapFault);
-                }
-                Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
-                    return Err(Trap::FiberFault);
-                }
-                Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. } => {
-                    return Err(Trap::ThreadFault);
-                }
-                _ => {
-                    if let Some(v) = eval_inst(inst, &frames[top].vals, mem)? {
-                        frames[top].vals.push(v);
-                    }
-                }
-            }
-        }
-
-        match &block.term {
-            Terminator::Br { target, args } => {
-                if (*target as usize) <= frames[top].block {
-                    burn_fuel(fuel)?;
-                }
-                branch(
-                    &mut frames[top],
-                    func,
-                    &mut starts_cache,
-                    &fn_results,
-                    m,
-                    *target as usize,
-                    args,
-                    &mut edge_buf,
-                )?;
-            }
-            Terminator::BrIf {
-                cond,
-                then_blk,
-                then_args,
-                else_blk,
-                else_args,
-            } => {
-                let (target, edge_args) = if get_i32(&frames[top].vals, *cond)? != 0 {
-                    (*then_blk, then_args)
-                } else {
-                    (*else_blk, else_args)
-                };
-                if (target as usize) <= frames[top].block {
-                    burn_fuel(fuel)?;
-                }
-                branch(
-                    &mut frames[top],
-                    func,
-                    &mut starts_cache,
-                    &fn_results,
-                    m,
-                    target as usize,
-                    edge_args,
-                    &mut edge_buf,
-                )?;
-            }
-            Terminator::BrTable {
-                idx,
-                targets,
-                default,
-            } => {
-                let i = get_i32(&frames[top].vals, *idx)? as u32 as usize;
-                let (target, edge_args) = targets.get(i).unwrap_or(default);
-                if (*target as usize) <= frames[top].block {
-                    burn_fuel(fuel)?;
-                }
-                branch(
-                    &mut frames[top],
-                    func,
-                    &mut starts_cache,
-                    &fn_results,
-                    m,
-                    *target as usize,
-                    edge_args,
-                    &mut edge_buf,
-                )?;
-            }
-            Terminator::Return(out) => {
-                collect_into(&mut ret_buf, &frames[top].vals, out)?;
-                let popped = frames.pop();
-                if let Some(caller) = frames.last_mut() {
-                    caller.vals.extend_from_slice(&ret_buf);
-                    if let Some(p) = popped {
-                        recycle(&mut spare, p.vals);
-                    }
-                } else {
-                    let results = match popped.as_ref().and_then(|p| funcs.get(p.func as usize)) {
-                        Some(f) => ret_buf
-                            .iter()
-                            .zip(&f.results)
-                            .map(|(s, ty)| s.to_value(*ty))
-                            .collect(),
-                        None => ret_buf.iter().map(|s| s.to_value(ValType::I64)).collect(),
-                    };
-                    return Ok(results);
-                }
-            }
-            Terminator::LongJmp { buf, val } => {
-                eval_longjmp(&mut frames, top, mem.as_ref(), *buf, *val)?;
-                continue 'frames;
-            }
-            Terminator::Unreachable => return Err(Trap::Unreachable),
-            Terminator::ReturnCall { func: callee, args } => {
-                burn_fuel(fuel)?;
-                if funcs.get(*callee as usize).is_none() {
-                    return Err(Trap::Malformed);
-                }
-                let argv = callee_vals(&mut spare, &frames[top].vals, args)?;
-                let old = std::mem::replace(&mut frames[top], Frame::new(*callee, argv));
-                recycle(&mut spare, old.vals);
-            }
-            Terminator::ReturnCallIndirect { ty, idx, args } => {
-                burn_fuel(fuel)?;
-                let sig = call_sig(types, *ty)?;
-                let callee =
-                    dispatch_indirect(funcs, table_mask, get_i32(&frames[top].vals, *idx)?, sig)?;
-                let argv = callee_vals(&mut spare, &frames[top].vals, args)?;
-                let old = std::mem::replace(&mut frames[top], Frame::new(callee, argv));
-                recycle(&mut spare, old.vals);
             }
         }
     }
@@ -1183,10 +1183,10 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
         }
         Inst::ConstI32(c) => Reg::from_i32(*c),
         Inst::ConstI64(c) => Reg::from_i64(*c),
-        Inst::CallImport(_)
-        | Inst::CallImportDyn(_)
-        | Inst::CallSym(_)
-        | Inst::DataSym(_)
+        Inst::CallImport { .. }
+        | Inst::CallImportDyn { .. }
+        | Inst::CallSym { .. }
+        | Inst::DataSym { .. }
         | Inst::DataSelf { .. }
         | Inst::DataTop
         | Inst::RefSym { .. }
@@ -1353,14 +1353,10 @@ fn eval_inst(inst: &Inst, vals: &[Reg], mem: &mut Option<OracleMem>) -> Result<O
             get(vals, *c)?.v128(),
         )),
         Inst::VReduce { op, a } => Reg::from_i32(eval_vreduce(*op, get(vals, *a)?.v128())),
-        Inst::Shuffle { lanes, a, b } => Reg::from_v128(simd_shuffle(
-            lanes,
-            get(vals, *a)?.v128(),
-            get(vals, *b)?.v128(),
-        )),
-        Inst::Call { .. }
-        | Inst::CallIndirect(_)
-        | Inst::CapCall(_)
+        Inst::Shuffle { .. }
+        | Inst::Call { .. }
+        | Inst::CallIndirect { .. }
+        | Inst::CapCall { .. }
         | Inst::ContNew { .. }
         | Inst::ContResume { .. }
         | Inst::Suspend { .. }

@@ -2116,26 +2116,19 @@ fn pic_import_stubs_unit(
         let n_params = ft.params.len() as u32;
         let dummy = n_params;
         let call_val = n_params + 1;
-        let args: Box<[u32]> = (0..n_params).collect();
+        let args: Vec<u32> = (0..n_params).collect();
         let ret_vals: Vec<u32> = (0..ft.results.len() as u32).map(|r| call_val + r).collect();
         let func_idx = funcs.len() as u32;
-        funcs.push(temen_ir::Func {
-            params: ft.params.clone(),
-            results: ft.results.clone(),
-            blocks: vec![temen_ir::Block {
-                parent: 0,
-                params: ft.params.clone(),
-                insts: vec![
-                    temen_ir::Inst::ConstI32(0),
-                    temen_ir::Inst::CallSym(Box::new(temen_ir::CallSym {
-                        import: imp_idx,
-                        handle: dummy,
-                        args,
-                    })),
-                ],
-                term: temen_ir::Terminator::Return(ret_vals),
-            }],
-        });
+        let mut func = temen_ir::Func::new(ft.params.clone(), ft.results.clone());
+        let call_inst = func.call_sym(imp_idx, dummy, &args);
+        let ret_term = func.ret(&ret_vals);
+        func.push_block(
+            0,
+            &ft.params,
+            &[temen_ir::Inst::ConstI32(0), call_inst],
+            ret_term,
+        );
+        funcs.push(func);
         exports.push((nim_sym.clone(), func_idx));
         internal_names.insert(nim_sym.clone());
     }

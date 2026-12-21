@@ -23,8 +23,8 @@ fn structural_rows_verify_roundtrip_and_pin_encoding() {
         // `encode_unit`/`decode_unit`; every other row rides the runnable path.
         let object = !row.is_term
             && matches!(
-                row.module.funcs[0].blocks[0].insts[0],
-                Inst::DataSelf { .. } | Inst::DataSym(_) | Inst::DataTop | Inst::RefSym { .. }
+                row.module.funcs[0].insts_of(&row.module.funcs[0].blocks[0])[0],
+                Inst::DataSelf { .. } | Inst::DataSym { .. } | Inst::DataTop | Inst::RefSym { .. }
             );
         let enc = |m: &Module| {
             if object {
@@ -84,10 +84,11 @@ fn structural_rows_verify_roundtrip_and_pin_encoding() {
             base.funcs[0].blocks[0].term = if row.encoding == Enc::Byte(0x83) {
                 Terminator::Unreachable // 0x8F, distinct from `return` (0x83)
             } else {
-                Terminator::Return(vec![]) // 0x83, distinct from every other terminator
+                Terminator::Return(temen_ir::ValSpan::EMPTY) // 0x83, distinct from every other terminator
             };
         } else {
-            base.funcs[0].blocks[0].insts[0] = Inst::ConstI32(0); // 0x10, distinct from all
+            let i0 = base.funcs[0].blocks[0].insts.start as usize;
+            base.funcs[0].insts[i0] = Inst::ConstI32(0); // 0x10, distinct from all
         }
         let base_bytes = enc(&base);
         let i = opcode_pin::first_divergence(&row.module, &bytes, &base_bytes, enc)

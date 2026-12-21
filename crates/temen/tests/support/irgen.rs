@@ -210,15 +210,16 @@ impl Gen {
 }
 
 /// Per-block builder: the typed value pool, the instruction list, and the next SSA index.
-struct BB<'g> {
+struct BB<'g, 'f> {
     g: &'g mut Gen,
+    f: &'f mut Func,
     insts: Vec<Inst>,
     pool: Vec<(ValIdx, ValType)>,
     nv: u32,
 }
 
-impl<'g> BB<'g> {
-    fn new(g: &'g mut Gen, params: &[ValType]) -> BB<'g> {
+impl<'g, 'f> BB<'g, 'f> {
+    fn new(g: &'g mut Gen, f: &'f mut Func, params: &[ValType]) -> BB<'g, 'f> {
         BB {
             pool: params
                 .iter()
@@ -228,6 +229,7 @@ impl<'g> BB<'g> {
             nv: params.len() as u32,
             insts: Vec::new(),
             g,
+            f,
         }
     }
     fn push(&mut self, inst: Inst, ty: ValType) -> ValIdx {
@@ -412,13 +414,8 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                 let j = fi + 1 + bb.g.below((nfuncs - fi - 1) as u32) as usize;
                 let (cp, cr) = (sigs[j].0.clone(), sigs[j].1.clone());
                 let args: Vec<ValIdx> = cp.iter().map(|&t| bb.want(t)).collect();
-                bb.push_multi(
-                    Inst::Call {
-                        func: j as u32,
-                        args: args.into(),
-                    },
-                    &cr,
-                );
+                let inst = bb.f.call(j as u32, &args);
+                bb.push_multi(inst, &cr);
             }
             17 => {
                 // call.dyn — two terminating flavors:
@@ -434,14 +431,8 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                     let args: Vec<ValIdx> = ty.params.iter().map(|&t| bb.want(t)).collect();
                     let results = ty.results.clone();
                     let ty = bb.g.intern_sig(ty); // #922: interned type index
-                    bb.push_multi(
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty,
-                            idx,
-                            args: args.into(),
-                        })),
-                        &results,
-                    );
+                    let inst = bb.f.call_indirect(ty, idx, &args);
+                    bb.push_multi(inst, &results);
                 } else {
                     // (b) inert: a 4-param signature no generated function has (they take
                     // ≤ 3), so *any* index type-mismatches ⇒ a guaranteed IndirectCallType
@@ -454,11 +445,8 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                     let idx = bb.want(ValType::I32);
                     let args: Vec<ValIdx> = (0..4).map(|_| bb.want(ValType::I32)).collect();
                     let ty = bb.g.intern_sig(ty); // #922: interned type index
-                    bb.push0(Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                        ty,
-                        idx,
-                        args: args.into(),
-                    })));
+                    let inst = bb.f.call_indirect(ty, idx, &args);
+                    bb.push0(inst);
                 }
             }
             18 if bb.g.emit_caps => {
@@ -483,16 +471,8 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                     params,
                     results: results.clone(),
                 }); // #922: interned type index
-                bb.push_multi(
-                    Inst::CapCall(Box::new(temen_ir::CapCall {
-                        type_id,
-                        op,
-                        sig,
-                        handle,
-                        args: args.into(),
-                    })),
-                    &results,
-                );
+                let inst = bb.f.cap_call_inst(type_id, op, sig, handle, &args);
+                bb.push_multi(inst, &results);
             }
             19 if has_mem && bb.g.emit_caps => {
                 // A *valid* Memory `call.cap` (§3e) on the granted handle: `map`/`unmap`/`protect`
@@ -519,31 +499,15 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                         params: vec![],
                         results: results.clone(),
                     }); // #922: interned type index
-                    bb.push_multi(
-                        Inst::CapCall(Box::new(temen_ir::CapCall {
-                            type_id: 5,
-                            op,
-                            sig,
-                            handle,
-                            args: vec![].into(),
-                        })),
-                        &results,
-                    );
+                    let inst = bb.f.cap_call_inst(5, op, sig, handle, &[]);
+                    bb.push_multi(inst, &results);
                 } else if op == 1 {
                     let sig = bb.g.intern_sig(FuncType {
                         params: vec![ValType::I64, ValType::I64],
                         results: results.clone(),
                     }); // #922: interned type index
-                    bb.push_multi(
-                        Inst::CapCall(Box::new(temen_ir::CapCall {
-                            type_id: 5,
-                            op,
-                            sig,
-                            handle,
-                            args: vec![off, len].into(),
-                        })),
-                        &results,
-                    );
+                    let inst = bb.f.cap_call_inst(5, op, sig, handle, &[off, len]);
+                    bb.push_multi(inst, &results);
                 } else {
                     // map / protect take a prot arg; READ-only (1) or READ|WRITE (3).
                     let prot_val = if bb.g.boolean() { 3 } else { 1 };
@@ -552,16 +516,8 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                         params: vec![ValType::I64, ValType::I64, ValType::I32],
                         results: results.clone(),
                     }); // #922: interned type index
-                    bb.push_multi(
-                        Inst::CapCall(Box::new(temen_ir::CapCall {
-                            type_id: 5,
-                            op,
-                            sig,
-                            handle,
-                            args: vec![off, len, prot].into(),
-                        })),
-                        &results,
-                    );
+                    let inst = bb.f.cap_call_inst(5, op, sig, handle, &[off, len, prot]);
+                    bb.push_multi(inst, &results);
                 }
             }
             // §12 atomics — naturally-aligned (else they would just trap; aligning exercises the
@@ -786,14 +742,8 @@ fn gen_simd(bb: &mut BB, has_mem: bool) {
             }
             let a = bb.want(ValType::V128);
             let b = bb.want(ValType::V128);
-            bb.push(
-                Inst::Shuffle {
-                    lanes: Box::new(lanes),
-                    a,
-                    b,
-                },
-                ValType::V128,
-            );
+            let inst = bb.f.shuffle_inst(lanes, a, b);
+            bb.push(inst, ValType::V128);
         }
         9 => {
             let a = bb.want(ValType::V128);
@@ -1089,14 +1039,14 @@ fn gen_term(
     }
     let forward = bi + 1 < nblocks;
     match if forward { bb.g.below(4) } else { 0 } {
-        0 => Terminator::Return(results.iter().map(|&t| bb.want(t)).collect()),
+        0 => {
+            let rets: Vec<ValIdx> = results.iter().map(|&t| bb.want(t)).collect();
+            bb.f.ret(&rets)
+        }
         1 => {
             let t = bb.pick_fwd(bi, nblocks);
             let args = bb.edge_args(&bparams[t]);
-            Terminator::Br {
-                target: t as u32,
-                args,
-            }
+            bb.f.br(t as u32, &args)
         }
         2 => {
             let cond = bb.want(ValType::I32);
@@ -1104,30 +1054,24 @@ fn gen_term(
             let then_args = bb.edge_args(&bparams[t1]);
             let t2 = bb.pick_fwd(bi, nblocks);
             let else_args = bb.edge_args(&bparams[t2]);
-            Terminator::BrIf {
-                cond,
-                then_blk: t1 as u32,
-                then_args,
-                else_blk: t2 as u32,
-                else_args,
-            }
+            bb.f.br_if(cond, t1 as u32, &then_args, t2 as u32, &else_args)
         }
         _ => {
             let idx = bb.want(ValType::I32);
             let nt = 1 + bb.g.below(3) as usize;
-            let targets: Vec<Edge> = (0..nt)
+            let target_vecs: Vec<(BlockIdx, Vec<ValIdx>)> = (0..nt)
                 .map(|_| {
                     let t = bb.pick_fwd(bi, nblocks);
                     (t as u32, bb.edge_args(&bparams[t]))
                 })
                 .collect();
+            let targets: Vec<(BlockIdx, &[ValIdx])> = target_vecs
+                .iter()
+                .map(|(t, a)| (*t, a.as_slice()))
+                .collect();
             let dt = bb.pick_fwd(bi, nblocks);
-            let default = (dt as u32, bb.edge_args(&bparams[dt]));
-            Terminator::BrTable {
-                idx,
-                targets,
-                default,
-            }
+            let dargs = bb.edge_args(&bparams[dt]);
+            bb.f.br_table(idx, &targets, (dt as u32, &dargs))
         }
     }
 }
@@ -1154,92 +1098,81 @@ fn gen_loop_func(
     let bound = 1 + g.below(15) as i32; // 1..=15 iterations
     let hparams: Vec<ValType> = carry.iter().copied().chain([ValType::I32]).collect();
 
-    let entry = {
-        let mut e = BB::new(g, &params);
-        let n = e.g.below(4);
-        for _ in 0..n {
-            gen_inst(&mut e, fi, sigs, has_mem);
-        }
-        let mut args = e.edge_args(&carry);
-        let c0 = e.push(Inst::ConstI32(0), ValType::I32);
-        args.push(c0);
-        Block {
-            parent: 0,
-            params: params.clone(),
-            insts: e.insts,
-            term: Terminator::Br { target: 1, args },
-        }
-    };
-    let header = {
-        let mut h = BB::new(g, &hparams);
-        let bnd = h.push(Inst::ConstI32(bound), ValType::I32);
-        let cond = h.push(
-            Inst::IntCmp {
-                ty: IntTy::I32,
-                op: CmpOp::LtS,
-                a: counter,
-                b: bnd,
-            },
-            ValType::I32,
-        );
-        Block {
-            parent: 0,
-            params: hparams.clone(),
-            insts: h.insts,
-            // pass all header params (carry + counter) to the body; carry only to exit
-            term: Terminator::BrIf {
-                cond,
-                then_blk: 2,
-                then_args: (0..hparams.len() as u32).collect(),
-                else_blk: 3,
-                else_args: (0..carry.len() as u32).collect(),
-            },
-        }
-    };
-    let body = {
-        let mut b = BB::new(g, &hparams);
-        let n = b.g.below(6);
-        for _ in 0..n {
-            gen_inst(&mut b, fi, sigs, has_mem);
-        }
-        let mut args = b.edge_args(&carry);
-        let one = b.push(Inst::ConstI32(1), ValType::I32);
-        let next = b.push(
-            Inst::IntBin {
-                ty: IntTy::I32,
-                op: BinOp::Add,
-                a: counter,
-                b: one,
-            },
-            ValType::I32,
-        );
-        args.push(next);
-        Block {
-            parent: 0,
-            params: hparams.clone(),
-            insts: b.insts,
-            term: Terminator::Br { target: 1, args },
-        }
-    };
-    let exit = {
-        let mut x = BB::new(g, &carry);
-        let n = x.g.below(4);
-        for _ in 0..n {
-            gen_inst(&mut x, fi, sigs, has_mem);
-        }
-        let outs = x.edge_args(&results);
-        Block {
-            parent: 0,
-            params: carry.clone(),
-            insts: x.insts,
-            term: Terminator::Return(outs),
-        }
-    };
-    Func {
-        params,
-        results,
-        blocks: vec![entry, header, body, exit],
+    let mut f = Func::new(params.clone(), results.clone());
+    {
+        let (insts, term) = {
+            let mut e = BB::new(g, &mut f, &params);
+            let n = e.g.below(4);
+            for _ in 0..n {
+                gen_inst(&mut e, fi, sigs, has_mem);
+            }
+            let mut args = e.edge_args(&carry);
+            let c0 = e.push(Inst::ConstI32(0), ValType::I32);
+            args.push(c0);
+            let term = e.f.br(1, &args);
+            (e.insts, term)
+        };
+        f.push_block(0, &params, &insts, term);
     }
+    {
+        let (insts, term) = {
+            let mut h = BB::new(g, &mut f, &hparams);
+            let bnd = h.push(Inst::ConstI32(bound), ValType::I32);
+            let cond = h.push(
+                Inst::IntCmp {
+                    ty: IntTy::I32,
+                    op: CmpOp::LtS,
+                    a: counter,
+                    b: bnd,
+                },
+                ValType::I32,
+            );
+            // pass all header params (carry + counter) to the body; carry only to exit
+            let then_args: Vec<u32> = (0..hparams.len() as u32).collect();
+            let else_args: Vec<u32> = (0..carry.len() as u32).collect();
+            let term = h.f.br_if(cond, 2, &then_args, 3, &else_args);
+            (h.insts, term)
+        };
+        f.push_block(0, &hparams, &insts, term);
+    }
+    {
+        let (insts, term) = {
+            let mut b = BB::new(g, &mut f, &hparams);
+            let n = b.g.below(6);
+            for _ in 0..n {
+                gen_inst(&mut b, fi, sigs, has_mem);
+            }
+            let mut args = b.edge_args(&carry);
+            let one = b.push(Inst::ConstI32(1), ValType::I32);
+            let next = b.push(
+                Inst::IntBin {
+                    ty: IntTy::I32,
+                    op: BinOp::Add,
+                    a: counter,
+                    b: one,
+                },
+                ValType::I32,
+            );
+            args.push(next);
+            let term = b.f.br(1, &args);
+            (b.insts, term)
+        };
+        f.push_block(0, &hparams, &insts, term);
+    }
+    {
+        let (insts, term) = {
+            let mut x = BB::new(g, &mut f, &carry);
+            let n = x.g.below(4);
+            for _ in 0..n {
+                gen_inst(&mut x, fi, sigs, has_mem);
+            }
+            let outs = x.edge_args(&results);
+            let term = x.f.ret(&outs);
+            (x.insts, term)
+        };
+        f.push_block(0, &carry, &insts, term);
+    }
+    f
 }
 
 fn gen_func(g: &mut Gen, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_mem: bool) -> Func {
@@ -1255,27 +1188,20 @@ fn gen_func(g: &mut Gen, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
         let k = g.below(3) as usize;
         bparams.push((0..k).map(|_| g.valtype()).collect());
     }
-    let mut blocks = Vec::with_capacity(nblocks);
+    let mut f = Func::new(params, results.clone());
     for bi in 0..nblocks {
-        let params_i = bparams[bi].clone();
-        let mut bb = BB::new(g, &params_i);
-        let ninsts = bb.g.below(8);
-        for _ in 0..ninsts {
-            gen_inst(&mut bb, fi, sigs, has_mem);
-        }
-        let term = gen_term(&mut bb, bi, nblocks, &bparams, &results);
-        blocks.push(Block {
-            parent: 0,
-            params: params_i,
-            insts: bb.insts,
-            term,
-        });
+        let (insts, term) = {
+            let mut bb = BB::new(g, &mut f, &bparams[bi]);
+            let ninsts = bb.g.below(8);
+            for _ in 0..ninsts {
+                gen_inst(&mut bb, fi, sigs, has_mem);
+            }
+            let term = gen_term(&mut bb, bi, nblocks, &bparams, &results);
+            (bb.insts, term)
+        };
+        f.push_block(0, &bparams[bi], &insts, term);
     }
-    Func {
-        params,
-        results,
-        blocks,
-    }
+    f
 }
 
 /// Generate a complete, verifier-valid module.
@@ -1583,8 +1509,8 @@ pub fn has_float(m: &Module) -> bool {
         any(&f.params)
             || any(&f.results)
             || f.blocks.iter().any(|b| {
-                any(&b.params)
-                    || b.insts.iter().any(|inst| match inst {
+                any(f.params_of(b))
+                    || f.insts_of(b).iter().any(|inst| match inst {
                         Inst::ConstF32(_)
                         | Inst::ConstF64(_)
                         | Inst::FBin { .. }
@@ -1801,9 +1727,11 @@ fn detached_child(m: &Module, args: &[Value], size_log2: u8) -> Module {
         .unwrap_or_else(|e| panic!("detached pass: the child does not parse: {e:?}\n{src}"));
     let entry = m.funcs.len();
     child.funcs.swap(0, entry);
-    for i in child.funcs[0].blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let Inst::Call { func: f @ 0, .. } = i {
-            *f = entry as FuncIdx;
+    for bi in 0..child.funcs[0].blocks.len() {
+        for i in child.funcs[0].block_insts_mut(bi) {
+            if let Inst::Call { func: f @ 0, .. } = i {
+                *f = entry as FuncIdx;
+            }
         }
     }
     verify_module(&child)

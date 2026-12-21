@@ -128,54 +128,57 @@ impl ImageCensus {
             ro_data: m.data.iter().any(|d| d.readonly && !d.bytes.is_empty()),
             ..Self::default()
         };
-        for i in m
-            .funcs
-            .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
-        {
-            c.parks |= Self::may_park(i);
-            if let Inst::CapCall(call) = i {
-                let (type_id, op) = (call.type_id, call.op);
-                if temen_ir::is_non_builtin_iface(type_id) {
-                    c.host_call = true;
-                    if !c.host_ops.contains(&(type_id, op)) {
-                        c.host_ops.push((type_id, op));
+        for f in &m.funcs {
+            for b in &f.blocks {
+                for i in f.insts_of(b) {
+                    c.parks |= Self::may_park(f, i);
+                    if let Inst::CapCall { idx, .. } = i {
+                        let call = f.cap_call(*idx);
+                        let (type_id, op) = (call.type_id, call.op);
+                        if temen_ir::is_non_builtin_iface(type_id) {
+                            c.host_call = true;
+                            if !c.host_ops.contains(&(type_id, op)) {
+                                c.host_ops.push((type_id, op));
+                            }
+                        }
+                        c.stream_read |= type_id == cap_id::STREAM && op == 0;
+                        c.stream_write |= type_id == cap_id::STREAM && op == 1;
+                        c.inst_join |= type_id == cap_id::INSTANTIATOR && op == 1;
+                        c.page_op |= type_id == cap_id::ADDRESS_SPACE && (op <= 2 || op == 5);
                     }
                 }
-                c.stream_read |= type_id == cap_id::STREAM && op == 0;
-                c.stream_write |= type_id == cap_id::STREAM && op == 1;
-                c.inst_join |= type_id == cap_id::INSTANTIATOR && op == 1;
-                c.page_op |= type_id == cap_id::ADDRESS_SPACE && (op <= 2 || op == 5);
             }
         }
         c
     }
 
-    fn may_park(i: &Inst) -> bool {
+    fn may_park(f: &temen_ir::Func, i: &Inst) -> bool {
         match i {
-            Inst::CapCall(c) => match c.type_id {
-                cap_id::STREAM => c.op > 2,
-                cap_id::INSTANTIATOR => c.op > 6,
-                cap_id::BUDGET => c.op > 3,
-                cap_id::ADDRESS_SPACE
-                | cap_id::EXIT
-                | cap_id::CLOCK
-                | cap_id::POST
-                | cap_id::CODE
-                | cap_id::ATTESTER
-                | temen_ir::CAP_ATTEST_TYPE_ID => false,
-                t if temen_ir::is_non_builtin_iface(t) => false,
-                temen_ir::CAP_SELF_TYPE_ID => matches!(
-                    c.op & 0xFF,
-                    temen_ir::self_op::SVC_WAIT
-                        | temen_ir::self_op::CLONE_CALLER
-                        | temen_ir::self_op::EXEC_MODULE
-                        | temen_ir::self_op::REAP
-                ),
-                _ => true,
-            },
-            Inst::CallImportDyn(_) => true,
+            Inst::CapCall { idx, .. } => {
+                let c = f.cap_call(*idx);
+                match c.type_id {
+                    cap_id::STREAM => c.op > 2,
+                    cap_id::INSTANTIATOR => c.op > 6,
+                    cap_id::BUDGET => c.op > 3,
+                    cap_id::ADDRESS_SPACE
+                    | cap_id::EXIT
+                    | cap_id::CLOCK
+                    | cap_id::POST
+                    | cap_id::CODE
+                    | cap_id::ATTESTER
+                    | temen_ir::CAP_ATTEST_TYPE_ID => false,
+                    t if temen_ir::is_non_builtin_iface(t) => false,
+                    temen_ir::CAP_SELF_TYPE_ID => matches!(
+                        c.op & 0xFF,
+                        temen_ir::self_op::SVC_WAIT
+                            | temen_ir::self_op::CLONE_CALLER
+                            | temen_ir::self_op::EXEC_MODULE
+                            | temen_ir::self_op::REAP
+                    ),
+                    _ => true,
+                }
+            }
+            Inst::CallImportDyn { .. } => true,
             _ => false,
         }
     }
@@ -368,11 +371,14 @@ pub(crate) fn foreign_blocks_shared_region_emit(mem: Option<&BytecodeMem>, m: &M
         )
     }) || m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
+            f.insts_of(b).iter().any(|i| {
                 matches!(
                     i,
-                    Inst::CapCall(c)
-                        if c.type_id == cap_id::SHARED_REGION && matches!(c.op, 0 | 1 | 9)
+                    Inst::CapCall { idx, .. }
+                        if {
+                            let c = f.cap_call(*idx);
+                            c.type_id == cap_id::SHARED_REGION && matches!(c.op, 0 | 1 | 9)
+                        }
                 )
             })
         })
