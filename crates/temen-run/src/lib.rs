@@ -328,6 +328,7 @@ pub fn run_powerbox_cfg(
 /// Interactive variant of [`run_powerbox_cfg`] for `temen-run --interactive`: wires host stdin
 /// (one line at a time) and a flushing stdout tee directly onto `temen-runtime`'s [`StdPowerbox`].
 pub fn run_powerbox_interactive(
+    backend: Backend,
     module: &Module,
     args: &[&[u8]],
     env: &[&[u8]],
@@ -352,7 +353,7 @@ pub fn run_powerbox_interactive(
     };
     let args_blob = config.args_blob()?;
     runtime_bridge::try_run_instance_native_with_stdio(
-        Backend::Jit,
+        backend,
         &inst,
         module,
         &config,
@@ -536,6 +537,21 @@ impl CompiledCache {
     }
 }
 
+/// Run a bare (non-powerbox) kernel — `module`'s entry on `backend` with `args` and no host
+/// capabilities — under `limits`, returning its typed result values.
+pub fn run_kernel_on(
+    backend: Backend,
+    module: &Module,
+    args: &[i64],
+    limits: &Limits,
+) -> Result<Vec<Value>, String> {
+    // Escape gate (fail-closed, §2a): like the powerbox entry point, verify before running so a
+    // direct library caller can't skip the verifier. Idempotent vs an already-verified module.
+    temen_verify::verify_module(module)
+        .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
+    runtime_bridge::run_kernel_func_on_backend(backend, module, 0, args, limits)
+}
+
 /// Run a bare (non-powerbox) kernel — `module`'s entry on the JIT with `args` and no host
 /// capabilities — under `limits`, returning its typed result values. For hand-written IR that is a
 /// pure function rather than a program. A kernel is a run's root like any other (#2636): it runs
@@ -543,11 +559,7 @@ impl CompiledCache {
 /// names none) and arms the deadline. `Err` on compile failure, a guest trap (`OutOfFuel`
 /// included), or an `Exit` (a kernel should not call one).
 pub fn run_kernel(module: &Module, args: &[i64], limits: &Limits) -> Result<Vec<Value>, String> {
-    // Escape gate (fail-closed, §2a): like the powerbox entry point, verify before running so a
-    // direct library caller can't skip the verifier. Idempotent vs an already-verified module.
-    temen_verify::verify_module(module)
-        .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
-    runtime_bridge::run_kernel_native(module, args, limits)
+    run_kernel_on(Backend::Jit, module, args, limits)
 }
 
 /// Pack a typed [`Value`] into the raw `i64` register slot the JIT entry takes (the inverse of the
@@ -733,6 +745,16 @@ pub fn nim_posix_imports(module: &Module, posix: &temen_posix::Posix) -> (Import
         imports = imports.provide(imp.name.clone(), cap);
     }
     (imports, unbound)
+}
+
+/// Does `module` import any POSIX personality op (`__px_*`)? Used by `temen-run` (#2705) to
+/// dispatch POSIX-edge programs (such as nimony binaries linked with `temen-link --edge posix`)
+/// through [`nim_noc_run`] under `temen_posix` rather than the capability powerbox.
+pub fn is_posix_edge(module: &Module) -> bool {
+    module
+        .imports
+        .iter()
+        .any(|imp| temen_posix::resolve_import(&imp.name).is_some())
 }
 
 /// What the processes of a [`nim_noc_run`] may `execve` (#1609, #763): the run's exec authority,

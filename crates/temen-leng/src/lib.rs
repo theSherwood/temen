@@ -242,6 +242,7 @@ fn translate_object_module(
     ext_sret: &[(String, translate::TyDesc)],
     ext_proc_params: &[translate::ProcParamSig],
     ext_consts: &[(String, i64)],
+    ext_const_aggs: &[(String, translate::ConstAggBlob)],
     c_global_defs: &[String],
     c_global_aliases: &[(String, String)],
     thread_locals: Option<&[(String, translate::TyDesc)]>,
@@ -254,6 +255,7 @@ fn translate_object_module(
     t.import_sret_procs(ext_sret);
     t.import_proc_params(ext_proc_params);
     t.import_consts(ext_consts);
+    t.import_const_aggs(ext_const_aggs);
     t.import_c_global_defs(c_global_defs);
     t.import_c_global_aliases(c_global_aliases);
     // A program that can start a thread: `tvar`s are thread-locals, and these are the program's.
@@ -321,6 +323,7 @@ pub fn compile_object(unit: &LengModule) -> Result<Vec<u8>, LengError> {
         &[],
         &[],
         &[],
+        &[],
         None,
         // A standalone object has no siblings, so no cross-unit funcref can exist to pool.
         &crate::dethash::HashSet::default(),
@@ -338,6 +341,7 @@ pub fn compile_whole_object(unit: &WholeModule) -> Result<Vec<u8>, LengError> {
         &root,
         Select::Whole,
         &translate::TypePool::default(),
+        &[],
         &[],
         &[],
         &[],
@@ -687,6 +691,17 @@ fn lower_selected(
             &pooled_c_global_defs,
         ));
     }
+    // Pooled **aggregate consts** across all units (stem-suffixed name → bytes + globalized relocs,
+    // `#2826`): built after `pooled_proc_params` so vtable/funcref elements classify cleanly.
+    let mut pooled_const_aggs: Vec<(String, translate::ConstAggBlob)> = Vec::new();
+    for Parsed { stem, root, .. } in units {
+        pooled_const_aggs.extend(translate::Translator::export_const_aggs(
+            root,
+            stem,
+            &pooled,
+            &pooled_proc_params,
+        )?);
+    }
     // **Funcref-target pool**, built after `pooled_proc_params` because that table is what tells a
     // unit whether an atom in value position names a sibling's proc. Whole-program by necessity: the
     // funcref ABI gives a target a leading `$sp`, and the unit that *defines* a proc cannot see that
@@ -786,6 +801,7 @@ fn lower_selected(
                 &pooled_sret,
                 &pooled_proc_params,
                 &pooled_consts,
+                &pooled_const_aggs,
                 &pooled_c_global_defs,
                 &pooled_c_global_aliases,
                 threads.then_some(pooled_tls.as_slice()),

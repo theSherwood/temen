@@ -112,3 +112,81 @@ fn break_outside_loop_is_fail_closed() {
 // exercised as **Nim source** end-to-end in `nim_e2e.rs` (`nim_heap_seq_program_runs_end_to_end`,
 // `nim_for_in_seq_iterator_runs_end_to_end`, `nim_seq_param_sum_runs_end_to_end`), against the real
 // compiled `system` module through the toolchain — not committed `.nif` snapshots.
+
+#[test]
+fn const_seq_with_cast_addr_materializes_3147() {
+    // #3147: nimony lowers `const numbers = @[1, 2, 3]` to a backing `const` array plus a `const`
+    // seq whose `data` field is `(cast (ptr (i +64)) (addr anonArr.1.))`. Previously
+    // `const_aggregate_bytes` did not peel `(cast ...)` before checking `(addr ...)`, so the whole
+    // `const` seq fell back to an all-zero placeholder and read as empty.
+    let leng = "\
+(stmts
+ (type :Arr3.0. . (array (i +64) 3))
+ (type :SeqInt.0. . (object . (fld :len.0 . (i +64)) (fld :data.0 . (ptr (i +64)))))
+ (const :anonArr.1. . Arr3.0. (aconstr Arr3.0. (suf 10 \"i64\") (suf 20 \"i64\") (suf 30 \"i64\")))
+ (const :numbers.0. . SeqInt.0.
+  (oconstr SeqInt.0.
+   (kv len.0 (suf 3 \"i64\"))
+   (kv data.0 (cast (ptr (i +64)) (addr anonArr.1.)))))
+ (const :empty.0. . SeqInt.0.
+  (oconstr SeqInt.0.
+   (kv len.0 (suf 0 \"i64\"))
+   (kv data.0 (nil))))
+ (proc :sumNumbers.0. . (i +64) .
+  (stmts .
+   (var :acc.0 . (i +64) 0)
+   (var :i.0 . (i +64) 0)
+   (var :p.0 . (ptr (i +64)) (dot numbers.0. data.0 0))
+   (while (lt i.0 (dot numbers.0. len.0 0))
+    (stmts .
+     (asgn acc.0 (add (i +64) acc.0 (pat p.0 i.0)))
+     (asgn i.0 (add (i +64) i.0 1))))
+   (ret (add (i +64) acc.0 (dot empty.0. len.0 0))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    assert_eq!(
+        run(&m, 0, &[]),
+        60,
+        "const seq len=3 and elements 10+20+30=60"
+    );
+}
+
+#[test]
+fn const_seq_of_strings_linked_materializes_3147() {
+    // #3147 linked-object counterpart: a `const` seq of aggregate elements (SSO string-like structs
+    // pointing to a long-string backing blob) linked across a whole unit. Exercises nested `oconstr`
+    // inside `aconstr` plus `(cast (ptr ...) (addr anonArr))` relocation under `link_whole_units`.
+    let unit = temen_leng::WholeModule {
+        stem: "m3147",
+        src: "\
+(stmts
+ (type :Str.0. . (object . (fld :len.0 . (i +64)) (fld :p.0 . (ptr (i +8)))))
+ (type :StrArr2.0. . (array Str.0. 2))
+ (type :StrSeq.0. . (object . (fld :len.0 . (i +64)) (fld :data.0 . (ptr Str.0.))))
+ (const :anonArr.1. . StrArr2.0.
+  (aconstr StrArr2.0.
+   (oconstr Str.0. (kv len.0 13) (kv p.0 \"delete-buffer\"))
+   (oconstr Str.0. (kv len.0 5) (kv p.0 \"debug\"))))
+ (const :names.0. . StrSeq.0.
+  (oconstr StrSeq.0.
+   (kv len.0 2)
+   (kv data.0 (cast (ptr Str.0.) (addr anonArr.1.)))))
+ (proc :totalLen.0. . (i +64) .
+  (stmts .
+   (var :acc.0 . (i +64) 0)
+   (var :i.0 . (i +64) 0)
+   (var :p.0 . (ptr Str.0.) (dot names.0. data.0 0))
+   (while (lt i.0 (dot names.0. len.0 0))
+    (stmts .
+     (asgn acc.0 (add (i +64) acc.0 (dot (pat p.0 i.0) len.0 0)))
+     (asgn i.0 (add (i +64) i.0 1))))
+   (ret acc.0))))",
+    };
+    let m = temen_leng::link_whole_units(&[unit]).unwrap_or_else(|e| panic!("link: {e}"));
+    let idx = m
+        .exports
+        .iter()
+        .find(|e| e.name == "totalLen.0.m3147")
+        .expect("export")
+        .func;
+    assert_eq!(run(&m, idx, &[]), 18, "13 + 5 = 18");
+}

@@ -267,3 +267,31 @@ fn real_nimony_global_init() {
     assert_eq!(run(&m, 1, &[8]), 50, "42 + 8");
     assert_eq!(run(&m, 1, &[-42]), 0, "42 - 42");
 }
+
+#[test]
+fn global_initialized_from_const_array_by_name_2826() {
+    // #2826: `const a = [95'u32, 7'u32]; let g1 = a; var g2 = a` lowers to `(gvar :g1 . Arr a.0.)`.
+    // Also check a gvar declared BEFORE the const (two-pass collect_globals), a scalar const copied
+    // to a gvar, and a const copying another const.
+    let leng = "\
+(stmts
+ (type :Arr2.0. . (array (u +32) 2))
+ (gvar :before.0. . Arr2.0. a.0.)
+ (const :a.0. . Arr2.0. (aconstr Arr2.0. (suf 95u \"u32\") (suf 7u \"u32\")))
+ (const :alias.0. . Arr2.0. a.0.)
+ (const :k.0. . (i +64) 5)
+ (gvar :g1.0. . Arr2.0. a.0.)
+ (gvar :g2.0. . Arr2.0. alias.0.)
+ (gvar :g4.0. . (i +64) k.0.)
+ (proc :check.0. . (i +64) .
+  (stmts .
+   (asgn (at g2.0. 0) (suf 100u \"u32\"))
+   (ret (add (i +64)
+    (add (i +64) (conv (i +64) (at before.0. 0)) (conv (i +64) (at g1.0. 1)))
+    (add (i +64)
+     (add (i +64) (conv (i +64) (at a.0. 0)) (conv (i +64) (at g2.0. 0)))
+     g4.0.))))))";
+    let m = temen_leng::translate(leng).unwrap_or_else(|e| panic!("translate: {e}"));
+    // before[0]=95, g1[1]=7, a[0]=95 (unchanged after mutating g2[0]=100), g4=5 -> 302.
+    assert_eq!(run(&m, 0, &[]), 302);
+}
