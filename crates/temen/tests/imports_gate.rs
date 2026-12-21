@@ -101,7 +101,8 @@ fn resolve_imports_calls_are_linker_only() {
     // prose in a doc comment).
     let call = "resolve_imports_with(";
     let callers: &[&str] = &[
-        "crates/temen-ir/src/lib.rs",    // the pass itself + its linker tests
+        "crates/temen-ir/src/lib.rs",    // linker tests
+        "crates/temen-ir/src/link.rs",   // the pass itself (#3490 split)
         "crates/temen-run/src/lib.rs",   // the guest-JIT `compile_linked` symbol-table path
         "browser/src/lib.rs",            // browser_jit_validator — the same `compile_linked` path
         "crates/temen-text/src/lib.rs",  // parse → link integration test
@@ -114,11 +115,12 @@ fn resolve_imports_calls_are_linker_only() {
         "crates/temen/tests/stage1_posix_spawn.rs",
     ];
     let internals: &[(&str, &[&str])] = &[
-        ("patch_placeholder", &["crates/temen-ir/src/lib.rs"]),
+        ("patch_placeholder", &["crates/temen-ir/src/link.rs"]),
         (
             "SlotHandleNotConst",
             &[
                 "crates/temen-ir/src/lib.rs",
+                "crates/temen-ir/src/link.rs",
                 "crates/temen/tests/dynlink.rs",
             ],
         ),

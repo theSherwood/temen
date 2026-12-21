@@ -900,106 +900,47 @@ fn block_value_types(
         tys.push(*t);
     }
     for inst in &b.insts {
+        // Gate instructions outside the v1 wasm-JIT subset (they stay on the interpreter tier).
         match inst {
-            Inst::ConstI32(_) => tys.push(ValType::I32),
-            Inst::ConstI64(_) => tys.push(ValType::I64),
-            Inst::IntBin { ty, .. } | Inst::IntBinImm { ty, .. } => tys.push(ty.val()),
-            Inst::IntCmp { .. } | Inst::IntCmpImm { .. } | Inst::Eqz { .. } => {
-                tys.push(ValType::I32)
-            }
-            Inst::IntUn { ty, .. } => tys.push(ty.val()),
-            Inst::Convert { op, .. } => tys.push(op.sig().2),
-            Inst::Select { a, .. } => {
-                let t = *tys
-                    .get(*a as usize)
-                    .ok_or(Error::Unsupported("select operand"))?;
-                tys.push(t);
-            }
-            Inst::ConstF32(_) => tys.push(ValType::F32),
-            Inst::ConstF64(_) => tys.push(ValType::F64),
-            Inst::FBin { ty, .. } | Inst::FUn { ty, .. } => tys.push(ty.val()),
-            Inst::FCmp { .. } => tys.push(ValType::I32),
-            Inst::FToISat { op, .. } | Inst::FToITrap { op, .. } => tys.push(op.parts().1.val()),
-            Inst::IToFConv { op, .. } => tys.push(op.parts().1.val()),
-            Inst::Cast { op, .. } => tys.push(op.sig().2),
-            // A standalone fence orders accesses without touching memory; no SSA result.
-            Inst::AtomicFence { .. } => {}
-            // #1773: per-vCPU TLS word stored in the env cell at `ENV_TLS_OFF`.
-            Inst::VcpuTlsGet => tys.push(ValType::I64),
-            Inst::VcpuTlsSet { .. } => {}
-            // `Fma` has no core-wasm scalar opcode (relaxed-SIMD only), so it stays interpreter-tier.
             Inst::Fma { .. } => return Err(Error::Unsupported("scalar fma (no core-wasm op)")),
-            Inst::Load { op, .. } => tys.push(load_op(*op)?.2),
-            Inst::Store { .. } => {}
-            // §12 atomics, after the interpreter's natural-align trap: a hardware atomic over a shared
-            // memory, where another agent can touch the same bytes, and the plain load/(rmw)/store
-            // sequence over an unshared one, where none can (#2608; see `emit_atomic`). Here we only
-            // type the results. Load/rmw/cmpxchg yield `ty`; store yields nothing.
-            Inst::AtomicLoad { ty, .. }
-            | Inst::AtomicRmw { ty, .. }
-            | Inst::AtomicCmpxchg { ty, .. } => tys.push(ty.val()),
-            Inst::AtomicStore { .. } => {}
-            // Bulk memory (D62): `memcpy`/`memmove`/`memset` → wasm `memory.copy`/`memory.fill` with
-            // whole-span confinement (see the lowering in `emit_block_body`). No SSA result.
-            Inst::MemCopy { .. } | Inst::MemMove { .. } | Inst::MemFill { .. } => {}
-            Inst::Call { func, .. } => {
-                let callee = m
-                    .funcs
-                    .get(*func as usize)
-                    .ok_or(Error::Unsupported("call target"))?;
-                tys.extend(callee.results.iter().copied());
+            Inst::Load { op, .. } => {
+                let _ = load_op(*op)?;
             }
-            // A funcref is a plain `i32` (the function index, §3c) — a bare `i32.const`.
-            Inst::RefFunc { .. } => tys.push(ValType::I32),
-            // Indirect call: results come from the call site's interned signature (#922).
-            Inst::CallIndirect(c) => {
-                let temen_ir::CallIndirect { ty, .. } = &**c;
-                tys.extend(sig_of(&m.types, *ty).results.iter().copied())
+            Inst::CapCall(_)
+            | Inst::CallImport(_)
+            | Inst::CallImportDyn(_)
+            | Inst::CallSym(_)
+            | Inst::ImportAttach { .. }
+            | Inst::ExportHandle { .. }
+            | Inst::CapSelfTypeId { .. }
+            | Inst::CapSelfCovers { .. }
+            | Inst::DataSym(_)
+            | Inst::DataSelf { .. }
+            | Inst::DataTop
+            | Inst::RefSym { .. }
+            | Inst::ContNew { .. }
+            | Inst::ContResume { .. }
+            | Inst::Suspend { .. }
+            | Inst::ThreadSpawn { .. }
+            | Inst::ThreadJoin { .. }
+            | Inst::MemoryWait { .. }
+            | Inst::MemoryNotify { .. }
+            | Inst::SetJmp { .. }
+            | Inst::LongJmp { .. }
+            | Inst::VFma { .. }
+            | Inst::VDotI8 { .. } => {
+                return Err(Error::Unsupported("instruction outside the v1 subset"));
             }
-            // ---- §17 SIMD (v128): the in-subset core lane ops (see the opcode helpers above). Each
-            // yields a `v128`, except lane-extract (the shape's scalar) and the reductions
-            // any/all_true/bitmask (`i32`). The verifier already
-            // typed these, so the emit-side opcode helpers (which return `None`/`Err` for the
-            // shape holes wasm omits) are what actually gate a bogus lowering — here we only need
-            // the result type. The deferred widening/reduction/relaxed ops fall through to the
-            // `_` arm (Unsupported → the module stays on the interpreter).
-            Inst::ConstV128(_)
-            | Inst::V128Load { .. }
-            | Inst::Splat { .. }
-            | Inst::ReplaceLane { .. }
-            | Inst::VIntBin { .. }
-            | Inst::VIntCmp { .. }
-            | Inst::VFloatCmp { .. }
-            | Inst::VShift { .. }
-            | Inst::VIntUn { .. }
-            | Inst::VSatBin { .. }
-            | Inst::VConvert { .. }
-            | Inst::VPMinMax { .. }
-            | Inst::VPopcnt { .. }
-            | Inst::VAvgr { .. }
-            | Inst::VFloatBin { .. }
-            | Inst::VFloatUn { .. }
-            | Inst::VBitBin { .. }
-            | Inst::VNot { .. }
-            | Inst::Bitselect { .. }
-            | Inst::Shuffle { .. }
-            | Inst::Swizzle { .. }
-            // simd2: the widening / reduction family (all yield a `v128`). The two **relaxed** ops
-            // (`VFma`/`VDotI8`) have no core-wasm opcode, so they fall through to the `_` arm and stay
-            // interpreter-tier.
-            | Inst::VWiden { .. }
-            | Inst::VNarrow { .. }
-            | Inst::VExtMul { .. }
-            | Inst::VExtAddPairwise { .. }
-            | Inst::VDot { .. }
-            | Inst::VQ15MulrSat { .. } => tys.push(ValType::V128),
-            Inst::V128Store { .. } => {}
-            Inst::ExtractLane { shape, .. } => tys.push(shape.lane_val()),
-            Inst::VAnyTrue { .. } | Inst::VAllTrue { .. } | Inst::VBitmask { .. } => {
-                tys.push(ValType::I32)
-            }
-            _ => return Err(Error::Unsupported("instruction outside the v1 subset")),
+            _ => {}
         }
+        let res = inst
+            .result_types(
+                |func| m.funcs.get(func as usize).map(|f| f.results.as_slice()),
+                &m.types,
+                |a| tys.get(a as usize).copied(),
+            )
+            .ok_or(Error::Unsupported("instruction operand/signature"))?;
+        res.append_to(&mut tys);
         defined(tys.len());
     }
     Ok(tys)
