@@ -6,8 +6,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    Block, BlockIdx, Data, Export, Func, FuncIdx, FuncName, Import, Inst, Module, Moves,
-    Terminator, TypeEntry, ValIdx, ValType, CHILD_EXPORT, GLOBAL_SCOPE,
+    BlockIdx, Data, Export, Func, FuncIdx, FuncName, Import, Inst, Module, Moves, Terminator,
+    TypeEntry, ValIdx, ValType, CHILD_EXPORT, GLOBAL_SCOPE,
 };
 
 /// What [`stub_unreachable_funcs`] did.
@@ -77,7 +77,7 @@ pub fn taken_funcs(m: &Module) -> Vec<bool> {
     let refs = m
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+        .flat_map(|f| f.iter_insts())
         .filter_map(|x| match x {
             Inst::RefFunc { func } => Some(*func),
             _ => None,
@@ -124,8 +124,9 @@ pub fn reachable_in(
         push(f, &mut live, &mut work)?;
     }
     while let Some(f) = work.pop() {
-        for b in &funcs[f as usize].blocks {
-            for inst in &b.insts {
+        let func = &funcs[f as usize];
+        for b in &func.blocks {
+            for inst in func.insts_of(b) {
                 if let Inst::Call { func, .. }
                 | Inst::RefFunc { func }
                 | Inst::ThreadSpawn { func, .. } = inst
@@ -205,7 +206,10 @@ pub fn stub_unreachable_funcs(
         if live[i] {
             continue;
         }
-        f.blocks = trap_body(&f.params);
+        *f = trap_func(
+            core::mem::take(&mut f.params),
+            core::mem::take(&mut f.results),
+        );
         stubbed += 1;
     }
     if stubbed == 0 {
@@ -297,31 +301,21 @@ pub fn keep_entries(m: &mut Module, keep: &[&str]) -> Result<KeptEntries, GcErro
     Ok(KeptEntries { demoted, stubbed })
 }
 
-/// The body of a function nothing reaches: one diverging block with the function's parameters. The
-/// signature stays (the table's slot check reads it), so the only way to arrive is a forged index,
-/// and arriving traps. What [`stub_unreachable_funcs`] leaves, and what [`link`] copies in place of
-/// a function a unit's `live` mask excludes ([`LinkUnitRef::live`]).
-pub(crate) fn trap_body(params: &[ValType]) -> Vec<Block> {
-    alloc::vec![Block {
-        parent: 0,
-        params: params.to_vec(),
-        insts: Vec::new(),
-        term: Terminator::Unreachable,
-    }]
+/// A trap-stub function with the given signature: one diverging entry block carrying `params` and
+/// empty pools.
+pub(crate) fn trap_func(params: Vec<ValType>, results: Vec<ValType>) -> Func {
+    let mut f = Func::new(params, results);
+    let p = f.params.clone();
+    f.push_block(0, &p, &[], Terminator::Unreachable);
+    f
 }
 
 /// The [`Module::imports`] slot an instruction names, if it names one.
-///
-/// The **single definition** of "which IR forms carry an index into the import table" — the import
-/// twin of the edge set [`offset_func_indices`] and [`reachable_funcs`] share. Every pass that
-/// renumbers or counts import references goes through here, so adding an import-bearing form is one
-/// edit rather than a hunt (INVARIANTS #15): miss a site and the failure is a silently mis-dispatched
-/// capability call, the #1524 shape.
 pub(crate) fn import_slot_mut(inst: &mut Inst) -> Option<&mut u32> {
     match inst {
-        Inst::CallSym(c) => Some(&mut c.import),
-        Inst::CallImport(c) => Some(&mut c.import),
-        Inst::ImportAttach { import, .. } => Some(import),
+        Inst::CallSym { import, .. }
+        | Inst::CallImport { import, .. }
+        | Inst::ImportAttach { import, .. } => Some(import),
         _ => None,
     }
 }
@@ -333,54 +327,19 @@ pub struct PrunedImports {
     pub pruned: usize,
 }
 
-/// **Drop every manifest import nothing reaches, and renumber the rest** (#1629) — the import-table
-/// twin of [`stub_unreachable_funcs`], and the pass that makes a linked program's manifest describe
-/// *the program* rather than the libraries it happened to link against.
-///
-/// [`link`] publishes every unit's imports in the merged table whether or not anything in the linked
-/// program can reach them. [`stub_unreachable_funcs`] then empties the dead *bodies* — but the import
-/// rows those bodies were the only users of survive, so a program that links a graphics library it
-/// never calls still declares `fb_present`/`fb_poll` in its manifest. That is the opposite of what the
-/// powerbox is for: [`Module::imports`] is the answer to "what capabilities does this need", and an
-/// embedder reading it cannot tell "wants a framebuffer" from "linked against something that has one".
-/// Downstream it is load-bearing, not cosmetic — c_interpret routes a program to its fast release
-/// runner only when every declared cap is served, so one unreachable row silently took the fast path
-/// away from every lesson (theSherwood/c_interpret#35).
-///
-/// # Why it renumbers where the function DCE would not
-///
-/// [`stub_unreachable_funcs`] keeps dead functions precisely because a funcidx is **forgeable**: it
-/// can arrive at `call.indirect` from arithmetic, so renumbering would silently retarget a call. An
-/// import index is the opposite — it is an **immediate**, never a value. No instruction computes one,
-/// there is no indirect dispatch through the manifest, and nothing bakes one into the data image (the
-/// data→code case is funcidx-only, [`Module::data_funcrefs`]). So the complete set of references is
-/// the one [`import_slot_mut`] names, the remap is exact, and the table can actually shrink. That is
-/// also why this needs no `data_funcrefs` gate, unlike the function pass.
-///
-/// # Order
-///
-/// Run it **after** [`stub_unreachable_funcs`]: a dead function's body still names its imports until
-/// the body is emptied, so pruning first would keep every row the DCE is about to orphan. Run alone
-/// on a module that has not been DCE'd and it is very nearly a no-op, which is the honest outcome —
-/// every row really is reachable.
-///
-/// Declines (changing nothing) if any reference is out of range — renumbering around a broken index
-/// is the verifier's problem to report, not this pass's to paper over.
+/// **Drop every manifest import nothing reaches, and renumber the rest** (#1629).
 pub fn prune_unused_imports(m: &mut Module) -> PrunedImports {
     let n = m.imports.len();
     if n == 0 {
         return PrunedImports { pruned: 0 };
     }
     let mut used = alloc::vec![false; n];
-    for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
-                if let Some(slot) = import_slot_mut(inst) {
-                    match used.get_mut(*slot as usize) {
-                        Some(u) => *u = true,
-                        // Out of range: fail closed, leave the module exactly as it was.
-                        None => return PrunedImports { pruned: 0 },
-                    }
+    for f in &m.funcs {
+        for inst in f.iter_insts() {
+            if let Some(slot) = inst.import_slot() {
+                match used.get_mut(slot as usize) {
+                    Some(u) => *u = true,
+                    None => return PrunedImports { pruned: 0 },
                 }
             }
         }
@@ -389,9 +348,6 @@ pub fn prune_unused_imports(m: &mut Module) -> PrunedImports {
     if pruned == 0 {
         return PrunedImports { pruned: 0 };
     }
-    // Survivors keep their relative order, so a host that binds by position sees the same sequence
-    // with the dead rows removed — and one that binds by name (the manifest's own contract) is
-    // unaffected either way.
     let mut remap = alloc::vec![0u32; n];
     let mut next = 0u32;
     for (i, &u) in used.iter().enumerate() {
@@ -401,8 +357,9 @@ pub fn prune_unused_imports(m: &mut Module) -> PrunedImports {
         }
     }
     for f in &mut m.funcs {
-        for b in &mut f.blocks {
-            for inst in &mut b.insts {
+        for bi in 0..f.blocks.len() {
+            let span = f.blocks[bi].insts;
+            for inst in span.slice_mut(&mut f.insts) {
                 if let Some(slot) = import_slot_mut(inst) {
                     *slot = remap[*slot as usize];
                 }
@@ -420,81 +377,43 @@ pub fn prune_unused_imports(m: &mut Module) -> PrunedImports {
 
 /// **Drop every block parameter no path carries to a use**, in every function of `m`, with the
 /// matching argument on every edge into it (#1831).
-///
-/// A parameter is **live** when an instruction or its block's terminator uses it — a branch
-/// condition, a table index, a return or tail-call operand — or when an edge passes it into a live
-/// parameter of a successor: a backward fixpoint over the CFG, so a value threaded around a loop and
-/// never read dies with the loop. The entry block's parameters are the function signature and are
-/// never dropped.
-///
-/// Values are block-local, so a value used far from its definition must be threaded through every
-/// block between; that much is the form. But the "locals as block parameters" frontends (temen-leng,
-/// chibicc's `codegen_ir`) thread **every** local through **every** block, and most of what they
-/// thread is dead where it is threaded — 90% of nimony's 3.8M parameters. Every engine pays for the
-/// dead ones: the interpreters copy them on each branch, and Cranelift's register allocator spent two
-/// minutes on one lexer that carried 576,689 of them, 14,349 live.
-///
-/// Semantics-preserving: nothing dropped is read. The output verifies wherever the input did.
-/// Instructions don't move, so line locations stay put, and value-keyed debug locations follow
-/// their values (a variable dead in a block loses its entry there).
 pub fn prune_block_params(m: &mut Module) {
     let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
     for i in 0..m.funcs.len() {
         let starts = m.funcs[i].block_val_starts(&fn_results, &m.imports, &m.types);
-        let live = live_block_params(&mut m.funcs[i].blocks, &starts);
+        let live = live_block_params(&m.funcs[i], &starts);
         if live.iter().all(|l| l.iter().all(|&x| x)) {
             continue;
         }
-        let (blocks, moves) =
-            drop_block_params_with_moves(core::mem::take(&mut m.funcs[i].blocks), &starts, &live);
-        m.funcs[i].blocks = blocks;
+        let moves = drop_block_params_with_moves(&mut m.funcs[i], &starts, &live);
         if let Some(di) = &mut m.debug_info {
             moves.remap_debug(di, i as FuncIdx);
         }
     }
 }
 
-/// [`prune_block_params`] for one function's blocks, debug info aside — the form an optimizer's
-/// fixpoint runs (temen-opt drops debug info anyway).
+/// [`prune_block_params`] for one function, debug info aside — the form an optimizer's fixpoint
+/// runs (temen-opt drops debug info anyway).
 pub fn prune_dead_block_params(
-    mut blocks: Vec<Block>,
+    f: &mut Func,
     fn_results: &[usize],
     imports: &[Import],
     types: &[TypeEntry],
-) -> Vec<Block> {
-    let starts = blocks_val_starts(&blocks, fn_results, imports, types);
-    let live = live_block_params(&mut blocks, &starts);
+) {
+    let starts = f.block_val_starts(fn_results, imports, types);
+    let live = live_block_params(f, &starts);
     if live.iter().all(|l| l.iter().all(|&x| x)) {
-        return blocks;
+        return;
     }
-    drop_block_params_with_moves(blocks, &starts, &live).0
-}
-
-fn blocks_val_starts(
-    blocks: &[Block],
-    fn_results: &[usize],
-    imports: &[Import],
-    types: &[TypeEntry],
-) -> Vec<ValIdx> {
-    let mut starts = Vec::with_capacity(blocks.len() + 1);
-    let mut next = 0u32;
-    for b in blocks {
-        starts.push(next);
-        next += b.params.len() as u32;
-        for inst in &b.insts {
-            next += inst.result_count(fn_results, imports, types) as u32;
-        }
-    }
-    starts.push(next);
-    starts
+    drop_block_params_with_moves(f, &starts, &live);
 }
 
 /// Which block parameters are live (see [`prune_block_params`]): `live[b][p]` for parameter `p` of
 /// block `b`.
-fn live_block_params(blocks: &mut [Block], starts: &[ValIdx]) -> Vec<Vec<bool>> {
+fn live_block_params(f: &Func, starts: &[ValIdx]) -> Vec<Vec<bool>> {
     let total_vals = starts.last().copied().unwrap_or(0) as usize;
     let mut param_owner: Vec<Option<(usize, usize)>> = vec![None; total_vals];
-    for (b, blk) in blocks.iter().enumerate() {
+    for (b, blk) in f.blocks.iter().enumerate() {
         let v0 = starts[b] as usize;
         for p in 0..blk.params.len() {
             if v0 + p < total_vals {
@@ -502,21 +421,25 @@ fn live_block_params(blocks: &mut [Block], starts: &[ValIdx]) -> Vec<Vec<bool>> 
             }
         }
     }
-    let mut live: Vec<Vec<bool>> = blocks.iter().map(|b| vec![false; b.params.len()]).collect();
-    for blk in blocks.iter_mut() {
-        let mut mark = |v: &mut ValIdx| {
+    let mut live: Vec<Vec<bool>> = f
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.params.len()])
+        .collect();
+    for blk in &f.blocks {
+        let mut mark = |v: &ValIdx| {
             if let Some(Some((ob, op))) = param_owner.get(*v as usize) {
                 live[*ob][*op] = true;
             }
         };
-        for inst in &mut blk.insts {
-            inst.for_each_operand_mut(&mut mark);
+        for inst in f.insts_of(blk) {
+            inst.for_each_operand(&f.vals, &f.cap_calls, &mut mark);
         }
-        match &mut blk.term {
+        match blk.term {
             Terminator::Br { .. } => {}
-            Terminator::BrIf { cond, .. } => mark(cond),
-            Terminator::BrTable { idx, .. } => mark(idx),
-            t => t.for_each_operand_mut(&mut mark),
+            Terminator::BrIf { cond, .. } => mark(&cond),
+            Terminator::BrTable { idx, .. } => mark(&idx),
+            t => t.for_each_operand(&f.vals, &f.edges, &mut mark),
         }
     }
     if let Some(entry) = live.first_mut() {
@@ -525,8 +448,10 @@ fn live_block_params(blocks: &mut [Block], starts: &[ValIdx]) -> Vec<Vec<bool>> 
     let mut changed = true;
     while changed {
         changed = false;
-        for blk in blocks.iter() {
-            for (succ, args) in blk.term.edges() {
+        for blk in &f.blocks {
+            let mut k = 0;
+            while let Some((succ, args)) = blk.term.edge(&f.vals, &f.edges, k) {
+                k += 1;
                 for (j, &a) in args.iter().enumerate() {
                     let flows = live.get(succ as usize).and_then(|s| s.get(j)) == Some(&true);
                     if flows {
@@ -546,16 +471,12 @@ fn live_block_params(blocks: &mut [Block], starts: &[ValIdx]) -> Vec<Vec<bool>> 
 
 /// Drop the parameters `live` does not mark, their arguments on every edge into them, and compact
 /// flat [`ValIdx`]es across the function.
-fn drop_block_params_with_moves(
-    mut blocks: Vec<Block>,
-    starts: &[ValIdx],
-    live: &[Vec<bool>],
-) -> (Vec<Block>, Moves) {
-    let n = blocks.len();
+fn drop_block_params_with_moves(f: &mut Func, starts: &[ValIdx], live: &[Vec<bool>]) -> Moves {
+    let n = f.blocks.len();
     let total_vals = starts.last().copied().unwrap_or(0) as usize;
     let mut val_to: Vec<Option<ValIdx>> = Vec::with_capacity(total_vals);
     let mut next: ValIdx = 0;
-    for (b, (blk, keep)) in blocks.iter().zip(live).enumerate() {
+    for (b, (blk, keep)) in f.blocks.iter().zip(live).enumerate() {
         for &k in keep {
             if k {
                 val_to.push(Some(next));
@@ -570,25 +491,21 @@ fn drop_block_params_with_moves(
             next += 1;
         }
     }
-    for (blk, keep) in blocks.iter_mut().zip(live) {
-        blk.term.retain_edge_args(|succ, j| live[succ as usize][j]);
+    for (bi, keep) in live.iter().enumerate() {
+        f.retain_term_edge_args(bi, |succ, j| live[succ as usize][j]);
         if !keep.iter().all(|&k| k) {
-            let mut params = Vec::with_capacity(blk.params.len());
-            for (&t, &k) in blk.params.iter().zip(keep) {
-                if k {
-                    params.push(t);
-                }
-            }
-            blk.params = params;
+            f.retain_block_params(bi, |j| keep[j]);
         }
         let mut to = |v: &mut ValIdx| {
             *v = val_to[*v as usize].expect("a dropped parameter is never read");
         };
-        for inst in &mut blk.insts {
-            inst.for_each_operand_mut(&mut to);
+        let span = f.blocks[bi].insts;
+        for i in span.range() {
+            f.insts[i].for_each_operand_mut(&mut f.vals, &mut f.cap_calls, &mut to);
         }
-        blk.term.for_each_operand_mut(&mut to);
+        f.blocks[bi]
+            .term
+            .for_each_operand_mut(&mut f.vals, &f.edges, &mut to);
     }
-    let moves = Moves::new((0..n as BlockIdx).map(Some).collect(), val_to);
-    (blocks, moves)
+    Moves::new((0..n as BlockIdx).map(Some).collect(), val_to)
 }

@@ -25,15 +25,14 @@ fn the_record_spawn_lowers_to_instantiator_op_0() {
         .module
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            Inst::CapCall(c) => {
-                let temen_ir::CapCall {
-                    type_id, op, args, ..
-                } = &**c;
-                Some((*type_id, *op, args.len()))
-            }
-            _ => None,
+        .flat_map(|f| {
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op, c.args.len()))
+                }
+                _ => None,
+            })
         })
         .collect();
     assert_eq!(caps, vec![(6, 0, 1), (6, 1, 1)], "spawn, then join");
@@ -70,26 +69,22 @@ define i64 @spawn(i32 %inst, i32 %budget, ptr %rec) {
 fn budget_split_read_and_join_lower_to_their_ops() {
     let t = temen_llvm::translate_ll_str(LL_JOIN_BUDGET).expect("translate");
     temen_verify::verify_module(&t.module).expect("verify");
+    let types = &t.module.types;
     let caps: Vec<(u32, u32, usize, usize)> = t
         .module
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            Inst::CapCall(c) => {
-                let temen_ir::CapCall {
-                    type_id,
-                    op,
-                    args,
-                    sig,
-                    ..
-                } = &**c;
-                let temen_ir::TypeEntry::Func(f) = &t.module.types[*sig as usize] else {
-                    panic!("a call.cap's sig names a function type");
-                };
-                Some((*type_id, *op, args.len(), f.results.len()))
-            }
-            _ => None,
+        .flat_map(|f| {
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { sig, idx } => {
+                    let c = f.cap_call(idx);
+                    let temen_ir::TypeEntry::Func(ft) = &types[sig as usize] else {
+                        panic!("a call.cap's sig names a function type");
+                    };
+                    Some((c.type_id, c.op, c.args.len(), ft.results.len()))
+                }
+                _ => None,
+            })
         })
         .collect();
     assert_eq!(
@@ -129,15 +124,14 @@ fn poll_kill_and_detach_lower_to_their_ops() {
         .module
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            Inst::CapCall(c) => {
-                let temen_ir::CapCall {
-                    type_id, op, args, ..
-                } = &**c;
-                Some((*type_id, *op, args.len()))
-            }
-            _ => None,
+        .flat_map(|f| {
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op, c.args.len()))
+                }
+                _ => None,
+            })
         })
         .collect();
     assert_eq!(
@@ -168,15 +162,14 @@ fn grant_lowers_to_op_6_with_the_child_then_the_handle() {
         .funcs
         .iter()
         .flat_map(|f| {
-            let n = f.blocks[0].params.len() as u32;
-            f.blocks
-                .iter()
-                .flat_map(|b| b.insts.iter())
-                .map(move |i| (n, i))
-        })
-        .filter_map(|(n, i)| match i {
-            Inst::CapCall(c) => Some((c.type_id, c.op, c.handle, c.args.to_vec(), n)),
-            _ => None,
+            let n = f.blocks[0].params.len;
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op, c.handle, f.vals(c.args).to_vec(), n))
+                }
+                _ => None,
+            })
         })
         .collect();
     let [(ty, op, inst, args, n)] = caps.as_slice() else {
@@ -213,15 +206,14 @@ fn module_window_and_unbound_lower_to_their_ops() {
         .module
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            Inst::CapCall(c) => {
-                let temen_ir::CapCall {
-                    type_id, op, args, ..
-                } = &**c;
-                Some((*type_id, *op, args.len()))
-            }
-            _ => None,
+        .flat_map(|f| {
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op, c.args.len()))
+                }
+                _ => None,
+            })
         })
         .collect();
     let code = temen_ir::cap_id::CODE;

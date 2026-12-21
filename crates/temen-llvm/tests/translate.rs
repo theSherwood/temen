@@ -417,7 +417,9 @@ define i64 @run() {
 fn constant_address_offsets_fold_into_loads_and_stores() {
     use temen_ir::{BinOp, Func, Inst, IntTy};
     let offsets = |f: &Func| {
-        let mut v: Vec<u64> = (f.blocks.iter().flat_map(|b| &b.insts))
+        let mut v: Vec<u64> = f
+            .insts
+            .iter()
             .filter_map(|i| match i {
                 Inst::Load { offset, .. } | Inst::Store { offset, .. } => Some(*offset),
                 _ => None,
@@ -428,7 +430,8 @@ fn constant_address_offsets_fold_into_loads_and_stores() {
     };
     // An add of a constant is an immediate form once the output is folded (#2585).
     let adds = |f: &Func| {
-        (f.blocks.iter().flat_map(|b| &b.insts))
+        f.insts
+            .iter()
             .filter(|i| {
                 matches!(
                     i,
@@ -5988,11 +5991,9 @@ fn atomics_narrow_lowers_and_runs() {
         .funcs
         .iter()
         .filter(|f| {
-            f.blocks.iter().any(|b| {
-                b.insts
-                    .iter()
-                    .any(|i| matches!(i, temen_ir::Inst::AtomicCmpxchg { .. }))
-            })
+            f.insts
+                .iter()
+                .any(|i| matches!(i, temen_ir::Inst::AtomicCmpxchg { .. }))
         })
         .count();
     assert!(
@@ -6037,8 +6038,8 @@ fn atomics_wide_lowers_and_runs() {
         return;
     };
     let t = temen_llvm::translate_ll_path(&bc).expect("translate bitcode");
-    let has_atomic = t.module.funcs.iter().flat_map(|f| &f.blocks).any(|b| {
-        b.insts.iter().any(|i| {
+    let has_atomic = t.module.funcs.iter().any(|f| {
+        f.insts.iter().any(|i| {
             matches!(
                 i,
                 temen_ir::Inst::AtomicRmw { .. }
@@ -6722,20 +6723,18 @@ fn vec_sub128_widen_and_vec2_narrow_native() {
 
     let mut vwiden_count = 0usize;
     let mut shuffle_count = 0usize;
-    for blk in &t.module.funcs[0].blocks {
-        for inst in &blk.insts {
-            if matches!(
-                inst,
-                temen_ir::Inst::VUn {
-                    op: temen_ir::VUnOp::Widen(..),
-                    ..
-                }
-            ) {
-                vwiden_count += 1;
+    for inst in &t.module.funcs[0].insts {
+        if matches!(
+            inst,
+            temen_ir::Inst::VUn {
+                op: temen_ir::VUnOp::Widen(..),
+                ..
             }
-            if matches!(inst, temen_ir::Inst::Shuffle { .. }) {
-                shuffle_count += 1;
-            }
+        ) {
+            vwiden_count += 1;
+        }
+        if matches!(inst, temen_ir::Inst::Shuffle { .. }) {
+            shuffle_count += 1;
         }
     }
     assert!(
@@ -6815,20 +6814,18 @@ fn vec_fp_convert_native_vconvert() {
 
     let mut vcvt_count = 0usize;
     let mut scalar_itof_count = 0usize;
-    for blk in &t.module.funcs[0].blocks {
-        for inst in &blk.insts {
-            if matches!(
-                inst,
-                temen_ir::Inst::VUn {
-                    op: temen_ir::VUnOp::Convert(..),
-                    ..
-                }
-            ) {
-                vcvt_count += 1;
+    for inst in &t.module.funcs[0].insts {
+        if matches!(
+            inst,
+            temen_ir::Inst::VUn {
+                op: temen_ir::VUnOp::Convert(..),
+                ..
             }
-            if matches!(inst, temen_ir::Inst::IToFConv { .. }) {
-                scalar_itof_count += 1;
-            }
+        ) {
+            vcvt_count += 1;
+        }
+        if matches!(inst, temen_ir::Inst::IToFConv { .. }) {
+            scalar_itof_count += 1;
         }
     }
     assert!(
@@ -8087,11 +8084,7 @@ fn run_interp(name: &str, src: &str, args: &[Value]) -> Option<Vec<Value>> {
 
 /// Does any function's body contain an instruction matching `pred`? (Structural lowering check.)
 fn module_has_inst(m: &temen_ir::Module, pred: impl Fn(&temen_ir::Inst) -> bool) -> bool {
-    m.funcs
-        .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
-        .any(pred)
+    m.funcs.iter().flat_map(|f| f.insts.iter()).any(pred)
 }
 
 // ---- §3e/§4 Memory capability: `__vm_map` / `__vm_page_size` (end-to-end on the JIT) ----------
@@ -8923,14 +8916,18 @@ int f(void) {
         return;
     };
     // Structural: the reflection ops are present, now as `call.cap CAP_SELF op 0/1`.
+    let has_cap_self = |op: u32| {
+        m.funcs.iter().any(|f| {
+            f.insts.iter().any(|i| {
+                matches!(*i, temen_ir::Inst::CapCall { idx, .. } if {
+                    let c = f.cap_call(idx);
+                    c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == op
+                })
+            })
+        })
+    };
     assert!(
-        module_has_inst(&m, |i| matches!(
-            i,
-            temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 0
-        )) && module_has_inst(&m, |i| matches!(
-            i,
-            temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 1
-        )),
+        has_cap_self(0) && has_cap_self(1),
         "expected self.count + self.get (as call.cap CAP_SELF 0/1)"
     );
     // Run on temen-runtime with a 7-grant powerbox: 7 capabilities held → count 7.
@@ -9021,13 +9018,16 @@ int main(void) { return (__vm_cap(5) == __vm_blocking_handle()) ? 7 : 0; }
     };
     // Phase 3: no resolve prologue — `__vm_blocking_handle` resolves at its call site, so exactly
     // one `self.resolve` appears in the whole module (in `main`, not `_start`).
+    let f0 = &m.funcs[0];
     assert_eq!(
-        m.funcs[0].blocks[0]
-            .insts
+        f0.insts_of(&f0.blocks[0])
             .iter()
             .filter(|i| matches!(
-                i,
-                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                **i,
+                temen_ir::Inst::CapCall { idx, .. } if {
+                    let c = f0.cap_call(idx);
+                    c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                }
             ))
             .count(),
         0,
@@ -9148,13 +9148,16 @@ int main(void) {
         temen_run::is_named_powerbox_entry(&m),
         "a JIT-builtin program must produce a powerbox entry"
     );
+    let f0 = &m.funcs[0];
     assert_eq!(
-        m.funcs[0].blocks[0]
-            .insts
+        f0.insts_of(&f0.blocks[0])
             .iter()
             .filter(|i| matches!(
-                i,
-                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                **i,
+                temen_ir::Inst::CapCall { idx, .. } if {
+                    let c = f0.cap_call(idx);
+                    c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                }
             ))
             .count(),
         0,
@@ -9259,13 +9262,16 @@ fn vm_jit_threads_demo() {
         return;
     };
     let t = temen_llvm::translate_ll_path(&bc).expect("translate bitcode");
+    let f0 = &t.module.funcs[0];
     assert_eq!(
-        t.module.funcs[0].blocks[0]
-            .insts
+        f0.insts_of(&f0.blocks[0])
             .iter()
             .filter(|i| matches!(
-                i,
-                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                **i,
+                temen_ir::Inst::CapCall { idx, .. } if {
+                    let c = f0.cap_call(idx);
+                    c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                }
             ))
             .count(),
         0,
@@ -9350,13 +9356,16 @@ int main(void) {
             "{gone} is dynamic-mode (call.cap) — it must not be a manifest import: {imports:?}"
         );
     }
+    let f0 = &m.funcs[0];
     assert_eq!(
-        m.funcs[0].blocks[0]
-            .insts
+        f0.insts_of(&f0.blocks[0])
             .iter()
             .filter(|i| matches!(
-                i,
-                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                **i,
+                temen_ir::Inst::CapCall { idx, .. } if {
+                    let c = f0.cap_call(idx);
+                    c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 2
+                }
             ))
             .count(),
         0,
@@ -16605,17 +16614,17 @@ entry:
         .module;
     let deint = &m_inter.funcs[0];
     assert!(
-        deint.blocks.iter().any(|b| b
+        deint
             .insts
             .iter()
-            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
+            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. })),
         "interleaved <8 x i64> → <2 x i64> must lower to native Shuffle"
     );
     assert!(
-        !deint.blocks.iter().any(|b| b
+        !deint
             .insts
             .iter()
-            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. }))),
+            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. })),
         "interleaved <8 x i64> → <2 x i64> must not scalarize with ExtractLane"
     );
 
@@ -16655,7 +16664,7 @@ declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
         .module;
     let rt = &m_conv.funcs[0];
     assert!(
-        rt.blocks.iter().any(|b| b.insts.iter().any(|i| {
+        rt.insts.iter().any(|i| {
             matches!(
                 i,
                 temen_ir::Inst::VUn {
@@ -16663,17 +16672,16 @@ declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
                     ..
                 }
             )
-        })) && rt.blocks.iter().any(|b| b
+        }) && rt
             .insts
             .iter()
-            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. }))),
+            .any(|i| matches!(i, temen_ir::Inst::Shuffle { .. })),
         "4x widen+narrow must emit native VWiden + Shuffle"
     );
     assert!(
-        !rt.blocks.iter().any(|b| b
-            .insts
+        !rt.insts
             .iter()
-            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. }))),
+            .any(|i| matches!(i, temen_ir::Inst::ExtractLane { .. })),
         "4x widen+narrow must not explode to ExtractLane"
     );
 

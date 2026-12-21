@@ -15,7 +15,7 @@
 #![allow(dead_code)]
 
 use crate::capture::{self as peval_capture, Located, TargetDesc};
-use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
@@ -233,13 +233,11 @@ pub fn auto_rolled(m: &Module, script: &str) -> AutoRolled {
     // mark them `deopt_targets`. A straight-line integer chunk enters none of them, so this is inert
     // there (the fast path below handles it with no carry at all).
     let callees = |f: &Func| -> Vec<u32> {
-        f.blocks
+        f.insts
             .iter()
-            .flat_map(|b| {
-                b.insts.iter().filter_map(|i| match i {
-                    Inst::Call { func, .. } => Some(*func),
-                    _ => None,
-                })
+            .filter_map(|i| match i {
+                Inst::Call { func, .. } => Some(*func),
+                _ => None,
             })
             .collect()
     };
@@ -284,12 +282,13 @@ pub fn auto_rolled(m: &Module, script: &str) -> AutoRolled {
     // The cold-arm blocks of `luaV_execute`: those calling an error raiser (not the recursive
     // `luaV_execute` self-call — that is the OP_CALL path). Deopting *only* these folds `%` / `//` on
     // the hot path and sends the actual error case to the baseline.
-    let deopt_blocks: Vec<u32> = m.funcs[luav as usize]
+    let luav_f = &m.funcs[luav as usize];
+    let deopt_blocks: Vec<u32> = luav_f
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, b)| {
-            b.insts.iter().any(|i| {
+            luav_f.insts_of(b).iter().any(|i| {
                 matches!(i, Inst::Call { func, .. } if *func != luav && is_raiser[*func as usize])
             })
         })
@@ -408,27 +407,24 @@ pub fn with_readback(
     let call_args: Vec<u32> = (0..nparams as u32).collect();
     let addr_v = nparams as u32;
     let load_v = nparams as u32 + 1;
-    m.funcs.push(Func {
-        params: params.clone(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![
-                Inst::ConstI64(read_addr as i64),
-                Inst::Call {
-                    func: entry,
-                    args: call_args.into(),
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: addr_v,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![load_v]),
-        }],
-    });
+    let mut f = Func::new(params.clone(), vec![ValType::I64]);
+    let call = f.call(entry, &call_args);
+    let ret = f.ret(&[load_v]);
+    f.push_block(
+        0,
+        &params,
+        &[
+            Inst::ConstI64(read_addr as i64),
+            call,
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: addr_v,
+                offset: 0,
+            },
+        ],
+        ret,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 

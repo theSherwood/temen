@@ -8,8 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    data_funcref_targets, errno, offset_func_indices, Block, ConvOp, Data, Export, Func, FuncIdx,
-    Inst, Memory, Module, StoreOp, Terminator, ValIdx, ValType,
+    data_funcref_targets, errno, offset_func_indices, ConvOp, Data, Export, Func, FuncIdx, Inst,
+    Memory, Module, StoreOp, Terminator, ValIdx, ValType,
 };
 
 /// Sentinel handle in a §14 spawn grant record (`VM_EMPTY`, #2219) that intentionally leaves an
@@ -707,19 +707,13 @@ pub fn child_image_at(program: &Module, entry: FuncIdx) -> Result<Module, String
     }
     let mut image = program.clone();
     let n = ef.params.len() as ValIdx;
-    image.funcs[0] = Func {
-        params: ef.params.clone(),
-        results: ef.results.clone(),
-        blocks: vec![Block {
-            parent: 0,
-            params: ef.params.clone(),
-            insts: vec![Inst::Call {
-                func: entry,
-                args: (0..n).collect(),
-            }],
-            term: Terminator::Return((n..n + ef.results.len() as ValIdx).collect()),
-        }],
-    };
+    let mut boot = Func::new(ef.params.clone(), ef.results.clone());
+    let call_args: Vec<ValIdx> = (0..n).collect();
+    let ret_vals: Vec<ValIdx> = (n..n + ef.results.len() as ValIdx).collect();
+    let call = boot.call(entry, &call_args);
+    let term = boot.ret(&ret_vals);
+    boot.push_block(0, &ef.params, &[call], term);
+    image.funcs[0] = boot;
     image
         .exports
         .retain(|e| e.func != 0 && e.name != CHILD_EXPORT);
@@ -735,14 +729,17 @@ pub fn child_image_at(program: &Module, entry: FuncIdx) -> Result<Module, String
 /// `thread.spawn` or `return_call`, an impl-export op, or a recorded data funcref slot — the places
 /// `offset_func_indices` rewrites.
 fn references_func(m: &Module, f: FuncIdx) -> bool {
-    let in_code = m.funcs.iter().flat_map(|func| &func.blocks).any(|b| {
-        b.insts.iter().any(|i| {
+    let in_code = m.funcs.iter().any(|func| {
+        func.iter_insts().any(|i| {
             matches!(
                 i,
                 Inst::Call { func, .. } | Inst::RefFunc { func } | Inst::ThreadSpawn { func, .. }
                     if *func == f
             )
-        }) || matches!(&b.term, Terminator::ReturnCall { func, .. } if *func == f)
+        }) || func
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.term, Terminator::ReturnCall { func, .. } if *func == f))
     });
     in_code
         || m.impl_exports.iter().any(|e| e.ops.contains(&f))
@@ -787,9 +784,6 @@ fn synth_start(
     }
     let results = ef.results.clone();
 
-    // Globals/data live at/above STACK_PAGE; the data stack starts page-aligned above the highest
-    // segment. The window must cover it plus the data-stack reserve — grow the declared memory to
-    // fit (never shrink); beyond the mapped window is the faulting guard region (§5).
     let entry_sp = powerbox_entry_sp(&module);
     let top = entry_sp + POWERBOX_STACK_RESERVE;
     let need_log2 = (64 - (top - 1).leading_zeros()) as u8;
@@ -797,25 +791,18 @@ fn synth_start(
         .memory
         .map_or(need_log2, |m| m.size_log2.max(need_log2));
     module.memory = Some(Memory { size_log2 });
-    // The guest heap (when the program allocates) begins at the window's mapped boundary and grows
-    // up into the reserved tail via `Memory.map`.
     let heap_base = seed_heap.then(|| 1u64 << size_log2);
 
-    // Every existing funcidx (code, exports, impl-export ops, debug info) shifts up by one — the
-    // prepended `_start` becomes function 0.
     offset_func_indices(&mut module, 1);
     let mut insts: Vec<Inst> = Vec::new();
-    // A child `_start`'s one param (the ignored starter capability) is value 0.
     let params = if child {
         vec![ValType::I64]
     } else {
         Vec::new()
     };
+    let mut start_fn = Func::new(params.clone(), Vec::new());
     let mut next: ValIdx = params.len() as ValIdx;
     if let Some(hb) = heap_base {
-        // #1094: the heap bump words live in the guard's scratch page at `guard + BRK`/`TOP`
-        // (the whole page-0 scratch relocated up one NULL guard, as temen-leng/-dap/-llvm read it),
-        // so seed them there — a raw `[32, 40]` store would fault in the unmapped `[0, guard)`.
         for off in [POWERBOX_HEAP_BRK, POWERBOX_HEAP_TOP] {
             insts.push(Inst::ConstI64((POWERBOX_NULL_GUARD + off) as i64));
             let addr = next;
@@ -831,9 +818,6 @@ fn synth_start(
             });
         }
     }
-    // A paramless entry establishes its own `sp` (it is a frontend `_start`), so don't materialize
-    // one — an unused const would be dead weight in the bootstrap and `next` must stay in step with
-    // the values actually pushed, since the call's result is read back as `next`.
     let args = if entry_takes_sp {
         insts.push(Inst::ConstI64(entry_sp as i64));
         let sp = next;
@@ -842,40 +826,26 @@ fn synth_start(
     } else {
         Vec::new()
     };
-    insts.push(Inst::Call {
-        func: entry + 1,
-        args: args.into(),
-    });
-    // The entry's single result (if any) is value `next`, appended by the call. A child returns it
-    // as the i64 status `join` reads: widened from i32, or 0 for an entry with none.
+    let call = start_fn.call(entry + 1, &args);
+    insts.push(call);
     let (results, term) = match (child, results.as_slice()) {
-        (false, []) => (results, Terminator::Return(vec![])),
-        (false, _) | (true, [ValType::I64]) => (results, Terminator::Return(vec![next])),
+        (false, []) => (results, start_fn.ret(&[])),
+        (false, _) | (true, [ValType::I64]) => (results, start_fn.ret(&[next])),
         (true, []) => {
             insts.push(Inst::ConstI64(0));
-            (vec![ValType::I64], Terminator::Return(vec![next]))
+            (vec![ValType::I64], start_fn.ret(&[next]))
         }
         (true, _) => {
             insts.push(Inst::Convert {
                 op: ConvOp::ExtendI32U,
                 a: next,
             });
-            (vec![ValType::I64], Terminator::Return(vec![next + 1]))
+            (vec![ValType::I64], start_fn.ret(&[next + 1]))
         }
     };
-    module.funcs.insert(
-        0,
-        Func {
-            params: params.clone(),
-            results,
-            blocks: vec![Block {
-                parent: 0,
-                params,
-                insts,
-                term,
-            }],
-        },
-    );
+    start_fn.results = results;
+    start_fn.push_block(0, &params, &insts, term);
+    module.funcs.insert(0, start_fn);
     // Expose the bootstrap as a named export so an embedder reaches it by name (`call("_start")`),
     // not by a magic funcidx. The frontend's own entry export (e.g. "main") survives, shifted.
     module.exports.push(Export {

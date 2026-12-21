@@ -1856,8 +1856,10 @@ block 2 (vn0: i32, vt: i32) {
         .iter()
         .position(|f| {
             f.blocks.len() == 1
-                && f.blocks[0].insts.len() == 1
-                && matches!(f.blocks[0].insts[0], temen_ir::Inst::MemoryNotify { .. })
+                && matches!(
+                    f.insts_of(&f.blocks[0]),
+                    [temen_ir::Inst::MemoryNotify { .. }]
+                )
         })
         .expect("outlined MemoryNotify wrapper") as u32;
     let (_, emitted) = temen_wasm_jit::compile_module_tierup_b2(

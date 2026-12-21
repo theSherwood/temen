@@ -9,9 +9,7 @@
 
 use temen_encode::{decode_module, encode_module};
 use temen_interp::Value;
-use temen_ir::{
-    BinOp, Block, Data, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType,
-};
+use temen_ir::{BinOp, Data, Func, Inst, IntTy, LoadOp, Memory, Module, Terminator, ValType};
 use temen_jit::JitOutcome;
 use temen_peval::{specialize, SpecArg};
 use temen_verify::verify_module;
@@ -45,69 +43,60 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let load = |op, addr, offset| Inst::Load { op, addr, offset };
 
-    let entry = Block {
-        parent: 0,
-        params: vec![i64t()],                              // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t()], // acc, pc, input
-        insts: vec![
+    let mut f = Func::new(vec![i64t()], vec![i64t()]);
+    // entry (block 0)
+    let t0 = f.br(1, &[1, 2, 0]);
+    f.push_block(
+        0,
+        &[i64t()],                               // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
+        t0,
+    );
+    // header (block 1)
+    let e_halt = (2, f.push_vals(&[0]));
+    let e_seti = (3, f.push_vals(&[0, 1, 6, 2]));
+    let e_addi = (4, f.push_vals(&[0, 1, 6, 2]));
+    let e_addin = (5, f.push_vals(&[0, 1, 6, 2]));
+    let e_muli = (6, f.push_vals(&[0, 1, 6, 2]));
+    let targets = f.push_edges(&[e_halt, e_seti, e_addi, e_addin, e_muli]);
+    let default = (2, f.push_vals(&[0]));
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t()], // acc, pc, input
+        &[
             Inst::ConstI64(16384), // 3: base (program window above the #1094 NULL guard)
             add(3, 1),             // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1), // 6: imm
         ],
-        term: Terminator::BrTable {
+        Terminator::BrTable {
             idx: 5,
-            targets: vec![
-                (2, vec![0]),          // HALT  -> halt(acc)
-                (3, vec![0, 1, 6, 2]), // SETI
-                (4, vec![0, 1, 6, 2]), // ADDI
-                (5, vec![0, 1, 6, 2]), // ADDIN
-                (6, vec![0, 1, 6, 2]), // MULI
-            ],
-            default: (2, vec![0]),
+            targets,
+            default,
         },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![i64t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+    );
+    // halt (block 2)
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[i64t()], &[], t2);
+    // seti (block 3)
+    let t3 = f.br(1, &[2, 5, 3]); // header(imm, npc, input)
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t(), i64t()],
+        &[Inst::ConstI64(9), add(1, 4)],
+        t3,
+    );
     // pc += 9 then loop; new accumulator is at `nacc_idx`.
-    let step = |acc_update: Vec<Inst>, nacc_idx: u32| Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()], // acc, pc, imm, input
-        insts: {
-            let mut v = acc_update;
-            v.push(Inst::ConstI64(9));
-            v.push(add(1, nacc_idx + 1)); // npc = pc + 9
-            v
-        },
-        term: Terminator::Br {
-            target: 1,
-            args: vec![nacc_idx, nacc_idx + 2, 3],
-        },
+    let push_step = |f: &mut Func, mut insts: Vec<Inst>, nacc_idx: u32| {
+        insts.push(Inst::ConstI64(9));
+        insts.push(add(1, nacc_idx + 1)); // npc = pc + 9
+        let term = f.br(1, &[nacc_idx, nacc_idx + 2, 3]);
+        f.push_block(0, &[i64t(), i64t(), i64t(), i64t()], &insts, term);
     };
-    let seti = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()],
-        insts: vec![Inst::ConstI64(9), add(1, 4)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![2, 5, 3], // header(imm, npc, input)
-        },
-    };
-    let addi = step(vec![add(0, 2)], 4); // acc + imm
-    let addin = step(vec![add(0, 3)], 4); // acc + input
-    let muli = step(
+    push_step(&mut f, vec![add(0, 2)], 4); // addi: acc + imm
+    push_step(&mut f, vec![add(0, 3)], 4); // addin: acc + input
+    push_step(
+        &mut f,
         vec![Inst::IntBin {
             ty: IntTy::I64,
             op: BinOp::Mul,
@@ -118,11 +107,7 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     );
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![i64t()],
-            results: vec![i64t()],
-            blocks: vec![entry, header, halt, seti, addi, addin, muli],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard

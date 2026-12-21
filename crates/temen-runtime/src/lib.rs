@@ -1021,9 +1021,10 @@ pub fn module_needs_freeze_stubs(module: &Module, cfg: &RunConfig) -> bool {
     }
     for f in &module.funcs {
         for b in &f.blocks {
-            for inst in &b.insts {
+            for inst in f.insts_of(b) {
                 match inst {
-                    temen_ir::Inst::CapCall(c) => {
+                    temen_ir::Inst::CapCall { idx, .. } => {
+                        let c = f.cap_call(*idx);
                         let needs = if c.type_id == temen_ir::CAP_SELF_TYPE_ID {
                             (c.op & 0xFF) == temen_ir::self_op::CLONE_CALLER
                         } else {
@@ -1034,7 +1035,7 @@ pub fn module_needs_freeze_stubs(module: &Module, cfg: &RunConfig) -> bool {
                             return true;
                         }
                     }
-                    temen_ir::Inst::CallImport(_) | temen_ir::Inst::CallImportDyn(_) => {
+                    temen_ir::Inst::CallImport { .. } | temen_ir::Inst::CallImportDyn { .. } => {
                         return true;
                     }
                     _ => {}
@@ -1727,20 +1728,14 @@ pub fn exit_values(exit: &ContextExit) -> Option<&[i64]> {
 #[cfg(test)]
 mod freezable_gate_tests {
     use super::*;
-    use temen_ir::{Block, CapCall, Func, Inst, Terminator, ValType};
+    use temen_ir::{Func, ValType};
 
     fn pure_compute_module() -> Module {
         let mut m = Module::default();
-        m.funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                params: vec![ValType::I64],
-                parent: 0,
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            }],
-        });
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let ret = f.ret(&[0]);
+        f.push_block(0, &[ValType::I64], &[], ret);
+        m.funcs.push(f);
         m
     }
 
@@ -1773,27 +1768,25 @@ mod freezable_gate_tests {
         assert!(module_needs_freeze_stubs(&pure, &with_fa));
 
         let mut with_clone = pure.clone();
-        with_clone.funcs[0].blocks[0]
-            .insts
-            .push(Inst::CapCall(Box::new(CapCall {
-                handle: 0,
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: temen_ir::self_op::CLONE_CALLER,
-                sig: 0,
-                args: Box::new([]),
-            })));
+        {
+            let f = &mut with_clone.funcs[0];
+            let inst = f.cap_call_inst(
+                temen_ir::CAP_SELF_TYPE_ID,
+                temen_ir::self_op::CLONE_CALLER,
+                0,
+                0,
+                &[],
+            );
+            f.blocks[0].insts = f.push_insts(&[inst]);
+        }
         assert!(module_needs_freeze_stubs(&with_clone, &non_durable));
 
         let mut with_host_cap = pure.clone();
-        with_host_cap.funcs[0].blocks[0]
-            .insts
-            .push(Inst::CapCall(Box::new(CapCall {
-                handle: 0,
-                type_id: 1000,
-                op: 0,
-                sig: 0,
-                args: Box::new([]),
-            })));
+        {
+            let f = &mut with_host_cap.funcs[0];
+            let inst = f.cap_call_inst(1000, 0, 0, 0, &[]);
+            f.blocks[0].insts = f.push_insts(&[inst]);
+        }
         assert!(module_needs_freeze_stubs(&with_host_cap, &non_durable));
     }
 

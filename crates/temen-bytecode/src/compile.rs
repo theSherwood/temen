@@ -1122,7 +1122,7 @@ fn compile_func(
         let r = |v: ValIdx| v;
 
         let defs = &val_def_inst[vlo as usize..vhi as usize];
-        for (ii, inst) in b.insts.iter().enumerate() {
+        for (ii, inst) in f.insts_of(b).iter().enumerate() {
             let target_def = (ii as u32).saturating_add(1);
             let mut nres = 0u32;
             while defs.get(cursor + nres as usize) == Some(&target_def) {
@@ -1617,7 +1617,7 @@ fn compile_func(
                 Inst::SetJmp { buf } => BcOp::SetJmp { dst, buf: r(*buf) },
 
                 Inst::Call { func, args } => {
-                    let (args_start, args_len) = push_args(&mut arg_regs, args);
+                    let (args_start, args_len) = push_args(&mut arg_regs, f.vals(*args));
                     BcOp::Call {
                         dst,
                         nresults: nres as u8,
@@ -1626,21 +1626,22 @@ fn compile_func(
                         args_len,
                     }
                 }
-                Inst::CallIndirect(c) => {
-                    let ft = func_sig(m, c.ty)?;
-                    let (args_start, args_len) = push_args(&mut arg_regs, &c.args);
+                Inst::CallIndirect { ty, idx, args } => {
+                    let ft = func_sig(m, *ty)?;
+                    let (args_start, args_len) = push_args(&mut arg_regs, f.vals(*args));
                     BcOp::CallIndirect {
                         dst,
                         nresults: ft.results.len() as u8,
                         expected_type: TypeId::of_func_type(ft),
-                        idx: r(c.idx),
+                        idx: r(*idx),
                         args_start,
                         args_len,
                     }
                 }
-                Inst::CapCall(c) => {
-                    let ft = func_sig(m, c.sig)?;
-                    let (args_start, args_len) = push_args(&mut arg_regs, &c.args);
+                Inst::CapCall { sig, idx } => {
+                    let c = f.cap_call(*idx);
+                    let ft = func_sig(m, *sig)?;
+                    let (args_start, args_len) = push_args(&mut arg_regs, f.vals(c.args));
                     BcOp::CapCall {
                         dst,
                         nresults: ft.results.len() as u8,
@@ -1686,7 +1687,7 @@ fn compile_func(
                 },
                 Inst::Shuffle { lanes, a, b } => {
                     let lanes_idx = v128_pool.len() as u32;
-                    v128_pool.push(**lanes);
+                    v128_pool.push(*f.shuffle(*lanes));
                     BcOp::Shuffle {
                         dst,
                         lanes_idx,
@@ -1849,42 +1850,44 @@ fn compile_func(
 
                 // Import and reflection ops (Stage 2b, #3201) — lower directly to `BcOp::CapCall`
                 // using `temen_ir`'s canonical wire packings (matching `temen-jit` and `temen-interp`).
-                Inst::CallImport(c) => {
+                Inst::CallImport { import, op, args } => {
                     let ft = m
-                        .import_op_sig(c.import, c.op)
-                        .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                        .import_op_sig(*import, *op)
+                        .ok_or(CompileError::InvalidTypeRef(*import))?;
+                    let args = f.vals(*args);
                     let args_start = arg_regs.len() as u32;
-                    for &a in &c.args {
+                    for &a in args {
                         arg_regs.push(r(a));
                     }
                     BcOp::CapCall {
                         dst,
                         nresults: ft.results.len() as u8,
                         type_id: CAP_IMPORT_TYPE_ID,
-                        op: c.import | (c.op << 16),
+                        op: *import | (*op << 16),
                         handle: CAP_NO_HANDLE,
                         args_start,
-                        args_len: c.args.len() as u16,
+                        args_len: args.len() as u16,
                     }
                 }
-                Inst::CallSym(c) => {
+                Inst::CallSym { import, args, .. } => {
                     let ft = m
-                        .import_op_sig(c.import, 0)
-                        .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                        .import_op_sig(*import, 0)
+                        .ok_or(CompileError::InvalidTypeRef(*import))?;
+                    let args = f.vals(*args);
                     let args_start = arg_regs.len() as u32;
-                    for &a in &c.args {
+                    for &a in args {
                         arg_regs.push(r(a));
                     }
                     if let Some(pi) = pic_index {
                         let &sym_idx = pi
                             .call_sym_idx
-                            .get(&c.import)
-                            .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                            .get(import)
+                            .ok_or(CompileError::InvalidTypeRef(*import))?;
                         BcOp::PicCallSym {
                             dst,
                             sym_idx,
                             args_start,
-                            args_len: c.args.len() as u16,
+                            args_len: args.len() as u16,
                             nresults: ft.results.len() as u8,
                         }
                     } else {
@@ -1892,30 +1895,36 @@ fn compile_func(
                             dst,
                             nresults: ft.results.len() as u8,
                             type_id: CAP_IMPORT_TYPE_ID,
-                            op: c.import,
+                            op: *import,
                             handle: CAP_NO_HANDLE,
                             args_start,
-                            args_len: c.args.len() as u16,
+                            args_len: args.len() as u16,
                         }
                     }
                 }
-                Inst::CallImportDyn(c) => {
+                Inst::CallImportDyn {
+                    ty,
+                    op,
+                    handle,
+                    args,
+                } => {
                     let ft = m
-                        .interface_ops(c.ty)
-                        .and_then(|v| v.get(c.op as usize).copied())
-                        .ok_or(CompileError::InvalidTypeRef(c.ty))?;
+                        .interface_ops(*ty)
+                        .and_then(|v| v.get(*op as usize).copied())
+                        .ok_or(CompileError::InvalidTypeRef(*ty))?;
+                    let args = f.vals(*args);
                     let args_start = arg_regs.len() as u32;
-                    for &a in &c.args {
+                    for &a in args {
                         arg_regs.push(r(a));
                     }
                     BcOp::CapCall {
                         dst,
                         nresults: ft.results.len() as u8,
                         type_id: CAP_DYN_TYPE_ID,
-                        op: c.ty | (c.op << 16),
-                        handle: r(c.handle),
+                        op: *ty | (*op << 16),
+                        handle: r(*handle),
                         args_start,
-                        args_len: c.args.len() as u16,
+                        args_len: args.len() as u16,
                     }
                 }
                 Inst::ExportHandle { export } => BcOp::CapCall {
@@ -1975,21 +1984,21 @@ fn compile_func(
                         return Err(CompileError::Unsupported("link-form op"));
                     }
                 }
-                Inst::DataSym(d) => {
+                Inst::DataSym { name, addend, tls } => {
                     let Some(pi) = pic_index else {
                         return Err(CompileError::Unsupported("link-form op"));
                     };
-                    let name = core::str::from_utf8(&d.name)
+                    let name = core::str::from_utf8(f.sym(*name))
                         .unwrap_or_default()
                         .to_string();
                     let &sym_idx = pi
                         .data_sym_idx
-                        .get(&(name, d.tls))
+                        .get(&(name, *tls))
                         .ok_or(CompileError::Unsupported("data.sym"))?;
                     BcOp::PicDataSym {
                         dst,
                         sym_idx,
-                        addend: d.addend,
+                        addend: *addend,
                     }
                 }
                 Inst::DataTop => {
@@ -2003,7 +2012,7 @@ fn compile_func(
                     let Some(pi) = pic_index else {
                         return Err(CompileError::Unsupported("link-form op"));
                     };
-                    let key = core::str::from_utf8(name).unwrap_or_default();
+                    let key = core::str::from_utf8(f.sym(*name)).unwrap_or_default();
                     let &sym_idx = pi
                         .ref_sym_idx
                         .get(key)
@@ -2023,7 +2032,7 @@ fn compile_func(
                     &mut moves,
                     bi as u32,
                     *target,
-                    args,
+                    f.vals(*args),
                 );
                 BcOp::Br { edge }
             }
@@ -2040,7 +2049,7 @@ fn compile_func(
                     &mut moves,
                     bi as u32,
                     *then_blk,
-                    then_args,
+                    f.vals(*then_args),
                 );
                 let else_edge = push_edge(
                     &mut edges,
@@ -2048,7 +2057,7 @@ fn compile_func(
                     &mut moves,
                     bi as u32,
                     *else_blk,
-                    else_args,
+                    f.vals(*else_args),
                 );
                 BcOp::BrIf {
                     cond: r(*cond),
@@ -2062,14 +2071,15 @@ fn compile_func(
                 default,
             } => {
                 let edges_start = edges.len() as u32;
-                for (t_blk, t_args) in targets {
+                let tslice = f.edges(*targets);
+                for &(t_blk, t_args) in tslice {
                     push_edge(
                         &mut edges,
                         edge_targets,
                         &mut moves,
                         bi as u32,
-                        *t_blk,
-                        t_args,
+                        t_blk,
+                        f.vals(t_args),
                     );
                 }
                 let default_edge = push_edge(
@@ -2078,24 +2088,24 @@ fn compile_func(
                     &mut moves,
                     bi as u32,
                     default.0,
-                    &default.1,
+                    f.vals(default.1),
                 );
                 BcOp::BrTable {
                     idx: r(*idx),
                     edges_start,
-                    edges_len: targets.len() as u32,
+                    edges_len: tslice.len() as u32,
                     default_edge,
                 }
             }
             Terminator::Return(vals) => {
-                let (vals_start, vals_len) = push_args(&mut arg_regs, vals);
+                let (vals_start, vals_len) = push_args(&mut arg_regs, f.vals(*vals));
                 BcOp::Return {
                     vals_start,
                     vals_len,
                 }
             }
             Terminator::ReturnCall { func, args } => {
-                let (args_start, args_len) = push_args(&mut arg_regs, args);
+                let (args_start, args_len) = push_args(&mut arg_regs, f.vals(*args));
                 BcOp::ReturnCall {
                     func: *func,
                     args_start,
@@ -2104,7 +2114,7 @@ fn compile_func(
             }
             Terminator::ReturnCallIndirect { ty, idx, args } => {
                 let ft = func_sig(m, *ty)?;
-                let (args_start, args_len) = push_args(&mut arg_regs, args);
+                let (args_start, args_len) = push_args(&mut arg_regs, f.vals(*args));
                 BcOp::ReturnCallIndirect {
                     expected_type: TypeId::of_func_type(ft),
                     idx: r(*idx),

@@ -541,35 +541,23 @@ block 0 (v0: i64) {
 fn verifier_rejects_forward_value_reference() {
     // Hand-build a module that names a value index not yet defined (the text parser
     // would refuse a forward name, so we construct the IR directly).
-    use temen_ir::{Block, Func, Module, Terminator, ValType};
+    use temen_ir::{Func, Module, ValType};
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let ret = f.ret(&[0]);
+    f.push_block(
+        0,
+        &[],
+        &[Inst::IntBin {
+            ty: IntTy::I32,
+            op: BinOp::Add,
+            a: 0,
+            b: 1,
+        }], // no values defined yet
+        ret,
+    );
     let m = Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
-        data_funcref_slots: Vec::new(),
-        tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::Add,
-                    a: 0,
-                    b: 1,
-                }], // no values defined yet
-                term: Terminator::Return(vec![0]),
-            }],
-        }],
-        memory: None,
-        data: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        data_exports: vec![],
-        impl_exports: vec![],
-        types: vec![],
-        debug_info: None,
+        funcs: vec![f],
+        ..Default::default()
     };
     assert!(matches!(
         verify_module(&m),
@@ -579,33 +567,13 @@ fn verifier_rejects_forward_value_reference() {
 
 #[test]
 fn verifier_rejects_bad_branch_target() {
-    use temen_ir::{Block, Func, Module, Terminator, ValType};
+    use temen_ir::{Func, Module, ValType};
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let br = f.br(7, &[]); // does not exist
+    f.push_block(0, &[], &[Inst::ConstI32(1)], br);
     let m = Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
-        data_funcref_slots: Vec::new(),
-        tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(1)],
-                term: Terminator::Br {
-                    target: 7, // does not exist
-                    args: vec![],
-                },
-            }],
-        }],
-        memory: None,
-        data: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        data_exports: vec![],
-        impl_exports: vec![],
-        types: vec![],
-        debug_info: None,
+        funcs: vec![f],
+        ..Default::default()
     };
     assert!(matches!(
         verify_module(&m),
@@ -615,30 +583,13 @@ fn verifier_rejects_bad_branch_target() {
 
 #[test]
 fn verifier_rejects_entry_param_mismatch() {
-    use temen_ir::{Block, Func, Module, Terminator, ValType};
+    use temen_ir::{Func, Module, ValType};
+    let mut f = Func::new(vec![ValType::I32], vec![]);
+    let ret = f.ret(&[]);
+    f.push_block(0, &[], &[], ret); // entry params must equal func params
     let m = Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
-        data_funcref_slots: Vec::new(),
-        tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![ValType::I32],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![], // entry params must equal func params
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
-        }],
-        memory: None,
-        data: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        data_exports: vec![],
-        impl_exports: vec![],
-        types: vec![],
-        debug_info: None,
+        funcs: vec![f],
+        ..Default::default()
     };
     assert!(matches!(
         verify_module(&m),
@@ -1119,33 +1070,14 @@ fn multi_result_call() {
 fn verifier_rejects_call_to_missing_function() {
     // Hand-built: the text parser can't bind results for an unknown callee arity, so
     // we construct the IR directly to exercise the verifier's range check.
-    use temen_ir::{Block, Func, Module, Terminator, ValType};
+    use temen_ir::{Func, Module, ValType};
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let call = f.call(9, &[0]); // does not exist
+    let ret = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[call], ret);
     let m = Module {
-        data_ptrs: Vec::new(),
-        data_funcrefs: Vec::new(),
-        data_funcref_slots: Vec::new(),
-        tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![Inst::Call {
-                    func: 9, // does not exist
-                    args: vec![0].into(),
-                }],
-                term: Terminator::Return(vec![0]),
-            }],
-        }],
-        memory: None,
-        data: Vec::new(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        data_exports: vec![],
-        impl_exports: vec![],
-        types: vec![],
-        debug_info: None,
+        funcs: vec![f],
+        ..Default::default()
     };
     assert!(matches!(
         verify_module(&m),

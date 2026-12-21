@@ -162,7 +162,7 @@ pub mod capcall {
 /// lowers on both interpreters and Cranelift and leaf-folds on the wasm-JIT; the process / serve /
 /// fork self-namespace ops carve out their real, narrower parity (the load-bearing honesty fix — a
 /// single `call.cap` row used to hide that the fork ops run only on the oracle).
-fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
+pub fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
     let self_ty = temen_ir::CAP_SELF_TYPE_ID;
     let leaf = cell(Status::Declines, LEAF);
     match (type_id, op) {
@@ -274,23 +274,20 @@ pub fn parity(inst: &Inst) -> [Cell; 4] {
         Inst::AtomicFence { .. } => row(F, F),
 
         // ---- Calls. Direct/indirect calls lower on both JITs. -----------------------------------
-        Inst::Call { .. } | Inst::CallIndirect(_) => row(F, F),
+        Inst::Call { .. } | Inst::CallIndirect { .. } => row(F, F),
         // `call.cap` is a **family**, not one op: generic host caps lower on both interpreters and
         // Cranelift's cap-call thunk, but the process/serve/fork self-namespace ops (encoded as
-        // `call.cap` sub-ops) have their own, narrower parity — the fork substrate runs only on the
-        // tree-walk oracle today. Classify by `(type_id, op)`. (INVARIANTS.md #9; FORK.md §8.5;
-        // ISSUES.md I36.)
-        Inst::CapCall(c) => {
-            let temen_ir::CapCall { type_id, op, .. } = &**c;
-            parity_capcall(*type_id, *op)
-        }
+        // `call.cap` sub-ops) have their own, narrower parity — classified by `(type_id, op)` via
+        // [`parity_capcall`] when pool metadata is available (`Op::cells`). Without pool context,
+        // classify as the generic host `call.cap` row. (INVARIANTS.md #9; FORK.md §8.5; ISSUES.md I36.)
+        Inst::CapCall { .. } => [F, F, F, cell(Status::Declines, LEAF)],
         // Other host-boundary calls / link forms: Cranelift emits a thunk (or `link` rewrites the
         // data-sym to an `i64.const` and the ref-sym to a `ref.func`); the wasm-JIT leaf-folds
         // every cap op underneath.
-        Inst::CallImport(_)
-        | Inst::CallImportDyn(_)
-        | Inst::CallSym(_)
-        | Inst::DataSym(_)
+        Inst::CallImport { .. }
+        | Inst::CallImportDyn { .. }
+        | Inst::CallSym { .. }
+        | Inst::DataSym { .. }
         | Inst::DataSelf { .. }
         | Inst::DataTop
         | Inst::RefSym { .. }

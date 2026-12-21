@@ -31,7 +31,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_stitch -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -86,9 +86,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 /// The precall branch block, its `ra` SSA index, and the **startfunc arm** — the branch target taken
 /// for a Lua callee (precall returned non-NULL), i.e. the frame-entry block the stitch deopts at.
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -99,10 +100,8 @@ fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
                 // The startfunc block re-derives the frame then falls into the shared setup chain; it
                 // is the arm whose block just forwards (a plain `Br`).
                 let is_startfunc = |t: u32| {
-                    matches!(
-                        m.funcs[luav as usize].blocks[t as usize].term,
-                        Terminator::Br { .. }
-                    ) && m.funcs[luav as usize].blocks[t as usize].insts.is_empty()
+                    matches!(f.blocks[t as usize].term, Terminator::Br { .. })
+                        && f.blocks[t as usize].insts.is_empty()
                 };
                 let sf = if is_startfunc(then_blk) {
                     then_blk
@@ -351,16 +350,10 @@ fn two_residuals_stitched_at_the_call_boundary() {
     // index N. The identity carry keeps it at N; residual A's entry replaces it afterwards. ----
     let handler_idx = m.funcs.len() as u32;
     let mut m_padded = m.clone();
-    m_padded.funcs.push(Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![],
-            term: Terminator::Return(vec![]),
-        }],
-    });
+    let mut ph = Func::new(vec![], vec![]);
+    let ret = ph.ret(&[]);
+    ph.push_block(0, &[], &[], ret);
+    m_padded.funcs.push(ph);
     let mut overlays_b = vec![
         (l, slice(&w, l, LUA_STATE_SIZE)),
         (stack_lo, slice(&w, stack_lo, stack_len)),
@@ -433,19 +426,11 @@ fn two_residuals_stitched_at_the_call_boundary() {
     r.funcs[handler_idx as usize] = entry_a;
     r.imports = m.imports.clone();
     r.types = m.types.clone();
-    r.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry_b,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry_b, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    r.funcs[luav as usize] = wf;
     temen_verify::verify_module(&r).expect("stitched module verifies");
     let base = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).expect("baseline");
     let emb = temen_run::run_powerbox(&r, SCRIPT.as_bytes()).expect("stitched");

@@ -276,7 +276,7 @@ fn dispatch_insts(m: &Module) -> usize {
     let mut n = 0;
     for f in &m.funcs {
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in f.insts_of(b) {
                 if matches!(
                     i,
                     Inst::Load {

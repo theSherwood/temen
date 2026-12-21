@@ -40,10 +40,10 @@ fn link_and_run(resolver: impl FnMut(&str) -> Option<Resolved>, args: &[i32]) ->
     assert!(linked.imports.is_empty(), "imports lowered away");
     // No CallImport survives; it became a direct Call.
     assert!(
-        linked.funcs[1].blocks[0]
-            .insts
+        linked.funcs[1]
+            .insts_of(&linked.funcs[1].blocks[0])
             .iter()
-            .all(|i| !matches!(i, temen_ir::Inst::CallImport(_))),
+            .all(|i| !matches!(i, temen_ir::Inst::CallImport { .. })),
         "the import must be lowered to a direct call"
     );
     temen_verify::verify_module(&linked).expect("verify linked module");
@@ -133,9 +133,10 @@ block 0 (v0: i32) {
     })
     .expect("resolve");
     // The import lowered to a call.cap (not a direct call).
-    assert!(linked.funcs[0].blocks[0].insts.iter().any(|i| matches!(
+    let f = &linked.funcs[0];
+    assert!(f.insts_of(&f.blocks[0]).iter().any(|i| matches!(
         i,
-        temen_ir::Inst::CapCall(c) if c.type_id == 0 && c.op == 1
+        temen_ir::Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == 0 && f.cap_call(*idx).op == 1
     )));
 }
 
@@ -281,7 +282,7 @@ block 0 (v0: i32) {
     ])
     .expect("link");
     assert_eq!(
-        linked.funcs[2].blocks[0].insts[0],
+        linked.funcs[2].insts_of(&linked.funcs[2].blocks[0])[0],
         temen_ir::Inst::RefFunc { func: 1 },
         "`ref.sym \"add\"` becomes `ref.func` of `add`'s merged index"
     );
@@ -381,9 +382,8 @@ fn cross_unit_data_symbol_resolves() {
         !linked
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i, temen_ir::Inst::DataSym(_))),
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(i, temen_ir::Inst::DataSym { .. })),
         "every data.sym is rewritten to a const at link"
     );
     temen_verify::verify_module(&linked).expect("verify");
@@ -695,13 +695,13 @@ block 0 (v0: i32, v1: i32) {
         temen_ir::resolve_imports_with(&m, |n| (n == "F").then_some(temen_ir::Resolved::Slot(1)))
             .expect("resolve to slot");
     // The import became a `call.dyn`, and the handle const was patched to the slot (1).
-    let insts = &linked.funcs[2].blocks[0].insts;
+    let insts = linked.funcs[2].insts_of(&linked.funcs[2].blocks[0]);
     assert!(
         matches!(insts[0], temen_ir::Inst::ConstI32(1)),
         "handle const patched to slot 1"
     );
     assert!(
-        matches!(insts[1], temen_ir::Inst::CallIndirect(_)),
+        matches!(insts[1], temen_ir::Inst::CallIndirect { .. }),
         "import lowered to call.dyn, not a direct call"
     );
     temen_verify::verify_module(&linked).expect("verify");

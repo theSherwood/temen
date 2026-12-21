@@ -5,10 +5,7 @@
 //! aliasing/looping inputs that would expose an unsound forward.
 
 use temen_interp::{Trap, Value};
-use temen_ir::{
-    BinOp, Block, CmpOp, Data, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator,
-    ValType,
-};
+use temen_ir::{BinOp, CmpOp, Data, Func, Inst, IntTy, LoadOp, Memory, Module, StoreOp, ValType};
 use temen_opt::{optimize_module, optimize_module_with, OptConfig};
 use temen_verify::verify_module;
 
@@ -76,8 +73,7 @@ fn subi(a: u32, b: u32) -> Inst {
 fn n_loads(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
         .filter(|i| matches!(i, Inst::Load { .. }))
         .count()
 }
@@ -111,27 +107,16 @@ fn check(m: &Module, args: &[Vec<Value>]) {
 fn sequential_reload_is_forwarded() {
     // b0(addr): x = mem[addr]; br b1(addr, x)
     // b1(addr2, x2): y = mem[addr2]; return x2 + y     // y redundant with b0's load
-    let f = Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64], // v0 = addr
-                insts: vec![loadi(0)],      // v1 = x
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // v0 = addr2, v1 = x2
-                insts: vec![loadi(0), addi(1, 2)],        // v2 = y, v3 = x2 + y
-                term: Terminator::Return(vec![3]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let t0 = f.br(1, &[0, 1]);
+    f.push_block(0, &[ValType::I64], &[loadi(0)], t0);
+    let t1 = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[loadi(0), addi(1, 2)],
+        t1,
+    );
     let m = module(f, 42);
     check(&m, &[vec![Value::I64(16384)]]);
     // Isolated: b1's reload is gone (b0's load remains, since intra-block forwarding is off here).
@@ -145,41 +130,20 @@ fn diamond_join_reload_is_forwarded() {
     // b0(addr,sel): x = mem[addr]; br_if sel -> b1(addr,x) else b2(addr,x)
     // b1 / b2: pass through to b3
     // b3(addr3, x3): y = mem[addr3]; return x3 + y     // y redundant — b0 dominates b3, no clobber
-    let thru = |t: u32| Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![],
-        term: Terminator::Br {
-            target: t,
-            args: vec![0, 1],
-        },
-    };
-    let f = Func {
-        params: vec![ValType::I64, ValType::I32], // addr, sel (br_if cond is i32)
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I32], // v0=addr, v1=sel
-                insts: vec![loadi(0)],                    // v2 = x
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 1,
-                    then_args: vec![0, 2],
-                    else_blk: 2,
-                    else_args: vec![0, 2],
-                },
-            },
-            thru(3), // b1 -> b3
-            thru(3), // b2 -> b3
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // v0=addr3, v1=x3
-                insts: vec![loadi(0), addi(1, 2)],        // v2 = y, v3 = x3 + y
-                term: Terminator::Return(vec![3]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I64, ValType::I32], vec![ValType::I64]);
+    let t0 = f.br_if(1, 1, &[0, 2], 2, &[0, 2]);
+    f.push_block(0, &[ValType::I64, ValType::I32], &[loadi(0)], t0);
+    let t1 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t1);
+    let t2 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t2);
+    let t3 = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[loadi(0), addi(1, 2)],
+        t3,
+    );
     let m = module(f, 7);
     let args: Vec<Vec<Value>> = [0i32, 1]
         .iter()
@@ -203,36 +167,23 @@ fn a_store_between_blocks_forwarding() {
     // b0(addr,other): x = mem[addr]; br b1(addr, other, x)
     // b1(addr2, other2, x2): mem[other2] = 99; br b2(addr2, x2)   // may-alias store — clobbers
     // b2(addr3, x3): y = mem[addr3]; return x3 + y                // must NOT forward
-    let f = Func {
-        params: vec![ValType::I64, ValType::I64], // addr, other
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // v0=addr, v1=other
-                insts: vec![loadi(0)],                    // v2 = x
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1, 2],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64, ValType::I64], // addr2, other2, x2
-                insts: vec![Inst::ConstI64(99), storei(1, 3)],          // mem[other2] = 99
-                term: Terminator::Br {
-                    target: 2,
-                    args: vec![0, 2],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // addr3, x3
-                insts: vec![loadi(0), addi(1, 2)],        // v2 = y, v3 = x3 + y
-                term: Terminator::Return(vec![3]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let t0 = f.br(1, &[0, 1, 2]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[loadi(0)], t0);
+    let t1 = f.br(2, &[0, 2]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[Inst::ConstI64(99), storei(1, 3)],
+        t1,
+    );
+    let t2 = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[loadi(0), addi(1, 2)],
+        t2,
+    );
     let m = module(f, 42);
     // Aliasing (addr == other) is the case that would miscompile if the store were ignored.
     let args = vec![
@@ -259,51 +210,30 @@ fn load_in_a_loop_with_a_store_is_not_forwarded() {
     // b2(r): return r
     // The loop stores to addr each iteration, so mem[addr] changes; forwarding y to the dominating x0
     // (or across the back edge) would be unsound. The loop between them must make the pass bail.
-    let f = Func {
-        params: vec![ValType::I64, ValType::I64], // n, addr
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // v0=n, v1=addr
-                insts: vec![loadi(1)],                    // v2 = x0
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![0, 1, 2],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64, ValType::I64], // i, addr2, prev
-                insts: vec![
-                    loadi(1),          // v3 = y = mem[addr2]
-                    storei(1, 0),      // mem[addr2] = i
-                    Inst::ConstI64(1), // v4
-                    subi(0, 4),        // v5 = i - 1
-                    Inst::ConstI64(0), // v6
-                    Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: CmpOp::Ne,
-                        a: 5,
-                        b: 6,
-                    }, // v7 = i2 != 0
-                ],
-                term: Terminator::BrIf {
-                    cond: 7,
-                    then_blk: 1,
-                    then_args: vec![5, 1, 3], // (i-1, addr2, y)
-                    else_blk: 2,
-                    else_args: vec![3], // exit with y
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I64], // r
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let t0 = f.br(1, &[0, 1, 2]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[loadi(1)], t0);
+    let t1 = f.br_if(7, 1, &[5, 1, 3], 2, &[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
+            loadi(1),          // v3 = y = mem[addr2]
+            storei(1, 0),      // mem[addr2] = i
+            Inst::ConstI64(1), // v4
+            subi(0, 4),        // v5 = i - 1
+            Inst::ConstI64(0), // v6
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 5,
+                b: 6,
+            }, // v7 = i2 != 0
         ],
-    };
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I64], &[], t2);
     let m = module(f, 42);
     // addr = 16384 (the initialized cell, above the #1094 NULL guard); a few trip counts.
     let args: Vec<Vec<Value>> = [1i64, 2, 5]
@@ -325,55 +255,32 @@ fn load_in_a_loop_with_a_store_is_not_forwarded() {
 /// [0,8)) blocks it (2 loads). The store's value is a const typed to match the op (i64 stores need an
 /// i64 value), materialized at v2 before the store.
 fn diamond_with_arm_store(op: StoreOp, offset: u64) -> Module {
-    let thru = |t: u32| Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64],
-        insts: vec![],
-        term: Terminator::Br {
-            target: t,
-            args: vec![0, 1],
-        },
-    };
     let konst = if matches!(op, StoreOp::I64) {
         Inst::ConstI64(0x1234)
     } else {
         Inst::ConstI32(0x1234)
     };
-    let f = Func {
-        params: vec![ValType::I64, ValType::I32], // p, sel
-        results: vec![ValType::I64],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I32],
-                insts: vec![loadi(0)], // v2 = a = mem[p+0]
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 1,
-                    then_args: vec![0, 2],
-                    else_blk: 2,
-                    else_args: vec![0, 2],
-                },
-            },
-            // b1: the arm carrying the store.
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // p, a
-                insts: vec![konst, store_off(op, 0, 2, offset)], // value v2, store addr = p = v0
-                term: Terminator::Br {
-                    target: 3,
-                    args: vec![0, 1],
-                },
-            },
-            thru(3), // b2: no store
-            Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // p3, a3
-                insts: vec![loadi(0), addi(1, 2)],        // v2 = d = mem[p3+0], v3 = a3 + d
-                term: Terminator::Return(vec![3]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I64, ValType::I32], vec![ValType::I64]);
+    let t0 = f.br_if(1, 1, &[0, 2], 2, &[0, 2]);
+    f.push_block(0, &[ValType::I64, ValType::I32], &[loadi(0)], t0);
+    // b1: the arm carrying the store.
+    let t1 = f.br(3, &[0, 1]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[konst, store_off(op, 0, 2, offset)],
+        t1,
+    );
+    // b2: no store
+    let t2 = f.br(3, &[0, 1]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &[], t2);
+    let t3 = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[loadi(0), addi(1, 2)],
+        t3,
+    );
     module(f, 5)
 }
 

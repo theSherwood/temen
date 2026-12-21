@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use temen_ir::{
-    Block, Data, DataExport, DataPtr, DataPtrTarget, Func, Inst, LoadOp, Memory, Module,
-    Terminator, ValType,
+    Data, DataExport, DataPtr, DataPtrTarget, Func, Inst, LoadOp, Memory, Module, ValType,
 };
 
 /// Unit A: data-only — exports `g_val`, an 8-byte little-endian 7 at unit-local offset 16384. This
@@ -36,6 +35,29 @@ fn unit_a() -> Module {
 /// a kernel that chases it — `data.self` → load the slot (yielding `&g_val`) → load the value.
 /// Exercises all three cross-unit data mechanisms through the binary object form at once.
 fn unit_b() -> Module {
+    let mut f = Func::new(vec![], vec![ValType::I64]);
+    let ret = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::DataSelf {
+                offset: 0,
+                tls: false,
+            }, // v0 = &slot (this unit's data base + 0)
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 0,
+                offset: 0,
+            }, // v1 = *v0 = &g_val (written by the data.ptr relocation)
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 1,
+                offset: 0,
+            }, // v2 = *v1 = 7
+        ],
+        ret,
+    );
     Module {
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
@@ -54,31 +76,7 @@ fn unit_b() -> Module {
         data_funcrefs: vec![],
         data_funcref_slots: Vec::new(),
         tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::DataSelf {
-                        offset: 0,
-                        tls: false,
-                    }, // v0 = &slot (this unit's data base + 0)
-                    Inst::Load {
-                        op: LoadOp::I64,
-                        addr: 0,
-                        offset: 0,
-                    }, // v1 = *v0 = &g_val (written by the data.ptr relocation)
-                    Inst::Load {
-                        op: LoadOp::I64,
-                        addr: 1,
-                        offset: 0,
-                    }, // v2 = *v1 = 7
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }
@@ -214,19 +212,17 @@ fn speed_link_micropython_validates_under_red_zone_3400() {
     // still compiles and validates every other `--opt:speed` function (including the culprit loop).
     #[cfg(not(unix))]
     for f in &mut linked.funcs {
-        let uses_setjmp = f.blocks.iter().any(|b| {
-            matches!(b.term, Terminator::LongJmp { .. })
-                || b.insts
-                    .iter()
-                    .any(|i| matches!(i, temen_ir::Inst::SetJmp { .. }))
-        });
+        let uses_setjmp = f
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, temen_ir::Terminator::LongJmp { .. }))
+            || f.insts
+                .iter()
+                .any(|i| matches!(i, temen_ir::Inst::SetJmp { .. }));
         if uses_setjmp {
-            f.blocks = vec![Block {
-                parent: 0,
-                params: f.params.clone(),
-                insts: vec![],
-                term: Terminator::Unreachable,
-            }];
+            let mut stub = temen_ir::Func::new(f.params.clone(), f.results.clone());
+            stub.push_block(0, &f.params, &[], temen_ir::Terminator::Unreachable);
+            *f = stub;
         }
     }
     let min_reserved_log2 = linked

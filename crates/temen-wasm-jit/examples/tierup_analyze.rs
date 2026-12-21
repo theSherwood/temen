@@ -16,7 +16,8 @@ fn func_insts(m: &Module, fi: usize) -> usize {
 
 /// A function has a loop iff some block branches back to an index `<= its own` (the fuel back-edge).
 fn has_loop(m: &Module, fi: usize) -> bool {
-    m.funcs[fi].blocks.iter().enumerate().any(|(k, b)| {
+    let f = &m.funcs[fi];
+    f.blocks.iter().enumerate().any(|(k, b)| {
         let k = k as u32;
         match &b.term {
             Terminator::Br { target, .. } => *target <= k,
@@ -25,7 +26,7 @@ fn has_loop(m: &Module, fi: usize) -> bool {
             } => *then_blk <= k || *else_blk <= k,
             Terminator::BrTable {
                 targets, default, ..
-            } => targets.iter().any(|(t, _)| *t <= k) || default.0 <= k,
+            } => f.edges(*targets).iter().any(|(t, _)| *t <= k) || default.0 <= k,
             _ => false,
         }
     })

@@ -244,8 +244,9 @@ fn probe_lua_to_lua_call_frame_is_statically_discoverable() {
     // (so its post-state can be modeled at the OP_CALL site), and the callee proto is a sub-proto of a
     // proto we already overlay. Assert both so this stays a live feasibility record.
     if let Some(pc) = precall {
-        let is_direct = m.funcs[luav as usize].blocks.iter().any(|b| {
-            b.insts
+        let f = &m.funcs[luav as usize];
+        let is_direct = f.blocks.iter().any(|b| {
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == pc))
                 || matches!(&b.term, Terminator::ReturnCall { func, .. } if *func == pc)

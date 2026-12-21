@@ -454,11 +454,14 @@ fn compute_never_park_exports(engine: &Engine) -> (u64, Vec<u32>) {
                 .filter_map(|(f, r)| r.then_some(f))
                 .any(|f| {
                     f.blocks.iter().any(|b| {
-                        b.insts.iter().any(|i| {
+                        f.insts_of(b).iter().any(|i| {
                             matches!(
                                 i,
-                                temen_ir::Inst::CapCall(c)
-                                    if (c.type_id, c.op) == (temen_ir::cap_id::STREAM, 1)
+                                temen_ir::Inst::CapCall { idx, .. }
+                                    if {
+                                        let c = f.cap_call(*idx);
+                                        (c.type_id, c.op) == (temen_ir::cap_id::STREAM, 1)
+                                    }
                             )
                         })
                     })

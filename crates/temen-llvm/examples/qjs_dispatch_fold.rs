@@ -144,7 +144,7 @@ fn main() {
         .blocks
         .iter()
         .filter(|b| matches!(b.term, Terminator::Unreachable))
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|b| jci_f.insts_of(b).iter())
         .filter_map(|i| match i {
             Inst::Call { func, .. } => Some(*func),
             _ => None,
@@ -212,12 +212,13 @@ fn main() {
 /// index a frozen-global dispatch table. With the pc constant and the bytecode + table frozen, every
 /// input is constant, so the 1837-way `br_table` reduces to a single `Br`.
 fn decode_dispatch(m: &temen_ir::Module, jci: u32) {
-    let b = &m.funcs[jci as usize].blocks[DISPATCH];
+    let f = &m.funcs[jci as usize];
+    let b = &f.blocks[DISPATCH];
     let Terminator::BrTable { targets, idx, .. } = &b.term else {
         println!("dispatch block {DISPATCH} is not a br_table?!");
         return;
     };
-    let opcode_byte_load = b.insts.iter().any(|i| {
+    let opcode_byte_load = f.insts_of(b).iter().any(|i| {
         matches!(
             i,
             Inst::Load {
@@ -226,7 +227,7 @@ fn decode_dispatch(m: &temen_ir::Module, jci: u32) {
             }
         )
     });
-    let table_base = b.insts.iter().find_map(|i| match i {
+    let table_base = f.insts_of(b).iter().find_map(|i| match i {
         Inst::ConstI64(v) if *v > 0x10000 => Some(*v as u64),
         _ => None,
     });

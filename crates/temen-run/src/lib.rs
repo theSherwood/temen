@@ -613,9 +613,9 @@ fn canonical_cap_name(import: &str) -> Option<&'static str> {
 fn module_nests(m: &temen_ir::Module) -> bool {
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
-                .any(|i| matches!(i, temen_ir::Inst::CapCall(c) if c.type_id == 6))
+                .any(|i| matches!(i, temen_ir::Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == 6))
         })
     })
 }
@@ -628,11 +628,14 @@ fn builds_detached_children(m: &Module) -> bool {
     use temen_ir::cap_id::{CODE, INSTANTIATOR};
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
+            f.insts_of(b).iter().any(|i| {
                 matches!(
                     i,
-                    temen_ir::Inst::CapCall(c)
-                        if (c.type_id, c.op) == (INSTANTIATOR, 0) || (c.type_id, c.op) == (CODE, 1)
+                    temen_ir::Inst::CapCall { idx, .. }
+                        if {
+                            let c = f.cap_call(*idx);
+                            (c.type_id, c.op) == (INSTANTIATOR, 0) || (c.type_id, c.op) == (CODE, 1)
+                        }
                 )
             })
         })
@@ -644,12 +647,15 @@ fn builds_detached_children(m: &Module) -> bool {
 fn has_service_point(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
+            f.insts_of(b).iter().any(|i| {
                 matches!(
                     i,
-                    temen_ir::Inst::CapCall(c)
-                        if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                            && c.op == temen_ir::self_op::SVC_WAIT
+                    temen_ir::Inst::CapCall { idx, .. }
+                        if {
+                            let c = f.cap_call(*idx);
+                            c.type_id == temen_ir::CAP_SELF_TYPE_ID
+                                && c.op == temen_ir::self_op::SVC_WAIT
+                        }
                 )
             })
         })
@@ -671,10 +677,14 @@ fn module_serves(m: &Module) -> bool {
     has_service_point(m)
         || m.funcs.iter().any(|f| {
             f.blocks.iter().any(|b| {
-                b.insts.iter().any(|i| {
+                f.insts_of(b).iter().any(|i| {
                     matches!(
                         i,
-                        temen_ir::Inst::CapCall(c) if c.type_id == 6 && c.op == 14
+                        temen_ir::Inst::CapCall { idx, .. }
+                            if {
+                                let c = f.cap_call(*idx);
+                                c.type_id == 6 && c.op == 14
+                            }
                     )
                 })
             })

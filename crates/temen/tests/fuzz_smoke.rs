@@ -177,27 +177,23 @@ block 0 () { v0 = i64.const 7
         offset: 4,
         tls: false,
     }];
-    u.funcs.push(ir::Func {
-        params: vec![],
-        results: vec![ir::ValType::I64],
-        blocks: vec![ir::Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![
-                ir::Inst::DataSelf {
-                    offset: 8,
-                    tls: false,
-                },
-                ir::Inst::DataSym(Box::new(ir::DataSym {
-                    name: b"g"[..].into(),
-                    addend: 3,
-                    tls: false,
-                })),
-                ir::Inst::DataTop,
-            ],
-            term: ir::Terminator::Return(vec![2]),
-        }],
-    });
+    let mut f = ir::Func::new(vec![], vec![ir::ValType::I64]);
+    let data_sym = f.data_sym(b"g", 3, false);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            ir::Inst::DataSelf {
+                offset: 8,
+                tls: false,
+            },
+            data_sym,
+            ir::Inst::DataTop,
+        ],
+        term,
+    );
+    u.funcs.push(f);
     let base = encode_unit(&u);
     assert_eq!(decode_unit(&base), Ok(u.clone()), "object seed round-trips");
     let mut rng = Rng(0xA0761D6478BD642F);

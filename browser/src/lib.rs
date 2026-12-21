@@ -5541,15 +5541,12 @@ fn base_live(
     program: &temen_ir::Module,
 ) -> Vec<bool> {
     let export = |name: &str| exports.iter().find(|(n, _)| n == name).map(|&(_, f)| f);
-    let ref_syms = program
-        .funcs
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match i {
-            temen_ir::Inst::RefSym { name } => core::str::from_utf8(name).ok(),
+    let ref_syms = program.funcs.iter().flat_map(|f| {
+        f.insts.iter().filter_map(move |i| match i {
+            temen_ir::Inst::RefSym { name } => core::str::from_utf8(f.sym(*name)).ok(),
             _ => None,
-        });
+        })
+    });
     let roots = temen_ir::data_funcref_targets(base)
         .into_iter()
         .flatten()
@@ -8087,10 +8084,11 @@ fn emit_regions(
     let paged = true;
     let spill = false;
     let uses_instantiator = m.funcs.iter().any(|f| {
-        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        f.insts.iter().any(|i| {
             matches!(
                 i,
-                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::cap_id::INSTANTIATOR
+                temen_ir::Inst::CapCall { idx, .. }
+                    if f.cap_call(*idx).type_id == temen_ir::cap_id::INSTANTIATOR
             )
         })
     });

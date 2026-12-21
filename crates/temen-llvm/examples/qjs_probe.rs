@@ -87,12 +87,12 @@ fn main() {
     let (mut brtabs, mut max_targets, mut loads, mut stores, mut calls, mut indirect) =
         (0, 0, 0, 0, 0, 0);
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in f.insts_of(b) {
             match i {
                 Inst::Load { .. } => loads += 1,
                 Inst::Store { .. } => stores += 1,
                 Inst::Call { .. } => calls += 1,
-                Inst::CallIndirect(_) => indirect += 1,
+                Inst::CallIndirect { .. } => indirect += 1,
                 _ => {}
             }
         }
@@ -215,7 +215,7 @@ fn drive_js_loop(m: &temen_ir::Module, jci: u32) {
     // Decode how the hot dispatch block computes its opcode index: an opcode byte loaded from the pc, an
     // index into a constant-address dispatch table, then the br_table. Report the two peval hooks.
     let b = &f.blocks[hot];
-    let opcode_load = b.insts.iter().any(|i| {
+    let opcode_load = f.insts_of(b).iter().any(|i| {
         matches!(
             i,
             Inst::Load {
@@ -224,7 +224,7 @@ fn drive_js_loop(m: &temen_ir::Module, jci: u32) {
             }
         )
     });
-    let const_table = b.insts.iter().find_map(|i| match i {
+    let const_table = f.insts_of(b).iter().find_map(|i| match i {
         Inst::ConstI64(v) if *v > 0x10000 => Some(*v as u64),
         _ => None,
     });
@@ -242,8 +242,9 @@ fn closure_size(m: &temen_ir::Module, f: u32) -> usize {
         if !seen.insert(c) {
             continue;
         }
-        for b in &m.funcs[c as usize].blocks {
-            for i in &b.insts {
+        let cf = &m.funcs[c as usize];
+        for b in &cf.blocks {
+            for i in cf.insts_of(b) {
                 if let Inst::Call { func, .. } = i {
                     stack.push(*func);
                 }

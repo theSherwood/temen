@@ -103,10 +103,11 @@ fn symbol_table_resolves_a_capability_import_by_name() {
     let unit = link_unit(&blob, None, &symtab(&[("write", write)]))
         .expect("the capability import resolves by name and re-verifies");
 
-    let lowered_to_cap_call = unit.funcs[0].blocks.iter().flat_map(|b| &b.insts).any(|i| {
+    let f = &unit.funcs[0];
+    let lowered_to_cap_call = f.insts.iter().any(|i| {
         matches!(
             i,
-            Inst::CapCall(c) if c.type_id == 5 && c.op == 1
+            Inst::CapCall { idx, .. } if f.cap_call(*idx).type_id == 5 && f.cap_call(*idx).op == 1
         )
     });
     assert!(

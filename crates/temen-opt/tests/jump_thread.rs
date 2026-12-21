@@ -46,74 +46,57 @@ fn is_empty_conditional_forwarder(b: &Block) -> bool {
 /// So x == 5 → 105, otherwise x + 200. The flag passed into b1 is a *distinct* constant on each
 /// edge, so SCCP's meet is not constant — only threading resolves b1's branch per edge.
 fn correlated_branch() -> Module {
-    module(Func {
-        params: vec![ValType::I32], // x = v0
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // x = v0
-                insts: vec![
-                    Inst::ConstI32(5), // v1
-                    Inst::IntCmp {
-                        ty: IntTy::I32,
-                        op: CmpOp::Eq,
-                        a: 0,
-                        b: 1,
-                    }, // v2 = (x == 5)
-                    Inst::ConstI32(1), // v3
-                    Inst::ConstI32(0), // v4
-                ],
-                term: Terminator::BrIf {
-                    cond: 2,
-                    then_blk: 1,
-                    then_args: vec![0, 3], // (x, flag=1)
-                    else_blk: 1,
-                    else_args: vec![0, 4], // (x, flag=0)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // x' = v0, flag = v1
-                insts: vec![],
-                term: Terminator::BrIf {
-                    cond: 1,
-                    then_blk: 2,
-                    then_args: vec![0],
-                    else_blk: 3,
-                    else_args: vec![0],
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // y = v0
-                insts: vec![
-                    Inst::ConstI32(100), // v1
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 0,
-                        b: 1,
-                    }, // v2
-                ],
-                term: Terminator::Return(vec![2]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // y = v0
-                insts: vec![
-                    Inst::ConstI32(200), // v1
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Add,
-                        a: 0,
-                        b: 1,
-                    }, // v2
-                ],
-                term: Terminator::Return(vec![2]),
-            },
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(2, 1, &[0, 3], 1, &[0, 4]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(5), // v1
+            Inst::IntCmp {
+                ty: IntTy::I32,
+                op: CmpOp::Eq,
+                a: 0,
+                b: 1,
+            }, // v2 = (x == 5)
+            Inst::ConstI32(1), // v3
+            Inst::ConstI32(0), // v4
         ],
-    })
+        t0,
+    );
+    let t1 = f.br_if(1, 2, &[0], 3, &[0]);
+    f.push_block(0, &[ValType::I32, ValType::I32], &[], t1);
+    let t2 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(100), // v1
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // v2
+        ],
+        t2,
+    );
+    let t3 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
+            Inst::ConstI32(200), // v1
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // v2
+        ],
+        t3,
+    );
+    module(f)
 }
 
 #[test]

@@ -59,7 +59,11 @@ fn putdec(x: i64) {
     let mut i = 24usize;
     let neg = x < 0;
     // Negate into u64 space so i64::MIN is representable.
-    let mut v = if neg { (x as i128).unsigned_abs() as u64 } else { x as u64 };
+    let mut v = if neg {
+        (x as i128).unsigned_abs() as u64
+    } else {
+        x as u64
+    };
     if v == 0 {
         i -= 1;
         buf[i] = b'0';
@@ -91,7 +95,7 @@ unsafe fn parse_u8(mut p: *const u8) -> u8 {
     v as u8
 }
 
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Memory, Module, ValType};
 
 /// The program both the guest specializes and the oracle mirrors: `helper(a,b) = a*3 + b*5 + 7`,
 /// reached through a direct `call` from `entry` (so specialization inlines it into one function and
@@ -100,19 +104,10 @@ use temen_ir::{BinOp, Block, Func, Inst, IntTy, Memory, Module, Terminator, ValT
 fn build_module(win_log2: u8) -> Module {
     let i64x2 = || vec![ValType::I64, ValType::I64];
     // func0 — entry(a,b): call helper(a,b); return.
-    let entry = Func {
-        params: i64x2(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: i64x2(),
-            insts: vec![Inst::Call {
-                func: 1,
-                args: vec![0, 1].into(),
-            }],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
+    let mut entry = Func::new(i64x2(), vec![ValType::I64]);
+    let call = entry.call(1, &[0, 1]);
+    let ret0 = entry.ret(&[2]);
+    entry.push_block(0, &i64x2(), &[call], ret0);
     // func1 — helper(a,b) = a*3 + b*5 + 7.
     let mul = |a, b| Inst::IntBin {
         ty: IntTy::I64,
@@ -126,24 +121,22 @@ fn build_module(win_log2: u8) -> Module {
         a,
         b,
     };
-    let helper = Func {
-        params: i64x2(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: i64x2(),
-            insts: vec![
-                Inst::ConstI64(3), // v2
-                mul(0, 2),         // v3 = a*3
-                Inst::ConstI64(5), // v4
-                mul(1, 4),         // v5 = b*5
-                add(3, 5),         // v6 = a*3 + b*5
-                Inst::ConstI64(7), // v7
-                add(6, 7),         // v8 = a*3 + b*5 + 7
-            ],
-            term: Terminator::Return(vec![8]),
-        }],
-    };
+    let mut helper = Func::new(i64x2(), vec![ValType::I64]);
+    let ret1 = helper.ret(&[8]);
+    helper.push_block(
+        0,
+        &i64x2(),
+        &[
+            Inst::ConstI64(3), // v2
+            mul(0, 2),         // v3 = a*3
+            Inst::ConstI64(5), // v4
+            mul(1, 4),         // v5 = b*5
+            add(3, 5),         // v6 = a*3 + b*5
+            Inst::ConstI64(7), // v7
+            add(6, 7),         // v8 = a*3 + b*5 + 7
+        ],
+        ret1,
+    );
     Module {
         types: vec![],
         funcs: vec![entry, helper],
@@ -182,7 +175,11 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
     // 1–2. Build + specialize (both inputs dynamic → residual is one (i64,i64)->i64 function).
     let m = build_module(win_log2);
-    let residual = match temen_peval::specialize(&m, 0, &[temen_peval::SpecArg::Dynamic, temen_peval::SpecArg::Dynamic]) {
+    let residual = match temen_peval::specialize(
+        &m,
+        0,
+        &[temen_peval::SpecArg::Dynamic, temen_peval::SpecArg::Dynamic],
+    ) {
         Ok(r) => r,
         Err(_) => {
             puts(b"specialize failed\n");

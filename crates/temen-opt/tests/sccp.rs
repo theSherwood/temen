@@ -6,7 +6,7 @@
 //! targets is gone).
 
 use temen_interp::{Trap, Value};
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Memory, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Memory, Module, ValType};
 use temen_opt::optimize_module;
 use temen_verify::verify_module;
 
@@ -52,8 +52,7 @@ fn check_equiv(orig: &Module, argsets: &[Vec<Value>]) -> Module {
 fn count<F: Fn(&Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b).iter()))
         .filter(|i| pred(i))
         .count()
 }
@@ -66,39 +65,17 @@ fn add(a: u32, b: u32) -> Inst {
         b,
     }
 }
-fn brif(cond: u32, t: u32, ta: Vec<u32>, e: u32, ea: Vec<u32>) -> Terminator {
-    Terminator::BrIf {
-        cond,
-        then_blk: t,
-        then_args: ta,
-        else_blk: e,
-        else_args: ea,
-    }
-}
 
 #[test]
 fn constant_through_multi_pred_block_param() {
     // b0(a): both br_if arms pass const 5 to b1 → b1's param is 5 regardless of `a`. The block has
     // two predecessors, so merge/fold can't reach it; only SCCP's phi meet can.
     //   b1(x): return x + 10   → always 15.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],     // v0 = a
-                insts: vec![Inst::ConstI32(5)], // v1
-                term: brif(0, 1, vec![1], 1, vec![1]),
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // v0 = x (= 5 on every edge)
-                insts: vec![Inst::ConstI32(10), add(0, 1)], // v1=10, v2 = x + 10
-                term: Terminator::Return(vec![2]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[1], 1, &[1]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(5)], t0);
+    let t1 = f.ret(&[2]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(10), add(0, 1)], t1);
     let m = module(f);
     assert_eq!(count(&m, |i| matches!(i, Inst::IntBin { .. })), 1);
     let opt = check_equiv(
@@ -118,36 +95,15 @@ fn constant_through_multi_pred_block_param() {
 fn conditional_branch_resolved_by_cross_block_constant() {
     // b0(a): both arms pass const 1 to b3 → b3's selector param is 1 → the branch always takes b4.
     // b3 has two preds (can't merge), so only SCCP can resolve the branch and kill b5.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],            // a
-                insts: vec![Inst::ConstI32(1)],        // v1 = 1
-                term: brif(0, 1, vec![1], 1, vec![1]), // both arms → b1 with 1
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // c (= 1)
-                insts: vec![],
-                term: brif(0, 2, vec![], 3, vec![]), // if c { b2 } else { b3 }
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(100)],
-                term: Terminator::Return(vec![0]),
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![Inst::ConstI32(200)], // dead once SCCP resolves the branch
-                term: Terminator::Return(vec![0]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[1], 1, &[1]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(1)], t0);
+    let t1 = f.br_if(0, 2, &[], 3, &[]);
+    f.push_block(0, &[ValType::I32], &[], t1);
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI32(100)], t2);
+    let t3 = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI32(200)], t3);
     let m = module(f);
     assert_eq!(m.funcs[0].blocks.len(), 4);
     let opt = check_equiv(
@@ -179,37 +135,22 @@ fn loop_invariant_constant_folds_inside_the_loop() {
         a,
         b,
     };
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],     // n
-                insts: vec![Inst::ConstI32(7)], // v1 = 7
-                term: Terminator::Br {
-                    target: 1,
-                    args: vec![1, 0], // (k=7, i=n)
-                },
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // v0=k, v1=i
-                insts: vec![
-                    add(0, 0),         // v2 = k + k     (SCCP: 14)
-                    Inst::ConstI32(1), // v3 = 1
-                    sub(1, 3),         // v4 = i - 1
-                ],
-                term: brif(4, 1, vec![0, 4], 2, vec![2]), // loop (k,i-1) else exit with d
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32], // r
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
-            },
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br(1, &[1, 0]);
+    f.push_block(0, &[ValType::I32], &[Inst::ConstI32(7)], t0);
+    let t1 = f.br_if(4, 1, &[0, 4], 2, &[2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[
+            add(0, 0),         // v2 = k + k     (SCCP: 14)
+            Inst::ConstI32(1), // v3 = 1
+            sub(1, 3),         // v4 = i - 1
         ],
-    };
+        t1,
+    );
+    let t2 = f.ret(&[0]);
+    f.push_block(0, &[ValType::I32], &[], t2);
     let m = module(f);
     // n = 0 loops forever (i-1 never hits 0) → both original and optimized exhaust fuel identically;
     // n >= 1 terminates returning 14.
@@ -240,29 +181,26 @@ fn loop_invariant_constant_folds_inside_the_loop() {
 fn trapping_op_is_never_marked_constant() {
     // A cross-block-constant divisor of 0: SCCP must NOT fold `x / 0` (it would trap), so the
     // residual still traps identically. b0 passes const 0 to b1 on both arms.
-    let f = Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I32],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![ValType::I32],                          // a
-                insts: vec![Inst::ConstI32(0), Inst::ConstI32(100)], // v1=0, v2=100
-                term: brif(0, 1, vec![2, 1], 1, vec![2, 1]),         // pass (100, 0)
-            },
-            Block {
-                parent: 0,
-                params: vec![ValType::I32, ValType::I32], // v0=num(100), v1=den(0)
-                insts: vec![Inst::IntBin {
-                    ty: IntTy::I32,
-                    op: BinOp::DivS,
-                    a: 0,
-                    b: 1,
-                }], // v2 = 100 / 0  → traps
-                term: Terminator::Return(vec![2]),
-            },
-        ],
-    };
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I32]);
+    let t0 = f.br_if(0, 1, &[2, 1], 1, &[2, 1]);
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[Inst::ConstI32(0), Inst::ConstI32(100)],
+        t0,
+    );
+    let t1 = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I32],
+        &[Inst::IntBin {
+            ty: IntTy::I32,
+            op: BinOp::DivS,
+            a: 0,
+            b: 1,
+        }],
+        t1,
+    );
     let m = module(f);
     let opt = check_equiv(&m, &[vec![Value::I32(0)], vec![Value::I32(1)]]);
     // The div must survive (folding it would have changed a trap into a constant).

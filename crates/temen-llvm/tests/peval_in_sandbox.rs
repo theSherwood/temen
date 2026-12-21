@@ -11,13 +11,30 @@
 //! only added a unit-level test). It auto-skips when the toolchain (`rustc`, `llvm-link`,
 //! `opt`) is unavailable — the same posture as the `rust_*` tests in `translate.rs`.
 
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Module, ValType};
 
 mod common;
 
 /// The module the fixture builds (kept in lockstep with `peval_probe`'s `build_module`): a single
 /// `() -> i32` whose body is the constant product `21 * 2`. A correct specializer folds it.
 fn oracle_module() -> Module {
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI32(21),
+            Inst::ConstI32(2),
+            Inst::IntBin {
+                ty: IntTy::I32,
+                op: BinOp::Mul,
+                a: 0,
+                b: 1,
+            },
+        ],
+        term,
+    );
     Module {
         types: vec![],
         data_exports: vec![],
@@ -26,25 +43,7 @@ fn oracle_module() -> Module {
         data_funcref_slots: Vec::new(),
         tls: Vec::new(),
         impl_exports: vec![],
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI32(21),
-                    Inst::ConstI32(2),
-                    Inst::IntBin {
-                        ty: IntTy::I32,
-                        op: BinOp::Mul,
-                        a: 0,
-                        b: 1,
-                    },
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        }],
+        funcs: vec![f],
         memory: None,
         data: Vec::new(),
         imports: Vec::new(),

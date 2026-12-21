@@ -69,8 +69,9 @@ fn direct_call_closure(m: &Module, f: u32) -> BTreeSet<u32> {
         if !seen.insert(cur) {
             continue;
         }
-        for b in &m.funcs[cur as usize].blocks {
-            for inst in &b.insts {
+        let cur_f = &m.funcs[cur as usize];
+        for b in &cur_f.blocks {
+            for inst in cur_f.insts_of(b) {
                 if let Inst::Call { func, .. } = inst {
                     stack.push(*func);
                 }
@@ -90,13 +91,14 @@ fn luav_execute_closure_has_no_host_calls() {
 
     let (mut imports, mut cap_calls, mut call_syms, mut indirects) = (0, 0, 0, 0);
     for &f in &closure {
-        for b in &m.funcs[f as usize].blocks {
-            for inst in &b.insts {
+        let func = &m.funcs[f as usize];
+        for b in &func.blocks {
+            for inst in func.insts_of(b) {
                 match inst {
-                    Inst::CallImport(_) => imports += 1,
-                    Inst::CapCall(_) => cap_calls += 1,
-                    Inst::CallSym(_) => call_syms += 1,
-                    Inst::CallIndirect(_) => indirects += 1,
+                    Inst::CallImport { .. } => imports += 1,
+                    Inst::CapCall { .. } => cap_calls += 1,
+                    Inst::CallSym { .. } => call_syms += 1,
+                    Inst::CallIndirect { .. } => indirects += 1,
                     _ => {}
                 }
             }
@@ -145,11 +147,9 @@ fn cold_path_indirects_are_where_we_expect() {
     // Which functions in the closure carry a call.dyn.
     let mut carriers: BTreeMap<u32, usize> = BTreeMap::new();
     for &f in &closure {
-        for b in &m.funcs[f as usize].blocks {
-            for inst in &b.insts {
-                if let Inst::CallIndirect(_) = inst {
-                    *carriers.entry(f).or_insert(0) += 1;
-                }
+        for inst in &m.funcs[f as usize].insts {
+            if let Inst::CallIndirect { .. } = inst {
+                *carriers.entry(f).or_insert(0) += 1;
             }
         }
     }
@@ -190,13 +190,11 @@ fn reach_with_pred(m: &Module, f: u32) -> BTreeMap<u32, u32> {
     let mut q = VecDeque::from([f]);
     let mut seen = BTreeSet::from([f]);
     while let Some(cur) = q.pop_front() {
-        for b in &m.funcs[cur as usize].blocks {
-            for inst in &b.insts {
-                if let Inst::Call { func, .. } = inst {
-                    if seen.insert(*func) {
-                        pred.insert(*func, cur);
-                        q.push_back(*func);
-                    }
+        for inst in &m.funcs[cur as usize].insts {
+            if let Inst::Call { func, .. } = inst {
+                if seen.insert(*func) {
+                    pred.insert(*func, cur);
+                    q.push_back(*func);
                 }
             }
         }
@@ -232,9 +230,8 @@ fn vararg_prologue_reaches_setjmp_on_the_hot_path() {
     };
     let has_setjmp = |f: u32| {
         m.funcs[f as usize]
-            .blocks
+            .insts
             .iter()
-            .flat_map(|b| &b.insts)
             .any(|i| matches!(i, Inst::SetJmp { .. }))
     };
 

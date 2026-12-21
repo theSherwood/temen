@@ -21,7 +21,7 @@
 //! hang-/bomb-proof by construction while exercising thousands of real resume chains.
 
 use temen_encode::{decode_module, encode_module};
-use temen_ir::{Block, Func, Inst, IntTy, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, IntTy, Module, ValType};
 use temen_text::{parse_module, print_module};
 use temen_verify::verify_module;
 
@@ -74,6 +74,7 @@ fn gen_func(g: &mut Rng, nfuncs: usize, acyclic_from: Option<usize>) -> Func {
     // (the interp's table, like the JIT's, holds only `cont.new`-created fibers), a forged handle
     // masks to the *same* slot on both backends, so forged resolution is differentially
     // comparable too. The interp-only fuzzer resumes arbitrary i32s throughout.
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
     let mut fiber_handles: Vec<u32> = Vec::new();
     let mut insts: Vec<Inst> = Vec::new();
 
@@ -193,10 +194,8 @@ fn gen_func(g: &mut Rng, nfuncs: usize, acyclic_from: Option<usize>) -> Func {
                 if call_floor < nfuncs {
                     let a0 = any_i64!();
                     let a1 = any_i64!();
-                    insts.push(Inst::Call {
-                        func: (call_floor + g.range(nfuncs - call_floor)) as u32,
-                        args: vec![a0, a1].into(),
-                    });
+                    let target = (call_floor + g.range(nfuncs - call_floor)) as u32;
+                    insts.push(f.call(target, &[a0, a1]));
                 } else {
                     insts.push(Inst::ConstI64(g.next_u64() as i64));
                 }
@@ -208,16 +207,9 @@ fn gen_func(g: &mut Rng, nfuncs: usize, acyclic_from: Option<usize>) -> Func {
 
     // Return an in-scope i64 (always at least the params).
     let ret = i64s[g.range(i64s.len())];
-    Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts,
-            term: Terminator::Return(vec![ret]),
-        }],
-    }
+    let term = f.ret(&[ret]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &insts, term);
+    f
 }
 
 fn gen_module(g: &mut Rng) -> Module {

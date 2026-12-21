@@ -91,8 +91,7 @@ fn temen_link_links_for_speed_when_asked() {
     let calls = |m: &temen_ir::Module| {
         m.funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .flat_map(|b| &b.insts)
+            .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
             .filter(|i| matches!(i, temen_ir::Inst::Call { .. }))
             .count()
     };

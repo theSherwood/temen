@@ -8,7 +8,7 @@
 //! interpreted). These pins cover all three, plus the real-constant decline on a genuinely
 //! over-budget module — which is fast precisely because the decline happens before any emit.
 
-use temen_ir::{Block, Export, Func, Inst, LoadOp, Memory, Module, Terminator, ValType};
+use temen_ir::{Export, Func, Inst, LoadOp, Memory, Module, ValType};
 
 /// `_start` (func 0, `() -> (i64)`) calls `n_callees` load-padded leaves `f(x) -> (i64)`; each leaf
 /// carries `loads_each` redundant `i64.load v0`s, so its estimated emitted body is
@@ -17,23 +17,14 @@ use temen_ir::{Block, Export, Func, Inst, LoadOp, Memory, Module, Terminator, Va
 fn wide_module(n_callees: usize, loads_each: usize) -> Module {
     let mut funcs = Vec::with_capacity(n_callees + 1);
     // f0: v0 = const 16384; v{i} = call i (v0); return v{n}.
+    let mut f0 = Func::new(vec![], vec![ValType::I64]);
     let mut insts = vec![Inst::ConstI64(16384)];
     for i in 1..=n_callees {
-        insts.push(Inst::Call {
-            func: i as u32,
-            args: vec![0].into(),
-        });
+        insts.push(f0.call(i as u32, &[0]));
     }
-    funcs.push(Func {
-        params: vec![],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts,
-            term: Terminator::Return(vec![n_callees as u32]),
-        }],
-    });
+    let ret0 = f0.ret(&[n_callees as u32]);
+    f0.push_block(0, &[], &insts, ret0);
+    funcs.push(f0);
     for _ in 0..n_callees {
         let insts = vec![
             Inst::Load {
@@ -43,16 +34,10 @@ fn wide_module(n_callees: usize, loads_each: usize) -> Module {
             };
             loads_each
         ];
-        funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts,
-                term: Terminator::Return(vec![loads_each as u32]),
-            }],
-        });
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let ret = f.ret(&[loads_each as u32]);
+        f.push_block(0, &[ValType::I64], &insts, ret);
+        funcs.push(f);
     }
     let m = Module {
         funcs,

@@ -28,18 +28,16 @@ fn main() {
         let mut ops = std::collections::BTreeSet::new();
         let mut ifaces = std::collections::BTreeMap::new();
         for f in &m.funcs {
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if let temen_ir::Inst::CapCall(c) = i {
-                        let (type_id, op) = (&c.type_id, &c.op);
-                        if *type_id == 6 {
-                            ops.insert(*op);
-                        }
-                        ifaces
-                            .entry(*type_id)
-                            .or_insert_with(std::collections::BTreeSet::new)
-                            .insert(*op);
+            for i in &f.insts {
+                if let temen_ir::Inst::CapCall { idx, .. } = i {
+                    let c = f.cap_call(*idx);
+                    if c.type_id == 6 {
+                        ops.insert(c.op);
                     }
+                    ifaces
+                        .entry(c.type_id)
+                        .or_insert_with(std::collections::BTreeSet::new)
+                        .insert(c.op);
                 }
             }
         }

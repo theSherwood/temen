@@ -31,7 +31,7 @@
 //! (add `--features temen-peval/trace` to print the first specializer blocker while iterating).
 
 use temen_interp::Value;
-use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
@@ -164,28 +164,27 @@ fn has_br_table(f: &temen_ir::Func) -> bool {
 fn with_readback(residual: &Module, read_addr: u64) -> (Module, u32) {
     let mut m = residual.clone();
     let wrapper = m.funcs.len() as u32;
-    let block = Block {
-        parent: 0,
-        params: vec![ValType::I64, ValType::I64, ValType::I64], // x0, i0, c0
-        insts: vec![
+    let mut f = Func::new(
+        vec![ValType::I64, ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    let call = f.call(0, &[0, 1, 2]);
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64], // x0, i0, c0
+        &[
             Inst::ConstI64(read_addr as i64), // v3
-            Inst::Call {
-                func: 0,
-                args: vec![0, 1, 2].into(),
-            }, // void
+            call,                             // void
             Inst::Load {
                 op: LoadOp::I64,
                 addr: 3,
                 offset: 0,
             }, // v4
         ],
-        term: Terminator::Return(vec![4]),
-    };
-    m.funcs.push(Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![block],
-    });
+        ret,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 fn tw(m: &Module, e: u32, a: &[i64]) -> i64 {
@@ -289,11 +288,11 @@ fn dynamic_counter_rolls_the_real_luav_execute_loop() {
     let f = &r.funcs[0];
     let (mut loads, mut calls, mut indirect) = (0, 0, 0);
     for b in &f.blocks {
-        for i in &b.insts {
+        for i in f.insts_of(b) {
             match i {
                 Inst::Load { .. } => loads += 1,
                 Inst::Call { .. } => calls += 1,
-                Inst::CallIndirect(_) => indirect += 1,
+                Inst::CallIndirect { .. } => indirect += 1,
                 _ => {}
             }
         }

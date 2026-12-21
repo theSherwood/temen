@@ -1581,33 +1581,22 @@ mod tests {
         use crate::kernel_engine::{compile_kernel_library_from_wire, KernelCompileOpts};
         use std::sync::atomic::Ordering;
         use temen_ir::{
-            Block, CallSym, Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, Module,
-            Terminator, TypeEntry, ValType,
+            Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, Module, Terminator,
+            TypeEntry, ValType,
         };
 
         let mut u = Module::default();
-        u.funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![
-                    Inst::ConstI32(0),
-                    Inst::CallSym(Box::new(CallSym {
-                        import: 0,
-                        handle: 1,
-                        args: vec![0].into_boxed_slice(),
-                    })),
-                    Inst::CallSym(Box::new(CallSym {
-                        import: 1,
-                        handle: 1,
-                        args: vec![2].into_boxed_slice(),
-                    })),
-                ],
-                term: Terminator::Return(vec![3]),
-            }],
-        });
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let cs0 = f.call_sym(0, 1, &[0]);
+        let cs1 = f.call_sym(1, 1, &[2]);
+        let ret = f.push_vals(&[3]);
+        f.push_block(
+            0,
+            &[ValType::I64],
+            &[Inst::ConstI32(0), cs0, cs1],
+            Terminator::Return(ret),
+        );
+        u.funcs.push(f);
         u.types.push(TypeEntry::Func(FuncType {
             params: vec![ValType::I64],
             results: vec![ValType::I64],

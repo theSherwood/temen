@@ -179,10 +179,11 @@ impl Func {
                     cross = true;
                 }
             };
-            for inst in &blk.insts {
-                inst.for_each_operand(&mut check);
+            for inst in self.insts_of(blk) {
+                inst.for_each_operand(&self.vals, &self.cap_calls, &mut check);
             }
-            blk.term.for_each_operand(&mut check);
+            blk.term
+                .for_each_operand(&self.vals, &self.edges, &mut check);
             if cross {
                 return true;
             }
@@ -210,10 +211,11 @@ impl Func {
                     }
                 }
             };
-            for inst in &blk.insts {
-                inst.for_each_operand(&mut note);
+            for inst in self.insts_of(blk) {
+                inst.for_each_operand(&self.vals, &self.cap_calls, &mut note);
             }
-            blk.term.for_each_operand(&mut note);
+            blk.term
+                .for_each_operand(&self.vals, &self.edges, &mut note);
         }
         if uses.is_empty() {
             return Captured::default();
@@ -243,7 +245,11 @@ impl Func {
             let k = def.binary_search(&v).expect("used value is in def");
             live[bi * words + k / 64] |= 1 << (k % 64);
         }
-        let succs: Vec<Vec<u32>> = self.blocks.iter().map(|b| successors(&b.term)).collect();
+        let succs: Vec<Vec<u32>> = self
+            .blocks
+            .iter()
+            .map(|b| successors(&b.term, &self.edges))
+            .collect();
         let mut changed = true;
         while changed {
             changed = false;
@@ -293,7 +299,6 @@ impl Func {
         let total_old = *old_starts.last().unwrap_or(&0) as usize;
         let Captured { def, def_blk, .. } = &captured;
 
-        // Each block's added params: every cross-block definition live at entry of `b`.
         let mut added: Vec<Vec<usize>> = Vec::with_capacity(n);
         let mut local: Vec<BTreeMap<usize, ValIdx>> = Vec::with_capacity(n);
         let mut val_to: Vec<Option<ValIdx>> = vec![None; total_old];
@@ -321,7 +326,6 @@ impl Func {
             local.push(here);
         }
 
-        // Value representing cross-block def `k` inside block `b` (after renumbering).
         let in_block = |b: usize, k: usize| -> ValIdx {
             if def_blk[k] as usize == b {
                 val_to[def[k] as usize].expect("def is kept")
@@ -330,19 +334,18 @@ impl Func {
             }
         };
 
-        // Precompute extra edge arguments before mutating blocks.
         let mut edge_args: Vec<Vec<Vec<ValIdx>>> = Vec::with_capacity(n);
         for (b, blk) in self.blocks.iter().enumerate() {
             edge_args.push(
                 blk.term
-                    .edges()
+                    .edges(&self.vals, &self.edges)
                     .iter()
                     .map(|&(s, _)| added[s as usize].iter().map(|&k| in_block(b, k)).collect())
                     .collect(),
             );
         }
 
-        for (b, blk) in self.blocks.iter_mut().enumerate() {
+        for b in 0..n {
             let bi_u32 = b as BlockIdx;
             let mut to = |v: &mut ValIdx| {
                 let old_v = *v;
@@ -355,16 +358,33 @@ impl Func {
                     *v = local[b][&k];
                 }
             };
-            for inst in &mut blk.insts {
-                inst.for_each_operand_mut(&mut to);
+            let span = self.blocks[b].insts;
+            for i in span.range() {
+                self.insts[i].for_each_operand_mut(&mut self.vals, &mut self.cap_calls, &mut to);
             }
-            blk.term.for_each_operand_mut(&mut to);
-            let mut extra = edge_args[b].iter();
-            for_each_edge_mut(&mut blk.term, |args| {
-                args.extend_from_slice(extra.next().expect("one argument list per edge"));
-            });
-            blk.params
-                .extend(added[b].iter().map(|&k| types[def[k] as usize]));
+            self.blocks[b]
+                .term
+                .for_each_operand_mut(&mut self.vals, &self.edges, &mut to);
+            if edge_args[b].iter().any(|e| !e.is_empty()) {
+                let mut extra = edge_args[b].iter();
+                let term = &mut self.blocks[b].term;
+                let vals = &mut self.vals;
+                let edges = &mut self.edges;
+                extend_term_edge_args(term, vals, edges, || {
+                    extra.next().expect("one argument list per edge").as_slice()
+                });
+            }
+            if !added[b].is_empty() {
+                let old_p = self.blocks[b].params;
+                let start = self.types.len() as u32;
+                self.types.extend_from_within(old_p.range());
+                self.types
+                    .extend(added[b].iter().map(|&k| types[def[k] as usize]));
+                self.blocks[b].params = crate::TypeSpan {
+                    start,
+                    len: old_p.len + added[b].len() as u32,
+                };
+            }
         }
 
         Moves::new((0..n as BlockIdx).map(Some).collect(), val_to)
@@ -387,7 +407,7 @@ impl Func {
         }
         let starts = self.block_val_starts(fn_results, imports, types);
         let total_vals = *starts.last().unwrap_or(&0) as usize;
-        let cfg = Cfg::new(&self.blocks);
+        let cfg = Cfg::new(self);
         let order = cfg.rpo();
         let idom = cfg.dominators();
         let fw = self.forwards_with_starts(&starts);
@@ -404,9 +424,8 @@ impl Func {
             return Moves::default();
         }
 
-        for b in &mut self.blocks {
-            b.term
-                .retain_edge_args(|s, k| forwarded(s as usize, k).is_none());
+        for bi in 0..n {
+            self.retain_term_edge_args(bi, |s, k| forwarded(s as usize, k).is_none());
         }
 
         let mut pos: Vec<Option<BlockIdx>> = vec![None; n];
@@ -442,29 +461,30 @@ impl Func {
             }
         }
 
-        let mut old: Vec<Option<Block>> = core::mem::take(&mut self.blocks)
-            .into_iter()
-            .map(Some)
-            .collect();
+        let old: Vec<Block> = core::mem::take(&mut self.blocks);
         let new_index = |b: BlockIdx| pos[b as usize].expect("a reachable block's successor");
         for &b in &order {
             let bu = b as usize;
-            let mut blk = old[bu].take().expect("each block once");
+            let mut blk = old[bu];
             let mut to = |v: &mut ValIdx| {
                 *v = val_to[*v as usize].expect("a value still read is kept");
             };
-            for inst in &mut blk.insts {
-                inst.for_each_operand_mut(&mut to);
+            for i in blk.insts.range() {
+                self.insts[i].for_each_operand_mut(&mut self.vals, &mut self.cap_calls, &mut to);
             }
-            blk.term.for_each_operand_mut(&mut to);
-            blk.term.for_each_target_mut(&mut |t| *t = new_index(*t));
-            let mut params = blk.params.iter();
-            blk.params = (0..np[bu])
-                .filter_map(|i| {
-                    let t = params.next().copied();
-                    forwarded(bu, i).is_none().then_some(t).flatten()
-                })
-                .collect();
+            blk.term
+                .for_each_operand_mut(&mut self.vals, &self.edges, &mut to);
+            blk.term
+                .for_each_target_mut(&mut self.edges, &mut |t| *t = new_index(*t));
+            let lo = blk.params.start as usize;
+            let mut write = lo;
+            for i in 0..np[bu] {
+                if forwarded(bu, i).is_none() {
+                    self.types[write] = self.types[lo + i];
+                    write += 1;
+                }
+            }
+            blk.params.len = (write - lo) as u32;
             blk.parent = idom[bu].map_or(0, new_index);
             self.blocks.push(blk);
         }
@@ -482,13 +502,18 @@ impl Func {
         types: &[TypeEntry],
     ) {
         let starts = self.block_val_starts(fn_results, imports, types);
-        for (bi, b) in self.blocks.iter_mut().enumerate() {
-            let base = starts[bi];
+        for (block, base) in self.blocks.iter_mut().zip(starts) {
             if base != 0 {
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut |v| *v -= base);
+                for i in block.insts.range() {
+                    self.insts[i].for_each_operand_mut(
+                        &mut self.vals,
+                        &mut self.cap_calls,
+                        &mut |v| *v -= base,
+                    );
                 }
-                b.term.for_each_operand_mut(&mut |v| *v -= base);
+                block
+                    .term
+                    .for_each_operand_mut(&mut self.vals, &self.edges, &mut |v| *v -= base);
             }
         }
     }
@@ -503,13 +528,18 @@ impl Func {
         types: &[TypeEntry],
     ) {
         let starts = self.block_val_starts(fn_results, imports, types);
-        for (bi, b) in self.blocks.iter_mut().enumerate() {
-            let base = starts[bi];
+        for (block, base) in self.blocks.iter_mut().zip(starts) {
             if base != 0 {
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut |v| *v += base);
+                for i in block.insts.range() {
+                    self.insts[i].for_each_operand_mut(
+                        &mut self.vals,
+                        &mut self.cap_calls,
+                        &mut |v| *v += base,
+                    );
                 }
-                b.term.for_each_operand_mut(&mut |v| *v += base);
+                block
+                    .term
+                    .for_each_operand_mut(&mut self.vals, &self.edges, &mut |v| *v += base);
             }
         }
     }
@@ -556,25 +586,44 @@ impl Module {
     }
 }
 
-/// Apply `f` to each edge's argument list of a terminator, in [`Terminator::edges`] order.
-fn for_each_edge_mut(t: &mut Terminator, mut f: impl FnMut(&mut Vec<ValIdx>)) {
+/// Append extra argument slices to each edge of `term` (in `Terminator::edges` order), allocating
+/// fresh spans in `vals`.
+fn extend_term_edge_args<'a>(
+    t: &mut Terminator,
+    vals: &mut Vec<ValIdx>,
+    edges: &mut [crate::Edge],
+    mut next_extra: impl FnMut() -> &'a [ValIdx],
+) {
+    let mut append = |span: &mut crate::ValSpan| {
+        let extra = next_extra();
+        if extra.is_empty() {
+            return;
+        }
+        let start = vals.len() as u32;
+        vals.extend_from_within(span.range());
+        vals.extend_from_slice(extra);
+        *span = crate::ValSpan {
+            start,
+            len: span.len + extra.len() as u32,
+        };
+    };
     match t {
-        Terminator::Br { args, .. } => f(args),
+        Terminator::Br { args, .. } => append(args),
         Terminator::BrIf {
             then_args,
             else_args,
             ..
         } => {
-            f(then_args);
-            f(else_args);
+            append(then_args);
+            append(else_args);
         }
         Terminator::BrTable {
             targets, default, ..
         } => {
-            for (_, args) in targets.iter_mut() {
-                f(args);
+            for (_, args) in targets.slice_mut(edges) {
+                append(args);
             }
-            f(&mut default.1);
+            append(&mut default.1);
         }
         Terminator::Return(_)
         | Terminator::ReturnCall { .. }

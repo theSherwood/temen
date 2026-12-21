@@ -15,7 +15,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_float -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -67,9 +67,10 @@ fn disp(m: &Module, luav: u32) -> u32 {
     b.0
 }
 fn pbl(m: &Module, luav: u32, pre: u32) -> (u32, u32) {
-    for (i, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        if let Some(ra) = b.insts.iter().find_map(|x| match x {
-            Inst::Call { func, args } if *func == pre => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (i, b) in f.blocks.iter().enumerate() {
+        if let Some(ra) = f.insts_of(b).iter().find_map(|x| match x {
+            Inst::Call { func, args } if *func == pre => Some(f.vals(*args)[2]),
             _ => None,
         }) {
             if matches!(b.term, Terminator::BrIf { .. }) {
@@ -299,19 +300,11 @@ fn float_returning_callee() {
     println!("PROJECTED: {} blocks", r.funcs[e as usize].blocks.len());
     r.imports = m.imports.clone();
     r.types = m.types.clone();
-    r.funcs[luav as usize] = Func {
-        params: vec![ValType::I64; 3],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64; 3],
-            insts: vec![Inst::Call {
-                func: e,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64; 3], vec![]);
+    let call = wf.call(e, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64; 3], &[call], ret);
+    r.funcs[luav as usize] = wf;
     temen_verify::verify_module(&r).expect("verifies");
     let base = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).unwrap();
     let emb = temen_run::run_powerbox(&r, SCRIPT.as_bytes()).unwrap();

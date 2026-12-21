@@ -101,13 +101,13 @@ pub fn compute_func_regs_into(m: &Module, f: &Func, out: &mut FuncRegLayout) -> 
     for (bi, b) in f.blocks.iter().enumerate() {
         let bi_u32 = bi as u32;
         let lo = next_reg;
-        for &pty in &b.params {
+        for &pty in f.params_of(b) {
             out.val_def_inst.push(0);
             out.val_def_blk.push(bi_u32);
             out.reg_types.push(pty);
             next_reg = next_reg.checked_add(1)?;
         }
-        for (ii, inst) in b.insts.iter().enumerate() {
+        for (ii, inst) in f.insts_of(b).iter().enumerate() {
             let n = push_inst_result_types(m, inst, &mut out.reg_types)?;
             let def_after = (ii as u32).saturating_add(1);
             for _ in 0..n {
@@ -138,47 +138,29 @@ fn push_inst_result_types(m: &Module, inst: &Inst, reg_types: &mut Vec<ValType>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BinOp, Block, IntTy, Terminator};
+    use crate::{BinOp, IntTy};
     use alloc::vec;
 
     #[test]
     fn flat_func_reg_layout_reuses_buffers_3473() {
-        let f0 = Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![Inst::ConstI64(1)],
-                    term: Terminator::Br {
-                        target: 1,
-                        args: vec![1],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 2,
-                        b: 0,
-                    }],
-                    term: Terminator::Return(vec![3]),
-                },
-            ],
-        };
-        let f1 = Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts: vec![],
-                term: Terminator::Return(vec![0]),
+        let mut f0 = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let br1 = f0.br(1, &[1]);
+        f0.push_block(0, &[ValType::I64], &[Inst::ConstI64(1)], br1);
+        let ret3 = f0.ret(&[3]);
+        f0.push_block(
+            0,
+            &[ValType::I64],
+            &[Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 2,
+                b: 0,
             }],
-        };
+            ret3,
+        );
+        let mut f1 = Func::new(vec![ValType::I32], vec![ValType::I32]);
+        let ret0 = f1.ret(&[0]);
+        f1.push_block(0, &[ValType::I32], &[], ret0);
         let m = Module {
             funcs: vec![f0.clone(), f1.clone()],
             ..Default::default()

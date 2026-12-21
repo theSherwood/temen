@@ -37,8 +37,7 @@ fn with_seed(mut m: Module, at: u64, val: i64) -> Module {
 fn count<F: Fn(&temen_ir::Inst) -> bool>(m: &Module, pred: F) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| &f.insts)
         .filter(|i| pred(i))
         .count()
 }

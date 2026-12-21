@@ -389,8 +389,7 @@ fn has_dispatch(m: &Module) -> bool {
 fn n_i32_loads(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| &f.insts)
         .filter(|i| {
             matches!(
                 i,

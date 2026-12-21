@@ -29,7 +29,7 @@ fn main() {
             continue;
         }
         eprintln!("block {bi} ({} params):", b.params.len());
-        for (ii, inst) in b.insts.iter().enumerate() {
+        for (ii, inst) in f.insts_of(b).iter().enumerate() {
             eprintln!("  inst {ii}: {inst:?}");
         }
         eprintln!("  term: {:?}", b.term);

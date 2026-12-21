@@ -48,11 +48,12 @@
 
 use std::collections::BTreeMap;
 use temen_ir::{
-    AtomicRmwOp, BinOp, Block, CastOp, CmpOp, ConvOp, DebugInfo, Edge, FBinOp, FCmpOp, FToI, FUnOp,
-    Field, FloatTy, Func, FuncName, FuncType, IToF, Inst, IntTy, IntUnOp, LoadOp, Loc, Module,
-    Ordering, SsaLoc, StoreOp, Terminator, TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
+    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, DebugInfo, Edge, EdgeSpan, FBinOp, FCmpOp, FToI,
+    FUnOp, Field, FloatTy, Func, FuncName, FuncType, IToF, Inst, IntTy, IntUnOp, LoadOp, Loc,
+    Module, Ordering, SsaLoc, StoreOp, Terminator, TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp,
     VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp,
-    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValType, VarInfo, VarLoc,
+    VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValIdx, ValSpan, ValType, VarInfo,
+    VarLoc,
 };
 use wasmparser::{BlockType, MemArg, Operator, Parser, Payload, ValType as W};
 
@@ -1309,6 +1310,9 @@ struct ThreadCfg {
 
 struct Lower<'a> {
     blocks: Vec<BlockB>,
+    vals: Vec<ValIdx>,
+    edges: Vec<Edge>,
+    shuffles: Vec<[u8; 16]>,
     cur: usize,
     /// Current SSA value of each local (param then declared), in `cur`'s value space.
     locals: Vec<ValIdx>,
@@ -1373,6 +1377,30 @@ struct Lower<'a> {
 }
 
 impl Lower<'_> {
+    fn push_vals(&mut self, xs: &[ValIdx]) -> ValSpan {
+        let start = self.vals.len() as u32;
+        self.vals.extend_from_slice(xs);
+        ValSpan {
+            start,
+            len: xs.len() as u32,
+        }
+    }
+
+    fn push_edges(&mut self, xs: &[Edge]) -> EdgeSpan {
+        let start = self.edges.len() as u32;
+        self.edges.extend_from_slice(xs);
+        EdgeSpan {
+            start,
+            len: xs.len() as u32,
+        }
+    }
+
+    fn push_shuffle(&mut self, lanes: [u8; 16]) -> u32 {
+        let idx = self.shuffles.len() as u32;
+        self.shuffles.push(lanes);
+        idx
+    }
+
     fn new_block(&mut self, params: Vec<ValType>) -> usize {
         let next_val = params.len() as ValIdx;
         self.blocks.push(BlockB {
@@ -1595,22 +1623,13 @@ fn build_spawn_shim(wts: u32) -> Func {
     let start_arg = next;
     next += 1;
     // call wasi_thread_start(tid, start_arg) — a 0-result call (appends no value).
-    insts.push(Inst::Call {
-        func: wts,
-        args: vec![tid, start_arg].into(),
-    });
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    insts.push(f.call(wts, &[tid, start_arg]));
     insts.push(Inst::ConstI64(0));
     let ret = next;
-    Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts,
-            term: Terminator::Return(vec![ret]),
-        }],
-    }
+    let term = f.ret(&[ret]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &insts, term);
+    f
 }
 
 /// Synthesize a start wrapper for an exported function (`(start $f)` support): a function with the
@@ -1625,30 +1644,19 @@ fn build_start_wrapper(
     results: Vec<ValType>,
 ) -> Func {
     let nparams = params.len() as ValIdx;
-    let insts = vec![
+    let call_args: Vec<ValIdx> = (0..nparams).collect();
+    let ret: Vec<ValIdx> = (nparams..nparams + results.len() as ValIdx).collect();
+    let mut f = Func::new(params.clone(), results);
+    let insts = [
         // call start() (produces no value, so it doesn't advance the value counter).
-        Inst::Call {
-            func: start_ir,
-            args: Vec::new().into(),
-        },
+        f.call(start_ir, &[]),
         // call the real export with every param in order (values 0..nparams); its results land at
         // values nparams.. .
-        Inst::Call {
-            func: target,
-            args: (0..nparams).collect(),
-        },
+        f.call(target, &call_args),
     ];
-    let ret: Vec<ValIdx> = (nparams..nparams + results.len() as ValIdx).collect();
-    Func {
-        params: params.clone(),
-        results,
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts,
-            term: Terminator::Return(ret),
-        }],
-    }
+    let term = f.ret(&ret);
+    f.push_block(0, &params, &insts, term);
+    f
 }
 
 /// Block-type → (param types, result types).
@@ -1712,6 +1720,9 @@ fn lower_func(
     };
     let mut lo = Lower {
         blocks: vec![entry],
+        vals: Vec::new(),
+        edges: Vec::new(),
+        shuffles: Vec::new(),
         cur: 0,
         locals: (0..nparams).collect(),
         local_types: local_types.clone(),
@@ -1782,26 +1793,16 @@ fn lower_func(
 
     let locs = std::mem::take(&mut lo.locs);
     let local_locs = std::mem::take(&mut lo.local_locs);
-    let blocks = lo
-        .blocks
-        .into_iter()
-        .map(|b| Block {
-            parent: 0,
-            params: b.params,
-            insts: b.insts,
-            // An un-terminated block is unreachable code wasm validation allows; make it explicit.
-            term: b.term.unwrap_or(Terminator::Unreachable),
-        })
-        .collect();
-    Ok((
-        Func {
-            params: entry_params,
-            results: results.to_vec(),
-            blocks,
-        },
-        locs,
-        local_locs,
-    ))
+    let mut func = Func::new(entry_params, results.to_vec());
+    func.vals = lo.vals;
+    func.edges = lo.edges;
+    func.shuffles = lo.shuffles;
+    for b in lo.blocks {
+        // An un-terminated block is unreachable code wasm validation allows; make it explicit.
+        let term = b.term.unwrap_or(Terminator::Unreachable);
+        func.push_block(0, &b.params, &b.insts, term);
+    }
+    Ok((func, locs, local_locs))
 }
 
 fn int_bin(lo: &mut Lower, ty: IntTy, op: BinOp) -> Result<(), Error> {
@@ -2384,11 +2385,12 @@ fn call_op(lo: &mut Lower, func: u32) -> Result<(), Error> {
         }
         args.reverse(); // stack top is the last argument
         let results = sig.results.clone();
-        let inst = Inst::CallImport(Box::new(temen_ir::CallImport {
+        let args = lo.push_vals(&args);
+        let inst = Inst::CallImport {
             import: slot,
             op: 0,
-            args: args.into(),
-        }));
+            args,
+        };
         let res = lo.emit_call(inst, results.len());
         for (v, t) in res.into_iter().zip(results.iter()) {
             lo.push(v, *t);
@@ -2406,13 +2408,8 @@ fn call_op(lo: &mut Lower, func: u32) -> Result<(), Error> {
         args.push(lo.pop()?.0);
     }
     args.reverse(); // stack top is the last argument
-    let res = lo.emit_call(
-        Inst::Call {
-            func: ir_idx,
-            args: args.into(),
-        },
-        results.len(),
-    );
+    let args = lo.push_vals(&args);
+    let res = lo.emit_call(Inst::Call { func: ir_idx, args }, results.len());
     for (v, t) in res.into_iter().zip(results.iter()) {
         lo.push(v, *t);
     }
@@ -2523,12 +2520,13 @@ fn call_indirect_op(lo: &mut Lower, type_index: u32, table_index: u32) -> Result
             results: results.clone(),
         },
     ); // #922: interned type index
+    let args = lo.push_vals(&args);
     let res = lo.emit_call(
-        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
+        Inst::CallIndirect {
             ty,
             idx: funcref,
-            args: args.into(),
-        })),
+            args,
+        },
         results.len(),
     );
     for (v, t) in res.into_iter().zip(results.iter()) {
@@ -2554,6 +2552,7 @@ fn return_call_op(lo: &mut Lower, func: u32, fn_results: &[ValType]) -> Result<(
             .iter()
             .map(|(v, _)| *v)
             .collect();
+        let args = lo.push_vals(&args);
         lo.set_term(Terminator::Return(args));
         return Ok(());
     }
@@ -2568,6 +2567,7 @@ fn return_call_op(lo: &mut Lower, func: u32, fn_results: &[ValType]) -> Result<(
         args.push(lo.pop()?.0);
     }
     args.reverse();
+    let args = lo.push_vals(&args);
     lo.set_term(Terminator::ReturnCall { func: ir_idx, args });
     Ok(())
 }
@@ -2603,6 +2603,7 @@ fn return_call_indirect_op(lo: &mut Lower, type_index: u32, table_index: u32) ->
     }
     args.reverse();
     let ty = func_type_index(lo.type_section, &FuncType { params, results }); // #922: interned index
+    let args = lo.push_vals(&args);
     lo.set_term(Terminator::ReturnCallIndirect {
         ty,
         idx: funcref,
@@ -2908,6 +2909,7 @@ fn narrow_sub_word(
     let exit = lo.new_block(exit_sig);
 
     let args = lo.synth_args(&below_v, &[word_addr, shift, a, b, old0]);
+    let args = lo.push_vals(&args);
     lo.set_term(Terminator::Br {
         target: body as u32,
         args,
@@ -3024,6 +3026,8 @@ fn narrow_sub_word(
         lo.synth_args(&bv, &[])
     };
     let else_args = lo.synth_args(&bv, &[wa, sh, a, b, prev]);
+    let then_args = lo.push_vals(&then_args);
+    let else_args = lo.push_vals(&else_args);
     lo.set_term(Terminator::BrIf {
         cond: success,
         then_blk: exit as u32,
@@ -3474,6 +3478,7 @@ fn table_fill_loop(lo: &mut Lower, dest64: ValIdx, val: ValIdx, n: ValIdx) {
 
     let zero = lo.emit(Inst::ConstI64(0));
     let args = lo.synth_args(&below_v, &[dest64, val, n, zero]);
+    let args = lo.push_vals(&args);
     lo.set_term(Terminator::Br {
         target: header as u32,
         args,
@@ -3491,6 +3496,8 @@ fn table_fill_loop(lo: &mut Lower, dest64: ValIdx, val: ValIdx, n: ValIdx) {
     let bv = lo.stack_vals();
     let then_args = lo.synth_args(&bv, &[d, v, nn, i]);
     let else_args = lo.synth_args(&bv, &[]);
+    let then_args = lo.push_vals(&then_args);
+    let else_args = lo.push_vals(&else_args);
     lo.set_term(Terminator::BrIf {
         cond,
         then_blk: body as u32,
@@ -3530,6 +3537,7 @@ fn table_fill_loop(lo: &mut Lower, dest64: ValIdx, val: ValIdx, n: ValIdx) {
     });
     let bv = lo.stack_vals();
     let back = lo.synth_args(&bv, &[d, v, nn, i1]);
+    let back = lo.push_vals(&back);
     lo.set_term(Terminator::Br {
         target: header as u32,
         args: back,
@@ -4265,6 +4273,7 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
             let carried = lo.carried_types(base, p.len());
             let hdr = lo.new_block(lo.sig(&carried));
             let args = lo.branch_args(base, p.len());
+            let args = lo.push_vals(&args);
             lo.set_term(Terminator::Br {
                 target: hdr as u32,
                 args,
@@ -4299,6 +4308,8 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
             let cont = lo.new_block(lo.sig(&cont_types));
             let mut else_args = lo.prefix_vals();
             else_args.extend(lo.stack.iter().map(|(v, _)| *v));
+            let then_args = lo.push_vals(&then_args);
+            let else_args = lo.push_vals(&else_args);
             lo.set_term(Terminator::BrIf {
                 cond,
                 then_blk: then_blk as u32,
@@ -4315,9 +4326,10 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
                 edges.push(branch_edge(lo, t? as usize)?);
             }
             let default = branch_edge(lo, targets.default() as usize)?;
+            let targets = lo.push_edges(&edges);
             lo.set_term(Terminator::BrTable {
                 idx,
-                targets: edges,
+                targets,
                 default,
             });
         }
@@ -4327,6 +4339,7 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
                 .iter()
                 .map(|(v, _)| *v)
                 .collect();
+            let args = lo.push_vals(&args);
             lo.set_term(Terminator::Return(args));
         }
         O::End => end_frame(lo)?,
@@ -4624,11 +4637,8 @@ fn lower_op(lo: &mut Lower, op: Operator, fn_results: &[ValType]) -> Result<(), 
         O::I8x16Shuffle { lanes } => {
             let (b, _) = lo.pop()?;
             let (a, _) = lo.pop()?;
-            let v = lo.emit(Inst::Shuffle {
-                lanes: Box::new(lanes),
-                a,
-                b,
-            });
+            let lanes = lo.push_shuffle(lanes);
+            let v = lo.emit(Inst::Shuffle { lanes, a, b });
             lo.push(v, ValType::V128);
         }
         O::I8x16Swizzle => {
@@ -4714,11 +4724,13 @@ fn branch_to(lo: &mut Lower, depth: usize) -> Result<(), Error> {
             .iter()
             .map(|(v, _)| *v)
             .collect();
+        let args = lo.push_vals(&args);
         lo.set_term(Terminator::Return(args));
         return Ok(());
     }
     let args = lo.branch_args(base, arity);
     let blk = resolve_target(lo, depth)?;
+    let args = lo.push_vals(&args);
     lo.set_term(Terminator::Br {
         target: blk as u32,
         args,
@@ -4735,7 +4747,8 @@ fn branch_edge(lo: &mut Lower, depth: usize) -> Result<Edge, Error> {
     let (base, arity) = (lo.control[fi].base, lo.control[fi].br_arity);
     let args = lo.branch_args(base, arity);
     let blk = resolve_target(lo, depth)?;
-    Ok((blk as u32, args)) // `Edge = (BlockIdx, Vec<ValIdx>)`
+    let args = lo.push_vals(&args);
+    Ok((blk as u32, args))
 }
 
 /// `if cond`: pop the condition and split into a then/else pair. Both arms start with the same state
@@ -4750,12 +4763,14 @@ fn if_op(lo: &mut Lower, blockty: BlockType) -> Result<(), Error> {
     let else_blk = lo.new_block(lo.sig(&carried));
     let mut args = lo.prefix_vals();
     args.extend(lo.stack.iter().map(|(v, _)| *v));
+    let then_args = lo.push_vals(&args);
+    let else_args = lo.push_vals(&args);
     lo.set_term(Terminator::BrIf {
         cond,
         then_blk: then_blk as u32,
-        then_args: args.clone(),
+        then_args,
         else_blk: else_blk as u32,
-        else_args: args,
+        else_args,
     });
     lo.control.push(Frame {
         target: Tgt::Merge,
@@ -4785,6 +4800,7 @@ fn else_op(lo: &mut Lower) -> Result<(), Error> {
     let merge = realize_merge(lo, i);
     if lo.reachable {
         let args = lo.branch_args(base, arity);
+        let args = lo.push_vals(&args);
         lo.set_term(Terminator::Br {
             target: merge as u32,
             args,
@@ -4826,6 +4842,7 @@ fn end_frame(lo: &mut Lower) -> Result<(), Error> {
                 .iter()
                 .map(|(v, _)| *v)
                 .collect();
+            let args = lo.push_vals(&args);
             lo.set_term(Terminator::Return(args));
         }
         return Ok(());
@@ -4849,6 +4866,7 @@ fn end_frame(lo: &mut Lower) -> Result<(), Error> {
             // the implicit else forwards the if's inputs (params == results) through.
             if lo.reachable {
                 let args = lo.branch_args(base, results.len());
+                let args = lo.push_vals(&args);
                 lo.set_term(Terminator::Br {
                     target: merge as u32,
                     args,
@@ -4857,12 +4875,14 @@ fn end_frame(lo: &mut Lower) -> Result<(), Error> {
             let st = lo.merge_stack_types(ie.else_block); // base ++ params
             lo.enter(ie.else_block, &st);
             let args = lo.branch_args(base, ie.params.len());
+            let args = lo.push_vals(&args);
             lo.set_term(Terminator::Br {
                 target: merge as u32,
                 args,
             });
         } else if lo.reachable {
             let args = lo.branch_args(base, results.len());
+            let args = lo.push_vals(&args);
             lo.set_term(Terminator::Br {
                 target: merge as u32,
                 args,
@@ -4878,6 +4898,7 @@ fn end_frame(lo: &mut Lower) -> Result<(), Error> {
             .end_merge
             .unwrap_or_else(|| make_merge(lo, base, &results));
         let args = lo.branch_args(base, results.len());
+        let args = lo.push_vals(&args);
         lo.set_term(Terminator::Br {
             target: m as u32,
             args,

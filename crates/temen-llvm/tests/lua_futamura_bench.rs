@@ -163,7 +163,7 @@ fn lua_futamura_roi() {
 // `lua_futamura_rolled.rs` (loop-body safepoint capture + `dynamic_cells`), kept verbatim.
 // ---------------------------------------------------------------------------------------------
 
-use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, LoadOp, Module, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value, WatchKind};
 
@@ -255,27 +255,27 @@ fn capture_loop_entry(m: &Module, luav: u32) -> LoopEntry {
 fn with_readback(residual: &Module, read_addr: u64) -> (Module, u32) {
     let mut m = residual.clone();
     let wrapper = m.funcs.len() as u32;
-    m.funcs.push(Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![
-                Inst::ConstI64(read_addr as i64),
-                Inst::Call {
-                    func: 0,
-                    args: vec![0, 1, 2].into(),
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: 3,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![4]),
-        }],
-    });
+    let mut f = Func::new(
+        vec![ValType::I64, ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    let call = f.call(0, &[0, 1, 2]);
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64, ValType::I64],
+        &[
+            Inst::ConstI64(read_addr as i64),
+            call,
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 3,
+                offset: 0,
+            },
+        ],
+        ret,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 

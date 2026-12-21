@@ -23,7 +23,7 @@
 use crate::{map_operands, map_term_operands};
 use alloc::vec;
 use alloc::vec::Vec;
-use temen_ir::{Block, Func, ValType};
+use temen_ir::Func;
 
 /// A function-global SSA value id — the internal form's currency, versus the wire IR's block-local
 /// [`temen_ir::ValIdx`].
@@ -39,17 +39,11 @@ pub enum Def {
     Result { block: u32, inst: u32, result: u32 },
 }
 
-/// A function in the optimizer's internal SSA form: structurally identical to the wire [`Func`],
-/// **except** every operand inside `blocks` (instruction operands *and* terminator / edge args) is a
-/// function-global [`Value`] id rather than a block-local [`temen_ir::ValIdx`]. Produced by
-/// [`to_ssa`], lowered by [`from_ssa`].
+/// A function in the optimizer's internal SSA form: wraps [`Func`] (carrying all flat pools) plus
+/// the optimizer's `values`/`defs` metadata. Produced by [`to_ssa`], lowered by [`from_ssa`].
 #[derive(Clone, PartialEq, Debug)]
 pub struct SsaFunc {
-    pub params: Vec<ValType>,
-    pub results: Vec<ValType>,
-    /// Blocks whose operands are **global** `Value` ids. (`Block::params` still holds the parameter
-    /// *types*; a parameter's global id lives in `values[block]` and its def in `defs`.)
-    pub blocks: Vec<Block>,
+    pub func: Func,
     /// `values[b]` = the global ids of block `b`'s local slots, in wire order (parameters first, then
     /// each instruction's results). The renaming table `from_ssa` inverts.
     pub values: Vec<Vec<Value>>,
@@ -72,7 +66,8 @@ pub fn to_ssa(
     let mut defs: Vec<Def> = Vec::new();
     let mut next: Value = 0;
     for (b, blk) in f.blocks.iter().enumerate() {
-        let mut local: Vec<Value> = Vec::with_capacity(blk.params.len() + blk.insts.len());
+        let insts = f.insts_of(blk);
+        let mut local: Vec<Value> = Vec::with_capacity(blk.params.len() + insts.len());
         for p in 0..blk.params.len() {
             local.push(next);
             defs.push(Def::Param {
@@ -81,7 +76,7 @@ pub fn to_ssa(
             });
             next += 1;
         }
-        for (ii, inst) in blk.insts.iter().enumerate() {
+        for (ii, inst) in insts.iter().enumerate() {
             for r in 0..inst.result_count(fn_results, imports, types) {
                 local.push(next);
                 defs.push(Def::Result {
@@ -96,9 +91,7 @@ pub fn to_ssa(
     }
 
     SsaFunc {
-        params: f.params.clone(),
-        results: f.results.clone(),
-        blocks: f.blocks.clone(),
+        func: f.clone(),
         values,
         defs,
         num_values: next,
@@ -116,18 +109,22 @@ pub fn from_ssa(s: &SsaFunc) -> Func {
             next_flat += 1;
         }
     }
-    let mut blocks: Vec<Block> = Vec::with_capacity(s.blocks.len());
-    for blk in &s.blocks {
-        let mut nb = blk.clone();
-        for inst in &mut nb.insts {
-            map_operands(inst, &mut |glob| inv[glob as usize]);
+    let mut out = s.func.clone();
+    out.compact();
+    for bi in 0..out.blocks.len() {
+        let span = out.blocks[bi].insts;
+        for ii in span.range() {
+            let mut inst = out.insts[ii];
+            map_operands(&mut inst, &mut out.vals, &mut out.cap_calls, &mut |glob| {
+                inv[glob as usize]
+            });
+            out.insts[ii] = inst;
         }
-        map_term_operands(&mut nb.term, &mut |glob| inv[glob as usize]);
-        blocks.push(nb);
+        let mut term = out.blocks[bi].term;
+        map_term_operands(&mut term, &mut out.vals, &out.edges, &mut |glob| {
+            inv[glob as usize]
+        });
+        out.blocks[bi].term = term;
     }
-    Func {
-        params: s.params.clone(),
-        results: s.results.clone(),
-        blocks,
-    }
+    out
 }

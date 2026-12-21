@@ -15,7 +15,7 @@
 #[allow(unused_imports)]
 use crate::opcode_pin;
 
-use temen_ir::{Block, Func, Inst, Memory, Module, Terminator, VShape, ValType};
+use temen_ir::{Func, Inst, Memory, Module, VShape, ValType};
 use temen_jit::{compile, JitOutcome, TrapKind};
 use temen_kernel::{ContextExit, Trap};
 use temen_spec::simd::{
@@ -227,17 +227,11 @@ fn spec_v128_load_store_boundary_lattice() {
                 a: 1,
             });
         }
+        let mut f = Func::new(vec![], vec![ValType::I64, ValType::I64]);
+        let term = f.ret(&[2, 3]);
+        f.push_block(0, &[], &insts, term);
         let m = Module {
-            funcs: vec![Func {
-                params: vec![],
-                results: vec![ValType::I64, ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts,
-                    term: Terminator::Return(vec![2, 3]),
-                }],
-            }],
+            funcs: vec![f],
             memory: Some(Memory {
                 size_log2: MEM_LOG2,
             }),
@@ -266,26 +260,25 @@ fn spec_v128_load_store_boundary_lattice() {
         );
 
         // v128.store: const addr + const value → store.
+        let mut f = Func::new(vec![], vec![]);
+        let term = f.ret(&[]);
+        f.push_block(
+            0,
+            &[],
+            &[
+                Inst::ConstI64(addr as i64),
+                Inst::ConstV128(value),
+                Inst::Store {
+                    op: temen_ir::StoreOp::V128,
+                    addr: 0,
+                    value: 1,
+                    offset,
+                },
+            ],
+            term,
+        );
         let m = Module {
-            funcs: vec![Func {
-                params: vec![],
-                results: vec![],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![
-                        Inst::ConstI64(addr as i64),
-                        Inst::ConstV128(value),
-                        Inst::Store {
-                            op: temen_ir::StoreOp::V128,
-                            addr: 0,
-                            value: 1,
-                            offset,
-                        },
-                    ],
-                    term: Terminator::Return(vec![]),
-                }],
-            }],
+            funcs: vec![f],
             memory: Some(Memory {
                 size_log2: MEM_LOG2,
             }),
@@ -365,20 +358,22 @@ fn spec_simd_encoding_conformance() {
     for row in simd_rows() {
         // A raw single-op probe (dangling indices are fine — encode/decode are
         // structural); first divergence vs a const baseline is the 0xFE prefix.
-        let inst = if row.id == "v128.const" {
-            Inst::ConstV128([7u8; 16])
-        } else {
-            let idx: Vec<u32> = (0..row.inputs.len() as u32).collect();
-            (row.build)(&idx)
-        };
-        let m = encode_probe_module(inst);
+        let m = encode_probe_module(|f| {
+            if row.id == "v128.const" {
+                Inst::ConstV128([7u8; 16])
+            } else {
+                let idx: Vec<u32> = (0..row.inputs.len() as u32).collect();
+                (row.build)(f, &idx)
+            }
+        });
         let bytes = encode_module(&m);
         let back =
             decode_module(&bytes).unwrap_or_else(|e| panic!("decode failed for {}: {e:?}", row.id));
         assert_eq!(back, m, "decode∘encode changed the IR for {}", row.id);
 
         let mut base = m.clone();
-        base.funcs[0].blocks[0].insts[0] = Inst::ConstI32(0);
+        let i0 = base.funcs[0].blocks[0].insts.start as usize;
+        base.funcs[0].insts[i0] = Inst::ConstI32(0);
         let base_bytes = encode_module(&base);
         let i = opcode_pin::first_divergence(&m, &bytes, &base_bytes, encode_module)
             .unwrap_or_else(|| panic!("no divergence vs const baseline for {}", row.id));

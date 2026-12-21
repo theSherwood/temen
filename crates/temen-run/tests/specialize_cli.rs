@@ -3,36 +3,35 @@
 
 use std::process::Command;
 
-use temen_ir::{BinOp, Block, Func, Inst, IntTy, Module, Terminator, ValType};
+use temen_ir::{BinOp, Func, Inst, IntTy, Module, ValType};
 use temen_run::{run_kernel, specialize_module, Limits, SpecArg, SpecializeOpts, Value};
 
 /// `g(a, b) = a * 2 + b`.
 fn g() -> Module {
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let ret = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: a, 1: b
+        &[
+            Inst::ConstI64(2), // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Mul,
+                a: 0,
+                b: 2,
+            }, // 3: a * 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 3,
+                b: 1,
+            }, // 4: + b
+        ],
+        ret,
+    );
     Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64, ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64, ValType::I64], // 0: a, 1: b
-                insts: vec![
-                    Inst::ConstI64(2), // 2
-                    Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Mul,
-                        a: 0,
-                        b: 2,
-                    }, // 3: a * 2
-                    Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 3,
-                        b: 1,
-                    }, // 4: + b
-                ],
-                term: Terminator::Return(vec![4]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }

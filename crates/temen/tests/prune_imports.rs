@@ -13,8 +13,8 @@
 //! shrink. These tests pin both halves: the rows that go, and the renumbering of the rows that stay.
 
 use temen_ir::{
-    Block, Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, Memory, Module,
-    Terminator, TypeEntry,
+    Export, Func, FuncType, Import, ImportMode, ImportShape, Inst, Memory, Module, Terminator,
+    TypeEntry,
 };
 
 /// One `() -> ()` signature at type index 0, which every import in these tests shares.
@@ -35,39 +35,21 @@ fn import(name: &str) -> Import {
 
 /// A function whose body calls import slots `slots`, in order.
 fn calls_imports(slots: &[u32]) -> Func {
-    Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: slots
-                .iter()
-                .map(|&import| {
-                    Inst::CallImport(Box::new(temen_ir::CallImport {
-                        import,
-                        op: 0,
-                        args: vec![].into(),
-                    }))
-                })
-                .collect(),
-            term: Terminator::Return(vec![]),
-        }],
-    }
+    let mut f = Func::new(vec![], vec![]);
+    let insts: Vec<Inst> = slots
+        .iter()
+        .map(|&import| f.call_import(import, 0, &[]))
+        .collect();
+    let ret = f.ret(&[]);
+    f.push_block(0, &[], &insts, ret);
+    f
 }
 
 /// A one-block trap — what `stub_unreachable_funcs` leaves behind.
 fn stub() -> Func {
-    Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts: vec![],
-            term: Terminator::Unreachable,
-        }],
-    }
+    let mut f = Func::new(vec![], vec![]);
+    f.push_block(0, &[], &[], Terminator::Unreachable);
+    f
 }
 
 fn module(funcs: Vec<Func>, imports: &[&str]) -> Module {
@@ -94,9 +76,8 @@ fn slots(m: &Module) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
     for (f, func) in m.funcs.iter().enumerate() {
         for b in &func.blocks {
-            for inst in &b.insts {
-                if let Inst::CallImport(c) = inst {
-                    let temen_ir::CallImport { import, .. } = &**c;
+            for inst in func.insts_of(b) {
+                if let Inst::CallImport { import, .. } = inst {
                     out.push((f, *import));
                 }
             }
@@ -157,19 +138,20 @@ fn import_attach_keeps_a_slot_alive() {
     let mut m = module(vec![calls_imports(&[2])], &["gone", "attached", "called"]);
     m.imports[1].mode = ImportMode::Rebindable;
     // Prepend the attach to the body: a handle, then `import.attach 1, v0`.
-    let insts = &mut m.funcs[0].blocks[0].insts;
-    insts.insert(0, Inst::ConstI32(7));
-    insts.insert(
-        1,
+    let f = &mut m.funcs[0];
+    let mut new_insts = vec![
+        Inst::ConstI32(7),
         Inst::ImportAttach {
             import: 1,
             handle: 0,
         },
-    );
+    ];
+    new_insts.extend_from_slice(f.insts_of(&f.blocks[0]));
+    f.blocks[0].insts = f.push_insts(&new_insts);
     let pruned = temen_ir::prune_unused_imports(&mut m);
     assert_eq!(pruned.pruned, 1, "only `gone` is unreferenced");
     assert_eq!(names(&m), vec!["attached", "called"]);
-    let Inst::ImportAttach { import, .. } = m.funcs[0].blocks[0].insts[1] else {
+    let Inst::ImportAttach { import, .. } = m.funcs[0].insts_of(&m.funcs[0].blocks[0])[1] else {
         panic!("expected the attach")
     };
     assert_eq!(import, 0, "the attach followed `attached` 1 → 0");

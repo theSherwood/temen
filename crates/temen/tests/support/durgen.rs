@@ -23,8 +23,8 @@ use std::sync::{
     Arc, Mutex,
 };
 use temen_ir::{
-    BinOp, Block, CastOp, CmpOp, ConvOp, FToI, Func, FuncType, IToF, Inst, IntTy, Memory, Module,
-    Terminator, TypeEntry, VShape, ValType,
+    BinOp, CastOp, CmpOp, ConvOp, FToI, Func, FuncType, IToF, Inst, IntTy, Memory, Module,
+    TypeEntry, VShape, ValType,
 };
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, Trap,
@@ -355,6 +355,7 @@ fn conv_roundtrip(g: &mut Gen, insts: &mut Vec<Inst>, next: &mut u32, x: u32) ->
 /// result is folded into `acc`, so every saved/reloaded value is exercised.
 fn emit_suspend_body(
     g: &mut Gen,
+    f: &mut Func,
     suspend: &Suspend,
     insts: &mut Vec<Inst>,
     i64_vals: &mut Vec<u32>,
@@ -381,13 +382,8 @@ fn emit_suspend_body(
                 insts.push(Inst::ConstI32(g.u64v() as i32)); // the i32 clock arg
                 let arg = *next;
                 *next += 1;
-                insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                    type_id: CLOCK_TYPE_ID,
-                    op: CLOCK_OP,
-                    sig: 0, // #922: interned (i32)->(i64) at type-section index 0
-                    handle: 0,
-                    args: vec![arg].into(),
-                })));
+                // #922: interned (i32)->(i64) at type-section index 0
+                insts.push(f.cap_call_inst(CLOCK_TYPE_ID, CLOCK_OP, 0, 0, &[arg]));
                 let cap_result = *next;
                 *next += 1;
                 i64_vals.push(cap_result);
@@ -424,10 +420,7 @@ fn emit_suspend_body(
             }
         }
         Suspend::Call(callee) => {
-            insts.push(Inst::Call {
-                func: callee,
-                args: vec![0].into(),
-            }); // pass the handle down
+            insts.push(f.call(callee, &[0])); // pass the handle down
             let call_result = *next;
             *next += 1;
             i64_vals.push(call_result);
@@ -447,11 +440,8 @@ fn emit_suspend_body(
             insts.push(Inst::ConstI32(callee as i32)); // funcref: natural table slot = func index
             let idx = *next;
             *next += 1;
-            insts.push(Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: interned (i32)->(i64) at type-section index 0
-                idx,
-                args: vec![0].into(), // pass the handle down
-            })));
+            // #922: interned (i32)->(i64) at type-section index 0; pass the handle down
+            insts.push(f.call_indirect(0, idx, &[0]));
             let call_result = *next;
             *next += 1;
             i64_vals.push(call_result);
@@ -477,6 +467,7 @@ fn emit_suspend_body(
 /// handle + accumulator as block params) — exercising the multi-block transform: the live
 /// values cross as branch args and must be spilled/reloaded, not recovered from the entry.
 fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
     if !split {
         let mut insts: Vec<Inst> = Vec::new();
         let mut i64_vals: Vec<u32> = Vec::new();
@@ -487,17 +478,18 @@ fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
         i64_vals.push(acc);
         gen_straightline(g, &mut insts, &mut i64_vals, &mut next, acc);
         acc = *i64_vals.last().unwrap();
-        acc = emit_suspend_body(g, &suspend, &mut insts, &mut i64_vals, &mut next, acc);
-        return Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I32],
-                insts,
-                term: Terminator::Return(vec![acc]),
-            }],
-        };
+        acc = emit_suspend_body(
+            g,
+            &mut f,
+            &suspend,
+            &mut insts,
+            &mut i64_vals,
+            &mut next,
+            acc,
+        );
+        let term = f.ret(&[acc]);
+        f.push_block(0, &[ValType::I32], &insts, term);
+        return f;
     }
 
     // Entry block: prefix → accumulator, then branch to block1 carrying [handle, acc].
@@ -508,34 +500,18 @@ fn gen_func(g: &mut Gen, suspend: Suspend, split: bool) -> Func {
     let mut acc = 1u32;
     gen_straightline(g, &mut b0, &mut i64_vals, &mut next, acc);
     acc = *i64_vals.last().unwrap();
-    let entry = Block {
-        parent: 0,
-        params: vec![ValType::I32],
-        insts: b0,
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, acc],
-        },
-    };
+    let term0 = f.br(1, &[0, acc]);
+    f.push_block(0, &[ValType::I32], &b0, term0);
 
     // block1(handle: i32, acc: i64): the suspend body, then return. Value indices restart:
     // v0 = handle, v1 = acc.
     let mut b1: Vec<Inst> = Vec::new();
     let mut i64_vals = vec![1u32];
     let mut next = 2u32;
-    let acc1 = emit_suspend_body(g, &suspend, &mut b1, &mut i64_vals, &mut next, 1);
-    let body = Block {
-        parent: 0,
-        params: vec![ValType::I32, ValType::I64],
-        insts: b1,
-        term: Terminator::Return(vec![acc1]),
-    };
-
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I64],
-        blocks: vec![entry, body],
-    }
+    let acc1 = emit_suspend_body(g, &mut f, &suspend, &mut b1, &mut i64_vals, &mut next, 1);
+    let term1 = f.ret(&[acc1]);
+    f.push_block(0, &[ValType::I32, ValType::I64], &b1, term1);
+    f
 }
 
 /// Build an in-scope durable module: a call chain `func0 → func1 → … → leaf`, of a
@@ -601,25 +577,32 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
     let fold_op = total_binop(g);
     let clock_arg = g.u64v() as i32;
 
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
+
     // block0(v0: i32 handle): seed the accumulator + counter, enter the loop carrying the handle.
-    let b0 = Block {
-        parent: 0,
-        params: vec![ValType::I32],
-        insts: vec![
+    let term0 = f.br(1, &[0, 1, 2]); // [handle, acc, i]
+    f.push_block(
+        0,
+        &[ValType::I32],
+        &[
             Inst::ConstI64(seed), // v1 = acc
             Inst::ConstI64(0),    // v2 = i
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2], // [handle, acc, i]
-        },
-    };
+        term0,
+    );
 
     // block1(v0: i32, v1: i64 acc, v2: i64 i): poll-free body; back-edge to self or exit.
-    let b1 = Block {
-        parent: 0,
-        params: vec![ValType::I32, ValType::I64, ValType::I64],
-        insts: vec![
+    let term1 = f.br_if(
+        8,
+        1,
+        &[0, 4, 6], // continue: [handle, acc', i']
+        2,
+        &[0, 4], // exit: [handle, acc']
+    );
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64, ValType::I64],
+        &[
             Inst::ConstI64(step), // v3
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -642,28 +625,19 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
                 b: 7,
             }, // v8 = (i+1) < trip
         ],
-        term: Terminator::BrIf {
-            cond: 8,
-            then_blk: 1,
-            then_args: vec![0, 4, 6], // continue: [handle, acc', i']
-            else_blk: 2,
-            else_args: vec![0, 4], // exit: [handle, acc']
-        },
-    };
+        term1,
+    );
 
     // block2(v0: i32 handle, v1: i64 acc): the `call.cap` after the loop, folded into the result.
-    let b2 = Block {
-        parent: 0,
-        params: vec![ValType::I32, ValType::I64],
-        insts: vec![
+    // #922: interned (i32)->(i64) at type-section index 0; handle = v0, arg = v2
+    let cap = f.cap_call_inst(CLOCK_TYPE_ID, CLOCK_OP, 0, 0, &[2]);
+    let term2 = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I32, ValType::I64],
+        &[
             Inst::ConstI32(clock_arg), // v2 = the i32 clock arg
-            Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: CLOCK_TYPE_ID,
-                op: CLOCK_OP,
-                sig: 0,    // #922: interned (i32)->(i64) at type-section index 0
-                handle: 0, // v0
-                args: vec![2].into(),
-            })), // v3 = clock
+            cap,                       // v3 = clock
             Inst::IntBin {
                 ty: IntTy::I64,
                 op: fold_op,
@@ -671,19 +645,15 @@ pub fn gen_loop_module(g: &mut Gen) -> Module {
                 b: 3,
             }, // v4 = acc `op` clock
         ],
-        term: Terminator::Return(vec![4]),
-    };
+        term2,
+    );
 
     let mut m = Module {
         data_ptrs: Vec::new(),
         data_funcrefs: Vec::new(),
         data_funcref_slots: Vec::new(),
         tls: Vec::new(),
-        funcs: vec![Func {
-            params: vec![ValType::I32],
-            results: vec![ValType::I64],
-            blocks: vec![b0, b1, b2],
-        }],
+        funcs: vec![f],
         memory: Some(Memory {
             size_log2: SIZE_LOG2,
         }),
@@ -745,16 +715,10 @@ fn gen_fiber_func(g: &mut Gen, suspends: u32) -> Func {
         b: cf,
     });
     let ret = next;
-    Func {
-        params: vec![ValType::I64, ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64],
-            insts,
-            term: Terminator::Return(vec![ret]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = f.ret(&[ret]);
+    f.push_block(0, &[ValType::I64, ValType::I64], &insts, term);
+    f
 }
 
 /// The root `(i32) -> (i64)`: create fiber (func 1), resume it `S+1` times threading the handle,
@@ -763,6 +727,7 @@ fn gen_fiber_func(g: &mut Gen, suspends: u32) -> Func {
 fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
     let clk = 0u32; // v0 = clock handle
     let resumes = suspends + 1;
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
     let mut insts: Vec<Inst> = Vec::new();
     let mut next = 1u32;
     insts.push(Inst::RefFunc { func: 1 });
@@ -796,13 +761,7 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
             insts.push(Inst::ConstI32(0));
             let arg0 = next;
             next += 1;
-            insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: CLOCK_TYPE_ID,
-                op: CLOCK_OP,
-                sig: 0,
-                handle: clk,
-                args: vec![arg0].into(),
-            })));
+            insts.push(f.cap_call_inst(CLOCK_TYPE_ID, CLOCK_OP, 0, clk, &[arg0]));
             vals.push(next);
             next += 1;
         }
@@ -818,16 +777,9 @@ fn gen_fiber_root(g: &mut Gen, suspends: u32) -> Func {
         acc = next;
         next += 1;
     }
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts,
-            term: Terminator::Return(vec![acc]),
-        }],
-    }
+    let term = f.ret(&[acc]);
+    f.push_block(0, &[ValType::I32], &insts, term);
+    f
 }
 
 /// A fiber'd module: `[root, fiber]`, fiber suspends `1..=3` times.
@@ -900,6 +852,7 @@ pub struct RecycleModule {
 /// clock cap right after resume #1 while B is parked in recycled slot 0.
 fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
     let clk = 0u32; // v0 = clock handle
+    let mut f = Func::new(vec![ValType::I32], vec![ValType::I64]);
     let mut insts: Vec<Inst> = Vec::new();
     let mut next = 1u32;
     insts.push(Inst::RefFunc { func: 2 }); // A: finishes immediately (recycles its slot)
@@ -960,13 +913,7 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
             insts.push(Inst::ConstI32(0));
             let arg0 = next;
             next += 1;
-            insts.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: CLOCK_TYPE_ID,
-                op: CLOCK_OP,
-                sig: 0,
-                handle: clk,
-                args: vec![arg0].into(),
-            })));
+            insts.push(f.cap_call_inst(CLOCK_TYPE_ID, CLOCK_OP, 0, clk, &[arg0]));
             vals.push(next);
             next += 1;
         }
@@ -983,16 +930,9 @@ fn gen_recycle_root(g: &mut Gen, throwaways: u32, suspends: u32) -> Func {
         acc = next;
         next += 1;
     }
-    Func {
-        params: vec![ValType::I32],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I32],
-            insts,
-            term: Terminator::Return(vec![acc]),
-        }],
-    }
+    let term = f.ret(&[acc]);
+    f.push_block(0, &[ValType::I32], &insts, term);
+    f
 }
 
 /// A recycling-churn module `[root, fiberB, fiberA]` (B suspends `1..=3` times; the slot is

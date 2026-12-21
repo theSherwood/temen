@@ -21,7 +21,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_tail -- --nocapture`
 
-use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, PretailcallModel, SpecArg,
     SpecConfig, TailSite,
@@ -79,9 +79,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
     best.0
 }
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -95,9 +96,10 @@ fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32) {
 /// The `luaD_pretailcall` branch block + the SSA value index of its `ra` (arg 3 of
 /// `pretailcall(sp, L, ci, ra, narg1, delta)`).
 fn pretail_site(m: &Module, luav: u32, pretail: u32) -> (u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == pretail => Some(args[3]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == pretail => Some(f.vals(*args)[3]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -437,19 +439,11 @@ fn tail_call_reuses_the_frame() {
     // ---- Embed + diff stdout. ----
     r.imports = m.imports.clone();
     r.types = m.types.clone();
-    r.funcs[luav as usize] = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
-    };
+    let mut wf = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+    let call = wf.call(entry, &[]);
+    let ret = wf.ret(&[]);
+    wf.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+    r.funcs[luav as usize] = wf;
     temen_verify::verify_module(&r).expect("embedded residual verifies");
     let base = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).expect("baseline");
     let emb = temen_run::run_powerbox(&r, SCRIPT.as_bytes()).expect("embedded");

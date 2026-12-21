@@ -36,9 +36,8 @@ fn run(m: &Module, x: i64) -> Result<Vec<Value>, Trap> {
     temen_interp::run(m, 0, &[Value::I64(x)], &mut fuel)
 }
 fn n_calls(f: &temen_ir::Func) -> usize {
-    f.blocks
+    f.insts
         .iter()
-        .flat_map(|b| &b.insts)
         .filter(|i| matches!(i, Inst::Call { .. }))
         .count()
 }
@@ -128,14 +127,14 @@ fn a_state_touching_cut_call_reads_and_mutates_the_register_file() {
     // The renamed accumulator is spilled before the opaque call and reloaded after — so the residual's
     // hot loop has a store/load pair around the call (the safepoint spill), where the pure-opaque cut
     // of PR #617 kept the cell entirely in SSA. That spill is what lets the callee mutate the register.
-    let (loads, stores) = r.funcs[0].blocks.iter().flat_map(|b| &b.insts).fold(
-        (0usize, 0usize),
-        |(l, s), i| match i {
+    let (loads, stores) = r.funcs[0]
+        .insts
+        .iter()
+        .fold((0usize, 0usize), |(l, s), i| match i {
             Inst::Load { .. } => (l + 1, s),
             Inst::Store { .. } => (l, s + 1),
             _ => (l, s),
-        },
-    );
+        });
     assert!(
         stores >= 1 && loads >= 1,
         "the register file spills and reloads around the safepoint"
@@ -219,9 +218,8 @@ fn a_cold_branch_deopts_to_the_resume_handler() {
     );
     // The cold path's body (`x + 7`) is NOT projected into the entry — it stays in the carried handler.
     let adds_in_entry = r.funcs[0]
-        .blocks
+        .insts
         .iter()
-        .flat_map(|b| &b.insts)
         .filter(|i| {
             matches!(
                 i,
@@ -537,9 +535,8 @@ block 0 () {
 "#;
 
 fn n_muls(f: &temen_ir::Func) -> usize {
-    f.blocks
+    f.insts
         .iter()
-        .flat_map(|b| &b.insts)
         .filter(|i| {
             matches!(
                 i,

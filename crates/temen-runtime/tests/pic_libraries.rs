@@ -3764,7 +3764,7 @@ block 0 (v0: i64) {
 
     // 3. Fail-closed: an uncalled function with an ill-typed body MUST fail cold wire verify.
     let mut bad_mod = u_lib.module.clone();
-    bad_mod.funcs[1].blocks[0].term = temen_ir::Terminator::Return(vec![]); // wrong arity
+    bad_mod.funcs[1].blocks[0].term = temen_ir::Terminator::Return(temen_ir::ValSpan::EMPTY); // wrong arity
     let bad_wire: Arc<[u8]> = Arc::from(temen_encode::encode_unit(&bad_mod));
     assert!(
         warm_cache

@@ -8,10 +8,10 @@
 
 use temen_interp::{Trap, Value};
 use temen_ir::{
-    BinOp, Block, CastOp, CmpOp, ConvOp, Data, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func,
-    FuncType, IToF, Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, TypeEntry, VBinOp,
-    VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp,
-    VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValType,
+    BinOp, CastOp, CmpOp, ConvOp, Data, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func, FuncType, IToF,
+    Inst, IntTy, LoadOp, Memory, Module, StoreOp, Terminator, TypeEntry, VBinOp, VBitBinOp, VCvtOp,
+    VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
+    VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp, ValType,
 };
 use temen_peval::{
     optimize_module, specialize, specialize_with, specialize_with_config, SpecArg, SpecConfig,
@@ -54,78 +54,71 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
         b,
     };
 
+    let mut f = Func::new(vec![i64t()], vec![i64t()]);
     // Block 0 — entry(input): acc = 0, pc = 0; jump to the header.
-    let entry = Block {
-        parent: 0,
-        params: vec![i64t()],                              // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0], // header(acc, pc, input)
-        },
-    };
+    let term = f.br(1, &[1, 2, 0]); // header(acc, pc, input)
+    f.push_block(
+        0,
+        &[i64t()],                               // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
+        term,
+    );
 
     // Block 1 — header(acc, pc, input): decode at program+pc and dispatch on the opcode.
-    let header = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
-        insts: vec![
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0]),          // HALT  -> halt(acc)
+            (3, &[0, 1, 6, 2]), // SETI  -> set(acc, pc, imm, input)
+            (4, &[0, 1, 6, 2]), // ADDI  -> add(acc, pc, imm, input)
+            (5, &[0, 1, 6, 2]), // MULI  -> mul(acc, pc, imm, input)
+            (6, &[0, 1, 6, 2]), // ADDIN -> addin(acc, pc, imm, input)
+        ],
+        (2, &[0]), // any other opcode halts
+    );
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
+        &[
             Inst::ConstI64(16384), // 3: program base (offset 16384, above the #1094 NULL guard)
             add(3, 1),             // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op   (i32)
             load(LoadOp::I64, 4, 1), // 6: imm  (i64)
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0]),          // HALT  -> halt(acc)
-                (3, vec![0, 1, 6, 2]), // SETI  -> set(acc, pc, imm, input)
-                (4, vec![0, 1, 6, 2]), // ADDI  -> add(acc, pc, imm, input)
-                (5, vec![0, 1, 6, 2]), // MULI  -> mul(acc, pc, imm, input)
-                (6, vec![0, 1, 6, 2]), // ADDIN -> addin(acc, pc, imm, input)
-            ],
-            default: (2, vec![0]), // any other opcode halts
-        },
-    };
+        term,
+    );
 
     // Block 2 — halt(acc): return acc.
-    let halt = Block {
-        parent: 0,
-        params: vec![i64t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+    let term = f.ret(&[0]);
+    f.push_block(0, &[i64t()], &[], term);
 
     // The three "pc += 9 then loop" bodies share a shape; only the accumulator update differs.
-    let step_body = |acc_update: Vec<Inst>, nacc_idx: u32| Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: imm, 3: input
-        insts: {
-            let mut v = acc_update; // computes the new accumulator at index `nacc_idx`
-            v.push(Inst::ConstI64(9)); // pc step
-            v.push(add(1, nacc_idx + 1)); // npc = pc + 9
-            v
-        },
-        term: Terminator::Br {
-            target: 1,
-            args: vec![nacc_idx, nacc_idx + 2, 3], // header(nacc, npc, input)
-        },
+    let step_body = |f: &mut Func, acc_update: Vec<Inst>, nacc_idx: u32| {
+        let mut v = acc_update; // computes the new accumulator at index `nacc_idx`
+        v.push(Inst::ConstI64(9)); // pc step
+        v.push(add(1, nacc_idx + 1)); // npc = pc + 9
+        let term = f.br(1, &[nacc_idx, nacc_idx + 2, 3]); // header(nacc, npc, input)
+        f.push_block(
+            0,
+            &[i64t(), i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: imm, 3: input
+            &v,
+            term,
+        );
     };
 
     // Block 3 — set: nacc = imm (forward the immediate directly; no compute needed).
-    let set = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()],
-        insts: vec![Inst::ConstI64(9), add(1, 4)], // 4: step, 5: npc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![2, 5, 3], // header(imm, npc, input)
-        },
-    };
+    let term = f.br(1, &[2, 5, 3]); // header(imm, npc, input)
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t(), i64t()],
+        &[Inst::ConstI64(9), add(1, 4)], // 4: step, 5: npc
+        term,
+    );
     // Block 4 — add: nacc = acc + imm (index 4), then the shared step.
-    let add_blk = step_body(vec![add(0, 2)], 4);
+    step_body(&mut f, vec![add(0, 2)], 4);
     // Block 5 — mul: nacc = acc * imm.
-    let mul_blk = step_body(
+    step_body(
+        &mut f,
         vec![Inst::IntBin {
             ty: IntTy::I64,
             op: BinOp::Mul,
@@ -135,14 +128,10 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
         4,
     );
     // Block 6 — addin: nacc = acc + input.
-    let addin_blk = step_body(vec![add(0, 3)], 4);
+    step_body(&mut f, vec![add(0, 3)], 4);
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![i64t()],
-            results: vec![i64t()],
-            blocks: vec![entry, header, halt, set, add_blk, mul_blk, addin_blk],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard
@@ -154,9 +143,12 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
 }
 
 fn assert_no_dispatch_left(residual: &Module) {
-    for block in &residual.funcs[0].blocks {
+    let f = &residual.funcs[0];
+    for block in &f.blocks {
         assert!(
-            !block.insts.iter().any(|i| matches!(i, Inst::Load { .. })),
+            !f.insts_of(block)
+                .iter()
+                .any(|i| matches!(i, Inst::Load { .. })),
             "residual still contains an opcode/operand load — dispatch not fully folded"
         );
         assert!(
@@ -219,7 +211,7 @@ fn futamura_constant_program_folds_to_a_constant() {
     verify_module(&opt).expect("optimized residual verifies");
     assert_eq!(opt.funcs[0].blocks.len(), 1);
     assert!(matches!(
-        opt.funcs[0].blocks[0].insts.last(),
+        opt.funcs[0].block_insts(0).last(),
         Some(Inst::ConstI64(42))
     ));
 }
@@ -228,53 +220,41 @@ fn futamura_constant_program_folds_to_a_constant() {
 
 /// `g(x) = if x != 0 { x * 2 } else { 99 }`.
 fn branchy() -> Module {
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.br_if(2, 1, &[0], 2, &[]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(0), // 1
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 1,
+            }, // 2: x != 0
+        ],
+        term,
+    );
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: y
+        &[
+            Inst::ConstI64(2), // 1
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Mul,
+                a: 0,
+                b: 1,
+            }, // 2
+        ],
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI64(99)], term); // 0
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(0), // 1
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Ne,
-                            a: 0,
-                            b: 1,
-                        }, // 2: x != 0
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 2,
-                        then_blk: 1,
-                        then_args: vec![0],
-                        else_blk: 2,
-                        else_args: vec![],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: y
-                    insts: vec![
-                        Inst::ConstI64(2), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Mul,
-                            a: 0,
-                            b: 1,
-                        }, // 2
-                    ],
-                    term: Terminator::Return(vec![2]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![Inst::ConstI64(99)], // 0
-                    term: Terminator::Return(vec![0]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     })
 }
@@ -359,103 +339,100 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
         b,
     };
 
+    let mut f = Func::new(vec![i64t()], vec![i64t()]);
     // 0 — entry(input): pc = 0, sp = STACK_LO; jump to header.
-    let entry = Block {
-        parent: 0,
-        params: vec![i64t()], // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0], // header(pc, sp, input)
-        },
-    };
+    let term = f.br(1, &[1, 2, 0]); // header(pc, sp, input)
+    f.push_block(
+        0,
+        &[i64t()],                                             // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
+        term,
+    );
 
     // 1 — header(pc, sp, input): decode at program+pc, dispatch.
-    let header = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: input
-        insts: vec![
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[1]),          // HALT   -> halt(sp)
+            (3, &[0, 1, 6, 2]), // PUSH   -> push(pc, sp, imm, input)
+            (4, &[0, 1, 6, 2]), // PUSHIN -> pushin(...)
+            (5, &[0, 1, 6, 2]), // ADD    -> add(...)
+            (6, &[0, 1, 6, 2]), // MUL    -> mul(...)
+        ],
+        (2, &[1]),
+    );
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: input
+        &[
             Inst::ConstI64(16384),      // 3: program base (above the #1094 NULL guard)
             bin(BinOp::Add, 3, 0),      // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1),    // 6: imm
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![1]),          // HALT   -> halt(sp)
-                (3, vec![0, 1, 6, 2]), // PUSH   -> push(pc, sp, imm, input)
-                (4, vec![0, 1, 6, 2]), // PUSHIN -> pushin(...)
-                (5, vec![0, 1, 6, 2]), // ADD    -> add(...)
-                (6, vec![0, 1, 6, 2]), // MUL    -> mul(...)
-            ],
-            default: (2, vec![1]),
-        },
-    };
+        term,
+    );
 
     // 2 — halt(sp): pop the top slot and return it.
-    let halt = Block {
-        parent: 0,
-        params: vec![i64t()], // 0: sp
-        insts: vec![
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[i64t()], // 0: sp
+        &[
             Inst::ConstI64(8),       // 1
             bin(BinOp::Sub, 0, 1),   // 2: sp - 8
             load(LoadOp::I64, 2, 0), // 3: top
         ],
-        term: Terminator::Return(vec![3]),
-    };
+        term,
+    );
 
     // A "push then loop" body: store `value_idx` at [sp], sp += 8, pc += 9.
-    let push_body = |value_idx: u32| Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
-        insts: vec![
-            store(1, value_idx),   // [sp] = value
-            Inst::ConstI64(8),     // 4
-            bin(BinOp::Add, 1, 4), // 5: nsp = sp + 8
-            Inst::ConstI64(9),     // 6
-            bin(BinOp::Add, 0, 6), // 7: npc = pc + 9
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![7, 5, 3], // header(npc, nsp, input)
-        },
+    let push_body = |f: &mut Func, value_idx: u32| {
+        let term = f.br(1, &[7, 5, 3]); // header(npc, nsp, input)
+        f.push_block(
+            0,
+            &[i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
+            &[
+                store(1, value_idx),   // [sp] = value
+                Inst::ConstI64(8),     // 4
+                bin(BinOp::Add, 1, 4), // 5: nsp = sp + 8
+                Inst::ConstI64(9),     // 6
+                bin(BinOp::Add, 0, 6), // 7: npc = pc + 9
+            ],
+            term,
+        );
     };
     // 3 — push(imm): the pushed value is the immediate (index 2).
-    let push = push_body(2);
+    push_body(&mut f, 2);
     // 4 — pushin: the pushed value is the input (index 3).
-    let pushin = push_body(3);
+    push_body(&mut f, 3);
 
     // A binary-op body: pop b, pop a, push (a `op` b); nsp = sp - 8.
-    let binop_body = |op: BinOp| Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
-        insts: vec![
-            Inst::ConstI64(8),       // 4
-            bin(BinOp::Sub, 1, 4),   // 5: sp1 = sp - 8
-            load(LoadOp::I64, 5, 0), // 6: b = [sp1]
-            bin(BinOp::Sub, 5, 4),   // 7: sp2 = sp1 - 8
-            load(LoadOp::I64, 7, 0), // 8: a = [sp2]
-            bin(op, 8, 6),           // 9: r = a op b
-            store(7, 9),             // [sp2] = r
-            Inst::ConstI64(9),       // 10
-            bin(BinOp::Add, 0, 10),  // 11: npc = pc + 9
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![11, 5, 3], // header(npc, nsp = sp1, input)
-        },
+    let binop_body = |f: &mut Func, op: BinOp| {
+        let term = f.br(1, &[11, 5, 3]); // header(npc, nsp = sp1, input)
+        f.push_block(
+            0,
+            &[i64t(), i64t(), i64t(), i64t()], // 0: pc, 1: sp, 2: imm, 3: input
+            &[
+                Inst::ConstI64(8),       // 4
+                bin(BinOp::Sub, 1, 4),   // 5: sp1 = sp - 8
+                load(LoadOp::I64, 5, 0), // 6: b = [sp1]
+                bin(BinOp::Sub, 5, 4),   // 7: sp2 = sp1 - 8
+                load(LoadOp::I64, 7, 0), // 8: a = [sp2]
+                bin(op, 8, 6),           // 9: r = a op b
+                store(7, 9),             // [sp2] = r
+                Inst::ConstI64(9),       // 10
+                bin(BinOp::Add, 0, 10),  // 11: npc = pc + 9
+            ],
+            term,
+        );
     };
     // 5 — add, 6 — mul.
-    let add = binop_body(BinOp::Add);
-    let mul = binop_body(BinOp::Mul);
+    binop_body(&mut f, BinOp::Add);
+    binop_body(&mut f, BinOp::Mul);
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![i64t()],
-            results: vec![i64t()],
-            blocks: vec![entry, header, halt, push, pushin, add, mul],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard
@@ -467,10 +444,10 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
 }
 
 fn assert_no_memory_ops(residual: &Module) {
-    for block in &residual.funcs[0].blocks {
+    let f = &residual.funcs[0];
+    for block in &f.blocks {
         assert!(
-            !block
-                .insts
+            !f.insts_of(block)
                 .iter()
                 .any(|i| matches!(i, Inst::Load { .. } | Inst::Store { .. })),
             "residual still touches the window — the stack was not fully renamed"
@@ -533,67 +510,60 @@ fn renamed_cell_flows_across_a_dynamic_branch() {
         addr,
         offset: 0,
     };
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.br_if(3, 1, &[], 2, &[]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 1: R
+            st(1, 0),                        // [R] = x
+            Inst::ConstI64(0),               // 2
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 2,
+            }, // 3: x != 0
+        ],
+        term,
+    );
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[], // then
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 0: R
+            ld(0),                           // 1: v = [R]
+            Inst::ConstI64(2),               // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Mul,
+                a: 1,
+                b: 2,
+            }, // 3
+        ],
+        term,
+    );
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[], // else
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 0: R
+            ld(0),                           // 1: v = [R]
+            Inst::ConstI64(100),             // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 2,
+            }, // 3
+        ],
+        term,
+    );
     let h = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(STACK_LO as i64), // 1: R
-                        st(1, 0),                        // [R] = x
-                        Inst::ConstI64(0),               // 2
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Ne,
-                            a: 0,
-                            b: 2,
-                        }, // 3: x != 0
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 3,
-                        then_blk: 1,
-                        then_args: vec![],
-                        else_blk: 2,
-                        else_args: vec![],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![], // then
-                    insts: vec![
-                        Inst::ConstI64(STACK_LO as i64), // 0: R
-                        ld(0),                           // 1: v = [R]
-                        Inst::ConstI64(2),               // 2
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Mul,
-                            a: 1,
-                            b: 2,
-                        }, // 3
-                    ],
-                    term: Terminator::Return(vec![3]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![], // else
-                    insts: vec![
-                        Inst::ConstI64(STACK_LO as i64), // 0: R
-                        ld(0),                           // 1: v = [R]
-                        Inst::ConstI64(100),             // 2
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 1,
-                            b: 2,
-                        }, // 3
-                    ],
-                    term: Terminator::Return(vec![3]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -665,24 +635,23 @@ fn overlay_bytes_drive_folding() {
     // A function that loads an i64 from a writable window location. Without a promise the load
     // stays in the residual; with a matching const_overlay it folds to the constant.
     let value: i64 = 0x0102_0304_0506_0708;
+    let mut f = Func::new(vec![], vec![ValType::I64]);
+    let term = f.ret(&[1]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI64(16400), // 0: addr (above the #1094 NULL guard)
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: 0,
+                offset: 0,
+            }, // 1
+        ],
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(16400), // 0: addr (above the #1094 NULL guard)
-                    Inst::Load {
-                        op: LoadOp::I64,
-                        addr: 0,
-                        offset: 0,
-                    }, // 1
-                ],
-                term: Terminator::Return(vec![1]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         // The bytes are actually present in the window (so the unspecialized run reads them), but
         // in a *writable* segment the engine won't fold on its own.
@@ -697,10 +666,10 @@ fn overlay_bytes_drive_folding() {
 
     // No promise: the load is preserved (the engine won't fold writable memory).
     let plain = specialize(&m, 0, &[]).expect("specializes");
-    assert!(plain.funcs[0]
-        .blocks
+    assert!(plain.funcs[0].blocks.iter().any(|b| plain.funcs[0]
+        .insts_of(b)
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Load { .. }))));
+        .any(|i| matches!(i, Inst::Load { .. }))));
     assert_eq!(run(&plain, &[]), Ok(vec![Value::I64(value)]));
 
     // With an overlay promising those bytes, the load folds away to the constant.
@@ -709,10 +678,10 @@ fn overlay_bytes_drive_folding() {
         ..SpecConfig::default()
     };
     let folded = specialize_with_config(&m, 0, &[], &cfg).expect("specializes");
-    assert!(!folded.funcs[0]
-        .blocks
+    assert!(!folded.funcs[0].blocks.iter().any(|b| folded.funcs[0]
+        .insts_of(b)
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Load { .. }))));
+        .any(|i| matches!(i, Inst::Load { .. }))));
     assert_eq!(run(&folded, &[]), Ok(vec![Value::I64(value)]));
 }
 
@@ -743,21 +712,29 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
         b,
     };
 
+    let mut f = Func::new(vec![f64t()], vec![f64t()]);
     // 0 — entry(finput): facc = finput, pc = 0.
-    let entry = Block {
-        parent: 0,
-        params: vec![f64t()],           // 0: finput
-        insts: vec![Inst::ConstI64(0)], // 1: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 0], // header(facc = finput, pc, finput)
-        },
-    };
+    let term = f.br(1, &[0, 1, 0]); // header(facc = finput, pc, finput)
+    f.push_block(
+        0,
+        &[f64t()],            // 0: finput
+        &[Inst::ConstI64(0)], // 1: pc
+        term,
+    );
     // 1 — header(facc, pc, finput): decode the opcode and dispatch.
-    let header = Block {
-        parent: 0,
-        params: vec![f64t(), i64t(), f64t()], // 0: facc, 1: pc, 2: finput
-        insts: vec![
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0]),       // HALT     -> halt(facc)
+            (3, &[0, 1, 2]), // ADDSELF  -> addself(facc, pc, finput)
+            (4, &[0, 1, 2]), // SQ       -> sq(facc, pc, finput)
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[f64t(), i64t(), f64t()], // 0: facc, 1: pc, 2: finput
+        &[
             Inst::ConstI64(16384), // 3: base (above the #1094 NULL guard)
             iadd(3, 1),            // 4: addr = base + pc
             Inst::Load {
@@ -766,46 +743,30 @@ fn build_float_interpreter(program: &[(u8, i64)]) -> Module {
                 offset: 0,
             }, // 5: op
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0]),       // HALT     -> halt(facc)
-                (3, vec![0, 1, 2]), // ADDSELF  -> addself(facc, pc, finput)
-                (4, vec![0, 1, 2]), // SQ       -> sq(facc, pc, finput)
-            ],
-            default: (2, vec![0]),
-        },
-    };
+        term,
+    );
     // 2 — halt(facc).
-    let halt = Block {
-        parent: 0,
-        params: vec![f64t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+    let term = f.ret(&[0]);
+    f.push_block(0, &[f64t()], &[], term);
     // A float op then pc += 9: params (facc, pc, finput).
-    let fstep = |op: FBinOp| Block {
-        parent: 0,
-        params: vec![f64t(), i64t(), f64t()],
-        insts: vec![
-            fbin(op, 0, 0),    // 3: nfacc = facc `op` facc
-            Inst::ConstI64(9), // 4
-            iadd(1, 4),        // 5: npc = pc + 9
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 5, 2],
-        },
+    let fstep = |f: &mut Func, op: FBinOp| {
+        let term = f.br(1, &[3, 5, 2]);
+        f.push_block(
+            0,
+            &[f64t(), i64t(), f64t()],
+            &[
+                fbin(op, 0, 0),    // 3: nfacc = facc `op` facc
+                Inst::ConstI64(9), // 4
+                iadd(1, 4),        // 5: npc = pc + 9
+            ],
+            term,
+        );
     };
-    let addself = fstep(FBinOp::Add);
-    let sq = fstep(FBinOp::Mul);
+    fstep(&mut f, FBinOp::Add);
+    fstep(&mut f, FBinOp::Mul);
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![f64t()],
-            results: vec![f64t()],
-            blocks: vec![entry, header, halt, addself, sq],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard
@@ -841,10 +802,10 @@ fn specializes_float_interpreter() {
     // *is* the compiled float computation.
     assert_no_dispatch_left(&residual);
     assert!(
-        residual.funcs[0]
-            .blocks
+        residual.funcs[0].blocks.iter().any(|b| residual.funcs[0]
+            .insts_of(b)
             .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::FBin { .. }))),
+            .any(|i| matches!(i, Inst::FBin { .. }))),
         "the residual should carry the float arithmetic"
     );
 
@@ -877,29 +838,31 @@ fn private_rename_allows_dynamic_heap_access() {
         addr,
         offset: 0,
     };
+    let mut f = Func::new(
+        vec![ValType::I64], // 0: ptr
+        vec![ValType::I64],
+    );
+    let term = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 1: stack slot addr
+            Inst::ConstI64(7),               // 2
+            st(1, 2),                        // [slot] = 7   (renamed)
+            ld(1),                           // 3: v = [slot] (renamed -> 7)
+            ld(0),                           // 4: hv = *ptr  (dynamic addr -> residual)
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 3,
+                b: 4,
+            }, // 5: v + hv
+        ],
+        term,
+    );
     let h = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64], // 0: ptr
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts: vec![
-                    Inst::ConstI64(STACK_LO as i64), // 1: stack slot addr
-                    Inst::ConstI64(7),               // 2
-                    st(1, 2),                        // [slot] = 7   (renamed)
-                    ld(1),                           // 3: v = [slot] (renamed -> 7)
-                    ld(0),                           // 4: hv = *ptr  (dynamic addr -> residual)
-                    Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 3,
-                        b: 4,
-                    }, // 5: v + hv
-                ],
-                term: Terminator::Return(vec![5]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         // The heap cell *ptr will point at: a writable word holding 100.
         data: vec![Data {
@@ -929,16 +892,17 @@ fn private_rename_allows_dynamic_heap_access() {
     };
     let residual = specialize_with_config(&h, 0, &[SpecArg::Dynamic], &cfg).expect("specializes");
     verify_module(&residual).expect("re-verifies");
-    let n_load = residual.funcs[0]
+    let rf = &residual.funcs[0];
+    let n_load = rf
         .blocks
         .iter()
-        .flat_map(|b| &b.insts)
+        .flat_map(|b| rf.insts_of(b))
         .filter(|i| matches!(i, Inst::Load { .. }))
         .count();
-    let n_store = residual.funcs[0]
+    let n_store = rf
         .blocks
         .iter()
-        .flat_map(|b| &b.insts)
+        .flat_map(|b| rf.insts_of(b))
         .filter(|i| matches!(i, Inst::Store { .. }))
         .count();
     assert_eq!(n_load, 1, "the heap load survives");
@@ -963,11 +927,12 @@ fn private_rename_allows_dynamic_heap_access() {
 /// No call (direct or indirect, body or tail) and no `ref.func` survive in the residual — every
 /// call was inlined and every funcref folded away.
 fn assert_no_calls(residual: &Module) {
-    for block in &residual.funcs[0].blocks {
+    let f = &residual.funcs[0];
+    for block in &f.blocks {
         assert!(
-            !block.insts.iter().any(|i| matches!(
+            !f.insts_of(block).iter().any(|i| matches!(
                 i,
-                Inst::Call { .. } | Inst::CallIndirect(_) | Inst::RefFunc { .. }
+                Inst::Call { .. } | Inst::CallIndirect { .. } | Inst::RefFunc { .. }
             )),
             "residual still contains a call / ref.func — not inlined"
         );
@@ -993,40 +958,18 @@ fn imul(a: u32, b: u32) -> Inst {
 #[test]
 fn inlines_direct_call_leaf_helper() {
     // main(x) = square(square(x)) = x^4 ; square(a) = a * a. Both calls inline to plain muls.
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let c1 = main.call(1, &[0]); // 1: square(x)
+    let c2 = main.call(1, &[1]); // 2: square(square(x))
+    let term = main.ret(&[2]);
+    main.push_block(0, &[ValType::I64], &[c1, c2], term);
+
+    let mut square = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = square.ret(&[1]);
+    square.push_block(0, &[ValType::I64], &[imul(0, 0)], term); // 1: a*a
+
     let m = crate::flat(Module {
-        funcs: vec![
-            // 0: main(x) -> i64
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0].into(),
-                        }, // 1: square(x)
-                        Inst::Call {
-                            func: 1,
-                            args: vec![1].into(),
-                        }, // 2: square(square(x))
-                    ],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            // 1: square(a) -> i64
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: a
-                    insts: vec![imul(0, 0)],    // 1: a*a
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-        ],
+        funcs: vec![main, square],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1058,81 +1001,55 @@ fn inlines_static_recursion_unrolled() {
     // main(base) = pow(base, 3) ; pow(b, e) = if e == 0 { 1 } else { b * pow(b, e - 1) }.
     // The exponent is static, so the recursion and its base-case test resolve at every level and
     // the whole thing unrolls into base * base * base * 1 — no call, no branch.
-    let m = crate::flat(Module {
-        funcs: vec![
-            // 0: main(base)
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: base
-                    insts: vec![
-                        Inst::ConstI64(3), // 1: e = 3
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0, 1].into(),
-                        }, // 2: pow(base, 3)
-                    ],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            // 1: pow(b, e)
-            Func {
-                params: vec![ValType::I64, ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    // block 0(b, e): branch on e == 0
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
-                        insts: vec![
-                            Inst::ConstI64(0), // 2
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: CmpOp::Eq,
-                                a: 1,
-                                b: 2,
-                            }, // 3: e == 0
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 3,
-                            then_blk: 1,
-                            then_args: vec![],
-                            else_blk: 2,
-                            else_args: vec![0, 1],
-                        },
-                    },
-                    // block 1(): base case -> 1
-                    Block {
-                        parent: 0,
-                        params: vec![],
-                        insts: vec![Inst::ConstI64(1)], // 0
-                        term: Terminator::Return(vec![0]),
-                    },
-                    // block 2(b, e): b * pow(b, e - 1)
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
-                        insts: vec![
-                            Inst::ConstI64(1), // 2
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Sub,
-                                a: 1,
-                                b: 2,
-                            }, // 3: e - 1
-                            Inst::Call {
-                                func: 1,
-                                args: vec![0, 3].into(),
-                            }, // 4: pow(b, e - 1)
-                            imul(0, 4),        // 5: b * rec
-                        ],
-                        term: Terminator::Return(vec![5]),
-                    },
-                ],
-            },
+    // 0: main(base)
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_pow = main.call(1, &[0, 1]); // 2: pow(base, 3)
+    let term = main.ret(&[2]);
+    main.push_block(0, &[ValType::I64], &[Inst::ConstI64(3), call_pow], term);
+
+    // 1: pow(b, e)
+    let mut pow = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    // block 0(b, e): branch on e == 0
+    let term = pow.br_if(3, 1, &[], 2, &[0, 1]);
+    pow.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: b, 1: e
+        &[
+            Inst::ConstI64(0), // 2
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 1,
+                b: 2,
+            }, // 3: e == 0
         ],
+        term,
+    );
+    // block 1(): base case -> 1
+    let term = pow.ret(&[0]);
+    pow.push_block(0, &[], &[Inst::ConstI64(1)], term);
+    // block 2(b, e): b * pow(b, e - 1)
+    let rec = pow.call(1, &[0, 3]); // 4: pow(b, e - 1)
+    let term = pow.ret(&[5]);
+    pow.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: b, 1: e
+        &[
+            Inst::ConstI64(1), // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 1,
+                b: 2,
+            }, // 3: e - 1
+            rec,
+            imul(0, 4), // 5: b * rec
+        ],
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, pow],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1160,37 +1077,26 @@ fn inlines_static_recursion_unrolled() {
 #[test]
 fn inlines_direct_tail_call() {
     // main(x) = return_call dbl(x) ; dbl(a) = a + a. The tail call becomes a plain return.
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = main.return_call(1, &[0]);
+    main.push_block(0, &[ValType::I64], &[], term);
+
+    let mut dbl = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = dbl.ret(&[1]);
+    dbl.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[Inst::IntBin {
+            ty: IntTy::I64,
+            op: BinOp::Add,
+            a: 0,
+            b: 0,
+        }], // 1: a + a
+        term,
+    );
+
     let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![],
-                    term: Terminator::ReturnCall {
-                        func: 1,
-                        args: vec![0],
-                    },
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: a
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 0,
-                        b: 0,
-                    }], // 1: a + a
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-        ],
+        funcs: vec![main, dbl],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1215,68 +1121,52 @@ fn dynamic_branch_in_callee_inlines_as_cfg() {
     // callee's branch can't be traced straight-line, so the engine inlines pick's CFG as residual
     // blocks (the data-dependent branch survives). With a *static* argument the branch resolves and
     // the call folds straight-line.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![Inst::Call {
-                        func: 1,
-                        args: vec![0].into(),
-                    }], // 1
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![
-                            Inst::ConstI64(0), // 1
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: CmpOp::Ne,
-                                a: 0,
-                                b: 1,
-                            }, // 2: a != 0
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![0],
-                            else_blk: 2,
-                            else_args: vec![0],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],                 // 0: a
-                        insts: vec![Inst::ConstI64(2), imul(0, 1)], // 1, 2: a * 2
-                        term: Terminator::Return(vec![2]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![
-                            Inst::ConstI64(1), // 1
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 0,
-                                b: 1,
-                            }, // 2: a + 1
-                        ],
-                        term: Terminator::Return(vec![2]),
-                    },
-                ],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_pick = main.call(1, &[0]);
+    let term = main.ret(&[1]);
+    main.push_block(0, &[ValType::I64], &[call_pick], term);
+
+    let mut pick = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = pick.br_if(2, 1, &[0], 2, &[0]);
+    pick.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[
+            Inst::ConstI64(0), // 1
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 1,
+            }, // 2: a != 0
         ],
+        term,
+    );
+    let term = pick.ret(&[2]);
+    pick.push_block(
+        0,
+        &[ValType::I64],                  // 0: a
+        &[Inst::ConstI64(2), imul(0, 1)], // 1, 2: a * 2
+        term,
+    );
+    let term = pick.ret(&[2]);
+    pick.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[
+            Inst::ConstI64(1), // 1
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // 2: a + 1
+        ],
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, pick],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1327,98 +1217,87 @@ fn build_call_interpreter(program: &[(u8, i64)]) -> Module {
         b,
     };
 
+    let mut f = Func::new(vec![i64t()], vec![i64t()]);
     // entry / header / halt / set are identical to `build_interpreter`.
-    let entry = Block {
-        parent: 0,
-        params: vec![i64t()],
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
-        insts: vec![
+    let term = f.br(1, &[1, 2, 0]);
+    f.push_block(
+        0,
+        &[i64t()],
+        &[Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
+        term,
+    );
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0]),          // HALT  -> halt(acc)
+            (3, &[0, 1, 6, 2]), // SETI  -> set
+            (4, &[0, 1, 6, 2]), // ADDI  -> add
+            (5, &[0, 1, 6, 2]), // MULI  -> mul
+            (6, &[0, 1, 6, 2]), // ADDIN -> addin
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t()], // 0: acc, 1: pc, 2: input
+        &[
             Inst::ConstI64(16384),      // 3: base (above the #1094 NULL guard)
             add(3, 1),                  // 4: addr
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1),    // 6: imm
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0]),          // HALT  -> halt(acc)
-                (3, vec![0, 1, 6, 2]), // SETI  -> set
-                (4, vec![0, 1, 6, 2]), // ADDI  -> add
-                (5, vec![0, 1, 6, 2]), // MULI  -> mul
-                (6, vec![0, 1, 6, 2]), // ADDIN -> addin
-            ],
-            default: (2, vec![0]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![i64t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
-    let set = Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()],
-        insts: vec![Inst::ConstI64(9), add(1, 4)], // 4, 5: npc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![2, 5, 3],
-        },
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[i64t()], &[], term);
+    let term = f.br(1, &[2, 5, 3]);
+    f.push_block(
+        0,
+        &[i64t(), i64t(), i64t(), i64t()],
+        &[Inst::ConstI64(9), add(1, 4)], // 4, 5: npc
+        term,
+    );
 
     // The three arithmetic bodies route the accumulator update through a helper `call`.
     // params: 0: acc, 1: pc, 2: imm, 3: input. The call result (nacc) lands at index 4.
-    let call_step = |callee: u32, arg: u32| Block {
-        parent: 0,
-        params: vec![i64t(), i64t(), i64t(), i64t()],
-        insts: vec![
-            Inst::Call {
-                func: callee,
-                args: vec![0, arg].into(),
-            }, // 4: nacc
-            Inst::ConstI64(9), // 5
-            add(1, 5),         // 6: npc
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 6, 3],
-        },
+    let call_step = |f: &mut Func, callee: u32, arg: u32| {
+        let call = f.call(callee, &[0, arg]); // 4: nacc
+        let term = f.br(1, &[4, 6, 3]);
+        f.push_block(
+            0,
+            &[i64t(), i64t(), i64t(), i64t()],
+            &[
+                call,              // 4: nacc
+                Inst::ConstI64(9), // 5
+                add(1, 5),         // 6: npc
+            ],
+            term,
+        );
     };
-    let add_blk = call_step(1, 2); // ADDI:  f_add(acc, imm)
-    let mul_blk = call_step(2, 2); // MULI:  f_mul(acc, imm)
-    let addin_blk = call_step(1, 3); // ADDIN: f_add(acc, input)
+    call_step(&mut f, 1, 2); // ADDI:  f_add(acc, imm)
+    call_step(&mut f, 2, 2); // MULI:  f_mul(acc, imm)
+    call_step(&mut f, 1, 3); // ADDIN: f_add(acc, input)
 
-    let helper = |op| Func {
-        params: vec![i64t(), i64t()],
-        results: vec![i64t()],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![i64t(), i64t()], // 0: a, 1: b
-            insts: vec![Inst::IntBin {
+    let helper = |op| {
+        let mut h = Func::new(vec![i64t(), i64t()], vec![i64t()]);
+        let term = h.ret(&[2]);
+        h.push_block(
+            0,
+            &[i64t(), i64t()], // 0: a, 1: b
+            &[Inst::IntBin {
                 ty: IntTy::I64,
                 op,
                 a: 0,
                 b: 1,
             }], // 2
-            term: Terminator::Return(vec![2]),
-        }],
+            term,
+        );
+        h
     };
 
     crate::flat(Module {
         funcs: vec![
-            Func {
-                params: vec![i64t()],
-                results: vec![i64t()],
-                blocks: vec![entry, header, halt, set, add_blk, mul_blk, addin_blk],
-            },
+            f,
             helper(BinOp::Add), // func 1
             helper(BinOp::Mul), // func 2
         ],
@@ -1537,17 +1416,11 @@ fn narrow_constant_cells_round_trip_with_extension() {
         add(20, 11),                           // 21
         add(21, 13),                           // 22
     ];
+    let mut f = Func::new(vec![], vec![ValType::I64]);
+    let term = f.ret(&[22]);
+    f.push_block(0, &[], &insts, term);
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts,
-                term: Terminator::Return(vec![22]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -1582,24 +1455,23 @@ fn narrow_store_overwrites_overlapping_cell() {
         addr,
         offset: 0,
     };
+    let mut f = Func::new(vec![], vec![ValType::I32]);
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI64(STACK_LO as i64),       // 0
+            Inst::ConstI32(0x4433_2211u32 as i32), // 1
+            st(StoreOp::I32, 0, 1),                // [A] = 0x44332211 (cell A,4)
+            Inst::ConstI32(0xAB),                  // 2
+            st(StoreOp::I32_8, 0, 2),              // [A] = 0xAB  (invalidates A,4 -> A,1)
+            ld(LoadOp::I32_8U, 0),                 // 3 -> 0xAB
+        ],
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results: vec![ValType::I32],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(STACK_LO as i64),       // 0
-                    Inst::ConstI32(0x4433_2211u32 as i32), // 1
-                    st(StoreOp::I32, 0, 1),                // [A] = 0x44332211 (cell A,4)
-                    Inst::ConstI32(0xAB),                  // 2
-                    st(StoreOp::I32_8, 0, 2),              // [A] = 0xAB  (invalidates A,4 -> A,1)
-                    ld(LoadOp::I32_8U, 0),                 // 3 -> 0xAB
-                ],
-                term: Terminator::Return(vec![3]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -1631,21 +1503,20 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
     // move): storing the low byte and reading it back **unsigned** round-trips to `x & 0xFF`. Both the
     // 1-byte cell and an `i64` widened read are exercised, and the residual has no residual memory op
     // (fully renamed) yet matches the interpreter.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 1
+            st(StoreOp::I64_8, 1, 0),        // [A] = low byte of x (dynamic, 1-byte cell)
+            ld(LoadOp::I64_8U, 1),           // 2: read it back, zero-extended to i64
+        ],
+        term,
+    );
     let dyn_narrow_roundtrip = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64], // 0: x
-                insts: vec![
-                    Inst::ConstI64(STACK_LO as i64), // 1
-                    st(StoreOp::I64_8, 1, 0),        // [A] = low byte of x (dynamic, 1-byte cell)
-                    ld(LoadOp::I64_8U, 1),           // 2: read it back, zero-extended to i64
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -1668,21 +1539,20 @@ fn narrow_dynamic_cell_roundtrips_but_overlap_is_unsupported() {
     }
 
     // A full-width dynamic cell read back at a narrower width is a partial overlap — refused.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 1
+            st(StoreOp::I64, 1, 0),          // [A] = x (cell A,8 dynamic)
+            ld(LoadOp::I64_8U, 1),           // 2: low byte -> overlap, can't resolve
+        ],
+        term,
+    );
     let narrow_load_of_wide_cell = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64], // 0: x
-                insts: vec![
-                    Inst::ConstI64(STACK_LO as i64), // 1
-                    st(StoreOp::I64, 1, 0),          // [A] = x (cell A,8 dynamic)
-                    ld(LoadOp::I64_8U, 1),           // 2: low byte -> overlap, can't resolve
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -1709,83 +1579,72 @@ fn dynamic_cf_call_threads_caller_values() {
     // main(x) = (x + 100) + pick(x) ; pick(a) = if a != 0 { a * 2 } else { a + 1 }. The pre-call
     // value `x + 100` is live across the dynamic-CF call and must be threaded through pick's inlined
     // CFG to the continuation that adds it.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(100), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 1,
-                        }, // 2: pre = x + 100
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0].into(),
-                        }, // 3: r = pick(x)
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 2,
-                            b: 3,
-                        }, // 4: pre + r
-                    ],
-                    term: Terminator::Return(vec![4]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![
-                            Inst::ConstI64(0), // 1
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: CmpOp::Ne,
-                                a: 0,
-                                b: 1,
-                            }, // 2: a != 0
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![0],
-                            else_blk: 2,
-                            else_args: vec![0],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],                 // 0: a
-                        insts: vec![Inst::ConstI64(2), imul(0, 1)], // a * 2
-                        term: Terminator::Return(vec![2]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![
-                            Inst::ConstI64(1),
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 0,
-                                b: 1,
-                            },
-                        ], // a + 1
-                        term: Terminator::Return(vec![2]),
-                    },
-                ],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_pick = main.call(1, &[0]); // 3: r = pick(x)
+    let term = main.ret(&[4]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(100), // 1
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            }, // 2: pre = x + 100
+            call_pick,
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 2,
+                b: 3,
+            }, // 4: pre + r
         ],
+        term,
+    );
+
+    let mut pick = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = pick.br_if(2, 1, &[0], 2, &[0]);
+    pick.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[
+            Inst::ConstI64(0), // 1
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 1,
+            }, // 2: a != 0
+        ],
+        term,
+    );
+    let term = pick.ret(&[2]);
+    pick.push_block(
+        0,
+        &[ValType::I64],                  // 0: a
+        &[Inst::ConstI64(2), imul(0, 1)], // a * 2
+        term,
+    );
+    let term = pick.ret(&[2]);
+    pick.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+        ], // a + 1
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, pick],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1820,90 +1679,64 @@ fn dynamic_loop_in_callee_survives_inlined() {
     // main(n) = sum(n) ; sum(n) = { acc = 0; while n != 0 { acc += n; n -= 1 } acc } — a callee with
     // a dynamic loop. Inlining it must reproduce the loop as a residual back-edge (memoization closes
     // it), not diverge.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: n
-                    insts: vec![Inst::Call {
-                        func: 1,
-                        args: vec![0].into(),
-                    }], // 1
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    // 0 — entry(n): acc = 0; loop.
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],     // 0: n
-                        insts: vec![Inst::ConstI64(0)], // 1: acc
-                        term: Terminator::Br {
-                            target: 1,
-                            args: vec![0, 1],
-                        },
-                    },
-                    // 1 — header(n, acc): if n == 0 done else step.
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64, ValType::I64], // 0: n, 1: acc
-                        insts: vec![
-                            Inst::ConstI64(0), // 2
-                            Inst::IntCmpImm {
-                                ty: IntTy::I64,
-                                op: CmpOp::Eq,
-                                a: 0,
-                                imm: 0,
-                            }, // 3: n == 0
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 3,
-                            then_blk: 2,
-                            then_args: vec![1],
-                            else_blk: 3,
-                            else_args: vec![0, 1],
-                        },
-                    },
-                    // 2 — done(acc): return acc.
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],
-                        insts: vec![],
-                        term: Terminator::Return(vec![0]),
-                    },
-                    // 3 — step(n, acc): acc += n; n -= 1; loop.
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64, ValType::I64], // 0: n, 1: acc
-                        insts: vec![
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 1,
-                                b: 0,
-                            }, // 2: acc + n
-                            Inst::ConstI64(1), // 3
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Sub,
-                                a: 0,
-                                b: 3,
-                            }, // 4: n - 1
-                        ],
-                        term: Terminator::Br {
-                            target: 1,
-                            args: vec![4, 2],
-                        },
-                    },
-                ],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_sum = main.call(1, &[0]);
+    let term = main.ret(&[1]);
+    main.push_block(0, &[ValType::I64], &[call_sum], term);
+
+    let mut sum = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    // 0 — entry(n): acc = 0; loop.
+    let term = sum.br(1, &[0, 1]);
+    sum.push_block(
+        0,
+        &[ValType::I64],      // 0: n
+        &[Inst::ConstI64(0)], // 1: acc
+        term,
+    );
+    // 1 — header(n, acc): if n == 0 done else step.
+    let term = sum.br_if(3, 2, &[1], 3, &[0, 1]);
+    sum.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: n, 1: acc
+        &[
+            Inst::ConstI64(0), // 2
+            Inst::IntCmpImm {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 0,
+                imm: 0,
+            }, // 3: n == 0
         ],
+        term,
+    );
+    // 2 — done(acc): return acc.
+    let term = sum.ret(&[0]);
+    sum.push_block(0, &[ValType::I64], &[], term);
+    // 3 — step(n, acc): acc += n; n -= 1; loop.
+    let term = sum.br(1, &[4, 2]);
+    sum.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: n, 1: acc
+        &[
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 0,
+            }, // 2: acc + n
+            Inst::ConstI64(1), // 3
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                b: 3,
+            }, // 4: n - 1
+        ],
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, sum],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -1947,109 +1780,77 @@ fn nested_dynamic_cf_calls_inline() {
         a,
         b,
     };
-    let m = crate::flat(Module {
-        funcs: vec![
-            // 0: main(x)
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![Inst::Call {
-                        func: 1,
-                        args: vec![0].into(),
-                    }],
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
-            // 1: outer(a)
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![Inst::ConstI64(0), cmp(CmpOp::GtS, 0, 1)], // 1, 2: a > 0
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![0],
-                            else_blk: 2,
-                            else_args: vec![0],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a  (then: inner(a) + 1)
-                        insts: vec![
-                            Inst::Call {
-                                func: 2,
-                                args: vec![0].into(),
-                            }, // 1
-                            Inst::ConstI64(1), // 2
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 1,
-                                b: 2,
-                            }, // 3
-                        ],
-                        term: Terminator::Return(vec![3]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a  (else: inner(a) - 1)
-                        insts: vec![
-                            Inst::Call {
-                                func: 2,
-                                args: vec![0].into(),
-                            }, // 1
-                            Inst::ConstI64(1), // 2
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Sub,
-                                a: 1,
-                                b: 2,
-                            }, // 3
-                        ],
-                        term: Terminator::Return(vec![3]),
-                    },
-                ],
-            },
-            // 2: inner(b)
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: b
-                        insts: vec![Inst::ConstI64(0), cmp(CmpOp::Ne, 0, 1)], // 1, 2: b != 0
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![0],
-                            else_blk: 2,
-                            else_args: vec![],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],                 // 0: b
-                        insts: vec![Inst::ConstI64(2), imul(0, 1)], // b * 2
-                        term: Terminator::Return(vec![2]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![],
-                        insts: vec![Inst::ConstI64(7)],
-                        term: Terminator::Return(vec![0]),
-                    },
-                ],
-            },
+    // 0: main(x)
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_outer = main.call(1, &[0]);
+    let term = main.ret(&[1]);
+    main.push_block(0, &[ValType::I64], &[call_outer], term);
+
+    // 1: outer(a)
+    let mut outer = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = outer.br_if(2, 1, &[0], 2, &[0]);
+    outer.push_block(
+        0,
+        &[ValType::I64],                             // 0: a
+        &[Inst::ConstI64(0), cmp(CmpOp::GtS, 0, 1)], // 1, 2: a > 0
+        term,
+    );
+    let call_inner1 = outer.call(2, &[0]);
+    let term = outer.ret(&[3]);
+    outer.push_block(
+        0,
+        &[ValType::I64], // 0: a  (then: inner(a) + 1)
+        &[
+            call_inner1,       // 1
+            Inst::ConstI64(1), // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 2,
+            }, // 3
         ],
+        term,
+    );
+    let call_inner2 = outer.call(2, &[0]);
+    let term = outer.ret(&[3]);
+    outer.push_block(
+        0,
+        &[ValType::I64], // 0: a  (else: inner(a) - 1)
+        &[
+            call_inner2,       // 1
+            Inst::ConstI64(1), // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 1,
+                b: 2,
+            }, // 3
+        ],
+        term,
+    );
+
+    // 2: inner(b)
+    let mut inner = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = inner.br_if(2, 1, &[0], 2, &[]);
+    inner.push_block(
+        0,
+        &[ValType::I64],                            // 0: b
+        &[Inst::ConstI64(0), cmp(CmpOp::Ne, 0, 1)], // 1, 2: b != 0
+        term,
+    );
+    let term = inner.ret(&[2]);
+    inner.push_block(
+        0,
+        &[ValType::I64],                  // 0: b
+        &[Inst::ConstI64(2), imul(0, 1)], // b * 2
+        term,
+    );
+    let term = inner.ret(&[0]);
+    inner.push_block(0, &[], &[Inst::ConstI64(7)], term);
+
+    let m = crate::flat(Module {
+        funcs: vec![main, outer, inner],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -2112,26 +1913,21 @@ const F32S: [f32; 12] = [
 ];
 
 fn ret(results: Vec<ValType>, insts: Vec<Inst>, ret_idx: u32) -> Module {
+    let mut f = Func::new(vec![], results);
+    let term = f.ret(&[ret_idx]);
+    f.push_block(0, &[], &insts, term);
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![],
-            results,
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts,
-                term: Terminator::Return(vec![ret_idx]),
-            }],
-        }],
+        funcs: vec![f],
         memory: None,
         ..Default::default()
     })
 }
 
 fn assert_no_residual_float(r: &Module) {
-    for b in &r.funcs[0].blocks {
+    let f = &r.funcs[0];
+    for b in &f.blocks {
         assert!(
-            !b.insts.iter().any(|i| matches!(
+            !f.insts_of(b).iter().any(|i| matches!(
                 i,
                 Inst::FBin { .. }
                     | Inst::FUn { .. }
@@ -2143,7 +1939,7 @@ fn assert_no_residual_float(r: &Module) {
                     | Inst::Cast { .. }
             )),
             "a float op survived folding: {:?}",
-            b.insts
+            f.insts_of(b)
         );
     }
 }
@@ -2454,10 +2250,10 @@ fn trapping_ftoi_folds_in_range_but_preserves_out_of_range_trap() {
         let r = specialize(&m, 0, &[]).expect("specializes");
         verify_module(&r).expect("re-verifies");
         assert!(
-            r.funcs[0]
-                .blocks
+            r.funcs[0].blocks.iter().any(|b| r.funcs[0]
+                .insts_of(b)
                 .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::FToITrap { .. }))),
+                .any(|i| matches!(i, Inst::FToITrap { .. }))),
             "out-of-range trapping conversion must be preserved, not folded"
         );
         assert_eq!(run(&m, &[]), run(&r, &[]), "trap behavior diverged");
@@ -2520,42 +2316,29 @@ fn i64_to_i64() -> FuncType {
 
 // double(a) = a * 2 — the usual indirect callee (function index 1 in these modules).
 fn double_func() -> Func {
-    Func {
-        params: vec![ValType::I64],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64],
-            insts: vec![Inst::ConstI64(2), imul(0, 1)],
-            term: Terminator::Return(vec![2]),
-        }],
-    }
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.ret(&[2]);
+    f.push_block(0, &[ValType::I64], &[Inst::ConstI64(2), imul(0, 1)], term);
+    f
 }
 
 #[test]
 fn const_indirect_call_via_ref_func_inlines() {
     // main(x) = (ref.func double)(x) through call.dyn -> x * 2.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::RefFunc { func: 1 }, // 1: funcref double (folds to const 1)
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty: 0,
-                            idx: 1,
-                            args: vec![0].into(),
-                        })), // 2
-                    ],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            double_func(),
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ci = main.call_indirect(0, 1, &[0]); // 2
+    let term = main.ret(&[2]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::RefFunc { func: 1 }, // 1: funcref double (folds to const 1)
+            ci,
         ],
+        term,
+    );
+    let m = crate::flat(Module {
+        funcs: vec![main, double_func()],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
     });
@@ -2584,32 +2367,25 @@ fn const_indirect_call_via_ref_func_inlines() {
 fn indirect_call_through_constant_memory_table_inlines() {
     // A handler-table interpreter shape: the function index lives in a readonly data segment; loading
     // it folds to a constant funcref, so the call.dyn resolves and the dispatch disappears.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(16384), // 1: table address (above the #1094 NULL guard)
-                        Inst::Load {
-                            op: LoadOp::I32,
-                            addr: 1,
-                            offset: 0,
-                        }, // 2: funcref (folds to 1)
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty: 0,
-                            idx: 2,
-                            args: vec![0].into(),
-                        })), // 3
-                    ],
-                    term: Terminator::Return(vec![3]),
-                }],
-            },
-            double_func(),
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ci = main.call_indirect(0, 2, &[0]); // 3
+    let term = main.ret(&[3]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(16384), // 1: table address (above the #1094 NULL guard)
+            Inst::Load {
+                op: LoadOp::I32,
+                addr: 1,
+                offset: 0,
+            }, // 2: funcref (folds to 1)
+            ci,
         ],
+        term,
+    );
+    let m = crate::flat(Module {
+        funcs: vec![main, double_func()],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: 16384, // above the #1094 NULL guard
@@ -2625,10 +2401,10 @@ fn indirect_call_through_constant_memory_table_inlines() {
     verify_module(&residual).expect("residual re-verifies");
     assert_no_calls(&residual);
     // The table load folded away too.
-    assert!(!residual.funcs[0]
-        .blocks
+    assert!(!residual.funcs[0].blocks.iter().any(|b| residual.funcs[0]
+        .insts_of(b)
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Load { .. }))));
+        .any(|i| matches!(i, Inst::Load { .. }))));
 
     for x in [0i64, 7, -5, 100] {
         let expect = x.wrapping_mul(2);
@@ -2643,24 +2419,16 @@ fn indirect_call_through_constant_memory_table_inlines() {
 #[test]
 fn const_indirect_tail_call_inlines() {
     // main(x) = return_call.dyn (ref.func double)(x).
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = main.return_call_indirect(0, 1, &[0]);
+    main.push_block(
+        0,
+        &[ValType::I64],              // 0: x
+        &[Inst::RefFunc { func: 1 }], // 1
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64],             // 0: x
-                    insts: vec![Inst::RefFunc { func: 1 }], // 1
-                    term: Terminator::ReturnCallIndirect {
-                        ty: 0,
-                        idx: 1,
-                        args: vec![0],
-                    },
-                }],
-            },
-            double_func(),
-        ],
+        funcs: vec![main, double_func()],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
     });
@@ -2683,72 +2451,52 @@ fn const_indirect_tail_call_inlines() {
 fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
     // The resolved callee itself has dynamic control flow — resolution + CFG inlining compose.
     // main(x) = (ref.func pick)(x) ; pick(a) = if a != 0 { a * 2 } else { a + 1 }.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::RefFunc { func: 1 },
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty: 0,
-                            idx: 1,
-                            args: vec![0].into(),
-                        })),
-                    ],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: a
-                        insts: vec![
-                            Inst::ConstI64(0),
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: CmpOp::Ne,
-                                a: 0,
-                                b: 1,
-                            },
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![0],
-                            else_blk: 2,
-                            else_args: vec![0],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],
-                        insts: vec![Inst::ConstI64(2), imul(0, 1)],
-                        term: Terminator::Return(vec![2]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64],
-                        insts: vec![
-                            Inst::ConstI64(1),
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 0,
-                                b: 1,
-                            },
-                        ],
-                        term: Terminator::Return(vec![2]),
-                    },
-                ],
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ci = main.call_indirect(0, 1, &[0]);
+    let term = main.ret(&[2]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[Inst::RefFunc { func: 1 }, ci],
+        term,
+    );
+
+    let mut pick = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = pick.br_if(2, 1, &[0], 2, &[0]);
+    pick.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Ne,
+                a: 0,
+                b: 1,
             },
         ],
+        term,
+    );
+    let term = pick.ret(&[2]);
+    pick.push_block(0, &[ValType::I64], &[Inst::ConstI64(2), imul(0, 1)], term);
+    let term = pick.ret(&[2]);
+    pick.push_block(
+        0,
+        &[ValType::I64],
+        &[
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 1,
+            },
+        ],
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, pick],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
     });
@@ -2778,24 +2526,15 @@ fn indirect_call_to_dynamic_cf_callee_inlines_as_cfg() {
 #[test]
 fn unresolvable_indirect_calls_are_unsupported() {
     // A *dynamic* index can't be specialized.
+    let mut main = Func::new(
+        vec![ValType::I64, ValType::I32], // 0: x, 1: sel (dynamic funcref)
+        vec![ValType::I64],
+    );
+    let ci = main.call_indirect(0, 1, &[0]);
+    let term = main.ret(&[2]);
+    main.push_block(0, &[ValType::I64, ValType::I32], &[ci], term);
     let dynamic_idx = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64, ValType::I32], // 0: x, 1: sel (dynamic funcref)
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I32],
-                    insts: vec![Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                        ty: 0,
-                        idx: 1,
-                        args: vec![0].into(),
-                    }))],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            double_func(),
-        ],
+        funcs: vec![main, double_func()],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
     });
@@ -2807,41 +2546,33 @@ fn unresolvable_indirect_calls_are_unsupported() {
 
     // A constant index whose resolved function has the wrong signature also can't be specialized
     // (it would trap `IndirectCallType` at runtime through a table the residual doesn't carry).
-    let bad_sig = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::RefFunc { func: 1 }, // points at a (i64,i64)->i64 function
-                        Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                            ty: 0, // but the call signature is (i64)->i64
-                            idx: 1,
-                            args: vec![0].into(),
-                        })),
-                    ],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64, ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I64],
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Add,
-                        a: 0,
-                        b: 1,
-                    }],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let ci = main.call_indirect(0, 1, &[0]); // call signature is (i64)->i64
+    let term = main.ret(&[2]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::RefFunc { func: 1 }, // points at a (i64,i64)->i64 function
+            ci,
         ],
+        term,
+    );
+    let mut add2 = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = add2.ret(&[2]);
+    add2.push_block(
+        0,
+        &[ValType::I64, ValType::I64],
+        &[Inst::IntBin {
+            ty: IntTy::I64,
+            op: BinOp::Add,
+            a: 0,
+            b: 1,
+        }],
+        term,
+    );
+    let bad_sig = crate::flat(Module {
+        funcs: vec![main, add2],
         types: vec![TypeEntry::Func(i64_to_i64())], // #922: call.dyn sig, index 0
         ..Default::default()
     });
@@ -2888,44 +2619,31 @@ fn outlining_shares_a_callee_across_call_sites() {
     // main(x) = double(x) + double(x) ; double(a) = a * 2. Both calls have the same (dynamic) arg
     // pattern, so outlining emits ONE shared residual `double`, called twice — vs inlining, which
     // duplicates the body.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0].into(),
-                        }, // 1
-                        Inst::Call {
-                            func: 1,
-                            args: vec![0].into(),
-                        }, // 2
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 1,
-                            b: 2,
-                        }, // 3
-                    ],
-                    term: Terminator::Return(vec![3]),
-                }],
-            },
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64],
-                    insts: vec![Inst::ConstI64(2), imul(0, 1)],
-                    term: Terminator::Return(vec![2]),
-                }],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let c1 = main.call(1, &[0]); // 1
+    let c2 = main.call(1, &[0]); // 2
+    let term = main.ret(&[3]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            c1,
+            c2,
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 2,
+            }, // 3
         ],
+        term,
+    );
+    let mut dbl = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = dbl.ret(&[2]);
+    dbl.push_block(0, &[ValType::I64], &[Inst::ConstI64(2), imul(0, 1)], term);
+
+    let m = crate::flat(Module {
+        funcs: vec![main, dbl],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -2934,10 +2652,10 @@ fn outlining_shares_a_callee_across_call_sites() {
     verify_module(&outlined).expect("outlined residual re-verifies");
     assert_eq!(outlined.funcs.len(), 2, "entry + one shared double");
     // The shared callee is actually called (a residual call survives, not inlined).
-    assert!(outlined.funcs[0]
-        .blocks
+    assert!(outlined.funcs[0].blocks.iter().any(|b| outlined.funcs[0]
+        .insts_of(b)
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call { .. }))));
+        .any(|i| matches!(i, Inst::Call { .. }))));
 
     // Inlining (the default) folds it into a single function.
     let inlined = specialize(&m, 0, &[SpecArg::Dynamic]).expect("inlines");
@@ -2977,66 +2695,61 @@ fn outlining_threads_a_renamed_cell_across_a_call() {
         addr,
         offset: 0,
     };
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64],
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: x
-                    insts: vec![
-                        Inst::ConstI64(STACK_LO as i64), // 1: R
-                        st(1, 0),                        // [R] = x
-                        Inst::Call {
-                            func: 1,
-                            args: vec![].into(),
-                        }, // helper()
-                        Inst::ConstI64(STACK_LO as i64), // 2: R
-                        ld(2),                           // 3: a = [R]   (x + 10)
-                        Inst::ConstI64(r2),              // 4: R2
-                        ld(4),                           // 5: b = [R2]  (x * 3)
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 3,
-                            b: 5,
-                        }, // 6: a + b
-                    ],
-                    term: Terminator::Return(vec![6]),
-                }],
-            },
-            Func {
-                params: vec![],
-                results: vec![],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![
-                        Inst::ConstI64(STACK_LO as i64), // 0: R
-                        ld(0),                           // 1: t = [R]
-                        Inst::ConstI64(r2),              // 2: R2
-                        Inst::ConstI64(3),               // 3
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Mul,
-                            a: 1,
-                            b: 3,
-                        }, // 4: t*3
-                        st(2, 4),                        // [R2] = t*3
-                        Inst::ConstI64(10),              // 5
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 1,
-                            b: 5,
-                        }, // 6: t+10
-                        st(0, 6),                        // [R] = t+10
-                    ],
-                    term: Terminator::Return(vec![]),
-                }],
-            },
+    let mut main = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let call_helper = main.call(1, &[]); // helper()
+    let term = main.ret(&[6]);
+    main.push_block(
+        0,
+        &[ValType::I64], // 0: x
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 1: R
+            st(1, 0),                        // [R] = x
+            call_helper,                     // helper()
+            Inst::ConstI64(STACK_LO as i64), // 2: R
+            ld(2),                           // 3: a = [R]   (x + 10)
+            Inst::ConstI64(r2),              // 4: R2
+            ld(4),                           // 5: b = [R2]  (x * 3)
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 3,
+                b: 5,
+            }, // 6: a + b
         ],
+        term,
+    );
+
+    let mut helper = Func::new(vec![], vec![]);
+    let term = helper.ret(&[]);
+    helper.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI64(STACK_LO as i64), // 0: R
+            ld(0),                           // 1: t = [R]
+            Inst::ConstI64(r2),              // 2: R2
+            Inst::ConstI64(3),               // 3
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Mul,
+                a: 1,
+                b: 3,
+            }, // 4: t*3
+            st(2, 4),                        // [R2] = t*3
+            Inst::ConstI64(10),              // 5
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 5,
+            }, // 6: t+10
+            st(0, 6),                        // [R] = t+10
+        ],
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![main, helper],
         memory: Some(Memory { size_log2: 16 }),
         ..Default::default()
     });
@@ -3058,10 +2771,10 @@ fn outlining_threads_a_renamed_cell_across_a_call() {
     assert_no_memory_ops(&residual);
     // Entry + one shared residual helper, and the call survives (not inlined).
     assert_eq!(residual.funcs.len(), 2, "entry + outlined helper");
-    assert!(residual.funcs[0]
-        .blocks
+    assert!(residual.funcs[0].blocks.iter().any(|b| residual.funcs[0]
+        .insts_of(b)
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call { .. }))));
+        .any(|i| matches!(i, Inst::Call { .. }))));
     // Threaded signature: helper gains the one incoming cell (R) as a parameter and returns the two
     // live-out cells (R, R2) as results — the cells crossed the boundary as data, not memory.
     assert_eq!(
@@ -3090,63 +2803,49 @@ fn outlining_specializes_dynamic_depth_recursion() {
     // sum(n) = if n == 0 { 0 } else { n + sum(n - 1) }, with n DYNAMIC. The recursion depth is a
     // runtime value, so inlining would diverge (unbounded contexts → Budget); outlining produces a
     // single finite self-recursive residual function.
+    let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+    let term = f.br_if(2, 1, &[], 2, &[0]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: n
+        &[
+            Inst::ConstI64(0), // 1
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 0,
+                b: 1,
+            }, // 2: n == 0
+        ],
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI64(0)], term);
+    let rec = f.call(0, &[2]); // 3: sum(n - 1)
+    let term = f.ret(&[4]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: n
+        &[
+            Inst::ConstI64(1), // 1
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                b: 1,
+            }, // 2: n - 1
+            rec,
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 0,
+                b: 3,
+            }, // 4: n + sum(n-1)
+        ],
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: n
-                    insts: vec![
-                        Inst::ConstI64(0), // 1
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Eq,
-                            a: 0,
-                            b: 1,
-                        }, // 2: n == 0
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 2,
-                        then_blk: 1,
-                        then_args: vec![],
-                        else_blk: 2,
-                        else_args: vec![0],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![Inst::ConstI64(0)],
-                    term: Terminator::Return(vec![0]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: n
-                    insts: vec![
-                        Inst::ConstI64(1), // 1
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Sub,
-                            a: 0,
-                            b: 1,
-                        }, // 2: n - 1
-                        Inst::Call {
-                            func: 0,
-                            args: vec![2].into(),
-                        }, // 3: sum(n - 1)
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Add,
-                            a: 0,
-                            b: 3,
-                        }, // 4: n + sum(n-1)
-                    ],
-                    term: Terminator::Return(vec![4]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -3159,8 +2858,8 @@ fn outlining_specializes_dynamic_depth_recursion() {
         "one finite self-recursive residual"
     );
     // It calls itself (the recursive residual call survives).
-    assert!(outlined.funcs[0].blocks.iter().any(|b| b
-        .insts
+    assert!(outlined.funcs[0].blocks.iter().any(|b| outlined.funcs[0]
+        .insts_of(b)
         .iter()
         .any(|i| matches!(i, Inst::Call { func: 0, .. }))));
 
@@ -3180,58 +2879,44 @@ fn outlining_makes_one_function_per_static_pattern() {
     // pow(b, e) = if e == 0 { 1 } else { b * pow(b, e - 1) }, specialized with b dynamic and e = 3
     // static. Each distinct static e is its own residual: pow_3 → pow_2 → pow_1 → pow_0 (4 funcs),
     // where inlining unrolls to a single function. Both are finite (the depth is static).
+    let mut f = Func::new(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
+    let term = f.br_if(3, 1, &[], 2, &[0, 1]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: b, 1: e
+        &[
+            Inst::ConstI64(0),
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 1,
+                b: 2,
+            }, // 3: e == 0
+        ],
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI64(1)], term);
+    let rec = f.call(0, &[0, 3]); // 4: pow(b, e-1)
+    let term = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[ValType::I64, ValType::I64], // 0: b, 1: e
+        &[
+            Inst::ConstI64(1),
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 1,
+                b: 2,
+            }, // 3: e - 1
+            rec,
+            imul(0, 4), // 5: b * rec
+        ],
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::I64, ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
-                    insts: vec![
-                        Inst::ConstI64(0),
-                        Inst::IntCmp {
-                            ty: IntTy::I64,
-                            op: CmpOp::Eq,
-                            a: 1,
-                            b: 2,
-                        }, // 3: e == 0
-                    ],
-                    term: Terminator::BrIf {
-                        cond: 3,
-                        then_blk: 1,
-                        then_args: vec![],
-                        else_blk: 2,
-                        else_args: vec![0, 1],
-                    },
-                },
-                Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![Inst::ConstI64(1)],
-                    term: Terminator::Return(vec![0]),
-                },
-                Block {
-                    parent: 0,
-                    params: vec![ValType::I64, ValType::I64], // 0: b, 1: e
-                    insts: vec![
-                        Inst::ConstI64(1),
-                        Inst::IntBin {
-                            ty: IntTy::I64,
-                            op: BinOp::Sub,
-                            a: 1,
-                            b: 2,
-                        }, // 3: e - 1
-                        Inst::Call {
-                            func: 0,
-                            args: vec![0, 3].into(),
-                        }, // 4: pow(b, e-1)
-                        imul(0, 4), // 5: b * rec
-                    ],
-                    term: Terminator::Return(vec![5]),
-                },
-            ],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -3274,84 +2959,72 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
     // f(n) = if n == 0 { 0 } else { g(n) + f(n - 1) } ; g(a) = a * a (a non-recursive helper).
     // Full outlining makes a function per call → f + g (2 functions). Selective outlining inlines
     // the helper g and only outlines f's recursive back-edge → a single self-recursive residual.
-    let m = crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![ValType::I64], // f(n)
-                results: vec![ValType::I64],
-                blocks: vec![
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: n
-                        insts: vec![
-                            Inst::ConstI64(0), // 1
-                            Inst::IntCmp {
-                                ty: IntTy::I64,
-                                op: CmpOp::Eq,
-                                a: 0,
-                                b: 1,
-                            }, // 2: n == 0
-                        ],
-                        term: Terminator::BrIf {
-                            cond: 2,
-                            then_blk: 1,
-                            then_args: vec![],
-                            else_blk: 2,
-                            else_args: vec![0],
-                        },
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![],
-                        insts: vec![Inst::ConstI64(0)],
-                        term: Terminator::Return(vec![0]),
-                    },
-                    Block {
-                        parent: 0,
-                        params: vec![ValType::I64], // 0: n
-                        insts: vec![
-                            Inst::Call {
-                                func: 1,
-                                args: vec![0].into(),
-                            }, // 1: g(n)
-                            Inst::ConstI64(1), // 2
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Sub,
-                                a: 0,
-                                b: 2,
-                            }, // 3: n - 1
-                            Inst::Call {
-                                func: 0,
-                                args: vec![3].into(),
-                            }, // 4: f(n - 1)
-                            Inst::IntBin {
-                                ty: IntTy::I64,
-                                op: BinOp::Add,
-                                a: 1,
-                                b: 4,
-                            }, // 5: g(n) + f(n-1)
-                        ],
-                        term: Terminator::Return(vec![5]),
-                    },
-                ],
-            },
-            Func {
-                params: vec![ValType::I64], // g(a) = a * a
-                results: vec![ValType::I64],
-                blocks: vec![Block {
-                    parent: 0,
-                    params: vec![ValType::I64], // 0: a
-                    insts: vec![Inst::IntBin {
-                        ty: IntTy::I64,
-                        op: BinOp::Mul,
-                        a: 0,
-                        b: 0,
-                    }], // 1
-                    term: Terminator::Return(vec![1]),
-                }],
-            },
+    let mut f = Func::new(
+        vec![ValType::I64], // f(n)
+        vec![ValType::I64],
+    );
+    let term = f.br_if(2, 1, &[], 2, &[0]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: n
+        &[
+            Inst::ConstI64(0), // 1
+            Inst::IntCmp {
+                ty: IntTy::I64,
+                op: CmpOp::Eq,
+                a: 0,
+                b: 1,
+            }, // 2: n == 0
         ],
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[], &[Inst::ConstI64(0)], term);
+    let call_g = f.call(1, &[0]); // 1: g(n)
+    let call_f = f.call(0, &[3]); // 4: f(n - 1)
+    let term = f.ret(&[5]);
+    f.push_block(
+        0,
+        &[ValType::I64], // 0: n
+        &[
+            call_g,
+            Inst::ConstI64(1), // 2
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Sub,
+                a: 0,
+                b: 2,
+            }, // 3: n - 1
+            call_f,
+            Inst::IntBin {
+                ty: IntTy::I64,
+                op: BinOp::Add,
+                a: 1,
+                b: 4,
+            }, // 5: g(n) + f(n-1)
+        ],
+        term,
+    );
+
+    let mut g = Func::new(
+        vec![ValType::I64], // g(a) = a * a
+        vec![ValType::I64],
+    );
+    let term = g.ret(&[1]);
+    g.push_block(
+        0,
+        &[ValType::I64], // 0: a
+        &[Inst::IntBin {
+            ty: IntTy::I64,
+            op: BinOp::Mul,
+            a: 0,
+            b: 0,
+        }], // 1
+        term,
+    );
+
+    let m = crate::flat(Module {
+        funcs: vec![f, g],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -3373,10 +3046,11 @@ fn selective_outlining_inlines_leaves_and_outlines_recursion() {
     );
     // The single residual is self-recursive (the recursion survives as a call to itself), and the
     // helper g is gone (no call to func 1) — it was inlined as `n * n`.
-    let calls: Vec<u32> = sel.funcs[0]
+    let sf = &sel.funcs[0];
+    let calls: Vec<u32> = sf
         .blocks
         .iter()
-        .flat_map(|b| b.insts.iter())
+        .flat_map(|b| sf.insts_of(b).iter())
         .filter_map(|i| match i {
             Inst::Call { func, .. } => Some(*func),
             _ => None,
@@ -3426,9 +3100,10 @@ fn check_v128_fold(m: &Module) {
     verify_module(m).expect("verifies");
     let r = specialize(m, 0, &[]).expect("specializes");
     verify_module(&r).expect("residual re-verifies");
-    for b in &r.funcs[0].blocks {
+    let rf = &r.funcs[0];
+    for b in &rf.blocks {
         assert!(
-            b.insts.iter().all(|i| matches!(
+            rf.insts_of(b).iter().all(|i| matches!(
                 i,
                 Inst::ConstI32(_)
                     | Inst::ConstI64(_)
@@ -3437,7 +3112,7 @@ fn check_v128_fold(m: &Module) {
                     | Inst::ConstV128(_)
             )),
             "a v128 op survived folding: {:?}",
-            b.insts
+            rf.insts_of(b)
         );
     }
     assert_eq!(run(m, &[]), run(&r, &[]), "residual diverged from interp");
@@ -3445,63 +3120,76 @@ fn check_v128_fold(m: &Module) {
 
 #[test]
 fn folds_v128_bitwise_shuffle_and_movement() {
-    let insts = vec![
-        Inst::ConstI32(0x0A0B_0C0D), // 0
-        Inst::Splat {
-            shape: VShape::I32x4,
-            a: 0,
-        }, // 1
-        Inst::ConstI32(42),          // 2
-        Inst::ReplaceLane {
-            shape: VShape::I32x4,
-            lane: 2,
-            a: 1,
-            b: 2,
-        }, // 3
-        Inst::ConstV128(VA),         // 4
-        Inst::ConstV128(VB),         // 5
-        Inst::VBin {
-            op: VBinOp::Bit(VBitBinOp::And),
-            a: 3,
-            b: 4,
-        }, // 6
-        Inst::VBin {
-            op: VBinOp::Bit(VBitBinOp::Or),
-            a: 5,
-            b: 6,
-        }, // 7
-        Inst::VBin {
-            op: VBinOp::Bit(VBitBinOp::Xor),
-            a: 6,
-            b: 7,
-        }, // 8
-        Inst::VBin {
-            op: VBinOp::Bit(VBitBinOp::AndNot),
-            a: 8,
-            b: 4,
-        }, // 9
-        Inst::VUn {
-            op: VUnOp::Not,
-            a: 9,
-        }, // 10
-        Inst::VTernary {
-            op: VTernaryOp::Bitselect,
-            a: 4,
-            b: 5,
-            c: 10,
-        }, // 11
-        Inst::Shuffle {
-            lanes: Box::new([0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30]),
-            a: 11,
-            b: 4,
-        }, // 12
-        Inst::VBin {
-            op: VBinOp::Swizzle,
-            a: 12,
-            b: 5,
-        }, // 13
-    ];
-    check_v128_fold(&ret(vec![ValType::V128], insts, 13));
+    let mut f = Func::new(vec![], vec![ValType::V128]);
+    let shuf = f.shuffle_inst(
+        [0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30],
+        11,
+        4,
+    ); // 12
+    let term = f.ret(&[13]);
+    f.push_block(
+        0,
+        &[],
+        &[
+            Inst::ConstI32(0x0A0B_0C0D), // 0
+            Inst::Splat {
+                shape: VShape::I32x4,
+                a: 0,
+            }, // 1
+            Inst::ConstI32(42),          // 2
+            Inst::ReplaceLane {
+                shape: VShape::I32x4,
+                lane: 2,
+                a: 1,
+                b: 2,
+            }, // 3
+            Inst::ConstV128(VA),         // 4
+            Inst::ConstV128(VB),         // 5
+            Inst::VBin {
+                op: VBinOp::Bit(VBitBinOp::And),
+                a: 3,
+                b: 4,
+            }, // 6
+            Inst::VBin {
+                op: VBinOp::Bit(VBitBinOp::Or),
+                a: 5,
+                b: 6,
+            }, // 7
+            Inst::VBin {
+                op: VBinOp::Bit(VBitBinOp::Xor),
+                a: 6,
+                b: 7,
+            }, // 8
+            Inst::VBin {
+                op: VBinOp::Bit(VBitBinOp::AndNot),
+                a: 8,
+                b: 4,
+            }, // 9
+            Inst::VUn {
+                op: VUnOp::Not,
+                a: 9,
+            }, // 10
+            Inst::VTernary {
+                op: VTernaryOp::Bitselect,
+                a: 4,
+                b: 5,
+                c: 10,
+            }, // 11
+            shuf,                        // 12
+            Inst::VBin {
+                op: VBinOp::Swizzle,
+                a: 12,
+                b: 5,
+            }, // 13
+        ],
+        term,
+    );
+    let m = crate::flat(Module {
+        funcs: vec![f],
+        memory: None,
+        ..Default::default()
+    });
+    check_v128_fold(&m);
 }
 
 #[test]
@@ -3682,24 +3370,23 @@ fn folds_v128_extract_lane_to_scalar() {
 fn dynamic_operand_v128_op_passes_through() {
     // With a *dynamic* operand a lane op can't fold, so it is emitted faithfully into the residual
     // and still runs correctly. (Constant-operand lane ops all fold — see folds_v128_exotic_lane_ops.)
+    let mut f = Func::new(vec![ValType::V128], vec![ValType::V128]);
+    let term = f.ret(&[2]);
+    f.push_block(
+        0,
+        &[ValType::V128], // 0: x (dynamic)
+        &[
+            Inst::ConstV128(VB), // 1
+            Inst::VBin {
+                op: VBinOp::Sat(VShape::I8x16, VSatBinOp::AddS),
+                a: 0,
+                b: 1,
+            }, // 2
+        ],
+        term,
+    );
     let m = crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![ValType::V128],
-            results: vec![ValType::V128],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::V128], // 0: x (dynamic)
-                insts: vec![
-                    Inst::ConstV128(VB), // 1
-                    Inst::VBin {
-                        op: VBinOp::Sat(VShape::I8x16, VSatBinOp::AddS),
-                        a: 0,
-                        b: 1,
-                    }, // 2
-                ],
-                term: Terminator::Return(vec![2]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     });
     verify_module(&m).expect("verifies");
@@ -3709,7 +3396,7 @@ fn dynamic_operand_v128_op_passes_through() {
         r.funcs[0]
             .blocks
             .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(
+            .any(|b| r.funcs[0].insts_of(b).iter().any(|i| matches!(
                 i,
                 Inst::VBin {
                     op: VBinOp::Sat(..),

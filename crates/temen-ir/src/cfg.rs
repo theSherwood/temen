@@ -12,42 +12,20 @@
 //! pathologically deep CFG cannot overflow the host stack — the same fuzz-safety discipline the rest
 //! of the pass holds.
 
-use crate::{Block, Terminator};
+use crate::{Block, Edge, Func, Terminator};
 use alloc::vec;
 use alloc::vec::Vec;
 
 /// The **distinct** successor block indices of a terminator, in first-seen order. `Return` / tail
 /// calls / `unreachable` have none. Deduplicated so CFG adjacency carries each edge once (a `br_if`
 /// with equal arms, or a `br_table` repeating a target, contributes a single neighbor).
-pub fn successors(term: &Terminator) -> Vec<u32> {
+pub fn successors(term: &Terminator, edges: &[Edge]) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
-    let mut push = |b: u32| {
+    term.for_each_target(edges, &mut |b| {
         if !out.contains(&b) {
             out.push(b);
         }
-    };
-    match term {
-        Terminator::Br { target, .. } => push(*target),
-        Terminator::BrIf {
-            then_blk, else_blk, ..
-        } => {
-            push(*then_blk);
-            push(*else_blk);
-        }
-        Terminator::BrTable {
-            targets, default, ..
-        } => {
-            for (t, _) in targets {
-                push(*t);
-            }
-            push(default.0);
-        }
-        Terminator::Return(_)
-        | Terminator::ReturnCall { .. }
-        | Terminator::ReturnCallIndirect { .. }
-        | Terminator::LongJmp { .. }
-        | Terminator::Unreachable => {}
-    }
+    });
     out
 }
 
@@ -65,8 +43,13 @@ impl Cfg {
     /// Build the graph from a function's blocks. Successor indices are taken as-is (a verified module
     /// guarantees they are in range); any stray out-of-range target is ignored rather than panicking,
     /// so this stays safe to run on unverified IR (fuzz discipline).
-    pub fn new(blocks: &[Block]) -> Cfg {
-        Cfg::from_succs(blocks.iter().map(|b| successors(&b.term)).collect())
+    pub fn new(f: &Func) -> Cfg {
+        Cfg::from_blocks(&f.blocks, &f.edges)
+    }
+
+    /// Build the graph from explicit `(blocks, edges)` slices.
+    pub fn from_blocks(blocks: &[Block], edges: &[Edge]) -> Cfg {
+        Cfg::from_succs(blocks.iter().map(|b| successors(&b.term, edges)).collect())
     }
 
     /// Build the graph from each block's successor indices, for a producer that knows its control

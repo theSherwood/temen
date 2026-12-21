@@ -81,21 +81,28 @@ fn const_type(inst: &Inst) -> ValType {
 }
 
 /// Enumerate a terminator's out-edges as `(target, &args)`.
-fn edges(term: &Terminator) -> Vec<(u32, &Vec<Value>)> {
+fn edges<'a>(f: &'a Func, term: &Terminator) -> Vec<(u32, &'a [Value])> {
     match term {
-        Terminator::Br { target, args } => vec![(*target, args)],
+        Terminator::Br { target, args } => vec![(*target, f.vals(*args))],
         Terminator::BrIf {
             then_blk,
             then_args,
             else_blk,
             else_args,
             ..
-        } => vec![(*then_blk, then_args), (*else_blk, else_args)],
+        } => vec![
+            (*then_blk, f.vals(*then_args)),
+            (*else_blk, f.vals(*else_args)),
+        ],
         Terminator::BrTable {
             targets, default, ..
         } => {
-            let mut v: Vec<(u32, &Vec<Value>)> = targets.iter().map(|(t, a)| (*t, a)).collect();
-            v.push((default.0, &default.1));
+            let mut v: Vec<(u32, &'a [Value])> = f
+                .edges(*targets)
+                .iter()
+                .map(|&(t, a)| (t, f.vals(a)))
+                .collect();
+            v.push((default.0, f.vals(default.1)));
             v
         }
         _ => Vec::new(),
@@ -113,12 +120,12 @@ pub fn licm(
 ) -> Func {
     let fn_results: Vec<usize> = funcs.iter().map(|fu| fu.results.len()).collect();
     let mut s = to_ssa(f, &fn_results, imports, types);
-    let nblocks = s.blocks.len();
+    let nblocks = s.func.blocks.len();
     if nblocks == 0 {
         return from_ssa(&s);
     }
 
-    let cfg = Cfg::new(&f.blocks);
+    let cfg = Cfg::new(f);
     let idom = cfg.dominators();
     let nvals = s.num_values as usize;
 
@@ -132,21 +139,22 @@ pub fn licm(
     }
     // Values defined by a constant instruction — rematerializable in the preheader instead of threaded.
     let mut const_def: BTreeMap<Value, Inst> = BTreeMap::new();
-    for (b, blk) in s.blocks.iter().enumerate() {
+    for (b, blk) in s.func.blocks.iter().enumerate() {
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in s.func.insts_of(blk) {
             if is_const(inst) {
-                const_def.insert(s.values[b][slot], inst.clone());
+                const_def.insert(s.values[b][slot], *inst);
             }
             slot += inst.result_count(&fn_results, imports, types);
         }
     }
     // inst_results[b][ii] and in_args[b][j] (all incoming args for parameter j of block b).
     let mut inst_results: Vec<Vec<Vec<Value>>> = Vec::with_capacity(nblocks);
-    for (b, blk) in s.blocks.iter().enumerate() {
-        let mut per = Vec::with_capacity(blk.insts.len());
+    for (b, blk) in s.func.blocks.iter().enumerate() {
+        let insts = s.func.insts_of(blk);
+        let mut per = Vec::with_capacity(insts.len());
         let mut slot = blk.params.len();
-        for inst in &blk.insts {
+        for inst in insts {
             let rc = inst.result_count(&fn_results, imports, types);
             per.push(s.values[b][slot..slot + rc].to_vec());
             slot += rc;
@@ -154,10 +162,10 @@ pub fn licm(
         inst_results.push(per);
     }
     let mut in_args: Vec<Vec<Vec<Value>>> = (0..nblocks)
-        .map(|b| vec![Vec::new(); s.blocks[b].params.len()])
+        .map(|b| vec![Vec::new(); s.func.blocks[b].params.len()])
         .collect();
-    for blk in &s.blocks {
-        for (to, args) in edges(&blk.term) {
+    for blk in &s.func.blocks {
+        for (to, args) in edges(&s.func, &blk.term) {
             for (j, &a) in args.iter().enumerate() {
                 if j < in_args[to as usize].len() {
                     in_args[to as usize][j].push(a);
@@ -200,9 +208,9 @@ pub fn licm(
         let ph = ext_preds[0];
 
         // Header parameter → the value the preheader passes it (its entry argument).
-        let nhp = s.blocks[h as usize].params.len();
+        let nhp = s.func.blocks[h as usize].params.len();
         let mut entry_arg: Vec<Option<Value>> = vec![None; nhp];
-        for (to, args) in edges(&s.blocks[ph as usize].term) {
+        for (to, args) in edges(&s.func, &s.func.blocks[ph as usize].term) {
             if to == h {
                 for (j, &a) in args.iter().enumerate() {
                     if j < nhp {
@@ -228,7 +236,7 @@ pub fn licm(
             let mut changed = false;
             for &b in comp {
                 let bi = b as usize;
-                let np = s.blocks[bi].params.len();
+                let np = s.func.blocks[bi].params.len();
                 // Parameters: invariant if every incoming arg is invariant or the parameter itself.
                 for (j, &pv) in s.values[bi][..np].iter().enumerate() {
                     if invariant[pv as usize] {
@@ -243,16 +251,17 @@ pub fn licm(
                     }
                 }
                 // Pure single-result instructions: invariant if all operands are.
+                let b_insts = s.func.insts_of(&s.func.blocks[bi]);
                 for (ii, results) in inst_results[bi].iter().enumerate() {
                     if results.len() != 1 || invariant[results[0] as usize] {
                         continue;
                     }
-                    let inst = &s.blocks[bi].insts[ii];
+                    let inst = &b_insts[ii];
                     if !inst.effects().is_pure() {
                         continue;
                     }
                     let mut all_inv = true;
-                    each_operand(inst, |o| {
+                    each_operand(inst, &s.func.vals, &s.func.cap_calls, |o| {
                         if !invariant[o as usize] {
                             all_inv = false;
                         }
@@ -276,7 +285,7 @@ pub fn licm(
                 return Some(Rep::Value(o));
             }
             if let Some(c) = const_def.get(&o) {
-                return Some(Rep::Const(c.clone()));
+                return Some(Rep::Const(*c));
             }
             if let Some(&j) = header_slot.get(&o) {
                 if invariant[o as usize] {
@@ -288,11 +297,12 @@ pub fn licm(
 
         for &b in comp {
             let bi = b as usize;
+            let b_insts = s.func.insts_of(&s.func.blocks[bi]);
             for (ii, results) in inst_results[bi].iter().enumerate() {
                 if results.len() != 1 {
                     continue;
                 }
-                let inst = &s.blocks[bi].insts[ii];
+                let inst = &b_insts[ii];
                 if !inst.effects().is_pure() {
                     continue; // must be pure + non-trapping to speculate above the loop
                 }
@@ -302,12 +312,17 @@ pub fn licm(
                 // Every operand must be nameable in the preheader.
                 let mut reps: BTreeMap<Value, Rep> = BTreeMap::new();
                 let mut ok = true;
-                each_operand(inst, |o| match avail_at_ph(o) {
-                    Some(r) => {
-                        reps.insert(o, r);
-                    }
-                    None => ok = false,
-                });
+                each_operand(
+                    inst,
+                    &s.func.vals,
+                    &s.func.cap_calls,
+                    |o| match avail_at_ph(o) {
+                        Some(r) => {
+                            reps.insert(o, r);
+                        }
+                        None => ok = false,
+                    },
+                );
                 if !ok {
                     continue;
                 }
@@ -316,7 +331,7 @@ pub fn licm(
                     rv,
                     block: b,
                     ph,
-                    inst: inst.clone(),
+                    inst: *inst,
                     reps,
                     ty: gtype[rv as usize],
                 });
@@ -349,29 +364,46 @@ pub fn licm(
                     if let Some((_, v)) = cache.iter().find(|(i, _)| i == c) {
                         *v
                     } else {
-                        let v = threader.emit(h.ph, c.clone(), const_type(c));
-                        const_cache.entry(h.ph).or_default().push((c.clone(), v));
+                        let v = threader.emit(h.ph, *c, const_type(c));
+                        const_cache.entry(h.ph).or_default().push((*c, v));
                         v
                     }
                 }
             };
             operand_val.insert(o, v);
         }
-        let mut clone = h.inst.clone();
-        map_operands(&mut clone, &mut |o| operand_val[&o]);
+        let mut clone = threader.s.func.clone_inst(h.inst);
+        map_operands(
+            &mut clone,
+            &mut threader.s.func.vals,
+            &mut threader.s.func.cap_calls,
+            &mut |o| operand_val[&o],
+        );
         let new_rv = threader.emit(h.ph, clone, h.ty);
         let threaded = threader.make_available(new_rv, h.ph, h.block);
         let bi = h.block as usize;
-        for inst in &mut threader.s.blocks[bi].insts {
-            map_operands(inst, &mut |o| if o == h.rv { threaded } else { o });
+        let func = &mut threader.s.func;
+        let span = func.blocks[bi].insts;
+        for ii in span.range() {
+            let mut inst = func.insts[ii];
+            map_operands(&mut inst, &mut func.vals, &mut func.cap_calls, &mut |o| {
+                if o == h.rv {
+                    threaded
+                } else {
+                    o
+                }
+            });
+            func.insts[ii] = inst;
         }
-        map_term_operands(&mut threader.s.blocks[bi].term, &mut |o| {
+        let mut term = func.blocks[bi].term;
+        map_term_operands(&mut term, &mut func.vals, &func.edges, &mut |o| {
             if o == h.rv {
                 threaded
             } else {
                 o
             }
         });
+        func.blocks[bi].term = term;
         // The original instruction now has no uses; the cleanup fixpoint DCEs it (pure + non-trapping).
     }
 

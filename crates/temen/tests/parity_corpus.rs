@@ -40,7 +40,7 @@ fn for_each_inst<'a>(
 ) {
     for func in &m.funcs {
         for blk in &func.blocks {
-            for inst in &blk.insts {
+            for inst in func.insts_of(blk) {
                 on_inst(inst);
             }
             on_term(&blk.term);

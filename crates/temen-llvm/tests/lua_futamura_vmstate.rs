@@ -182,11 +182,11 @@ fn vm_state_rename_clears_the_vararg_wall() {
                     Terminator::Return(_) => ret += 1,
                     _ => {}
                 }
-                for i in &b.insts {
+                for i in f.insts_of(b) {
                     match i {
                         Inst::Load { .. } => loads += 1,
                         Inst::Store { .. } => stores += 1,
-                        Inst::CallIndirect(_) => indirect += 1,
+                        Inst::CallIndirect { .. } => indirect += 1,
                         Inst::Call { .. } => calls += 1,
                         _ => {}
                     }
@@ -207,9 +207,8 @@ fn vm_state_rename_clears_the_vararg_wall() {
             // spills the final folded VM state. Collect the constant store values; x = 0 + 3*50 = 150
             // must be among them (the accumulator the residual computed at spec time).
             let consts: Vec<i64> = f
-                .blocks
+                .insts
                 .iter()
-                .flat_map(|b| &b.insts)
                 .filter_map(|i| match i {
                     Inst::ConstI64(v) => Some(*v),
                     _ => None,

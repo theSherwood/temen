@@ -22,7 +22,7 @@
 //! Run: `cargo test -p temen-llvm --test lua_futamura_deopt -- --nocapture`
 
 use temen_interp::Value;
-use temen_ir::{Block, Data, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Data, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
@@ -151,12 +151,14 @@ fn idiv_zero_arm_deopts_while_the_fast_path_folds() {
         .func;
     // The inlined luaG_runerror arms in luaV_execute (from the dump). Only the IDIV zero arm is
     // reachable in this script; the rest are harmless (never entered at spec time).
-    let runerror_blocks: Vec<u32> = m.funcs[luav as usize]
+    let luav_f = &m.funcs[luav as usize];
+    let runerror_blocks: Vec<u32> = luav_f
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, b)| {
-            b.insts
+            luav_f
+                .insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::Call { func, .. } if *func == runerror))
         })
@@ -299,27 +301,24 @@ fn wrap_with_heap(
     let params = vec![ValType::I64; np];
     let call_args: Vec<u32> = (0..np as u32).collect();
     let addr_v = np as u32; // ConstI64 result index
-    m.funcs.push(Func {
-        params: params.clone(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![
-                Inst::ConstI64(x_addr as i64),
-                Inst::Call {
-                    func: entry,
-                    args: call_args.into(),
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: addr_v,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![addr_v + 1]),
-        }],
-    });
+    let mut f = Func::new(params.clone(), vec![ValType::I64]);
+    let call = f.call(entry, &call_args);
+    let ret = f.ret(&[addr_v + 1]);
+    f.push_block(
+        0,
+        &params,
+        &[
+            Inst::ConstI64(x_addr as i64),
+            call,
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: addr_v,
+                offset: 0,
+            },
+        ],
+        ret,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 fn run_with_heap(r: &Module, e: u32, w: &[u8], x: u64, p: &[i64]) -> i64 {

@@ -11,30 +11,21 @@ use temen_browser::{
     temen_coop_close, temen_coop_open, temen_coop_program_wasm_len, temen_coop_wasm_len,
     COOP_LEAF_ROOT,
 };
-use temen_ir::{Block, Export, Func, Inst, LoadOp, Memory, Module, Terminator, ValType};
+use temen_ir::{Export, Func, Inst, LoadOp, Memory, Module, ValType};
 
 /// The over-budget shape (the Postgres miniature shared with temen-wasm-jit's `emit_budget.rs`):
 /// `_start` calls 20 load-padded leaves, each under the 6.5 MB per-function cap, summing ~123 MiB
 /// estimated — over the 104 MiB module budget.
 fn wide_module(n_callees: usize, loads_each: usize) -> Module {
     let mut funcs = Vec::with_capacity(n_callees + 1);
+    let mut f0 = Func::new(vec![], vec![ValType::I64]);
     let mut insts = vec![Inst::ConstI64(16384)];
     for i in 1..=n_callees {
-        insts.push(Inst::Call {
-            func: i as u32,
-            args: vec![0].into(),
-        });
+        insts.push(f0.call(i as u32, &[0]));
     }
-    funcs.push(Func {
-        params: vec![],
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![],
-            insts,
-            term: Terminator::Return(vec![n_callees as u32]),
-        }],
-    });
+    let ret0 = f0.ret(&[n_callees as u32]);
+    f0.push_block(0, &[], &insts, ret0);
+    funcs.push(f0);
     for _ in 0..n_callees {
         let insts = vec![
             Inst::Load {
@@ -44,16 +35,10 @@ fn wide_module(n_callees: usize, loads_each: usize) -> Module {
             };
             loads_each
         ];
-        funcs.push(Func {
-            params: vec![ValType::I64],
-            results: vec![ValType::I64],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![ValType::I64],
-                insts,
-                term: Terminator::Return(vec![loads_each as u32]),
-            }],
-        });
+        let mut f = Func::new(vec![ValType::I64], vec![ValType::I64]);
+        let ret = f.ret(&[loads_each as u32]);
+        f.push_block(0, &[ValType::I64], &insts, ret);
+        funcs.push(f);
     }
     let m = Module {
         funcs,

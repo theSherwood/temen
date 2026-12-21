@@ -17,7 +17,7 @@
 #![allow(dead_code)]
 
 use super::peval_capture::{self, Located, TargetDesc};
-use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
@@ -294,13 +294,11 @@ pub fn auto_rolled(m: &Module, script: &str) -> AutoRolled {
     // mark them `deopt_targets`. A straight-line integer chunk enters none of them, so this is inert
     // there (the fast path below handles it with no carry at all).
     let callees = |f: &Func| -> Vec<u32> {
-        f.blocks
+        f.insts
             .iter()
-            .flat_map(|b| {
-                b.insts.iter().filter_map(|i| match i {
-                    Inst::Call { func, .. } => Some(*func),
-                    _ => None,
-                })
+            .filter_map(|i| match *i {
+                Inst::Call { func, .. } => Some(func),
+                _ => None,
             })
             .collect()
     };
@@ -370,14 +368,15 @@ pub fn auto_rolled(m: &Module, script: &str) -> AutoRolled {
     .iter()
     .filter_map(|nm| m.exports.iter().find(|e| e.name == *nm).map(|e| e.func))
     .collect();
-    let deopt_blocks: Vec<u32> = m.funcs[luav as usize]
+    let luav_f = &m.funcs[luav as usize];
+    let deopt_blocks: Vec<u32> = luav_f
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, b)| {
-            b.insts.iter().any(|i| {
-                matches!(i, Inst::Call { func, .. }
-                    if *func != luav && (is_raiser[*func as usize] || mm_helpers.contains(func)))
+            luav_f.insts_of(b).iter().any(|i| {
+                matches!(*i, Inst::Call { func, .. }
+                    if func != luav && (is_raiser[func as usize] || mm_helpers.contains(&func)))
             })
         })
         .map(|(bi, _)| bi as u32)
@@ -509,27 +508,24 @@ pub fn with_readback(
     let call_args: Vec<u32> = (0..nparams as u32).collect();
     let addr_v = nparams as u32;
     let load_v = nparams as u32 + 1;
-    m.funcs.push(Func {
-        params: params.clone(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![
-                Inst::ConstI64(read_addr as i64),
-                Inst::Call {
-                    func: entry,
-                    args: call_args.into(),
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: addr_v,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![load_v]),
-        }],
-    });
+    let mut f = Func::new(params.clone(), vec![ValType::I64]);
+    let call = f.call(entry, &call_args);
+    let term = f.ret(&[load_v]);
+    f.push_block(
+        0,
+        &params,
+        &[
+            Inst::ConstI64(read_addr as i64),
+            call,
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: addr_v,
+                offset: 0,
+            },
+        ],
+        term,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 
@@ -610,11 +606,12 @@ pub fn while_rolled(m: &Module, script: &str) -> AutoRolled {
 
     // ---- Pass 1: observe the register file at loop-top hits (keyed on the real pc). ----
     // The dispatch block's `pc` is the address its instruction fetch (`i = *pc`, its first load) reads.
-    let pc_val = m.funcs[luav as usize].blocks[dispatch as usize]
-        .insts
+    let luav_f = &m.funcs[luav as usize];
+    let pc_val = luav_f
+        .insts_of(&luav_f.blocks[dispatch as usize])
         .iter()
-        .find_map(|i| match i {
-            Inst::Load { addr, .. } => Some(*addr as usize),
+        .find_map(|i| match *i {
+            Inst::Load { addr, .. } => Some(addr as usize),
             _ => None,
         })
         .expect("the dispatch block fetches the instruction at pc");

@@ -22,7 +22,7 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_stitch_guard -- --nocapture`
 
-use temen_ir::{Block, CmpOp, Func, Inst, IntTy, LoadOp, Module, Terminator, ValType};
+use temen_ir::{CmpOp, Func, Inst, IntTy, LoadOp, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
@@ -77,9 +77,10 @@ fn dispatch_block(m: &Module, luav: u32) -> u32 {
 /// The precall branch block, its `ra` SSA index, and the **startfunc arm** — the branch target taken
 /// for a Lua callee (precall returned non-NULL), i.e. the frame-entry block the stitch deopts at.
 fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
-    for (bi, b) in m.funcs[luav as usize].blocks.iter().enumerate() {
-        let ra = b.insts.iter().find_map(|i| match i {
-            Inst::Call { func, args } if *func == precall => Some(args[2]),
+    let f = &m.funcs[luav as usize];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let ra = f.insts_of(b).iter().find_map(|i| match i {
+            Inst::Call { func, args } if *func == precall => Some(f.vals(*args)[2]),
             _ => None,
         });
         if let Some(ra) = ra {
@@ -90,10 +91,8 @@ fn precall_site(m: &Module, luav: u32, precall: u32) -> (u32, u32, u32) {
                 // The startfunc block re-derives the frame then falls into the shared setup chain; it
                 // is the arm whose block just forwards (a plain `Br`).
                 let is_startfunc = |t: u32| {
-                    matches!(
-                        m.funcs[luav as usize].blocks[t as usize].term,
-                        Terminator::Br { .. }
-                    ) && m.funcs[luav as usize].blocks[t as usize].insts.is_empty()
+                    matches!(f.blocks[t as usize].term, Terminator::Br { .. })
+                        && f.blocks[t as usize].insts.is_empty()
                 };
                 let sf = if is_startfunc(then_blk) {
                     then_blk
@@ -345,16 +344,10 @@ fn guarded_stitch_takes_the_right_arm() {
     let base_idx = handler_idx + 2; // N+2: the baseline fallback (or poison)
     let mut m_padded = m.clone();
     for _ in 0..3 {
-        m_padded.funcs.push(Func {
-            params: vec![],
-            results: vec![],
-            blocks: vec![Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::Return(vec![]),
-            }],
-        });
+        let mut f = Func::new(vec![], vec![]);
+        let ret = f.ret(&[]);
+        f.push_block(0, &[], &[], ret);
+        m_padded.funcs.push(f);
     }
     let mut overlays_b = vec![
         (l, slice(&w, l, LUA_STATE_SIZE)),
@@ -426,83 +419,57 @@ fn guarded_stitch_takes_the_right_arm() {
     // ---- The guard: a hand-built `() -> ()` handler. Loads the callee closure pointer from the
     // spilled window's func slot, compares against `expected`, and tail-calls the continuation on a
     // match or the baseline interpreter (materialized `(sp, L, ci)`) on a mismatch. ----
-    let guard = |expected: u64| Func {
-        params: vec![],
-        results: vec![],
-        blocks: vec![
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(cf as i64),
-                    Inst::Load {
-                        op: LoadOp::I64,
-                        addr: 0,
-                        offset: 0,
-                    },
-                    Inst::ConstI64(expected as i64),
-                    Inst::IntCmp {
-                        ty: IntTy::I64,
-                        op: CmpOp::Eq,
-                        a: 1,
-                        b: 2,
-                    },
-                ],
-                term: Terminator::BrIf {
-                    cond: 3,
-                    then_blk: 1,
-                    then_args: vec![],
-                    else_blk: 2,
-                    else_args: vec![],
+    let guard = |expected: u64| {
+        let mut f = Func::new(vec![], vec![]);
+        let t0 = f.br_if(3, 1, &[], 2, &[]);
+        f.push_block(
+            0,
+            &[],
+            &[
+                Inst::ConstI64(cf as i64),
+                Inst::Load {
+                    op: LoadOp::I64,
+                    addr: 0,
+                    offset: 0,
                 },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![],
-                term: Terminator::ReturnCall {
-                    func: cont_idx,
-                    args: vec![],
+                Inst::ConstI64(expected as i64),
+                Inst::IntCmp {
+                    ty: IntTy::I64,
+                    op: CmpOp::Eq,
+                    a: 1,
+                    b: 2,
                 },
-            },
-            Block {
-                parent: 0,
-                params: vec![],
-                insts: vec![
-                    Inst::ConstI64(sp),
-                    Inst::ConstI64(l as i64),
-                    Inst::ConstI64(cci as i64),
-                ],
-                term: Terminator::ReturnCall {
-                    func: base_idx,
-                    args: vec![4, 5, 6],
-                },
-            },
-        ],
+            ],
+            t0,
+        );
+        let t1 = f.return_call(cont_idx, &[]);
+        f.push_block(0, &[], &[], t1);
+        let t2 = f.return_call(base_idx, &[4, 5, 6]);
+        f.push_block(
+            0,
+            &[],
+            &[
+                Inst::ConstI64(sp),
+                Inst::ConstI64(l as i64),
+                Inst::ConstI64(cci as i64),
+            ],
+            t2,
+        );
+        f
     };
     // Poison: silently drops execution, so a misrouted guard produces no output and fails the diff.
-    let poison = |params: Vec<ValType>| Func {
-        params: params.clone(),
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![],
-            term: Terminator::Return(vec![]),
-        }],
+    let poison = |params: Vec<ValType>| {
+        let mut f = Func::new(params.clone(), vec![]);
+        let ret = f.ret(&[]);
+        f.push_block(0, &params, &[], ret);
+        f
     };
-    let embed = Func {
-        params: vec![ValType::I64, ValType::I64, ValType::I64],
-        results: vec![],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![ValType::I64, ValType::I64, ValType::I64],
-            insts: vec![Inst::Call {
-                func: entry_b,
-                args: vec![].into(),
-            }],
-            term: Terminator::Return(vec![]),
-        }],
+    let embed = {
+        let mut f = Func::new(vec![ValType::I64, ValType::I64, ValType::I64], vec![]);
+        let call = f.call(entry_b, &[]);
+        let ret = f.ret(&[]);
+        f.push_block(0, &[ValType::I64, ValType::I64, ValType::I64], &[call], ret);
+        f
     };
     let base = temen_run::run_powerbox(&m, SCRIPT.as_bytes()).expect("baseline");
     assert_eq!(base.stdout, b"50\n", "baseline prints 50");

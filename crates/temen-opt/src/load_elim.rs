@@ -138,15 +138,16 @@ fn clobber_free(
         if !present {
             continue;
         }
-        let blk = &s.blocks[b];
+        let blk = &s.func.blocks[b];
+        let insts = s.func.insts_of(blk);
         let (lo, hi) = if b as u32 == sb {
-            ((si + 1) as usize, blk.insts.len())
+            ((si + 1) as usize, insts.len())
         } else if b as u32 == tb {
             (0, ti as usize)
         } else {
-            (0, blk.insts.len())
+            (0, insts.len())
         };
-        for inst in &blk.insts[lo..hi] {
+        for inst in &insts[lo..hi] {
             match inst {
                 Inst::Store {
                     op, addr, offset, ..
@@ -178,11 +179,11 @@ pub fn load_elim(
 ) -> Func {
     let fn_results: Vec<usize> = funcs.iter().map(|fu| fu.results.len()).collect();
     let s = to_ssa(f, &fn_results, imports, types);
-    let nblocks = s.blocks.len();
+    let nblocks = s.func.blocks.len();
     if nblocks == 0 {
         return from_ssa(&s);
     }
-    let cfg = Cfg::new(&f.blocks);
+    let cfg = Cfg::new(f);
     let idom = cfg.dominators();
     let rpo = cfg.rpo();
     let vn = crate::vn::value_numbers(&s, &cfg, &fn_results, imports, types);
@@ -197,9 +198,9 @@ pub fn load_elim(
 
     // Collect every memory access (load / forwardable store) with its location key + value.
     let mut accesses: Vec<Access> = Vec::new();
-    for (b, blk) in s.blocks.iter().enumerate() {
+    for (b, blk) in s.func.blocks.iter().enumerate() {
         let mut slot = blk.params.len();
-        for (ii, inst) in blk.insts.iter().enumerate() {
+        for (ii, inst) in s.func.insts_of(blk).iter().enumerate() {
             match inst {
                 Inst::Load {
                     op, addr, offset, ..
@@ -315,11 +316,19 @@ pub fn load_elim(
         }
     }
     let find = |v: Value| -> Value { replaced.get(&v).copied().unwrap_or(v) };
-    for blk in s.blocks.iter_mut() {
-        for inst in blk.insts.iter_mut() {
-            map_operands(inst, &mut |o| find(o));
+    let func = &mut s.func;
+    for bi in 0..func.blocks.len() {
+        let span = func.blocks[bi].insts;
+        for ii in span.range() {
+            let mut inst = func.insts[ii];
+            map_operands(&mut inst, &mut func.vals, &mut func.cap_calls, &mut |o| {
+                find(o)
+            });
+            func.insts[ii] = inst;
         }
-        map_term_operands(&mut blk.term, &mut |o| find(o));
+        let mut term = func.blocks[bi].term;
+        map_term_operands(&mut term, &mut func.vals, &func.edges, &mut |o| find(o));
+        func.blocks[bi].term = term;
     }
 
     // Remove the now-unused redundant loads directly in SsaFunc (dropping their insts and
@@ -329,14 +338,15 @@ pub fn load_elim(
         by_block.entry(tb).or_default().insert(ti);
     }
     for (b, rem) in by_block {
-        let blk = &mut s.blocks[b as usize];
-        let old_vals = core::mem::take(&mut s.values[b as usize]);
-        let nparams = blk.params.len();
+        let bi = b as usize;
+        let old_vals = core::mem::take(&mut s.values[bi]);
+        let nparams = s.func.blocks[bi].params.len();
         let mut new_vals = Vec::with_capacity(old_vals.len());
         new_vals.extend_from_slice(&old_vals[..nparams]);
-        let mut new_insts = Vec::with_capacity(blk.insts.len());
+        let old_insts = s.func.insts_of(&s.func.blocks[bi]).to_vec();
+        let mut new_insts = Vec::with_capacity(old_insts.len());
         let mut slot = nparams;
-        for (ii, inst) in blk.insts.drain(..).enumerate() {
+        for (ii, inst) in old_insts.into_iter().enumerate() {
             let rc = inst.result_count(&fn_results, imports, types);
             if !rem.contains(&(ii as u32)) {
                 new_vals.extend_from_slice(&old_vals[slot..slot + rc]);
@@ -344,8 +354,9 @@ pub fn load_elim(
             }
             slot += rc;
         }
-        blk.insts = new_insts;
-        s.values[b as usize] = new_vals;
+        let span = s.func.push_insts(&new_insts);
+        s.func.blocks[bi].insts = span;
+        s.values[bi] = new_vals;
     }
     from_ssa(&s)
 }

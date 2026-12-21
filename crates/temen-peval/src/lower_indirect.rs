@@ -69,7 +69,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use temen_ir::{BinOp, Block, CmpOp, Func, FuncType, Inst, IntTy, Module, Terminator, ValType};
+use temen_ir::{BinOp, CmpOp, Func, FuncType, Inst, IntTy, Module, Terminator, ValSpan, ValType};
 use temen_verify::func_value_types;
 
 use crate::{map_operands, map_term_operands};
@@ -108,11 +108,10 @@ struct Site {
 /// eligible site has been rewritten into direct calls.)
 fn find_site(f: &Func, module: &Module, cap: usize) -> Option<Site> {
     for (bi, b) in f.blocks.iter().enumerate() {
-        for (k, inst) in b.insts.iter().enumerate() {
-            if let Inst::CallIndirect(c) = inst {
-                let temen_ir::CallIndirect { ty, .. } = &**c;
+        for (k, inst) in f.insts_of(b).iter().enumerate() {
+            if let Inst::CallIndirect { ty, .. } = *inst {
                 // FuncType interning (#922): resolve the interned index to its signature.
-                let Some(temen_ir::TypeEntry::Func(ftype)) = module.types.get(*ty as usize) else {
+                let Some(temen_ir::TypeEntry::Func(ftype)) = module.types.get(ty as usize) else {
                     continue;
                 };
                 if let Some(cands) = candidates(module, ftype, cap) {
@@ -202,11 +201,15 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
         // Rewrite one eligible site per pass, re-typing the split block each time; a lowered
         // site becomes direct calls and is never re-found, so this drains in finitely many passes.
         while let Some(site) = find_site(f, module, cap) {
-            let tmp = Func {
-                params: f.blocks[site.block].params.clone(),
-                results: Vec::new(),
-                blocks: vec![f.blocks[site.block].clone()],
-            };
+            let b_params = f.params_of(&f.blocks[site.block]).to_vec();
+            let mut tmp = Func::new(b_params.clone(), Vec::new());
+            let b_insts: Vec<Inst> = f
+                .insts_of(&f.blocks[site.block])
+                .iter()
+                .map(|&inst| tmp.copy_inst_from(inst, f.pools()))
+                .collect();
+            let b_term = tmp.copy_term_from(f.blocks[site.block].term, f.pools());
+            tmp.push_block(0, &b_params, &b_insts, b_term);
             let btypes = types(&tmp);
             split_site(
                 f,
@@ -218,6 +221,7 @@ pub fn lower_indirect_dispatch(module: &Module, cap: usize) -> Module {
                 &fn_results,
             );
         }
+        f.compact();
         f.shift_blocks_to_flat(&fn_results, &module.imports, &module.types);
         f.raise(&fn_results, &module.imports, &module.types);
     }
@@ -245,24 +249,24 @@ fn split_site(
     } = site;
 
     // --- snapshot everything needed from the original block before we overwrite it ---
-    let b_params = f.blocks[bi].params.clone();
-    let head_insts_src = f.blocks[bi].insts[..k].to_vec();
-    let ci = f.blocks[bi].insts[k].clone();
-    let tail_insts = f.blocks[bi].insts[k + 1..].to_vec();
-    let tail_term = f.blocks[bi].term.clone();
+    let b_params_span = f.blocks[bi].params;
+    let b_span = f.blocks[bi].insts;
+    let head_insts_src = f.insts[b_span.start as usize..b_span.start as usize + k].to_vec();
+    let ci = f.insts[b_span.start as usize + k];
+    let tail_insts = f.insts
+        [b_span.start as usize + k + 1..b_span.start as usize + b_span.len as usize]
+        .to_vec();
+    let tail_term = f.blocks[bi].term;
 
-    let (idx, args) = match &ci {
-        Inst::CallIndirect(c) => {
-            let temen_ir::CallIndirect { idx, args, .. } = &**c;
-            (*idx, args.clone())
-        }
+    let (idx, args) = match ci {
+        Inst::CallIndirect { idx, args, .. } => (idx, f.vals(args).to_vec()),
         _ => unreachable!("find_site only returns a CallIndirect"),
     };
     let r = ty.results.len();
 
     // Value index just past the last head value (params + results of insts[0..k]); the CI results
     // occupy [head_count, head_count + r), and the tail's own values follow.
-    let mut head_count = b_params.len();
+    let mut head_count = b_params_span.len();
     for inst in &head_insts_src {
         head_count += inst.result_count(fn_results, imports, type_section);
     }
@@ -280,19 +284,9 @@ fn split_site(
         note(a);
     }
     for inst in &tail_insts {
-        let mut c = inst.clone();
-        map_operands(&mut c, &mut |o| {
-            note(o);
-            o
-        });
+        inst.for_each_operand(&f.vals, &f.cap_calls, &mut |&o| note(o));
     }
-    {
-        let mut t = tail_term.clone();
-        map_term_operands(&mut t, &mut |o| {
-            note(o);
-            o
-        });
-    }
+    tail_term.for_each_operand(&f.vals, &f.edges, &mut |&o| note(o));
     let live: Vec<u32> = refs.into_iter().collect();
     // Build the address→slot map by insertion, not `collect()`: `BTreeMap`'s `FromIterator`
     // bulk-builds via a **stable slice sort**, which the Rust→temen on-ramp can't translate
@@ -362,38 +356,31 @@ fn split_site(
             });
             head_count + 3 // sel = m - table_lo
         };
-        let default_edge = (default_blk, Vec::new());
-        let mut targets = vec![default_edge.clone(); (hi + 1 - table_lo) as usize];
+        let default_edge = (default_blk, ValSpan::EMPTY);
+        let mut targets = vec![default_edge; (hi + 1 - table_lo) as usize];
         for (j, &slot) in cands.iter().enumerate() {
-            targets[(slot - table_lo) as usize] = (c_base + j as u32, live.clone());
+            let live_span = f.push_vals(&live);
+            targets[(slot - table_lo) as usize] = (c_base + j as u32, live_span);
         }
+        let targets_span = f.push_edges(&targets);
         Terminator::BrTable {
             idx: sel_val,
-            targets,
+            targets: targets_span,
             default: default_edge,
         }
     } else {
         let mut d0_args = live.clone();
         d0_args.push(m_val);
-        Terminator::Br {
-            target: d_base,
-            args: d0_args,
-        }
+        f.br(d_base, &d0_args)
     };
-    f.blocks[bi] = Block {
-        parent: 0,
-        params: b_params,
-        insts: head_insts,
-        term: head_term,
-    };
-
-    let mut new_blocks: Vec<Block> = Vec::with_capacity((s * 2 + 2) as usize);
+    f.blocks[bi].insts = f.push_insts(&head_insts);
+    f.blocks[bi].term = head_term;
 
     // --- dispatch chain (fallback only): D_j tests `m == cands[j]`, branch to C_j else D_{j+1}
     // (last → default). Params of every D_j: live values, then the masked index `m` (at index nl). ---
     if !use_table {
         for (j, &target) in cands.iter().enumerate() {
-            let insts = vec![
+            let insts = [
                 Inst::ConstI32(target as i32), // @ nl+1
                 Inst::IntCmp {
                     ty: IntTy::I32,
@@ -412,18 +399,8 @@ fn split_site(
             };
             let mut params = live_types.clone();
             params.push(ValType::I32); // m
-            new_blocks.push(Block {
-                parent: 0,
-                params,
-                insts,
-                term: Terminator::BrIf {
-                    cond: eq_val,
-                    then_blk: c_base + j as u32,
-                    then_args,
-                    else_blk,
-                    else_args,
-                },
-            });
+            let term = f.br_if(eq_val, c_base + j as u32, &then_args, else_blk, &else_args);
+            f.push_block(0, &params, &insts, term);
         }
     }
 
@@ -449,41 +426,27 @@ fn split_site(
     let dup = tail_insts.len() <= TAIL_DUP_LIMIT;
     for &target in &cands {
         let call_args: Vec<u32> = args.iter().map(|a| live_pos[a]).collect();
-        let mut insts = vec![Inst::Call {
-            func: target,
-            args: call_args.into(),
-        }];
+        let call_inst = f.call(target, &call_args);
+        let mut insts = vec![call_inst];
         let term = if dup {
-            for inst in &tail_insts {
-                let mut c = inst.clone();
-                map_operands(&mut c, &mut |o| remap(o));
+            for &inst in &tail_insts {
+                let mut c = f.clone_inst(inst);
+                map_operands(&mut c, &mut f.vals, &mut f.cap_calls, &mut |o| remap(o));
                 insts.push(c);
             }
-            let mut t = tail_term.clone();
-            map_term_operands(&mut t, &mut |o| remap(o));
+            let mut t = f.clone_term(tail_term);
+            map_term_operands(&mut t, &mut f.vals, &f.edges, &mut |o| remap(o));
             t
         } else {
-            Terminator::Br {
-                target: cont_blk,
-                args: (0..nl + r as u32).collect(), // live ++ call results
-            }
+            let br_args: Vec<u32> = (0..nl + r as u32).collect();
+            f.br(cont_blk, &br_args) // live ++ call results
         };
-        new_blocks.push(Block {
-            parent: 0,
-            params: live_types.clone(),
-            insts,
-            term,
-        });
+        f.push_block(0, &live_types, &insts, term);
     }
 
     // --- default: no matching signature at the selected slot ⇒ the source's IndirectCallType trap
     // (raised here as `unreachable`; see the module-level trap-kind note). ---
-    new_blocks.push(Block {
-        parent: 0,
-        params: Vec::new(),
-        insts: Vec::new(),
-        term: Terminator::Unreachable,
-    });
+    f.push_block(0, &[], &[], Terminator::Unreachable);
 
     // --- shared continuation (only when the tail was too large to fold into the arms): the original
     // tail, operands remapped into its value space. CONT params: live values [0, nl), then the CI
@@ -491,19 +454,12 @@ fn split_site(
     if !dup {
         let mut cont_insts = tail_insts;
         for inst in &mut cont_insts {
-            map_operands(inst, &mut |o| remap(o));
+            map_operands(inst, &mut f.vals, &mut f.cap_calls, &mut |o| remap(o));
         }
         let mut cont_term = tail_term;
-        map_term_operands(&mut cont_term, &mut |o| remap(o));
+        map_term_operands(&mut cont_term, &mut f.vals, &f.edges, &mut |o| remap(o));
         let mut cont_params = live_types;
         cont_params.extend_from_slice(&ty.results);
-        new_blocks.push(Block {
-            parent: 0,
-            params: cont_params,
-            insts: cont_insts,
-            term: cont_term,
-        });
+        f.push_block(0, &cont_params, &cont_insts, cont_term);
     }
-
-    f.blocks.extend(new_blocks);
 }

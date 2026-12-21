@@ -15,15 +15,14 @@ fn lowered(name: &str) -> Vec<(u32, u32, usize)> {
     t.module
         .funcs
         .iter()
-        .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
-        .filter_map(|i| match i {
-            Inst::CapCall(c) => {
-                let temen_ir::CapCall {
-                    type_id, op, args, ..
-                } = &**c;
-                Some((*type_id, *op, args.len()))
-            }
-            _ => None,
+        .flat_map(|f| {
+            f.insts.iter().filter_map(move |i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op, c.args.len()))
+                }
+                _ => None,
+            })
         })
         .collect()
 }

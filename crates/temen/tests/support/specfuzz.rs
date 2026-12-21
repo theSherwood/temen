@@ -295,7 +295,7 @@ pub fn mutate(m: &mut Module, kind: u64) {
                 for b in &mut f.blocks {
                     if let Terminator::Return(vals) = &mut b.term {
                         if !vals.is_empty() {
-                            vals.clear();
+                            *vals = temen_ir::ValSpan::EMPTY;
                             return;
                         }
                     }
@@ -306,8 +306,8 @@ pub fn mutate(m: &mut Module, kind: u64) {
         // so this usually trips the entry rule or an operand type).
         2 => {
             for f in &mut m.funcs {
-                for b in &mut f.blocks {
-                    if let Some(p) = b.params.first_mut() {
+                for b in &f.blocks {
+                    if let Some(p) = b.params.slice_mut(&mut f.types).first_mut() {
                         *p = match *p {
                             ValType::I32 => ValType::I64,
                             ValType::I64 => ValType::F32,
@@ -333,9 +333,12 @@ pub fn mutate(m: &mut Module, kind: u64) {
         // later operand index.
         5 => {
             for f in &mut m.funcs {
-                for b in &mut f.blocks {
-                    if !b.insts.is_empty() {
-                        b.insts.insert(0, Inst::ConstI32(0));
+                for bi in 0..f.blocks.len() {
+                    if !f.blocks[bi].insts.is_empty() {
+                        let mut insts = Vec::with_capacity(f.blocks[bi].insts.len() + 1);
+                        insts.push(Inst::ConstI32(0));
+                        insts.extend_from_slice(f.block_insts(bi));
+                        f.replace_block_insts(bi, &insts);
                         return;
                     }
                 }
@@ -359,10 +362,11 @@ pub fn mutate(m: &mut Module, kind: u64) {
                 let fn_results: Vec<usize> = m.funcs.iter().map(|f| f.results.len()).collect();
                 let starts = m.funcs[fi].block_val_starts(&fn_results, &m.imports, &m.types);
                 let prev_v = starts[bi - 1];
-                let b = &mut m.funcs[fi].blocks[bi];
+                let f = &mut m.funcs[fi];
+                let inst_span = f.blocks[bi].insts;
                 let mut done = false;
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut |v| {
+                for inst in inst_span.slice_mut(&mut f.insts) {
+                    inst.for_each_operand_mut(&mut f.vals, &mut f.cap_calls, &mut |v| {
                         if !done {
                             *v = prev_v;
                             done = true;
@@ -370,22 +374,25 @@ pub fn mutate(m: &mut Module, kind: u64) {
                     });
                 }
                 if !done {
-                    b.term.for_each_operand_mut(&mut |v| {
-                        if !done {
-                            *v = prev_v;
-                            done = true;
-                        }
-                    });
+                    f.blocks[bi]
+                        .term
+                        .for_each_operand_mut(&mut f.vals, &f.edges, &mut |v| {
+                            if !done {
+                                *v = prev_v;
+                                done = true;
+                            }
+                        });
                 }
             }
         }
         // Increment the first operand in a non-entry block (out of range or wrong type/dom).
         9 => {
             if let Some(&(fi, bi)) = blocks(m).first() {
-                let b = &mut m.funcs[fi].blocks[bi];
+                let f = &mut m.funcs[fi];
+                let inst_span = f.blocks[bi].insts;
                 let mut done = false;
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut |v| {
+                for inst in inst_span.slice_mut(&mut f.insts) {
+                    inst.for_each_operand_mut(&mut f.vals, &mut f.cap_calls, &mut |v| {
                         if !done {
                             *v = v.saturating_add(1);
                             done = true;
@@ -393,12 +400,14 @@ pub fn mutate(m: &mut Module, kind: u64) {
                     });
                 }
                 if !done {
-                    b.term.for_each_operand_mut(&mut |v| {
-                        if !done {
-                            *v = v.saturating_add(1);
-                            done = true;
-                        }
-                    });
+                    f.blocks[bi]
+                        .term
+                        .for_each_operand_mut(&mut f.vals, &f.edges, &mut |v| {
+                            if !done {
+                                *v = v.saturating_add(1);
+                                done = true;
+                            }
+                        });
                 }
             }
         }
@@ -411,10 +420,11 @@ pub fn mutate(m: &mut Module, kind: u64) {
         // Point an operand in a non-entry block past the end of the function (out of range).
         11 => {
             if let Some(&(fi, bi)) = blocks(m).first() {
-                let b = &mut m.funcs[fi].blocks[bi];
+                let f = &mut m.funcs[fi];
+                let inst_span = f.blocks[bi].insts;
                 let mut done = false;
-                for inst in &mut b.insts {
-                    inst.for_each_operand_mut(&mut |v| {
+                for inst in inst_span.slice_mut(&mut f.insts) {
+                    inst.for_each_operand_mut(&mut f.vals, &mut f.cap_calls, &mut |v| {
                         if !done {
                             *v = 9999;
                             done = true;
@@ -422,12 +432,14 @@ pub fn mutate(m: &mut Module, kind: u64) {
                     });
                 }
                 if !done {
-                    b.term.for_each_operand_mut(&mut |v| {
-                        if !done {
-                            *v = 9999;
-                            done = true;
-                        }
-                    });
+                    f.blocks[bi]
+                        .term
+                        .for_each_operand_mut(&mut f.vals, &f.edges, &mut |v| {
+                            if !done {
+                                *v = 9999;
+                                done = true;
+                            }
+                        });
                 }
             }
         }

@@ -1311,17 +1311,11 @@ pub fn module_for(row: &OpRow, vector: &[SpecVal]) -> Module {
     let idx: Vec<ValIdx> = (0..params.len() as ValIdx).collect();
     let inst = (row.build)(&idx, vector);
     let ridx = params.len() as ValIdx;
+    let mut f = Func::new(params.clone(), vec![row.result]);
+    let term = f.ret(&[ridx]);
+    f.push_block(0, &params, &[inst], term);
     Module {
-        funcs: vec![Func {
-            params: params.clone(),
-            results: vec![row.result],
-            blocks: vec![Block {
-                parent: 0,
-                params,
-                insts: vec![inst],
-                term: Terminator::Return(vec![ridx]),
-            }],
-        }],
+        funcs: vec![f],
         ..Default::default()
     }
 }
@@ -1674,21 +1668,14 @@ pub fn module_for_mem(row: &MemRow, offset: u64) -> Module {
     let params = row.operands.clone();
     let idx: Vec<ValIdx> = (0..params.len() as ValIdx).collect();
     let inst = (row.build)(&idx, offset);
+    let mut f = Func::new(params.clone(), row.result.into_iter().collect());
     let term = match row.result {
-        Some(_) => Terminator::Return(vec![params.len() as ValIdx]),
-        None => Terminator::Return(vec![]),
+        Some(_) => f.ret(&[params.len() as ValIdx]),
+        None => Terminator::Return(ValSpan::EMPTY),
     };
+    f.push_block(0, &params, &[inst], term);
     Module {
-        funcs: vec![Func {
-            params: params.clone(),
-            results: row.result.into_iter().collect(),
-            blocks: vec![Block {
-                parent: 0,
-                params,
-                insts: vec![inst],
-                term,
-            }],
-        }],
+        funcs: vec![f],
         memory: Some(Memory {
             size_log2: MEM_LOG2,
         }),
@@ -1742,16 +1729,16 @@ pub fn coverage(inst: &Inst) -> Class {
         | Inst::Shuffle { .. } => Class::Pure,
 
         // Slice 7 — typing/encoding rows only (semantics out of scope, SPEC.md).
-        Inst::Call { .. } | Inst::CallIndirect(_) | Inst::RefFunc { .. } => Class::Control,
+        Inst::Call { .. } | Inst::CallIndirect { .. } | Inst::RefFunc { .. } => Class::Control,
         Inst::SetJmp { .. } => Class::Control,
         Inst::VcpuTlsGet | Inst::VcpuTlsSet { .. } => Class::Control,
-        Inst::CapCall(_)
-        | Inst::CallImport(_)
-        | Inst::CallImportDyn(_)
-        | Inst::CallSym(_)
+        Inst::CapCall { .. }
+        | Inst::CallImport { .. }
+        | Inst::CallImportDyn { .. }
+        | Inst::CallSym { .. }
         // Link forms: resolved by the linker, never executed by the spec — typing + encoding
         // rows in `structural` (object dialect), no `eval`.
-        | Inst::DataSym(_)
+        | Inst::DataSym { .. }
         | Inst::DataSelf { .. }
         | Inst::DataTop
         | Inst::RefSym { .. }

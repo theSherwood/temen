@@ -1218,7 +1218,7 @@ pub(crate) enum PicCompileAttempt {
 fn unit_uses_tls_self(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::DataSelf { tls: true, .. }))
         })
@@ -1598,7 +1598,7 @@ pub(crate) fn try_compile_linked_pic(
 pub fn unit_uses_ref_func(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::RefFunc { .. } | Inst::ThreadSpawn { .. }))
         })
@@ -1609,7 +1609,7 @@ pub fn unit_uses_ref_func(funcs: &[Func]) -> bool {
 pub fn unit_uses_threads(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::ThreadSpawn { .. }))
         })
@@ -1620,7 +1620,7 @@ pub fn unit_uses_threads(funcs: &[Func]) -> bool {
 pub fn unit_uses_fibers(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
+            f.insts_of(b).iter().any(|i| {
                 matches!(
                     i,
                     Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. }

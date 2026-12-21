@@ -35,12 +35,12 @@ type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<DefaultH
 use std::fmt::Write as _;
 
 use temen_ir::{
-    AtomicRmwOp, BinOp, Block, CastOp, CmpOp, ConvOp, Data, DebugInfo, Encoding, Export, FBinOp,
-    FCmpOp, FToI, FUnOp, Field, FloatTy, Func, FuncName, FuncType, IToF, ImplExport, Import, Inst,
-    IntTy, IntUnOp, LoadOp, Loc, Memory, Module, Ordering, ProducerBlob, StoreOp, Terminator,
-    TypeDef, VBinOp, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp,
-    VIntUnOp, VNarrowOp, VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp,
-    VWidenOp, ValType, VarInfo, VarLoc,
+    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, Data, DebugInfo, Encoding, Export, FBinOp, FCmpOp,
+    FToI, FUnOp, Field, FloatTy, Func, FuncName, FuncType, IToF, ImplExport, Import, Inst, IntTy,
+    IntUnOp, LoadOp, Loc, Memory, Module, Ordering, ProducerBlob, StoreOp, Terminator, TypeDef,
+    VBinOp, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp,
+    VNarrowOp, VPMinMaxOp, VReduceOp, VSatBinOp, VShape, VShiftOp, VTernaryOp, VUnOp, VWidenOp,
+    ValType, VarInfo, VarLoc,
 };
 
 /// Parse error with a human-readable message (dev tool; not safety-load-bearing).
@@ -441,13 +441,13 @@ fn print_func_at(
     for (bi, b) in f.blocks.iter().enumerate() {
         // Block header: its parent in the dominance certificate when that is not the entry, then
         // its named, typed params (`vN: type`).
-        let inputs: Vec<String> = b
-            .params
+        let bparams = f.params_of(b);
+        let inputs: Vec<String> = bparams
             .iter()
             .enumerate()
             .map(|(i, t)| format!("v{}: {}", next + i as u32, t.as_str()))
             .collect();
-        next += b.params.len() as u32;
+        next += bparams.len() as u32;
         let parent = match b.parent {
             0 => String::new(),
             p => format!(" in {p}"),
@@ -460,21 +460,22 @@ fn print_func_at(
         // sugar only when its handle is that adjacent const (so parse re-pairs them exactly); any
         // other CapCall CAP_SELF prints as the raw `call.cap`, which round-trips on its own.
         let mut prev_const0: Option<u32> = None;
-        for (ii, inst) in b.insts.iter().enumerate() {
+        let binsts = f.insts_of(b);
+        for (ii, inst) in binsts.iter().enumerate() {
             if let Some(ref mut map) = lines {
                 map.push((bi as u32, ii as u32, line));
             }
             let n = inst.result_count(fn_results, &m.imports, &m.types);
             if n == 0 {
                 // No-result instruction (`store`, void `call`): no `vN =` binding.
-                let _ = writeln!(s, "    {}", print_inst(inst, m, prev_const0));
+                let _ = writeln!(s, "    {}", print_inst(f, inst, m, prev_const0));
             } else {
                 let lhs: Vec<String> = (0..n).map(|k| format!("v{}", next + k as u32)).collect();
                 let _ = writeln!(
                     s,
                     "    {} = {}",
                     lhs.join(", "),
-                    print_inst(inst, m, prev_const0)
+                    print_inst(f, inst, m, prev_const0)
                 );
             }
             line += 1;
@@ -482,9 +483,9 @@ fn print_func_at(
             next += n as u32;
         }
         if let Some(ref mut map) = lines {
-            map.push((bi as u32, b.insts.len() as u32, line));
+            map.push((bi as u32, binsts.len() as u32, line));
         }
-        let _ = writeln!(s, "    {}", print_term(&b.term, m));
+        let _ = writeln!(s, "    {}", print_term(f, &b.term, m));
         line += 1;
         s.push_str("  }\n");
         line += 1;
@@ -526,19 +527,18 @@ fn fmt_f64_const(bits: u64) -> String {
     }
 }
 
-fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
-    match inst {
+fn print_inst(f: &Func, inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
+    match *inst {
         Inst::ConstI32(c) => format!("i32.const {c}"),
         Inst::ConstI64(c) => format!("i64.const {c}"),
         // Link-form data addresses (resolved to `i64.const` by `link`): `data.sym "<name>" <addend>`
         // for a cross-unit symbol, `data.self <offset>` for this unit's own data.
-        Inst::DataSym(d) => {
-            let temen_ir::DataSym { name, addend, tls } = &**d;
-            let tls = if *tls { "tls " } else { "" };
-            format!("data.sym {tls}\"{}\" {addend}", escape_bytes(name))
+        Inst::DataSym { name, addend, tls } => {
+            let tls = if tls { "tls " } else { "" };
+            format!("data.sym {tls}\"{}\" {addend}", escape_bytes(f.sym(name)))
         }
         Inst::DataSelf { offset, tls } => {
-            format!("data.self {}{offset}", if *tls { "tls " } else { "" })
+            format!("data.self {}{offset}", if tls { "tls " } else { "" })
         }
         Inst::DataTop => "data.top".to_string(),
         Inst::IntBin { ty, op, a, b } => format!("{}.{} v{a} v{b}", ty.prefix(), op.name()),
@@ -554,8 +554,8 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         // payload differs from the canonical quiet NaN cannot survive `{:?}` (which
         // prints a bare `NaN`), so emit its exact bits as `nan:<bits>` — keeping text
         // lossless for every const (the `roundtrip` fuzz text-identity property).
-        Inst::ConstF32(bits) => format!("f32.const {}", fmt_f32_const(*bits)),
-        Inst::ConstF64(bits) => format!("f64.const {}", fmt_f64_const(*bits)),
+        Inst::ConstF32(bits) => format!("f32.const {}", fmt_f32_const(bits)),
+        Inst::ConstF64(bits) => format!("f64.const {}", fmt_f64_const(bits)),
         Inst::FBin { ty, op, a, b } => format!("{}.{} v{a} v{b}", ty.prefix(), op.name()),
         Inst::FUn { ty, op, a } => format!("{}.{} v{a}", ty.prefix(), op.name()),
         Inst::Fma { ty, a, b, c } => format!("{}.fma v{a} v{b} v{c}", ty.prefix()),
@@ -565,14 +565,14 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         Inst::IToFConv { op, a } => format!("{} v{a}", op.name()),
         Inst::Cast { op, a } => format!("{} v{a}", op.sig().0),
         Inst::Load { op, addr, offset } => {
-            format!("{} v{addr}{}", op.info().0, memarg(*offset))
+            format!("{} v{addr}{}", op.info().0, memarg(offset))
         }
         Inst::Store {
             op,
             addr,
             value,
             offset,
-        } => format!("{} v{addr} v{value}{}", op.info().0, memarg(*offset)),
+        } => format!("{} v{addr} v{value}{}", op.info().0, memarg(offset)),
         // Bulk-memory ops (D62; `mem.copy` is overlap-safe as of v21 / #3491).
         Inst::MemCopy { dst, src, len } => format!("mem.copy v{dst} v{src} v{len}"),
         Inst::MemFill { dst, val, len } => format!("mem.fill v{dst} v{val} v{len}"),
@@ -585,8 +585,8 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         } => format!(
             "{}.atomic.load{} v{addr}{}",
             ty.prefix(),
-            ord_suffix(*order),
-            memarg(*offset)
+            ord_suffix(order),
+            memarg(offset)
         ),
         Inst::AtomicStore {
             ty,
@@ -597,8 +597,8 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         } => format!(
             "{}.atomic.store{} v{addr} v{value}{}",
             ty.prefix(),
-            ord_suffix(*order),
-            memarg(*offset)
+            ord_suffix(order),
+            memarg(offset)
         ),
         Inst::AtomicRmw {
             ty,
@@ -611,8 +611,8 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
             "{}.atomic.rmw.{}{} v{addr} v{value}{}",
             ty.prefix(),
             op.name(),
-            ord_suffix(*order),
-            memarg(*offset)
+            ord_suffix(order),
+            memarg(offset)
         ),
         Inst::AtomicCmpxchg {
             ty,
@@ -624,90 +624,81 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         } => format!(
             "{}.atomic.cmpxchg{} v{addr} v{expected} v{replacement}{}",
             ty.prefix(),
-            ord_suffix(*order),
-            memarg(*offset)
+            ord_suffix(order),
+            memarg(offset)
         ),
-        Inst::Call { func, args } => format!("call {func}{}", arglist(args)),
+        Inst::Call { func, args } => format!("call {func}{}", arglist(f.vals(args))),
         Inst::RefFunc { func } => format!("ref.func {func}"),
         // Link-form function reference (resolved to `ref.func` by `link`, #2203).
-        Inst::RefSym { name } => format!("ref.sym \"{}\"", escape_bytes(name)),
-        Inst::CallIndirect(c) => {
-            let temen_ir::CallIndirect { ty, idx, args } = &**c;
-            let s = sig_of(m, *ty);
+        Inst::RefSym { name } => format!("ref.sym \"{}\"", escape_bytes(f.sym(name))),
+        Inst::CallIndirect { ty, idx, args } => {
+            let s = sig_of(m, ty);
             format!(
                 "call.dyn ({}) -> ({}) v{idx}{}",
                 types(&s.params),
                 types(&s.results),
-                arglist(args)
+                arglist(f.vals(args))
             )
         }
-        // §3.6 sugar: `svc.wait v<h>` (0 args = blocking) or `svc.wait v<h> (v<timeout>)`
-        // (1 i64 arg; 0 = non-blocking poll) over `call.cap CAP_SELF_TYPE_ID self_op::SVC_WAIT`.
-        Inst::CapCall(c)
+        Inst::CapCall { sig, idx } => {
+            let c = f.cap_call(idx);
+            let args = f.vals(c.args);
+            let s = sig_of(m, sig);
+            // §3.6 sugar: `svc.wait v<h>` (0 args = blocking) or `svc.wait v<h> (v<timeout>)`
+            // (1 i64 arg; 0 = non-blocking poll) over `call.cap CAP_SELF_TYPE_ID self_op::SVC_WAIT`.
             if c.type_id == temen_ir::CAP_SELF_TYPE_ID
                 && c.op == temen_ir::self_op::SVC_WAIT
-                && {
-                    let s = sig_of(m, c.sig);
-                    s.results == [ValType::I64]
-                        && ((s.params.is_empty() && c.args.is_empty())
-                            || (*s.params == [ValType::I64] && c.args.len() == 1))
-                } =>
-        {
-            if c.args.is_empty() {
-                format!("svc.wait v{}", c.handle)
-            } else {
-                format!("svc.wait v{} (v{})", c.handle, c.args[0])
-            }
-        }
-        // Platform attestation sugar over `call.cap CAP_ATTEST_TYPE_ID op N` (`#3263`).
-        Inst::CapCall(c)
-            if c.type_id == temen_ir::CAP_ATTEST_TYPE_ID
-                && cap_attest_sig_matches(c.op, &sig_of(m, c.sig), c.args.len())
-                && Some(c.handle) == prev_const0 =>
-        {
-            use temen_ir::attest_op;
-            let args = &c.args;
-            match c.op {
-                attest_op::SELF_EXPOSURE => "self.attest".to_string(),
-                attest_op::IS_TRUSTED => {
-                    format!("attest.is_trusted v{} v{} v{}", args[0], args[1], args[2])
+                && s.results == [ValType::I64]
+                && ((s.params.is_empty() && args.is_empty())
+                    || (*s.params == [ValType::I64] && args.len() == 1))
+            {
+                if args.is_empty() {
+                    return format!("svc.wait v{}", c.handle);
+                } else {
+                    return format!("svc.wait v{} (v{})", c.handle, args[0]);
                 }
-                attest_op::IMPORT_TRUSTED => format!("attest.import_trusted v{}", args[0]),
-                _ => unreachable!(),
             }
-        }
-        // Wire-rev sugar: the `self.*` reflection ops (`self_op` 0..=5) print as their mnemonics
-        // when preceded by the adjacent ignored `i32.const 0` dispatch handle.
-        Inst::CapCall(c)
+            // Platform attestation sugar over `call.cap CAP_ATTEST_TYPE_ID op N` (`#3263`).
+            if c.type_id == temen_ir::CAP_ATTEST_TYPE_ID
+                && cap_attest_sig_matches(c.op, &s, args.len())
+                && Some(c.handle) == prev_const0
+            {
+                use temen_ir::attest_op;
+                return match c.op {
+                    attest_op::SELF_EXPOSURE => "self.attest".to_string(),
+                    attest_op::IS_TRUSTED => {
+                        format!("attest.is_trusted v{} v{} v{}", args[0], args[1], args[2])
+                    }
+                    attest_op::IMPORT_TRUSTED => format!("attest.import_trusted v{}", args[0]),
+                    _ => unreachable!(),
+                };
+            }
+            // Wire-rev sugar: the `self.*` reflection ops (`self_op` 0..=5) print as their mnemonics
+            // when preceded by the adjacent ignored `i32.const 0` dispatch handle.
             if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                && cap_self_sig_matches(c.op, &sig_of(m, c.sig), c.args.len())
-                && Some(c.handle) == prev_const0 =>
-        {
-            use temen_ir::self_op;
-            let args = &c.args;
-            match c.op {
-                self_op::COUNT => "self.count".to_string(),
-                self_op::GET => format!("self.get v{}", args[0]),
-                self_op::RESOLVE => format!("self.resolve v{} v{}", args[0], args[1]),
-                self_op::LABEL => format!("self.label v{} v{} v{}", args[0], args[1], args[2]),
-                self_op::LIST => format!("self.list v{} v{}", args[0], args[1]),
-                self_op::SCHEMA => format!("self.schema v{} v{} v{}", args[0], args[1], args[2]),
-                _ => unreachable!(),
+                && cap_self_sig_matches(c.op, &s, args.len())
+                && Some(c.handle) == prev_const0
+            {
+                use temen_ir::self_op;
+                return match c.op {
+                    self_op::COUNT => "self.count".to_string(),
+                    self_op::GET => format!("self.get v{}", args[0]),
+                    self_op::RESOLVE => format!("self.resolve v{} v{}", args[0], args[1]),
+                    self_op::LABEL => format!("self.label v{} v{} v{}", args[0], args[1], args[2]),
+                    self_op::LIST => format!("self.list v{} v{}", args[0], args[1]),
+                    self_op::SCHEMA => {
+                        format!("self.schema v{} v{} v{}", args[0], args[1], args[2])
+                    }
+                    _ => unreachable!(),
+                };
             }
-        }
-        Inst::CapCall(c) => {
-            let temen_ir::CapCall {
-                type_id,
-                op,
-                sig,
-                handle,
-                args,
-            } = &**c;
-            let s = sig_of(m, *sig);
             format!(
-                "call.cap {type_id} {op} ({}) -> ({}) v{handle}{}",
+                "call.cap {} {} ({}) -> ({}) v{}{}",
+                c.type_id,
+                c.op,
                 types(&s.params),
                 types(&s.results),
+                c.handle,
                 arglist(args)
             )
         }
@@ -715,25 +706,24 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         // The op signature is recovered from the declaration through the type section on
         // re-parse; the op prints by name when the grouped import's interface resolves,
         // numerically otherwise, and not at all for op 0 of a flat import.
-        Inst::CallImport(c) => {
-            let temen_ir::CallImport { import, op, args } = &**c;
-            let opsel = if *op == 0
+        Inst::CallImport { import, op, args } => {
+            let opsel = if op == 0
                 && matches!(
-                    m.imports.get(*import as usize).map(|i| i.shape),
+                    m.imports.get(import as usize).map(|i| i.shape),
                     Some(temen_ir::ImportShape::Func(_))
                 ) {
                 String::new()
             } else {
                 match m
                     .imports
-                    .get(*import as usize)
+                    .get(import as usize)
                     .and_then(|i| match i.shape {
                         temen_ir::ImportShape::Interface(t) => Some(t),
                         temen_ir::ImportShape::Func(_) => None,
                     })
                     .and_then(|t| match m.types.get(t as usize) {
                         Some(temen_ir::TypeEntry::Interface(elems)) => {
-                            elems.get(*op as usize).map(|e| e.name.clone())
+                            elems.get(op as usize).map(|e| e.name.clone())
                         }
                         _ => None,
                     }) {
@@ -741,27 +731,33 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
                     None => format!(" op {op}"),
                 }
             };
-            format!("call.import {import}{opsel}{}", arglist(args))
+            format!("call.import {import}{opsel}{}", arglist(f.vals(args)))
         }
         // §7/§22 link-form symbolic call: `call.sym <import> v<handle> (args)` — the loader-ABI
         // placeholder (never verifies; the linker rewrites it).
-        Inst::CallSym(c) => format!("call.sym {} v{}{}", c.import, c.handle, arglist(&c.args)),
+        Inst::CallSym {
+            import,
+            handle,
+            args,
+        } => format!("call.sym {import} v{handle}{}", arglist(f.vals(args))),
         // §3.5 dynamic mode: `call.import.dyn <ty>[.<opname> | op <n>] v<handle> (args)`.
-        Inst::CallImportDyn(c) => {
-            let temen_ir::CallImportDyn {
-                ty,
-                op,
-                handle,
-                args,
-            } = &**c;
-            let opsel = match m.types.get(*ty as usize) {
-                Some(temen_ir::TypeEntry::Interface(elems)) => match elems.get(*op as usize) {
+        Inst::CallImportDyn {
+            ty,
+            op,
+            handle,
+            args,
+        } => {
+            let opsel = match m.types.get(ty as usize) {
+                Some(temen_ir::TypeEntry::Interface(elems)) => match elems.get(op as usize) {
                     Some(e) => format!(".{}", e.name),
                     None => format!(" op {op}"),
                 },
                 _ => format!(" op {op}"),
             };
-            format!("call.import.dyn {ty}{opsel} v{handle}{}", arglist(args))
+            format!(
+                "call.import.dyn {ty}{opsel} v{handle}{}",
+                arglist(f.vals(args))
+            )
         }
         // §3.5 offer reification: `export.handle <impl-export idx>`.
         Inst::ExportHandle { export } => format!("export.handle {export}"),
@@ -776,7 +772,7 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         // §12 fibers (stack switching).
         Inst::ContNew { func, arg0 } => format!("cont.new v{func} v{arg0}"),
         Inst::ContResume { k, arg, block } => {
-            if *block {
+            if block {
                 format!("cont.resume.block v{k} v{arg}")
             } else {
                 format!("cont.resume v{k} v{arg}")
@@ -795,10 +791,10 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
             timeout,
         } => format!("{}.atomic.wait v{addr} v{expected} v{timeout}", ty.prefix()),
         Inst::MemoryNotify { addr, count } => format!("atomic.notify v{addr} v{count}"),
-        Inst::AtomicFence { order } => format!("atomic.fence{}", ord_suffix(*order)),
+        Inst::AtomicFence { order } => format!("atomic.fence{}", ord_suffix(order)),
 
         // ----- §17 SIMD (D58; consolidated in v21 / #3491) — bytes printed little-endian. -----
-        Inst::ConstV128(bytes) => format!("v128.const{}", byte_list(bytes)),
+        Inst::ConstV128(bytes) => format!("v128.const{}", byte_list(&bytes)),
         Inst::Splat { shape, a } => format!("{}.splat v{a}", shape.name()),
         Inst::ExtractLane {
             shape,
@@ -808,7 +804,7 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
         } => format!(
             "{}.extract_lane{} {lane} v{a}",
             shape.name(),
-            lane_sign_suffix(*shape, *signed)
+            lane_sign_suffix(shape, signed)
         ),
         Inst::ReplaceLane { shape, lane, a, b } => {
             format!("{}.replace_lane {lane} v{a} v{b}", shape.name())
@@ -828,7 +824,7 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
                 format!(
                     "{}.extadd_pairwise_{src}_{} v{a}",
                     shape.name(),
-                    if *signed { "s" } else { "u" },
+                    if signed { "s" } else { "u" },
                 )
             }
         },
@@ -862,7 +858,7 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
             VTernaryOp::Fma { shape, neg } => format!(
                 "{}.{} v{a} v{b} v{c}",
                 shape.name(),
-                if *neg { "fnma" } else { "fma" }
+                if neg { "fnma" } else { "fma" }
             ),
         },
         Inst::VReduce { op, a } => match op {
@@ -870,7 +866,9 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
             VReduceOp::AllTrue(shape) => format!("{}.all_true v{a}", shape.name()),
             VReduceOp::Bitmask(shape) => format!("{}.bitmask v{a}", shape.name()),
         },
-        Inst::Shuffle { lanes, a, b } => format!("i8x16.shuffle{} v{a} v{b}", byte_list(lanes)),
+        Inst::Shuffle { lanes, a, b } => {
+            format!("i8x16.shuffle{} v{a} v{b}", byte_list(f.shuffle(lanes)))
+        }
     }
 }
 
@@ -933,9 +931,9 @@ fn memarg(offset: u64) -> String {
     s
 }
 
-fn print_term(t: &Terminator, m: &Module) -> String {
-    match t {
-        Terminator::Br { target, args } => format!("br {target}{}", arglist(args)),
+fn print_term(f: &Func, t: &Terminator, m: &Module) -> String {
+    match *t {
+        Terminator::Br { target, args } => format!("br {target}{}", arglist(f.vals(args))),
         Terminator::BrIf {
             cond,
             then_blk,
@@ -944,26 +942,28 @@ fn print_term(t: &Terminator, m: &Module) -> String {
             else_args,
         } => format!(
             "br_if v{cond} {then_blk}{} {else_blk}{}",
-            arglist(then_args),
-            arglist(else_args)
+            arglist(f.vals(then_args)),
+            arglist(f.vals(else_args))
         ),
         Terminator::BrTable {
             idx,
             targets,
             default,
         } => {
-            let ts: Vec<String> = targets
+            let ts: Vec<String> = f
+                .edges(targets)
                 .iter()
-                .map(|(t, args)| format!("{t}{}", arglist(args)))
+                .map(|&(t, args)| format!("{t}{}", arglist(f.vals(args))))
                 .collect();
             format!(
                 "br_table v{idx} [{}] {}{}",
                 ts.join(", "),
                 default.0,
-                arglist(&default.1)
+                arglist(f.vals(default.1))
             )
         }
         Terminator::Return(vals) => {
+            let vals = f.vals(vals);
             if vals.is_empty() {
                 "return".to_string()
             } else {
@@ -971,14 +971,16 @@ fn print_term(t: &Terminator, m: &Module) -> String {
                 format!("return {}", vs.join(", "))
             }
         }
-        Terminator::ReturnCall { func, args } => format!("return_call {func}{}", arglist(args)),
+        Terminator::ReturnCall { func, args } => {
+            format!("return_call {func}{}", arglist(f.vals(args)))
+        }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
-            let s = sig_of(m, *ty);
+            let s = sig_of(m, ty);
             format!(
                 "return_call.dyn ({}) -> ({}) v{idx}{}",
                 types(&s.params),
                 types(&s.results),
-                arglist(args)
+                arglist(f.vals(args))
             )
         }
         Terminator::LongJmp { buf, val } => format!("longjmp v{buf} v{val}"),
@@ -1322,6 +1324,7 @@ pub fn parse_func_type(src: &str) -> Result<FuncType, ParseError> {
         auto_locs: Vec::new(),
         auto_vars: Vec::new(),
         pending_self_handle: false,
+        cur_func: Func::default(),
     };
     let params = p.parse_type_list()?;
     p.expect(&Tok::Arrow)?;
@@ -1353,6 +1356,7 @@ fn parse_module_inner(src: &str, auto_debug: bool) -> Result<Module, ParseError>
         auto_locs: Vec::new(),
         auto_vars: Vec::new(),
         pending_self_handle: false,
+        cur_func: Func::default(),
     };
     let mut funcs = Vec::new();
     let mut memory = None;
@@ -1846,6 +1850,7 @@ fn prescan_fn_results(toks: &[Tok]) -> Result<Vec<usize>, ParseError> {
         auto_locs: Vec::new(),
         auto_vars: Vec::new(),
         pending_self_handle: false,
+        cur_func: Func::default(),
     };
     let mut out = Vec::new();
     while !p.at_end() {
@@ -2099,6 +2104,8 @@ struct Parser<'a> {
     /// carries no dispatch-handle operand in text, so [`Self::parse_block`] materializes an ignored
     /// `i32.const 0` just ahead of the emitted `call.cap CAP_SELF` and points its handle at it.
     pending_self_handle: bool,
+    /// Flat function pools populated while parsing the current `func { ... }` body.
+    cur_func: Func,
 }
 
 /// A branch edge whose target is still a label name.
@@ -2213,6 +2220,7 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Arrow)?;
         let results = self.parse_type_list()?;
         self.expect(&Tok::LBrace)?;
+        self.cur_func = Func::new(params, results);
 
         let mut pblocks = Vec::new();
         // Function-flat SSA value counter (#3496).
@@ -2279,59 +2287,48 @@ impl<'a> Parser<'a> {
             Ok((t, e.1))
         };
 
-        let mut blocks = Vec::new();
+        let mut func = core::mem::take(&mut self.cur_func);
         for b in pblocks {
             let term = match b.term {
                 PTerm::Br(e) => {
                     let (target, args) = edge(e)?;
-                    Terminator::Br { target, args }
+                    func.br(target, &args)
                 }
                 PTerm::BrIf { cond, then, els } => {
                     let (then_blk, then_args) = edge(then)?;
                     let (else_blk, else_args) = edge(els)?;
-                    Terminator::BrIf {
-                        cond,
-                        then_blk,
-                        then_args,
-                        else_blk,
-                        else_args,
-                    }
+                    func.br_if(cond, then_blk, &then_args, else_blk, &else_args)
                 }
                 PTerm::BrTable {
                     idx,
                     targets,
                     default,
-                } => Terminator::BrTable {
-                    idx,
-                    targets: targets
+                } => {
+                    let targets_vec = targets
                         .into_iter()
                         .map(edge)
-                        .collect::<Result<Vec<_>, _>>()?,
-                    default: edge(default)?,
-                },
-                PTerm::Return(v) => Terminator::Return(v),
-                PTerm::ReturnCall { func, args } => Terminator::ReturnCall { func, args },
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let default = edge(default)?;
+                    let target_refs: Vec<(u32, &[u32])> = targets_vec
+                        .iter()
+                        .map(|(t, a)| (*t, a.as_slice()))
+                        .collect();
+                    func.br_table(idx, &target_refs, (default.0, &default.1))
+                }
+                PTerm::Return(v) => func.ret(&v),
+                PTerm::ReturnCall { func: callee, args } => func.return_call(callee, &args),
                 PTerm::ReturnCallIndirect { ty, idx, args } => {
                     // FuncType interning (#922): intern the inline sig to a `types` index.
                     let ty = self.intern_func_type(ty);
-                    Terminator::ReturnCallIndirect { ty, idx, args }
+                    func.return_call_indirect(ty, idx, &args)
                 }
                 PTerm::LongJmp { buf, val } => Terminator::LongJmp { buf, val },
                 PTerm::Unreachable => Terminator::Unreachable,
             };
-            blocks.push(Block {
-                parent: b.parent,
-                params: b.params,
-                insts: b.insts,
-                term,
-            });
+            func.push_block(b.parent, &b.params, &b.insts, term);
         }
 
-        Ok(Func {
-            params,
-            results,
-            blocks,
-        })
+        Ok(func)
     }
 
     /// Intern a signature into the accumulated type section (legacy inline-signature sugar).
@@ -2620,7 +2617,7 @@ impl<'a> Parser<'a> {
             // no-result instruction (`store`, void `call`) is just `opcode operands`.
             // The binding LHS (idents/commas ending in `=`) is what tells them apart.
             let lhs = self.try_binding_lhs();
-            let mut inst = self.parse_inst(&names)?;
+            let inst = self.parse_inst(&names)?;
             // A `self.*` sugar mnemonic carries no dispatch handle in text. Point the emitted
             // `call.cap CAP_SELF`'s handle at an ignored `i32.const 0`: reuse the immediately-preceding
             // one when present — this is the printed sugar's own const-0 handle, so print∘parse is
@@ -2638,8 +2635,8 @@ impl<'a> Parser<'a> {
                     }
                     idx
                 };
-                if let Inst::CapCall(c) = &mut inst {
-                    c.handle = handle_idx;
+                if let Inst::CapCall { idx, .. } = inst {
+                    self.cur_func.cap_call_mut(idx).handle = handle_idx;
                 }
             }
             let n = inst.result_count(&self.fn_results, &self.imports, &self.types);
@@ -2791,13 +2788,10 @@ impl<'a> Parser<'a> {
     /// materializes the ignored const-0 dispatch handle.
     fn pseudo_capcall(&mut self, type_id: u32, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
         self.pending_self_handle = true;
-        Inst::CapCall(Box::new(temen_ir::CapCall {
-            type_id,
-            op,
-            sig: self.intern_func_type(sig), // FuncType interning (#922)
-            handle: u32::MAX, // placeholder; parse_block points it at the injected i32.const 0
-            args: args.into(),
-        }))
+        let sig = self.intern_func_type(sig); // FuncType interning (#922)
+                                              // handle = u32::MAX placeholder; parse_block points it at the injected i32.const 0
+        self.cur_func
+            .cap_call_inst(type_id, op, sig, u32::MAX, &args)
     }
 
     fn cap_self_capcall(&mut self, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
@@ -2823,10 +2817,7 @@ impl<'a> Parser<'a> {
             let func = u32::try_from(n)
                 .map_err(|_| ParseError(format!("function index out of range: {n}")))?;
             let args = self.parse_value_list(names)?;
-            return Ok(Inst::Call {
-                func,
-                args: args.into(),
-            });
+            return Ok(self.cur_func.call(func, &args));
         }
         // §7 capability / symbolic calls:
         //   manifest:    `call.import <idx>[.<opname> | op <n>] (args)` — sig derived from manifest
@@ -2859,22 +2850,14 @@ impl<'a> Parser<'a> {
                     });
                 let handle = self.value(names)?;
                 let args = self.parse_value_list(names)?;
-                return Ok(Inst::CallSym(Box::new(temen_ir::CallSym {
-                    import: idx as u32,
-                    handle,
-                    args: args.into(),
-                })));
+                return Ok(self.cur_func.call_sym(idx as u32, handle, &args));
             }
             if op == "call.sym" {
                 let import = self.parse_u32()?;
                 let _ = self.import_op_sig(import, 0)?;
                 let handle = self.value(names)?;
                 let args = self.parse_value_list(names)?;
-                return Ok(Inst::CallSym(Box::new(temen_ir::CallSym {
-                    import,
-                    handle,
-                    args: args.into(),
-                })));
+                return Ok(self.cur_func.call_sym(import, handle, &args));
             }
             let import = self.parse_u32()?;
             // Optional op selector: `.name` (resolved through the grouped import's
@@ -2891,11 +2874,7 @@ impl<'a> Parser<'a> {
             };
             let _ = self.import_op_sig(import, opidx)?;
             let args = self.parse_value_list(names)?;
-            return Ok(Inst::CallImport(Box::new(temen_ir::CallImport {
-                import,
-                op: opidx,
-                args: args.into(),
-            })));
+            return Ok(self.cur_func.call_import(import, opidx, &args));
         }
         // Dynamic-mode dispatch by type-section reference (§3.5):
         // `call.import.dyn <ty>[.<opname> | op <n>] v<handle> (args)`.
@@ -2914,12 +2893,7 @@ impl<'a> Parser<'a> {
             let _ = self.iface_op_sig(ty, opidx)?;
             let handle = self.value(names)?;
             let args = self.parse_value_list(names)?;
-            return Ok(Inst::CallImportDyn(Box::new(temen_ir::CallImportDyn {
-                ty,
-                op: opidx,
-                handle,
-                args: args.into(),
-            })));
+            return Ok(self.cur_func.call_import_dyn(ty, opidx, handle, &args));
         }
         if op == "export.handle" {
             let export = self.parse_u32()?;
@@ -2944,7 +2918,7 @@ impl<'a> Parser<'a> {
         // `name` (#2203). Yields an `i32` funcref; `link` rewrites it to `ref.func`.
         if op == "ref.sym" {
             let name = self.parse_str()?;
-            return Ok(Inst::RefSym { name: name.into() });
+            return Ok(self.cur_func.ref_sym(&name));
         }
         // Link-form data addresses: `data.sym "<name>" <addend>` (a cross-unit data symbol) and
         // `data.self <offset>` (this unit's own data). Both yield an `i64` address; `link` rewrites
@@ -2953,13 +2927,9 @@ impl<'a> Parser<'a> {
         // block rather than a window address (#1715).
         if op == "data.sym" {
             let tls = self.eat_ident("tls")?;
-            let name = self.parse_str()?; // raw bytes (Copy-clone friendly Inst field)
+            let name = self.parse_str()?;
             let addend = self.parse_int()?;
-            return Ok(Inst::DataSym(Box::new(temen_ir::DataSym {
-                name: name.into(),
-                addend,
-                tls,
-            })));
+            return Ok(self.cur_func.data_sym(&name, addend, tls));
         }
         if op == "data.self" {
             let tls = self.eat_ident("tls")?;
@@ -3101,11 +3071,7 @@ impl<'a> Parser<'a> {
             let idx = self.value(names)?;
             let args = self.parse_value_list(names)?;
             let ty = self.intern_func_type(FuncType { params, results }); // FuncType interning (#922)
-            return Ok(Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty,
-                idx,
-                args: args.into(),
-            })));
+            return Ok(self.cur_func.call_indirect(ty, idx, &args));
         }
         if op == "svc.wait" {
             // §3.6 sugar over `call.cap CAP_SELF_TYPE_ID self_op::SVC_WAIT` — `svc.wait v<h>`
@@ -3124,13 +3090,13 @@ impl<'a> Parser<'a> {
                 params,
                 results: vec![ValType::I64],
             });
-            return Ok(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: temen_ir::self_op::SVC_WAIT,
+            return Ok(self.cur_func.cap_call_inst(
+                temen_ir::CAP_SELF_TYPE_ID,
+                temen_ir::self_op::SVC_WAIT,
                 sig,
                 handle,
-                args: args.into(),
-            })));
+                &args,
+            ));
         }
         if op == "call.cap" {
             let type_id = u32::try_from(self.parse_int()?)
@@ -3143,13 +3109,9 @@ impl<'a> Parser<'a> {
             let handle = self.value(names)?;
             let args = self.parse_value_list(names)?;
             let sig = self.intern_func_type(FuncType { params, results }); // FuncType interning (#922)
-            return Ok(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id,
-                op: op_index,
-                sig,
-                handle,
-                args: args.into(),
-            })));
+            return Ok(self
+                .cur_func
+                .cap_call_inst(type_id, op_index, sig, handle, &args));
         }
         if let Some(cv) = ConvOp::from_name(&op) {
             return Ok(Inst::Convert {
@@ -3368,11 +3330,7 @@ impl<'a> Parser<'a> {
             let lanes = self.parse_byte16()?;
             let a = self.value(names)?;
             let b = self.value(names)?;
-            return Ok(Inst::Shuffle {
-                lanes: Box::new(lanes),
-                a,
-                b,
-            });
+            return Ok(self.cur_func.shuffle_inst(lanes, a, b));
         }
         if op == "i8x16.swizzle" {
             let a = self.value(names)?;
@@ -4019,11 +3977,11 @@ block 0 (v0: i32) {
         assert_eq!(m.imports[0].name, "write");
         assert_eq!(m.imports[1].name, "exit");
         // The body carries two CallImports, sigs recovered from the import table.
-        let insts = &m.funcs[0].blocks[0].insts;
+        let insts = m.funcs[0].block_insts(0);
         let imports: Vec<_> = insts
             .iter()
-            .filter_map(|i| match i {
-                Inst::CallImport(c) => Some(c.import),
+            .filter_map(|i| match *i {
+                Inst::CallImport { import, .. } => Some(import),
                 _ => None,
             })
             .collect();
@@ -4209,13 +4167,17 @@ block 0 (v0: i32) {
         })
         .expect("resolve");
         assert!(r.imports.is_empty());
-        let insts = &r.funcs[0].blocks[0].insts;
-        assert!(!insts.iter().any(|i| matches!(i, Inst::CallSym(_))));
+        let f = &r.funcs[0];
+        let insts = f.block_insts(0);
+        assert!(!insts.iter().any(|i| matches!(i, Inst::CallSym { .. })));
         // write → call.cap 0 1, exit → call.cap 1 0.
         let caps: Vec<_> = insts
             .iter()
-            .filter_map(|i| match i {
-                Inst::CapCall(c) => Some((c.type_id, c.op)),
+            .filter_map(|i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    Some((c.type_id, c.op))
+                }
                 _ => None,
             })
             .collect();
@@ -4251,11 +4213,11 @@ block 0 (v0: i32) {
         assert_eq!(m.imports.len(), 2);
         assert_eq!(m.imports[0].name, "write");
         assert_eq!(m.imports[1].name, "exit");
-        let idxs: Vec<u32> = m.funcs[0].blocks[0]
-            .insts
+        let idxs: Vec<u32> = m.funcs[0]
+            .block_insts(0)
             .iter()
-            .filter_map(|i| match i {
-                Inst::CallSym(c) => Some(c.import),
+            .filter_map(|i| match *i {
+                Inst::CallSym { import, .. } => Some(import),
                 _ => None,
             })
             .collect();
@@ -4396,33 +4358,21 @@ block 0 (v0: i32) {
     }
 
     fn f64_const_module(bits: u64) -> temen_ir::Module {
+        let mut f = temen_ir::Func::new(vec![], vec![temen_ir::ValType::F64]);
+        let term = f.ret(&[0]);
+        f.push_block(0, &[], &[temen_ir::Inst::ConstF64(bits)], term);
         temen_ir::Module {
-            funcs: vec![temen_ir::Func {
-                params: vec![],
-                results: vec![temen_ir::ValType::F64],
-                blocks: vec![temen_ir::Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![temen_ir::Inst::ConstF64(bits)],
-                    term: temen_ir::Terminator::Return(vec![0]),
-                }],
-            }],
+            funcs: vec![f],
             ..Default::default()
         }
     }
 
     fn f32_const_module(bits: u32) -> temen_ir::Module {
+        let mut f = temen_ir::Func::new(vec![], vec![temen_ir::ValType::F32]);
+        let term = f.ret(&[0]);
+        f.push_block(0, &[], &[temen_ir::Inst::ConstF32(bits)], term);
         temen_ir::Module {
-            funcs: vec![temen_ir::Func {
-                params: vec![],
-                results: vec![temen_ir::ValType::F32],
-                blocks: vec![temen_ir::Block {
-                    parent: 0,
-                    params: vec![],
-                    insts: vec![temen_ir::Inst::ConstF32(bits)],
-                    term: temen_ir::Terminator::Return(vec![0]),
-                }],
-            }],
+            funcs: vec![f],
             ..Default::default()
         }
     }
@@ -4578,11 +4528,15 @@ block 0 () {
 }
 ";
         let m = parse_module(src).expect("parse self.list/self.schema sugar");
-        let ops: Vec<u32> = m.funcs[0].blocks[0]
-            .insts
+        let f = &m.funcs[0];
+        let ops: Vec<u32> = f
+            .block_insts(0)
             .iter()
-            .filter_map(|i| match i {
-                Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID => Some(c.op),
+            .filter_map(|i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    (c.type_id == temen_ir::CAP_SELF_TYPE_ID).then_some(c.op)
+                }
                 _ => None,
             })
             .collect();
@@ -4622,11 +4576,15 @@ block 0 () {
 }
 ";
         let m = parse_module(src).expect("parse attest sugar");
-        let ops: Vec<u32> = m.funcs[0].blocks[0]
-            .insts
+        let f = &m.funcs[0];
+        let ops: Vec<u32> = f
+            .block_insts(0)
             .iter()
-            .filter_map(|i| match i {
-                Inst::CapCall(c) if c.type_id == temen_ir::CAP_ATTEST_TYPE_ID => Some(c.op),
+            .filter_map(|i| match *i {
+                Inst::CapCall { idx, .. } => {
+                    let c = f.cap_call(idx);
+                    (c.type_id == temen_ir::CAP_ATTEST_TYPE_ID).then_some(c.op)
+                }
                 _ => None,
             })
             .collect();
@@ -4668,8 +4626,8 @@ block 0 (v0: i32, v1: i64) {
 ";
         let m = parse_module(src).expect("parse");
         assert_eq!(
-            m.funcs[0].blocks[0].insts,
-            vec![
+            m.funcs[0].block_insts(0),
+            &[
                 Inst::IntBinImm {
                     ty: IntTy::I32,
                     op: BinOp::Add,

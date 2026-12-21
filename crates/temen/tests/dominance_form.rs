@@ -328,7 +328,8 @@ block 1 in 0 () {
 ",
     )
     .unwrap();
-    m.funcs[0].blocks[1].term = temen::ir::Terminator::Return(vec![5]);
+    let ret = m.funcs[0].ret(&[5]);
+    m.funcs[0].blocks[1].term = ret;
     assert_eq!(
         verify_module(&m),
         Err(VerifyError::ValueOutOfRange {

@@ -22,7 +22,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use lua_rolled::{auto_rolled, has_br_table, lua_module};
-use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
+use temen_ir::{Func, Inst, LoadOp, Module, ValType};
 
 fn jit_run(m: &Module, e: u32, a: &[i64]) -> i64 {
     match temen_jit::compile_and_run(m, e, a) {
@@ -37,27 +37,25 @@ fn with_readback(residual: &Module, entry: u32, read_addr: u64, nparams: usize) 
     let mut m = residual.clone();
     let wrapper = m.funcs.len() as u32;
     let params: Vec<ValType> = vec![ValType::I64; nparams];
-    m.funcs.push(Func {
-        params: params.clone(),
-        results: vec![ValType::I64],
-        blocks: vec![Block {
-            parent: 0,
-            params,
-            insts: vec![
-                Inst::ConstI64(read_addr as i64),
-                Inst::Call {
-                    func: entry,
-                    args: (0..nparams as u32).collect(),
-                },
-                Inst::Load {
-                    op: LoadOp::I64,
-                    addr: nparams as u32,
-                    offset: 0,
-                },
-            ],
-            term: Terminator::Return(vec![nparams as u32 + 1]),
-        }],
-    });
+    let call_args: Vec<u32> = (0..nparams as u32).collect();
+    let mut f = Func::new(params.clone(), vec![ValType::I64]);
+    let call = f.call(entry, &call_args);
+    let term = f.ret(&[nparams as u32 + 1]);
+    f.push_block(
+        0,
+        &params,
+        &[
+            Inst::ConstI64(read_addr as i64),
+            call,
+            Inst::Load {
+                op: LoadOp::I64,
+                addr: nparams as u32,
+                offset: 0,
+            },
+        ],
+        term,
+    );
+    m.funcs.push(f);
     (m, wrapper)
 }
 

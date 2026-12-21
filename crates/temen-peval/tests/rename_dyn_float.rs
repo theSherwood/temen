@@ -25,16 +25,12 @@ fn run(m: &Module, a: Value) -> Result<Vec<Value>, Trap> {
     temen_interp::run(m, 0, &[a], &mut fuel)
 }
 fn no_mem_ops(m: &Module) -> bool {
-    !m.funcs
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .any(|i| {
-            matches!(
-                i,
-                temen_ir::Inst::Load { .. } | temen_ir::Inst::Store { .. }
-            )
-        })
+    !m.funcs.iter().flat_map(|f| &f.insts).any(|i| {
+        matches!(
+            i,
+            temen_ir::Inst::Load { .. } | temen_ir::Inst::Store { .. }
+        )
+    })
 }
 fn residual(src: &str) -> Module {
     let m = parse_module(src).expect("parse");

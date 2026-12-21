@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use temen_interp::Value;
 use temen_ir::{
-    BinOp, Block, CmpOp, ConvOp, Data, Func, FuncType, Inst, IntTy, LoadOp, Memory, Module,
-    StoreOp, Terminator, TypeEntry, ValType, DEFAULT_RESERVED_LOG2, POWERBOX_NULL_GUARD,
+    BinOp, CmpOp, ConvOp, Data, Func, FuncType, Inst, IntTy, LoadOp, Memory, Module, StoreOp,
+    Terminator, TypeEntry, ValType, DEFAULT_RESERVED_LOG2, POWERBOX_NULL_GUARD,
 };
 
 /// #1094: every module now reserves `[0, POWERBOX_NULL_GUARD)` as an unconditional unmapped NULL
@@ -47,8 +47,7 @@ fn sizes(m: &Module) -> Sizes {
         insts: m
             .funcs
             .iter()
-            .flat_map(|f| &f.blocks)
-            .map(|b| b.insts.len())
+            .flat_map(|f| f.blocks.iter().map(|b| f.insts_of(b).len()))
             .sum(),
         bytes: temen_encode::encode_module(m).len(),
     }
@@ -93,82 +92,73 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
     };
     let load = |op, addr, offset| Inst::Load { op, addr, offset };
 
+    let mut f = Func::new(vec![t()], vec![t()]);
     // 0 — entry(input): acc = 0, i = 0, pc = 0.
-    let entry = Block {
-        parent: 0,
-        params: vec![t()], // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: i, 3: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 3, 0],
-        }, // header(acc, i, pc, input)
-    };
+    let term = f.br(1, &[1, 2, 3, 0]); // header(acc, i, pc, input)
+    f.push_block(
+        0,
+        &[t()],                                                     // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: i, 3: pc
+        term,
+    );
     // 1 — header(acc, i, pc, input): decode + dispatch. Op-blocks get (acc, i, pc, imm, input).
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()], // 0: acc, 1: i, 2: pc, 3: input
-        insts: vec![
+    let term = f.br_table(
+        6,
+        &[
+            (2, &[0]),             // HALT       -> halt(acc)
+            (3, &[0, 1, 2, 7, 3]), // SETACC
+            (4, &[0, 1, 2, 7, 3]), // SETI_INPUT
+            (5, &[0, 1, 2, 7, 3]), // ADD_I
+            (6, &[0, 1, 2, 7, 3]), // DEC_I
+            (7, &[0, 1, 2, 7, 3]), // JNZ
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()], // 0: acc, 1: i, 2: pc, 3: input
+        &[
             Inst::ConstI64(PROG_BASE as i64), // 4: base
             add(4, 2),                        // 5: addr = base + pc
             load(LoadOp::I32_8U, 5, 0),       // 6: op
             load(LoadOp::I64, 5, 1),          // 7: imm
         ],
-        term: Terminator::BrTable {
-            idx: 6,
-            targets: vec![
-                (2, vec![0]),             // HALT       -> halt(acc)
-                (3, vec![0, 1, 2, 7, 3]), // SETACC
-                (4, vec![0, 1, 2, 7, 3]), // SETI_INPUT
-                (5, vec![0, 1, 2, 7, 3]), // ADD_I
-                (6, vec![0, 1, 2, 7, 3]), // DEC_I
-                (7, vec![0, 1, 2, 7, 3]), // JNZ
-            ],
-            default: (2, vec![0]),
-        },
-    };
+        term,
+    );
     // 2 — halt(acc).
-    let halt = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+    let term = f.ret(&[0]);
+    f.push_block(0, &[t()], &[], term);
     // Op-block params are always (acc, i, pc, imm, input) = indices 0,1,2,3,4.
     // 3 — setacc: acc = imm; pc += 9.
-    let setacc = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![Inst::ConstI64(9), add(2, 5)], // 5: 9, 6: npc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 6, 4],
-        }, // (imm, i, npc, input)
-    };
+    let term = f.br(1, &[3, 1, 6, 4]); // (imm, i, npc, input)
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[Inst::ConstI64(9), add(2, 5)], // 5: 9, 6: npc
+        term,
+    );
     // 4 — seti_input: i = input; pc += 9.
-    let seti_input = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![Inst::ConstI64(9), add(2, 5)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 4, 6, 4],
-        }, // (acc, input, npc, input)
-    };
+    let term = f.br(1, &[0, 4, 6, 4]); // (acc, input, npc, input)
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[Inst::ConstI64(9), add(2, 5)],
+        term,
+    );
     // 5 — add_i: acc = acc + i; pc += 9.
-    let add_i = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![add(0, 1), Inst::ConstI64(9), add(2, 6)], // 5: nacc, 6: 9, 7: npc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![5, 1, 7, 4],
-        },
-    };
+    let term = f.br(1, &[5, 1, 7, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[add(0, 1), Inst::ConstI64(9), add(2, 6)], // 5: nacc, 6: 9, 7: npc
+        term,
+    );
     // 6 — dec_i: i = i - 1; pc += 9.
-    let dec_i = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![
+    let term = f.br(1, &[0, 6, 8, 4]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[
             Inst::ConstI64(1),
             Inst::IntBin {
                 ty: IntTy::I64,
@@ -179,16 +169,20 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             Inst::ConstI64(9),
             add(2, 7), // 8: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 6, 8, 4],
-        },
-    };
+        term,
+    );
     // 7 — jnz: if i != 0 then pc = imm else pc += 9.
-    let jnz = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t(), t()],
-        insts: vec![
+    let term = f.br_if(
+        6,
+        1,
+        &[0, 1, 3, 4], // header(acc, i, imm, input)  -- jump
+        1,
+        &[0, 1, 8, 4], // header(acc, i, npc, input)  -- fall through
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t(), t(), t()],
+        &[
             Inst::ConstI64(0),
             Inst::IntCmp {
                 ty: IntTy::I64,
@@ -199,21 +193,11 @@ fn build_interpreter(program: &[(u8, i64)]) -> Module {
             Inst::ConstI64(9),
             add(2, 7), // 8: npc_fallthrough
         ],
-        term: Terminator::BrIf {
-            cond: 6,
-            then_blk: 1,
-            then_args: vec![0, 1, 3, 4], // header(acc, i, imm, input)  -- jump
-            else_blk: 1,
-            else_args: vec![0, 1, 8, 4], // header(acc, i, npc, input)  -- fall through
-        },
-    };
+        term,
+    );
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![t()],
-            results: vec![t()],
-            blocks: vec![entry, header, halt, setacc, seti_input, add_i, dec_i, jnz],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: PROG_BASE,
@@ -265,21 +249,30 @@ fn build_calc_interpreter() -> Module {
     };
     let load = |op, addr, offset| Inst::Load { op, addr, offset };
 
+    let mut f = Func::new(vec![t(), t()], vec![t()]);
     // 0 — entry(a, b): acc = a, pc = 0.
-    let entry = Block {
-        parent: 0,
-        params: vec![t(), t()],         // 0: a, 1: b
-        insts: vec![Inst::ConstI64(0)], // 2: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 2], // header(acc=a, b, pc=0)
-        },
-    };
+    let term = f.br(1, &[0, 1, 2]); // header(acc=a, b, pc=0)
+    f.push_block(
+        0,
+        &[t(), t()],          // 0: a, 1: b
+        &[Inst::ConstI64(0)], // 2: pc
+        term,
+    );
     // 1 — header(acc, b, pc): decode + dispatch. pc is advanced here; op-blocks pass it through.
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: acc, 1: b, 2: pc
-        insts: vec![
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0, 1, 8]),    // C_ADDB -> addb(acc, b, npc)
+            (3, &[0, 1, 8]),    // C_MULB -> mulb(acc, b, npc)
+            (4, &[0, 1, 8, 6]), // C_ADDK -> addk(acc, b, npc, imm)
+            (5, &[0, 1, 8, 6]), // C_MULK -> mulk(acc, b, npc, imm)
+        ],
+        (6, &[0]), // C_END (and any other) -> end(acc)
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: acc, 1: b, 2: pc
+        &[
             Inst::ConstI64(PROG_BASE as i64), // 3: base
             add(3, 2),                        // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0),       // 5: op (i32, used directly as the br_table index)
@@ -287,66 +280,21 @@ fn build_calc_interpreter() -> Module {
             Inst::ConstI64(9),                // 7
             add(2, 7),                        // 8: npc = pc + 9
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0, 1, 8]),    // C_ADDB -> addb(acc, b, npc)
-                (3, vec![0, 1, 8]),    // C_MULB -> mulb(acc, b, npc)
-                (4, vec![0, 1, 8, 6]), // C_ADDK -> addk(acc, b, npc, imm)
-                (5, vec![0, 1, 8, 6]), // C_MULK -> mulk(acc, b, npc, imm)
-            ],
-            default: (6, vec![0]), // C_END (and any other) -> end(acc)
-        },
-    };
-    let addb = Block {
-        parent: 0,
-        params: vec![t(), t(), t()],
-        insts: vec![add(0, 1)], // 3 = acc + b
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 2],
-        },
-    };
-    let mulb = Block {
-        parent: 0,
-        params: vec![t(), t(), t()],
-        insts: vec![mul(0, 1)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![3, 1, 2],
-        },
-    };
-    let addk = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()], // ..., 3: imm
-        insts: vec![add(0, 3)],           // 4 = acc + imm
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 1, 2],
-        },
-    };
-    let mulk = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![mul(0, 3)],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 1, 2],
-        },
-    };
-    let end = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+        term,
+    );
+    let term = f.br(1, &[3, 1, 2]);
+    f.push_block(0, &[t(), t(), t()], &[add(0, 1)], term); // 2 — addb: 3 = acc + b
+    let term = f.br(1, &[3, 1, 2]);
+    f.push_block(0, &[t(), t(), t()], &[mul(0, 1)], term); // 3 — mulb
+    let term = f.br(1, &[4, 1, 2]);
+    f.push_block(0, &[t(), t(), t(), t()], &[add(0, 3)], term); // 4 — addk: 4 = acc + imm
+    let term = f.br(1, &[4, 1, 2]);
+    f.push_block(0, &[t(), t(), t(), t()], &[mul(0, 3)], term); // 5 — mulk
+    let term = f.ret(&[0]);
+    f.push_block(0, &[t()], &[], term); // 6 — end
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![t(), t()],
-            results: vec![t()],
-            blocks: vec![entry, header, addb, mulb, addk, mulk, end],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         // No data segment: the program is a const-overlay (see `calc_program` / `demo_corpus`).
         ..Default::default()
@@ -530,95 +478,88 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
         b,
     };
 
-    let entry = Block {
-        parent: 0,
-        params: vec![t()],                                               // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: pc, 1: sp, 2: input
-        insts: vec![
+    let mut f = Func::new(vec![t()], vec![t()]);
+    let term = f.br(1, &[1, 2, 0]);
+    f.push_block(
+        0,
+        &[t()],                                                // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
+        term,
+    );
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[1]),          // HALT   -> halt(sp)
+            (3, &[0, 1, 6, 2]), // PUSH
+            (4, &[0, 1, 6, 2]), // PUSHIN
+            (5, &[0, 1, 6, 2]), // ADD
+            (6, &[0, 1, 6, 2]), // MUL
+        ],
+        (2, &[1]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: pc, 1: sp, 2: input
+        &[
             Inst::ConstI64(PROG_BASE as i64),
             bin(BinOp::Add, 3, 0),      // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1),    // 6: imm
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![1]),          // HALT   -> halt(sp)
-                (3, vec![0, 1, 6, 2]), // PUSH
-                (4, vec![0, 1, 6, 2]), // PUSHIN
-                (5, vec![0, 1, 6, 2]), // ADD
-                (6, vec![0, 1, 6, 2]), // MUL
-            ],
-            default: (2, vec![1]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![t()], // 0: sp
-        insts: vec![
+        term,
+    );
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[t()], // 0: sp
+        &[
             Inst::ConstI64(8),
             bin(BinOp::Sub, 0, 1),   // 2: sp - 8
             load(LoadOp::I64, 2, 0), // 3: top
         ],
-        term: Terminator::Return(vec![3]),
+        term,
+    );
+    let push_body = |f: &mut Func, value_idx: u32| {
+        let term = f.br(1, &[7, 5, 3]);
+        f.push_block(
+            0,
+            &[t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
+            &[
+                store(1, value_idx),
+                Inst::ConstI64(8),
+                bin(BinOp::Add, 1, 4), // 5: nsp
+                Inst::ConstI64(9),
+                bin(BinOp::Add, 0, 6), // 7: npc
+            ],
+            term,
+        );
     };
-    let push_body = |value_idx: u32| Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
-        insts: vec![
-            store(1, value_idx),
-            Inst::ConstI64(8),
-            bin(BinOp::Add, 1, 4), // 5: nsp
-            Inst::ConstI64(9),
-            bin(BinOp::Add, 0, 6), // 7: npc
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![7, 5, 3],
-        },
+    let binop_body = |f: &mut Func, op: BinOp| {
+        let term = f.br(1, &[11, 5, 3]);
+        f.push_block(
+            0,
+            &[t(), t(), t(), t()],
+            &[
+                Inst::ConstI64(8),
+                bin(BinOp::Sub, 1, 4),   // 5: sp1
+                load(LoadOp::I64, 5, 0), // 6: b
+                bin(BinOp::Sub, 5, 4),   // 7: sp2
+                load(LoadOp::I64, 7, 0), // 8: a
+                bin(op, 8, 6),           // 9: r
+                store(7, 9),
+                Inst::ConstI64(9),
+                bin(BinOp::Add, 0, 10), // 11: npc
+            ],
+            term,
+        );
     };
-    let binop_body = |op: BinOp| Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![
-            Inst::ConstI64(8),
-            bin(BinOp::Sub, 1, 4),   // 5: sp1
-            load(LoadOp::I64, 5, 0), // 6: b
-            bin(BinOp::Sub, 5, 4),   // 7: sp2
-            load(LoadOp::I64, 7, 0), // 8: a
-            bin(op, 8, 6),           // 9: r
-            store(7, 9),
-            Inst::ConstI64(9),
-            bin(BinOp::Add, 0, 10), // 11: npc
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![11, 5, 3],
-        },
-    };
+    push_body(&mut f, 2); // PUSH imm
+    push_body(&mut f, 3); // PUSHIN
+    binop_body(&mut f, BinOp::Add);
+    binop_body(&mut f, BinOp::Mul);
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![t()],
-            results: vec![t()],
-            blocks: vec![
-                entry,
-                header,
-                halt,
-                push_body(2), // PUSH imm
-                push_body(3), // PUSHIN
-                binop_body(BinOp::Add),
-                binop_body(BinOp::Mul),
-            ],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: PROG_BASE,
@@ -630,9 +571,11 @@ fn build_stack_interpreter(program: &[(u8, i64)]) -> Module {
 }
 
 fn has_dispatch(m: &Module) -> bool {
-    m.funcs.iter().flat_map(|f| &f.blocks).any(|b| {
-        matches!(b.term, Terminator::BrTable { .. })
-            || b.insts.iter().any(|i| matches!(i, Inst::Load { .. }))
+    m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            matches!(b.term, Terminator::BrTable { .. })
+                || f.insts_of(b).iter().any(|i| matches!(i, Inst::Load { .. }))
+        })
     })
 }
 
@@ -740,37 +683,27 @@ fn build_inline_demo() -> Module {
         a,
         b,
     };
-    let entry = Func {
-        params: vec![t(), t()],
-        results: vec![t()],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![t(), t()],
-            insts: vec![Inst::Call {
-                func: 1,
-                args: vec![0, 1].into(),
-            }],
-            term: Terminator::Return(vec![2]),
-        }],
-    };
-    let helper = Func {
-        params: vec![t(), t()],
-        results: vec![t()],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![t(), t()],
-            insts: vec![
-                Inst::ConstI64(3), // 2
-                mul(0, 2),         // 3 = a*3
-                Inst::ConstI64(5), // 4
-                mul(1, 4),         // 5 = b*5
-                add(3, 5),         // 6
-                Inst::ConstI64(7), // 7
-                add(6, 7),         // 8 = a*3 + b*5 + 7
-            ],
-            term: Terminator::Return(vec![8]),
-        }],
-    };
+    let mut entry = Func::new(vec![t(), t()], vec![t()]);
+    let call = entry.call(1, &[0, 1]);
+    let term = entry.ret(&[2]);
+    entry.push_block(0, &[t(), t()], &[call], term);
+
+    let mut helper = Func::new(vec![t(), t()], vec![t()]);
+    let term = helper.ret(&[8]);
+    helper.push_block(
+        0,
+        &[t(), t()],
+        &[
+            Inst::ConstI64(3), // 2
+            mul(0, 2),         // 3 = a*3
+            Inst::ConstI64(5), // 4
+            mul(1, 4),         // 5 = b*5
+            add(3, 5),         // 6
+            Inst::ConstI64(7), // 7
+            add(6, 7),         // 8 = a*3 + b*5 + 7
+        ],
+        term,
+    );
     crate::flat(Module {
         funcs: vec![entry, helper],
         ..Default::default()
@@ -896,119 +829,105 @@ fn build_stack_interpreter_calls(program: &[(u8, i64)]) -> Module {
         b,
     };
 
-    let entry = Block {
-        parent: 0,
-        params: vec![t()],                                               // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: pc, 1: sp, 2: input
-        insts: vec![
+    let mut f = Func::new(vec![t()], vec![t()]);
+    let term = f.br(1, &[1, 2, 0]);
+    f.push_block(
+        0,
+        &[t()],                                                // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(STACK_LO as i64)], // 1: pc, 2: sp
+        term,
+    );
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[1]),          // HALT    -> halt(sp)
+            (3, &[0, 1, 6, 2]), // PUSH
+            (4, &[0, 1, 6, 2]), // PUSHIN
+            (5, &[0, 1, 6, 2]), // COMBINE
+        ],
+        (2, &[1]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: pc, 1: sp, 2: input
+        &[
             Inst::ConstI64(PROG_BASE as i64),
             bin(BinOp::Add, 3, 0),      // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1),    // 6: imm
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![1]),          // HALT    -> halt(sp)
-                (3, vec![0, 1, 6, 2]), // PUSH
-                (4, vec![0, 1, 6, 2]), // PUSHIN
-                (5, vec![0, 1, 6, 2]), // COMBINE
-            ],
-            default: (2, vec![1]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![t()], // 0: sp
-        insts: vec![
+        term,
+    );
+    let term = f.ret(&[3]);
+    f.push_block(
+        0,
+        &[t()], // 0: sp
+        &[
             Inst::ConstI64(8),
             bin(BinOp::Sub, 0, 1),
             load(LoadOp::I64, 2, 0),
         ],
-        term: Terminator::Return(vec![3]),
+        term,
+    );
+    let push_body = |f: &mut Func, value_idx: u32| {
+        let term = f.br(1, &[7, 5, 3]);
+        f.push_block(
+            0,
+            &[t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
+            &[
+                store(1, value_idx),
+                Inst::ConstI64(8),
+                bin(BinOp::Add, 1, 4), // 5: nsp
+                Inst::ConstI64(9),
+                bin(BinOp::Add, 0, 6), // 7: npc
+            ],
+            term,
+        );
     };
-    let push_body = |value_idx: u32| Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
-        insts: vec![
-            store(1, value_idx),
-            Inst::ConstI64(8),
-            bin(BinOp::Add, 1, 4), // 5: nsp
-            Inst::ConstI64(9),
-            bin(BinOp::Add, 0, 6), // 7: npc
-        ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![7, 5, 3],
-        },
-    };
+    push_body(&mut f, 2);
+    push_body(&mut f, 3);
     // COMBINE: b = stk[sp-8]; a = stk[sp-16]; stk[sp-16] = combine(a, b); sp -= 8. The CALL happens
     // while cells below the two operands are still live in the renamed region — those must thread.
-    let combine_body = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
-        insts: vec![
+    let call_combine = f.call(1, &[8, 6]); // 9: r = combine(a, b)
+    let term = f.br(1, &[11, 5, 3]); // sp = sp1 (net -8)
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()], // 0: pc, 1: sp, 2: imm, 3: input
+        &[
             Inst::ConstI64(8),
             bin(BinOp::Sub, 1, 4),   // 5: sp1 = sp - 8
             load(LoadOp::I64, 5, 0), // 6: b = stk[sp1]
             bin(BinOp::Sub, 5, 4),   // 7: sp2 = sp1 - 8
             load(LoadOp::I64, 7, 0), // 8: a = stk[sp2]
-            Inst::Call {
-                func: 1,
-                args: vec![8, 6].into(),
-            }, // 9: r = combine(a, b)
+            call_combine,            // 9: r = combine(a, b)
             store(7, 9),             // stk[sp2] = r
             Inst::ConstI64(9),
             bin(BinOp::Add, 0, 10), // 11: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![11, 5, 3],
-        }, // sp = sp1 (net -8)
-    };
+        term,
+    );
     // combine(a, b) = ((a + b) * K1 + a) * K2 — a few ops, no memory.
-    let combine = Func {
-        params: vec![t(), t()], // 0: a, 1: b
-        results: vec![t()],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![t(), t()],
-            insts: vec![
-                bin(BinOp::Add, 0, 1), // 2: a+b
-                Inst::ConstI64(COMB_K1),
-                bin(BinOp::Mul, 2, 3), // 4: *K1
-                bin(BinOp::Add, 4, 0), // 5: +a
-                Inst::ConstI64(COMB_K2),
-                bin(BinOp::Mul, 5, 6), // 7: *K2
-            ],
-            term: Terminator::Return(vec![7]),
-        }],
-    };
+    let mut combine = Func::new(
+        vec![t(), t()], // 0: a, 1: b
+        vec![t()],
+    );
+    let term = combine.ret(&[7]);
+    combine.push_block(
+        0,
+        &[t(), t()],
+        &[
+            bin(BinOp::Add, 0, 1), // 2: a+b
+            Inst::ConstI64(COMB_K1),
+            bin(BinOp::Mul, 2, 3), // 4: *K1
+            bin(BinOp::Add, 4, 0), // 5: +a
+            Inst::ConstI64(COMB_K2),
+            bin(BinOp::Mul, 5, 6), // 7: *K2
+        ],
+        term,
+    );
 
     crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![t()],
-                results: vec![t()],
-                blocks: vec![
-                    entry,
-                    header,
-                    halt,
-                    push_body(2),
-                    push_body(3),
-                    combine_body,
-                ],
-            },
-            combine,
-        ],
+        funcs: vec![f, combine],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: PROG_BASE,
@@ -1074,80 +993,70 @@ fn build_heap_interpreter(program: &[(u8, i64)]) -> Module {
         ]
     };
 
-    let entry = Block {
-        parent: 0,
-        params: vec![t()],                                 // 0: input
-        insts: vec![Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![1, 2, 0],
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: acc, 1: pc, 2: input
-        insts: vec![
+    let mut f = Func::new(vec![t()], vec![t()]);
+    let term = f.br(1, &[1, 2, 0]);
+    f.push_block(
+        0,
+        &[t()],                                  // 0: input
+        &[Inst::ConstI64(0), Inst::ConstI64(0)], // 1: acc, 2: pc
+        term,
+    );
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0]),          // HALT   -> halt(acc)
+            (3, &[0, 1, 6, 2]), // SETI
+            (4, &[0, 1, 6, 2]), // ADDIN
+            (5, &[0, 1, 6, 2]), // ADDK
+            (6, &[0, 1, 6, 2]), // STOREH
+            (7, &[0, 1, 6, 2]), // LOADH
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: acc, 1: pc, 2: input
+        &[
             Inst::ConstI64(PROG_BASE as i64),
             bin(BinOp::Add, 3, 1),      // 4: addr = base + pc
             load(LoadOp::I32_8U, 4, 0), // 5: op
             load(LoadOp::I64, 4, 1),    // 6: imm
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0]),          // HALT   -> halt(acc)
-                (3, vec![0, 1, 6, 2]), // SETI
-                (4, vec![0, 1, 6, 2]), // ADDIN
-                (5, vec![0, 1, 6, 2]), // ADDK
-                (6, vec![0, 1, 6, 2]), // STOREH
-                (7, vec![0, 1, 6, 2]), // LOADH
-            ],
-            default: (2, vec![0]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[t()], &[], term);
     // Op blocks: params (acc, pc, imm, input) = 0,1,2,3.
-    let seti = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![Inst::ConstI64(9), bin(BinOp::Add, 1, 4)], // 5: npc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![2, 5, 3],
-        }, // acc=imm
-    };
-    let addin = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![
+    let term = f.br(1, &[2, 5, 3]); // acc=imm
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()],
+        &[Inst::ConstI64(9), bin(BinOp::Add, 1, 4)], // 5: npc
+        term,
+    );
+    let term = f.br(1, &[4, 6, 3]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()],
+        &[
             bin(BinOp::Add, 0, 3), // 4: acc+input
             Inst::ConstI64(9),
             bin(BinOp::Add, 1, 5), // 6: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 6, 3],
-        },
-    };
-    let addk = Block {
-        parent: 0,
-        params: vec![t(), t(), t(), t()],
-        insts: vec![
+        term,
+    );
+    let term = f.br(1, &[4, 6, 3]);
+    f.push_block(
+        0,
+        &[t(), t(), t(), t()],
+        &[
             bin(BinOp::Add, 0, 2), // 4: acc+imm
             Inst::ConstI64(9),
             bin(BinOp::Add, 1, 5), // 6: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 6, 3],
-        },
-    };
-    let storeh = {
+        term,
+    );
+    {
         let mut insts = heap_addr(); // 4..9, addr at 9
         insts.push(Inst::Store {
             op: StoreOp::I64,
@@ -1157,38 +1066,20 @@ fn build_heap_interpreter(program: &[(u8, i64)]) -> Module {
         });
         insts.push(Inst::ConstI64(9));
         insts.push(bin(BinOp::Add, 1, 10)); // 11: npc
-        Block {
-            parent: 0,
-            params: vec![t(), t(), t(), t()],
-            insts,
-            term: Terminator::Br {
-                target: 1,
-                args: vec![0, 11, 3],
-            }, // acc unchanged
-        }
-    };
-    let loadh = {
+        let term = f.br(1, &[0, 11, 3]); // acc unchanged
+        f.push_block(0, &[t(), t(), t(), t()], &insts, term);
+    }
+    {
         let mut insts = heap_addr(); // 4..9, addr at 9
         insts.push(load(LoadOp::I64, 9, 0)); // 10: nacc
         insts.push(Inst::ConstI64(9));
         insts.push(bin(BinOp::Add, 1, 11)); // 12: npc
-        Block {
-            parent: 0,
-            params: vec![t(), t(), t(), t()],
-            insts,
-            term: Terminator::Br {
-                target: 1,
-                args: vec![10, 12, 3],
-            },
-        }
-    };
+        let term = f.br(1, &[10, 12, 3]);
+        f.push_block(0, &[t(), t(), t(), t()], &insts, term);
+    }
 
     crate::flat(Module {
-        funcs: vec![Func {
-            params: vec![t()],
-            results: vec![t()],
-            blocks: vec![entry, header, halt, seti, addin, addk, storeh, loadh],
-        }],
+        funcs: vec![f],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: PROG_BASE,
@@ -1223,19 +1114,30 @@ fn build_threaded_interpreter(program: &[(u8, i64)]) -> Module {
     };
 
     // Interpreter (func 0). acc starts at `input` (so a computed dispatch index is dynamic).
-    let entry = Block {
-        parent: 0,
-        params: vec![t()],              // 0: input
-        insts: vec![Inst::ConstI64(0)], // 1: pc
-        term: Terminator::Br {
-            target: 1,
-            args: vec![0, 1, 0], // header(acc=input, pc=0, input)
-        },
-    };
-    let header = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: acc, 1: pc, 2: input
-        insts: vec![
+    let mut f = Func::new(vec![t()], vec![t()]);
+    let term = f.br(1, &[0, 1, 0]); // header(acc=input, pc=0, input)
+    f.push_block(
+        0,
+        &[t()],               // 0: input
+        &[Inst::ConstI64(0)], // 1: pc
+        term,
+    );
+    let term = f.br_table(
+        5,
+        &[
+            (2, &[0]),          // T_HALT -> halt(acc)
+            (3, &[0, 1, 5, 2]), // 1 -> dispatch(acc, pc, op, input)
+            (3, &[0, 1, 5, 2]), // 2
+            (3, &[0, 1, 5, 2]), // 3
+            (3, &[0, 1, 5, 2]), // 4
+            (4, &[0, 1, 2]),    // T_DYN -> dyn_dispatch(acc, pc, input)
+        ],
+        (2, &[0]),
+    );
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: acc, 1: pc, 2: input
+        &[
             Inst::ConstI64(PROG_BASE as i64),
             bin(BinOp::Add, 3, 1), // 4: addr = base + pc
             Inst::Load {
@@ -1244,50 +1146,32 @@ fn build_threaded_interpreter(program: &[(u8, i64)]) -> Module {
                 offset: 0,
             }, // 5: op byte
         ],
-        term: Terminator::BrTable {
-            idx: 5,
-            targets: vec![
-                (2, vec![0]),          // T_HALT -> halt(acc)
-                (3, vec![0, 1, 5, 2]), // 1 -> dispatch(acc, pc, op, input)
-                (3, vec![0, 1, 5, 2]), // 2
-                (3, vec![0, 1, 5, 2]), // 3
-                (3, vec![0, 1, 5, 2]), // 4
-                (4, vec![0, 1, 2]),    // T_DYN -> dyn_dispatch(acc, pc, input)
-            ],
-            default: (2, vec![0]),
-        },
-    };
-    let halt = Block {
-        parent: 0,
-        params: vec![t()],
-        insts: vec![],
-        term: Terminator::Return(vec![0]),
-    };
+        term,
+    );
+    let term = f.ret(&[0]);
+    f.push_block(0, &[t()], &[], term);
     // dispatch(acc, pc, op, input): call_indirect(op, [acc, input]); pc += 1. `op` is the constant
     // program byte (an i32 funcref index), so the indirect call resolves to a handler.
-    let dispatch = Block {
-        parent: 0,
-        params: vec![t(), t(), ValType::I32, t()], // 0: acc, 1: pc, 2: op (funcref idx), 3: input
-        insts: vec![
-            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: sig() interned at type index 0
-                idx: 2,
-                args: vec![0, 3].into(),
-            })), // 4: result
+    let ci = f.call_indirect(0, 2, &[0, 3]); // #922: sig() interned at type index 0; 4: result
+    let term = f.br(1, &[4, 6, 3]);
+    f.push_block(
+        0,
+        &[t(), t(), ValType::I32, t()], // 0: acc, 1: pc, 2: op (funcref idx), 3: input
+        &[
+            ci,
             Inst::ConstI64(1),
             bin(BinOp::Add, 1, 5), // 6: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![4, 6, 3],
-        },
-    };
+        term,
+    );
     // dyn_dispatch(acc, pc, input): idx = wrap_i64(1 + (acc & 3)) — a dynamic i32 funcref index, so
     // call.dyn can't resolve it.
-    let dyn_dispatch = Block {
-        parent: 0,
-        params: vec![t(), t(), t()], // 0: acc, 1: pc, 2: input
-        insts: vec![
+    let ci_dyn = f.call_indirect(0, 7, &[0, 2]); // 8: result
+    let term = f.br(1, &[8, 10, 2]);
+    f.push_block(
+        0,
+        &[t(), t(), t()], // 0: acc, 1: pc, 2: input
+        &[
             Inst::ConstI64((T_NHANDLERS - 1) as i64),
             bin(BinOp::And, 0, 3), // 4: acc & 3
             Inst::ConstI64(1),
@@ -1296,48 +1180,27 @@ fn build_threaded_interpreter(program: &[(u8, i64)]) -> Module {
                 op: ConvOp::WrapI64,
                 a: 6,
             }, // 7: idx (i32)
-            Inst::CallIndirect(Box::new(temen_ir::CallIndirect {
-                ty: 0, // #922: sig() interned at type index 0
-                idx: 7,
-                args: vec![0, 2].into(),
-            })), // 8: result
+            ci_dyn,
             Inst::ConstI64(1),
             bin(BinOp::Add, 1, 9), // 10: npc
         ],
-        term: Terminator::Br {
-            target: 1,
-            args: vec![8, 10, 2],
-        },
-    };
+        term,
+    );
 
     // Handlers (func 1..=4): (acc, input) -> i64.
-    let handler = |insts: Vec<Inst>, ret: u32| Func {
-        params: vec![t(), t()],
-        results: vec![t()],
-        blocks: vec![Block {
-            parent: 0,
-            params: vec![t(), t()],
-            insts,
-            term: Terminator::Return(vec![ret]),
-        }],
+    let handler = |insts: &[Inst], ret: u32| {
+        let mut h = Func::new(vec![t(), t()], vec![t()]);
+        let term = h.ret(&[ret]);
+        h.push_block(0, &[t(), t()], insts, term);
+        h
     };
-    let h_add_input = handler(vec![bin(BinOp::Add, 0, 1)], 2); // acc + input
-    let h_triple = handler(vec![Inst::ConstI64(3), bin(BinOp::Mul, 0, 2)], 3); // acc * 3
-    let h_dec = handler(vec![Inst::ConstI64(1), bin(BinOp::Sub, 0, 2)], 3); // acc - 1
-    let h_add7 = handler(vec![Inst::ConstI64(7), bin(BinOp::Add, 0, 2)], 3); // acc + 7
+    let h_add_input = handler(&[bin(BinOp::Add, 0, 1)], 2); // acc + input
+    let h_triple = handler(&[Inst::ConstI64(3), bin(BinOp::Mul, 0, 2)], 3); // acc * 3
+    let h_dec = handler(&[Inst::ConstI64(1), bin(BinOp::Sub, 0, 2)], 3); // acc - 1
+    let h_add7 = handler(&[Inst::ConstI64(7), bin(BinOp::Add, 0, 2)], 3); // acc + 7
 
     crate::flat(Module {
-        funcs: vec![
-            Func {
-                params: vec![t()],
-                results: vec![t()],
-                blocks: vec![entry, header, halt, dispatch, dyn_dispatch],
-            },
-            h_add_input,
-            h_triple,
-            h_dec,
-            h_add7,
-        ],
+        funcs: vec![f, h_add_input, h_triple, h_dec, h_add7],
         memory: Some(Memory { size_log2: 16 }),
         data: vec![Data {
             offset: PROG_BASE,
@@ -1353,8 +1216,7 @@ fn build_threaded_interpreter(program: &[(u8, i64)]) -> Module {
 fn memory_ops(m: &Module) -> usize {
     m.funcs
         .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
+        .flat_map(|f| f.blocks.iter().flat_map(|b| f.insts_of(b)))
         .filter(|i| matches!(i, Inst::Load { .. } | Inst::Store { .. }))
         .count()
 }

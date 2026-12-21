@@ -97,7 +97,7 @@ fn wrap_rewind_sink(sink: &SharedRewindSink) -> RewindSinkFn {
 fn module_spawns_threads(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
-            b.insts
+            f.insts_of(b)
                 .iter()
                 .any(|i| matches!(i, Inst::ThreadSpawn { .. }))
         })
@@ -508,9 +508,9 @@ impl BytecodeBackend {
                         )
                 }) || module.funcs.iter().any(|f| {
                     f.blocks.iter().any(|b| {
-                        b.insts.iter().any(|inst| match inst {
-                            Inst::CallSym(c) => {
-                                module.imports.get(c.import as usize).is_some_and(|im| {
+                        f.insts_of(b).iter().any(|inst| match inst {
+                            Inst::CallSym { import, .. } => {
+                                module.imports.get(*import as usize).is_some_and(|im| {
                                     im.name == *name
                                         && matches!(
                                             im.shape,
@@ -676,14 +676,14 @@ impl BytecodeBackend {
         let starts = fdef.block_val_starts(&fn_results, &self.module.imports, &self.module.types);
         let start = starts.get(pc.block).copied().unwrap_or(0) as usize;
         let mut max_vals = bdef.params.len();
-        for inst in bdef.insts.iter().take(pc.inst) {
+        for inst in fdef.insts_of(bdef).iter().take(pc.inst) {
             max_vals += inst.result_count(&fn_results, &self.module.imports, &self.module.types);
         }
         let mut out = Vec::new();
         for rel in 0..max_vals.min(128) {
             let idx = start + rel;
             if let Some((_, _, reg)) = self.sess.read_ssa_raw(frame_from_top, idx) {
-                let ty = bdef.params.get(rel).copied();
+                let ty = fdef.params_of(bdef).get(rel).copied();
                 let (vstr, tstr) = match ty {
                     Some(ValType::I32) => ((reg.0 as u32 as i32).to_string(), "i32"),
                     Some(ValType::I64) => ((reg.0 as u64 as i64).to_string(), "i64"),
