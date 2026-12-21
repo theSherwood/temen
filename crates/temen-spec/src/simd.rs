@@ -1322,13 +1322,18 @@ pub fn module_for_simd_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) -> Module {
 /// A raw single-inst module for the encoding suite (indices dangle — `encode`/`decode`
 /// are structural, so the round-trip and opcode pin don't need a verifiable module).
 pub fn encode_probe_module(inst: Inst) -> Module {
+    let mut nparams = 0usize;
+    inst.for_each_operand(&mut |&v| {
+        nparams = nparams.max(v as usize + 1);
+    });
+    let params = vec![ValType::I32; nparams];
     Module {
         funcs: vec![Func {
-            params: vec![],
+            params: params.clone(),
             results: vec![],
             blocks: vec![Block {
                 parent: 0,
-                params: vec![],
+                params,
                 insts: vec![inst],
                 term: Terminator::Return(vec![]),
             }],
